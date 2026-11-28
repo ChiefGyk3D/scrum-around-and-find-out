@@ -10,12 +10,14 @@ against the option names in board.yaml (and the repository against its repositor
 bad entry refuses the whole table. Area falls back to the repository's `default_area` and Priority to
 `rules.new_item_defaults`, only when the card has none.
 
-The normal path never lists the board. Per card: the persisted item id (or one REST lookup by title); a card that is
+The normal path never lists the board. Per card: the persisted item id (or one qualified REST search, with a bounded
+title fallback); a card that is
 not on the board is classified as an issue or pull request with one REST read and added with one POST (`plan` says
 which type it would add and sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at
-most ten 100-item pages. One PATCH carries the fields that differ; one read (`fields=` list) after each PATCH must show
-every value, or the run stops with an error. The first failure stops the run, an unknown outcome is never replayed,
-and every call goes through the shared budget (`ghw` rules). Output holds card references, field names and values from
+most ten cursor-linked 30-item pages. One PATCH carries the fields that differ; one read (`fields=` list) after each
+PATCH must show every value, or the run stops with an error. The first failure stops the run, an unknown outcome is
+never replayed, and every call goes through the shared budget (`ghw` rules). Duplicate recovery searches first, then
+follows at most ten cursor-linked 30-item pages. Output holds card references, field names and values from
 the table, never a response body or a token.
 """
 
@@ -30,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from safo import boardmap, bounded
 from safo.credentials import find_gh
@@ -46,6 +48,8 @@ MAX_EPIC = 200
 ROW_KEYS = frozenset({"repo", "issue", "kind", "epic", "effort", "area", "priority"})
 REQUIRED = ("repo", "issue", "kind", "epic", "effort")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+_CURSOR = re.compile(r"[A-Za-z0-9._~-]{1,512}")
+_ITEM_FIELDS = "id,content_type,content"
 
 
 @dataclass(frozen=True)
@@ -220,26 +224,51 @@ def find_item(
     title = issue.get("title")
     if not isinstance(title, str) or not title:
         raise MalformedDataError(f"{key}: the issue has no title")
-    listing = _get(transport, f"{board.project}/items?q={quote(title, safe='')}&per_page=100", key)
+    api_type = "PullRequest" if "pull_request" in issue else "Issue"
+    query = quote(f"repo:{owner}/{repo} {number}", safe="")
+    listing = _get(
+        transport,
+        f"{board.project}/items?q={query}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+        key,
+    )
     if not isinstance(listing, list):
         raise MalformedDataError(f"{key}: the item lookup is not a list")
-    found: set[int] = set()
+    item_id = _verified_item(listing, owner, repo, number, api_type, key)
+    if item_id is None:
+        listing = _get(
+            transport,
+            f"{board.project}/items?q={quote(title, safe='')}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+            key,
+        )
+        if not isinstance(listing, list):
+            raise MalformedDataError(f"{key}: the item lookup is not a list")
+        item_id = _verified_item(listing, owner, repo, number, api_type, key)
+    if item_id is None:
+        return None, issue
+    board.items[key] = item_id
+    return item_id, issue
+
+
+def _verified_item(listing: Sequence[Any], owner: str, repo: str, number: int, api_type: str, key: str) -> int | None:
+    """The first item whose type, repository and number all identify `key`."""
     for entry in listing:
         content = entry.get("content") if isinstance(entry, dict) else None
-        if not isinstance(content, dict) or content.get("number") != number or isinstance(content.get("number"), bool):
+        if (
+            not isinstance(entry, dict)
+            or entry.get("content_type") != api_type
+            or not isinstance(content, dict)
+            or content.get("number") != number
+            or isinstance(content.get("number"), bool)
+        ):
+            continue
+        found_repo = _content_repo(content)
+        if found_repo is None or found_repo.lower() != f"{owner}/{repo}".lower():
             continue
         item_id = entry.get("id")
         if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
             raise MalformedDataError(f"{key}: an item has no usable id")
-        if boardmap._repo_matches(content, owner, repo) is True:
-            found.add(item_id)
-    if len(found) > 1:
-        raise MalformedDataError(f"{key}: {len(found)} board items match; stopped")
-    if not found:
-        return None, issue
-    (item_id,) = found
-    board.items[key] = item_id
-    return item_id, issue
+        return item_id
+    return None
 
 
 def item_type(transport: boardmap.Transport, key: str, answer: dict[str, Any] | None = None) -> tuple[str, str]:
@@ -275,28 +304,65 @@ def _duplicate_add(error: str | None) -> bool:
 def find_existing_item_after_duplicate(
     board: boardmap.BoardMap, transport: boardmap.Transport, key: str, api_type: str
 ) -> int:
-    """Find an item GitHub says already exists, using at most ten 100-item REST pages."""
+    """Find an item GitHub says already exists: one search, then at most ten cursor pages."""
     owner, repo, number = boardmap.parse_key(key)
+    query = quote(f"repo:{owner}/{repo} {number}", safe="")
+    listing = _get(
+        transport,
+        f"{board.project}/items?q={query}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+        f"{key}: duplicate add recovery",
+    )
+    if not isinstance(listing, list):
+        raise MalformedDataError(f"{key}: duplicate add recovery search is not a list")
+    item_id = _verified_item(listing, owner, repo, number, api_type, key)
+    if item_id is not None:
+        board.items[key] = item_id
+        return item_id
+
+    cursor: str | None = None
+    seen: set[str] = set()
     for page in range(1, 11):
-        listing = _get(transport, f"{board.project}/items?per_page=100&page={page}", f"{key}: duplicate add recovery")
+        suffix = "" if cursor is None else f"&after={quote(cursor, safe='')}"
+        reply = transport(
+            "GET",
+            f"{board.project}/items?per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}{suffix}",
+            None,
+        )
+        if not reply.ok:
+            raise ApiError(f"{key}: duplicate add recovery: the read failed ({safe(reply.error or 'no detail')})")
+        try:
+            listing = bounded.loads(reply.body)
+        except (ValueError, RecursionError) as problem:
+            raise MalformedDataError(f"{key}: duplicate add recovery: the answer is not valid JSON") from problem
         if not isinstance(listing, list):
             raise MalformedDataError(f"{key}: duplicate add recovery page {page} is not a list")
-        for entry in listing:
-            content = entry.get("content") if isinstance(entry, dict) else None
-            if not isinstance(content, dict):
-                continue
-            content_number = content.get("number")
-            if entry.get("content_type") != api_type or content_number != number or isinstance(content_number, bool):
-                continue
-            found_repo = _content_repo(content)
-            if found_repo is None or found_repo.lower() != f"{owner}/{repo}".lower():
-                continue
-            item_id = entry.get("id")
-            if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
-                raise MalformedDataError(f"{key}: duplicate add recovery found an item with no usable id")
+        item_id = _verified_item(listing, owner, repo, number, api_type, key)
+        if item_id is not None:
             board.items[key] = item_id
             return item_id
+        if not listing:
+            break
+        cursor = _next_cursor(reply.headers.get("link", ""), key)
+        if cursor is None:
+            break
+        if cursor in seen:
+            raise MalformedDataError(f"{key}: duplicate add recovery received a repeated cursor")
+        seen.add(cursor)
     raise ApiError(f"{key}: GitHub says the card already exists, but it was not found within 10 pages")
+
+
+def _next_cursor(link: str, key: str) -> str | None:
+    """Validated `after` cursor from the next relation of an RFC-style Link header."""
+    for part in link.split(","):
+        if 'rel="next"' not in part:
+            continue
+        match = re.search(r"<([^>]+)>", part)
+        values = parse_qs(urlparse(match.group(1)).query).get("after") if match is not None else None
+        cursor = values[0] if values and len(values) == 1 else None
+        if cursor is None or _CURSOR.fullmatch(cursor) is None:
+            raise MalformedDataError(f"{key}: duplicate add recovery has an invalid next cursor")
+        return cursor
+    return None
 
 
 @dataclass(frozen=True)

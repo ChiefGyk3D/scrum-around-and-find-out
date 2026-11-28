@@ -363,6 +363,21 @@ def test_gh_transport_patches_through_the_budget(tmp_path: Path) -> None:
     assert (row["caller"], row["bucket"], row["write"]) == ("card", "core", True)
 
 
+def test_gh_transport_keeps_response_link_header(tmp_path: Path) -> None:
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["api", "user"]:
+            return subprocess.CompletedProcess(argv, 0, "octocat\n", "")
+        reply = "HTTP/2.0 200 OK\r\n"
+        reply += 'link: <https://api.github.com/next?after=CURSOR_2>; rel="next"\r\n'
+        reply += "x-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 4999\r\n"
+        reply += "x-ratelimit-reset: 4000000000\r\nx-ratelimit-resource: core\r\n\r\n[]"
+        return subprocess.CompletedProcess(argv, 0, reply, "")
+
+    env = {"HOME": str(tmp_path), "SAFO_CALLER": "card", "PATH": "/usr/bin", "GH_TOKEN": "tok"}
+    reply = bm.gh_transport(env, run=run, sleep=lambda _s: None, gh="/usr/bin/gh")("GET", "user", None)
+    assert reply.headers["link"] == '<https://api.github.com/next?after=CURSOR_2>; rel="next"'
+
+
 # the mode
 
 

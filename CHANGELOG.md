@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix (#671, epic #652): `safo-cards` now finds cards by the qualified `repo:OWNER/REPO NUMBER` search before its
+  capped title fallback, verifies type, repository and number on every result, and keeps listing responses small.
+  Duplicate-422 recovery uses the same search first and then bounded `Link` cursor pagination instead of the ignored
+  `page=` parameter; invalid or repeated cursors stop safely. The realistic fake now enforces these live-endpoint
+  behaviors and a response-size cap. Docs: `docs/cards.md`. Tests: `tests/test_cards.py`, `tests/test_boardmap.py`.
 - Fix (#656, epic #652): `safo-cards` classifies a missing board item with one bounded issue-endpoint read and adds
   pull requests as `PullRequest` instead of always posting `Issue`; plan and apply output name the type, and cards
   already on the board pay no classification-read cost. An exact duplicate-item 422 now triggers a bounded REST scan
