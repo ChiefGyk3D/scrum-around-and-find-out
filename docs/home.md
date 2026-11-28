@@ -21,6 +21,8 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Threat model before build](threat-model.md): an AI-facing issue names its threat model, or says why none applies, and how the file itself is checked.
 - [SAFO threat model](safo-threat-model.md): the threat model of SAFO as a whole: assets, actors, trust boundaries, 25 ranked risks, a mitigation and a verification for each, and what SAFO does not guarantee.
 - [Gemini](gemini.md): the free-only provider for public material, and the approval gate on every paid call.
+- [Decode-to-execution guard flow design](design/decode-guard-flow.md): the flow-based replacement proposed for the
+  decode-and-sink heuristic, its architecture choices, measurement gate, adversarial strategy, and staged rollout.
 - [Gemini keys](gemini-keys.md): enrolling, rotating, backing up and revoking the security keys that sign paid approvals.
 - [Gemini enrollment](gemini-enrollment.md): the maintainer runbook: enroll hardware keys, test a second device, make a release key, build the root-owned signer lines, rotate and revoke; plus a read-only preflight.
 - [Gemini passkeys](gemini-passkeys.md): the opt-in passkey tier: real ES256 and EdDSA verification (optional `safo[passkeys]` extra); enrollment and approval wiring not built.
