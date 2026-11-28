@@ -3,7 +3,9 @@
 ## Unreleased
 
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
-  model-client tests without starting or changing a real model. Docs: `docs/testing-model-clients.md`.
+  model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
+  handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
+  Docs: `docs/testing-model-clients.md`.
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.

@@ -8,9 +8,12 @@ import socket
 import threading
 from collections import deque
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self, TypeAlias, cast
+
+CLOSE_JOIN_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -67,8 +70,13 @@ class FakeModelServer:
     def __init__(self, script: Iterable[ScriptedReply]) -> None:
         self._script = deque(script)
         self._script_lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self._handlers_lock = threading.Lock()
+        self._handler_threads: set[threading.Thread] = set()
+        self._client_sockets: set[socket.socket] = set()
         self._server: _LoopbackServer | None = None
         self._thread: threading.Thread | None = None
+        self.thread_name_prefix = f"fake-model-{id(self)}-"
         self.url = ""
 
     @property
@@ -107,22 +115,37 @@ class FakeModelServer:
                 self._send(status, json.dumps(body).encode())
 
             def _serve(self) -> None:
-                reply = fake._next()
-                if isinstance(reply, SlowReply):
-                    reply.reached.set()
-                    reply.release.wait()
-                    reply = reply.reply
-                if isinstance(reply, ConnectionReset):
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                    self.connection.close()
-                elif isinstance(reply, HttpError):
-                    self._json(reply.status, {"error": "scripted error"})
-                elif isinstance(reply, RawReply):
-                    self._send(200, reply.body, "application/octet-stream")
-                elif isinstance(reply, BusyReply):
-                    self._json(503, {"error": "busy", "exit_code": 75})
-                else:
-                    self._model(reply)
+                thread = threading.current_thread()
+                thread.name = f"{fake.thread_name_prefix}handler"
+                with fake._handlers_lock:
+                    fake._handler_threads.add(thread)
+                    fake._client_sockets.add(self.connection)
+                try:
+                    reply = fake._next()
+                    if isinstance(reply, SlowReply):
+                        reply.reached.set()
+                        while not reply.release.wait(0.01):
+                            if fake._shutdown.is_set():
+                                return
+                        reply = reply.reply
+                    if isinstance(reply, ConnectionReset):
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.connection.close()
+                    elif isinstance(reply, HttpError):
+                        self._json(reply.status, {"error": "scripted error"})
+                    elif isinstance(reply, RawReply):
+                        self._send(200, reply.body, "application/octet-stream")
+                    elif isinstance(reply, BusyReply):
+                        self._json(503, {"error": "busy", "exit_code": 75})
+                    else:
+                        self._model(reply)
+                except OSError:
+                    if not fake._shutdown.is_set():
+                        raise
+                finally:
+                    with fake._handlers_lock:
+                        fake._client_sockets.discard(self.connection)
+                        fake._handler_threads.discard(thread)
 
             def _model(self, reply: ModelReply) -> None:
                 if self.path in ("/api/tags", "/api/ps"):
@@ -177,11 +200,32 @@ class FakeModelServer:
         if self._server is None:
             return
         server, thread = self._server, self._thread
+        self._shutdown.set()
+        with self._handlers_lock:
+            clients = tuple(self._client_sockets)
+            handlers = tuple(self._handler_threads)
+        for client in clients:
+            with suppress(OSError):
+                client.shutdown(socket.SHUT_RDWR)
+            client.close()
         server.shutdown()
+        with self._handlers_lock:
+            late_clients = tuple(self._client_sockets)
+            handlers += tuple(self._handler_threads - set(handlers))
+        for client in late_clients:
+            with suppress(OSError):
+                client.shutdown(socket.SHUT_RDWR)
+            client.close()
         server.server_close()
         if thread is not None:
-            thread.join()
+            thread.join(CLOSE_JOIN_SECONDS)
+        for handler in handlers:
+            handler.join(CLOSE_JOIN_SECONDS)
         self._server = None
+        stuck = [t.name for t in ([thread] if thread is not None else []) + list(handlers) if t.is_alive()]
+        if stuck:
+            # A bounded join: a leaked handler fails the test within seconds instead of hanging the whole job.
+            raise RuntimeError(f"fake model server threads did not stop: {stuck}")
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self.close()

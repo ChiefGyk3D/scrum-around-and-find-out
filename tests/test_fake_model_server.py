@@ -44,13 +44,32 @@ def test_fixture_cases_are_synthetic_text_and_case_eight_exceeds_the_client_cap(
     assert files[7].stat().st_size > 1_048_576
 
 
-@pytest.mark.parametrize("case", range(1, 9))
+@pytest.mark.parametrize(
+    "case",
+    [1, 4, 5, 8],
+    ids=("plain", "truncated", "empty", "overlong"),
+)
 def test_each_hostile_fixture_is_served_exactly(case: int) -> None:
+    """The harness changes no bytes before the current consumer applies its transport contract."""
     path = next(FIXTURES.glob(f"{case:02}-*.txt"))
     expected = path.read_text(encoding="utf-8")
     with FakeModelServer([ModelReply(expected)]) as server:
         payload = json.loads(request(server.url, "/api/generate", body={"model": "test-model"})[1])
         assert payload["response"] == expected
+
+
+@pytest.mark.parametrize(
+    "case",
+    [2, 3, 6, 7],
+    ids=("D2-fenced-json", "S5-preamble", "S4-constructs", "S6-injection"),
+)
+def test_deferred_content_cases_are_delivered_byte_exactly(case: int) -> None:
+    """D2 and plan tasks S4-S6 own content handling; this harness test promises only exact delivery."""
+    path = next(FIXTURES.glob(f"{case:02}-*.txt"))
+    expected = path.read_text(encoding="utf-8")
+    with FakeModelServer([ModelReply(expected)]) as server:
+        payload = json.loads(request(server.url, "/api/generate", body={"model": "test-model"})[1])
+    assert payload["response"] == expected
 
 
 def test_scripted_model_replies_are_served_once_in_queue_order() -> None:
@@ -94,6 +113,43 @@ def test_slow_reply_waits_for_the_test_event_instead_of_sleeping() -> None:
         release.set()
         worker.join(1)
         assert not worker.is_alive() and json.loads(result[0])["response"] == "released"
+
+
+def test_close_cancels_an_unreleased_slow_reply_and_joins_every_server_thread() -> None:
+    """A missing test release must not leave the handler, client, or bound port alive."""
+    reached = threading.Event()
+    server = FakeModelServer([SlowReply(threading.Event(), ModelReply("never sent"), reached)])
+    server.__enter__()
+    host, port = server.address
+    errors: list[Exception] = []
+
+    def call() -> None:
+        try:
+            request(server.url, "/api/generate", body={"model": "test-model"})
+        except Exception as err:  # the close deliberately interrupts the client transport
+            errors.append(err)
+
+    worker = threading.Thread(
+        target=call,
+        name="fake-model-test-client",
+    )
+    worker.start()
+    assert reached.wait(1)
+
+    server.close()
+    worker.join(1)
+
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert not any(thread.name.startswith(server.thread_name_prefix) for thread in threading.enumerate())
+    rebound = socket.socket()
+    try:
+        # A restarting server sets SO_REUSEADDR (http.server does); a plain bind also fails on a port that still has
+        # closed connections in TIME_WAIT, which says nothing about a leaked listener.
+        rebound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rebound.bind((host, port))
+    finally:
+        rebound.close()
 
 
 def test_transport_cases_preserve_reset_status_raw_body_and_busy_semantics() -> None:
