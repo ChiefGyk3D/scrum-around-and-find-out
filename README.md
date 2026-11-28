@@ -210,6 +210,7 @@ replaced are gone.
 - [Branch-protection-baseline](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Branch-protection-baseline): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning and the owner-run rollout plan
 - [safo-file](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/File): the idea gate and the cross-project line for filing work
 - [Gemini](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini)
+- [Decode-to-execution guard flow design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Decode-guard-flow): the proposed flow-based replacement for the decode-and-sink heuristic
 - [Gemini keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-keys)
 - [Gemini enrollment](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-enrollment)
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)

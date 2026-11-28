@@ -7,6 +7,9 @@
   Duplicate-422 recovery uses the same search first and then bounded `Link` cursor pagination instead of the ignored
   `page=` parameter; invalid or repeated cursors stop safely. The realistic fake now enforces these live-endpoint
   behaviors and a response-size cap. Docs: `docs/cards.md`. Tests: `tests/test_cards.py`, `tests/test_boardmap.py`.
+- Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
+  sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
+  private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.
 - Fix (#656, epic #652): `safo-cards` classifies a missing board item with one bounded issue-endpoint read and adds
   pull requests as `PullRequest` instead of always posting `Issue`; plan and apply output name the type, and cards
   already on the board pay no classification-read cost. An exact duplicate-item 422 now triggers a bounded REST scan
