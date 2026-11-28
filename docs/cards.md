@@ -37,14 +37,21 @@ REST only, through the shared budget (`ghw`, see [ratebudget](ratebudget.md)). N
 list the board.
 
 1. One read of the project's field list, for the numeric field ids and option ids (`board.yaml` holds names, not ids).
-2. Per card: the item id from the persisted map (`boardmap.json`), else one issue read and one lookup by title. Only
+2. Per card: the item id from the persisted map (`boardmap.json`), else one issue read and a small lookup for
+   `repo:OWNER/REPO NUMBER`. Every result is checked for content type, repository and number; the first verified match
+   wins. A capped title lookup is only a fallback when that qualified search has no verified match. Both lookups ask
+   for 30 results and restrict the returned fields, avoiding the endpoint's large default response. Only
    when the card is not on the board, one more `repos/<owner>/<repo>/issues/<number>` read classifies it by the
    presence of `pull_request`; it is then added as type `Issue` or `PullRequest` with one
    `POST users/<owner>/projectsV2/<n>/items`. `plan` performs the classification read, says
    `WOULD ADD (issue)` or `WOULD ADD (pull request)`, and sends no write.
-   If and only if that add returns status 422 with `Content already exists in this project`, apply reads at most ten
-   100-item REST pages and matches the existing item by content type, repository and number. It remembers the found
-   item id in `boardmap.json` and continues with the field update; a failed, malformed or exhausted recovery stops.
+   If and only if that add returns status 422 with `Content already exists in this project`, apply tries the same
+   qualified search first. If it has no verified match, recovery follows the response's `Link: ... rel="next"`
+   cursor through at most ten 30-item REST pages; it stops on an empty or short last page and refuses an invalid or
+   repeated cursor. A full 30-item page without a pagination header fails as `pagination header unavailable` instead
+   of treating a possibly incomplete listing as the end.
+   The endpoint's ignored `page=` parameter is never used. Recovery matches content type, repository and number,
+   remembers the found item id in `boardmap.json`, and continues; a failed, malformed or exhausted recovery stops.
 3. One read of the card with a comma-separated `fields=` list, then one `PATCH` carrying only the fields that differ.
 4. A second read of the same shape. Every written value must match, or the run stops with an error.
 
