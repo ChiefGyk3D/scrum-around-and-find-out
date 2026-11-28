@@ -26,10 +26,12 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -192,7 +194,9 @@ def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> 
 
 
 def default_cache_path() -> Path:
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "safo" / "claude-usage.json"
+    given = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(given) if given and Path(given).is_absolute() else Path.home() / ".cache"
+    return base / "safo" / "claude-usage.json"
 
 
 def default_state_path() -> Path:
@@ -210,7 +214,7 @@ def read_json(path: Path) -> object:
 
 
 def save_state(path: Path, state: Mapping[str, Any]) -> None:
-    """Atomic replace, mode 0600. A failure to save is ignored: hysteresis is lost, the mode is still right."""
+    """Write state with an atomic replace and mode 0600."""
     tmp: Path | None = None
     fd: int | None = None
     try:
@@ -226,7 +230,9 @@ def save_state(path: Path, state: Mapping[str, Any]) -> None:
         if fd is not None:
             os.close(fd)
         if tmp is not None:
-            tmp.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        raise
 
 
 def format_line(d: Decision) -> str:
@@ -240,6 +246,13 @@ def format_line(d: Decision) -> str:
     return line if d.reason == "ok" else f"{line} reason={d.reason}"
 
 
+def _json_safe_text(error: BaseException) -> str:
+    """The error text with every `::` broken up: `output.line` rewrites `::` to a backslash-x3a, which is not a JSON
+    escape, so the JSON error line would not parse. A colon followed by a colon gets a space after it; `:::` becomes
+    `: : :`, so no pair survives. json.dumps already escapes the newlines and control characters."""
+    return re.sub(r":(?=:)", ": ", str(error))
+
+
 def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     parser = argparse.ArgumentParser(prog="safo-pace", description="Print the weekly pace routing mode on one line.")
     parser.add_argument("--json", action="store_true", help="print the decision as one JSON object")
@@ -248,8 +261,10 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     )
     parser.add_argument("--state", type=Path, default=None, help="hysteresis state (default ~/.local/state/safo)")
     parser.add_argument("--no-state", action="store_true", help="do not read or write the hysteresis state")
+    json_output = False
     try:
         args = parser.parse_args(argv)
+        json_output = args.json
         t = time.time() if now is None else now
         data = read_json(args.cache or default_cache_path())
         state_path = None if args.no_state else (args.state or default_state_path())
@@ -260,8 +275,13 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         output.write(sys.stdout, json.dumps(decision.__dict__) if args.json else format_line(decision))
     except SystemExit:
         raise
-    except Exception:  # a broken reader must never block its caller: report unknown, exit 0
-        output.write(sys.stdout, "mode=unknown pace=- used=- elapsed=- age=- reason=error")
+    except Exception as error:  # a broken reader must never block its caller: report unknown, exit 0
+        message = (
+            json.dumps({"error": _json_safe_text(error)})
+            if json_output
+            else ("mode=unknown pace=- used=- elapsed=- age=- reason=error")
+        )
+        output.write(sys.stdout, message)
     return 0
 
 
