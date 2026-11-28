@@ -177,6 +177,15 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _content_repo(content: Mapping[str, Any]) -> str | None:
+    """The repository parsed from the URL shape shared by issue and pull-request REST items."""
+    where = content.get("repository_url") or content.get("url")
+    if not isinstance(where, str):
+        return None
+    found = _REPO_URL.search(where.split("?", 1)[0])
+    return found.group(1) if found is not None else None
+
+
 def cards_from_raw(raw: Any) -> list[Card]:
     """Cards from the REST items listing. Any item that is not shaped as expected refuses the whole snapshot."""
     if not isinstance(raw, list):
@@ -189,12 +198,9 @@ def cards_from_raw(raw: Any) -> list[Card]:
             item_id = item["id"]
             if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
                 raise ConfigError("the snapshot: an item has no usable id")
-            # An issue names its repository in `repository_url`; a pull request does not, but its `url` carries it.
-            where = _text(content.get("repository_url") or content["url"], "the card url")
-            found = _REPO_URL.search(where.split("?", 1)[0])
-            if found is None:
+            repo = _content_repo(content)
+            if repo is None:
                 raise ConfigError("the snapshot: a card url does not name its repository")
-            repo = found.group(1)
             number = content["number"]
             if isinstance(number, bool) or not isinstance(number, int) or number < 1:
                 raise ConfigError("the snapshot: a card has no usable number")
