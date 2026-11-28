@@ -326,6 +326,73 @@ def test_save_state_does_not_use_predictable_pid_temp_file(tmp_path: Path) -> No
     assert state.stat().st_mode & 0o777 == 0o600
 
 
+def test_save_state_uses_private_atomic_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state.json"
+    victim = tmp_path / "victim.json"
+    victim.write_text("leave me alone", encoding="utf-8")
+    # Predictable names an implementation could pick for its temp file; each is a symlink to the victim.
+    predictable = [
+        state.with_suffix(".tmp"),
+        tmp_path / f".{state.name}.{os.getpid()}.tmp",
+        tmp_path / f"{state.name}.{os.getpid()}.tmp",
+    ]
+    for name in predictable:
+        name.symlink_to(victim)
+    replacements: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def record_replace(source: os.PathLike[str], destination: os.PathLike[str]) -> None:
+        replacements.append((Path(source), Path(destination)))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", record_replace)
+
+    pace.save_state(state, {"mode": "normal"})
+
+    assert victim.read_text(encoding="utf-8") == "leave me alone"
+    assert json.loads(state.read_text(encoding="utf-8")) == {"mode": "normal"}
+    assert state.stat().st_mode & 0o777 == 0o600
+    assert len(replacements) == 1
+    temporary, destination = replacements[0]
+    assert temporary.parent == state.parent
+    assert temporary not in predictable
+    assert temporary != state
+    assert destination == state
+    assert not temporary.exists()
+
+
+def test_save_state_preserves_original_error_and_removes_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state.json"
+    temporary: Path | None = None
+    real_unlink = Path.unlink
+
+    def fail_replace(source: os.PathLike[str], _: os.PathLike[str]) -> None:
+        nonlocal temporary
+        temporary = Path(source)
+        raise OSError("original write failure")
+
+    def unlink_then_fail(path: Path, *, missing_ok: bool = False) -> None:
+        real_unlink(path, missing_ok=missing_ok)
+        raise OSError("cleanup failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    monkeypatch.setattr(Path, "unlink", unlink_then_fail)
+
+    with pytest.raises(OSError, match="original write failure"):
+        pace.save_state(state, {"mode": "normal"})
+
+    assert temporary is not None
+    assert temporary.parent == state.parent
+    assert not temporary.exists()
+
+
+def test_relative_xdg_cache_home_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative-cache")
+    assert pace.default_cache_path() == (Path.home() / ".cache" / "safo" / "claude-usage.json")
+
+
 def test_relative_xdg_state_home_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", "relative-state")
     assert pace.default_state_path() == (Path.home() / ".local" / "state" / "safo" / "pace-mode.json")
@@ -374,15 +441,30 @@ def test_cli_state_makes_step_down_survive_processes(tmp_path: Path, capsys: pyt
     assert not list(s.parent.glob("*.tmp"))
 
 
-def test_cli_survives_an_internal_error(
+def test_cli_internal_error_is_json_when_requested(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def boom(*_: object) -> None:
         raise RuntimeError("x")
 
     monkeypatch.setattr(pace, "decide", boom)
-    assert pace.run(["--cache", str(tmp_path / "none"), "--no-state"], now=1.0) == 0
-    assert "mode=unknown" in capsys.readouterr().out
+    assert pace.run(["--cache", str(tmp_path / "none"), "--json", "--no-state"], now=1.0) == 0
+    assert json.loads(capsys.readouterr().out) == {"error": "x"}
+
+
+def test_cli_internal_error_with_double_colon_and_newline_is_still_one_json_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_: object) -> None:
+        raise RuntimeError("bad path C::tools::x\nnested ::error:: and more ::::")
+
+    monkeypatch.setattr(pace, "read_json", boom)
+    assert pace.run(["--cache", str(tmp_path / "none"), "--json", "--no-state"], now=1.0) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and out.endswith("\n")
+    payload = json.loads(out)
+    assert "error" in payload
+    assert "::" not in payload["error"]
 
 
 def test_runtime_is_under_100_ms(tmp_path: Path) -> None:

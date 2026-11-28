@@ -10,11 +10,13 @@ against the option names in board.yaml (and the repository against its repositor
 bad entry refuses the whole table. Area falls back to the repository's `default_area` and Priority to
 `rules.new_item_defaults`, only when the card has none.
 
-Nothing lists the board. Per card: the persisted item id (or one REST lookup by title); a card that is not on the board
-is added with one POST (`plan` says WOULD ADD and sends nothing); one PATCH carries the fields that differ; one read
-(`fields=` list) after each PATCH must show every value, or the run stops with an error. The first failure stops the
-run, an unknown outcome is never replayed, and every call goes through the shared budget (`ghw` rules). Output holds
-card references, field names and values from the table, never a response body or a token.
+The normal path never lists the board. Per card: the persisted item id (or one REST lookup by title); a card that is
+not on the board is classified as an issue or pull request with one REST read and added with one POST (`plan` says
+which type it would add and sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at
+most ten 100-item pages. One PATCH carries the fields that differ; one read (`fields=` list) after each PATCH must show
+every value, or the run stops with an error. The first failure stops the run, an unknown outcome is never replayed,
+and every call goes through the shared budget (`ghw` rules). Output holds card references, field names and values from
+the table, never a response body or a token.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from urllib.parse import quote
 from safo import boardmap, bounded
 from safo.credentials import find_gh
 from safo.errors import EXIT_OK, ApiError, ConfigError, MalformedDataError, SafoError, UnknownOutcomeError
-from safo.kindwrite import _plain
+from safo.kindwrite import _content_repo, _plain
 from safo.modes.reconcile import safe
 from safo.ratebudget import state_dir
 from safo.schema import Board, Field, load_board
@@ -205,16 +207,20 @@ def current_values(
     return found
 
 
-def find_item(board: boardmap.BoardMap, transport: boardmap.Transport, key: str) -> int | None:
-    """The card's item id: the persisted map, else the title lookup. None when the card is not on the board."""
+def find_item(
+    board: boardmap.BoardMap, transport: boardmap.Transport, key: str
+) -> tuple[int | None, dict[str, Any] | None]:
+    """The item id and issue response used by lookup; the response is reusable for add classification."""
     if key in board.items:
-        return board.items[key]
+        return board.items[key], None
     owner, repo, number = boardmap.parse_key(key)
     issue = _get(transport, f"repos/{owner}/{repo}/issues/{number}", key)
-    title = issue.get("title") if isinstance(issue, dict) else None
+    if not isinstance(issue, dict):
+        raise MalformedDataError(f"{key}: the issue answer is not an object")
+    title = issue.get("title")
     if not isinstance(title, str) or not title:
         raise MalformedDataError(f"{key}: the issue has no title")
-    listing = _get(transport, f"{board.project}/items?q={quote(title, safe='')}&per_page=50", key)
+    listing = _get(transport, f"{board.project}/items?q={quote(title, safe='')}&per_page=100", key)
     if not isinstance(listing, list):
         raise MalformedDataError(f"{key}: the item lookup is not a list")
     found: set[int] = set()
@@ -230,20 +236,85 @@ def find_item(board: boardmap.BoardMap, transport: boardmap.Transport, key: str)
     if len(found) > 1:
         raise MalformedDataError(f"{key}: {len(found)} board items match; stopped")
     if not found:
-        return None
+        return None, issue
     (item_id,) = found
     board.items[key] = item_id
-    return item_id
+    return item_id, issue
 
 
-def add_item(board: boardmap.BoardMap, transport: boardmap.Transport, key: str) -> int:
-    """One POST adds the issue to the project. Never replayed: a lost reply is an unknown outcome."""
+def item_type(transport: boardmap.Transport, key: str, answer: dict[str, Any] | None = None) -> tuple[str, str]:
+    """One issue-endpoint read classifies a card that is about to be added: API type and printable type."""
+    if answer is None:
+        owner, repo, number = boardmap.parse_key(key)
+        answer = _get(transport, f"repos/{owner}/{repo}/issues/{number}", f"{key}: the item type")
+    if not isinstance(answer, dict):
+        raise MalformedDataError(f"{key}: the item type answer is not an object")
+    if "pull_request" not in answer:
+        return "Issue", "issue"
+    if not isinstance(answer["pull_request"], dict):
+        raise MalformedDataError(f"{key}: the pull request marker is not an object")
+    return "PullRequest", "pull request"
+
+
+def _duplicate_add(error: str | None) -> bool:
+    """True only for GitHub's structured duplicate-project-item 422."""
+    if error is None:
+        return False
+    start, end = error.find("{"), error.rfind("}")
+    if start < 0 or end < start:
+        return False
+    try:
+        answer = bounded.loads(error[start : end + 1])
+    except (ValueError, RecursionError, UnicodeError):
+        return False
+    if not isinstance(answer, dict):
+        return False
+    return answer.get("message") == "Content already exists in this project" and answer.get("status") in (422, "422")
+
+
+def find_existing_item_after_duplicate(
+    board: boardmap.BoardMap, transport: boardmap.Transport, key: str, api_type: str
+) -> int:
+    """Find an item GitHub says already exists, using at most ten 100-item REST pages."""
     owner, repo, number = boardmap.parse_key(key)
-    body = json.dumps({"type": "Issue", "owner": owner, "repo": repo, "number": number}, separators=(",", ":"))
+    for page in range(1, 11):
+        listing = _get(transport, f"{board.project}/items?per_page=100&page={page}", f"{key}: duplicate add recovery")
+        if not isinstance(listing, list):
+            raise MalformedDataError(f"{key}: duplicate add recovery page {page} is not a list")
+        for entry in listing:
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if not isinstance(content, dict):
+                continue
+            content_number = content.get("number")
+            if entry.get("content_type") != api_type or content_number != number or isinstance(content_number, bool):
+                continue
+            found_repo = _content_repo(content)
+            if found_repo is None or found_repo.lower() != f"{owner}/{repo}".lower():
+                continue
+            item_id = entry.get("id")
+            if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
+                raise MalformedDataError(f"{key}: duplicate add recovery found an item with no usable id")
+            board.items[key] = item_id
+            return item_id
+    raise ApiError(f"{key}: GitHub says the card already exists, but it was not found within 10 pages")
+
+
+@dataclass(frozen=True)
+class AddResult:
+    item_id: int
+    recovered: bool
+
+
+def add_item(board: boardmap.BoardMap, transport: boardmap.Transport, key: str, api_type: str) -> AddResult:
+    """One POST adds the issue or pull request. Never replayed: a lost reply is an unknown outcome."""
+    owner, repo, number = boardmap.parse_key(key)
+    body = json.dumps({"type": api_type, "owner": owner, "repo": repo, "number": number}, separators=(",", ":"))
     try:
         reply = transport("POST", f"{board.project}/items", body)
     except (OSError, TimeoutError) as problem:
         raise UnknownOutcomeError(f"{key}: the add may or may not have been applied; re-run plan", problem) from problem
+    if not reply.ok and _duplicate_add(reply.error):
+        return AddResult(find_existing_item_after_duplicate(board, transport, key, api_type), True)
     if not reply.ok:
         raise ApiError(f"{key}: GitHub refused the add ({safe(reply.error or 'no detail')})")
     try:
@@ -254,7 +325,7 @@ def add_item(board: boardmap.BoardMap, transport: boardmap.Transport, key: str) 
     if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
         raise UnknownOutcomeError(f"{key}: the add gave no item id; re-run plan")
     board.items[key] = item_id
-    return item_id
+    return AddResult(item_id, False)
 
 
 # the run
@@ -268,6 +339,7 @@ def _differs(old: Any, new: str) -> bool:
 class Result:
     written: int = 0
     added: int = 0
+    add_attempts: int = 0
     unchanged: int = 0
     would: int = 0
     capped: bool = False
@@ -286,25 +358,33 @@ def run_rows(
     learn_fields(board, transport, names)
     result = Result()
     for row in rows:
-        if max_writes is not None and result.written + result.added >= max_writes:
+        if max_writes is not None and result.written + result.add_attempts >= max_writes:
             result.capped = True
             say(f"stopped at the write cap ({max_writes}); re-run to continue (it is idempotent)")
             break
-        item_id = find_item(board, transport, row.key)
+        item_id, looked_up = find_item(board, transport, row.key)
         old: dict[str, Any]
         if item_id is None:
+            api_type, shown_type = item_type(transport, row.key, looked_up)
             if plan:
                 result.would += 1
-                say(f"WOULD ADD {row.key}: " + "; ".join(f"{k}={v}" for k, v in row.wanted.items()))
+                say(f"WOULD ADD ({shown_type}) {row.key}: " + "; ".join(f"{k}={v}" for k, v in row.wanted.items()))
                 continue
-            item_id = add_item(board, transport, row.key)
-            result.added += 1
-            say(f"ADDED {row.key}")
-            if max_writes is not None and result.written + result.added >= max_writes:
+            added = add_item(board, transport, row.key, api_type)
+            item_id = added.item_id
+            result.add_attempts += 1
+            if not added.recovered:
+                result.added += 1
+            say(f"{'RECOVERED' if added.recovered else 'ADDED'} ({shown_type}) {row.key}")
+            if max_writes is not None and result.written + result.add_attempts >= max_writes:
                 result.capped = True  # the add used the cap; the next run sets the fields from the remembered item id
                 say(f"stopped at the write cap ({max_writes}); re-run to continue (it is idempotent)")
                 break
-            old = {n: None for n in names}
+            old = (
+                current_values(board, transport, row.key, item_id, names)
+                if added.recovered
+                else {n: None for n in names}
+            )
         else:
             old = current_values(board, transport, row.key, item_id, names)
         edits = {
