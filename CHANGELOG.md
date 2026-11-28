@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reader and actor separation (#660, epic #657): every untrusted-model path now records whether model output is data,
+  passes through a named deterministic decision function, or needs human authorization. Registry tests reject an
+  effect path marked display-only and prove hostile prose cannot alter either code decision after validation. The
+  status headline now converts the reply to a closed-set enum before its decision function. Docs:
+  `docs/untrusted-model-paths.md`. Tests: `tests/test_model_paths.py`.
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.
