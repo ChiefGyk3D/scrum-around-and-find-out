@@ -1293,7 +1293,8 @@ _DECODE_DATA_COMMANDS = _DECODE_COMMANDS | frozenset(
         "wc",
     }
 )
-_DYNAMIC_SHELL_MARKER = re.compile(r"[$`'\"\\*?\[\]{}]")
+_DYNAMIC_SHELL_MARKER = re.compile(r"[$`'\"\\*?\[\]{}~]|[<>]\(|<<")
+_COMMAND_ASSIGNMENT = r"(?:^|[;&|()\n]\s*)[A-Za-z_]\w*\+?="
 _DECODE_SINKS = _EXECUTING_NETWORK_TOOLS | frozenset(
     {
         ".",
@@ -1431,20 +1432,13 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
         or _INLINE_DECODER_PREFILTER.search(stripped) is not None
     )
     prefilter_sink = _SHELL_DECODE_SINK.search(joined) is not None or _SHELL_DECODE_SINK.search(stripped) is not None
-    quoted_decoder_with_sink = (
-        any(marker in joined for marker in "'\"\\")
-        and prefilter_sink
-        and (
-            re.search(_SHELL_DECODER_NAME, joined, re.IGNORECASE)
-            or re.search(_SHELL_DECODER_NAME, stripped, re.IGNORECASE)
-        )
+    word_building_syntax = (
+        _DYNAMIC_SHELL_MARKER.search(command) is not None
+        or re.search(_COMMAND_ASSIGNMENT, command) is not None
+        or any(ord(char) < 32 or ord(char) > 126 for char in command)
     )
     dynamic = _DYNAMIC_SHELL_MARKER.search(joined) is not None
-    if (
-        not decoder_prefilter
-        and not quoted_decoder_with_sink
-        and not (has_continuation and (prefilter_sink or dynamic))
-    ):
+    if not decoder_prefilter and not word_building_syntax:
         return False
     try:
         counter = shellunits._Counter()
@@ -1455,10 +1449,12 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
                 tick()
                 units.extend(shellunits.parse(heredoc.body, counter, tick, 1))
     except shellunits.Unreadable:
-        return prefilter_sink or dynamic
+        return (decoder_prefilter or has_continuation) and (prefilter_sink or dynamic)
     decoders = 0
     decoder = False
     sink = False
+    static_sink = False
+    dynamic_command = False
     inline_decoder_units: set[int] = set()
     decoder_units: set[int] = set()
     for unit in units:
@@ -1469,6 +1465,8 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
             command_words = command_words[1:]
         if not command_words or command_words[0].value in (None, ""):
             sink = True
+        if command_words and command_words[0].value is None:
+            dynamic_command = True
         for index, word in enumerate(unit.words):
             tick()
             if word.value is None:
@@ -1483,6 +1481,7 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
                     sink = True
             elif name in _DECODE_SINKS or unversioned in _DECODE_SINKS:
                 sink = True
+                static_sink = True
             if _SHELL_DECODER.search(word.value) is not None or decoder_word:
                 decoder = True
                 decoders += 1
@@ -1495,6 +1494,8 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
             return True
         if _makes_executable(unit):
             sink = True
+    if dynamic_command and static_sink:
+        decoder = True
     try:
         effects: list[shellunits.Eff] = []
         for unit in units:

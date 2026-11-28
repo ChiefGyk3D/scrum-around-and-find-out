@@ -255,6 +255,7 @@ after a wrapper or reserved word, and an inline interpreter (`python -c`, `perl 
 `php -r`) paired with any separate sink or non-data command. A plain inline interpreter with no other command and no
 decoder name remains allowed. Unreadable input is denied when the decoder prefilter matched and either any sink name or
 any `$`, backtick, quote, backslash or glob character occurs anywhere in the original command.
+The decoder fast-path returns early only for lexically plain ASCII text that contains no shell word-building syntax.
 
 The complete data-command allowlist is the decoder commands (`base64`, `basenc`, `openssl`, `xxd`, `uudecode`, plus the
 escape-decoding forms of `printf` and `echo`), `cat`, `echo`, `printf`, `tee`, `head`, `tail`, `wc`, `grep`, `uniq`,

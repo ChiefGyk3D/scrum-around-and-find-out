@@ -140,6 +140,32 @@ def test_the_classifier_denies_decoded_output_that_reaches_an_interpreter(comman
 
 
 @pytest.mark.parametrize(
+    "decoder",
+    [
+        "${x:-base}64 -d",
+        "${x:-ba}se64 -d",
+        "$(echo base)64 -d",
+        "$'base'64 -d",
+        "b${y}se64 -d",
+        "~/base64 -d",
+        "base6? -d",
+        "{base64,x} -d",
+        "base64\r -d",
+    ],
+)
+@pytest.mark.parametrize("separator", [" | ", "; "])
+def test_shell_syntax_cannot_build_or_hide_a_decoder_from_a_sink(decoder: str, separator: str) -> None:
+    command = f"printf %s dHJ1ZQo= | {decoder}{separator}sh"
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED, command
+
+
+@pytest.mark.parametrize("separator", [" | ", "; "])
+def test_a_here_document_cannot_carry_a_hidden_decoder_into_a_sink(separator: str) -> None:
+    command = f"cat <<'EOF'{separator}sh\nprintf %s dHJ1ZQo= | ${{x:-base}}64 -d\nEOF"
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED, command
+
+
+@pytest.mark.parametrize(
     "command",
     [
         r"printf %b '\0'164'\0'162'\0'165'\0'145 | sh",
@@ -170,6 +196,7 @@ def test_quoted_word_fragments_cannot_hide_an_escape_decoder_from_a_sink(command
         "python3 -c 'print(1)'",
         "cat file | wc -l",
         r"printf 'a\n' | wc -l",
+        "${HOME}/bin/tool arg",
     ],
 )
 def test_escape_prefilter_controls_without_a_decoder_sink_pair_are_allowed(command: str) -> None:
