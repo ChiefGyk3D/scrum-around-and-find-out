@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `safo ready` and idle policy (#674): one deterministic ready-work source, event-driven warn-by-default enforcement,
+  owner-message protection, debounce, gap and hourly block caps, and counts-only degraded handling.
+
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.

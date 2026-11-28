@@ -29,6 +29,7 @@ from typing import Any, TextIO
 
 from safo import output
 from safo.bounded import loads
+from safo.ready import Result
 
 DEFAULT_FLOOR = 6
 DEFAULT_WINDOW = 300.0
@@ -54,6 +55,89 @@ NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "o
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
+def _clean_title(text: str) -> str:
+    text = re.sub(r"\[([^]]*)\]\([^)]*\)", r"\1", text)
+    text = "".join(ch for ch in text if ch.isprintable() and ch not in "\r\n")
+    return text[:80]
+
+
+def apply_policy(
+    result: Result, cfg: Mapping[str, Any], directory: Path, now: float, owner_answered: bool
+) -> tuple[dict[str, Any], bool]:
+    """Apply the event-only idle policy and atomically remember counts in a private file."""
+    cap = as_int(cfg.get("cap"), 6)
+    mode = str(cfg.get("mode", "warn"))
+    if mode == "off" or result.workers >= cap or not result.items:
+        return {}, False
+    first = result.items[0]
+    line = (
+        f"idle-check: {len(result.items)} ready; {first.ident} {_clean_title(first.title)}; "
+        "dispatch ready work before ending the turn"
+    )
+    if mode != "block" or not owner_answered:
+        return {"systemMessage": line}, False
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    path = directory / "idle-policy.json"
+    state: dict[str, Any] = {}
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        state = loads(path.read_bytes())
+    blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
+    same = state.get("last_hash") == result.state_hash
+    gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
+    capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
+    blocked = not (same or gap or capped)
+    if blocked:
+        blocks.append(now)
+    saved = {
+        "last_hash": result.state_hash,
+        "last_block": now if blocked else state.get("last_block", 0),
+        "blocks": blocks,
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(saved, fh)
+    return ({"decision": "block", "reason": line} if blocked else {"systemMessage": line}), blocked
+
+
+def degraded_notice(env: Mapping[str, str], now: float, text: str) -> dict[str, str]:
+    path = log_path(env).parent / "idle-degraded.json"
+    last = 0.0
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        data = loads(path.read_bytes())
+        last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
+    if last > 0 and now - last < 3600:
+        return {}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"ts": now}, fh)
+    except OSError:
+        pass
+    return {"systemMessage": text}
+
+
+def owner_message_answered(payload: Mapping[str, Any]) -> bool:
+    """True only when the bounded transcript tail proves an assistant turn followed the last owner turn."""
+    path = payload.get("transcript_path")
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        lines = Path(path).read_bytes()[-INPUT_CAP:].splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines):
+        try:
+            row = loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("type") in ("user", "assistant"):
+            return bool(row.get("type") == "assistant")
+    return False
+
+
 class Degraded(Exception):
     """One source could not be read; the text names the source and carries no payload."""
 
@@ -71,6 +155,9 @@ def load_config(env: Mapping[str, str]) -> dict[str, Any]:
         raise Degraded("config: idle-check.json unreadable") from err
     if isinstance(data, dict):
         cfg.update(data)
+        idle = data.get("idle")
+        if isinstance(idle, dict):
+            cfg.update(idle)
     if "SAFO_IDLE_FLOOR" in env:
         cfg["floor"] = env["SAFO_IDLE_FLOOR"]
     if "SAFO_IDLE_WINDOW" in env:
@@ -81,6 +168,12 @@ def load_config(env: Mapping[str, str]) -> dict[str, Any]:
         cfg["cache_seconds"] = env["SAFO_IDLE_CACHE"]
     if "SAFO_IDLE_MODE" in env:
         cfg["mode"] = env["SAFO_IDLE_MODE"]
+    if "SAFO_IDLE_CAP" in env:
+        cfg["cap"] = env["SAFO_IDLE_CAP"]
+    if "SAFO_IDLE_MIN_GAP_SECONDS" in env:
+        cfg["min_gap_seconds"] = env["SAFO_IDLE_MIN_GAP_SECONDS"]
+    if "SAFO_IDLE_MAX_BLOCKS_PER_HOUR" in env:
+        cfg["max_blocks_per_hour"] = env["SAFO_IDLE_MAX_BLOCKS_PER_HOUR"]
     if "SAFO_IDLE_QUEUE" in env:
         cfg["queue_paths"] = [p for p in env["SAFO_IDLE_QUEUE"].split(":") if p]
     if "SAFO_IDLE_TRUSTED" in env:
@@ -435,6 +528,37 @@ def decide(
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """(output, decision, row fields). Every source failure is reported in the notes, never raised."""
     cfg = load_config(env)
+    if env.get("SAFO_READY_FILE") or "SAFO_IDLE_QUEUE" not in env:
+        from safo import boardmap
+        from safo.credentials import find_gh
+        from safo.ready import LocalFileAdapter, ProjectBoardAdapter, collect
+
+        statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
+        denied = env.get("SAFO_OWNER_BLOCKED_FILE")
+        ready_file = env.get("SAFO_READY_FILE")
+        adapter = (
+            LocalFileAdapter(Path(ready_file))
+            if ready_file
+            else ProjectBoardAdapter(
+                boardmap.load(boardmap.map_path(env)),
+                boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+            )
+        )
+        result = collect(adapter, statuses, Path(denied) if denied else None)
+        owner_answered = owner_message_answered(payload)
+        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_answered)
+        kind = "block" if blocked else ("warn" if answer else "allow")
+        return (
+            answer,
+            kind,
+            {
+                "running": result.workers,
+                "ready": len(result.items),
+                "floor": as_int(cfg.get("cap"), 6),
+                "skipped_untrusted": 0,
+                "degraded": [],
+            },
+        )
     floor = as_int(cfg.get("floor"), DEFAULT_FLOOR)
     window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
     notes: list[str] = []
@@ -520,7 +644,7 @@ def main_with(stdin: TextIO, stdout: TextIO, env: Mapping[str, str], runner: Run
         out, decision, fields = decide(payload, env, runner, now)
         row.update(fields)
     except Exception as err:  # fail open, loudly: a fixed notice with the exception class only
-        out = {"systemMessage": f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked"}
+        out = degraded_notice(env, now, f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked")
         decision = "degraded"
         row["degraded"] = ["input" if isinstance(err, (ValueError, Degraded)) else "unexpected"]
     row["decision"] = decision

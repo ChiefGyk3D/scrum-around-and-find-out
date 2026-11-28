@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from safo import idlecheck
+from safo.ready import Item, Result
 
 SESSION = "sess1"
 
@@ -557,3 +558,46 @@ def test_third_party_and_queue_text_never_reach_the_reason(env: Env) -> None:
     text = out["reason"]
     assert "o/r#1 (conflicting)" in text and "queue file QUEUE.md line 3" in text
     assert "IGNORE" not in text and "rm -rf" not in text and chr(27) not in text and "branch-" not in text
+
+
+def _result(count: int, workers: int = 0, hash_: str = "h") -> Result:
+    return Result(tuple(Item(f"o/r#{n}", n, "title", "P1") for n in range(1, count + 1)), workers, hash_)
+
+
+@pytest.mark.parametrize(("workers", "count", "want"), [(0, 1, True), (5, 1, True), (6, 1, False), (0, 0, False)])
+def test_idle_truth_table(tmp_path: Path, workers: int, count: int, want: bool) -> None:
+    out, blocked = idlecheck.apply_policy(_result(count, workers), {"mode": "block", "cap": 6}, tmp_path, 1000, True)
+    assert blocked is want
+    assert ("decision" in out) is want
+
+
+def test_debounce_gap_cap_owner_and_hostile_title(tmp_path: Path) -> None:
+    hostile = "[click](https://bad)" + chr(7) + "x" * 500
+    result = Result((Item("o/r#7", 7, hostile, "P1"),), 0, "same")
+    first, blocked = idlecheck.apply_policy(result, {"mode": "block", "cap": 6}, tmp_path, 1000, True)
+    assert blocked and "https" not in first["reason"] and chr(7) not in first["reason"] and "\n" not in first["reason"]
+    second, blocked = idlecheck.apply_policy(result, {"mode": "block", "cap": 6}, tmp_path, 1400, True)
+    assert not blocked and "systemMessage" in second
+    _, blocked = idlecheck.apply_policy(_result(1, hash_="new"), {"mode": "block", "cap": 6}, tmp_path, 1500, False)
+    assert not blocked
+
+
+def test_min_gap_and_hourly_cap(tmp_path: Path) -> None:
+    cfg = {"mode": "block", "cap": 6, "min_gap_seconds": 300, "max_blocks_per_hour": 2}
+    assert idlecheck.apply_policy(_result(1, hash_="a"), cfg, tmp_path, 1000, True)[1]
+    assert not idlecheck.apply_policy(_result(1, hash_="b"), cfg, tmp_path, 1100, True)[1]
+    assert idlecheck.apply_policy(_result(1, hash_="c"), cfg, tmp_path, 1400, True)[1]
+    assert not idlecheck.apply_policy(_result(1, hash_="d"), cfg, tmp_path, 1800, True)[1]
+
+
+@pytest.mark.parametrize("mode", ["off", "warn"])
+def test_nonblocking_modes(tmp_path: Path, mode: str) -> None:
+    out, blocked = idlecheck.apply_policy(_result(1), {"mode": mode, "cap": 6}, tmp_path, 1000, True)
+    assert not blocked and "decision" not in out
+
+
+def test_degraded_notice_is_hourly(tmp_path: Path) -> None:
+    env = {"SAFO_IDLE_LOG": str(tmp_path / "idle.log")}
+    assert idlecheck.degraded_notice(env, 1000, "notice") == {"systemMessage": "notice"}
+    assert idlecheck.degraded_notice(env, 1100, "notice") == {}
+    assert idlecheck.degraded_notice(env, 4700, "notice") == {"systemMessage": "notice"}
