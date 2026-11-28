@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
+  model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
+  handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
+  Docs: `docs/testing-model-clients.md`.
 - Fix (#671, epic #652): `safo-cards` now finds cards by the qualified `repo:OWNER/REPO NUMBER` search before its
   capped title fallback, verifies type, repository and number on every result, and keeps listing responses small.
   Duplicate-422 recovery uses the same search first and then bounded `Link` cursor pagination instead of the ignored
