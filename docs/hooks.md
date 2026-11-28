@@ -479,13 +479,16 @@ does not model (any parse doubt is a denial). The vendor host, the SDK, the key 
 never relaxed, wherever they stand, a comment or a commit message included. Each is a regression test in
 `tests/test_gemini_bash_narrow.py`; the denying shapes are built from fragments at run time.
 
-**Sanctioned file handoff (#486).** When an issue title, body or brief must mention a protected word, write that text to
-a file with the editor or Write tool and give the next tool only the path and plain options. For example, use `gh issue
-create --title update --body-file PATH` (with no protected word in the title), or `-F PATH`; use editing tools instead
-of an interpreter here-document. The path-only command passes because it contains no protected text, not because the
-guard has been relaxed. Inline bodies or titles that mention protected words, interpreter here-documents, command and
-process substitutions, and unclassified commands stay denied. The guard cannot prove that inline text is data, so it
-fails closed.
+**Sanctioned file handoff (#486).** When a body or brief must mention a protected word and the literal-body allowlist
+does not cover it, or the text needs shell syntax, write that text to a file with the editor or Write tool and give the
+next tool only the path and plain options. For example, use `gh issue create --title update --body-file PATH`, or `-F
+PATH`; use editing tools instead of an interpreter here-document. The path-only command passes because it contains no
+protected text, not because the guard has been relaxed. `gh issue create` has no title-file option: keep a title plain,
+or put a protected word in the accepted literal form, such as `-t '...'` or `--title=...`.
+
+Outside the literal body/title allowlist, protected inline text stays denied: this includes interpreter
+here-documents, command and process substitutions, inline text with shell syntax, and every form the guard cannot
+classify. Those forms fail closed because the guard cannot establish that their inline text will stay data.
 
 **Not fixed by #388: a long line in a brief.** A brief line over 4000 characters that names the vendor is still refused
 unread. A line that is not read cannot be shown harmless (a whole program can fit in it), so that part of issue 388 stays
