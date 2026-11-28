@@ -77,6 +77,8 @@ def apply_policy(
     if mode != "block" or not owner_answered:
         return {"systemMessage": line}, False
     directory.mkdir(parents=True, exist_ok=True)
+    # 0o700 is owner-only, and a directory needs the x bit.
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     os.chmod(directory, 0o700)
     path = directory / "idle-policy.json"
     state: dict[str, Any] = {}
@@ -110,6 +112,8 @@ def degraded_notice(env: Mapping[str, str], now: float, text: str) -> dict[str, 
         return {}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 0o700 is owner-only, and a directory needs the x bit.
+        # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         os.chmod(path.parent, 0o700)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as fh:

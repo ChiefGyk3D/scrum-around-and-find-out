@@ -34,7 +34,7 @@ def test_local_adapter_orders_and_excludes(tmp_path: Path) -> None:
 def test_transport_never_uses_graphql() -> None:
     calls: list[str] = []
 
-    def transport(method: str, path: str, body: str | None):
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
         calls.append(path)
         assert "graphql" not in path.lower()
         if path.startswith("repos/"):
