@@ -61,6 +61,9 @@ class FakeApi:
         duplicate_adds: set[int] | None = None,
         add_error: str | None = None,
         listed_pages: dict[int, list[dict[str, Any]]] | None = None,
+        titles: dict[int, str] | None = None,
+        search_results: dict[int, list[dict[str, Any]]] | None = None,
+        repeat_cursor: bool = False,
     ) -> None:
         self.calls: list[tuple[str, str, str | None]] = []
         self.items: dict[int, dict[int, Any]] = {}  # item id -> {field id: stored value}
@@ -75,6 +78,9 @@ class FakeApi:
         self.duplicate_adds = duplicate_adds or set()
         self.add_error = add_error
         self.listed_pages = listed_pages or {}
+        self.titles = titles or {}
+        self.search_results = search_results or {}
+        self.repeat_cursor = repeat_cursor
         self.next_id = 900
 
     def __call__(self, method: str, path: str, body: str | None) -> bm.Reply:
@@ -88,17 +94,51 @@ class FakeApi:
             self.issue_reads[number] = self.issue_reads.get(number, 0) + 1
             if self.issue_reads[number] == self.fail_issue_read_at:
                 return bm.Reply(False, b"", "exit 1: status 503")
-            answer: dict[str, Any] = {"title": f"issue {number}"}
+            answer: dict[str, Any] = {"title": self.titles.get(number, f"issue {number}")}
             if number in self.pull_requests:
                 answer["pull_request"] = {"url": f"https://api.github.com/repos/ChiefGyk3D/widgets/pulls/{number}"}
             return self.ok(answer)
         if method == "GET" and url.path == f"{PROJECT}/items" and "q" in query:
-            number = int(query["q"][0].split()[-1])
-            found = self.numbers.get(number)
+            if int(query.get("per_page", ["0"])[0]) > 30 or "fields" not in query:
+                return bm.Reply(True, b"x" * 1_000_001)
+            words = query["q"][0].split()
+            if words and words[0] == "repo:ChiefGyk3D/widgets" and words[-1].isdigit():
+                number = int(words[-1])
+                if number in self.search_results:
+                    return self.ok(self.search_results[number])
+                found = self.numbers.get(number)
+                repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+                kind = "PullRequest" if number in self.pull_requests else "Issue"
+                content = {"number": number, "repository_url": repo}
+                return self.ok([{"id": found, "content_type": kind, "content": content}] if found else [])
+            title_number = next((n for n, title in self.titles.items() if query["q"][0] == title), None)
+            if title_number is None or ":" in query["q"][0] or "(" in query["q"][0]:
+                return self.ok([])
+            found = self.numbers.get(title_number)
             repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
-            return self.ok([{"id": found, "content": {"number": number, "repository_url": repo}}] if found else [])
-        if method == "GET" and url.path == f"{PROJECT}/items" and "page" in query:
-            return self.ok(self.listed_pages.get(int(query["page"][0]), []))
+            return self.ok(
+                [
+                    {
+                        "id": found,
+                        "content_type": "Issue",
+                        "content": {"number": title_number, "repository_url": repo},
+                    }
+                ]
+                if found
+                else []
+            )
+        if method == "GET" and url.path == f"{PROJECT}/items":
+            if int(query.get("per_page", ["0"])[0]) > 30 or "fields" not in query:
+                return bm.Reply(True, b"x" * 1_000_001)
+            after = query.get("after", [None])[0]
+            page = 1 if after is None else int(after.removeprefix("CURSOR_"))
+            data = self.listed_pages.get(page, [])
+            next_page = page + 1
+            headers: dict[str, str] = {}
+            if data and next_page in self.listed_pages:
+                cursor = f"CURSOR_{page}" if self.repeat_cursor else f"CURSOR_{next_page}"
+                headers["link"] = f'<https://api.github.com/next?after={cursor}>; rel="next"'
+            return bm.Reply(True, json.dumps(data).encode(), headers=headers)
         if method == "GET":
             item_id = int(url.path.rsplit("/", 1)[1])
             wanted = [int(x) for x in query["fields"][0].split(",")]
@@ -213,8 +253,8 @@ def test_duplicate_add_matches_top_level_content_type_and_persists_item_id(tmp_p
     code, out, err = run(tmp_path, api, [row(8)])
     assert code == 0, err
     assert "RECOVERED (pull request)" in out and api.stored(701, "Effort")["name"]["raw"] == "M"
-    list_reads = [call[1] for call in api.calls if call[0] == "GET" and "items?per_page=100&page=" in call[1]]
-    assert list_reads == [f"{PROJECT}/items?per_page=100&page=1", f"{PROJECT}/items?per_page=100&page=2"]
+    list_reads = [call[1] for call in api.calls if call[0] == "GET" and "items?per_page=30" in call[1]]
+    assert len(list_reads) == 2 and "after=CURSOR_2" in list_reads[1]
     saved = bm.load(bm.map_path({"HOME": str(tmp_path)}))
     assert saved.items["ChiefGyk3D/widgets#8"] == 701
 
@@ -262,11 +302,73 @@ def test_recovered_card_reads_values_and_preserves_nonempty_defaults(tmp_path: P
 
 
 def test_duplicate_add_not_found_within_ten_pages_stops_with_card_named(tmp_path: Path) -> None:
-    api = FakeApi(duplicate_adds={8})
+    pages = {n: [{"id": 600 + n, "content_type": "Issue", "content": {"number": 100 + n}}] for n in range(1, 12)}
+    api = FakeApi(duplicate_adds={8}, listed_pages=pages)
     code, _, err = run(tmp_path, api, [row(8)])
-    list_reads = [call for call in api.calls if call[0] == "GET" and "items?per_page=100&page=" in call[1]]
+    list_reads = [call for call in api.calls if call[0] == "GET" and "items?per_page=30" in call[1]]
     assert code == 2 and "ChiefGyk3D/widgets#8" in err and "10 pages" in err
     assert len(list_reads) == 10
+
+
+def test_duplicate_recovery_full_page_without_pagination_header_stops_clearly(tmp_path: Path) -> None:
+    page = [{"id": 600 + n, "content_type": "Issue", "content": {"number": 100 + n}} for n in range(30)]
+    api = FakeApi(duplicate_adds={8}, listed_pages={1: page})
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "pagination header unavailable" in err
+
+
+def test_duplicate_recovery_short_last_page_needs_no_pagination_header(tmp_path: Path) -> None:
+    page = [{"id": 601, "content_type": "Issue", "content": {"number": 101}}]
+    api = FakeApi(duplicate_adds={8}, listed_pages={1: page})
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "not found within 10 pages" in err
+    assert "pagination header unavailable" not in err
+
+
+def test_find_item_q_lookup_handles_search_syntax_in_title(tmp_path: Path) -> None:
+    api = FakeApi({8: 108}, titles={8: "Fix: lookup (again)"})
+    code, _, err = run(tmp_path, api, [row(8)], mode="plan")
+    assert code == 0, err
+    q_reads = [path for method, path, _ in api.calls if method == "GET" and "items?q=" in path]
+    assert len(q_reads) == 1 and "repo%3AChiefGyk3D%2Fwidgets%208" in q_reads[0]
+
+
+def test_find_item_q_lookup_skips_false_match_before_true_match(tmp_path: Path) -> None:
+    repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+    api = FakeApi(
+        {8: 108},
+        search_results={
+            8: [
+                {
+                    "id": 107,
+                    "content_type": "Issue",
+                    "content": {"number": 8, "repository_url": "https://api.github.com/repos/elsewhere/widgets"},
+                },
+                {"id": 108, "content_type": "Issue", "content": {"number": 8, "repository_url": repo}},
+            ]
+        },
+    )
+    code, _, err = run(tmp_path, api, [row(8)], mode="plan")
+    assert code == 0, err
+    assert bm.load(bm.map_path({"HOME": str(tmp_path)})).items["ChiefGyk3D/widgets#8"] == 108
+
+
+def test_duplicate_recovery_repeated_cursor_stops_clearly(tmp_path: Path) -> None:
+    pages = {
+        1: [{"id": 601, "content_type": "Issue", "content": {"number": 101}}],
+        2: [{"id": 602, "content_type": "Issue", "content": {"number": 102}}],
+    }
+    api = FakeApi(duplicate_adds={8}, listed_pages=pages, repeat_cursor=True)
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "repeated cursor" in err
+
+
+def test_item_list_reads_stay_under_the_fake_response_cap(tmp_path: Path) -> None:
+    api = FakeApi({8: 108})
+    code, _, err = run(tmp_path, api, [row(8)], mode="plan")
+    assert code == 0, err
+    listing = next(path for method, path, _ in api.calls if method == "GET" and "items?q=" in path)
+    assert "per_page=30" in listing and "fields=" in listing
 
 
 def test_other_422_add_error_stops_without_listing_the_board(tmp_path: Path) -> None:
