@@ -33,17 +33,25 @@ only when the card's field is empty. A value written in the table always wins.
 
 ## What it sends
 
-REST only, through the shared budget (`ghw`, see [ratebudget](ratebudget.md)). No GraphQL, no board listing.
+REST only, through the shared budget (`ghw`, see [ratebudget](ratebudget.md)). No GraphQL. The normal path does not
+list the board.
 
 1. One read of the project's field list, for the numeric field ids and option ids (`board.yaml` holds names, not ids).
-2. Per card: the item id from the persisted map (`boardmap.json`), else one issue read and one lookup by title. A card
-   that is not on the board is added with one `POST users/<owner>/projectsV2/<n>/items` (`plan` says `WOULD ADD`).
+2. Per card: the item id from the persisted map (`boardmap.json`), else one issue read and one lookup by title. Only
+   when the card is not on the board, one more `repos/<owner>/<repo>/issues/<number>` read classifies it by the
+   presence of `pull_request`; it is then added as type `Issue` or `PullRequest` with one
+   `POST users/<owner>/projectsV2/<n>/items`. `plan` performs the classification read, says
+   `WOULD ADD (issue)` or `WOULD ADD (pull request)`, and sends no write.
+   If and only if that add returns status 422 with `Content already exists in this project`, apply reads at most ten
+   100-item REST pages and matches the existing item by content type, repository and number. It remembers the found
+   item id in `boardmap.json` and continues with the field update; a failed, malformed or exhausted recovery stops.
 3. One read of the card with a comma-separated `fields=` list, then one `PATCH` carrying only the fields that differ.
 4. A second read of the same shape. Every written value must match, or the run stops with an error.
 
-The first failure stops the run (exit non-zero). A lost reply is an unknown outcome and is never replayed. A second
-run finds nothing to change. `--max-writes N` stops cleanly after N writes or adds (exit 0); re-run to continue.
-Output lists card references, field names and table values; no response body and no token is printed.
+The first failure stops the run (exit non-zero), including a failed or malformed type read and every add error other
+than that exact duplicate 422. A lost reply is an unknown outcome and is never replayed. A second run finds nothing to
+change. `--max-writes N` stops cleanly after N writes or adds (exit 0); re-run to continue. Output lists card
+references, item types, field names and table values; no response body and no token is printed.
 
 The add body (`type`, `owner`, `repo`, `number`) is one of the two shapes in GitHub's published REST description of
 `POST /users/{username}/projectsV2/{project_number}/items` (fetched 2026-11-27; the other is `type` and `id`). Not
