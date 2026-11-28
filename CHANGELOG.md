@@ -5,6 +5,11 @@
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.
+- Fix (#656, epic #652): `safo-cards` classifies a missing board item with one bounded issue-endpoint read and adds
+  pull requests as `PullRequest` instead of always posting `Issue`; plan and apply output name the type, and cards
+  already on the board pay no classification-read cost. An exact duplicate-item 422 now triggers a bounded REST scan
+  that matches type, repository and number, remembers the existing item id and continues; normal runs never list the
+  board, and the title lookup now asks for 100 results instead of 50. Docs: `docs/cards.md`. Tests: `tests/test_cards.py`.
 - Fix (#614): the `safo-activity --watch` and `--events` monitors could hang forever on SIGINT/SIGTERM (about 1 in 100 loaded runs; failed once in CI on Python 3.13). The handler called `threading.Event.set`, which takes the lock `Event.wait` holds for an instant, so a signal landing there deadlocked the main thread on its own lock. They now use `StopFlag`, a lock-free flag that wakes the wait through a pipe byte. Tests: `tests/test_activity.py`.
 - Documents the preferred file-based handoff for bodies and briefs that mention protected words when the literal
   body/title allowlist does not cover them or they need shell syntax (#486); the guard is not relaxed, and the
