@@ -1325,6 +1325,7 @@ def main(
     gh: str | None = None,
     stdin: str | None = None,
     launch: Launcher | None = None,
+    response_headers: dict[str, str] | None = None,
 ) -> int:
     if not argv:
         err.write("usage: ghw <gh arguments>   (gh, with the shared API budget applied; caller: $SAFO_CALLER)\n")
@@ -1362,11 +1363,11 @@ def main(
                 if again is not None and again.action == "refuse":
                     err.write(f"ghw: {again.message}\n")
                     return EXIT_THROTTLED
-    inject = ledger is not None and _injectable(argv)
+    inject = (ledger is not None or response_headers is not None) and _injectable(argv)
     if inject:
         command = [exe, "api", "--include", *argv[1:]]
     conditional: _Conditional | None = None
-    target = cache_target(argv) if inject and not what.write and not what.free else None
+    target = cache_target(argv) if inject and response_headers is None and not what.write and not what.free else None
     if ledger is not None and target is not None:
         found: tuple[str, str] | None = None
         try:
@@ -1421,7 +1422,7 @@ def main(
                 _record(ledger, env, what, 0, [], None, err)
                 return EXIT_UNKNOWN_OUTCOME
             guard.raising = False  # the call is over; a later signal is noted and honoured below
-            return _finish(done, inject, what, ledger, env, clock, out, err, guard, conditional)
+            return _finish(done, inject, what, ledger, env, clock, out, err, guard, conditional, response_headers)
         finally:
             _ACTIVE = None
 
@@ -1437,6 +1438,7 @@ def _finish(
     err: TextIO,
     guard: _SignalGuard,
     conditional: _Conditional | None = None,
+    response_headers: dict[str, str] | None = None,
 ) -> int:
     stdout = done.stdout or ""
     try:
@@ -1451,6 +1453,8 @@ def _finish(
             return 128 + guard.pending
         return done.returncode
     kept = conditional.body if conditional is not None else None
+    if response_headers is not None:
+        response_headers.update(headers)
     hit = kept is not None and status == 304
     code = done.returncode
     if hit and kept is not None:
