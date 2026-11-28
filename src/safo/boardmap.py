@@ -85,6 +85,7 @@ class Reply:
     ok: bool
     body: bytes
     error: str = ""
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 Transport = Callable[[str, str, str | None], Reply]
@@ -459,12 +460,24 @@ def gh_transport(
             ["api"] + (["-X", method] if method != "GET" else []) + [path] + ([] if body is None else ["--input", "-"])
         )
         out, err = io.StringIO(), io.StringIO()
-        code = ratebudget.main(argv, env=env, out=out, err=err, run=run, sleep=sleep, clock=clock, gh=gh, stdin=body)
+        headers: dict[str, str] = {}
+        code = ratebudget.main(
+            argv,
+            env=env,
+            out=out,
+            err=err,
+            run=run,
+            sleep=sleep,
+            clock=clock,
+            gh=gh,
+            stdin=body,
+            response_headers=headers,
+        )
         if code == ratebudget.EXIT_THROTTLED:
             raise RateLimitedError(err.getvalue().strip() or "rate limited")
         if ratebudget.is_unknown_outcome_exit(code, err.getvalue()):  # a timeout, or the wrapper's own signal report
             raise TimeoutError(err.getvalue().strip() or "outcome unknown")
         text = (out.getvalue() + err.getvalue())[:300]
-        return Reply(code == 0, out.getvalue().encode(), "" if code == 0 else f"exit {code}: {text}")
+        return Reply(code == 0, out.getvalue().encode(), "" if code == 0 else f"exit {code}: {text}", headers)
 
     return send
