@@ -74,8 +74,14 @@ def test_the_pull_requests_read_guard_collects_the_ci_callers_and_bites() -> Non
     assert {n for n, j in doc["jobs"].items() if "python-ci.yml@" in str(j.get("uses", ""))} == {"ci"}
     assert {n for n, j in doc["jobs"].items() if "bash-ci.yml@" in str(j.get("uses", ""))} == {"shell"}
     assert jobs_missing_pull_requests_read(doc) == []
-    negative = {"jobs": {"ci": {"uses": "ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@x",
-                                "permissions": {"contents": "read"}}}}
+    negative = {
+        "jobs": {
+            "ci": {
+                "uses": "ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@x",
+                "permissions": {"contents": "read"},
+            }
+        }
+    }
     assert jobs_missing_pull_requests_read(negative) == ["ci"]
 
 
