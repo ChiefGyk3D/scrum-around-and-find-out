@@ -28,7 +28,7 @@ MODEL_PATHS = (
     ModelPath(
         "draft-github",
         "safo.localdraft",
-        "_draft -> call_local",
+        "_draft",
         "safo-draft issue, pr, or comment",
         "operator request and facts file or standard input",
         "local llm-local model selected by argument or fixed draft default",
@@ -42,7 +42,7 @@ MODEL_PATHS = (
     ModelPath(
         "draft-digest",
         "safo.localdraft",
-        "_digest -> call_local",
+        "_digest",
         "safo-draft digest",
         "CI log or board drift text read from a file or standard input",
         "fixed local digest model through llm-local",
@@ -70,7 +70,7 @@ MODEL_PATHS = (
     ModelPath(
         "truncation-canary",
         "safo.evalcanary",
-        "_probe",
+        "_default_probe_runner.call",
         "safo-eval-canary",
         "synthetic canary prompt generated in code",
         "explicit local model through llm-local",
@@ -120,7 +120,7 @@ MODEL_PATHS = (
     ModelPath(
         "gemini-free",
         "safo.gemini",
-        "ask -> _post",
+        "_post",
         "safo gemini ask",
         "operator prompt explicitly declared public",
         "allow-listed free remote model selected by argument",
@@ -132,7 +132,7 @@ MODEL_PATHS = (
     ModelPath(
         "gemini-broker",
         "safo.broker.pipeline",
-        "Pipeline.call -> transport.send",
+        "Pipeline.call",
         "approved broker client request",
         "signed public prompt supplied by the broker client",
         "allow-listed paid remote model bound into the approval",
@@ -157,7 +157,7 @@ MODEL_PATHS = (
         ModelPath(
             f"codex-{kind}",
             "safo.codexrun",
-            "execute -> run_codex",
+            "execute",
             f"safo-codex-run --class {kind}",
             "owner-only prompt file that may quote third-party code, issues, logs, or model output",
             "fixed remote Codex model and tier for the class",
@@ -200,3 +200,33 @@ MODEL_PATHS = (
         )
     ),
 )
+
+
+def _cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\n", " ")
+
+
+def render_model_paths_table(paths: tuple[ModelPath, ...] = MODEL_PATHS) -> str:
+    """Render the committed Markdown inventory from the code-built registry."""
+    lines = [
+        "| ID | Module and function | Trigger | Untrusted input | Model | Output use | Privileges | Network | Guard "
+        "| State |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for path in paths:
+        state = path.status if path.status == "CLOSED" else f"OPEN: {path.open_reason}"
+        function = path.function.replace(".", "&#46;")
+        cells = (
+            path.id,
+            f"`src/{path.module.replace('.', '/')}.py: {function}`",
+            path.trigger,
+            path.untrusted_inputs,
+            path.model,
+            path.output_use,
+            "; ".join(path.privileges),
+            path.network,
+            path.guard,
+            state,
+        )
+        lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
+    return "\n".join(lines) + "\n"
