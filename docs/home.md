@@ -20,7 +20,9 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [No hidden work](no-hidden-work.md): the hard rule: an issue and a board card before any work starts, and how it is enforced.
 - [Threat model before build](threat-model.md): an AI-facing issue names its threat model, or says why none applies, and how the file itself is checked.
 - [SAFO threat model](safo-threat-model.md): the threat model of SAFO as a whole: assets, actors, trust boundaries, 25 ranked risks, a mitigation and a verification for each, and what SAFO does not guarantee.
+- [Untrusted model paths](untrusted-model-paths.md): every path that sends text to a model, with its inputs, outputs, privileges, guards and open gaps.
 - [Gemini](gemini.md): the free-only provider for public material, and the approval gate on every paid call.
+- [Decode-to-execution guard flow design](decode-guard-flow.md): the proposed flow-based replacement for the decode-and-sink heuristic, with architecture choices, measurement gates, adversarial tests, and a staged rollout.
 - [Gemini keys](gemini-keys.md): enrolling, rotating, backing up and revoking the security keys that sign paid approvals.
 - [Gemini enrollment](gemini-enrollment.md): the maintainer runbook: enroll hardware keys, test a second device, make a release key, build the root-owned signer lines, rotate and revoke; plus a read-only preflight.
 - [Gemini passkeys](gemini-passkeys.md): the opt-in passkey tier: real ES256 and EdDSA verification (optional `safo[passkeys]` extra); enrollment and approval wiring not built.

@@ -42,6 +42,7 @@ Checked 2026-10-26 against `main` at cf53799.
 | `gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer's own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md)) | Built for #200 (issues #195 and #196). Tested against a fake server only: no real API call, key or spend has been made, and the maintainer's real free-tier limits are not yet in a config |
 | No hidden work (the guard needs an open `issue:` in every brief; `audit` finds pull requests with no linked issue and cards missing Kind, Epic, Effort or Area; `reconcile` and `sync` list what needs a human; see [`docs/no-hidden-work.md`](docs/no-hidden-work.md)). The pull request check that fails a pull request with no `Refs #n` is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#60, issue #54); unreleased, after v0.1.2 |
 | Threat model before build (`audit` and `reconcile` find issues labeled `ai-surface` with no usable `threat-model:` line; a `threat-model` routing shape; see [`docs/threat-model.md`](docs/threat-model.md)). The check that the Threat Dragon file is well formed and moves with the AI surface is a reusable workflow in git-your-ship-together and is not built here | Built and merged on `main` (#71, issue #70); unreleased, after v0.1.2 |
+| [Untrusted model paths](docs/untrusted-model-paths.md): the model-call inventory, including each input, output, privilege, guard and open gap | Built for #658; in review on a pull request, not yet on `main` |
 | `protection` (the read-only branch-protection read-back, spec 8.5 R2(a); GET only, exit 2 when it cannot tell) | Built for #139. Not yet checked against a fully protected live repository: the field names were compared only with this repository's own (partly protected) `main`, see the pull request |
 | `doctor` and [Prerequisites](docs/prerequisites.md) (verified minimum versions for the external tools, the plugins and packs SAFO relies on, the accounts and secret names; `safo doctor` is the read-only presence check, issue #197) | Built for #197; not yet merged |
 | The playbook pages in `docs/` and this README | Merged on `main` and released in v0.1.0 |
@@ -209,6 +210,7 @@ replaced are gone.
 - [Branch-protection-baseline](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Branch-protection-baseline): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning and the owner-run rollout plan
 - [safo-file](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/File): the idea gate and the cross-project line for filing work
 - [Gemini](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini)
+- [Decode-to-execution guard flow design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Decode-guard-flow): the proposed flow-based replacement for the decode-and-sink heuristic
 - [Gemini keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-keys)
 - [Gemini enrollment](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-enrollment)
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)
@@ -220,6 +222,7 @@ replaced are gone.
 - [Brief scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Brief-scan): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.
 - [Threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threat-model)
 - [Safo-threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Safo-threat-model)
+- [Untrusted-model-paths](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-model-paths)
 - [Profiles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Profiles)
 - [Review-loop](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-loop)
 - [Personas](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Personas)
