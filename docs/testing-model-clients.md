@@ -26,4 +26,4 @@ until their named consumer work lands; do not add skips or expected failures in 
 The transport cases are `SlowReply`, `ConnectionReset`, `HttpError`, `RawReply`, and `BusyReply`. Always use the server
 as a context manager. Its close path shuts down the HTTP server, closes its socket, and joins its serving thread.
 It also signals delayed replies, closes active client sockets, and joins every request-handler thread before returning;
-a test may intentionally leave a `SlowReply.release` event unset.
+a test may intentionally leave the release event of a slow reply unset.
