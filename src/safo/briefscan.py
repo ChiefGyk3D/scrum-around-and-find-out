@@ -46,6 +46,10 @@ _ASSIGN = re.compile(
 Finding = tuple[str, str]  # (type, hash tag or "-")
 
 
+class Unredactable(ValueError):
+    """The detector found sensitive text whose exact span is not safe to infer."""
+
+
 def _tag(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:6]
 
@@ -128,6 +132,26 @@ def scan_text(
         if "deny-list " + r.rsplit(" ", 1)[1] not in seen
     ]
     return rows, allowed
+
+
+def redact_text(text: str, placeholder: str = "[REDACTED]") -> str:
+    """Replace credential detector hits, then prove no detector still fires.
+
+    Private-data and configured deny-list detectors intentionally expose only a class, not the sensitive span. A caller
+    that needs stored text must therefore omit the whole text when one remains after exact credential replacement.
+    """
+    spans: list[tuple[int, int]] = []
+    for shape in SECRET_SHAPES + _BEARER + (_JWT,):
+        spans.extend((match.start(), match.end()) for match in shape.finditer(text))
+    spans.extend((match.start(1), match.end(1)) for match in _ASSIGN.finditer(text) if _is_value(match.group(1)))
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + placeholder + text[end:]
+    # The capture path never reads environment-backed allow or deny values. Public placeholders are the only allowed
+    # private forms; anything else is omitted by its caller rather than partially redacted.
+    rows, _ = scan_text(text, {"N0CALL", "N0TST", "FN31PR"}, (), markers=False)
+    if rows:
+        raise Unredactable("sensitive detector hit remains")
+    return text
 
 
 def _safe(label: str) -> str:

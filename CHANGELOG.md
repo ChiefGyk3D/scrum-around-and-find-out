@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Guard capture, stage 0 (#673): an explicit, default-off `guard_capture` setting records redacted Bash commands and
+  their already-decided verdicts in bounded owner-only local JSONL files. Secret-scan failure or an unredactable or
+  oversized command stores no text; capture failures and timeouts cannot change the guard answer. Oldest-first size
+  rotation, write-time retention, `safo hooks capture-status` (counts only) and `capture-wipe` are included. No guard
+  rule or allow/deny answer changed. Docs: `docs/guard-capture.md`. Tests: `tests/test_guardcapture.py`.
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.
