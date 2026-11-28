@@ -16,6 +16,7 @@ import pytest
 
 from safo import boardmap as bm
 from safo import cards
+from safo.errors import ApiError
 
 PROJECT = "users/ChiefGyk3D/projectsV2/3"
 BOARD = """\
@@ -56,7 +57,7 @@ class FakeApi:
         lose_patch: bool = False,
         drop_patch: bool = False,
         pull_requests: set[int] | None = None,
-        fail_type_read: bool = False,
+        fail_issue_read_at: int | None = None,
         duplicate_adds: set[int] | None = None,
         add_error: str | None = None,
         listed_pages: dict[int, list[dict[str, Any]]] | None = None,
@@ -69,7 +70,7 @@ class FakeApi:
             self.numbers[number] = item_id
         self.lose_patch, self.drop_patch = lose_patch, drop_patch
         self.pull_requests = pull_requests or set()
-        self.fail_type_read = fail_type_read
+        self.fail_issue_read_at = fail_issue_read_at
         self.issue_reads: dict[int, int] = {}
         self.duplicate_adds = duplicate_adds or set()
         self.add_error = add_error
@@ -85,7 +86,7 @@ class FakeApi:
         if method == "GET" and "/issues/" in path:
             number = int(path.rsplit("/", 1)[1])
             self.issue_reads[number] = self.issue_reads.get(number, 0) + 1
-            if self.fail_type_read and self.issue_reads[number] == 2:
+            if self.issue_reads[number] == self.fail_issue_read_at:
                 return bm.Reply(False, b"", "exit 1: status 503")
             answer: dict[str, Any] = {"title": f"issue {number}"}
             if number in self.pull_requests:
@@ -186,6 +187,7 @@ def test_a_card_not_on_the_board_is_added_with_one_post_then_set(tmp_path: Path)
     assert len(posts) == 1 and posts[0][1] == f"{PROJECT}/items"
     assert json.loads(posts[0][2] or "")["number"] == 8
     assert "ADDED (issue)" in out and api.stored(api.numbers[8], "Effort")["name"]["raw"] == "M"
+    assert api.issue_reads == {8: 1}
 
 
 def test_a_pull_request_is_added_as_a_pull_request(tmp_path: Path) -> None:
@@ -197,24 +199,66 @@ def test_a_pull_request_is_added_as_a_pull_request(tmp_path: Path) -> None:
     assert "ADDED (pull request)" in out
 
 
-def test_duplicate_add_finds_page_two_sets_fields_and_persists_item_id(tmp_path: Path) -> None:
+def test_duplicate_add_matches_top_level_content_type_and_persists_item_id(tmp_path: Path) -> None:
     repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
     api = FakeApi(
         pull_requests={8},
         duplicate_adds={8},
         listed_pages={
-            1: [{"id": 700, "content": {"type": "Issue", "number": 8, "repository_url": repo}}],
-            2: [{"id": 701, "content": {"type": "PullRequest", "number": 8, "repository_url": repo}}],
+            1: [{"id": 700, "content_type": "Issue", "content": {"number": 8, "repository_url": repo}}],
+            2: [{"id": 701, "content_type": "PullRequest", "content": {"number": 8, "repository_url": repo}}],
         },
     )
     api.items[701] = {}
     code, out, err = run(tmp_path, api, [row(8)])
     assert code == 0, err
-    assert "ADDED (pull request)" in out and api.stored(701, "Effort")["name"]["raw"] == "M"
+    assert "RECOVERED (pull request)" in out and api.stored(701, "Effort")["name"]["raw"] == "M"
     list_reads = [call[1] for call in api.calls if call[0] == "GET" and "items?per_page=100&page=" in call[1]]
     assert list_reads == [f"{PROJECT}/items?per_page=100&page=1", f"{PROJECT}/items?per_page=100&page=2"]
     saved = bm.load(bm.map_path({"HOME": str(tmp_path)}))
     assert saved.items["ChiefGyk3D/widgets#8"] == 701
+
+
+def test_duplicate_pull_request_matches_content_url_without_repository_url(tmp_path: Path) -> None:
+    api = FakeApi(
+        pull_requests={8},
+        duplicate_adds={8},
+        listed_pages={
+            1: [
+                {
+                    "id": 701,
+                    "content_type": "PullRequest",
+                    "content": {"number": 8, "url": "https://api.github.com/repos/ChiefGyk3D/widgets/pulls/8"},
+                }
+            ]
+        },
+    )
+    api.items[701] = {}
+    code, out, err = run(tmp_path, api, [row(8)])
+    assert code == 0, err
+    assert "RECOVERED (pull request)" in out
+    assert api.stored(701, "Kind")["name"]["raw"] == "Story"
+
+
+def test_recovered_card_reads_values_and_preserves_nonempty_defaults(tmp_path: Path) -> None:
+    repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+    api = FakeApi(
+        duplicate_adds={8},
+        listed_pages={1: [{"id": 701, "content_type": "Issue", "content": {"number": 8, "repository_url": repo}}]},
+    )
+    api.items[701] = {
+        11: "aaaaaaa1",  # Kind Story
+        12: "bbbbbbb2",  # Effort M
+        13: "ccccccc2",  # Area Docs: a nonempty default must be preserved
+        14: "ddddddd1",  # Priority P1 soon: a nonempty default must be preserved
+        15: "Epic 518",
+    }
+    code, out, err = run(tmp_path, api, [row(8)])
+    assert code == 0, err
+    assert "RECOVERED (issue)" in out and "nothing to change" in out and "0 added" in out
+    assert api.stored(701, "Area")["name"]["raw"] == "Docs"
+    assert api.stored(701, "Priority")["name"]["raw"] == "P1 soon"
+    assert not any(call[0] == "PATCH" for call in api.calls)
 
 
 def test_duplicate_add_not_found_within_ten_pages_stops_with_card_named(tmp_path: Path) -> None:
@@ -240,10 +284,17 @@ def test_successful_add_does_not_list_the_board(tmp_path: Path) -> None:
 
 
 def test_a_failed_type_read_stops_before_the_add(tmp_path: Path) -> None:
-    api = FakeApi(fail_type_read=True)
+    api = FakeApi(fail_issue_read_at=1)
     code, _, err = run(tmp_path, api, [row(8)])
-    assert code == 2 and "read failed" in err
+    assert code == 2 and "ChiefGyk3D/widgets#8" in err and "read failed" in err
     assert api.writes() == []
+
+
+def test_item_type_reads_a_card_not_already_read_by_find_item() -> None:
+    api = FakeApi(fail_issue_read_at=1)
+    with pytest.raises(ApiError, match=r"ChiefGyk3D/widgets#8: the item type: the read failed"):
+        cards.item_type(api, "ChiefGyk3D/widgets#8")
+    assert api.issue_reads == {8: 1}
 
 
 def test_plan_reads_but_never_writes(tmp_path: Path) -> None:
