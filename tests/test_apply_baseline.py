@@ -210,7 +210,7 @@ def test_apply_with_allow_list_fetch_failure_exits_nonzero_and_skips_allowed_act
     """A failing allow-list fetch under --apply exits non-zero and no 'allowed_actions=selected' call is logged."""
     fail_cmd = (
         "api repos/ChiefGyk3D/git-your-ship-together/contents/baseline/"
-        "selected-actions.json?ref=9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f --jq .content"
+        "selected-actions.json?ref=534b437ccbdee84396ac9b6be6cdceeb3f57aaa5 --jq .content"
     )
     done, calls, _ = run(tmp_path, "--apply", fail_on_cmd=fail_cmd)
     assert done.returncode != 0, "should exit non-zero when allow-list fetch fails"

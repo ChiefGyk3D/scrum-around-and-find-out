@@ -20,10 +20,11 @@ concurrency:
 
 jobs:
   ci:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@534b437ccbdee84396ac9b6be6cdceeb3f57aaa5 # v1.40.0
     permissions:
       contents: read
       id-token: write   # Doppler OIDC, when an identity is configured; python-ci keeps it off the test job
+      pull-requests: read   # python-ci's classify job reads the changed-file list (docs-only skip); read-only
     secrets:
       DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}   # optional Service Token fallback; unset means OIDC only
     with:
@@ -50,9 +51,10 @@ jobs:
       egress-policy: block
 
   shell:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@534b437ccbdee84396ac9b6be6cdceeb3f57aaa5 # v1.40.0
     permissions:
       contents: read
+      pull-requests: read   # bash-ci's classify job reads the changed-file list (docs-only skip); read-only
     with:
       workflow-lint: false   # python-ci already lints the workflow files
       egress-policy: block
