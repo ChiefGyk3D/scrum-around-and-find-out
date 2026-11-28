@@ -26,6 +26,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -245,6 +246,13 @@ def format_line(d: Decision) -> str:
     return line if d.reason == "ok" else f"{line} reason={d.reason}"
 
 
+def _json_safe_text(error: BaseException) -> str:
+    """The error text with every `::` broken up: `output.line` rewrites `::` to a backslash-x3a, which is not a JSON
+    escape, so the JSON error line would not parse. A colon followed by a colon gets a space after it; `:::` becomes
+    `: : :`, so no pair survives. json.dumps already escapes the newlines and control characters."""
+    return re.sub(r":(?=:)", ": ", str(error))
+
+
 def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     parser = argparse.ArgumentParser(prog="safo-pace", description="Print the weekly pace routing mode on one line.")
     parser.add_argument("--json", action="store_true", help="print the decision as one JSON object")
@@ -269,7 +277,7 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         raise
     except Exception as error:  # a broken reader must never block its caller: report unknown, exit 0
         message = (
-            json.dumps({"error": str(error)})
+            json.dumps({"error": _json_safe_text(error)})
             if json_output
             else ("mode=unknown pace=- used=- elapsed=- age=- reason=error")
         )

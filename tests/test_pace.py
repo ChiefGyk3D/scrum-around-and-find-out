@@ -452,6 +452,21 @@ def test_cli_internal_error_is_json_when_requested(
     assert json.loads(capsys.readouterr().out) == {"error": "x"}
 
 
+def test_cli_internal_error_with_double_colon_and_newline_is_still_one_json_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_: object) -> None:
+        raise RuntimeError("bad path C::tools::x\nnested ::error:: and more ::::")
+
+    monkeypatch.setattr(pace, "read_json", boom)
+    assert pace.run(["--cache", str(tmp_path / "none"), "--json", "--no-state"], now=1.0) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and out.endswith("\n")
+    payload = json.loads(out)
+    assert "error" in payload
+    assert "::" not in payload["error"]
+
+
 def test_runtime_is_under_100_ms(tmp_path: Path) -> None:
     f = tmp_path / "c.json"
     write_cache(f, 32, at(43.2))
