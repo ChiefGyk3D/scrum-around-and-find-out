@@ -461,6 +461,39 @@ def test_an_inline_interpreter_that_decodes_and_executes_is_denied() -> None:
     assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
 
 
+def test_posix_quote_concatenation_cannot_hide_inline_decoding() -> None:
+    command = "python3 -c 'import base''64;exec(base''64.b64de''code(\"dHJ1ZQo=\"))'"
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
+def test_a_dynamic_printf_percent_b_argument_is_a_decoder_beside_a_sink() -> None:
+    command = 'printf %b "$text" | sh'
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "${x:-$(echo base)}64 -d | sh",
+        'base64 -d f | sh "',
+        '${x:-base}64 -d | sh "',
+        "bas\\\ne64 -d | sh '",
+    ],
+)
+def test_unreadable_decoder_and_sink_lookalikes_fail_closed(command: str) -> None:
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
+@pytest.mark.parametrize("wrapper", ["time", "env", "nice", "command"])
+def test_any_dynamic_wrapper_word_beside_a_sink_is_denied(wrapper: str) -> None:
+    command = f"{wrapper} $program sh"
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
+def test_two_dynamic_commands_separated_by_a_pipe_are_denied() -> None:
+    assert geminibrief.shell_command_class("$decoder | $sink") == geminibrief.SHELL_DECODED
+
+
 def test_a_plain_inline_interpreter_is_allowed() -> None:
     assert geminibrief.shell_command_class("python3 -c 'print(1)'") is None
 
