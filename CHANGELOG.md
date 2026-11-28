@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Model output validation (#659, epic #657): one stdlib-only fail-closed boundary enforces byte and depth caps, strict
+  JSON with one optional outer fence, duplicate-key and nonfinite-number rejection, closed schemas and labels, bounded
+  plain text, and text-free rejection counters. The evaluation envelope and status headline use it; draft wiring stays
+  with S4. Docs: `docs/model-output-validation.md`. Tests: `tests/test_modelout.py`, `tests/test_localeval.py`,
+  `tests/test_status_headline.py`.
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.

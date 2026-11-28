@@ -63,9 +63,7 @@ MODEL_PATHS = (
         "strict envelope is parsed and aggregate measurements are written locally",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "fixed argv, closed stdin, timeout, size caps, and result schema checks",
-        "OPEN",
-        "S5 owns strict llm-local --json envelope parsing",
+        "fixed argv, closed stdin, timeout, and the shared size, depth, duplicate-key and closed-schema validator",
     ),
     ModelPath(
         "truncation-canary",
@@ -101,9 +99,7 @@ MODEL_PATHS = (
         "closed-list sentence appended to code-rendered status prose",
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
-        "counts-only prompt and full-response closed-list validation",
-        "OPEN",
-        "S5 owns the headline closed-list path and its proof",
+        "counts-only prompt and the shared exact closed-label validator over the full response",
     ),
     ModelPath(
         "ollama-generate-transport",

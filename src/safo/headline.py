@@ -18,9 +18,10 @@ from collections.abc import Mapping
 from safo.context import LocalContext
 from safo.errors import SafoError
 from safo.localfiles import load_agents_for
+from safo.modelout import ModelOutputRejected, closed_label
 from safo.ollama import generate, probe
 from safo.routing import probes_by_id, resolve_endpoint
-from safo.statusgroups import Groups, headline_acceptable
+from safo.statusgroups import PROSE_CLAUSES, Groups
 
 SHAPE = "status-headline"
 TIMEOUT_SECONDS = 30.0
@@ -62,6 +63,7 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         )
     except (SafoError, OSError, TimeoutError, UnicodeError, ValueError):
         return None
-    # Validate the entire response. Embedded CR/LF, quoting and Markdown are not removed.
-    text = answer.response.strip(" ")
-    return text if headline_acceptable(text, groups) else None
+    try:
+        return closed_label(answer.response, PROSE_CLAUSES)
+    except ModelOutputRejected:
+        return None
