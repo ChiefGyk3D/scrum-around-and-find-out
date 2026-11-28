@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import glob
 import json
 import os
 import re
 import secrets
+import select
 import signal
 import stat
 import sys
@@ -1590,6 +1592,61 @@ def mode_json(env: Mapping[str, str], out: TextIO, now: float) -> int:
     return 0
 
 
+class StopFlag:
+    """A stop request a signal handler can set without taking any lock.
+
+    `threading.Event.set` takes the event's condition lock, which `Event.wait` holds for an instant; a signal that
+    lands on the main thread inside that instant runs the handler there and the handler waits for a lock its own
+    thread holds, forever (#614). This flag only writes one byte to a pipe, which is safe in a handler."""
+
+    def __init__(self) -> None:
+        self._read, self._write = os.pipe()
+        os.set_blocking(self._read, False)
+        os.set_blocking(self._write, False)
+        self._set = False
+        self._close_guard = threading.Lock()
+
+    def set(self, *_: object) -> None:
+        self._set = True
+        fd = self._write
+        if fd < 0:
+            return
+        try:
+            os.write(fd, b"x")
+        except BlockingIOError:
+            pass  # a full pipe already holds a wake-up
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def wait(self, timeout: float) -> bool:
+        """Sleep up to `timeout` seconds; True as soon as the flag is set."""
+        fd = self._read
+        if not self._set and fd >= 0:
+            try:
+                select.select([fd], [], [], timeout)  # a handler's byte ends the sleep at once
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+        return self._set
+
+    def close(self) -> None:
+        with self._close_guard:
+            descriptors = (self._read, self._write)
+            self._read = self._write = -1
+            for fd in descriptors:
+                if fd < 0:
+                    continue
+                try:
+                    os.close(fd)
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+
+
 def mode_watch(
     env: Mapping[str, str],
     out: TextIO,
@@ -1600,9 +1657,9 @@ def mode_watch(
     clock: Callable[[], float] = time.time,
 ) -> int:
     """Redraw the table until interrupted. `wait` returns True when asked to stop (a signal)."""
-    stop = threading.Event()
+    stop = StopFlag()
     wait = wait or stop.wait
-    previous = [signal.signal(s, lambda *_: stop.set()) for s in (signal.SIGINT, signal.SIGTERM)]
+    previous = [signal.signal(s, stop.set) for s in (signal.SIGINT, signal.SIGTERM)]
     try:
         frames = 0
         while not stop.is_set():  # a signal that landed while the last frame was drawn must not start another
@@ -1620,6 +1677,7 @@ def mode_watch(
     finally:
         for sig, old in zip((signal.SIGINT, signal.SIGTERM), previous, strict=True):
             signal.signal(sig, old)
+        stop.close()
 
 
 # -- events -----------------------------------------------------------------------------------------------------------
@@ -1731,11 +1789,8 @@ def mode_events(
     """Poll one provider; print a line only on a state change, at most `cap` per `window`, then one dropped-count
     line per window. Ends after `limit` seconds (29 minutes) so the monitor can be re-armed, and on SIGINT/SIGTERM,
     always with exit 0."""
-    stop = threading.Event()
-    wait = wait or stop.wait
-    previous = [signal.signal(s, lambda *_: stop.set()) for s in (signal.SIGINT, signal.SIGTERM)]
-    cfg = load_config(env)
-    state = {"start": clock(), "sent": 0, "dropped": 0}
+    stop: StopFlag | None = None
+    previous: list[tuple[signal.Signals, Any]] = []
 
     def tick() -> None:
         if clock() - state["start"] >= window:
@@ -1756,6 +1811,12 @@ def mode_events(
         out.flush()
 
     try:
+        stop = StopFlag()
+        wait = wait or stop.wait
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous.append((sig, signal.signal(sig, stop.set)))
+        cfg = load_config(env)
+        state = {"start": clock(), "sent": 0, "dropped": 0}
         last = observe(name, env, cfg, time.time())
         out.write(last.startup + "\n")
         out.flush()
@@ -1777,8 +1838,10 @@ def mode_events(
             if max_polls and polls >= max_polls:
                 return 0
     finally:
-        for sig, old in zip((signal.SIGINT, signal.SIGTERM), previous, strict=True):
+        for sig, old in reversed(previous):
             signal.signal(sig, old)
+        if stop is not None:
+            stop.close()
 
 
 # -- entry points -----------------------------------------------------------------------------------------------------
