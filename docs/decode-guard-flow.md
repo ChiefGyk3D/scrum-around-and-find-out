@@ -66,12 +66,16 @@ and a sink in disconnected statements is not a flow.
 
 ### Sources
 
-- Decoder commands recognized by exact, normalized command identity and accepted decode forms. The initial set is the
-  decoder set already covered by the guard tests, not every command that might transform bytes.
-- Escape decoders: accepted `printf` escape forms, accepted `echo` escape forms, and ANSI-C quoted words.
-- Inline interpreter operations that decode a value are sources only when their language form is modeled. Other inline
-  code is unreadable, not pattern-matched as source code.
-- A dynamic value that may select or configure a decoder is not guessed. It creates an unmodeled possible-source edge.
+| Source class | Accepted source forms | Unreadable or dynamic form |
+| --- | --- | --- |
+| Decoder commands | Exact, normalized decoder identity and accepted decode options already covered by guard tests | A dynamic command or option creates an unmodeled possible-source edge |
+| Escape decoders | Accepted `printf` and `echo` escape forms, and ANSI-C quoted words | A dynamic format, escape mode, or value creates an unmodeled possible-source edge |
+| Inline interpreters | `python -c`, `perl -e`, `ruby -e`, `node -e`, and `php -r` when their output flows to a carrier that executes | The program text is always unreadable to this guard; it is not pattern-matched or treated as proved inert |
+
+An inline interpreter in one of the listed forms is therefore a possible decoder source whenever its output can reach
+an execution carrier, even when the guard cannot recognize a decode operation in its program text. If that unreadable
+program text feeds an execution sink, the path is unmodeled and denied as `decode-flow-unmodeled`. For example,
+`python -c '...' | sh` is denied without attempting to interpret the Python program.
 
 Decoder names appearing only in a quoted argument to a proven data command, a comment, or inert prose are not sources.
 
@@ -105,6 +109,10 @@ model is path insensitive for control flow: if any reachable branch has a source
 - Command substitution used as a command word.
 - Direct execution of a literal path that was written from source bytes in the same parsed command.
 - An accepted exec-style carrier when its selected command is one of these sinks.
+- An execution engine that runs code named by an argument or by standard input. `pytest` and `make` are execution
+  engines, not data commands: test-module operands and make targets or input can select code to run. If a decoder source
+  reaches such an engine's arguments or input, deny unless a positive command grammar proves the path inert; an engine
+  without that grammar is an unmodeled carrier and the path is denied.
 
 A shell or interpreter name used only as quoted data is not a sink. A path executed without a same-command file edge is
 outside this rule unless another modeled source reaches it.
@@ -135,9 +143,10 @@ repository's existing real-command and allow-tests is:
 - groups, subshells, `if`, `case`, `for`, `while`, `until`, and function bodies for conservative reachability;
 - the exact wrapper, `xargs`, `find` exec-style, shell/interpreter, `eval`, `source`, decoder, and inert-data command forms
   pinned by tests;
-- ordinary project commands already allowed, including `git`, `gh`, `pytest`, `make`, file viewers, searches, and the
-  documented `safo gemini` wrapper forms. Their quoted arguments remain data unless an explicitly modeled option makes
-  them executable.
+- inert file viewers and searches, plus the documented `safo gemini` wrapper forms, pinned by positive command
+  grammars. `pytest` and `make` are execution sinks or, until modeled, unmodeled carriers; they are not inert data
+  commands. `git` and `gh` are admitted only through allowlists of subcommands and options proved not to invoke hooks,
+  aliases, external commands, extensions, pagers, helpers, or callbacks. Every other `git` or `gh` form is unmodeled.
 
 Everything else is unreadable only when a possible decoder source is present. This is a deliberately smaller language
 than Bash or POSIX shell. Its benefit is a narrow review surface, no new dependency, and explicit flow semantics. Its
@@ -187,20 +196,25 @@ subset is too narrow and a candidate passes the project's inspection and cooldow
 
 ## Measurement plan
 
-Stage 1 changes no rule. Snapshot `$XDG_STATE_HOME/safo/hooks/log.jsonl` and its single `.1` archive locally. This is
-the dispatch log read by `safo hooks status`; the default path is `~/.local/state/safo/hooks`. The 2026-11-28 baseline is
-7,888 dispatches, 592 denies, and 473 warns.
+The existing guard log cannot supply or reconcile a replay corpus. Each `log_record` row contains `ts` (formatted to
+whole seconds), `decision`, `mode`, `model`, `local_reachable`, `local_step`, `na`, `rules`, `health`, and `diagnostic`;
+`check_ms` is present only for a shell check that did not finish. It contains no command text, tool or event kind,
+session ID, or correlation key. The 2026-11-28 aggregate baseline of 7,888 dispatches, 592 denies, and 473 warns remains
+useful only as an operational count, not as replay coverage.
 
-The log intentionally contains verdict metadata and no command or brief text, so it cannot by itself replay commands.
-Treat that as a privacy property, not a gap to bypass. Build the replay corpus locally from the corresponding local
-harness transcript records, then use timestamps and event kinds only to reconcile aggregate coverage against the guard
-log. If the command source cannot be matched without ambiguity, count the row as `not replayable`; do not invent text.
+Stage 0 changes no rule. After explicit owner opt-in, add a small local-only capture that records each shell command's
+text, the guard verdict, and a generated stable record ID together in one owner-only record. Cap the first capture at
+10,000 commands; a window comparable to the baseline is expected to produce no more than that cap, with the observed
+shell-command count reported rather than inferred from the 7,888 mixed dispatch rows. Refuse symlinks and special
+files, cap each record and the corpus, retain it only through changed-answer review, and delete the raw capture and
+working copies after the owner records the decision. Raw command text never enters a public log, issue, commit,
+artifact, or report. Without owner opt-in, Stage 0 does not capture and measurement does not advance.
 
 For each replayable shell command, run three classifiers offline with no network and no command execution:
 
-1. the final PR #646 rule pinned to its closed-branch commit;
-2. the current `main` rule pinned to its commit;
-3. the proposed flow rule pinned to the measurement build.
+1. the final closed-branch rule at commit `6b4e33de7241cb9c35a84d85405b634cd2182f93`;
+2. the current `main` rule at the exact commit checked out for measurement, recorded in the measurement report;
+3. the proposed flow rule at its immutable build ID, recorded in the measurement report.
 
 Report, for each classifier, total, allow, deny, unreadable, timed out, and not replayable. Report pairwise changed-answer
 counts and write a local changed-list containing every changed command, old answer, new answer, and fixed reason class.
@@ -226,7 +240,9 @@ subset only when both shells agree or the grammar explicitly limits it to one na
 
 Keep one revert-proved fixture per reading-difference class listed above. Revert the responsible fix or model rule and
 show that its fixture fails, then restore it and show that it passes. Also keep the existing allow-tests as one named
-gate and add disconnected source-and-sink cases that must remain allowed.
+gate and add disconnected source-and-sink cases that must remain allowed. Add fixtures for `python -c`, `perl -e`,
+`ruby -e`, `node -e`, and `php -r`: output flowing to an execution carrier must be an unmodeled denial even when the
+program text's decode operation is outside the guard's language, while a disconnected sink remains allowed.
 
 ### Fuzz budget
 
@@ -250,27 +266,27 @@ flow model and each real shell disagree before expanding the sink or decoder lis
 
 | Stage | Size | Work | Exit gate | Rollback |
 | --- | --- | --- | --- | --- |
-| 1. Measure only | S | Build the private corpus and replay old, main, and a no-enforcement prototype | Counts reconcile; owner reviews every changed answer | Delete corpus working copy; no guard change exists |
-| 2. Parser and graph behind a test-only entry | M | Implement the restricted grammar, graph types, caps, and stable reasons | Existing allow-tests, reading fixtures, and differential fixed seeds pass | Remove the test-only entry and new fixtures |
-| 3. Shadow classification | M | Compute the flow answer beside the current answer, log only aggregate reason counters | Soak meets the owner-approved change budget with no private text logged | Disable the shadow call; current rule remains authoritative |
-| 4. Warn-only comparison | S | Surface a fixed warning for changed flow denials while current enforcement remains authoritative | Owner accepts all new warnings from a bounded soak | Remove the warning path |
-| 5. Enforce | M | Make the flow result authoritative with the old classifier available as a feature rollback for one release | Targeted, differential, privacy, and full CI gates pass; adversarial review is clean | Switch the feature flag to the prior rule and preserve counters |
-| 6. Remove old rule | S | After one release and reviewed telemetry, delete the compatibility path | No rollback use or unexplained changed answers during the window | Revert this isolated removal commit |
+| 0. Opt-in capture and measure | S | With owner opt-in, capture command text, verdict, and stable ID locally; replay the immutable old, main, and prototype builds | Capture stays within its caps; report records all three identifiers; owner reviews every changed answer | Delete raw capture and working copies; no guard change exists |
+| 1. Parser and graph behind a test-only entry | M | Implement the restricted grammar, graph types, caps, and stable reasons | Existing allow-tests, reading fixtures, and differential fixed seeds pass | Remove the test-only entry and new fixtures |
+| 2. Shadow classification | M | Compute the flow answer beside the current answer, log only aggregate reason counters | Soak meets the owner-approved change budget with no private text logged | Disable the shadow call; current rule remains authoritative |
+| 3. Warn-only comparison | S | Surface a fixed warning for changed flow denials while current enforcement remains authoritative | Owner accepts all new warnings from a bounded soak | Remove the warning path |
+| 4. Enforce | M | Make the flow result authoritative with the old classifier available as a feature rollback for one release | Targeted, differential, privacy, and full CI gates pass; adversarial review is clean | Switch the feature flag to the prior rule and preserve counters |
+| 5. Remove old rule | S | After one release and reviewed telemetry, delete the compatibility path | No rollback use or unexplained changed answers during the window | Revert this isolated removal commit |
 
-No stage installs a dependency. If Stage 1 shows the subset cannot cover ordinary commands, stop and research B before
-Stage 2. This design belongs in the portable edition as a configurable parser and flow policy, with no SAFO-specific
-paths, accounts, boards, decoder lists, or shell inventory hard-coded there. Filing that port needs network access and a
-separate portable-edition issue; this offline design task cannot create it.
+No stage installs a dependency. If Stage 0 shows the subset cannot cover ordinary commands, stop and research B before
+Stage 1. This design belongs in the portable edition as a configurable parser and flow policy, with no SAFO-specific
+paths, accounts, boards, decoder lists, or shell inventory hard-coded there. The port decision and its measurement gate
+are recorded in the [`Port as configurable` ledger row](port-ledger.md#port-as-configurable-issue-filed-port-not-complete).
 
 ## Open questions for the owner
 
 1. Should the first enforcement target Bash calls only, or both Bash and POSIX `sh`? Recommendation: model the POSIX
    intersection first and add Bash-only constructs only when the event names Bash.
-2. What changed-answer budget permits Stage 3 to advance? Recommendation: zero unexplained allows and zero
+2. What changed-answer budget permits Stage 2 to advance? Recommendation: zero unexplained allows and zero
    owner-rejected denies; do not use a percentage to hide a rare bad change.
 3. How long should shadow mode soak? Recommendation: at least 1,000 replayable shell commands and seven days, whichever
    is later.
 4. May the local corpus builder read harness transcripts to recover commands the metadata-only guard log omits?
    Recommendation: yes, locally only, with owner-only permissions and deletion after review.
-5. When should a third-party parser be researched? Recommendation: only if Stage 1 finds that more than 5 percent of
+5. When should a third-party parser be researched? Recommendation: only if Stage 0 finds that more than 5 percent of
    ordinary replayable commands are unreadable under the proposed subset.
