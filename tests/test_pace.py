@@ -311,8 +311,33 @@ def test_cli_rejects_symlinked_cache_and_writable_state(tmp_path: Path, capsys: 
     assert json.loads(capsys.readouterr().out)["mode"] == "normal"
 
 
+def test_save_state_does_not_use_predictable_pid_temp_file(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    predictable = tmp_path / f"{state.name}.{os.getpid()}.tmp"
+    victim = tmp_path / "victim.json"
+    victim.write_text("leave me alone", encoding="utf-8")
+    predictable.symlink_to(victim)
+
+    pace.save_state(state, {"mode": "normal"})
+
+    assert victim.read_text(encoding="utf-8") == "leave me alone"
+    assert not state.is_symlink()
+    assert json.loads(state.read_text(encoding="utf-8")) == {"mode": "normal"}
+    assert state.stat().st_mode & 0o777 == 0o600
+
+
 def test_save_state_uses_private_atomic_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = tmp_path / "state.json"
+    victim = tmp_path / "victim.json"
+    victim.write_text("leave me alone", encoding="utf-8")
+    # Predictable names an implementation could pick for its temp file; each is a symlink to the victim.
+    predictable = [
+        state.with_suffix(".tmp"),
+        tmp_path / f".{state.name}.{os.getpid()}.tmp",
+        tmp_path / f"{state.name}.{os.getpid()}.tmp",
+    ]
+    for name in predictable:
+        name.symlink_to(victim)
     replacements: list[tuple[Path, Path]] = []
     real_replace = os.replace
 
@@ -324,11 +349,13 @@ def test_save_state_uses_private_atomic_temp_file(tmp_path: Path, monkeypatch: p
 
     pace.save_state(state, {"mode": "normal"})
 
+    assert victim.read_text(encoding="utf-8") == "leave me alone"
     assert json.loads(state.read_text(encoding="utf-8")) == {"mode": "normal"}
     assert state.stat().st_mode & 0o777 == 0o600
     assert len(replacements) == 1
     temporary, destination = replacements[0]
     assert temporary.parent == state.parent
+    assert temporary not in predictable
     assert temporary != state
     assert destination == state
     assert not temporary.exists()
@@ -410,6 +437,8 @@ def test_cli_state_makes_step_down_survive_processes(tmp_path: Path, capsys: pyt
         pace.run(["--cache", str(f), "--state", str(s), "--json"], now=now)
         modes.append(json.loads(capsys.readouterr().out)["mode"])
     assert modes == ["shift", "normal"]
+    assert oct(s.stat().st_mode & 0o777) == "0o600"
+    assert not list(s.parent.glob("*.tmp"))
 
 
 def test_cli_internal_error_is_json_when_requested(
