@@ -5,6 +5,7 @@ reads the real home directory or leaves the machine."""
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -1229,6 +1230,41 @@ def test_a_stop_flag_waits_out_its_timeout_when_never_set_and_is_idempotent_to_c
     flag.close()
 
 
+def test_closing_a_stop_flag_twice_does_not_close_reused_descriptors() -> None:
+    flag = activity.StopFlag()
+    old = (flag._read, flag._write)
+    flag.close()
+    replacement = os.pipe()
+    try:
+        assert replacement == old  # Linux reuses the two lowest available descriptors
+        flag.close()
+        for fd in replacement:
+            os.fstat(fd)
+    finally:
+        for fd in replacement:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def test_a_signal_handler_after_close_does_not_write_to_reused_descriptors() -> None:
+    flag = activity.StopFlag()
+    old = (flag._read, flag._write)
+    flag.close()
+    replacement = os.pipe()
+    os.set_blocking(replacement[0], False)
+    try:
+        assert replacement == old
+        flag.set(signal.SIGTERM, None)
+        for fd in replacement:
+            os.fstat(fd)
+        with pytest.raises(BlockingIOError):
+            os.read(replacement[0], 1)
+    finally:
+        for fd in replacement:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def test_a_stop_flag_survives_a_full_wake_up_pipe() -> None:
     flag = activity.StopFlag()
     try:
@@ -1253,6 +1289,39 @@ def test_watch_stops_at_once_when_a_signal_lands_while_a_frame_is_drawn(box: Box
     assert activity.mode_watch(box.vars, io.StringIO(), interval=0, wait=lambda _s: False, clock=clock) == 0
     assert len(frames) == 1
     assert signal.getsignal(signal.SIGTERM) == previous
+
+
+def test_events_restore_handlers_and_close_the_pipe_when_config_loading_raises(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before_fds = len(list(Path("/proc/self/fd").iterdir()))
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    created: list[activity.StopFlag] = []
+
+    class TrackedStopFlag(activity.StopFlag):
+        def __init__(self) -> None:
+            super().__init__()
+            created.append(self)
+
+    def fail_to_load(_env: Mapping[str, str]) -> activity.Config:
+        raise RuntimeError("bad config")
+
+    monkeypatch.setattr(activity, "StopFlag", TrackedStopFlag)
+    monkeypatch.setattr(activity, "load_config", fail_to_load)
+    try:
+        with pytest.raises(RuntimeError, match="bad config"):
+            activity.mode_events("codex", box.vars, io.StringIO())
+        assert {sig: signal.getsignal(sig) for sig in previous} == previous
+        assert len(list(Path("/proc/self/fd").iterdir())) == before_fds
+        assert len(created) == 1
+        for fd in (created[0]._read, created[0]._write):
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                os.fstat(fd)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        for flag in created:
+            flag.close()
 
 
 def test_a_provider_that_raises_never_takes_the_view_down(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:

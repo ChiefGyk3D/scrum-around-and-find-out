@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import glob
 import json
 import os
@@ -1603,25 +1604,47 @@ class StopFlag:
         os.set_blocking(self._read, False)
         os.set_blocking(self._write, False)
         self._set = False
+        self._close_guard = threading.Lock()
 
     def set(self, *_: object) -> None:
         self._set = True
-        with contextlib.suppress(OSError):  # a full pipe already holds a wake-up; a closed one needs none
-            os.write(self._write, b"x")
+        fd = self._write
+        if fd < 0:
+            return
+        try:
+            os.write(fd, b"x")
+        except BlockingIOError:
+            pass  # a full pipe already holds a wake-up
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
 
     def is_set(self) -> bool:
         return self._set
 
     def wait(self, timeout: float) -> bool:
         """Sleep up to `timeout` seconds; True as soon as the flag is set."""
-        if not self._set:
-            select.select([self._read], [], [], timeout)  # a handler's byte ends the sleep at once
+        fd = self._read
+        if not self._set and fd >= 0:
+            try:
+                select.select([fd], [], [], timeout)  # a handler's byte ends the sleep at once
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
         return self._set
 
     def close(self) -> None:
-        for fd in (self._read, self._write):
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        with self._close_guard:
+            descriptors = (self._read, self._write)
+            self._read = self._write = -1
+            for fd in descriptors:
+                if fd < 0:
+                    continue
+                try:
+                    os.close(fd)
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
 
 
 def mode_watch(
@@ -1766,11 +1789,8 @@ def mode_events(
     """Poll one provider; print a line only on a state change, at most `cap` per `window`, then one dropped-count
     line per window. Ends after `limit` seconds (29 minutes) so the monitor can be re-armed, and on SIGINT/SIGTERM,
     always with exit 0."""
-    stop = StopFlag()
-    wait = wait or stop.wait
-    previous = [signal.signal(s, stop.set) for s in (signal.SIGINT, signal.SIGTERM)]
-    cfg = load_config(env)
-    state = {"start": clock(), "sent": 0, "dropped": 0}
+    stop: StopFlag | None = None
+    previous: list[tuple[signal.Signals, Any]] = []
 
     def tick() -> None:
         if clock() - state["start"] >= window:
@@ -1791,6 +1811,12 @@ def mode_events(
         out.flush()
 
     try:
+        stop = StopFlag()
+        wait = wait or stop.wait
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous.append((sig, signal.signal(sig, stop.set)))
+        cfg = load_config(env)
+        state = {"start": clock(), "sent": 0, "dropped": 0}
         last = observe(name, env, cfg, time.time())
         out.write(last.startup + "\n")
         out.flush()
@@ -1812,9 +1838,10 @@ def mode_events(
             if max_polls and polls >= max_polls:
                 return 0
     finally:
-        for sig, old in zip((signal.SIGINT, signal.SIGTERM), previous, strict=True):
+        for sig, old in reversed(previous):
             signal.signal(sig, old)
-        stop.close()
+        if stop is not None:
+            stop.close()
 
 
 # -- entry points -----------------------------------------------------------------------------------------------------
