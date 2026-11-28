@@ -27,6 +27,7 @@ class Origin(Harness):
         super().__init__(tmp_path)
         self.tag = TAG
         self.body = BODY
+        self.headers: dict[str, str] = {}
         self.seen: list[str | None] = []
 
     def run(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -39,7 +40,7 @@ class Origin(Harness):
             return subprocess.CompletedProcess(
                 [], 1, http("304 Not Modified", {**OK, "etag": self.tag}, ""), "gh: HTTP 304\n"
             )
-        return done(http("200 OK", {**OK, "etag": self.tag}, self.body))
+        return done(http("200 OK", {**OK, "etag": self.tag, **self.headers}, self.body))
 
     @property
     def cache_file(self) -> Path:
@@ -59,6 +60,31 @@ def test_second_read_is_conditional_and_a_304_serves_the_cache(tmp_path: Path) -
     rows = h.ledger.rows()
     assert [r.get("cache") for r in rows] == [None, "hit"]
     assert h.ledger.by_caller()["agent-a"]["core"]["hits"] == 1
+
+
+def test_read_that_requests_headers_bypasses_the_conditional_cache(tmp_path: Path) -> None:
+    h = Origin(tmp_path)
+    assert h.go(["api", "repos/o/r/issues/5"]) == 0
+    h.headers["link"] = '<https://api.github.com/next?after=CURSOR_2>; rel="next"'
+    headers: dict[str, str] = {}
+    h.out.truncate(0)
+    h.out.seek(0)
+    assert (
+        rb.main(
+            ["api", "repos/o/r/issues/5"],
+            env=h.env,
+            out=h.out,
+            err=h.err,
+            run=h.run,
+            sleep=h.sleep,
+            clock=h.clock,
+            gh="/usr/bin/gh",
+            response_headers=headers,
+        )
+        == 0
+    )
+    assert h.seen == [None, None]
+    assert headers["link"] == '<https://api.github.com/next?after=CURSOR_2>; rel="next"'
 
 
 def test_changed_resource_returns_the_new_body_and_updates_the_tag(tmp_path: Path) -> None:

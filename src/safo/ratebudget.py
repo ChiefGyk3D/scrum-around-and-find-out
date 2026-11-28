@@ -1363,11 +1363,11 @@ def main(
                 if again is not None and again.action == "refuse":
                     err.write(f"ghw: {again.message}\n")
                     return EXIT_THROTTLED
-    inject = ledger is not None and _injectable(argv)
+    inject = (ledger is not None or response_headers is not None) and _injectable(argv)
     if inject:
         command = [exe, "api", "--include", *argv[1:]]
     conditional: _Conditional | None = None
-    target = cache_target(argv) if inject and not what.write and not what.free else None
+    target = cache_target(argv) if inject and response_headers is None and not what.write and not what.free else None
     if ledger is not None and target is not None:
         found: tuple[str, str] | None = None
         try:

@@ -5,8 +5,11 @@
 - Fix (#671, epic #652): `safo-cards` now finds cards by the qualified `repo:OWNER/REPO NUMBER` search before its
   capped title fallback, verifies type, repository and number on every result, and keeps listing responses small.
   Duplicate-422 recovery uses the same search first and then bounded `Link` cursor pagination instead of the ignored
-  `page=` parameter; invalid or repeated cursors stop safely. The realistic fake now enforces these live-endpoint
-  behaviors and a response-size cap. Docs: `docs/cards.md`. Tests: `tests/test_cards.py`, `tests/test_boardmap.py`.
+  `page=` parameter; invalid or repeated cursors stop safely, and a full page without a pagination header fails
+  explicitly. Header capture continues without the rate-budget ledger, and header-requesting reads bypass the ETag
+  body cache so a live `Link` is never replaced by a headerless 304. The realistic fake now enforces these
+  live-endpoint behaviors and a response-size cap. Docs: `docs/cards.md`. Tests: `tests/test_cards.py`,
+  `tests/test_boardmap.py`, `tests/test_ratebudget_etag.py`.
 - Design for a flow-based decode-to-execution guard (#645, related #486): `docs/decode-guard-flow.md` defines
   sources, carriers, sinks, fail-closed unmodeled edges, three candidate architectures, offline measurement against the
   private real-command corpus, differential shell tests, staged rollout and rollback. Documentation only; no rule change.

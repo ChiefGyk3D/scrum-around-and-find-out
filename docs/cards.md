@@ -47,7 +47,9 @@ list the board.
    `WOULD ADD (issue)` or `WOULD ADD (pull request)`, and sends no write.
    If and only if that add returns status 422 with `Content already exists in this project`, apply tries the same
    qualified search first. If it has no verified match, recovery follows the response's `Link: ... rel="next"`
-   cursor through at most ten 30-item REST pages; it stops on an empty page and refuses an invalid or repeated cursor.
+   cursor through at most ten 30-item REST pages; it stops on an empty or short last page and refuses an invalid or
+   repeated cursor. A full 30-item page without a pagination header fails as `pagination header unavailable` instead
+   of treating a possibly incomplete listing as the end.
    The endpoint's ignored `page=` parameter is never used. Recovery matches content type, repository and number,
    remembers the found item id in `boardmap.json`, and continues; a failed, malformed or exhausted recovery stops.
 3. One read of the card with a comma-separated `fields=` list, then one `PATCH` carrying only the fields that differ.

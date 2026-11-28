@@ -378,6 +378,27 @@ def test_gh_transport_keeps_response_link_header(tmp_path: Path) -> None:
     assert reply.headers["link"] == '<https://api.github.com/next?after=CURSOR_2>; rel="next"'
 
 
+def test_gh_transport_keeps_response_link_header_without_a_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        reply = "HTTP/2.0 200 OK\r\n"
+        reply += 'link: <https://api.github.com/next?after=CURSOR_2>; rel="next"\r\n\r\n[]'
+        return subprocess.CompletedProcess(argv, 0, reply, "")
+
+    def unavailable(_env: object) -> Path:
+        raise OSError("ledger unavailable")
+
+    monkeypatch.setattr(rbmod, "state_dir", unavailable)
+    env = {"HOME": str(tmp_path), "SAFO_CALLER": "card", "PATH": "/usr/bin", "GH_TOKEN": "tok"}
+    reply = bm.gh_transport(env, run=run, sleep=lambda _s: None, gh="/usr/bin/gh")("GET", "user", None)
+    assert seen == [["/usr/bin/gh", "api", "--include", "user"]]
+    assert reply.headers["link"] == '<https://api.github.com/next?after=CURSOR_2>; rel="next"'
+
+
 # the mode
 
 

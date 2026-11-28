@@ -310,6 +310,21 @@ def test_duplicate_add_not_found_within_ten_pages_stops_with_card_named(tmp_path
     assert len(list_reads) == 10
 
 
+def test_duplicate_recovery_full_page_without_pagination_header_stops_clearly(tmp_path: Path) -> None:
+    page = [{"id": 600 + n, "content_type": "Issue", "content": {"number": 100 + n}} for n in range(30)]
+    api = FakeApi(duplicate_adds={8}, listed_pages={1: page})
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "pagination header unavailable" in err
+
+
+def test_duplicate_recovery_short_last_page_needs_no_pagination_header(tmp_path: Path) -> None:
+    page = [{"id": 601, "content_type": "Issue", "content": {"number": 101}}]
+    api = FakeApi(duplicate_adds={8}, listed_pages={1: page})
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "not found within 10 pages" in err
+    assert "pagination header unavailable" not in err
+
+
 def test_find_item_q_lookup_handles_search_syntax_in_title(tmp_path: Path) -> None:
     api = FakeApi({8: 108}, titles={8: "Fix: lookup (again)"})
     code, _, err = run(tmp_path, api, [row(8)], mode="plan")

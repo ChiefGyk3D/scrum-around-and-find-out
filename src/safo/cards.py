@@ -344,6 +344,8 @@ def find_existing_item_after_duplicate(
             break
         cursor = _next_cursor(reply.headers.get("link", ""), key)
         if cursor is None:
+            if len(listing) == 30:
+                raise ApiError(f"{key}: duplicate add recovery: pagination header unavailable after a full page")
             break
         if cursor in seen:
             raise MalformedDataError(f"{key}: duplicate add recovery received a repeated cursor")
