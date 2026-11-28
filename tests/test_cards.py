@@ -51,7 +51,15 @@ class FakeApi:
     """The REST layer: field list, issue read, item lookup, item read, item PATCH and item POST."""
 
     def __init__(
-        self, on_board: dict[int, int] | None = None, lose_patch: bool = False, drop_patch: bool = False
+        self,
+        on_board: dict[int, int] | None = None,
+        lose_patch: bool = False,
+        drop_patch: bool = False,
+        pull_requests: set[int] | None = None,
+        fail_type_read: bool = False,
+        duplicate_adds: set[int] | None = None,
+        add_error: str | None = None,
+        listed_pages: dict[int, list[dict[str, Any]]] | None = None,
     ) -> None:
         self.calls: list[tuple[str, str, str | None]] = []
         self.items: dict[int, dict[int, Any]] = {}  # item id -> {field id: stored value}
@@ -60,6 +68,12 @@ class FakeApi:
             self.items[item_id] = {}
             self.numbers[number] = item_id
         self.lose_patch, self.drop_patch = lose_patch, drop_patch
+        self.pull_requests = pull_requests or set()
+        self.fail_type_read = fail_type_read
+        self.issue_reads: dict[int, int] = {}
+        self.duplicate_adds = duplicate_adds or set()
+        self.add_error = add_error
+        self.listed_pages = listed_pages or {}
         self.next_id = 900
 
     def __call__(self, method: str, path: str, body: str | None) -> bm.Reply:
@@ -69,12 +83,21 @@ class FakeApi:
         if method == "GET" and path.startswith(f"{PROJECT}/fields"):
             return self.ok(FIELDS)
         if method == "GET" and "/issues/" in path:
-            return self.ok({"title": f"issue {path.rsplit('/', 1)[1]}"})
+            number = int(path.rsplit("/", 1)[1])
+            self.issue_reads[number] = self.issue_reads.get(number, 0) + 1
+            if self.fail_type_read and self.issue_reads[number] == 2:
+                return bm.Reply(False, b"", "exit 1: status 503")
+            answer: dict[str, Any] = {"title": f"issue {number}"}
+            if number in self.pull_requests:
+                answer["pull_request"] = {"url": f"https://api.github.com/repos/ChiefGyk3D/widgets/pulls/{number}"}
+            return self.ok(answer)
         if method == "GET" and url.path == f"{PROJECT}/items" and "q" in query:
             number = int(query["q"][0].split()[-1])
             found = self.numbers.get(number)
             repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
             return self.ok([{"id": found, "content": {"number": number, "repository_url": repo}}] if found else [])
+        if method == "GET" and url.path == f"{PROJECT}/items" and "page" in query:
+            return self.ok(self.listed_pages.get(int(query["page"][0]), []))
         if method == "GET":
             item_id = int(url.path.rsplit("/", 1)[1])
             wanted = [int(x) for x in query["fields"][0].split(",")]
@@ -90,6 +113,12 @@ class FakeApi:
             return self.ok({})
         if method == "POST":
             payload = json.loads(body or "{}")
+            if payload["number"] in self.duplicate_adds:
+                return bm.Reply(
+                    False,
+                    b"",
+                    self.add_error or 'exit 1: {"message":"Content already exists in this project","status":"422"}',
+                )
             self.next_id += 1
             self.items[self.next_id] = {}
             self.numbers[payload["number"]] = self.next_id
@@ -156,14 +185,79 @@ def test_a_card_not_on_the_board_is_added_with_one_post_then_set(tmp_path: Path)
     posts = [c for c in api.writes() if c[0] == "POST"]
     assert len(posts) == 1 and posts[0][1] == f"{PROJECT}/items"
     assert json.loads(posts[0][2] or "")["number"] == 8
-    assert "ADDED" in out and api.stored(api.numbers[8], "Effort")["name"]["raw"] == "M"
+    assert "ADDED (issue)" in out and api.stored(api.numbers[8], "Effort")["name"]["raw"] == "M"
+
+
+def test_a_pull_request_is_added_as_a_pull_request(tmp_path: Path) -> None:
+    api = FakeApi(pull_requests={8})
+    code, out, err = run(tmp_path, api, [row(8)])
+    assert code == 0, err
+    post = next(c for c in api.calls if c[0] == "POST")
+    assert json.loads(post[2] or "")["type"] == "PullRequest"
+    assert "ADDED (pull request)" in out
+
+
+def test_duplicate_add_finds_page_two_sets_fields_and_persists_item_id(tmp_path: Path) -> None:
+    repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+    api = FakeApi(
+        pull_requests={8},
+        duplicate_adds={8},
+        listed_pages={
+            1: [{"id": 700, "content": {"type": "Issue", "number": 8, "repository_url": repo}}],
+            2: [{"id": 701, "content": {"type": "PullRequest", "number": 8, "repository_url": repo}}],
+        },
+    )
+    api.items[701] = {}
+    code, out, err = run(tmp_path, api, [row(8)])
+    assert code == 0, err
+    assert "ADDED (pull request)" in out and api.stored(701, "Effort")["name"]["raw"] == "M"
+    list_reads = [call[1] for call in api.calls if call[0] == "GET" and "items?per_page=100&page=" in call[1]]
+    assert list_reads == [f"{PROJECT}/items?per_page=100&page=1", f"{PROJECT}/items?per_page=100&page=2"]
+    saved = bm.load(bm.map_path({"HOME": str(tmp_path)}))
+    assert saved.items["ChiefGyk3D/widgets#8"] == 701
+
+
+def test_duplicate_add_not_found_within_ten_pages_stops_with_card_named(tmp_path: Path) -> None:
+    api = FakeApi(duplicate_adds={8})
+    code, _, err = run(tmp_path, api, [row(8)])
+    list_reads = [call for call in api.calls if call[0] == "GET" and "items?per_page=100&page=" in call[1]]
+    assert code == 2 and "ChiefGyk3D/widgets#8" in err and "10 pages" in err
+    assert len(list_reads) == 10
+
+
+def test_other_422_add_error_stops_without_listing_the_board(tmp_path: Path) -> None:
+    api = FakeApi(duplicate_adds={8}, add_error='exit 1: {"message":"Validation Failed","status":"422"}')
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "GitHub refused the add" in err
+    assert not any(call[0] == "GET" and "items?per_page=100&page=" in call[1] for call in api.calls)
+
+
+def test_successful_add_does_not_list_the_board(tmp_path: Path) -> None:
+    api = FakeApi()
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 0, err
+    assert not any(call[0] == "GET" and "items?per_page=100&page=" in call[1] for call in api.calls)
+
+
+def test_a_failed_type_read_stops_before_the_add(tmp_path: Path) -> None:
+    api = FakeApi(fail_type_read=True)
+    code, _, err = run(tmp_path, api, [row(8)])
+    assert code == 2 and "read failed" in err
+    assert api.writes() == []
 
 
 def test_plan_reads_but_never_writes(tmp_path: Path) -> None:
-    api = FakeApi({7: 101})
+    api = FakeApi({7: 101}, pull_requests={8})
     code, out, _ = run(tmp_path, api, [row(7), row(8)], mode="plan")
     assert code == 0 and api.writes() == []
-    assert "WOULD SET" in out and "WOULD ADD" in out
+    assert "WOULD SET" in out and "WOULD ADD (pull request)" in out
+
+
+def test_a_card_already_on_the_board_has_no_type_read(tmp_path: Path) -> None:
+    api = FakeApi({7: 101})
+    code, _, err = run(tmp_path, api, [row(7)], mode="plan")
+    assert code == 0, err
+    assert api.issue_reads == {7: 1}  # title lookup only; no second read to decide an add type
 
 
 def test_a_second_run_changes_nothing(tmp_path: Path) -> None:
