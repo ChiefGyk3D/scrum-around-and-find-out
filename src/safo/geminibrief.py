@@ -108,7 +108,7 @@ WILD_NAMES = {
 }
 FIX = "reword the line, or write the step in one of the forms docs/gemini.md describes"
 PAID_DISABLED = (
-    "paid use exists only through the broker client, which a person runs at a terminal (docs/gemini-broker.md); "
+    "paid use exists only through the broker client, which a person runs at a terminal; see the broker documentation; "
     "this command sends free-tier requests only"
 )
 TERMS_CHECK_FAILED = "the private terms check could not finish, so the brief counts as a match"
@@ -175,7 +175,7 @@ def _declared(rest: str, line: int) -> Step | None:
 
 def _cap_problem(value: str | None) -> str | None:
     if value is None:
-        return "a paid step states its cap (cap=USD) and the cap is at most 2.50 USD"
+        return "a paid step states its cap in United States dollars and the cap is at most 2.50 USD"
     try:
         cap = Decimal(value)
     except InvalidOperation:
@@ -190,7 +190,7 @@ def _paid_problem(step: Step, check: ApprovalCheck | None) -> str | None:
     disabled = getattr(check, "disabled", None)
     if isinstance(disabled, str):
         found = "; ".join(x for x in (step.why, step.matched) if x)
-        return f"{where}{PAID_DISABLED} [rule gemini-paid, matched: {found}]" if found else f"{where}{PAID_DISABLED}"
+        return f"{where}{PAID_DISABLED}; rule gemini-paid, matched: {found}" if found else f"{where}{PAID_DISABLED}"
     if step.unreadable:
         return (
             f"{where}{step.why or 'this Gemini step could not be read exactly as the CLI reads it'}, so it is treated "
@@ -1295,10 +1295,6 @@ _DECODE_DATA_COMMANDS = _DECODE_COMMANDS | frozenset(
 )
 _DYNAMIC_SHELL_MARKER = re.compile(r"[$`'\"\\*?\[\]{}~]|[<>]\(|<<")
 _COMMAND_ASSIGNMENT = r"(?:^|[;&|()\n]\s*)[A-Za-z_]\w*\+?="
-_GUARD_MESSAGE_PROSE = (
-    "paid use exists only through the broker client, which a person runs at a terminal",
-    "a paid step states its cap (cap=USD) and the cap is at most 2.50 USD",
-)
 _DECODE_SINKS = _EXECUTING_NETWORK_TOOLS | frozenset(
     {
         ".",
@@ -1390,15 +1386,31 @@ def _decoder_word(unit: shellunits.Unit, index: int, tick: Callable[[], None]) -
             has_e = has_e or "e" in flags
         if word.value is not None:
             has_percent_b = has_percent_b or re.search(r"%(?:[-+ #0]*\d*(?:\.\d+)?)?b", word.value) is not None
-    escaped = False
-    for word in unit.words[index + 1 :]:
+    arguments = unit.words[index + 1 :]
+    escaped_arguments: list[bool] = []
+    for word in arguments:
         tick()
         text = word.value if word.value is not None else word.raw
-        escaped = escaped or re.search(r"\\(?:x[0-9a-fA-F]{2}|[0-7]{3})", text) is not None
+        escaped_arguments.append(re.search(r"\\[^\n]", text) is not None)
     if command == "printf":
-        return escaped or (has_percent_b and dynamic_argument)
+        format_index = 0
+        while format_index < len(arguments):
+            value = arguments[format_index].value
+            if value == "-v" and format_index + 1 < len(arguments):
+                format_index += 2
+                continue
+            if value == "--":
+                format_index += 1
+                break
+            if value is not None and value.startswith("-"):
+                format_index += 1
+                continue
+            break
+        format_escaped = format_index < len(escaped_arguments) and escaped_arguments[format_index]
+        percent_b_argument_escaped = has_percent_b and any(escaped_arguments[format_index + 1 :])
+        return format_escaped or percent_b_argument_escaped or (has_percent_b and dynamic_argument)
     if command == "echo":
-        return has_e and (escaped or dynamic_argument)
+        return has_e and (any(escaped_arguments) or dynamic_argument)
     inline_flag = has_c if command == "python" else has_e
     if command == "php":
         inline_flag = any(
@@ -1459,11 +1471,7 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
                 tick()
                 units.extend(shellunits.parse(heredoc.body, counter, tick, 1))
     except shellunits.Unreadable:
-        possible_decoder = (
-            decoder_prefilter
-            or has_continuation
-            or (word_building_syntax and not any(message in command for message in _GUARD_MESSAGE_PROSE))
-        )
+        possible_decoder = decoder_prefilter or has_continuation or word_building_syntax
         return possible_decoder and (prefilter_sink or dynamic)
     decoders = 0
     decoder = False
@@ -1472,6 +1480,7 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
     dynamic_command = False
     dynamic_units: set[int] = set()
     inline_decoder_units: set[int] = set()
+    dynamic_inline_code_units: set[int] = set()
     decoder_units: set[int] = set()
     for unit in units:
         tick()
@@ -1485,6 +1494,10 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
             sink = True
         for index, word in enumerate(unit.words):
             tick()
+            if re.search(r"\$'[^']*\\[^\n]", word.raw) is not None:
+                decoder = True
+                decoders += 1
+                decoder_units.add(id(unit))
             if word.value is None:
                 continue
             name = word.value.rsplit("/", 1)[-1].lower()
@@ -1492,7 +1505,9 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
             decoder_word = _decoder_word(unit, index, tick)
             if decoder_word and unversioned in _INLINE_INTERPRETERS:
                 inline_decoder_units.add(id(unit))
-                values = " ".join(part.value for part in unit.words if part.value is not None)
+                if any(part.value is None for part in unit.words[index + 1 :]):
+                    dynamic_inline_code_units.add(id(unit))
+                values = " ".join(part.value if part.value is not None else part.raw for part in unit.words)
                 if re.search(_STRING_DECODER, values, re.IGNORECASE) is not None:
                     sink = True
             elif name in _DECODE_SINKS or unversioned in _DECODE_SINKS:
@@ -1514,7 +1529,7 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
         sum(id(unit) in dynamic_units for unit in units if unit.pipe == pipe) > 1
         for pipe in {unit.pipe for unit in units}
     )
-    dynamic_command_units = dynamic_units - inline_decoder_units
+    dynamic_command_units = dynamic_units - inline_decoder_units - decoder_units
     dynamic_command = bool(dynamic_command_units) and (decoder or static_sink or dynamic_pipe)
     if dynamic_command:
         sink = True
@@ -1547,13 +1562,21 @@ def _decoded_to_shell(command: str, tick: Callable[[], None]) -> bool:
             sink = True
         if id(effect.unit) in inline_decoder_units and name in _INLINE_INTERPRETERS:
             other_decoder = bool(decoder_units - {id(effect.unit)})
+            shares_pipe = any(
+                other.unit.pipe == effect.unit.pipe and other.unit is not effect.unit for other in effects
+            )
             reads_stdin = bool(
                 effect.unit.heredocs
                 or effect.unit.herestrings
                 or any(op.startswith("<") for op, _word in effect.unit.redirs)
                 or any(prior.unit.pipe == effect.unit.pipe for prior in effects[:effect_index])
             )
-            if not other_decoder and not reads_stdin and not non_data_units:
+            dynamic_code_beside_execution = id(effect.unit) in dynamic_inline_code_units and (
+                other_decoder or shares_pipe or reads_stdin or bool(non_data_units)
+            )
+            if dynamic_code_beside_execution:
+                sink = True
+            if not dynamic_code_beside_execution and not other_decoder and not reads_stdin and not non_data_units:
                 continue
         if name not in _DECODE_DATA_COMMANDS:
             sink = True

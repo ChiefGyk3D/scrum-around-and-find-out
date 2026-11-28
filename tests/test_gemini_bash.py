@@ -466,9 +466,40 @@ def test_posix_quote_concatenation_cannot_hide_inline_decoding() -> None:
     assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'python3 -c "$prefix;import base64;base64.b64decode(payload)"',
+        'python3 -c "$code" | cat',
+    ],
+)
+def test_a_dynamic_inline_code_word_cannot_hide_its_decoder_and_sink(command: str) -> None:
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
 def test_a_dynamic_printf_percent_b_argument_is_a_decoder_beside_a_sink() -> None:
     command = 'printf %b "$text" | sh'
     assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"printf '\u41' | sh",
+        r"printf '\U00000041' | sh",
+        r"printf '\c' | sh",
+        r"printf '\0' | sh",
+        r"printf '\1' | sh",
+        r"printf '\12' | sh",
+        r"printf '\x4' | sh",
+        r"printf %b '\q' | sh",
+        r"echo -e '\q' | sh",
+        r"echo -E '\q' | sh",
+        r"echo $'\q' | sh",
+    ],
+)
+def test_any_shell_escape_is_a_decoder_beside_a_sink(command: str) -> None:
+    assert geminibrief.shell_command_class(command) == geminibrief.SHELL_DECODED, command
 
 
 @pytest.mark.parametrize(

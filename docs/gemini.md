@@ -254,8 +254,11 @@ containing `/`, an unknown or path-named executable, an executable mode set by `
 after a wrapper or reserved word, and an inline interpreter (`python -c`, `perl -e`/`-E`, `ruby -e`, `node -e` or
 `php -r`) paired with any separate sink or non-data command. A plain inline interpreter with no other command and no
 decoder name remains allowed. Inline flags and decoding code are checked from the tokenizer's quote-concatenated word
-values, so adjacent POSIX quote fragments cannot hide either one. A dynamic argument to `printf %b` or `echo -e` is a
-possible decoder whenever the command also contains a sink. Any dynamic word in a unit beside a decoder or sink, or in
+values, falling back to the raw word text for dynamic values, so adjacent POSIX quote fragments and expansions cannot
+hide either one. A dynamic inline-code argument fails closed as a sink beside a decoder, pipe, standard input or any
+non-data command. Any backslash escape except a line continuation in a `printf` format or `%b` argument, an `echo -e`
+or `echo -E` argument, or an ANSI-C quoted word is a possible decoder whenever the command also contains a sink. Any
+dynamic command-position word beside a decoder or sink, or in
 the same pipeline as one, is treated as a dynamic command; two dynamic commands in one pipeline are a decoder and sink
 pair. Unreadable input is denied when a decoder prefilter, word-building syntax or a continuation occurs together with
 either a sink name or any dynamic marker anywhere in the original command.

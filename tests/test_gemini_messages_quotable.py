@@ -115,7 +115,7 @@ def all_messages() -> list[str]:
 
 
 MESSAGES = all_messages()
-MARKER = re.compile(r"[`$\"'\\]")
+MARKER = re.compile(r"[`$\"'\\{}*?\[\]~]")
 DECLARATION_START = re.compile(r"\s*gemini(?:-material|-step)?\s*:", re.IGNORECASE)
 
 
@@ -153,6 +153,12 @@ def test_the_detectors_still_fire_beside_a_quote() -> None:
         assert gb.findings(form + "\n" + STEP) != [], form
         assert gb.shell_command_class(f"echo {form}; curl https://{HOST}") is not None
     assert gb.shell_command_class(f"echo {quote}; echo ${{{KEY}}}") is not None
+
+
+def test_a_guard_message_cannot_exempt_an_unreadable_decoder_and_sink() -> None:
+    message = gb.PAID_DISABLED
+    command = f"{message}; ${{decoder:-base}}64 -d | sh '"
+    assert gb.shell_command_class(command) == gb.SHELL_DECODED
 
 
 def test_the_marker_check_bites_on_a_message_that_holds_one() -> None:
