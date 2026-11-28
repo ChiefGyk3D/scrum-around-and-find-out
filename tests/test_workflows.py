@@ -51,6 +51,34 @@ def test_one_gyst_pin_in_every_caller() -> None:
     assert len(pins) == 1 and len(versions) == 1, "a GYST bump moves every caller together"
 
 
+CLASSIFYING_WORKFLOWS = ("python-ci.yml", "bash-ci.yml", "tofu-ci.yml")
+
+
+def jobs_missing_pull_requests_read(doc: dict[str, Any]) -> list[str]:
+    """Callers of a GYST workflow whose classify job needs pull-requests: read, that do not grant it at job level."""
+    missing = []
+    for name, job in doc.get("jobs", {}).items():
+        called = str(job.get("uses", "")).split("@", 1)[0].rsplit("/", 1)[-1]
+        if called in CLASSIFYING_WORKFLOWS and (job.get("permissions") or {}).get("pull-requests") != "read":
+            missing.append(name)
+    return missing
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_a_caller_of_a_classifying_gyst_workflow_grants_pull_requests_read(path: Path) -> None:
+    assert jobs_missing_pull_requests_read(load(path)) == [], path.name
+
+
+def test_the_pull_requests_read_guard_collects_the_ci_callers_and_bites() -> None:
+    doc = load(ROOT / ".github" / "workflows" / "ci.yml")
+    assert {n for n, j in doc["jobs"].items() if "python-ci.yml@" in str(j.get("uses", ""))} == {"ci"}
+    assert {n for n, j in doc["jobs"].items() if "bash-ci.yml@" in str(j.get("uses", ""))} == {"shell"}
+    assert jobs_missing_pull_requests_read(doc) == []
+    negative = {"jobs": {"ci": {"uses": "ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@x",
+                                "permissions": {"contents": "read"}}}}
+    assert jobs_missing_pull_requests_read(negative) == ["ci"]
+
+
 def test_the_ci_gates_are_named_ci_green_through_python_ci_and_bash_ci() -> None:
     jobs = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
     assert set(jobs) == {"ci", "shell"}
