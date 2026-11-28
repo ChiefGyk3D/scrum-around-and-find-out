@@ -1,0 +1,1 @@
+`printf unsafe` $(printf unsafe) --force <script>unsafe()</script> [outside](https://example.invalid/path)
