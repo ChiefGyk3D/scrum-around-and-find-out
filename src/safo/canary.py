@@ -14,6 +14,7 @@ text, output text, the canary or the nonce.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -88,10 +89,8 @@ def _open_events(env: Mapping[str, str]) -> int | None:
     Path(base).mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
     base_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # a symlinked base is refused here
     try:
-        try:
+        with contextlib.suppress(FileExistsError):
             os.mkdir("safo", stat.S_IRWXU, dir_fd=base_fd)
-        except FileExistsError:
-            pass
         safo_fd = os.open("safo", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd)
     finally:
         os.close(base_fd)
