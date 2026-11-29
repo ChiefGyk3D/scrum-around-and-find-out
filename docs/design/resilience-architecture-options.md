@@ -13,7 +13,7 @@ Everything below must work for an operator who has only Claude, only OpenAI, or 
 option may require two providers, and no shared mechanism may name a provider or a model as its default. Section 5
 checks each option against this rule.
 
-Two places in the code read today do not yet meet it. They are findings, not part of the options:
+Three places in the code read today do not yet meet it. They are findings, not part of the options:
 
 - VERIFIED: `src/safo/codexrun.py` (main) fixes the OpenAI-side tool runner, its classes and one security tier in
   code. A Claude-only operator has no equivalent class table, and the Claude-side agent paths are not in the D1 map
@@ -21,6 +21,9 @@ Two places in the code read today do not yet meet it. They are findings, not par
 - VERIFIED (PR 694 diff): `src/safo/ollama.py` gains a `CONFIGURED_LOCAL_CONTEXTS` table with two named local models
   and a smallest-window fallback. That is a local model, not a provider, but a named model inside a shared mechanism
   is exactly what the rule forbids for SHIT. It should become operator configuration before the port.
+- VERIFIED: `src/safo/localdraft.py` hard-codes `DRAFT_MODEL` and `DIGEST_MODEL` and uses them as the defaults for the
+  draft and digest calls. It is the same kind of named-model default inside a shared mechanism and must become
+  operator configuration before the port.
 
 ## 1. State of each lane
 
@@ -31,7 +34,7 @@ Status words: merged (on `main`), PR open (diff read, not on `main`), not starte
 | Inventory (D1) | #658 | merged (PR 665; issue closed; VERIFIED) | A table of 14 model-call paths from code, each with input, output use, privileges, guard and OPEN or CLOSED; a regression test fails if a new primitive model function is not listed (VERIFIED: `docs/untrusted-model-paths.md`) | The test catches an unlisted path, not a listed path that skips a guard (INFERRED from the doc text) |
 | Fake-model tests (S1) | #630 | merged (PR 668; VERIFIED: `tests/support/fake_model_server.py`, CHANGELOG) | Queue-scripted Ollama-compatible fake: hostile text, raw malformed bytes, resets, HTTP errors, busy, slow replies | Fake speaks the Ollama shape only. No fake for a Claude-side or OpenAI-side transport (INFERRED) |
 | Truncation trap (S6) | #680 | PR open (694; VERIFIED) | Random per-call data delimiter, instructions repeated after the data, refusal before send when estimated tokens exceed the loaded window minus a 1,024-token reply reserve; window from `/api/ps` | Only the native Ollama client and `safo local`, `safo-draft`, `safo-eval`, headline. Codex paths and any remote API are not covered (INFERRED) |
-| Output validator (D2) | #659 | PR open (677; VERIFIED) | One fail-closed validator: fence-tolerant strict JSON with caps before parse, closed schema and labels, links, markup, shell constructs, control and bidi characters; reason codes only. Wired into headline and `safo-eval` | #689: five hardening fixes from SHIT PR 106 not yet applied (open issue; VERIFIED). `safo-draft` does not use it (see G4) |
+| Output validator (D2) | #659 | PR open (677; VERIFIED) | One fail-closed validator: fence-tolerant strict JSON with caps before parse, closed schema and labels, links, markup, shell constructs, control and bidi characters; reason codes only. Wired into headline and `safo-eval` | #689: five hardening fixes from SHIT PR 106 not yet applied (open issue; VERIFIED). `safo-draft` does not use it (see G3) |
 | Fail-closed draft (S4) | #679 | PR open (687; VERIFIED) | Draft refused before any confirmation or GitHub call on mentions, outside link and image hosts, shell text, leading dash | Implemented as a local rule set inside `localdraft.py`, separate from the D2 validator (VERIFIED: `_unsafe_output_reasons` in the diff) |
 | Reader and actor (D3) | #660 | PR open (676; VERIFIED) | Every D1 row names its decision point (display only, code rule, or human); a test rejects a path whose output reaches an effect without one; decision functions take only closed-set values | Covers the paths in the table. A path outside the table is outside the test (INFERRED) |
 | Detector (D4) | #661 | not started (issue open; no branch or PR found) | Nothing yet. Planned: a different checker model, fail closed, block rate measured | Needs the routing choice and D6 fixtures. Whether it earns its latency is undecided by design |
@@ -59,7 +62,7 @@ Ranked by confidentiality, integrity and availability impact. Security wins ties
 | G5 | **No measured effect.** D6 and D4 not started: no block rate, no false-block rate, no shared fixtures. Canaries cover one command | Low | Med | Med | Without rates, "defended" is a claim. False blocks hurt availability once a detector exists |
 | G6 | **Failover changes the trust set.** #632 adds a second provider, API keys and spend caps. Every guard must behave the same on whichever provider answers, and a failover must never loosen a guard (for example by skipping the truncation estimate for an unfamiliar window) | Med | Med | Med | Not a gap yet because #632 is not built. It becomes a gap the day it lands unless the guard sits above the provider choice |
 | G7 | **Operator experience for Claude-only or OpenAI-only setups is unmeasured.** The routing table names both families (VERIFIED: `docs/routing.md`), but no test runs the guards with one family absent (INFERRED) | Low | Low | Med | Cheap to test; matters for SHIT |
-| G8 | **Outbound text check (#686) and events-log reader (#693) are open.** Sensitive text can leave through a draft that passes the D2 rules | Med | Med | Low | Last because the draft path already needs a human confirmation unless `--yes` (VERIFIED: D1 table) |
+| G8 | **Outbound text check (#686) and events-log reader (#693) are open.** Sensitive text can leave through a draft that passes the current `safo-draft` local checks (those check mentions, links, shell text and a leading dash, not sensitive content; `modelout` is not applied to this path today, and after the G3 merge the same would hold for the merged rules) | Med | Med | Low | Last because the draft path already needs a human confirmation unless `--yes` (VERIFIED: D1 table) |
 
 ## 3. Options
 
@@ -68,7 +71,7 @@ and in what stops the next path from skipping it.
 
 ### Option A: one shared untrusted-text pipeline
 
-One module, for example an `untrusted_text` module, is the only way text that others wrote reaches a model. A caller passes a task
+One module, for example an `untrusted_text` module, is the only way text that others wrote reaches a model on the non-agent request and response paths (D1 rows that are model calls, not agent sessions). A caller passes a task
 description (instructions, the untrusted text, a closed output schema, the decision point) and receives either a
 validated value or a named refusal. The module does, in fixed order: size and window check, data frame with repeated
 instructions, canary, call through a transport adapter, output validation through `modelout`, event count. Transports
@@ -152,8 +155,8 @@ the import scan that makes bypass a test failure.
 
 Reasons:
 
-1. It is the only option that makes "a path forgot a layer" fail a test rather than depend on a reviewer noticing
-   (G2). Every open gap before this was found by reading a path (VERIFIED: the OPEN reasons in the D1 table), so the
+1. It makes "a path forgot a layer" fail a test rather than depend on a reviewer noticing (G2), at lower cost and
+   lower availability risk than C, which can reach the same test-detectable state only with the same bypass scan. Every open gap before this was found by reading a path (VERIFIED: the OPEN reasons in the D1 table), so the
    process is not self-correcting without it.
 2. It removes the duplicate validator (G3) and gives the #689 fixes one home.
 3. It puts the guard above the provider choice, which is what #632 needs (G6): a failover swaps the transport, not the
@@ -169,7 +172,10 @@ Whether D4 is worth its latency stays a measured decision, not a design one.
 ## 5. What each option means for SHIT as a configurable port
 
 SHIT is public. Port decisions already recorded in the pull requests: D2 is SHIT #99, D3 is SHIT #100, guard capture is
-SHIT #96 (VERIFIED: PR bodies). No other SHIT number is claimed here.
+SHIT #96 (VERIFIED: PR bodies). The pipeline port (Option A, after the owner's choice) is not a SAFO-only change, so it
+needs its own portable-edition issue as `CLAUDE.md` requires. That issue is not yet filed; the lead files it in SHIT
+(configurable, no private detail) before the first pipeline task starts, and the link is added here. Until then the
+port is tracked by this document only.
 
 | Option | Port shape | Configurable settings | What would be hard-coded wrongly |
 |---|---|---|---|
@@ -181,6 +187,14 @@ Operators with one provider use the same module with one adapter configured. Wit
 chosen by the task-class routing the operator already sets. A mixed or tool-less worker setup (SHIT's stated goal) needs
 only the local adapter. The port must not assume a Claude or OpenAI plan, a quota meter or a second provider (checked
 against the hard design rule above).
+
+## Decision
+
+The owner chose Option A on 2026-11-29: one shared untrusted-text pipeline, with the fixtures and conformance runner
+from Option B built first (the order in section 4). Option B's first two tasks are therefore the opening work, and C is
+rejected. H3 is still undefined (section 6). The design must work for an operator with Claude only, OpenAI only, or
+both; no part of the pipeline may require two providers or name a provider or model as a default. Q1 below is settled
+by this decision; Q2 to Q5 stay open.
 
 ## 6. The undefined decision "H3"
 
