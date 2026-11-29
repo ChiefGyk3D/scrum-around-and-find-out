@@ -85,9 +85,7 @@ def test_title_and_body_combined_forms_are_checked_for_commands() -> None:
         "**Note:** the build is green.",
         "Really? Yes it is.",
         "What? Nothing changed.",
-        "PowerShell is supported.",
-        "PowerShell 7 is supported.",
-        "Cmd is the old shell.",
+        "The PowerShell module is supported.",
         "Pick a number from 1 to 5.",
         "It works in about ~5 minutes.",
         "Weather is fine today.",
@@ -104,3 +102,47 @@ def test_round5_checks_run_in_bounded_time(text: str) -> None:
     start = time.monotonic()
     localdraft._unsafe_output_reasons(text)
     assert time.monotonic() - start < 5
+
+
+# round 6 (F-22 to F-24 and two automated-review items)
+ROUND6_REFUSED = [
+    # F-22: a backslash-newline joins a word, with no space inserted
+    "c\\\np victim",
+    "po\\\nwershell Get-Process",
+    "cm\\\nd.exe /c dir",
+    "en\\\nv rm x",
+    "r\\\nm victim",
+    # F-23: a Windows execution family with any operand is a command, prose word or not
+    "PowerShell.exe is payload",
+    "PoWeRsHeLl.ExE the payload",
+    "CMD.EXE is payload",
+    "Cscript.EXE is payload",
+    "Wscript is payload",
+    "PowerShell is supported",
+    "Cmd is the old shell",
+    # review item 1: quoted wrapper words and unclosed quotes keep the command table in force
+    "'env' rm victim 'y",
+    "sudo reboot '",
+    'doas reboot "',
+    "nohup x '",
+    "xargs rm 'y",
+    # review item 2: a glob in a path-qualified command word
+    "/bin/r? victim",
+    "/usr/b?n/rm victim",
+    "./r* victim",
+    # F-24 (documented over-blocks): quoted redirect and separator characters are read as shell syntax
+    'The value is ">out".',
+    'The example is "ok; rm victim".',
+]
+
+
+@pytest.mark.parametrize("text", ROUND6_REFUSED)
+def test_round6_forms_are_refused(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+
+
+def test_round6_split_word_is_one_line() -> None:
+    from safo import draftscan
+
+    assert draftscan.count_commands("c\\\np victim") == 1
+    assert draftscan.count_commands("a long prose line \\\ncontinues here") == 0

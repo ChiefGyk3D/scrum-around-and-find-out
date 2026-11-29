@@ -229,7 +229,7 @@ removed, operators stand apart), after list markers, quotes, headings and `NAME=
 first word the lexer returns is looked up. A shell or evaluator family with any redirection is a command. A segment
 with an unclosed quote is refused when its effective command word (after `NAME=value` prefixes, redirection words and
 wrappers) is in a table. A chain of wrappers that runs out of
-words is refused. Backslash continuations are joined first.
+words is refused. Backslash continuations are joined first, with nothing between the halves, so `c` and `p victim` split across lines is `cp victim`.
 
 The splice test follows the effective command word: it looks past assignment prefixes and wrappers, and refuses a
 positional or special parameter (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`, `$-`, `$$`) as a command word with arguments, and
@@ -248,6 +248,8 @@ already refused as HTML), a quotation line that starts with `>` and no space, a 
 that starts a line with a backslash, a quote splice or `$` inside the first word of a line (a Windows drive path at the start
 of a line), and any line holding `<(`, `>(` or `$'`. To reword, write a space around the comparison operator, put a
 space after the quote marker, or describe the command in prose instead of pasting it.
+
+Quoted text is not parsed for the structural layer: a quoted `>` or a quoted `;` followed by a command word (`The value is ">out".`, `"ok; rm victim"`) is read as shell syntax and refused. Reword without the quotes.
 
 Families covered (each table is best-effort):
 
@@ -271,9 +273,8 @@ Words that are also common English (`find`, `make`, `go`, `install`, `git`, `pyt
 lowercase, or in any case when a flag, path, variable, quote or inline-program flag follows. For a Unix shell or evaluator
 family, a capitalized name matches only with such a trailer, so `Bash is the default shell` passes and `Bash 'x'`
 does not. `PowerShell`, `Pwsh`, `Cmd`, `Cscript` and `Wscript` ignore case on their platforms, so a capitalized name
-with any operand that is not an ordinary prose word (`is`, `the`, a version number, and about 60 others) is a command:
-`PowerShell Get-Process` is refused, `PowerShell is supported` passes, and `PowerShell is Get-Process` (a cmdlet name or
-a known command after the prose word) is refused. A Windows executable suffix (`.exe`, `.com`, `.bat`, `.cmd`, in any
+with any operand is a command:
+`PowerShell Get-Process` is refused, and so is `PowerShell is supported`: no prose exemption exists for these names at the start of a line, because any operand could be a payload. Write "the PowerShell module" or put the name later in the sentence. A Windows executable suffix (`.exe`, `.com`, `.bat`, `.cmd`, in any
 case) is dropped before the family lookup, so a shell name with such a suffix is the same family as the bare name.
 
 Limits, stated plainly: a program missing from the tables (a new runner, a site-specific script, a function or alias, a

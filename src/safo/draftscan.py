@@ -461,7 +461,7 @@ def _logical_lines(text: str) -> list[str]:
     for line in text.splitlines():
         stripped = line.rstrip()
         if stripped.endswith("\\") and not stripped.endswith("\\\\"):
-            carry += stripped[:-1] + " "
+            carry += stripped[:-1]  # the shell joins the halves of a word with nothing between them
             continue
         out.append(carry + line)
         carry = ""
@@ -579,17 +579,6 @@ _ATTACHED_REDIRECT = re.compile(
 _HTML_TAG = re.compile(r"<[A-Za-z/!?][^\s<>]{0,60}>")
 _CONTRACTION = re.compile(r"^[A-Za-z]+(?:'(?:s|t|d|m|ll|re|ve)|')$", re.IGNORECASE)
 _WINDOWS_SHELLS = frozenset(["powershell", "pwsh", "cmd", "cscript", "wscript"])
-# words that follow a capitalized shell name in ordinary prose (`PowerShell is supported`)
-_PROSE_NEXT = frozenset(
-    [
-        "is", "are", "was", "were", "be", "been", "has", "have", "had", "can", "could", "will", "would", "should",
-        "may", "might", "must", "does", "do", "did", "the", "a", "an", "of", "for", "in", "on", "at", "to", "and",
-        "or", "as", "with", "without", "by", "from", "it", "its", "this", "that", "these", "those", "not", "no",
-        "also", "now", "then", "still", "only", "just", "only", "support", "supports", "supported", "script",
-        "scripts", "version", "versions", "shell", "shells", "session", "sessions", "profile", "module", "modules",
-    ]
-)  # fmt: skip
-_VERSION = re.compile(r"^v?\d[\d.x]*$")
 
 
 _ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -599,7 +588,6 @@ _REDIR_START = re.compile(r"^(?:\d{0,2}[<>]|&>)")
 _AMOUNT = re.compile(r"^\$\d[\d,.]*$")  # `$5`, `$12.50`: a price, not a positional parameter
 _TILDE = re.compile(r"^~[\w-]*(?:/|$)")
 _GLOB = re.compile(r"[*?\[]")
-_CMDLET = re.compile(r"^[A-Z][a-z]+-[A-Z]\w+$")
 _GLOB_MAX = 64
 
 
@@ -619,7 +607,7 @@ def _command_words(segment: str) -> Iterator[str]:
         if _REDIR_START.match(word) or _ASSIGN_WORD.match(word) or (wrapper and word[:1] == "-"):
             continue
         yield word
-        if word.rsplit("/", 1)[-1].lower() in _WRAPPERS:
+        if word.strip("'\"\\").rsplit("/", 1)[-1].lower() in _WRAPPERS:
             wrapper = True
         elif not wrapper:
             return
@@ -628,7 +616,12 @@ def _command_words(segment: str) -> Iterator[str]:
 @lru_cache(maxsize=4096)
 def _glob_names_a_command(pattern: str) -> bool:
     """Whether a shell glob could expand to a command name the tables know (`[r]m`, `r?`)."""
-    return len(pattern) > _GLOB_MAX or any(fnmatchcase(k, pattern) for k in _KNOWN)
+    if len(pattern) > _GLOB_MAX:
+        return True
+    *dirs, name = re.split(r"[/\\]", pattern)
+    if pattern[:1] in "/.~" and any(_GLOB.search(d) for d in dirs):
+        return True  # a glob in a directory of a path-qualified word could name anything
+    return bool(_GLOB.search(name)) and any(fnmatchcase(k, name) for k in _KNOWN)  # the program is the basename
 
 
 def _holds_expansion(word: str, has_args: bool) -> bool:
@@ -670,7 +663,7 @@ def _unclosed_hit(segment: str) -> bool:
     for word in _command_words(segment):
         plain = word.strip("'\"\\")
         base = plain.rsplit("/", 1)[-1].lower()
-        if plain and base not in _WRAPPERS and (base in _CMD_ANY or _is_known(plain)):
+        if plain and (base in _CMD_ANY or (base not in _WRAPPERS and _is_known(plain))):
             return True
     return False
 
@@ -725,10 +718,8 @@ def _is_command(segment: str, depth: int = 0) -> bool:
             return True
         if len(words) < 2:
             return False
-        if fam in _WINDOWS_SHELLS:  # these platforms ignore case: a capitalized name with a real operand is a command
-            prose = words[1].lower() in _PROSE_NEXT or _VERSION.match(words[1])
-            if not prose or any(_CMDLET.match(w) or _is_known(w) for w in words[2:]):
-                return True
+        if fam in _WINDOWS_SHELLS:
+            return True  # these platforms ignore case: a known name with any operand is a command, prose word or not
         return bool(_ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest))
     if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
         if len(words) < 2:
