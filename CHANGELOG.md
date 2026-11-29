@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
+  executable link schemes, shell-shaped text (no override flag; path-qualified and wrapped shell pipes included), bare `www.` links, malformed link destinations, option-shaped text, control and bidi characters,
+  and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.
+
 - `safo ready` and idle policy (#674): one deterministic ready-work source, event-driven warn-by-default enforcement,
   owner-message protection, debounce, gap and hourly block caps, and counts-only degraded handling. Review round: the
   hook message carries no card text; state directories are created owner-only and never chmodded, symlinked or foreign

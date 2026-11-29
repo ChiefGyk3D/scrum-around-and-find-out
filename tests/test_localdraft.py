@@ -148,7 +148,7 @@ def test_interactive_accept_files(env: Env) -> None:
         ("serial: ABC123XYZ", "serial"),
         ("de W1AW calling", "callsign"),
         ("grid EM48ab is mine", "grid square"),
-        ("https://claude.ai/code/session_abc", "session URL"),
+        ("https://claude.ai/code/session_abc", "unsafe-link-host count=1"),
         ("Claude-Session: abc", "Session trailer"),
     ],
 )
@@ -159,7 +159,10 @@ def test_checks_refuse_and_name_reason(env: Env, bad: str, reason: str) -> None:
     assert code == 1
     assert reason in out + err
     assert env.read("gh.args") == ""
-    assert bad in out  # the failed draft is still shown (unless a private deny entry matched, see round 4b tests)
+    if "unsafe-" in out:
+        assert bad not in out
+    else:
+        assert bad in out  # older private-data checks still show text unless a private deny entry matched
 
 
 def test_checks_allow_placeholders_and_clean_text(env: Env) -> None:
@@ -1863,13 +1866,14 @@ def test_r13_standalone_lookalikes_pass() -> None:
         "done " + cross,
         cross + " failed",
         cross + _SELECTOR + " failed",
-        "- " + red + " down\n- " + green + " up\n- " + yellow + " slow",
         "status: " + red + ", then " + green + ".",
         "3 " + m + " 4",
         "(" + red + ")",
         "a " + cross + _SELECTOR + ", b",
     ):
         assert _why(text) == [], ascii(text)
+
+    assert "unsafe-option count=1" in _why("- " + red + " down\n- " + green + " up\n- " + yellow + " slow")
 
 
 def test_r13_selector_forms_are_judged_like_plain_forms() -> None:
