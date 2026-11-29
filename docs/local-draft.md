@@ -274,7 +274,7 @@ does not. `PowerShell`, `Pwsh`, `Cmd`, `Cscript` and `Wscript` ignore case on th
 with any operand that is not an ordinary prose word (`is`, `the`, a version number, and about 60 others) is a command:
 `PowerShell Get-Process` is refused, `PowerShell is supported` passes, and `PowerShell is Get-Process` (a cmdlet name or
 a known command after the prose word) is refused. A Windows executable suffix (`.exe`, `.com`, `.bat`, `.cmd`, in any
-case) is dropped before the family lookup, so `PowerShell.exe` and `CMD.EXE` are the same family as `PowerShell`/`cmd`.
+case) is dropped before the family lookup, so a shell name with such a suffix is the same family as the bare name.
 
 Limits, stated plainly: a program missing from the tables (a new runner, a site-specific script, a function or alias, a
 less common interpreter) passes; a command written mid-sentence after prose (`then run rm x`) passes; a sentence that
