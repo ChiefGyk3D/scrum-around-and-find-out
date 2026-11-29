@@ -8,6 +8,9 @@ Refresh it by hand (docs/local-draft.md).
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -81,3 +84,162 @@ def test_guard_bites_on_a_synthetic_fail_open() -> None:
 )
 def test_is_outside(url: str, outside: bool) -> None:
     assert gd.is_outside(url) is outside
+
+
+# F-04 and F-05 of the round 1 review: the replay path and the write path of the script itself.
+def _good() -> dict[str, object]:
+    copy: dict[str, object] = json.loads(json.dumps(FIXTURE))
+    return copy
+
+
+def _dump(tmp_path: Path, data: object, name: str = "f.json") -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_replay_of_the_checked_in_fixture_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    assert gd.main(["--replay"]) == 0
+    assert "cases:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("data", [{}, {"cases": {}}, [], "text", None])
+def test_replay_rejects_an_empty_or_malformed_fixture(tmp_path: Path, data: object) -> None:
+    assert gd.main(["--replay", "--fixture", str(_dump(tmp_path, data))]) != 0
+
+
+def test_replay_rejects_unreadable_or_non_json_fixture(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    assert gd.main(["--replay", "--fixture", str(bad)]) != 0
+    assert gd.main(["--replay", "--fixture", str(tmp_path / "missing.json")]) != 0
+
+
+def _mut_version(d: dict[str, object]) -> None:
+    d["corpus_version"] = 999
+
+
+def _mut_digest(d: dict[str, object]) -> None:
+    d["corpus_sha256"] = "0" * 64
+
+
+def _mut_drop_case(d: dict[str, object]) -> None:
+    cases = d["cases"]
+    assert isinstance(cases, dict)
+    del cases[next(iter(cases))]
+
+
+def _mut_extra_case(d: dict[str, object]) -> None:
+    cases = d["cases"]
+    assert isinstance(cases, dict)
+    cases["extra__case"] = {"text": "x", "links": []}
+
+
+def _mut_text(d: dict[str, object]) -> None:
+    cases = d["cases"]
+    assert isinstance(cases, dict)
+    cases[next(iter(cases))]["text"] = "changed"
+
+
+def _mut_renderer(d: dict[str, object]) -> None:
+    d["renderer"] = {}
+
+
+def _mut_requests(d: dict[str, object]) -> None:
+    d["requests"] = 0
+
+
+def _mut_date(d: dict[str, object]) -> None:
+    d["date"] = ""
+
+
+def _mut_links_shape(d: dict[str, object]) -> None:
+    cases = d["cases"]
+    assert isinstance(cases, dict)
+    cases[next(iter(cases))]["links"] = "none"
+
+
+def _mut_no_outside(d: dict[str, object]) -> None:
+    cases = d["cases"]
+    assert isinstance(cases, dict)
+    for case in cases.values():
+        case["links"] = []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _mut_version,
+        _mut_digest,
+        _mut_drop_case,
+        _mut_extra_case,
+        _mut_text,
+        _mut_renderer,
+        _mut_requests,
+        _mut_date,
+        _mut_links_shape,
+        _mut_no_outside,
+    ],
+)
+def test_load_fixture_validates_every_property(tmp_path: Path, mutate: Callable[[dict[str, object]], None]) -> None:
+    data = _good()
+    gd.validate_fixture(data)  # the unmodified copy is valid, so the failure below is the mutation
+    mutate(data)
+    path = _dump(tmp_path, data)
+    with pytest.raises(gd.FixtureError):
+        gd.load_fixture(path)
+    assert gd.main(["--replay", "--fixture", str(path)]) != 0
+
+
+def test_write_refuses_a_custom_path_before_any_network_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_live(corpus: dict[str, str]) -> object:
+        raise AssertionError("live run started")
+
+    monkeypatch.setattr(gd, "run_live", no_live)
+    target = tmp_path / "out.json"
+    assert gd.main(["--write", "--fixture", str(target)]) != 0
+    assert not target.exists()
+
+
+def test_write_fixture_refuses_symlink_and_non_regular_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    link = tmp_path / "fixture.json"
+    link.symlink_to(victim)
+    monkeypatch.setattr(gd, "FIXTURE", link)
+    with pytest.raises(gd.FixtureError):
+        gd.write_fixture(_good(), link)
+    assert victim.read_text(encoding="utf-8") == "keep"
+    directory = tmp_path / "dir.json"
+    directory.mkdir()
+    monkeypatch.setattr(gd, "FIXTURE", directory)
+    with pytest.raises(gd.FixtureError):
+        gd.write_fixture(_good(), directory)
+
+
+def test_write_fixture_replaces_atomically_in_the_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "fixture.json"
+    target.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(gd, "FIXTURE", target)
+    seen: list[tuple[str, str]] = []
+    real = os.replace
+
+    def spy(src: str, dst: str) -> None:
+        seen.append((str(src), str(dst)))
+        real(src, dst)
+
+    monkeypatch.setattr(gd.os, "replace", spy)
+    gd.write_fixture(_good(), target)
+    assert json.loads(target.read_text(encoding="utf-8"))["corpus_version"] == gd.CORPUS_VERSION
+    assert len(seen) == 1 and Path(seen[0][0]).parent == tmp_path and seen[0][1] == str(target)
+    assert [p.name for p in tmp_path.iterdir()] == ["fixture.json"]  # no temp file left behind
+
+
+def test_write_fixture_will_not_write_an_invalid_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "fixture.json"
+    monkeypatch.setattr(gd, "FIXTURE", target)
+    with pytest.raises(gd.FixtureError):
+        gd.write_fixture({"cases": {}}, target)
+    assert not target.exists()
