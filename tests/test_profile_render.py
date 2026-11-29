@@ -239,7 +239,7 @@ def test_the_hard_rule_comes_before_the_persona_text_in_a_claude_profile(tmp_pat
 
 def test_nothing_renders_for_an_agent_without_a_profile(tmp_path: Path) -> None:
     ids = {r.agent_id for r in render_harness(verified(tmp_path)).values()}
-    assert ids == {"claude-haiku", "claude-sonnet", "codex", "copilot", "ollama"}
+    assert ids == {"claude-fable", "claude-haiku", "claude-sonnet", "codex", "copilot", "ollama"}
 
 
 # -- the renderer refuses, it never repairs or truncates --------------------------------------------------------------

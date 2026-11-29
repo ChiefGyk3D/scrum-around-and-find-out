@@ -238,7 +238,7 @@ def test_an_output_directory_moved_at_the_very_end_is_still_an_error(
     monkeypatch.setattr(ht, "_seam", move)
     code, err = run(script, "--write", capsys)
     assert code == 1 and "the output directory moved during the run" in err
-    assert len([p for p in away.rglob("*") if p.is_file()]) == 11
+    assert len([p for p in away.rglob("*") if p.is_file()]) == 13
 
 
 def test_an_ancestor_replaced_by_a_link_to_the_same_place_during_the_run_is_caught(
