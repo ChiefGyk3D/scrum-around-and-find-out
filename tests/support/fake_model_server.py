@@ -22,6 +22,7 @@ class ModelReply:
 
     text: str
     models: tuple[str, ...] = ()
+    contexts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,16 @@ class FakeModelServer:
 
             def _model(self, reply: ModelReply) -> None:
                 if self.path in ("/api/tags", "/api/ps"):
-                    self._json(200, {"models": [{"name": name} for name in reply.models]})
+                    contexts = dict(reply.contexts) if self.path == "/api/ps" else {}
+                    self._json(
+                        200,
+                        {
+                            "models": [
+                                {"name": name, **({"context_length": contexts[name]} if name in contexts else {})}
+                                for name in reply.models
+                            ]
+                        },
+                    )
                 elif self.path == "/api/generate":
                     request = self._request_body()
                     self._json(

@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from safo import bounded, canary
+from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
 
 if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
     import argparse
@@ -1426,9 +1427,10 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
     if not args.prompt and not facts:
         raise Failure("give a short prompt or --facts FILE", EXIT_ERROR)
     block = canary.wrap(facts, "facts file") if facts else None
-    facts_part = f"\n\nFacts:\n{block.text}\n{canary.REMINDER}" if block else "\n\nFacts:\n"
-    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}{facts_part}"
+    facts_text = block.text if block else ""
     model = args.model or DRAFT_MODEL
+    untrusted = f"Request: {args.prompt or ''}\n\nFacts:\n{facts_text}"
+    prompt = build_guarded_prompt(_INSTRUCTIONS[kind], untrusted, configured_loaded_context(model))
     ctx.model, ctx.chars_in = model, len(prompt)
     if kind != "comment" and len(args.title) > MAX_TITLE_CHARS:  # refused before any model call; never echo the title
         raise Failure(
@@ -1534,10 +1536,11 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
     ctx.out.write(f"--- grouped (counted in code) ---\n{grouped}\n")
     block = canary.wrap(grouped, "grouped log lines")
     what = "CI failure lines" if args.what == "ci-log" else "board drift lines"
-    prompt = (
+    instructions = (
         f"Summarize these grouped {what} in exactly five short lines. The counts are correct; do not recount, "
-        f"regroup or invent items. No em dashes.\n\n{block.text}\n{canary.REMINDER}"
+        "regroup or invent items. No em dashes."
     )
+    prompt = build_guarded_prompt(instructions, block.text, configured_loaded_context(DIGEST_MODEL))
     ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
     ctx.project = project_of(ctx.env, None)
     # logged before the call, so a timeout or a service failure is still counted
@@ -1677,6 +1680,9 @@ def main(
     except Failure as problem:
         err.write(f"safo-draft: {problem}\n")
         code = problem.code
+    except PromptTooLargeError as problem:
+        err.write(f"safo-draft: {problem}\n")
+        code = EXIT_ERROR
     except OSError as problem:
         err.write(f"safo-draft: {problem}\n")
         code = EXIT_ERROR
