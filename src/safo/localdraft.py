@@ -53,7 +53,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TextIO
 
-from safo import bounded
+from safo import bounded, draftscan
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -1011,6 +1011,15 @@ def _unsafe_output_reasons(
     shell += int("|" in text and bool(_PIPE_TO_SHELL.search(text)))
     if shell:
         reasons.append(f"unsafe-shell count={shell}")
+    for rule, found in (
+        ("unsafe-secret", draftscan.count_secrets(text)),
+        ("unsafe-national-id", draftscan.count_national_ids(text)),
+        ("unsafe-phone", draftscan.count_phones(text)),
+        ("unsafe-address", draftscan.count_addresses(text)),
+        ("unsafe-command", draftscan.count_commands(text)),
+    ):
+        if found:
+            reasons.append(f"{rule} count={found}")
     option_count = int(text.startswith("-")) + len(_OPTION_LINE.findall(text[1:] if text.startswith("-") else text))
     if option_count:
         reasons.append(f"unsafe-option count={option_count}")
@@ -1447,6 +1456,8 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             why = [_reason_class(x) for x in why if _UNCHECKED in x or _DENY_MARK in x]
         elif any(_DENY_MARK in x for x in why):
             ctx.out.write(f"--- draft {kind} withheld: it matched a private deny entry ---\n")  # never echo the value
+        elif why:  # any other refusal: the draft may hold the private value that matched, so it is never echoed
+            ctx.out.write(f"--- draft {kind} withheld: it failed the checks below ---\n")
         else:
             ctx.out.write(f"--- draft {kind} ---\n{body}\n--- end draft ---\n")
         if why:

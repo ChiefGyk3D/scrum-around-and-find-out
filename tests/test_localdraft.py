@@ -143,7 +143,7 @@ def test_interactive_accept_files(env: Env) -> None:
     "bad,reason",
     [
         ("this " + chr(0x2014) + " that", "em dash"),
-        ("ssh to 192.168.1.20 now", "IP address"),
+        ("reach 192.168.1.20 now", "IP address"),
         ("see box01.lan for it", "hostname"),
         ("serial: ABC123XYZ", "serial"),
         ("de W1AW calling", "callsign"),
@@ -159,10 +159,7 @@ def test_checks_refuse_and_name_reason(env: Env, bad: str, reason: str) -> None:
     assert code == 1
     assert reason in out + err
     assert env.read("gh.args") == ""
-    if "unsafe-" in out:
-        assert bad not in out
-    else:
-        assert bad in out  # older private-data checks still show text unless a private deny entry matched
+    assert bad not in out  # every refused draft is withheld, whichever rule matched
 
 
 def test_checks_allow_placeholders_and_clean_text(env: Env) -> None:
@@ -1042,11 +1039,11 @@ def test_r4b6_deny_hit_in_the_title_never_prints_the_title(env: Env) -> None:
     assert "Acme" not in out + err
 
 
-def test_r4b6_other_failures_still_print_the_draft(env: Env) -> None:
+def test_r4b6_other_failures_are_withheld_too(env: Env) -> None:
     _deny_file(env, "Acme Corp\n")
     (env.dir / "llm.reply").write_text("de W1AW\n\nPart of epic #445")
     code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
-    assert code == localdraft.EXIT_REFUSED and "de W1AW" in out
+    assert code == localdraft.EXIT_REFUSED and "de W1AW" not in out and "withheld" in out
 
 
 def test_r4b6_short_value_is_a_config_error_naming_the_line_not_the_value(env: Env) -> None:
@@ -1975,11 +1972,13 @@ def test_r14_overlong_text_still_names_the_deny_entry() -> None:
     assert any(_DENY in x and "#1" in x for x in why) and any("too long to check safely" in x for x in why)
 
 
-def test_r14_normal_refusal_still_prints_the_draft(env: Env) -> None:
+def test_r14_normal_refusal_is_withheld_with_its_own_notice(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = "ZebraEmployer"
     (env.dir / "llm.reply").write_text("call KB1ABC now\n\nPart of epic #445")
     code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
-    assert code == localdraft.EXIT_REFUSED and "call KB1ABC now" in out and _WITHHELD not in out
+    assert (
+        code == localdraft.EXIT_REFUSED and "call KB1ABC now" not in out and _WITHHELD not in out and "withheld" in out
+    )
 
 
 # the bounded deny paths, called directly (a mutation that dropped them once survived the suite)

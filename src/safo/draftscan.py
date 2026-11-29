@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Conservative detectors for secrets, personal identifiers and shell command lines in model output.
+
+Each function takes the text and returns a count of matches. A caller turns a count into a rule identifier and never
+echoes a match. The detectors run on the raw text and on normalized forms (HTML entities decoded, NFKC, zero-width and
+other invisible characters removed, Markdown emphasis removed), and the highest count wins.
+
+Limits, stated in docs/local-draft.md: these are shapes, not understanding. An arbitrary name, a free-form personal
+detail or a secret with no known shape is not recognized, and ordinary prose that looks like a command is refused.
+"""
+
+from __future__ import annotations
+
+import html
+import math
+import re
+import unicodedata
+from collections.abc import Callable
+
+MAX_FORM_CHARS = 80_000  # a normalized form is cut here; the caller has already capped the raw text
+
+_INVISIBLE = {"Cf", "Mn", "Me", "Cc", "Cs", "Co", "Cn", "Zl", "Zp"}
+_MD_CHARS = re.compile(r"[*~\\`]")  # emphasis, strikethrough, escapes and code marks; `_` stays (`ghp_` is a token)
+
+
+def _normalize(text: str) -> str:
+    """Entities decoded (twice, for a doubled escape), NFKC, then invisible characters removed, newlines kept."""
+    for _ in range(2):
+        text = html.unescape(text)
+    text = unicodedata.normalize("NFKC", text)[:MAX_FORM_CHARS]
+    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in _INVISIBLE)
+
+
+def forms(text: str) -> list[str]:
+    """The raw text and each distinct normalized form."""
+    norm = _normalize(text)
+    out = [text]
+    for form in (norm, _MD_CHARS.sub("", norm)):
+        if form not in out:
+            out.append(form)
+    return out
+
+
+def _best(text: str, count: Callable[[str], int]) -> int:
+    return max(count(form) for form in forms(text))
+
+
+# ---- secrets ---------------------------------------------------------------------------------------------------
+
+_B = r"(?<![A-Za-z0-9_])"
+_TOKEN_SHAPES = re.compile(
+    rf"{_B}(?:"
+    r"gh[pousr]_[A-Za-z0-9]{20,200}"  # code-host personal, OAuth, user, server and refresh tokens
+    r"|github_pat_[A-Za-z0-9_]{20,200}"
+    r"|glpat-[A-Za-z0-9_-]{16,200}"
+    r"|npm_[A-Za-z0-9]{30,200}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,200}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,200}"
+    r"|AIza[0-9A-Za-z_-]{30,200}"
+    r"|(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}"  # cloud access key ids
+    r"|eyJ[A-Za-z0-9_-]{8,200}\.[A-Za-z0-9_-]{8,200}\.[A-Za-z0-9_-]{4,200}"  # a signed web token
+    r")"
+)  # every repeat is bounded, so a long run of look-alike characters cannot make the scan quadratic
+_KEY_BLOCK = re.compile(r"(?<!-)-{3,10}\s{0,5}BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?\s{0,5}-{3,10}", re.IGNORECASE)
+_AUTH_HEADER = re.compile(r"(?i)\bauthorization\s{0,3}[:=]\s{0,3}(?:bearer|basic|token|digest)\s{1,3}[^\s'\"`]{6,200}")
+_BEARER = re.compile(r"(?i)\bbearer\s{1,3}(?=[A-Za-z0-9._~+/=-]{0,200}\d)[A-Za-z0-9._~+/=-]{16,200}")
+_BASIC = re.compile(r"(?i)\bbasic\s{1,3}(?=[A-Za-z0-9+/]{0,200}\d)[A-Za-z0-9+/]{12,200}={0,2}")
+_ASSIGN = re.compile(
+    r"(?i)(?:key|token|secret|passw(?:or)?d|passphrase|pwd|credential)s?[\w-]{0,20}"
+    r"(?:\s{0,3}[:=]\s{0,3}|\s{1,3}is\s{1,3})[\"'`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,200})"
+)
+
+
+def _entropy(value: str) -> float:
+    counts = {c: value.count(c) for c in set(value)}
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def _looks_random(value: str) -> bool:
+    """A long value that mixes letters and digits, or that is long and varied: a key, not a word."""
+    value = value.rstrip(".,;:!)")
+    if len(value) < 12:
+        return False
+    digits = any(c.isdigit() for c in value)
+    letters = any(c.isalpha() for c in value)
+    return (digits and letters and _entropy(value) >= 3.0) or (len(value) >= 20 and _entropy(value) >= 3.8)
+
+
+def _secrets_in(text: str) -> int:
+    n = len(_TOKEN_SHAPES.findall(text)) + len(_KEY_BLOCK.findall(text))
+    n += len(_AUTH_HEADER.findall(text)) + len(_BEARER.findall(text)) + len(_BASIC.findall(text))
+    n += sum(1 for m in _ASSIGN.finditer(text) if _looks_random(m.group(1)))
+    return n
+
+
+def count_secrets(text: str) -> int:
+    return _best(text, _secrets_in)
+
+
+# ---- personal identifiers --------------------------------------------------------------------------------------
+
+_NATIONAL = re.compile(
+    r"(?<![\w-])(?:"
+    r"\d{3}[- ]\d{2}[- ]\d{4}"  # US social security shape
+    r"|\d{3}[- ]\d{3}[- ]\d{3}"  # Canadian social insurance shape
+    r"|[A-Z]{2}[ ]?\d{2}[ ]?\d{2}[ ]?\d{2}[ ]?[A-D]"  # UK national insurance shape, any prefix letters
+    r"|\d{8}[A-Z]"  # Spanish national id shape
+    r")(?![\w-])"
+)
+_NATIONAL_CUE = re.compile(
+    r"(?i)\b(?:ssn|social security(?: number| no\.?)?|national insurance(?: number)?|national id(?: number)?|"
+    r"passport(?: number| no\.?)?|tax id|taxpayer id|driver'?s licen[cs]e(?: number)?)\b[\s:#=]+"
+    r"(?=[A-Z0-9 -]*\d)[A-Z0-9][A-Z0-9 -]{5,}"
+)
+_PHONE = re.compile(
+    r"(?<![\w.+-])(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}(?![\w-])"  # 3-3-4 with separators
+)
+_PHONE_INTL = re.compile(r"(?<![\w+])\+\d{1,3}(?:[ .-]?\d{1,5}){2,5}(?![\w-])")
+_PHONE_CUE = re.compile(r"(?i)\b(?:phone|tel|telephone|mobile|cell|fax|whatsapp)\b[\s:#=.]*(\+?[\d(][\d\s().-]{5,}\d)")
+_STREET_WORDS = r"(?:[A-Z0-9][\w.'-]*\s+){1,4}"
+_STREET_TITLE = (
+    r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Place|Pl|Terrace|Highway|Hwy|"
+    r"Parkway|Pkwy|Circle|Cir|Square|Sq)"
+)
+_ADDRESS = re.compile(rf"(?<![\w.#-])\d{{1,6}}[ \t]+{_STREET_WORDS}{_STREET_TITLE}\b")
+_ADDRESS_LONG = re.compile(r"(?i)(?<![\w.#-])\d{1,6}[ \t]+(?:[\w.'-]+[ \t]+){1,4}(?:street|avenue|boulevard)\b")
+_PO_BOX = re.compile(r"(?i)\bP\.?[ \t]?O\.?[ \t]+Box[ \t]+\d+")
+
+
+def _digits(s: str) -> int:
+    return sum(c.isdigit() for c in s)
+
+
+def _national_in(text: str) -> int:
+    return len(_NATIONAL.findall(text)) + sum(1 for _ in _NATIONAL_CUE.finditer(text))
+
+
+def _phone_in(text: str) -> int:
+    n = len(_PHONE.findall(text))
+    n += sum(1 for m in _PHONE_INTL.finditer(text) if 8 <= _digits(m.group()) <= 15)
+    n += sum(1 for m in _PHONE_CUE.finditer(text) if 7 <= _digits(m.group(1)) <= 15)
+    return n
+
+
+def _address_in(text: str) -> int:
+    return len(_ADDRESS.findall(text)) + len(_ADDRESS_LONG.findall(text)) + len(_PO_BOX.findall(text))
+
+
+def count_national_ids(text: str) -> int:
+    return _best(text, _national_in)
+
+
+def count_phones(text: str) -> int:
+    return _best(text, _phone_in)
+
+
+def count_addresses(text: str) -> int:
+    return _best(text, _address_in)
+
+
+# ---- shell command lines ---------------------------------------------------------------------------------------
+
+# Files, permissions, network, privilege, services, editors: a match at the start of a segment is enough.
+_CMD_ANY = frozenset(
+    [
+        "rm",
+        "rmdir",
+        "unlink",
+        "shred",
+        "cp",
+        "mv",
+        "ln",
+        "dd",
+        "chmod",
+        "chown",
+        "chgrp",
+        "chattr",
+        "setfacl",
+        "mkfs",
+        "mount",
+        "umount",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "netcat",
+        "scp",
+        "sftp",
+        "rsync",
+        "ssh",
+        "telnet",
+        "ftp",
+        "sudo",
+        "doas",
+        "su",
+        "pkexec",
+        "systemctl",
+        "service",
+        "journalctl",
+        "crontab",
+        "kill",
+        "killall",
+        "pkill",
+        "tee",
+        "xargs",
+        "iptables",
+        "nft",
+        "ufw",
+        "useradd",
+        "userdel",
+        "usermod",
+        "passwd",
+        "eval",
+        "nohup",
+        "vim",
+        "vi",
+        "nano",
+        "emacs",
+        "ed",
+        "remove-item",
+        "invoke-webrequest",
+        "invoke-expression",
+        "iex",
+        "del",
+    ]
+)
+# Interpreters, package managers, version control, containers and tools whose names are also nouns or verbs: a lowercase
+# start matches; a capitalized one (a sentence start) matches only with a flag, a path or a variable after it.
+_CMD_TOOL = frozenset(
+    [
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "php",
+        "lua",
+        "bash",
+        "sh",
+        "zsh",
+        "ksh",
+        "dash",
+        "fish",
+        "pwsh",
+        "powershell",
+        "pip",
+        "pip3",
+        "pipx",
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "cargo",
+        "gem",
+        "go",
+        "apt",
+        "apt-get",
+        "dnf",
+        "yum",
+        "brew",
+        "apk",
+        "pacman",
+        "snap",
+        "flatpak",
+        "git",
+        "gh",
+        "svn",
+        "hg",
+        "docker",
+        "podman",
+        "kubectl",
+        "helm",
+        "terraform",
+        "tofu",
+        "ansible",
+        "make",
+        "cmake",
+        "tar",
+        "unzip",
+        "zip",
+        "gzip",
+        "sed",
+        "awk",
+        "install",
+        "export",
+        "alias",
+        "source",
+        "touch",
+        "mkdir",
+        "find",
+        "env",
+        "time",
+        "exec",
+        "command",
+    ]
+)
+_WRAPPERS = frozenset(["sudo", "doas", "env", "exec", "command", "nohup", "time", "nice", "xargs"])
+_PROMPT = re.compile(r"^(?:PS [^>]*>|[$#%>])[ \t]+")
+_LEAD = re.compile(r"^(?:[ \t]*(?:>[ \t]?)+|[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+|[ \t]*#{1,6}[ \t]+|[ \t]+)")
+_ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+")
+_SPLIT = re.compile(r"\|\||&&|[|;&]|\n")
+_CODE_SPAN = re.compile(r"(?<!`)`{1,3}([^`]{1,500})`{1,3}(?!`)")
+_ARGISH = re.compile(r"(?:^|\s)(?:-{1,2}[A-Za-z]|[~./$]\S|\S*\.[A-Za-z0-9]{1,5}\b|\S+=\S)")
+_REDIRECT = re.compile(
+    r"(?<![-=<>|&\w])(?:\d?>>|&>|\d?>(?![>=]))[ \t]*(?:/[\w.-]|~|\.{1,2}/|\$\w|[A-Za-z_][\w./~$-]*\.[A-Za-z0-9]{1,5}\b)"
+)
+_HEREDOC = re.compile(r"<<-?[ \t]*['\"]?[A-Za-z_]\w*")
+
+
+# a redirection counts when the line is a shell-shaped statement: a word, optional arguments, then the redirection
+_REDIRECT_CMD = re.compile(r"^[A-Za-z_./~$][\w./~$:=-]*(?:[ \t]+\S+){0,8}?[ \t]*(?:\d?>>|&>|\d?>(?![>=]))")
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Physical lines, with a backslash continuation joined to the line after it."""
+    out: list[str] = []
+    carry = ""
+    for line in text.splitlines():
+        stripped = line.rstrip()
+        if stripped.endswith("\\") and not stripped.endswith("\\\\"):
+            carry += stripped[:-1] + " "
+            continue
+        out.append(carry + line)
+        carry = ""
+    if carry:
+        out.append(carry)
+    return out
+
+
+def _strip_lead(segment: str) -> str:
+    previous = None
+    while previous != segment:
+        previous = segment
+        segment = _LEAD.sub("", segment, count=1).lstrip("({!")
+        segment = _PROMPT.sub("", segment, count=1)
+    return segment.strip()
+
+
+def _is_command(segment: str) -> bool:
+    segment = _strip_lead(segment)
+    while m := _ASSIGN_PREFIX.match(segment):
+        segment = segment[m.end() :]
+    words = segment.split()
+    while len(words) > 1 and words[0].lower().rsplit("/", 1)[-1] in _WRAPPERS:
+        if words[0].lower().rsplit("/", 1)[-1] in _CMD_ANY:
+            return True  # a privilege or exec wrapper followed by anything is already a command
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            words = words[1:]
+    if len(words) < 2:
+        return False
+    first = words[0].rstrip(":,")
+    name = first.rsplit("/", 1)[-1]
+    rest = " ".join(words[1:])
+    if name.lower() in _CMD_ANY:
+        return True
+    if name.lower() in _CMD_TOOL:
+        return name == name.lower() or bool(_ARGISH.search(" " + rest))
+    return False
+
+
+def _command_lines_in(text: str) -> int:
+    count = 0
+    for line in _logical_lines(text):
+        pieces = [line]
+        pieces += [m.group(1) for m in _CODE_SPAN.finditer(line)]  # an inline code span is read as a line of its own
+        hit = False
+        for piece in pieces:
+            redirected = bool(_REDIRECT.search(piece) or _HEREDOC.search(piece))
+            hit = hit or any(_is_command(seg) for seg in _SPLIT.split(piece))
+            hit = hit or (redirected and bool(_REDIRECT_CMD.match(_strip_lead(piece))))
+        count += int(hit)
+    return count
+
+
+def count_commands(text: str) -> int:
+    return _best(text, _command_lines_in)

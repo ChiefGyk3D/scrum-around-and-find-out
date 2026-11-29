@@ -33,6 +33,10 @@ safo audit | safo-draft digest board-drift -
   session link) and over-block on purpose; a shape that is not listed here is not caught.
 - **Private values nobody told the tool about are not guaranteed.** A hostname without a private suffix, an address
   written in words, a name the deny file lacks: all pass.
+- **Secrets and personal identifiers are refused by shape only.** The tool refuses what it can recognize (see
+  "Secret, identifier and command shapes" below). Arbitrary names and free-form personal details cannot be recognized
+  reliably, and a secret with no known shape passes. A human review of every draft stays mandatory: the confirmation
+  prompt (or `--yes`, which you take responsibility for) is the last check, not the detectors.
 - The checks run on the draft, not on what the model was sent: `--facts` and the prompt go to the local model only.
 
 ## What it does
@@ -40,7 +44,7 @@ safo audit | safo-draft digest board-drift -
 - **Models.** `issue`, `pr` and `comment` always use `gemma4:12b`, whatever the input length (run4 scored it 0.78 on
   issue drafts and 0.89 on PR summaries against 0.51 and 0.27 for `qwen3.5:4b`); `--model` overrides. The `digest`
   subcommands still use `qwen3.5:4b`, since they send only short grouped lines and run4 did not measure them. `llm-local` is always called with stdin from /dev/null, because it hangs on an open stdin.
-- **Checks before filing** (a failing draft is printed with the reasons and never filed, even with `--yes`). The
+- **Checks before filing** (a failing draft is withheld, never printed, and never filed, even with `--yes`; the output lists the failed rules only). The
   same checks run on the body and on `--title` (a title failure is named `title: ...`): no em dash (U+2014 and the
   look-alike dashes; the horizontal bar U+2015 is not blocked), no IPv4 or IPv6 address, no
   `.lan`/`.local`/`.internal` style hostname, no serial number (`serial`, `serial number`, `s/n`, `SN` followed by a
@@ -176,14 +180,51 @@ safo audit | safo-draft digest board-drift -
   state is unknown: check with `gh` before retrying.
 - **Unsafe model output.** Before any confirmation or GitHub call, drafts reject user or team `@mentions`, links and
   images outside the code-owned host allowlist, `javascript:` and `data:` destinations, shell fences, command
-  substitutions and pipes to a shell, option-shaped leading text, control and bidirectional-override characters, and
-  over-length text. Refusals withhold the draft and report only an `unsafe-*` rule code and count. Shell-shaped text
+  substitutions and pipes to a shell, command lines (see below), secret and personal-identifier shapes, option-shaped
+  leading text, control and bidirectional-override characters, and over-length text. Refusals withhold the draft and
+  report only an `unsafe-*` rule code and count. Shell-shaped text
   (including a pipe into a path-qualified or wrapped shell such as `/bin/sh` or `sudo sh`) and bare `www.` links are
   refused under every option; there is no flag to allow them, and a malformed link destination counts as an unsafe
   link. A refusal lists only the `unsafe-*` codes, never a legacy check or a deny label. Mention exceptions are available only through the
   internal `check_draft(..., mention_allow=...)` API and default to none. GitHub bodies always use `--body-file -` and
   stdin, never a body argument. A prompt is required, and either `--yes` or interactive confirmation remains mandatory
   before a checked draft can be posted.
+- **A refused draft is never printed.** Whichever rule refused it (the older private-value checks, a deny entry, the
+  missing footer or epic line, or an `unsafe-*` rule), the terminal shows a one-line notice and the failed rule
+  identifiers, never the draft, so a private value in rejected model output does not reach the terminal or a log. To see
+  what the model wrote, rerun the call with a narrower prompt; the draft is not stored.
+
+## Secret, identifier and command shapes
+
+`src/safo/draftscan.py` holds conservative shape detectors. Each runs on the raw text and on normalized forms (HTML
+entities decoded, NFKC, zero-width and other invisible characters removed, Markdown emphasis removed) and the highest
+count is reported. A refusal names the rule and a count, never the matched text.
+
+| Rule | What it recognizes |
+| --- | --- |
+| `unsafe-secret` | code-host, chat, payment and package tokens, cloud access key ids, signed web tokens, private key block markers, `Authorization` header text, a `bearer` or `basic` credential, and a long random-looking value assigned after a word such as key, token, secret, password or credential |
+| `unsafe-national-id` | United States, Canadian, United Kingdom and Spanish identifier shapes, and a value after a cue such as `SSN` or `passport number` |
+| `unsafe-phone` | telephone number shapes with separators, international `+` numbers, and digits after a cue such as `phone` or `mobile` |
+| `unsafe-address` | a house number followed by a street name and a street word (`Street`, `Ave`, `Boulevard`, ...), and `P.O. Box` numbers |
+| `unsafe-command` | shell command lines (below) |
+
+These are limits, not guarantees. Arbitrary names, free-form personal details, an address written in words, a number
+with no separators and no cue, and a secret with no known prefix or no assignment cue are not recognized. The detectors
+refuse what they can recognize and nothing more; the human review step stays mandatory.
+
+**Command lines.** A line, or an inline code span, or a segment after a pipe, semicolon, `&&`, `||` or a prompt marker
+(`$`, `#`, `>`, `%`), is refused when it begins (after list markers, quotes, headings and `NAME=value` prefixes) with a
+command name followed by an argument. Backslash continuations are joined first, so a command split across lines is one
+command. The names cover file removal, copy, move, permission and ownership changes, network fetchers, privilege and
+service tools, editors, interpreters, package managers, version control and container tools, and a redirection to a
+file (`> notes.txt`, `>> /etc/x`) after a command-shaped statement or a heredoc.
+
+The trade is deliberate: ordinary prose that starts a line with a command word is over-blocked, for example
+`find the cause` or a bullet `- make sure it runs`. Words that are also common English (`find`, `make`, `go`, `install`,
+`git`, `python`, and similar) match when written in lowercase, or in any case when a flag, path or variable follows. To
+reword, start the sentence with another word, or write the sentence with a capital letter and no flag or path
+(`Make sure it runs.`), or move the command word later in the sentence. A command written mid-sentence after prose
+(`then run rm x`) is not recognized; that is the stated limit of line-shaped detection, and review covers it.
 - **Any other failure** exits non-zero, prints the exact failure, and states that the VPN and the local server were NOT
   verified. There is no fallback to a Claude model; the decision to use one is the owner's.
 
@@ -204,6 +245,11 @@ python scripts/gfm_differential.py            # render live, print the table and
 python scripts/gfm_differential.py --write    # the same, then rewrite tests/data/gfm_differential.json
 python scripts/gfm_differential.py --replay   # no network: the checked-in fixture against the current rules
 ```
+
+`--replay` validates the fixture first (schema, corpus version, digest, the exact generated case ids and texts, the
+renderer metadata, the request count and at least 200 cases where GitHub produced an outside link) and exits non-zero
+for an empty, malformed or stale one. `--fixture PATH` is for replay only: `--write` refuses any path but the
+repository fixture, refuses a symlink or a non-regular file, and replaces the file atomically from the same directory.
 
 `tests/data/gfm_differential.json` holds GitHub's answer for every case with its date, the renderer headers
 (`x-commonmarker-version`), the request count and the corpus version. `tests/test_gfm_differential.py` replays it

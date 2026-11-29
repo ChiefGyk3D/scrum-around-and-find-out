@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fix (#714, epic #657, security review round 1 of #687): `safo-draft` withholds every refused draft (the older
+  private-value checks no longer echo it), refuses shell command lines, secret shapes, national-identifier, phone and
+  street-address shapes on raw and normalized text (`src/safo/draftscan.py`), and never echoes a match. The differential
+  script's replay validates its fixture and exits non-zero for an empty or stale one, and its write mode only writes the
+  repository fixture, atomically. Limits (names, free-form details, mid-sentence commands, over-blocking of prose that
+  starts with a command word) are in `docs/local-draft.md`.
 - Tests (#707, epic #629): add an opt-in differential test of the `safo-draft` link rules against GitHub's own Markdown
   renderer (`scripts/gfm_differential.py`, 2160 synthetic cases, 22 requests, fixture `tests/data/gfm_differential.json`
   replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and

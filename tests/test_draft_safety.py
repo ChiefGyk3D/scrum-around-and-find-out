@@ -177,3 +177,48 @@ def test_fake_model_reply_crosses_real_client_into_draft_check(rule: str, reply:
         raise
     assert received == reply
     assert any(reason.startswith(f"{rule} count=") for reason in localdraft.check_draft("comment", None, received))
+
+
+# F-03 of the round 1 review: every refused draft is withheld, also when only an older private-value rule matched.
+_OLDER_RULES = [
+    ("IP address found", "Private endpoint: 10.0.0.1", "10.0.0.1"),
+    ("IP address found", "Reach it at fd12:3456:789a::1 today", "fd12:3456"),
+    ("hostname found", "See box01.lan for it", "box01"),
+    ("serial number found", "serial: ABC123XYZ", "ABC123XYZ"),
+    ("callsign pattern found", "de W1AW calling", "W1AW"),
+    ("grid square found", "grid EM48ab is mine", "EM48ab"),
+    ("claude.ai session URL found", "claude.ai/code/session_abc", "session_abc"),
+    ("Claude-Session trailer found", "Claude-Session: abcdef", "abcdef"),
+    ("em dash found", "this — that", "this"),
+    ("markdown links are not allowed", "[label](https://github.com/o/r)", "label"),
+    ("HTML is not allowed", "<b>bold text</b>", "bold text"),
+]
+
+
+@pytest.mark.parametrize(("reason", "reply", "secret"), _OLDER_RULES)
+def test_older_rule_refusal_withholds_the_draft_end_to_end(
+    tmp_path: Path, reason: str, reply: str, secret: str
+) -> None:
+    assert not any(r.startswith("unsafe-") for r in localdraft.check_draft("comment", None, reply)), reply
+    env = Env(tmp_path, reply)
+    code, out, err = env.run(["comment", "--repo", "o/r", "--number", "1", "--yes", "draft"])
+    assert code == localdraft.EXIT_REFUSED
+    assert reason in out
+    assert "withheld" in out
+    assert secret not in out + err
+    assert env.read("gh.args") == ""
+
+
+def test_deny_entry_refusal_withholds_the_draft(tmp_path: Path) -> None:
+    env = Env(tmp_path, "Works at Acmecorp today")
+    env.env["SAFO_DRAFT_DENY"] = "acmecorp"
+    code, out, err = env.run(["comment", "--repo", "o/r", "--number", "1", "--yes", "draft"])
+    assert code == localdraft.EXIT_REFUSED
+    assert "Acmecorp" not in out + err and "withheld" in out
+
+
+def test_refusal_that_is_not_a_private_rule_is_withheld_too(tmp_path: Path) -> None:
+    env = Env(tmp_path, "Body text with no epic line")
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "draft"])
+    assert code == localdraft.EXIT_REFUSED
+    assert "Body text" not in out and "withheld" in out
