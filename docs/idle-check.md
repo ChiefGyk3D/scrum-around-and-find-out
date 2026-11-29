@@ -15,8 +15,10 @@ counted workers at turn end. This check counts them in code and blocks the end o
 
 ## What it decides
 
-Block when `running < floor` AND `ready` is not empty. Otherwise allow (silent). Output on a block is
-`{"decision": "block", "reason": "<count, floor, the ready items>"}` on stdout, exit 0 (Claude Code then makes the
+Since #698 this check is the queue-file and pull-request INPUT of the idle policy (`docs/idle-policy.md`), selected by
+`SAFO_IDLE_QUEUE`; the policy decides and emits (owner-answered guard, debounce, hourly cap, default mode `warn`). What
+follows describes the sources. The policy blocks when `running < floor` AND `ready` is not empty, and only then. Output
+on a block is `{"decision": "block", "reason": "<count, first reference, fixed words>"}` on stdout, exit 0 (Claude Code then makes the
 lead continue). `stop_hook_active: true` always allows, so one block cannot loop; the next stop of the same turn ends it.
 
 ### Running count (from the host, never a model)
@@ -75,7 +77,7 @@ notice. It never stays silent on a failure, and never blocks on a guess.
 | `trusted_authors` (login list) | `SAFO_IDLE_TRUSTED` (comma list) | none; the repo owner is always trusted |
 | `allow_forks` | `SAFO_IDLE_FORKS=1` | off |
 | `cache_seconds` | `SAFO_IDLE_CACHE` (0 turns it off) | 60 |
-| `mode` | `SAFO_IDLE_MODE` | `block` (`warn` prints the same text as a `systemMessage` and never blocks) |
+| `mode` | `SAFO_IDLE_MODE` | `warn` (`block` needs the owner-answered guard, debounce and cap of `docs/idle-policy.md`) |
 
 ## PR scan cache
 

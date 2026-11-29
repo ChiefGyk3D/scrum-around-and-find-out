@@ -121,3 +121,12 @@ def test_oversized_source_is_refused_before_it_is_read_whole(tmp_path: Path, mon
     monkeypatch.setattr(Path, "read_bytes", boom)
     with pytest.raises(ConfigError):
         ready.LocalFileAdapter(source).read()
+
+
+def test_queue_source_adapter_gives_a_result_or_none_when_workers_are_unknown() -> None:
+    refs = ("queue file Q.md line 2", "o/r#7 (failing)")
+    result, scan = ready.QueueSourceAdapter(lambda: ready.QueueScan(3, refs, ("prs: x",), 1)).result()
+    assert result is not None and [i.ident for i in result.items] == list(refs) and result.workers == 3
+    assert result.state_hash == ready.state_hash(list(refs), 3) and scan.skipped == 1
+    unknown, _ = ready.QueueSourceAdapter(lambda: ready.QueueScan(None, refs)).result()
+    assert unknown is None  # never a decision on a guess

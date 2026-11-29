@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Idle check (#698, epic #445): `SAFO_IDLE_QUEUE` now selects an input source (queue files and open pull requests, via
+  `QueueSourceAdapter` beside the ready sources) instead of a separate legacy path. The same idle policy decides and
+  emits: owner-answered guard, debounce, gap and hourly cap, mode `off`/`warn`/`block`, private locked state and the
+  hourly degraded notice. The mode default on this route is now `warn` (was `block`), `SAFO_IDLE_CAP` wins over
+  `SAFO_IDLE_FLOOR`, and the message is the policy's one line instead of an item list. Docs: `docs/idle-policy.md`.
 - `safo ready` and idle policy (#674): one deterministic ready-work source, event-driven warn-by-default enforcement,
   owner-message protection, debounce, gap and hourly block caps, and counts-only degraded handling. Review round: the
   hook message carries no card text; state directories are created owner-only and never chmodded, symlinked or foreign
