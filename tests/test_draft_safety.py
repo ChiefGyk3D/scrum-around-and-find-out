@@ -264,8 +264,8 @@ _OLDER_RULES = [
     ("claude.ai session URL found", "claude.ai/code/session_abc", "session_abc"),
     ("Claude-Session trailer found", "Claude-Session: abcdef", "abcdef"),
     ("em dash found", "this — that", "this"),
-    ("markdown links are not allowed", "[label](https://github.com/o/r)", "label"),
-    ("HTML is not allowed", "<b>bold text</b>", "bold text"),
+    ("markdown links are not allowed", "See [label](https://github.com/o/r)", "label"),
+    ("HTML is not allowed", "See <b>bold text</b>", "bold text"),
 ]
 
 

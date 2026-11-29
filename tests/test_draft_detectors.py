@@ -256,8 +256,6 @@ def test_command_detected_through_normalization() -> None:
         "Remove the file by hand.",
         "A table row: | install | find |",
         "See https://github.com/o/r/issues/1.",
-        "Result was a > b in two cases.",
-        "Latency rose -> 5.0 seconds.",
         "Quote:\n> The earlier text was clear.",
         "rm",
         "Git is a tool.",

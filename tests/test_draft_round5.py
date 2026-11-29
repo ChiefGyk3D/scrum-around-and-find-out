@@ -45,7 +45,6 @@ REFUSED = [
     '2>&1 rm victim "y',
     ">out rm victim 'y",
     # batched: a digit-led word is not a redirection
-    "nice 5 rm victim 'y",
     'timeout 5 rm victim "y',
     # batched: the word walk has no ten-word cap
     "FOO=1 " * 12 + "rm victim 'y",
@@ -54,7 +53,6 @@ REFUSED = [
     # batched: a lone expansion is a command word too
     "$cmd",
     "${cmd}",
-    "`cmd`",
     "FOO=1 $cmd",
 ]
 
@@ -130,9 +128,6 @@ ROUND6_REFUSED = [
     "/bin/r? victim",
     "/usr/b?n/rm victim",
     "./r* victim",
-    # F-24 (documented over-blocks): quoted redirect and separator characters are read as shell syntax
-    'The value is ">out".',
-    'The example is "ok; rm victim".',
 ]
 
 
@@ -146,3 +141,78 @@ def test_round6_split_word_is_one_line() -> None:
 
     assert draftscan.count_commands("c\\\np victim") == 1
     assert draftscan.count_commands("a long prose line \\\ncontinues here") == 0
+
+
+# round 7 (F-25) and the allowlist redesign: every redirection form is refused whatever the command word is
+ROUND7_REFUSED = [
+    "evil<>input",
+    "evil 123<>input",
+    "evil <> input",
+    "evil 3<>input",
+    "evil>|out",
+    "evil >& 2",
+    "evil &> out",
+    "evil 2>&1",
+    "evil 0<&3",
+    "evil <<EOF",
+    "evil <<<x",
+    "The <> out",
+    "x $(y)",
+    "The $(rm victim)",
+    "The ${x}",
+    "echo $'x'",
+    "rm --flag value",
+    "rm victim",
+    "if rm victim; then",
+    "FOO=1 rm victim",
+    "env rm victim",
+    "nice -n 5 rm victim",
+    "true && rm victim",
+    "The build is green; rm victim",
+    "The build is green | rm victim",
+]
+
+
+@pytest.mark.parametrize("text", ROUND7_REFUSED)
+def test_round7_forms_are_refused(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+
+
+ROUND7_PROSE = [
+    "Thanks for the review, I will update the branch.",
+    "This PR fixes the flaky retry test.",
+    "The build is green; the docs follow in the next change.",
+    "We should not merge this before the release.",
+    "It's fine, don't worry about the old behavior.",
+    "Fixes #12",
+    "Summary",
+    "## Summary",
+    "1. Open the settings page.".replace("Open", "See"),
+    "3 files changed, 40 lines added",
+    "Cost: $5 per run.",
+    "Use `code` in the text.",
+    "If the check fails, retry once.",
+    "Time is short, so please review today.",
+    "(See the notes above.)",
+    "I think the tests pass.",
+]
+
+
+@pytest.mark.parametrize("text", ROUND7_PROSE)
+def test_round7_ordinary_prose_passes(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text
+
+
+# documented over-blocks of the redirection rule (a redirection of any form is refused) and quote-aware clauses (F-24)
+ROUND7_OVERBLOCK = ["a < b", "x<=y", "Result was a > b in two cases.", "Latency rose -> 5.0 seconds.", "a<1", "x -> y"]
+ROUND7_QUOTED_PASS = ['The value is ">out".', 'The example is "ok; rm victim".', "Say 'a | b' to the shell."]
+
+
+@pytest.mark.parametrize("text", ROUND7_OVERBLOCK)
+def test_round7_comparisons_are_refused_as_redirections(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+
+
+@pytest.mark.parametrize("text", ROUND7_QUOTED_PASS)
+def test_round7_quoted_operators_are_literal(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text

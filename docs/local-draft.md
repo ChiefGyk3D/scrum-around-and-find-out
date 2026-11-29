@@ -216,40 +216,37 @@ refuse what they can recognize and nothing more; the human review step stays man
 knows every program, and it will never be complete: a command it does not know passes. The control is a human reading
 every draft before it posts, which is why `--yes` no longer posts without an answer (see above).
 
-Layer one is structure, and it does not look at the first word. A line (or an inline code span) is refused when it
-holds shell syntax: a process substitution (`<(...)`, `>(...)`), an ANSI-C or locale quote (`$'...'`), a redirection or
-here-string written against its target (`2>&1`, `&>>out`, `>|out`, `>out`, `<in`, `sh<<<'x'`), or a first word that a
-shell would rewrite before running it (quotes, a backslash, a variable or a brace inside it: `r''m`, `r$''m`, `\rm`,
-`$cmd`, `rm{,}`, `rm${IFS}x`). A leading `>` with no space is read both ways, as a redirection and as a quote marker,
-and the line is refused if either reading finds a command.
+Every line (and every inline code span, judged as a line of its own) is lexed once, the way a POSIX shell lexes it:
+backslash-newline joins the two halves of a word with nothing between them, quotes and escapes are removed, and `;`,
+`|`, `&`, `&&`, `||` and parentheses end a clause. A fenced-code marker line is skipped; the lines inside a fence are
+judged like any other line. The line is refused when:
 
-Layer two is the family tables. A line, an inline code span, or a segment after a pipe, semicolon, `&&`, `||` or a
-prompt marker (`$`, `#`, `>`, `%`) is read with a POSIX shell lexer (whitespace splits words, quotes and escapes are
-removed, operators stand apart), after list markers, quotes, headings and `NAME=value` prefixes are removed, and the
-first word the lexer returns is looked up. A shell or evaluator family with any redirection is a command. A segment
-with an unclosed quote is refused when its effective command word (after `NAME=value` prefixes, redirection words and
-wrappers) is in a table. A chain of wrappers that runs out of
-words is refused. Backslash continuations are joined first, with nothing between the halves, so `c` and `p victim` split across lines is `cp victim`.
+1. it holds a redirection of any form (`<`, `>`, `>>`, `<>`, `>|`, `>&`, `&>`, `n<&m`, `<<`, `<<<`, with or without
+   spaces and a file descriptor), or a substitution (`$(`, `${`, `$'`, `$"`, a backtick outside an inline code span,
+   `<(`, `>(`), whatever the words are;
+2. the effective command word of any clause is a word a shell would rewrite before running it (a glob character, a
+   tilde, a backslash, a variable or a brace), or
+3. the effective command word of any clause names a command: a plain word that a table names (below), with something
+   after it or after a wrapper. The effective command word is the first word after `NAME=value` prefixes, clause words
+   (`if`, `then`, `do`, `!` and the rest) and wrappers with their options (`env`, `nice`, `timeout`, `time`, `sudo`).
+   A capitalized table word needs a flag, a path, a file name or a quoted program after it (`Bash is the default shell`
+   is prose, `Node -e 'x'` is not); `PowerShell`, `Pwsh`, `Cmd`, `Cscript` and `Wscript` are commands with any operand,
+   in any case, with or without a Windows executable suffix.
 
-The splice test follows the effective command word: it looks past assignment prefixes and wrappers, and refuses a
-positional or special parameter (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`, `$-`, `$$`) as a command word with arguments, and
-any lexed command word that still holds `$`, a brace or a backtick, alone on a line or not (a lone `$HOME` or `$cmd` is
-refused; a price such as `$5` alone on a line passes). One function walks the command position for the splice test and
-the unclosed-quote test: assignment prefixes, redirection words and wrappers are passed over, with no word-count limit.
-A command word that starts with `~` (`~/x`, `~user/x`, `~`) is refused, and so is a word with a glob character
-(`*`, `?`, `[`) that could expand to a command name in the tables (`[r]m`, `r?`, `r*`); a lone `*` stays a list marker.
-A redirection written with a digit or a dash against its target (`echo <3`, `echo <-x`) is a redirection when a space
-or the line start comes before it; `a<1` and `<- ` stay comparisons and arrows. The title and the body read together
-get the same command checks as each alone.
+A word that opens ordinary sentences (a short allowlist of function words, Markdown headings and review phrases),
+a number, a price alone on a line (`$5`) and a `#123` reference are never the command word. The allowlist was meant to
+be the only rule (refuse every other word), and was measured: a first word is unbounded in ordinary prose, and the
+tests' own plain fixtures (`Short draft body.`) were 119 failures with it alone. A plain word that is in no table and no
+list therefore passes: an unknown program written as a plain lowercase word with arguments is not recognized. That is
+the stated limit of this detector; the human review step stays mandatory.
 
-New over-blocking from layer one, accepted on purpose: a line that starts with a dollar amount and more words (`$5 per
-run`), a line that starts with `NAME="two words" word`, a comparison written without spaces (`p95>200ms`, `a<b` is
-already refused as HTML), a quotation line that starts with `>` and no space, a path or word in the middle of prose
-that starts a line with a backslash, a quote splice or `$` inside the first word of a line (a Windows drive path at the start
-of a line), and any line holding `<(`, `>(` or `$'`. To reword, write a space around the comparison operator, put a
-space after the quote marker, or describe the command in prose instead of pasting it.
-
-Quoted text is not parsed for the structural layer: a quoted `>` or a quoted `;` followed by a command word (`The value is ">out".`, `"ok; rm victim"`) is read as shell syntax and refused. Reword without the quotes.
+Over-blocking accepted on purpose: any redirection operator, so a comparison or an arrow (`a < b`, `x<=y`, `a>b`,
+`Latency rose -> 5.0 seconds`, `x -> y`) is refused whether or not spaces surround it (write "less than", "to"); a
+backtick or `$(` outside an inline code span; a line whose first word has a glob, tilde or `$`; a line of code inside a
+fence that starts with a table word; a line of `[label](url)` that starts with the bracket; `Bash`, `Node` and the like
+with a flag. Quotes are read like a shell reads them, so `The value is ">out".` and `The example is "ok; rm victim".`
+pass, and an unclosed quote is read without the quote (it runs nothing). To reword, avoid the operator characters and
+describe the command in prose.
 
 Families covered (each table is best-effort):
 
@@ -279,9 +276,7 @@ case) is dropped before the family lookup, so a shell name with such a suffix is
 
 Limits, stated plainly: a program missing from the tables (a new runner, a site-specific script, a function or alias, a
 less common interpreter) passes; a command written mid-sentence after prose (`then run rm x`) passes; a sentence that
-starts a line with a lowercase command word is refused (`find the cause`, `- make sure it runs`), as is a sentence
-that starts with a wrapper or shell word and holds an apostrophe (`env vars don't leak`), since an unparseable
-segment after a known word is refused. To reword, start the sentence with another word, or capitalize the first word
+starts a line with a lowercase command word is refused (`find the cause`, `- make sure it runs`). A contraction (`don't`) is read as the word it spells. To reword, start the sentence with another word, or capitalize the first word
 and leave out flags, paths and quotes.
 
 ## Link rules against GitHub's renderer

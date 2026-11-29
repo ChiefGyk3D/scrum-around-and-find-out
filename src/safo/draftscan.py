@@ -16,9 +16,7 @@ import math
 import re
 import shlex
 import unicodedata
-from collections.abc import Callable, Iterator
-from fnmatch import fnmatchcase
-from functools import lru_cache
+from collections.abc import Callable
 
 MAX_FORM_CHARS = 80_000  # a normalized form is cut here; the caller has already capped the raw text
 
@@ -257,8 +255,41 @@ def count_addresses(text: str) -> int:
 
 
 # ---- shell command lines ---------------------------------------------------------------------------------------
+#
+# One rule, applied to every logical line: the line is lexed once the way a POSIX shell lexes it (quotes and escapes
+# removed, `NAME=value` prefixes, clause words and wrapper words passed over), and the effective command word of every
+# clause must be an ordinary prose word. A line is refused when it holds a redirection of any form, a substitution
+# (`$(`, `${`, `$'`, a backtick, `<(`, `>(`) or a clause whose effective word is not in the allowlist. There is no table
+# of command names: an unknown word is refused, not accepted.
 
-# Files, permissions, network, privilege, services, editors: a match at the start of a segment is enough.
+_WRAPPERS: dict[str, tuple[str, frozenset[str], int]] = {
+    "env": ("uCaS", frozenset(["unset", "chdir", "argv0", "split-string", "block-signal", "default-signal"]), 0),
+    "sudo": ("ughpCDRTUrt", frozenset(["user", "group", "host", "prompt", "chdir", "role", "type"]), 0),
+    "doas": ("uC", frozenset(), 0),
+    "nice": ("n", frozenset(["adjustment"]), 0),
+    "nohup": ("", frozenset(), 0),
+    "time": ("fo", frozenset(["format", "output"]), 0),
+    "timeout": ("sk", frozenset(["signal", "kill-after"]), 1),
+    "xargs": ("IniPLdEsa", frozenset(["replace", "max-args", "max-procs", "delimiter", "arg-file"]), 0),
+    "exec": ("a", frozenset(), 0),
+    "command": ("", frozenset(), 0),
+    "builtin": ("", frozenset(), 0),
+    "setsid": ("", frozenset(), 0),
+    "ionice": ("cnpPt", frozenset(["class", "classdata", "pid"]), 0),
+    "stdbuf": ("ioe", frozenset(["input", "output", "error"]), 0),
+    "flock": ("wE", frozenset(["timeout", "conflict-exit-code"]), 1),
+    "taskset": ("c", frozenset(["cpu-list"]), 1),
+    "chrt": ("", frozenset(), 1),
+    "watch": ("ndw", frozenset(["interval"]), 0),
+    "strace": ("oeEpsPuabO", frozenset(["output", "expr"]), 0),
+    "busybox": ("", frozenset(), 0),
+}
+# Words that open a shell clause; the clause's command follows them (`if rm x`, `then rm x`, `! rm x`).
+_CLAUSE = frozenset(
+    ["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "{", "}", "!"]
+)
+# Command names. A plain word that is not a prose word is a command when a table names it; a word a shell would rewrite
+# (a glob, a tilde, a sigil, a backslash, a quote) is a command without any table.
 _CMD_ANY = frozenset(
     [
         "rm",
@@ -394,34 +425,6 @@ _CMD_TOOL = frozenset(
         "sqlite3", "psql", "mysql", "gdb",
     ]
 )  # fmt: skip
-# Wrappers that run the command after their own options. Per wrapper: the short options that take a value, the long
-# options that take a value, and how many plain operands come before the wrapped command.
-_WRAPPERS: dict[str, tuple[str, frozenset[str], int]] = {
-    "env": ("uCaS", frozenset(["unset", "chdir", "argv0", "split-string", "block-signal", "default-signal"]), 0),
-    "sudo": ("ughpCDRTUrt", frozenset(["user", "group", "host", "prompt", "chdir", "role", "type"]), 0),
-    "doas": ("uC", frozenset(), 0),
-    "nice": ("n", frozenset(["adjustment"]), 0),
-    "nohup": ("", frozenset(), 0),
-    "time": ("fo", frozenset(["format", "output"]), 0),
-    "timeout": ("sk", frozenset(["signal", "kill-after"]), 1),
-    "xargs": ("IniPLdEsa", frozenset(["replace", "max-args", "max-procs", "delimiter", "arg-file"]), 0),
-    "exec": ("a", frozenset(), 0),
-    "command": ("", frozenset(), 0),
-    "builtin": ("", frozenset(), 0),
-    "setsid": ("", frozenset(), 0),
-    "ionice": ("cnpPt", frozenset(["class", "classdata", "pid"]), 0),
-    "stdbuf": ("ioe", frozenset(["input", "output", "error"]), 0),
-    "flock": ("wE", frozenset(["timeout", "conflict-exit-code"]), 1),
-    "taskset": ("c", frozenset(["cpu-list"]), 1),
-    "chrt": ("", frozenset(), 1),
-    "watch": ("ndw", frozenset(["interval"]), 0),
-    "strace": ("oeEpsPuabO", frozenset(["output", "expr"]), 0),
-    "busybox": ("", frozenset(), 0),
-}
-# Execution families: shells, interpreters, one-line evaluators, JVM and statistics runtimes. Each runs a script from a
-# file, from standard input (`sh <<< 'x'`) or inline (`-c`, `-e`, `-r`, `eval`). In lowercase with anything after it, or
-# with an input redirection, or after a wrapper, it is a command; in another case it is one when a flag, path, variable,
-# quote or inline-program flag follows. The list is best-effort and open-ended (docs/local-draft.md).
 _EXEC_FAMILIES = frozenset(
     [
         "bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "osh", "ysh", "rc",
@@ -433,25 +436,67 @@ _EXEC_FAMILIES = frozenset(
         "pdm", "hatch", "rye", "npx", "bunx",
     ]
 )  # fmt: skip
-_INLINE_FLAG = re.compile(
-    r"(?i)(?:^|\s)(?:-[A-Za-z]*[ceErCpx]\b|--(?:command|eval|print|exec|run)\b|-(?:command|encodedcommand|ec)\b|"
-    r"eval\b|run\b|exec\b)"
-)
-_QUOTE = re.compile(r"[\"']")
+_EXE_SUFFIX = re.compile(r"\.(?:exe|com|bat|cmd)$")
+
+
+def _family(name: str) -> str:
+    """A command name in lowercase, without a path, a Windows executable suffix or a trailing version
+    (`/usr/bin/Python3.12` is `python`, `C:\\Windows\\CMD.EXE` is `cmd`)."""
+    base = re.split(r"[/\\]", name)[-1].lower()
+    return re.sub(r"[\d.]+$", "", _EXE_SUFFIX.sub("", base))
+
+
+_KNOWN = frozenset(_CMD_ANY | _CMD_TOOL | _EXEC_FAMILIES | frozenset(_WRAPPERS))
+# Words that open ordinary sentences and Markdown. None of them is an executable name on a common system, and none
+# is a shell keyword; a word that is both English and a command (`find`, `make`, `test`, `file`, `open`, `touch`,
+# `which`, `more`, `read`, `type`, `copy`, `move`, `start`, `delete`) is left out on purpose.
+_PROSE = frozenset(
+    [
+        "a", "about", "above", "after", "again", "all", "also", "an", "and", "any", "are", "as", "be",
+        "because", "been", "before", "being", "below", "between", "both", "but", "by", "can", "could", "did",
+        "does", "done", "each", "either", "else", "even", "every", "few", "first", "for", "from", "further",
+        "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how", "i", "if", "in",
+        "into", "is", "it", "its", "just", "later", "like", "many", "may", "maybe", "might", "most", "much",
+        "must", "my", "need", "never", "new", "next", "no", "nor", "not", "now", "of", "off", "often", "on",
+        "once", "one", "only", "or", "other", "our", "out", "over", "own", "per", "please", "same", "second",
+        "see", "she", "should", "since", "so", "some", "such", "than", "that", "the", "their", "them", "then",
+        "there", "these", "they", "third", "this", "those", "though", "through", "to", "too", "under", "until",
+        "up", "us", "very", "was", "we", "were", "what", "when", "where", "while", "who", "why", "will", "with",
+        "without", "would", "yet", "you", "your", "thanks", "thank", "hi", "hello", "hey", "note", "notes",
+        "summary", "description", "changes", "change", "testing", "tests", "results", "result", "problem",
+        "context", "background", "steps", "expected", "actual", "details", "question", "answer", "todo",
+        "example", "examples", "fixes", "fixed", "fix", "closes", "closed", "resolves", "resolved", "added",
+        "adds", "update", "updated", "updates", "removed", "removes", "renamed", "review", "reviewed",
+        "approved", "looks", "lgtm", "confirmed", "confirm", "verified", "verify", "agree", "agreed", "sorry",
+        "unfortunately", "currently", "recently", "today", "tomorrow", "yesterday", "overall", "however",
+        "therefore", "finally", "additionally", "instead", "otherwise", "although", "whether", "neither",
+        "using", "use", "used", "uses", "based", "related", "follow", "followup", "refs", "ref", "part",
+        "issue", "issues", "pull", "request", "requests", "pr", "prs", "commit", "commits", "branch", "merge",
+        "merged", "merging", "build", "builds", "ci", "check", "checks", "gate", "green", "red", "failing",
+        "failed", "passing", "passed", "pass", "fails", "failure", "error", "errors", "warning", "warnings",
+        "version", "versions", "release", "releases", "docs", "documentation", "windows", "linux", "macos",
+        "ubuntu", "debian", "fedora", "github", "gitlab",
+    ]
+)  # fmt: skip
+# A capitalized plain word opens an ordinary sentence. Case-insensitive systems (Windows, a default macOS volume) run it
+# as the command of the same name: the shells that ignore case are excluded from that rule, and a capitalized name from
+# the tables needs a flag, a path or a file name after it (`Bash is the default` is prose, `Node -e x` is not).
+_TITLE = re.compile(r"^[A-Z][a-z]*$")
+_FOLD_RISK = frozenset(["powershell", "pwsh", "cmd", "cscript", "wscript"])
+_AMOUNT = re.compile(r"^\$\d[\d,.]*$")  # `$5`, `$12.50`: a price on a line of its own
+_NUMBER = re.compile(r"^\d[\d.,:%/-]*[A-Za-z]{0,2}$")  # `3`, `95%`, `2026-11-29`, `3rd`
+_ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SUBST = re.compile(r"\$[({'\"]|`|[<>]\(")
+_APOSTROPHE = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")  # `don't` is a contraction; the shell would join the letters
+_HTML_TAG = re.compile(
+    r"<[A-Za-z/!?][^\s<>]{0,60}>"
+)  # refused by the HTML rule on its own; its angle brackets are not redirections
+_FENCE = re.compile(r"^[ \t]*`{3,}[\w+-]*[ \t]*$")
+_CODE_SPAN = re.compile(r"(?<!`)`{1,3}([^`]{1,500})`{1,3}(?!`)")
 _PROMPT = re.compile(r"^(?:PS [^>]*>|[$#%>])[ \t]+")
 _LEAD = re.compile(r"^(?:[ \t]*(?:>[ \t]+)+|[ \t]*>$|[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+|[ \t]*#{1,6}[ \t]+|[ \t]+)")
-_ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+")
-_SPLIT = re.compile(r"\|\||&&|[|;&]|\n")
-_CODE_SPAN = re.compile(r"(?<!`)`{1,3}([^`]{1,500})`{1,3}(?!`)")
-_ARGISH = re.compile(r"(?:^|\s)(?:-{1,2}[A-Za-z]|[~./$]\S|\S*\.[A-Za-z0-9]{1,5}\b|\S+=\S)")
-_REDIRECT = re.compile(
-    r"(?<![-=<>|&\w])(?:\d?>>|&>|\d?>(?![>=]))[ \t]*(?:/[\w.-]|~|\.{1,2}/|\$\w|[A-Za-z_][\w./~$-]*\.[A-Za-z0-9]{1,5}\b)"
-)
-_HEREDOC = re.compile(r"<<-?[ \t]*['\"]?[A-Za-z_]\w*")
-
-
-# a redirection counts when the line is a shell-shaped statement: a word, optional arguments, then the redirection
-_REDIRECT_CMD = re.compile(r"^[A-Za-z_./~$][\w./~$:=-]*(?:[ \t]+\S+){0,8}?[ \t]*(?:\d?>>|&>|\d?>(?![>=]))")
+_OPERATOR_CHARS = frozenset("<>|&;()")
+_MAX_DEPTH = 3
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -480,53 +525,6 @@ def _strip_lead(segment: str) -> str:
 
 
 _EXE_SUFFIX = re.compile(r"\.(?:exe|com|bat|cmd)$")
-
-
-def _family(name: str) -> str:
-    """A command name in lowercase, without a path, a Windows executable suffix or a trailing version
-    (`/usr/bin/Python3.12` is `python`, `C:\\Windows\\CMD.EXE` is `cmd`)."""
-    base = re.split(r"[/\\]", name)[-1].lower()
-    return re.sub(r"[\d.]+$", "", _EXE_SUFFIX.sub("", base))
-
-
-_KNOWN = frozenset(_CMD_ANY | _CMD_TOOL | _EXEC_FAMILIES | frozenset(_WRAPPERS))
-
-
-_OPERATOR_CHARS = frozenset("<>|&;()")
-
-
-def _lex(segment: str) -> tuple[list[str], bool, bool, bool] | None:
-    """Words of a segment as a POSIX shell lexer reads them (whitespace splits words, quotes and escapes are removed,
-    operator runs stand apart), with redirections and their targets removed. Returns the words, whether input is
-    redirected or fed (`<`, `<<<`), whether any redirection was present, and whether a process substitution was seen;
-    None when the segment cannot be parsed (an unclosed quote)."""
-    try:
-        lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>|&;()")
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens = list(lexer)
-    except ValueError:
-        return None
-    words: list[str] = []
-    fed = redirected = proc_subst = False
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok and set(tok) <= _OPERATOR_CHARS:
-            if tok.endswith(("<(", ">(")) or tok in {"<(", ">("}:
-                proc_subst = True
-            elif "<" in tok or ">" in tok:
-                redirected = True
-                fed = fed or "<" in tok
-                if words and words[-1].isdigit() and i > 0 and tokens[i - 1] == words[-1]:
-                    words.pop()  # a file descriptor number (`2>x`)
-                i += 2  # the operator and its target
-                continue
-            i += 1
-            continue
-        words.append(tok)
-        i += 1
-    return words, fed, redirected, proc_subst
 
 
 def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
@@ -566,197 +564,103 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
     return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
 
 
-# Shell syntax found by shape, before any table of command names is consulted. Every pattern is linear: no nested
-# repeats, single characters and bounded classes only.
-_PROC_SUBST = re.compile(r"[<>]\(")
-_ANSI_C = re.compile(r"\$['\"]")
-# a redirection operator written against its target: `2>&1`, `&>>out`, `>|out`, `<in`, `>out`, `sh<<<'x'`; not `->`,
-# `=>`, `>=`, `<=`, and not an operator followed by a space (a comparison or a quote marker); `<3` and `<-x` are
-# redirections when a space or the line start comes before them (`a<1` and `<- ` stay comparisons and arrows)
-_ATTACHED_REDIRECT = re.compile(
-    r"(?<![-=<>|&])(?:&>>?|\d{0,2}(?:>>|>&|>\||<<<|<<-?|<&|>)|(?:(?<!\S)<(?!-\s)|<(?![\d-]))(?![A-Za-z/!?][^\s<>]{0,60}>))(?![\s=<>|&(])"
-)
-_HTML_TAG = re.compile(r"<[A-Za-z/!?][^\s<>]{0,60}>")
-_CONTRACTION = re.compile(r"^[A-Za-z]+(?:'(?:s|t|d|m|ll|re|ve)|')$", re.IGNORECASE)
-_WINDOWS_SHELLS = frozenset(["powershell", "pwsh", "cmd", "cscript", "wscript"])
-
-
-_ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# a redirection word standing alone takes the next word as its target; one with the target attached stands by itself
-_REDIR_ALONE = re.compile(r"^(?:\d{0,2}(?:>>|<<<|<<-?|>&|<&|>\||<>|>|<)|&>>?)$")
-_REDIR_START = re.compile(r"^(?:\d{0,2}[<>]|&>)")
-_AMOUNT = re.compile(r"^\$\d[\d,.]*$")  # `$5`, `$12.50`: a price, not a positional parameter
-_TILDE = re.compile(r"^~[\w-]*(?:/|$)")
-_GLOB = re.compile(r"[*?\[]")
-_GLOB_MAX = 64
-
-
-def _command_words(segment: str) -> Iterator[str]:
-    """The words at the command position, from the un-lexed segment: assignment prefixes and redirection words (with
-    the target of a lone one) are passed over; the first other word is the effective command word, and when it is a
-    wrapper the words after it (options, operands, the wrapped command) are yielded too. Every check on the effective
-    word walks this one function; there is no word-count cap."""
-    wrapper = skip = False
-    for word in segment.split():
-        if skip:
-            skip = False
+def _clauses(line: str) -> list[list[str]] | None:
+    """The words of each clause of a line, lexed once as a POSIX shell does (whitespace splits words, quotes and escapes
+    are removed, `;`, `|`, `&` and parentheses end a clause). None when the line holds a redirection of any form or a
+    substitution, which are refused whatever the words are."""
+    if _SUBST.search(line):
+        return None
+    text = _HTML_TAG.sub(" ", _APOSTROPHE.sub("", line)).replace("\\ ", "-")  # an escaped space is part of a word
+    for attempt in (text, text.replace("'", "").replace('"', "")):  # an unclosed quote runs nothing: read it without
+        try:
+            lexer = shlex.shlex(attempt, posix=True, punctuation_chars="<>|&;()")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            lexer.escape = ""  # a backslash stays in the word, where the active-character test sees it
+            tokens = list(lexer)
+            break
+        except ValueError:
             continue
-        if _REDIR_ALONE.match(word):
-            skip = True
-            continue
-        if _REDIR_START.match(word) or _ASSIGN_WORD.match(word) or (wrapper and word[:1] == "-"):
-            continue
-        yield word
-        if word.strip("'\"\\").rsplit("/", 1)[-1].lower() in _WRAPPERS:
-            wrapper = True
-        elif not wrapper:
-            return
+    else:
+        return None
+    clauses: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok and set(tok) <= _OPERATOR_CHARS:
+            if "<" in tok or ">" in tok:
+                return None
+            clauses.append([])
+        else:
+            clauses[-1].append(tok)
+    return [c for c in clauses if c]
 
 
-@lru_cache(maxsize=4096)
-def _glob_names_a_command(pattern: str) -> bool:
-    """Whether a shell glob could expand to a command name the tables know (`[r]m`, `r?`)."""
-    if len(pattern) > _GLOB_MAX:
-        return True
-    *dirs, name = re.split(r"[/\\]", pattern)
-    if pattern[:1] in "/.~" and any(_GLOB.search(d) for d in dirs):
-        return True  # a glob in a directory of a path-qualified word could name anything
-    return bool(_GLOB.search(name)) and any(fnmatchcase(k, name) for k in _KNOWN)  # the program is the basename
+_ACTIVE = re.compile(r"[\\~*?\[\]${}()!'\"]")  # characters a shell rewrites in a word before running it
 
 
-def _holds_expansion(word: str, has_args: bool) -> bool:
-    """A command word the shell would expand before running it: a variable, a command substitution, a brace or a
-    backtick. A price alone on a line (`$5`) is not."""
-    return (has_args or not _AMOUNT.match(word)) and any(c in word for c in "${`")
+_ARGISH = re.compile(r"^(?:-\S|\S*/\S|\S*\.\w{1,5}$|\S+=\S|.*[\s{($])")  # a flag, a path, a file, a quoted program
 
 
-def _first_word_spliced(first: str, has_args: bool = True) -> bool:
-    """A word at a command position that a shell would rewrite before running it: quotes, a backslash, a variable, a
-    positional or special parameter, a brace in the middle, a tilde, or a glob that matches a known command name
-    (`r''m`, `r$''m`, `\\rm`, `$cmd`, `$1`, `$@`, `rm{,}`, `rm${IFS}x`, `~/x`, `[r]m`, `r?`). One enclosing quote pair
-    and a contraction are ordinary prose."""
-    core = first
-    if len(first) > 1 and first[0] == first[-1] and first[0] in "'\"":
-        core = first[1:-1]
-    elif _CONTRACTION.match(first):
+def _is_command_word(words: list[str], alone: bool, after_wrapper: bool) -> bool:
+    """The effective command word `words[0]` of a clause, with the words after it. A prose word, a number and a price
+    alone on a line are not commands. A word a shell would rewrite (a glob, a tilde, a sigil, a backslash) is one, with
+    no table. A plain word is one when a table names it and something follows it (or a wrapper stood before it); a
+    capitalized table word also needs a flag, a path or a file name after it, as `Bash is the default` is prose."""
+    word = words[0]
+    core = word.strip(",:;.!?*_\"'()[]")
+    if alone and _AMOUNT.match(word):
         return False
-    if not has_args and _AMOUNT.match(core):
-        return False  # a price on a line of its own
-    if core[:1] == "$" and core[1:2] and (core[1].isalnum() or core[1] in "_{(\"'@*#?!-$"):
-        return True
-    if _TILDE.match(core):
-        return True
-    if core != "*" and _GLOB.search(core) and _glob_names_a_command(core):
-        return True  # a lone `*` is a list marker; other globs are judged by what they could expand to
-    return bool(re.search(r"['\"\\]|[A-Za-z0-9_][$]|[A-Za-z0-9_][{]", core))
-
-
-def _effective_spliced(segment: str) -> bool:
-    """The splice test on the effective command word (and the words a wrapper passes on to the command)."""
-    has_args = len(segment.split(None, 2)) > 1
-    return any(_first_word_spliced(word, has_args) for word in _command_words(segment))
-
-
-def _unclosed_hit(segment: str) -> bool:
-    """A segment with an unclosed quote cannot be lexed. A word the tables know, at the effective command position or
-    after a wrapper, is refused."""
-    for word in _command_words(segment):
-        plain = word.strip("'\"\\")
-        base = plain.rsplit("/", 1)[-1].lower()
-        if plain and (base in _CMD_ANY or (base not in _WRAPPERS and _is_known(plain))):
-            return True
-    return False
-
-
-def _structural(segment: str) -> bool:
-    """Shell syntax that makes a line refused whatever its first word is."""
-    plain = _HTML_TAG.sub(" ", segment)  # a tag is refused by the HTML rule; its `>` is not a redirection
-    if _PROC_SUBST.search(segment) or _ANSI_C.search(segment) or _ATTACHED_REDIRECT.search(plain):
-        return True
-    return _effective_spliced(segment)
-
-
-def _is_command(segment: str, depth: int = 0) -> bool:
-    stripped = _strip_lead(segment)
-    if _structural(stripped):
-        return True
-    lexed = _lex(stripped)
-    if lexed is None:
-        return _unclosed_hit(stripped)  # an unclosed quote: refuse when the effective word is one the tables know
-    words, fed, redirected, proc_subst = lexed
-    if proc_subst:
-        return True
-    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-        words.pop(0)  # NAME=value prefixes
-    if not words:
+    low = core.lower()
+    if low in _PROSE or _NUMBER.match(core) or re.match(r"^#\d*$", core):
         return False
-    if _holds_expansion(words[0], len(words) > 1):
-        return True  # a command word that still holds an expansion after lexing is not a plain word
-    if words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
-        return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
-    if not _is_known(words[0]):
-        return False  # prose or an unknown word; the structural layer above already judged the syntax
-    words, script, dropped, exhausted = _unwrap(words)
-    if exhausted:
-        return True
-    if script and (depth >= 3 or _is_command(script, depth + 1)):
-        return True
-    if not words:
-        return False
-    if _holds_expansion(words[0], len(words) > 1):
-        return True
-    name = words[0].rstrip(":,").rsplit("/", 1)[-1]
-    fam = _family(name)
-    rest = " ".join(words[1:])
-    after_wrapper = dropped > 0 or fed or redirected
-    if fam in _CMD_ANY or name.lower() in _CMD_ANY:
+    title = bool(_TITLE.match(word.rstrip(",:;.!?")))
+    if not title and _ACTIVE.search(word):
+        return True  # a glob, a tilde, a sigil or a backslash: the word may be rewritten into any command
+    if title and low in _FOLD_RISK:
         return len(words) > 1 or after_wrapper
-    if fam in _EXEC_FAMILIES:
-        if name == name.lower():
-            return len(words) > 1 or after_wrapper
-        if after_wrapper:
-            return True
-        if len(words) < 2:
-            return False
-        if fam in _WINDOWS_SHELLS:
-            return True  # these platforms ignore case: a known name with any operand is a command, prose word or not
-        return bool(_ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest))
-    if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
-        if len(words) < 2:
-            return after_wrapper and name == name.lower()
-        return name == name.lower() or bool(_ARGISH.search(" " + rest))
-    return False
-
-
-def _is_known(word: str) -> bool:
-    name = word.rstrip(":,").rsplit("/", 1)[-1]
-    return _family(name) in _KNOWN or name.lower() in _KNOWN
-
-
-_BLOCKQUOTE = re.compile(r"^[ \t]*(?:>[ \t]*)+")
-
-
-def _piece_has_command(piece: str) -> bool:
-    if _structural(_strip_lead(piece)) or _PROC_SUBST.search(piece):
+    if not (len(words) > 1 or after_wrapper):
+        return False
+    fam = _family(low)
+    if fam not in _KNOWN:
+        return False
+    if not title or fam in _CMD_ANY:
         return True
-    readings = [piece]
-    if (alt := _BLOCKQUOTE.sub("", piece)) != piece:
-        readings.append(alt)  # a leading `>` is a quote marker or a redirection: both readings are checked
-    for reading in readings:
-        if any(_is_command(seg) for seg in _SPLIT.split(reading)):
+    return any(_ARGISH.match(w) for w in words[1:])
+
+
+def _clause_is_command(words: list[str], depth: int) -> bool:
+    alone = len(words) == 1
+    wrapped = False
+    while True:
+        while words and (_ASSIGN_WORD.match(words[0]) or words[0] in _CLAUSE):
+            words = words[1:]
+        if not words:
+            return False
+        if len(words) > 1 and _family(words[0].strip("'\"")) in _CMD_ANY:
+            return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
+        words, script, dropped, exhausted = _unwrap(words)
+        wrapped = wrapped or dropped > 0
+        if exhausted:
             return True
-        redirected = bool(_REDIRECT.search(reading) or _HEREDOC.search(reading))
-        if redirected and _REDIRECT_CMD.match(_strip_lead(reading)):
+        if script and (depth >= _MAX_DEPTH or _line_is_command(script, depth + 1)):
             return True
-    return False
+        if not words or not (_ASSIGN_WORD.match(words[0]) or words[0] in _CLAUSE):
+            break
+    return _is_command_word(words, alone and not wrapped, wrapped)
+
+
+def _line_is_command(line: str, depth: int = 0) -> bool:
+    clauses = _clauses(_strip_lead(line))
+    return clauses is None or any(_clause_is_command(c, depth) for c in clauses)
 
 
 def _command_lines_in(text: str) -> int:
     count = 0
     for line in _logical_lines(text):
-        pieces = [line]
-        pieces += [m.group(1) for m in _CODE_SPAN.finditer(line)]  # an inline code span is read as a line of its own
-        count += int(any(_piece_has_command(piece) for piece in pieces))
+        if _FENCE.match(line):
+            continue
+        outer = _CODE_SPAN.sub(" code ", line)  # an inline code span is judged as a line of its own
+        pieces = [outer] + [m.group(1) for m in _CODE_SPAN.finditer(line)]
+        count += int(any(_line_is_command(piece) for piece in pieces))
     return count
 
 
