@@ -27,7 +27,7 @@
 set -euo pipefail
 
 GYST="ChiefGyk3D/git-your-ship-together"
-GYST_SHA="534b437ccbdee84396ac9b6be6cdceeb3f57aaa5" # v1.40.0, the pin .github/workflows/ci.yml uses
+GYST_SHA="5c1a813d8ad21adf845d221c59d17ce9406d5e53" # v1.41.0, the pin .github/workflows/ci.yml uses
 repo="ChiefGyk3D/scrum-around-and-find-out"
 branch="main"
 apply=false
