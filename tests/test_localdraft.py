@@ -89,7 +89,7 @@ def env(tmp_path: Path) -> Env:
 
 def test_issue_files_after_yes_and_shows_draft(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Do the thing.\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "add a thing"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "add a thing"])
     assert code == 0
     assert "Do the thing." in out
     assert "--repo o/r" in env.read("gh.args") and "issue create" in env.read("gh.args")
@@ -100,26 +100,26 @@ def test_issue_files_after_yes_and_shows_draft(env: Env) -> None:
 
 def test_draft_defaults_to_gemma_short_and_long(env: Env) -> None:
     (env.dir / "llm.reply").write_text("x\n\nPart of epic #445")
-    env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "short"])
+    env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "short"])
     assert "--model gemma4:12b" in env.read("llm.args")
     assert "qwen" not in env.read("llm.args")
     facts = env.dir / "facts.txt"
     facts.write_text("fact line\n" * 200)
-    env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "--facts", str(facts)])
+    env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "--facts", str(facts)])
     assert "--model gemma4:12b" in env.read("llm.args")
 
 
 def test_pr_and_comment_default_to_gemma(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Body text.")
-    env.run(["pr", "--repo", "o/r", "--title", "T", "--yes", "short"])
+    env.run(["pr", "--repo", "o/r", "--title", "T", "--post-without-review", "short"])
     assert "--model gemma4:12b" in env.read("llm.args")
-    env.run(["comment", "--repo", "o/r", "--number", "3", "--yes", "short"])
+    env.run(["comment", "--repo", "o/r", "--number", "3", "--post-without-review", "short"])
     assert "--model gemma4:12b" in env.read("llm.args")
 
 
 def test_model_flag_still_overrides(env: Env) -> None:
     (env.dir / "llm.reply").write_text("x\n\nPart of epic #445")
-    env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "--model", "qwen3.5:4b", "short"])
+    env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "--model", "qwen3.5:4b", "short"])
     assert "--model qwen3.5:4b" in env.read("llm.args")
     assert env.metrics()[-1]["model"] == "qwen3.5:4b"
 
@@ -155,7 +155,7 @@ def test_interactive_accept_files(env: Env) -> None:
 def test_checks_refuse_and_name_reason(env: Env, bad: str, reason: str) -> None:
     env.env["SAFO_DRAFT_DENY"] = "acmecorp"
     (env.dir / "llm.reply").write_text(f"{bad}\n\nPart of epic #445")
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == 1
     assert reason in out + err
     assert env.read("gh.args") == ""
@@ -168,16 +168,16 @@ def test_checks_allow_placeholders_and_clean_text(env: Env) -> None:
 
 def test_issue_needs_epic_line_or_flag(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Body only")
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == 1 and "epic" in (out + err).lower()
     assert env.read("gh.args") == ""
-    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "--epic", "445", "x"])
+    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "--epic", "445", "x"])
     assert code == 0
     assert "Part of epic #445" in env.read("gh.stdin")
 
 
 def test_pr_gets_exact_footer_and_files(env: Env) -> None:
-    code, out, _ = env.run(["pr", "--repo", "o/r", "--title", "T", "--head", "feat/x", "--yes", "x"])
+    code, out, _ = env.run(["pr", "--repo", "o/r", "--title", "T", "--head", "feat/x", "--post-without-review", "x"])
     assert code == 0
     body = env.read("gh.stdin")
     assert body.rstrip("\n").endswith(FOOTER)
@@ -192,14 +192,14 @@ def test_pr_footer_check_bites() -> None:
 
 
 def test_comment_files_on_number(env: Env) -> None:
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert "issue comment 5" in env.read("gh.args")
 
 
 def test_busy_retries_with_backoff_then_succeeds(env: Env) -> None:
     (env.dir / "llm.busy").write_text("2")
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert env.read("llm.count").strip() == "3"
     assert env.sleeps == [5, 10]
@@ -208,7 +208,7 @@ def test_busy_retries_with_backoff_then_succeeds(env: Env) -> None:
 
 def test_busy_gives_up_after_bound(env: Env) -> None:
     (env.dir / "llm.busy").write_text("99")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 75
     assert env.read("llm.count").strip() == str(localdraft.RETRIES)
     assert env.read("gh.args") == ""
@@ -217,7 +217,7 @@ def test_busy_gives_up_after_bound(env: Env) -> None:
 
 def test_failure_reported_never_falls_back(env: Env) -> None:
     (env.dir / "llm.fail").write_text("1")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 7
     assert "connection refused" in err
     assert "NOT verified" in err and "Twingate" in err
@@ -227,7 +227,7 @@ def test_failure_reported_never_falls_back(env: Env) -> None:
 
 def test_missing_llm_local_is_reported(env: Env) -> None:
     env.env["PATH"] = "/nonexistent"
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code != 0 and "llm-local" in err and "NOT verified" in err
 
 
@@ -291,7 +291,7 @@ def test_digest_board_drift(env: Env) -> None:
 def test_metrics_line_has_no_content_and_report(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = ""
     (env.dir / "llm.reply").write_text("SECRETBODY\n\nPart of epic #445")
-    env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "PRIVATEPROMPT"])
+    env.run(["issue", "--repo", "o/r", "--title", "T", "PRIVATEPROMPT"], stdin="y\n")
     rows = env.metrics()
     assert len(rows) == 1
     row = rows[0]
@@ -317,7 +317,7 @@ def test_metrics_line_has_no_content_and_report(env: Env) -> None:
 
 def test_failed_call_is_logged_with_exit(env: Env) -> None:
     (env.dir / "llm.fail").write_text("1")
-    env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert env.metrics()[-1]["exit"] == 7
 
 
@@ -358,7 +358,7 @@ EPIC = "\n\nPart of epic #445"
 def test_llm_local_timeout_has_own_code_and_message(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(localdraft, "LLM_TIMEOUT", 1)
     (env.dir / "llm.sleep").write_text("1")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_TIMEOUT != localdraft.EXIT_REFUSED
     assert "timed out" in err and "NOT verified" in err and "Twingate" in err
     assert env.metrics()[-1]["exit"] == localdraft.EXIT_TIMEOUT
@@ -368,7 +368,7 @@ def test_llm_local_timeout_has_own_code_and_message(env: Env, monkeypatch: pytes
 def test_gh_timeout_says_state_unknown(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(localdraft, "GH_TIMEOUT", 1)
     (env.dir / "gh.sleep").write_text("1")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_TIMEOUT
     assert "unknown" in err and "check with gh" in err
     assert env.metrics()[-1]["exit"] == localdraft.EXIT_TIMEOUT
@@ -378,7 +378,9 @@ def test_gh_timeout_says_state_unknown(env: Env, monkeypatch: pytest.MonkeyPatch
 def test_facts_with_invalid_utf8_do_not_crash(env: Env) -> None:
     facts = env.dir / "facts.bin"
     facts.write_bytes(b"ok " + bytes([0xFF, 0xFE]) + b" tail")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "--facts", str(facts)])
+    code, _, err = env.run(
+        ["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "--facts", str(facts)]
+    )
     assert code == 0, err
     assert "tail" in env.read("llm.args")
 
@@ -387,7 +389,9 @@ def test_facts_with_invalid_utf8_do_not_crash(env: Env) -> None:
 def test_facts_cap_counts_bytes_and_refuses_before_llm_local(env: Env) -> None:
     facts = env.dir / "facts.txt"
     facts.write_text(chr(0xE9) * 100_000)  # 200000 bytes in UTF-8
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "--facts", str(facts)])
+    code, _, err = env.run(
+        ["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "--facts", str(facts)]
+    )
     assert code == localdraft.EXIT_ERROR
     assert "too large" in err and "NOT verified" not in err
     assert env.read("llm.count") == ""
@@ -397,7 +401,9 @@ def test_facts_cap_counts_bytes_and_refuses_before_llm_local(env: Env) -> None:
 def test_facts_cap_does_not_refuse_small_multibyte(env: Env) -> None:
     facts = env.dir / "facts.txt"
     facts.write_text(chr(0xE9) * 10_000)
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "--facts", str(facts)])
+    code, _, err = env.run(
+        ["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "--facts", str(facts)]
+    )
     assert code == 0, err
 
 
@@ -405,17 +411,17 @@ def test_facts_cap_does_not_refuse_small_multibyte(env: Env) -> None:
 def test_title_is_checked_even_with_yes(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Clean body" + EPIC)
     title = f"de W1AW at 10.0.0.5 {chr(0x2014)} now"
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", title, "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", title, "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED
     text = out + err
     assert "title" in text and "callsign" in text and "IP address" in text and "em dash" in text
     assert env.read("gh.args") == ""
-    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "Clean title", "--yes", "x"])
+    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "Clean title", "--post-without-review", "x"])
     assert code == 0
 
 
 def test_pr_title_is_checked(env: Env) -> None:
-    code, out, _ = env.run(["pr", "--repo", "o/r", "--title", "see box01.lan", "--yes", "x"])
+    code, out, _ = env.run(["pr", "--repo", "o/r", "--title", "see box01.lan", "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and "title" in out and env.read("gh.args") == ""
 
 
@@ -479,14 +485,14 @@ def test_allow_list_passes_a_specific_token(env: Env) -> None:
     assert localdraft.check_text("comment", "de W1AW", allow=["KD2ABC"]) != []
     env.env["SAFO_DRAFT_ALLOW"] = "W1AW"
     (env.dir / "llm.reply").write_text("de W1AW")
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
 
 
 # finding 7: footer variant
 def test_pr_footer_variant_is_replaced(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Body\n\n🤖 Generated with Claude Code (variant)")
-    code, _, _ = env.run(["pr", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, _ = env.run(["pr", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == 0
     body = env.read("gh.stdin")
     assert body.rstrip("\n").endswith(FOOTER)
@@ -501,7 +507,7 @@ def test_existing_metrics_file_is_tightened(env: Env) -> None:
     path = directory / "local-share.jsonl"
     path.write_text("")
     path.chmod(0o666)
-    env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert len(env.metrics()) == 1
@@ -530,7 +536,7 @@ def test_unexpected_exception_gets_own_code(env: Env, monkeypatch: pytest.Monkey
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(localdraft, "call_local", boom)
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_INTERNAL and "kaboom" in err
     assert env.metrics()[-1]["exit"] == localdraft.EXIT_INTERNAL
 
@@ -574,7 +580,7 @@ def test_symlinked_metrics_file_is_not_written_through(env: Env, tmp_path: Path)
     target.write_text("keep")
     target.chmod(0o644)
     (directory / "local-share.jsonl").symlink_to(target)
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert target.read_text() == "keep" and stat.S_IMODE(target.stat().st_mode) == 0o644
 
@@ -585,7 +591,7 @@ def test_symlinked_state_directory_is_not_chmodded_or_logged(env: Env, tmp_path:
     real.chmod(0o755)
     env.state.mkdir()
     (env.state / "safo").symlink_to(real)
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert stat.S_IMODE(real.stat().st_mode) == 0o755
     assert list(real.iterdir()) == []
@@ -594,7 +600,7 @@ def test_symlinked_state_directory_is_not_chmodded_or_logged(env: Env, tmp_path:
 # round 2 finding 4: gh failure has its own code
 def test_gh_failure_maps_to_fixed_code(env: Env) -> None:
     (env.dir / "gh.fail").write_text("1")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_GH_FAILED == 13
     assert "gh failed" in err and "HTTP 404" in err
     assert env.metrics()[-1]["exit"] == 13
@@ -602,7 +608,7 @@ def test_gh_failure_maps_to_fixed_code(env: Env) -> None:
 
 def test_gh_failure_code_is_not_passed_through(env: Env) -> None:
     (env.dir / "gh.fail").write_text("10")
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_GH_FAILED
     assert "13" in localdraft.parser().format_help()
     assert "| 13 |" in Path(localdraft.__file__).parents[2].joinpath("docs", "local-draft.md").read_text()
@@ -685,7 +691,7 @@ def test_f3_deny_value_split_by_line_break_in_body() -> None:
 def test_f3_split_is_blocked_end_to_end(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = "Acmecorp"
     (env.dir / "llm.reply").write_text("corp\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "Acme", "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "Acme", "--post-without-review", "x"])
     assert code == 1 and "title and body combined" in out
     assert env.read("gh.args") == ""
 
@@ -736,7 +742,7 @@ def test_title_over_cap_is_refused_at_once(env: Env) -> None:
 
     env.env["SAFO_DRAFT_DENY"] = "Acmecorp"
     start = time.process_time()
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "Acmecorp" * 250_000, "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "Acmecorp" * 250_000, "--post-without-review", "x"])
     assert time.process_time() - start < 0.1
     assert code == localdraft.EXIT_ERROR
     assert "title too long" in err and "Nothing was filed" in err
@@ -747,7 +753,9 @@ def test_title_over_cap_is_refused_at_once(env: Env) -> None:
 
 def test_title_at_cap_is_accepted(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Body.\n\nPart of epic #445")
-    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "t" * localdraft.MAX_TITLE_CHARS, "--yes", "x"])
+    code, _, _ = env.run(
+        ["issue", "--repo", "o/r", "--title", "t" * localdraft.MAX_TITLE_CHARS, "--post-without-review", "x"]
+    )
     assert code == 0
 
 
@@ -772,14 +780,14 @@ def test_oversize_config_file_is_refused(env: Env, var: str) -> None:
     path.write_text("abc\n" * 17_000)
     path.chmod(0o600)
     env.env[var] = str(path)
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "larger than 65536 bytes" in err
     assert env.read("llm.args") == ""
 
 
 def test_f4_long_model_output_is_refused(env: Env) -> None:
     (env.dir / "llm.reply").write_text("word " * 4001 + "\n\nPart of epic #445")
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR
     assert "draft too long to check safely" in err
     assert env.read("gh.args") == ""
@@ -788,7 +796,7 @@ def test_f4_long_model_output_is_refused(env: Env) -> None:
 
 def test_f4_output_at_the_cap_is_checked_normally(env: Env) -> None:
     (env.dir / "llm.reply").write_text("word " * 3990 + "\n\nPart of epic #445")
-    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == 0
 
 
@@ -890,7 +898,7 @@ def test_r4b1_ordinary_text_with_accents_and_emoji_passes() -> None:
 
 def test_r4b1_exotic_draft_is_never_filed_even_with_yes(env: Env) -> None:
     (env.dir / "llm.reply").write_text("de W1\u0301AW\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and "unusual or invisible character" in out
     assert env.read("gh.args") == ""
 
@@ -989,7 +997,7 @@ def test_r4b5_example_allow_file_is_loadable_and_comment_headed(env: Env) -> Non
     copy.chmod(0o600)
     env.env["SAFO_DRAFT_ALLOW_FILE"] = str(copy)
     (env.dir / "llm.reply").write_text("the K3S and K8S cluster")
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
 
 
@@ -998,7 +1006,7 @@ def test_r4b5_world_writable_allow_file_is_refused(env: Env) -> None:
     copy.write_text("K3S\n")
     copy.chmod(0o666)
     env.env["SAFO_DRAFT_ALLOW_FILE"] = str(copy)
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "writable" in err
     assert env.read("llm.count") == ""
 
@@ -1023,7 +1031,7 @@ def test_r4b6_deny_matching_covers_title_body_and_their_join() -> None:
 def test_r4b6_deny_file_end_to_end_never_prints_or_logs_the_value(env: Env) -> None:
     _deny_file(env, "# private values\n\nQuux Industries\nAcme Corp\n")
     (env.dir / "llm.reply").write_text("We work with Ac**me** Corp.\n\nPart of epic #445")
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "PROMPT Acme Corp"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "PROMPT Acme Corp"])
     assert code == localdraft.EXIT_REFUSED
     assert "matched private deny entry #4" in out  # line number in the file, comments and blanks counted
     for stream in (out, err, (env.state / "safo" / "local-share.jsonl").read_text()):
@@ -1034,7 +1042,7 @@ def test_r4b6_deny_file_end_to_end_never_prints_or_logs_the_value(env: Env) -> N
 
 def test_r4b6_deny_hit_in_the_title_never_prints_the_title(env: Env) -> None:
     _deny_file(env, "Acme Corp\n")
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "About Acme-Corp", "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "About Acme-Corp", "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and "title: matched private deny entry #1" in out
     assert "Acme" not in out + err
 
@@ -1042,18 +1050,18 @@ def test_r4b6_deny_hit_in_the_title_never_prints_the_title(env: Env) -> None:
 def test_r4b6_other_failures_are_withheld_too(env: Env) -> None:
     _deny_file(env, "Acme Corp\n")
     (env.dir / "llm.reply").write_text("de W1AW\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and "de W1AW" not in out and "withheld" in out
 
 
 def test_r4b6_short_value_is_a_config_error_naming_the_line_not_the_value(env: Env) -> None:
     _deny_file(env, "# c\nAcme Corp\n\nzq\n")
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR
     assert "line 4" in err and "zq" not in err + out
     assert env.read("llm.count") == "" and env.read("gh.args") == ""
     _deny_file(env, "a-b\n")  # squashes to two characters
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "line 1" in err
 
 
@@ -1064,7 +1072,7 @@ def test_r4b6_symlinked_deny_file_is_refused(env: Env, tmp_path: Path) -> None:
     link = Path(env.env["HOME"]) / ".config" / "safo" / "draft-deny"
     link.parent.mkdir(parents=True)
     link.symlink_to(real)
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "symlink" in err
     assert env.read("llm.count") == ""
 
@@ -1072,14 +1080,14 @@ def test_r4b6_symlinked_deny_file_is_refused(env: Env, tmp_path: Path) -> None:
 @pytest.mark.parametrize("mode", [0o666, 0o662, 0o620, 0o626])
 def test_r4b6_group_or_world_writable_deny_file_is_refused(env: Env, mode: int) -> None:
     _deny_file(env, "Acme Corp\n", mode)
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "writable" in err
     assert env.read("llm.count") == ""
 
 
 def test_r4b6_group_readable_deny_file_is_accepted(env: Env) -> None:
     _deny_file(env, "Acme Corp\n", 0o640)
-    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, _ = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
 
 
@@ -1089,35 +1097,35 @@ def test_r4b6_fifo_deny_file_is_refused_without_hanging(env: Env) -> None:
     path = Path(env.env["HOME"]) / ".config" / "safo" / "draft-deny"
     path.parent.mkdir(parents=True)
     os.mkfifo(path)
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "regular file" in err
 
 
 def test_r4b6_missing_default_file_notes_it_once_and_continues(env: Env) -> None:
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert err.count("no private deny file configured: only heuristics are active") == 1
 
 
 def test_r4b6_present_file_prints_no_note(env: Env) -> None:
     _deny_file(env, "Acme Corp\n")
-    _, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    _, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert "no private deny file" not in err
 
 
 def test_r4b6_explicit_missing_file_is_refused(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY_FILE"] = str(Path(env.env["HOME"]) / "typo")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "not found" in err
 
 
 def test_r4b6_env_deny_list_uses_the_same_squashed_matching(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = "Acme Corp, Quux Industries"
     (env.dir / "llm.reply").write_text("hello Quux-Industries\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and "matched private deny entry" in out and "Quux" not in out
     env.env["SAFO_DRAFT_DENY"] = "zq"
-    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, _, err = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "zq" not in err
 
 
@@ -1198,7 +1206,7 @@ def test_r5_1_plain_ascii_and_emoji_still_pass() -> None:
 
 def test_r5_1_unreducible_deny_value_is_a_config_error(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = "Acme " + chr(0x41F) + "orp"
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and chr(0x41F) not in err and "Acme" not in err
 
 
@@ -1457,7 +1465,7 @@ def test_r7_allow_file_entry_covers_the_ssid_form() -> None:
 # round 7 item 2: an empty deny file is not silent
 def test_r7_empty_default_deny_file_notes_once_and_continues(env: Env) -> None:
     _deny_file(env, "# only a comment\n\n")
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0
     assert err.count("deny file has no entries: only heuristics are active") == 1
 
@@ -1467,14 +1475,14 @@ def test_r7_empty_explicit_deny_file_is_an_error(env: Env) -> None:
     path.write_text("# nothing\n")
     path.chmod(0o600)
     env.env["SAFO_DRAFT_DENY_FILE"] = str(path)
-    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == localdraft.EXIT_ERROR and "no entries" in err
     assert env.read("llm.args") == ""
 
 
 def test_r7_nonempty_deny_file_prints_no_empty_note(env: Env) -> None:
     _deny_file(env, "Acme Corp\n")
-    _, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    _, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert "no entries" not in err
 
 
@@ -1931,7 +1939,7 @@ _BIG = chr(0xFDFA) * 4445  # 80010 characters after NFKC, under the 20000-charac
 def _run_big(env: Env, body: str, title: str = "T", deny: str = "ZebraEmployer") -> tuple[int, str]:
     env.env["SAFO_DRAFT_DENY"] = deny
     (env.dir / "llm.reply").write_text(body + "\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", title, "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", title, "--post-without-review", "x"])
     assert env.read("gh.args") == ""
     return code, out
 
@@ -1975,7 +1983,7 @@ def test_r14_overlong_text_still_names_the_deny_entry() -> None:
 def test_r14_normal_refusal_is_withheld_with_its_own_notice(env: Env) -> None:
     env.env["SAFO_DRAFT_DENY"] = "ZebraEmployer"
     (env.dir / "llm.reply").write_text("call KB1ABC now\n\nPart of epic #445")
-    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--yes", "x"])
+    code, out, _ = env.run(["issue", "--repo", "o/r", "--title", "T", "--post-without-review", "x"])
     assert (
         code == localdraft.EXIT_REFUSED and "call KB1ABC now" not in out and _WITHHELD not in out and "withheld" in out
     )
@@ -2003,7 +2011,7 @@ def test_the_no_deny_note_is_not_printed_when_the_env_list_supplies_entries(env:
     entries = localdraft.load_deny(env.env, err)
     assert [e.squashed for e in entries] == ["zebraemployer"]
     assert "no private deny file" not in err.getvalue()
-    code, _, run_err = env.run(["comment", "--repo", "o/r", "--number", "5", "--yes", "x"])
+    code, _, run_err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
     assert code == 0 and "no private deny file" not in run_err
 
 
@@ -2045,14 +2053,14 @@ def _outcomes(env: Env) -> list[str]:
 
 def test_call_id_and_project_are_recorded(env: Env) -> None:
     _with_id(env)
-    code, _, _ = env.run([*ISSUE, "--yes", "x"])
+    code, _, _ = env.run([*ISSUE, "--post-without-review", "x"])
     row = env.metrics()[-1]
     assert code == 0 and row["call_id"] == "abc-1" and row["project"] == "Own/proj"
 
 
 def test_unmodified_draft_is_accepted(env: Env) -> None:
     _with_id(env)
-    code, _, err = env.run([*ISSUE, "--yes", "x"])
+    code, _, err = env.run([*ISSUE, "--post-without-review", "x"])
     assert code == 0 and _outcomes(env) == ["abc-1 accepted"] and "not recorded" not in err
     row = env.metrics()[-1]
     assert row["outcome"] == "accepted" and row["outcome_recorded"] is True
@@ -2060,7 +2068,7 @@ def test_unmodified_draft_is_accepted(env: Env) -> None:
 
 def test_footer_append_is_a_mechanical_edit_still_accepted(env: Env) -> None:
     _with_id(env)
-    code, _, _ = env.run(["pr", "--repo", "Own/proj", "--title", "T", "--yes", "x"])
+    code, _, _ = env.run(["pr", "--repo", "Own/proj", "--title", "T", "--post-without-review", "x"])
     assert code == 0 and _outcomes(env) == ["abc-1 accepted"] and FOOTER in env.read("gh.stdin")
 
 
@@ -2083,14 +2091,14 @@ def test_decline_is_discarded(env: Env) -> None:
 def test_refused_by_a_check_is_discarded(env: Env) -> None:
     _with_id(env)
     (env.dir / "llm.reply").write_text("bad " + localdraft.EM_DASHES[0] + " dash\n\nPart of epic #445")
-    code, _, _ = env.run([*ISSUE, "--yes", "x"])
+    code, _, _ = env.run([*ISSUE, "--post-without-review", "x"])
     assert code == localdraft.EXIT_REFUSED and _outcomes(env) == ["abc-1 discarded"]
     assert env.read("gh.args") == ""
 
 
 def test_fact_error_is_never_set_automatically(env: Env) -> None:
     _with_id(env)
-    env.run([*ISSUE, "--yes", "x"])
+    env.run([*ISSUE, "--post-without-review", "x"])
     env.run([*ISSUE, "x"], stdin="n\n")
     assert all("fact-error" not in x for x in _outcomes(env))
 
@@ -2098,7 +2106,7 @@ def test_fact_error_is_never_set_automatically(env: Env) -> None:
 def test_outcome_failure_never_blocks_filing(env: Env) -> None:
     _with_id(env)
     (env.dir / "llm.outcome.fail").write_text("1")
-    code, _, err = env.run([*ISSUE, "--yes", "x"])
+    code, _, err = env.run([*ISSUE, "--post-without-review", "x"])
     assert code == 0 and "issue create" in env.read("gh.args")
     assert "outcome not recorded (1 draft)" in err and "Short draft" not in err
     row = env.metrics()[-1]
@@ -2107,7 +2115,7 @@ def test_outcome_failure_never_blocks_filing(env: Env) -> None:
 
 def test_missing_call_id_is_none_and_carries_on(env: Env) -> None:
     _reply(env)
-    code, _, err = env.run([*ISSUE, "--yes", "x"])
+    code, _, err = env.run([*ISSUE, "--post-without-review", "x"])
     row = env.metrics()[-1]
     assert code == 0 and row["call_id"] == "none" and _outcomes(env) == []
     assert row["outcome_recorded"] is False and "outcome not recorded" in err
@@ -2117,7 +2125,7 @@ def test_missing_call_id_is_none_and_carries_on(env: Env) -> None:
 def test_retry_records_the_id_of_the_accepted_call(env: Env) -> None:
     _with_id(env)
     (env.dir / "llm.busy").write_text("1")
-    code, _, _ = env.run([*ISSUE, "--yes", "x"])
+    code, _, _ = env.run([*ISSUE, "--post-without-review", "x"])
     assert code == 0 and env.metrics()[-1]["call_id"] == "abc-2" and _outcomes(env) == ["abc-2 accepted"]
 
 

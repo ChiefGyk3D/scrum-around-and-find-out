@@ -390,10 +390,27 @@ def validate_fixture(data: object) -> dict[str, Any]:
     return data
 
 
+def _open_no_symlink(path: Path) -> int:
+    """Open a file by walking its absolute path one component at a time with directory descriptors and O_NOFOLLOW, so
+    a symlink in any component (a parent directory as well as the file) is refused, never followed."""
+    parts = [p for p in os.path.abspath(path).split(os.sep) if p]
+    if not parts:
+        raise OSError("no file name")
+    directory = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+            os.close(directory)
+            directory = nxt
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 def _read_bounded(path: Path) -> bytes:
     """Read a regular file of at most MAX_FIXTURE_BYTES, never following a symlink and never blocking on a FIFO."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = _open_no_symlink(path)
     except OSError as problem:
         raise FixtureError(f"cannot open the fixture: {type(problem).__name__}") from None
     with os.fdopen(fd, "rb") as handle:

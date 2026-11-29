@@ -285,7 +285,7 @@ def test_guard_bites_negative_case() -> None:
 )
 def test_detector_refusal_is_withheld_end_to_end(tmp_path: Path, rule: str, reply: str) -> None:
     env = Env(tmp_path, reply)
-    code, out, err = env.run(["comment", "--repo", "o/r", "--number", "1", "--yes", "draft"])
+    code, out, err = env.run(["comment", "--repo", "o/r", "--number", "1", "--post-without-review", "draft"])
     assert code == localdraft.EXIT_REFUSED
     assert f"{rule} count=" in out and "withheld" in out
     for piece in (A36, SSN, "212-555", "Main Street", "rm -rf"):
@@ -382,3 +382,132 @@ def test_prose_with_a_suffix_word_still_passes(text: str) -> None:
 )
 def test_wrapper_words_in_prose_still_pass(text: str) -> None:
     assert localdraft.check_draft("comment", None, text) == [], text
+
+
+# Round 3: a real lexer, here-strings, unbounded wrapper chains, more families, and the two security-review items.
+ROUND3 = [
+    # F-09 quoted, escaped, empty and mixed-quoted operands of every operand-taking wrapper
+    "flock '/tmp/my lock' rm victim",
+    'flock "/tmp/my lock" rm victim',
+    "flock /tmp/my\\ lock rm victim",
+    "flock '' rm victim",
+    "flock -w 5 '/tmp/a b' rm victim",
+    "env -u 'A B' rm victim",
+    'env -u "A B" rm victim',
+    "env -u A\\ B rm victim",
+    "env -u '' rm victim",
+    "env -C '/my dir' rm victim",
+    "env -u \"A\"'B C' rm victim",
+    "env 'A=b c' rm victim",
+    "timeout '5' rm victim",
+    "timeout -s 'KILL' '5' rm victim",
+    "nice -n '5' rm victim",
+    "time -o '/my file' rm victim",
+    "ionice -c '3' rm victim",
+    "stdbuf -o 'L' rm victim",
+    "exec -a 'my name' rm victim",
+    "taskset 'ff' rm victim",
+    "taskset -c '0 1' 'ff' rm victim",
+    "strace -o '/my file' rm victim",
+    "watch -n '2' rm victim",
+    "chrt '10' rm victim",
+    "env -u 'A rm victim",  # unparseable after a wrapper: fail closed
+    # F-10 here-strings and leading redirections
+    "sh<<<'rm victim'",
+    "<<<'rm victim' /bin/sh",
+    "Sh <<< 'rm victim'",
+    "/bin/bash<<<'x'",
+    "<<<'rm victim' bash",
+    "<<<'x' env rm victim",
+    "csh <<< 'x'",
+    "python3 <<< 'x'",
+    "sh < script.txt",
+    ">/tmp/x rm victim",
+    "2>/dev/null rm victim",
+    "</dev/null rm victim",
+    "</dev/null env -u A rm victim",
+    "BASH<<<'x'",
+    # item (a): a wrapper word or a lone shell left after unwrapping
+    "timeout 5 bash",
+    "env su",
+    "env sh",
+    "nice rm x",
+    "nice -n 5 python3",
+    "time perl",
+    "env -i ksh",
+    # F-12 runners, more interpreters, more shells, executing awk and sed
+    "uv run sh -c 'rm victim'",
+    "uvx ruff",
+    "Uv run x.py",
+    "pipenv run rm victim",
+    "poetry run sh",
+    "pdm run x",
+    "hatch run x",
+    "rye run x",
+    "npx some-package",
+    "pnpm dlx pkg",
+    "bunx pkg",
+    "Rscript -e 'system(\"rm victim\")'",
+    "rscript x.R",
+    "R -e 'system(\"rm victim\")'",
+    "julia -e 'run(`rm victim`)'",
+    "Julia -e 'x'",
+    "java -jar x.jar",
+    "Java -jar x.jar",
+    "jshell x",
+    "kotlinc -script x.kts",
+    "groovy -e 'x'",
+    "scala -e 'x'",
+    "clj -e '(x)'",
+    "rc -c 'rm victim'",
+    "es -c 'rm victim'",
+    "nu -c 'rm victim'",
+    "elvish -c 'rm victim'",
+    "xonsh -c 'rm victim'",
+    "yash -c 'rm victim'",
+    "Rc -c 'rm victim'",
+    "awk 'BEGIN{system(\"rm x\")}'",
+    "gawk 'BEGIN{system(\"rm x\")}'",
+    "Awk 'BEGIN{system(\"rm x\")}'",
+    "sed -e '1e rm x' f",
+    "find . -exec rm {} \;",
+    "deno eval 'x'",
+    "dotnet run",
+    "tclsh x.tcl",
+]
+
+
+@pytest.mark.parametrize("text", ROUND3)
+def test_round3_command_forms_are_refused(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+
+
+@pytest.mark.parametrize("count", [1, 11, 12, 13, 14, 40, 300])
+def test_wrapper_chains_of_any_length_are_refused(count: int) -> None:
+    assert localdraft._unsafe_output_reasons("nice " * count + "rm victim"), count
+    assert localdraft._unsafe_output_reasons("env " * count + "FOO=1 rm victim"), count
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "env vars are set in CI.",
+        "Bash is the default shell here.",
+        "Java is a language.",
+        "R is great for plots.",
+        "Rc files are not used.",
+        "Go is installed.",
+        "Awk is old.",
+        "Uv is fast.",
+        "Node is installed on the runner.",
+    ],
+)
+def test_round3_prose_still_passes(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text
+
+
+def test_street_suffix_stop_list_applies_only_to_the_short_ambiguous_suffixes() -> None:
+    for text in ("lives at 5 the street", "at 12 new avenue", "at 3 the boulevard", "at 7 one street"):
+        assert any(r.startswith("unsafe-address") for r in localdraft._unsafe_output_reasons(text)), text
+    for text in ("Fixed 2 tests in place.", "Took 5 minutes drive time.", "Ran 3 jobs by the way."):
+        assert localdraft.check_draft("comment", None, text) == [], text

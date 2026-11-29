@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix (#714, security review round 3): `safo-draft` no longer files model text unreviewed on `--yes`: the confirmation
+  prompt is required, and the new `--post-without-review` flag (trusted scripts only) files without asking and logs a
+  counts-only `unreviewed` event; no automation in this repository used `--yes` with drafts, only tests and docs. The
+  command detector reads segments with a POSIX shell lexer (quoted, escaped and empty operands), fails closed on an
+  unparseable segment after a known word and on a wrapper chain that runs out of words, recognizes here-strings and
+  leading redirections, a lone shell or command left after unwrapping, and more families (runners, R, Julia, JVM,
+  more shells, awk); the street-suffix stop list no longer applies to street, avenue and boulevard; the differential
+  replay walks the fixture path without following any symlink. The command list is documented as best-effort.
 - Fix (#714, security review round 2): `safo-draft` command detection unwraps wrapper options and operands
   (`env -u HOME rm x`, `env -S`, `nice`, `timeout`, `time`, `ionice`, `stdbuf`, `flock` and nested chains) and refuses
   shells (`csh`, `tcsh`, `fish` and more) and inline-program interpreters in any case; the street-address rule is

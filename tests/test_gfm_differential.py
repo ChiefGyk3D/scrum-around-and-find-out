@@ -288,3 +288,14 @@ def test_replay_refuses_an_oversized_fixture_before_reading(tmp_path: Path) -> N
 def test_real_fixture_fits_the_limit_with_headroom() -> None:
     assert gd.FIXTURE.stat().st_size * 4 < gd.MAX_FIXTURE_BYTES
     assert gd.main(["--replay"]) == 0
+
+
+def test_replay_refuses_a_fixture_reached_through_a_symlinked_parent(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "f.json").write_bytes(gd.FIXTURE.read_bytes())
+    (tmp_path / "linkdir").symlink_to(real, target_is_directory=True)
+    assert gd.load_fixture(real / "f.json")  # the same file through real directories is fine
+    with pytest.raises(gd.FixtureError):
+        gd.load_fixture(tmp_path / "linkdir" / "f.json")
+    assert gd.main(["--replay", "--fixture", str(tmp_path / "linkdir" / "f.json")]) != 0

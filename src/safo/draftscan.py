@@ -14,6 +14,7 @@ from __future__ import annotations
 import html
 import math
 import re
+import shlex
 import unicodedata
 from collections.abc import Callable
 
@@ -123,7 +124,8 @@ _STREET_SUFFIX = (
 )
 # the whole vocabulary is case-insensitive (`123 main rd`); common words that sit before a suffix word in prose
 # (`2 tests in place`, `5 minutes drive`) are not street names, so a match that names only such words is skipped
-_ADDRESS = re.compile(rf"(?i)(?<![\w.#-])\d{{1,6}}[ \t]+((?:[\w.'-]+[ \t]+){{1,4}}){_STREET_SUFFIX}\b")
+_ADDRESS = re.compile(rf"(?i)(?<![\w.#-])\d{{1,6}}[ \t]+((?:[\w.'-]+[ \t]+){{1,4}})({_STREET_SUFFIX})\b")
+_LONG_SUFFIX = frozenset(["street", "avenue", "boulevard"])  # never confused with prose: always counted
 _NOT_A_STREET = frozenset(
     [
         "a",
@@ -235,7 +237,9 @@ def _is_street(words: str) -> bool:
 
 
 def _address_in(text: str) -> int:
-    return sum(1 for m in _ADDRESS.finditer(text) if _is_street(m.group(1))) + len(_PO_BOX.findall(text))
+    return sum(
+        1 for m in _ADDRESS.finditer(text) if m.group(2).lower() in _LONG_SUFFIX or _is_street(m.group(1))
+    ) + len(_PO_BOX.findall(text))
 
 
 def count_national_ids(text: str) -> int:
@@ -384,8 +388,10 @@ _CMD_TOOL = frozenset(
         "time",
         "exec",
         "command",
+        "dotnet", "mvn", "gradle", "sbt", "lein", "ant", "ninja", "conda", "mamba", "micromamba", "nox", "tox",
+        "sqlite3", "psql", "mysql", "gdb",
     ]
-)
+)  # fmt: skip
 # Wrappers that run the command after their own options. Per wrapper: the short options that take a value, the long
 # options that take a value, and how many plain operands come before the wrapped command.
 _WRAPPERS: dict[str, tuple[str, frozenset[str], int]] = {
@@ -410,20 +416,28 @@ _WRAPPERS: dict[str, tuple[str, frozenset[str], int]] = {
     "strace": ("oeEpsPuabO", frozenset(["output", "expr"]), 0),
     "busybox": ("", frozenset(), 0),
 }
-# Shell families run a script from a file, from standard input or inline (`-c`); an interpreter with an inline program
-# flag runs code. Both are refused in any case once anything follows them that is not plain prose.
-_SHELLS = frozenset(
-    ["bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "elvish", "nu", "xonsh"]
-)
-_INTERPRETERS = frozenset(
-    ["python", "perl", "ruby", "node", "nodejs", "php", "lua", "pwsh", "powershell", "deno", "bun"]
-)
+# Execution families: shells, interpreters, one-line evaluators, JVM and statistics runtimes. Each runs a script from a
+# file, from standard input (`sh <<< 'x'`) or inline (`-c`, `-e`, `-r`, `eval`). In lowercase with anything after it, or
+# with an input redirection, or after a wrapper, it is a command; in another case it is one when a flag, path, variable,
+# quote or inline-program flag follows. The list is best-effort and open-ended (docs/local-draft.md).
+_EXEC_FAMILIES = frozenset(
+    [
+        "bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "osh", "ysh", "rc",
+        "es", "nu", "nushell", "elvish", "xonsh", "pdksh", "posh", "toybox", "busybox",
+        "python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "pwsh", "powershell", "deno", "bun", "r",
+        "rscript", "julia", "java", "jshell", "kotlin", "kotlinc", "scala", "groovy", "clojure", "clj", "tclsh", "wish",
+        "expect", "awk", "gawk", "mawk", "nawk", "osascript", "cscript", "wscript", "cmd", "ghci", "runghc", "racket",
+        "guile", "sbcl", "ocaml", "elixir", "iex", "erl", "escript", "dart", "swift", "uv", "uvx", "pipenv", "poetry",
+        "pdm", "hatch", "rye", "npx", "bunx",
+    ]
+)  # fmt: skip
 _INLINE_FLAG = re.compile(
-    r"(?i)(?:^|\s)(?:-[A-Za-z]*[ceErCp]\b|--(?:command|eval|print|exec)\b|-(?:command|encodedcommand|ec)\b)"
+    r"(?i)(?:^|\s)(?:-[A-Za-z]*[ceErCpx]\b|--(?:command|eval|print|exec|run)\b|-(?:command|encodedcommand|ec)\b|"
+    r"eval\b|run\b|exec\b)"
 )
 _QUOTE = re.compile(r"[\"']")
 _PROMPT = re.compile(r"^(?:PS [^>]*>|[$#%>])[ \t]+")
-_LEAD = re.compile(r"^(?:[ \t]*(?:>[ \t]?)+|[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+|[ \t]*#{1,6}[ \t]+|[ \t]+)")
+_LEAD = re.compile(r"^(?:[ \t]*(?:>[ \t]+)+|[ \t]*>$|[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+|[ \t]*#{1,6}[ \t]+|[ \t]+)")
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+")
 _SPLIT = re.compile(r"\|\||&&|[|;&]|\n")
 _CODE_SPAN = re.compile(r"(?<!`)`{1,3}([^`]{1,500})`{1,3}(?!`)")
@@ -468,13 +482,51 @@ def _family(name: str) -> str:
     return re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].lower())
 
 
-def _unwrap(words: list[str]) -> tuple[list[str], str]:
-    """Drop wrapper words and their options. Returns the words that start the wrapped command and, for `env -S`, the
-    command string it names (which is checked as a command line of its own)."""
+_KNOWN = frozenset(_CMD_ANY | _CMD_TOOL | _EXEC_FAMILIES | frozenset(_WRAPPERS))
+_REDIR_TARGET = r"(?:'[^']*'|\"[^\"]*\"|[^\s<>|&;]+)"
+_REDIR_LEAD = re.compile(rf"^(?:\d?(?:<<<|<<-?|<)[ \t]*{_REDIR_TARGET}|\d?(?:>>|>&?|&>){_REDIR_TARGET})[ \t]*")
+_FIRST_WORD = re.compile(r"[^\s<>|&;()'\"]+")
+_INPUT_OPS = ("<",)
+
+
+def _lex(segment: str) -> tuple[list[str], bool, bool] | None:
+    """Words of a segment as a POSIX shell lexer reads them, with redirections removed. Returns the words, whether input
+    is redirected (`<`, `<<<`) and whether any redirection was present; None when the segment cannot be parsed."""
+    try:
+        lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>|&;()")
+        lexer.whitespace_split = False
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    words: list[str] = []
+    fed = redirected = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok and set(tok) <= set("<>|&;()") and ("<" in tok or ">" in tok):
+            redirected = True
+            fed = fed or "<" in tok
+            if words and words[-1].isdigit() and i > 0 and tokens[i - 1] == words[-1]:
+                words.pop()  # a file descriptor number (`2>x`)
+            i += 2  # the operator and its target
+            continue
+        if tok and set(tok) <= set("|&;()"):
+            i += 1
+            continue
+        words.append(tok)
+        i += 1
+    return words, fed, redirected
+
+
+def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
+    """Drop wrapper words and their options. Returns the words that start the wrapped command, the command string named
+    by `env -S`, how many wrappers were dropped, and whether the chain ran out of room (a wrapper still in front)."""
     extra = ""
-    for _ in range(12):  # wrappers nest (`env nice timeout 5 rm x`); the depth is bounded
+    dropped = 0
+    for _ in range(len(words) + 1):  # each pass drops at least one word, so the word count bounds the chain
         if len(words) < 2 or (name := words[0].rsplit("/", 1)[-1].lower()) not in _WRAPPERS:
-            break
+            return words, extra, dropped, False
         short, long_opts, operands = _WRAPPERS[name]
         rest = words[1:]
         while rest and rest[0].startswith("-") and rest[0] != "-":
@@ -500,31 +552,61 @@ def _unwrap(words: list[str]) -> tuple[list[str], str]:
                 rest.pop(0)  # NAME=value operands
         del rest[:operands]
         words = rest
-    return words, extra
+        dropped += 1
+    return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
+
+
+def _peel(segment: str) -> str:
+    """The segment without `NAME=value` prefixes and leading redirections (used to find the first word)."""
+    for _ in range(40):
+        m = _ASSIGN_PREFIX.match(segment) or _REDIR_LEAD.match(segment)
+        if not m:
+            break
+        segment = segment[m.end() :]
+    return segment
 
 
 def _is_command(segment: str, depth: int = 0) -> bool:
-    segment = _strip_lead(segment)
-    while m := _ASSIGN_PREFIX.match(segment):
-        segment = segment[m.end() :]
-    words = segment.split()
-    if words and words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
+    stripped = _strip_lead(segment)
+    peeled = _peel(stripped)
+    first = _FIRST_WORD.match(peeled)
+    if not first:
+        return False
+    if first.group().rsplit("/", 1)[-1].lower() in _CMD_ANY and len(peeled.split()) > 1:
         return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
-    words, script = _unwrap(words)
-    if script and depth < 3 and _is_command(script.strip("'\""), depth + 1):
+    name = first.group().rstrip(":,").rsplit("/", 1)[-1]
+    if _family(name) not in _KNOWN and name.lower() not in _KNOWN:
+        return False  # prose or an unknown word; the lexer below runs only for a word the tables know
+    lexed = _lex(stripped)
+    if lexed is None:
+        return True  # a known command word with a segment no shell lexer can parse: fail closed
+    words, fed, _ = lexed
+    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        words.pop(0)  # NAME=value prefixes
+    words, script, dropped, exhausted = _unwrap(words)
+    if exhausted:
         return True
-    if len(words) < 2:
+    if script and (depth >= 3 or _is_command(script, depth + 1)):
+        return True
+    if not words:
         return False
     name = words[0].rstrip(":,").rsplit("/", 1)[-1]
     fam = _family(name)
     rest = " ".join(words[1:])
+    after_wrapper = dropped > 0 or fed
     if fam in _CMD_ANY or name.lower() in _CMD_ANY:
-        return True
-    if fam in _SHELLS or fam in _INTERPRETERS:
+        return len(words) > 1 or after_wrapper
+    if fam in _EXEC_FAMILIES:
         if name == name.lower():
+            return len(words) > 1 or after_wrapper
+        if after_wrapper:
             return True
-        return bool(_ARGISH.search(" " + rest) or _QUOTE.search(rest) or _INLINE_FLAG.search(" " + rest))
+        return len(words) > 1 and bool(
+            _ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest)
+        )
     if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
+        if len(words) < 2:
+            return after_wrapper and name == name.lower()
         return name == name.lower() or bool(_ARGISH.search(" " + rest))
     return False
 
