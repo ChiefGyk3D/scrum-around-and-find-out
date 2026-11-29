@@ -546,7 +546,23 @@ def test_a_hostile_ref_is_refused_and_the_scanner_never_runs(fake: Fake, ref: An
     assert not fake.was_run()
 
 
-@pytest.mark.parametrize("ops", [(), "clone", ("clone", "deploy"), ("run",), ("build",)])
+@pytest.mark.parametrize(
+    "ops",
+    [
+        (),
+        "clone",
+        ("clone", "deploy"),
+        ("run",),
+        ("build",),
+        ("clone", 1),
+        (["clone"],),
+        ({},),
+        (None,),
+        None,
+        7,
+        {"clone"},
+    ],
+)
 def test_operations_outside_the_policy_are_refused(fake: Fake, ops: Any) -> None:
     refused(pc.R_OPS, fake, operations=ops)
     assert not fake.was_run()
@@ -1217,3 +1233,15 @@ def test_one_id_may_name_many_findings(fake: Fake, seam: Origin, tmp_path: Path)
     assert get(fake, envelope, tmp_path / "c", signature_verifier=Accepts(True)).commit == seam.first
     fake.say(doc(counts=zero(low=3), findings=[{"id": i, "severity": "low"} for i in ("F-1", "F-1", "F-2")]), 0)
     assert run(fake).finding_ids == ("F-1", "F-2")
+
+
+def test_the_scanner_identity_is_only_the_version_it_reports_a_documented_limit(fake: Fake, tmp_path: Path) -> None:
+    """Known limit, tracked with the signature work (#738): no executable digest or image id is recorded or checked,
+    so a different executable that prints the same version gives the same attestation. This pins that behavior."""
+    first = run(fake)
+    assert not {"scanner_sha256", "scanner_path", "scanner_digest", "image_id"} & set(pc.Envelope.__dataclass_fields__)
+    other = tmp_path / "other"
+    other.mkdir()
+    twin = Fake(other)
+    assert run(twin, config=cfg(twin)).scanner_version == first.scanner_version
+    assert "scanner_version" in pc.Envelope.__dataclass_fields__

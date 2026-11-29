@@ -57,6 +57,14 @@ only (a) a `Verified` made by `run_check` in the same process, or (b) an `Envelo
 the signing backends come in #738). With no verifier a disk envelope is refused (`no-signature-verifier`). The digest and
 expiry are still checked after the signature.
 
+## Known limit: scanner identity
+
+The envelope records the scanner version the checker reports about itself (`scanner_version`). It does not record or check a
+digest of the executable behind `bouncer_command`, nor a container image id, so a different executable that prints the same
+version would produce an apparently valid attestation. Pinning the build is deployment work (install the checker from a pinned
+release and keep its folder write-protected); binding an immutable scanner identity into a signed envelope is tracked with the
+signature work (#738). A test pins the current behavior.
+
 ## Settings (`PrecheckConfig.from_mapping`)
 
 `enabled` (false), `bouncer_command` (`["bouncer"]`), `git_path` (absolute path of git; required to acquire, never looked up

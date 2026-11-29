@@ -364,8 +364,8 @@ def _check_ref(ref: Any) -> str:
 
 
 def _check_operations(requested: Sequence[str], config: PrecheckConfig) -> tuple[str, ...]:
-    if isinstance(requested, str) or not requested:
-        raise PrecheckRefusal(R_OPS)
+    if not isinstance(requested, list | tuple) or not requested or not all(isinstance(op, str) for op in requested):
+        raise PrecheckRefusal(R_OPS)  # types are checked before anything is hashed or sorted
     ops = tuple(sorted(set(requested)))
     if any(op not in KNOWN_OPERATIONS or op not in config.allowed_operations for op in ops):
         raise PrecheckRefusal(R_OPS)
