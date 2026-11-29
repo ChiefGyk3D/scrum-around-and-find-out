@@ -69,7 +69,7 @@ class Env:
         self.calls: list[list[str]] = []
         self.transcript = self.projects / f"{SESSION}.jsonl"
         self.projects.mkdir()
-        self.transcript.write_text("")
+        self.transcript.write_text(json.dumps(USER) + "\n" + json.dumps(ASSISTANT) + "\n")  # the owner was answered
         self.vars = {
             "HOME": str(tmp),
             "SAFO_IDLE_QUEUE": str(self.queue),
@@ -96,6 +96,12 @@ class Env:
 
     def rows(self) -> list[dict[str, Any]]:
         return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+
+def msg(out: dict[str, Any] | None) -> str:
+    """The one line the hook shows the model, whichever key it travels in."""
+    assert out is not None
+    return str(out.get("reason") or out["systemMessage"])
 
 
 @pytest.fixture
@@ -127,9 +133,9 @@ def test_queue_parse_collects_something_and_ignores_prose() -> None:
 
 def test_blocks_when_below_floor_and_work_ready(env: Env) -> None:
     env.queue.write_text(TABLE)
-    code, out = env.run()
+    code, out = env.run(SAFO_IDLE_MODE="block")
     assert code == 0 and out is not None and out["decision"] == "block"
-    assert "line 4" in out["reason"] and "alpha job" not in out["reason"] and "0 of 6" in out["reason"]
+    assert "line 4" in msg(out) and "alpha job" not in msg(out) and "4 ready" in msg(out)
     assert env.rows()[-1]["decision"] == "block"
 
 
@@ -153,7 +159,7 @@ def test_stale_and_finished_subagents_do_not_count(env: Env) -> None:
     make_subagent(env.projects, "done", "work", finished=True)
     make_subagent(env.projects, "live", "work")
     _, out = env.run()
-    assert out is not None and "1 of 6" in out["reason"]
+    assert out is not None and "line 4" in msg(out) and env.rows()[-1]["running"] == 1
 
 
 def test_floor_is_configurable(env: Env) -> None:
@@ -161,7 +167,7 @@ def test_floor_is_configurable(env: Env) -> None:
     make_subagent(env.projects, "a", "work")
     _, out = env.run(SAFO_IDLE_FLOOR="1")
     assert out is None
-    _, out = env.run(SAFO_IDLE_FLOOR="2")
+    _, out = env.run(SAFO_IDLE_FLOOR="2", SAFO_IDLE_MODE="block")
     assert out is not None and out["decision"] == "block"
 
 
@@ -176,6 +182,8 @@ def test_warn_mode_never_blocks(env: Env) -> None:
     env.queue.write_text(TABLE)
     _, out = env.run(SAFO_IDLE_MODE="warn")
     assert out is not None and "decision" not in out and "line 4" in out["systemMessage"]
+    _, out = env.run()  # warn is the default
+    assert out is not None and "decision" not in out
 
 
 def test_processes_count_once_per_chain(env: Env) -> None:
@@ -185,8 +193,8 @@ def test_processes_count_once_per_chain(env: Env) -> None:
     make_proc(env.proc, 12, 11, "codex exec deep")
     make_proc(env.proc, 20, 1, "timeout 3300 codex exec --skip-git-repo-check")
     make_proc(env.proc, 30, 1, "vim notes.txt")
-    _, out = env.run()
-    assert out is not None and "2 of 6" in out["reason"]
+    env.run()
+    assert env.rows()[-1]["running"] == 2
 
 
 def test_pr_failing_or_conflicting_are_ready_unreviewed_is_not(env: Env) -> None:
@@ -199,8 +207,8 @@ def test_pr_failing_or_conflicting_are_ready_unreviewed_is_not(env: Env) -> None
     ]
     _, out = env.run()
     assert out is not None
-    reason = out["reason"]
-    assert "o/r#1" in reason and "o/r#2" in reason
+    reason = msg(out)
+    assert "2 ready" in reason and "o/r#1" in reason  # failing and conflicting count; the first is named
     assert all(f"o/r#{n}" not in reason for n in (3, 4, 5))
 
 
@@ -212,8 +220,8 @@ def test_unreviewed_is_an_opt_in(env: Env) -> None:
     ]
     assert env.run()[1] is None
     _, out = env.run(SAFO_IDLE_UNREVIEWED="1", SAFO_IDLE_CACHE="0")
-    assert out is not None and "o/r#3" in out["reason"] and "unreviewed" in out["reason"]
-    assert "o/r#5" not in out["reason"] and "o/r#6" not in out["reason"]
+    assert out is not None and "1 ready" in msg(out) and "o/r#3 (unreviewed)" in msg(out)
+    assert "o/r#5" not in msg(out) and "o/r#6" not in msg(out)
 
 
 def test_cache_serves_back_to_back_stops_without_rescanning(env: Env) -> None:
@@ -257,7 +265,7 @@ def test_pr_number_match_is_not_a_substring(env: Env) -> None:
     env.prs["o/r"] = [pr(5, mergeable="CONFLICTING")]
     make_subagent(env.projects, "a", "see issue #57 and pull/500")
     _, out = env.run()
-    assert out is not None and "o/r#5" in out["reason"]
+    assert out is not None and "o/r#5" in msg(out)
 
 
 def test_exempt_pr_is_skipped(env: Env, tmp_path: Path) -> None:
@@ -272,9 +280,9 @@ def test_exempt_pr_is_skipped(env: Env, tmp_path: Path) -> None:
 def test_gh_failure_is_loud_but_other_sources_still_decide(env: Env) -> None:
     env.queue.write_text(TABLE)
     env.prs["o/r"] = subprocess.TimeoutExpired("gh", 10)
-    _, out = env.run()
+    _, out = env.run(SAFO_IDLE_MODE="block")
     assert out is not None and out["decision"] == "block"
-    assert "DEGRADED" in out["reason"] and "o/r" in out["reason"]
+    assert "DEGRADED" in msg(out) and "o/r" in msg(out)
     assert env.rows()[-1]["degraded"]
 
 
@@ -332,8 +340,8 @@ def test_stats_counts_blocks_per_day(env: Env) -> None:
 def test_reason_lists_are_capped(env: Env) -> None:
     env.queue.write_text("READY: " + "; ".join(f"item{n}" for n in range(40)) + "\n")
     _, out = env.run()
-    assert out is not None and "line 1" in out["reason"] and "item 40" not in out["reason"]
-    assert "more" in out["reason"] and "item0" not in out["reason"]
+    assert out is not None and "40 ready" in msg(out) and "line 1" in msg(out)
+    assert "item 40" not in msg(out) and "item0" not in msg(out) and "\n" not in msg(out)
 
 
 def test_negative_guard_bites_with_floor_zero(env: Env) -> None:
@@ -384,7 +392,7 @@ def test_branch_match_respects_token_boundaries(env: Env) -> None:
     env.prs["o/r"] = [pr(8, mergeable="CONFLICTING", headRefName="feat/x-8")]
     make_subagent(env.projects, "a", "work on branch feat/x-80")
     _, out = env.run()
-    assert out is not None and "o/r#8" in out["reason"]
+    assert out is not None and "o/r#8" in msg(out)
 
 
 def test_one_failing_source_does_not_hide_the_other(env: Env) -> None:
@@ -399,7 +407,7 @@ def test_output_text_is_escaped(env: Env) -> None:
     env.prs["o/r"] = [pr(1, mergeable="CONFLICTING", title="::error::boom" + chr(27) + "[31m")]
     _, out = env.run()
     assert out is not None
-    assert "::" not in out["reason"] and chr(27) not in out["reason"]
+    assert "::" not in msg(out) and chr(27) not in msg(out)
 
 
 def test_event_with_duplicate_keys_is_degraded(env: Env) -> None:
@@ -446,7 +454,7 @@ def test_stranger_failing_pr_is_not_ready_but_is_counted(env: Env) -> None:
 def test_owner_failing_pr_is_ready_and_nothing_skipped(env: Env) -> None:
     env.prs["o/r"] = [pr(1, statusCheckRollup=BAD), pr(2, statusCheckRollup=BAD, author={"login": "O"})]
     _, out = env.run()
-    assert out is not None and "o/r#1" in out["reason"] and "o/r#2" in out["reason"]
+    assert out is not None and "2 ready" in msg(out) and "o/r#1" in msg(out)
     assert env.rows()[-1]["skipped_untrusted"] == 0
 
 
@@ -457,7 +465,7 @@ def test_allowlisted_bot_is_ready_and_unlisted_bot_is_not(env: Env) -> None:
     ]
     assert env.run()[1] is None  # default allowlist is empty
     _, out = env.run(SAFO_IDLE_TRUSTED="app/dependabot", SAFO_IDLE_CACHE="0")
-    assert out is not None and "o/r#1" in out["reason"] and "o/r#2" not in out["reason"]
+    assert out is not None and "o/r#1" in msg(out) and "o/r#2" not in msg(out)
     assert env.rows()[-1]["skipped_untrusted"] == 1
 
 
@@ -487,7 +495,7 @@ def test_fork_pr_is_skipped_unless_allowed(env: Env) -> None:
     env.prs["o/r"] = [pr(1, statusCheckRollup=BAD, isCrossRepository=True)]  # even the owner's login
     assert env.run()[1] is None
     _, out = env.run(SAFO_IDLE_FORKS="1", SAFO_IDLE_CACHE="0")
-    assert out is not None and "o/r#1" in out["reason"]
+    assert out is not None and "o/r#1" in msg(out)
     env.prs["o/r"] = [pr(2, statusCheckRollup=BAD, isCrossRepository=None)]  # unknown fork state fails closed
     assert env.run(SAFO_IDLE_CACHE="0")[1] is None
 
@@ -496,7 +504,7 @@ def test_trust_survives_the_cache_and_a_stale_cache_without_author_fails_closed(
     env.prs["o/r"] = [pr(1, statusCheckRollup=BAD), pr(2, statusCheckRollup=BAD, author={"login": "x"})]
     first = env.run()[1]
     second = env.run()[1]  # served from the cache
-    assert first is not None and second is not None and "o/r#2" not in second["reason"]
+    assert first is not None and second is not None and "o/r#2" not in msg(second)
     assert len(env.calls) == 1
     cache = env.log.with_name("idle-check-prs.json")
     data = json.loads(cache.read_text())
@@ -535,7 +543,7 @@ def test_every_decision_kind_logs_skipped_untrusted(env: Env) -> None:
     env.run({"stop_hook_active": True})  # active
     env.run({"transcript_path": ""})  # degraded
     env.prs["o/r"] = [pr(1, statusCheckRollup=BAD)]
-    env.run(SAFO_IDLE_CACHE="0")  # block
+    env.run(SAFO_IDLE_CACHE="0", SAFO_IDLE_MODE="block")  # block
     env.run(SAFO_IDLE_CACHE="0", SAFO_IDLE_MODE="warn")  # warn
     env.run(SAFO_IDLE_CACHE="0", SAFO_IDLE_FLOOR="0")  # allow
     env.run(SAFO_IDLE_CACHE="0", SAFO_IDLE_FLOOR="x" * 1, SAFO_IDLE_QUEUE="/nonexistent/q")  # more degraded
@@ -555,8 +563,8 @@ def test_third_party_and_queue_text_never_reach_the_reason(env: Env) -> None:
     )
     _, out = env.run()
     assert out is not None
-    text = out["reason"]
-    assert "o/r#1 (conflicting)" in text and "queue file QUEUE.md line 3" in text
+    text = msg(out)
+    assert "3 ready" in text and "queue file QUEUE.md line 3" in text  # the queue source is listed first
     assert "IGNORE" not in text and "rm -rf" not in text and chr(27) not in text and "branch-" not in text
 
 
@@ -716,14 +724,95 @@ def test_transcript_is_read_through_a_window_not_whole(tmp_path: Path, monkeypat
     assert idlecheck.owner_message_answered(payload)
 
 
-def test_legacy_queue_path_is_deliberate(env: Env, tmp_path: Path) -> None:
-    """SAFO_IDLE_QUEUE without SAFO_READY_FILE keeps the #578 check; SAFO_READY_FILE selects the idle policy."""
+def test_queue_variable_selects_an_input_source_not_a_separate_path(env: Env, tmp_path: Path) -> None:
+    """SAFO_IDLE_QUEUE feeds the queue and pull-request sources into the same policy; SAFO_READY_FILE feeds another."""
     env.queue.write_text("READY: alpha\n")
     _, out = env.run(SAFO_IDLE_CACHE="0")
-    assert out is not None and "queue file QUEUE.md line 1" in out["reason"]
+    assert out is not None and "decision" not in out and "queue file QUEUE.md line 1" in out["systemMessage"]
+    assert (env.tmp / "idle-policy.json").exists() is False  # warn mode keeps no block state
     source = tmp_path / "ready.json"
     source.write_text(
         json.dumps({"workers": 0, "items": [{"id": "o/r#1", "number": 1, "title": "t", "status": "Next"}]})
     )
     _, out = env.run(SAFO_READY_FILE=str(source), SAFO_IDLE_MODE="warn")
     assert out is not None and "queue file" not in json.dumps(out) and "o/r#1" in out["systemMessage"]
+
+
+# -- #698: the queue source runs through the same policy (owner guard, debounce, hourly cap, modes) -----------------
+
+
+def block_env(env: Env, text: str = "READY: alpha\n") -> None:
+    env.queue.write_text(text)
+    env.vars["SAFO_IDLE_MODE"] = "block"
+    env.vars["SAFO_IDLE_CACHE"] = "0"
+
+
+def test_queue_route_does_not_block_when_the_owner_has_the_last_unanswered_message(env: Env) -> None:
+    block_env(env)
+    env.transcript.write_text(json.dumps(ASSISTANT) + "\n" + json.dumps(USER) + "\n")
+    _, out = env.run()
+    assert out is not None and "decision" not in out and "line 1" in out["systemMessage"]
+    assert env.rows()[-1]["decision"] == "warn"
+    env.transcript.write_text(json.dumps(USER) + "\n" + b"not json".decode() + "\n")  # unreadable: fail closed
+    assert "decision" not in (env.run()[1] or {})
+    env.transcript.write_text(json.dumps(USER) + "\n" + json.dumps(ASSISTANT) + "\n")  # answered: now it may block
+    assert (env.run()[1] or {}).get("decision") == "block"
+
+
+def test_queue_route_debounces_the_same_state_within_the_gap(env: Env) -> None:
+    block_env(env)
+    first = env.run()[1]
+    second = env.run()[1]
+    assert first is not None and first.get("decision") == "block"
+    assert second is not None and "decision" not in second and "line 1" in second["systemMessage"]
+    assert [r["decision"] for r in env.rows()] == ["block", "warn"]
+    assert (env.tmp / "idle-policy.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_queue_route_hourly_cap_and_gap(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    block_env(env)
+    env.vars["SAFO_IDLE_MIN_GAP_SECONDS"] = "0"
+    env.vars["SAFO_IDLE_MAX_BLOCKS_PER_HOUR"] = "2"
+    clock = [10_000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    kinds = []
+    for n in range(3):
+        env.queue.write_text(
+            f"READY: item{n}; extra\n" if n == 1 else "READY: alpha\n" if n == 0 else "READY: a; b; c\n"
+        )
+        clock[0] += 10
+        kinds.append((env.run()[1] or {}).get("decision", "warn"))
+    assert kinds == ["block", "block", "warn"]  # a third distinct state inside the hour hits the cap
+
+
+def test_queue_route_state_lives_beside_the_log_and_is_private(env: Env) -> None:
+    block_env(env)
+    env.log = env.tmp / "fresh" / "idle.log"
+    env.vars["SAFO_IDLE_LOG"] = str(env.log)
+    assert (env.run()[1] or {}).get("decision") == "block"
+    assert (env.tmp / "fresh").stat().st_mode & 0o777 == 0o700
+    assert (env.tmp / "fresh" / "idle-policy.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_queue_route_off_mode_is_silent_and_cap_overrides_floor(env: Env) -> None:
+    block_env(env)
+    assert env.run(SAFO_IDLE_MODE="off")[1] is None
+    assert env.run(SAFO_IDLE_CAP="0", SAFO_IDLE_FLOOR="6")[1] is None  # cap wins over the older floor
+    assert (env.run(SAFO_IDLE_CAP="6", SAFO_IDLE_FLOOR="0")[1] or {}).get("decision") == "block"
+
+
+def test_queue_route_unknown_workers_only_notices_once_an_hour(env: Env) -> None:
+    block_env(env)
+    first = env.run({"transcript_path": ""})[1]
+    second = env.run({"transcript_path": ""})[1]
+    assert first is not None and "DEGRADED" in first["systemMessage"] and "decision" not in first
+    assert second is None  # the policy's hourly degraded limit
+    assert [r["decision"] for r in env.rows()] == ["degraded", "degraded"]
+
+
+def test_queue_route_message_is_one_line_with_notes(env: Env) -> None:
+    block_env(env, "READY: alpha\n")
+    env.prs["o/r"] = OSError("no gh")
+    out = env.run()[1]
+    assert out is not None and out["decision"] == "block"
+    assert "\n" not in out["reason"] and "DEGRADED" in out["reason"] and "alpha" not in out["reason"]
