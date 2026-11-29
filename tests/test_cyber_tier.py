@@ -768,3 +768,50 @@ def test_resolver_serves_a_cyber_agent_whose_endpoint_serves_only_the_approved_m
     doc = parse_agents(_ollama_security_data([APPROVED]))
     r = recommend(doc, "adversarial-review", {}, _ollama_probes())
     assert (r.agent, r.model) == ("ollama-cyber", APPROVED)
+
+
+# -- the positive check is exact, not folded (round 3, FOUND-3) -------------------------------------------------------
+
+LOOKALIKES = [
+    "gptdaybreakbluelatest",  # punctuation deleted
+    "gpt---daybreak_blue latest",  # separators inserted and swapped
+    "gpt-daybreak-blue-latest ",  # trailing whitespace
+    " gpt-daybreak-blue-latest",
+    "GPT-DAYBREAK-BLUE-LATEST",  # case
+    "gpt-daybreak-blue-lat" + chr(0x435) + "st",  # Cyrillic e
+    "gpt" + chr(0x2010) + "daybreak-blue-latest",  # Unicode hyphen
+    "gpt-daybreak-blue-latest" + chr(0x200B),  # zero-width space
+]
+
+
+@pytest.mark.parametrize("name", LOOKALIKES)
+def test_positive_check_is_exact(name: str) -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    assert is_cyber_model(APPROVED) and not is_cyber_model(name)
+
+
+@pytest.mark.parametrize("name", LOOKALIKES)
+def test_load_refuses_a_lookalike_model_for_a_security_agent(name: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_agents(_ollama_security_data([name]))
+    data = secure_data()
+    data["agents"]["codex-cyber"]["model"] = name
+    with pytest.raises(ConfigError):
+        parse_agents(data)
+
+
+@pytest.mark.parametrize("name", LOOKALIKES)
+def test_resolver_refuses_a_lookalike_effective_model(name: str) -> None:
+    doc = parse_agents(_ollama_security_data([APPROVED]))
+    general = tuple(
+        dataclasses.replace(e, models=(name,)) if "general" in e.roles else e
+        for e in doc.agent("ollama-cyber").endpoints
+    )
+    bad = dataclasses.replace(
+        doc,
+        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
+    )
+    assert recommend(bad, "adversarial-review", {}, _ollama_probes()).agent is None
+    with pytest.raises(CyberTierError):
+        recommend(doc, "adversarial-review", {}, _ollama_probes(), model=name)

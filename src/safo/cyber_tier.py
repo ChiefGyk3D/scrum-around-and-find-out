@@ -81,7 +81,9 @@ def names_cyber_tier(value: object) -> bool:
 
 
 def is_cyber_model(model: object) -> bool:
-    return isinstance(model, str) and _fold(model) == _fold(CYBER_MODEL)
+    """The positive check: the exact approved identifier, nothing folded. Folding (case, punctuation, Unicode) is for
+    the deny direction only; an identifier that merely folds to the approved name is a different model."""
+    return isinstance(model, str) and model == CYBER_MODEL
 
 
 def _label(task_class: object) -> str:
