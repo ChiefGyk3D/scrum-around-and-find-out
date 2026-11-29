@@ -9,6 +9,13 @@
   records block, canary-hit and validator-reject events as path id, reason code and counts only, never prompt or
   output text. Not yet covered: the other model paths in `docs/untrusted-model-paths.md` (S4 to S6 stay OPEN).
   Docs: `docs/untrusted-data-canaries.md`. Tests: `tests/test_canary.py`, `tests/test_localdraft.py`.
+
+- `safo ready` and idle policy (#674): one deterministic ready-work source, event-driven warn-by-default enforcement,
+  owner-message protection, debounce, gap and hourly block caps, and counts-only degraded handling. Review round: the
+  hook message carries no card text; state directories are created owner-only and never chmodded, symlinked or foreign
+  ones are refused; state updates are locked and atomic; a malformed latest transcript row or a cut window fails closed;
+  `safo ready` validates ids, treats any assigned agent as running, bounds its file read and sanitizes its output; the
+  legacy `SAFO_IDLE_QUEUE` path is documented as deliberate.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
