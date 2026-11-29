@@ -36,7 +36,8 @@ MODEL_PATHS = (
         SAFE_PRIVILEGES,
         "the local model endpoint only",
         "guarded prompt with repeated instructions and a random data delimiter, context refusal, byte caps, "
-        "check_draft, deny list, fixed argv, and confirmation",
+        "fail-closed unsafe-output checks, deny list, --body-file stdin, fixed argv, confirmation, per-call canary "
+        "(a hit refuses), counts-only events log",
         "OPEN",
         "S4 must close unsafe output forms",
     ),
@@ -50,8 +51,8 @@ MODEL_PATHS = (
         "displayed only",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "guarded prompt with repeated instructions and a random data delimiter, context refusal, code-grouped capped "
-        "input, and display-only output",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, code-grouped "
+        "capped input, per-call canary (a hit withholds the summary), counts-only events log, display-only output",
     ),
     ModelPath(
         "local-evaluation",

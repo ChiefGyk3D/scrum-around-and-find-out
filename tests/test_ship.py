@@ -227,6 +227,10 @@ STUB = textwrap.dedent(
             item = dict(item, out="HTTP/2.0 " + str(code) + " X\\r\\n\\r\\n" + item.get("out", ""))
         reply(item)
     if key == "run view":
+        errs = state.get("run_view_errors", {{}}).get(rest[2], [])
+        if errs:  # one queued HTTP status per call for this run lookup, such as "502" or "404"
+            state["run_view_errors"][rest[2]] = errs[1:]
+            reply({{"rc": 1, "err": "gh: request failed (HTTP " + errs[0] + ")"}})
         reply({{"out": json.dumps(state["runs"][rest[2]])}})
     if key == "run rerun":
         reply(state.get("rerun", {{}}))
@@ -624,6 +628,37 @@ def test_a_canary_is_rerun_at_most_twice_per_run(rig: Rig) -> None:
     rig.state["views"] = [first, first, first, first, first, first, first, first]
     code, _out, calls = rig.go("5", "--repo", REPO, "--max-polls", "30")
     assert code == ship.EXIT_CI_FAILED and len(reruns(calls)) == 2 and merges(calls) == []
+
+
+def stale_lint_beside_green(rig: Rig) -> None:
+    # an old failed run (9) of `lint` still sits on the pinned head beside the newer green CI green
+    stale = view([check("lint", conclusion="FAILURE", run=9, job=91), check("CI green", conclusion="SUCCESS")])
+    rig.state["views"] = [stale]
+
+
+def test_a_server_error_on_a_stale_run_lookup_is_retried_and_the_watch_merges(rig: Rig) -> None:
+    stale_lint_beside_green(rig)  # the first read pins the head; the watch's own poll reads the stale view again
+    stale = rig.state["views"][0]
+    rig.state["views"] = [stale, stale, view(GREEN), view(GREEN, state="MERGED")]
+    rig.state["run_view_errors"] = {"9": ["502"]}
+    code, out, calls = rig.go("5", "--repo", REPO)
+    assert code == 0, out
+    assert len(merges(calls)) == 1
+
+
+def test_a_server_error_that_never_clears_times_out_and_never_merges(rig: Rig) -> None:
+    stale_lint_beside_green(rig)
+    rig.state["run_view_errors"] = {"9": ["502"] * 50}
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "4")
+    assert code == ship.EXIT_TIMEOUT, out
+    assert merges(calls) == []
+
+
+def test_a_client_error_on_a_run_lookup_still_ends_the_watch(rig: Rig) -> None:
+    stale_lint_beside_green(rig)
+    rig.state["run_view_errors"] = {"9": ["404"]}
+    code, _out, calls = rig.go("5", "--repo", REPO)
+    assert code == ship.EXIT_ERROR and merges(calls) == []
 
 
 def test_closed_pull_request_is_refused(rig: Rig) -> None:

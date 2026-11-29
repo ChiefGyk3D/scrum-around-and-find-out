@@ -1,0 +1,53 @@
+# Idle policy
+
+`safo ready` is the single machine-readable ready-work view. Plain output is one `owner/repo#N` per line and `--json`
+also returns titles, the running-worker count and a stable state hash. Ready items have a configured ready status
+(`Next` by default), no `Blocked by` line, no Blocked status, no running-agent assignment and no entry in the
+owner-blocked file. Ordering is priority, issue number, then id. The production adapter uses bounded REST reads and the
+persisted item map. It never lists the project through GraphQL. `SAFO_READY_FILE` selects the local-file adapter used by
+tests. An unreadable source exits 2.
+
+The owner-blocked file is UTF-8 text with one `owner/repo#N` per line. Blank lines and lines beginning with `#` are
+ignored. Configure it with `SAFO_OWNER_BLOCKED_FILE`.
+
+At a Stop event, idle means `running workers < idle.cap` and at least one ready item. The modes are `off`, `warn`, and
+`block`; `warn` is the default. A block is suppressed when the state hash equals the preceding idle state, the previous
+block is newer than the minimum gap, the hourly cap was reached, or the hook cannot prove that the owner's latest
+message has already been answered. Suppression warns without blocking. Internal failures allow the stop and emit at
+most one degraded notice per hour. Logs contain counts only.
+
+| JSON key | environment | default |
+|---|---|---|
+| `idle.mode` | `SAFO_IDLE_MODE` | `warn` |
+| `idle.cap` | `SAFO_IDLE_CAP` | `6` |
+| `idle.min_gap_seconds` | `SAFO_IDLE_MIN_GAP_SECONDS` | `300` |
+| `idle.max_blocks_per_hour` | `SAFO_IDLE_MAX_BLOCKS_PER_HOUR` | `3` |
+| ready statuses | `SAFO_READY_STATUSES` | `Next` |
+
+The hook message holds only the ready count and the first issue key (`owner/repo#N`) plus fixed words; titles and card
+text never reach it. `safo ready` skips a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
+value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB bounded reader, and prints through the
+log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
+
+State lives in `idle-policy.json` beside the idle log (`SAFO_IDLE_LOG`). A missing state directory is created owner-only;
+an existing one is never chmodded, and one that is a symlink or belongs to another user is not used (the hook then only
+warns). Updates run under a lock file (`idle-policy.lock`, tried for 2 seconds) and replace the state file atomically,
+so two Stop events cannot lose each other's block count; an event that cannot take the lock only warns. The owner-message
+check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
+when the newest row is malformed, repeats a key or is not an object, or when no owner or assistant row is in the window.
+
+Which check runs: with `SAFO_READY_FILE`, or with no `SAFO_IDLE_QUEUE`, the policy above runs. Setting
+`SAFO_IDLE_QUEUE` (and no `SAFO_READY_FILE`) deliberately keeps the older queue-file check of `docs/idle-check.md`
+(queue lines and open PRs against a worker floor); it does not use `safo ready`, the owner-message guard or the debounce.
+Unset `SAFO_IDLE_QUEUE` to move to the policy.
+
+Run warn mode cleanly for one week, review counts and degraded events, then ask the owner to approve changing the mode
+to `block`. No settings file is changed by SAFO. If the Stop hook entry is absent, the exact line for the owner to add
+inside the Stop hook's `hooks` array is:
+
+```json
+{"type":"command","command":"safo-idle-check"}
+```
+
+The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
+has the last unanswered message.
