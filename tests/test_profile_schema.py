@@ -185,6 +185,10 @@ def _full(d: dict[str, Any]) -> None:
 
 def test_the_whole_file_is_capped_at_sixty_four_entries() -> None:
     d = doc()
+    d["agents"]["codex-cyber"]["profile"] = {
+        "status": "unmeasured",
+        "brief": {"inline": "x"},
+    }  # carries no entries, so the count is the four below
     _full(d)
     parse_agents(d)  # exactly 64: four agents with 16 each
     d["agents"]["claude-sonnet"]["profile"] = {"status": "profiled", "persona": "reviewer", "do": [claim("Extra.")]}

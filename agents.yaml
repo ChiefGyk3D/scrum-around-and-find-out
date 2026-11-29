@@ -101,6 +101,22 @@ agents:
           evidence: "lessons:codex-cannot-resume-a-thread-across-git-worktrees"
         - text: Expect it to commit inside a git worktree or open sockets; the lead runs the full suite and commits.
           evidence: "lessons:codexs-sandbox-cannot-commit-inside-a-git-worktree"
+  codex-cyber:
+    name: Codex (cyber tier)
+    kind: codex
+    model: gpt-daybreak-blue-latest
+    role: Security review, adversarial review and the reports about that work, on the cyber-program tier only; never general writing or code.
+    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files"}
+    constraints:
+      - "Run only through safo-codex-run with a security class: it adds the cyber program flag and never drops it."
+      - "When it is short of headroom there is no fallback: stop and report, never another model (the owner decides)."
+    profile:
+      status: profiled
+      brief:
+        inline: Work from this self-contained prompt, read any state from the files it names, and report findings only.
+      dont:
+        - text: Expect it to commit inside a git worktree or open sockets; the lead runs the full suite and commits.
+          evidence: "lessons:codexs-sandbox-cannot-commit-inside-a-git-worktree"
   copilot:
     name: Copilot (pull request review)
     kind: copilot
@@ -320,10 +336,10 @@ shapes:
     reviewer: [codex]
   adversarial-review:
     description: Try to break a finished change and its claims.
-    prefer: [codex]
+    prefer: [codex-cyber]
     fallback: []
-    reviewer: [claude-sonnet, codex]
-    note: No Claude Sonnet fallback is active. If Daybreak cannot run, ask the maintainer before choosing any fallback.
+    reviewer: []
+    note: Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report.
   ci-log-summary:
     description: Summarise a CI log or test output so a person or a Claude model reads ten lines, not ten thousand.
     prefer: [ollama]

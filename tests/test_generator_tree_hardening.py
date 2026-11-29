@@ -228,6 +228,9 @@ def test_an_output_directory_moved_after_some_writes_fails_the_run_and_the_early
 def test_an_output_directory_moved_at_the_very_end_is_still_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    ref_script, ref_out = scratch(tmp_path / "ref", monkeypatch)  # an undisturbed run says how many files there are
+    assert ref_script.main(["--write"]) == 0
+    expected = len([p for p in ref_out.rglob("*") if p.is_file()])
     script, out = scratch(tmp_path, monkeypatch)
     away = tmp_path / "away"
 
@@ -238,7 +241,7 @@ def test_an_output_directory_moved_at_the_very_end_is_still_an_error(
     monkeypatch.setattr(ht, "_seam", move)
     code, err = run(script, "--write", capsys)
     assert code == 1 and "the output directory moved during the run" in err
-    assert len([p for p in away.rglob("*") if p.is_file()]) == 13
+    assert expected > 0 and len([p for p in away.rglob("*") if p.is_file()]) == expected
 
 
 def test_an_ancestor_replaced_by_a_link_to_the_same_place_during_the_run_is_caught(

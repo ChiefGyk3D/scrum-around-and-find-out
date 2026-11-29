@@ -57,6 +57,37 @@ def _names(doc: AgentsFile, ids: tuple[str, ...], empty: str = "none") -> str:
     return ", ".join(f"{doc.agent(i).name}" for i in ids) or empty
 
 
+def render_cyber_tier_rule() -> list[str]:
+    """The cyber-tier rule (#721). Kept in its own function so a change to the table above merges cleanly."""
+    from safo.cyber_tier import CYBER_CLASSES
+
+    classes = ", ".join(f"`{c}`" for c in sorted(CYBER_CLASSES))
+    return [
+        "## The cyber tier is for security work",
+        "",
+        "The cyber-tier model (the Daybreak tier) and the cyber program flag are for security review, adversarial",
+        "review and the reports that come out of that work: findings reports, review tables, suggestions and",
+        "remediation advice for a reviewed change, and handoffs about it. They are never used for general writing",
+        "that is not security work (docs, unrelated issue and pull request text, copy, voice, drafts, summaries,",
+        "design text) or for code implementation. A class is judged by its purpose, not its verb.",
+        "",
+        "The rule is enforced in both directions. A non-security class may never reach the cyber tier. A security",
+        "class may reach ONLY the cyber tier: every agent in its prefer list, fallback list, reviewers and every",
+        "pace-list target reachable from them, at any depth, must carry the approved cyber-tier model, it may have",
+        "no local model, and it needs at least one such agent. A security shape with an empty or missing model, or",
+        "any general agent, is refused at load and at resolve. When the cyber tier is short of headroom the resolver",
+        "stops and reports; it never falls back to a general agent.",
+        "",
+        f"The one list of allowed classes is `CYBER_CLASSES` in `src/safo/cyber_tier.py`: {classes}. A new class is",
+        "not allowed until it is added there. It is enforced when `agents.yaml` loads (a non-security shape that names",
+        "the cyber model or flag, directly or through an agent, a reviewer or a pace list, is refused by shape name),",
+        "in `safo route` (it stops and reports, and never falls through to the cyber tier when every other agent is",
+        "short of headroom), in `safo-codex-run` (the flag is added for these classes only and never dropped from",
+        "them; a cyber-tier override in the environment is refused for any other class) and in the pace route.",
+        "",
+    ]
+
+
 def render_routing(doc: AgentsFile) -> str:
     lines = [
         "# Routing",
@@ -113,6 +144,7 @@ def render_routing(doc: AgentsFile) -> str:
                 if e.note:
                     lines.append(f"  - {e.note}")
             lines.append("")
+    lines += render_cyber_tier_rule()
     if doc.rules_of_thumb:
         lines += ["## Rules of thumb", ""] + [f"- {x}" for x in doc.rules_of_thumb] + [""]
     lines += [*FINAL_ROUTING_TABLE.splitlines(), ""]

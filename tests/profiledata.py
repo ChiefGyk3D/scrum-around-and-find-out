@@ -64,6 +64,7 @@ def doc() -> dict[str, Any]:
         "brief": {"inline": "Do the named judgment task and distinguish evidence from inference."},
     }
     agents["codex"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
+    agents["codex-cyber"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
     agents["copilot"]["profile"] = {"status": "unmeasured"}
     agents["chatgpt"]["profile"] = {
         "status": "unmeasured",

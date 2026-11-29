@@ -36,10 +36,17 @@ so two Stop events cannot lose each other's block count; an event that cannot ta
 check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
 when the newest row is malformed, repeats a key or is not an object, or when no owner or assistant row is in the window.
 
-Which check runs: with `SAFO_READY_FILE`, or with no `SAFO_IDLE_QUEUE`, the policy above runs. Setting
-`SAFO_IDLE_QUEUE` (and no `SAFO_READY_FILE`) deliberately keeps the older queue-file check of `docs/idle-check.md`
-(queue lines and open PRs against a worker floor); it does not use `safo ready`, the owner-message guard or the debounce.
-Unset `SAFO_IDLE_QUEUE` to move to the policy.
+Which input runs: there is one policy and `SAFO_IDLE_QUEUE` only selects where it reads ready work from. With
+`SAFO_READY_FILE`, or with no `SAFO_IDLE_QUEUE`, the input is the ready view above. Setting `SAFO_IDLE_QUEUE` (and no
+`SAFO_READY_FILE`) selects the older queue-file source of `docs/idle-check.md` instead: the queue files and open pull
+requests it always read, with the same ready items, behind `QueueSourceAdapter` in `src/safo/ready.py`. Workers still
+come from the subagent registry and the process table. The same policy then decides and emits: the owner-answered guard,
+debounce, gap and hourly cap, mode `off`, `warn` (the default) or `block`, private state and the hourly degraded notice.
+The queue source adds no mode of its own: `SAFO_IDLE_MODE` unset is `warn` here too (it used to be `block`). The cap is
+`idle.cap`; when it is unset the older `SAFO_IDLE_FLOOR` is used, and when both are set the cap wins. The message is the
+policy's one line (count, first reference such as `queue file QUEUE.md line 4` or `owner/repo#7 (failing)`, fixed words)
+plus one `DEGRADED:` note per unreadable source; the list of items is no longer printed. If the running workers cannot be
+read, nothing is decided and only the degraded notice is sent.
 
 Run warn mode cleanly for one week, review counts and degraded events, then ask the owner to approve changing the mode
 to `block`. No settings file is changed by SAFO. If the Stop hook entry is absent, the exact line for the owner to add
