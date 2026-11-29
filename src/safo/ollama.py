@@ -20,7 +20,7 @@ from safo import netguard
 from safo.bounded import MAX_BYTES, count, loads
 from safo.errors import ApiError, SafoError
 
-if TYPE_CHECKING:  # runtime import would close the cycle agentsfile -> guardcapture -> briefscan -> localdraft -> ollama
+if TYPE_CHECKING:  # a runtime import closes the cycle agentsfile > guardcapture > briefscan > localdraft > ollama
     from safo.agentsfile import Endpoint
 
 PROBE_TIMEOUT = 3.0

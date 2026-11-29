@@ -76,8 +76,8 @@ MODEL_PATHS = (
         "stored as evaluation data; the canary maps validated scores to an alert state through dropped",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "guarded prompt with repeated instructions and a random data delimiter, context refusal, fixed argv, closed stdin, "
-        "timeout, and the shared size, depth, duplicate-key and closed-schema validator",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, fixed argv, "
+        "closed stdin, timeout, and the shared size, depth, duplicate-key and closed-schema validator",
         decision_point=DecisionPoint.CODE_RULE,
         decision_function="safo.evalcanary.dropped",
         output_reaches_effect=True,
