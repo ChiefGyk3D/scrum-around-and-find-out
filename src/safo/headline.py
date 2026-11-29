@@ -3,8 +3,8 @@
 
 `safo status --post` groups and counts the cards in code. Here a local model (the `status-headline` shape in
 agents.yaml) is asked for a single sentence over those counts. It is given no card titles, so a title cannot steer
-it, and the caller uses the line only if it is an exact member of the closed prose list. Configuration, transport, decoding and
-response-validation failures return None. Programmer defects such as
+it, and the caller uses the line only if it is an exact member of the closed prose list. Configuration, transport,
+decoding and response-validation failures return None. Programmer defects such as
 AssertionError are not hidden. Code always renders the count sentence; only a fixed, validated prose clause may follow.
 """
 
