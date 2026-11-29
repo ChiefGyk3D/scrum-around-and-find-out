@@ -27,8 +27,8 @@ anti-goals.
 
 **VERIFIED (read 2026-11-28):** Stop events carry `transcript_path`. `src/safo/stophook.py` already bounds transcript
 reads, refuses unsafe files, fails open with a fixed warning, and logs enums/counts only. On Stop,
-`hookSpecificOutput.additionalContext` makes Claude continue; `systemMessage` alone does not. The advice therefore
-reaches the lead through `additionalContext`, not through a blocking decision.
+the Stop output field for additional context makes Claude continue; `systemMessage` alone does not. The advice therefore
+reaches the lead through that field, not through a blocking decision.
 
 **VERIFIED on `feat/674-idle-policy` (read 2026-11-28):** `docs/idle-policy.md` and `src/safo/idlecheck.py` establish the
 patterns to reuse: a separate Stop entry point, warn-first modes, bounded inputs, owner-only atomic per-session state,
@@ -44,7 +44,7 @@ assistant usage message, not a JSONL line.
 persisted state. **UNVERIFIED:** ordinary transcript rows contain a stable portable compaction marker, so text must not
 be searched to guess compaction count.
 
-**VERIFIED for current Codex fixtures:** `event_msg.payload.type=token_count` holds cumulative token usage and plan rate
+**VERIFIED for current Codex fixtures:** the Codex `token_count` event payload holds cumulative token usage and plan rate
 limits, not live context size. **UNVERIFIED:** the Codex harness exposes a separate status-line context value to hooks.
 Until a documented field and fixture exist, the Codex adapter reports context unavailable and never substitutes quota
 usage.
@@ -77,8 +77,11 @@ degraded behavior below; it is never guessed.
 | Re-reading files | Successful structured `Read` calls for the same normalized regular file after its last observed change, at most once per turn. Do not interpret arbitrary shell strings; a later literal read-only allowlist is optional. | Cheap/code but deliberately incomplete; weak COMPACT support. |
 | Topic drift | Proxy is stable new issue plus repository/worktree/epic evidence. A semantic classifier would need a model. | Proxy cheap; model optional/off. |
 
-The session's main set is fresh-SessionStart metadata: issues, repository/worktree bindings, and epic. Resume or compact
-does not redefine it. An explicit owner project-direction change may add to it and resets matching split evidence.
+The SessionStart payload carries only `source`, `session_id`, and `cwd`, and the current hook binds only repository
+identity, so SessionStart alone cannot supply issues or epic. The main set is therefore captured once per validated
+session id, at the first evaluation after a fresh SessionStart, from trusted SAFO state (the bound issue and its board
+epic, and the worktree binding). A session with no such state has no main set, SPLIT stays unavailable, and COMPACT
+still works. Resume or compact does not redefine it. An explicit owner project-direction change may add to it and resets matching split evidence.
 
 ## Decision rule and configurable defaults
 
@@ -150,7 +153,7 @@ data, credentials, raw QUEUE text, and transcript excerpts.
 
 ## Measurement
 
-Append an owner-only bounded JSONL row only for suggest, suppress, act, or degrade outcomes. Fields are timestamp,
+Append an owner-only bounded JSONL row only for suggest, would-suggest (warn mode: `would_compact` or `would_split`), suppress, act, or degrade outcomes. Fields are timestamp,
 keyed local session digest (not raw id), mode, fixed outcome, fixed signal bitset, score/turn/compaction buckets,
 issue-present boolean, and diagnostic enum. Do not log paths, repo names, issue numbers, text, or precise token counts.
 
@@ -219,4 +222,4 @@ Each is issue-sized and needs its issue/card/epic/effort fields before work star
 10. Optional local-first semantic study only if deterministic measurement leaves material ambiguity, with a separate
     privacy/cost/evaluation decision before implementation.
 
-SHIT port decision (SHIT issue #112): port the deterministic evaluator, debounce/state/log schema, fixed safe output, synthetic fixtures, and handoff skeleton as configurable options; replace SAFO-specific board, hook, transcript, worktree, job, and QUEUE adapters with tool-agnostic interfaces plus a no-model/manual metadata fallback when a host exposes no trusted token or session events.
+SHIT port decision (SHIT issue #112; ledger row in `docs/port-ledger.md`): port the deterministic evaluator, debounce/state/log schema, fixed safe output, synthetic fixtures, and handoff skeleton as configurable options; replace SAFO-specific board, hook, transcript, worktree, job, and QUEUE adapters with tool-agnostic interfaces plus a no-model/manual metadata fallback when a host exposes no trusted token or session events.
