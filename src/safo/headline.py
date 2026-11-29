@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from safo.context import LocalContext
 from safo.errors import SafoError
 from safo.localfiles import load_agents_for
-from safo.ollama import build_guarded_prompt, generate, probe
+from safo.ollama import build_guarded_prompt, generate, guard_context, probe
 from safo.routing import probes_by_id, resolve_endpoint
 from safo.statusgroups import Groups, headline_acceptable
 
@@ -54,13 +54,14 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         endpoint, model, _ = resolve_endpoint(agent, shape, probes)
         if endpoint is None:
             return None
-        loaded_ctx = probes[endpoint.id].context_for(model) or endpoint.ctx_for(model)
+        num_ctx = endpoint.ctx_for(model)
+        loaded_ctx = guard_context(probes[endpoint.id].context_for(model), num_ctx)
         answer = generate(
             endpoint,
             model,
             prompt_for(groups, loaded_ctx),
             think=False,
-            num_ctx=endpoint.ctx_for(model),
+            num_ctx=num_ctx,
             timeout=TIMEOUT_SECONDS,
             keep_alive=endpoint.keep_alive_for(model),
         )

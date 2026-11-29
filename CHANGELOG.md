@@ -3,9 +3,10 @@
 ## Unreleased
 
 - Fix (#680, epic #629): every local-model path that carries untrusted text now uses a random per-call data delimiter,
-  repeats its instructions after the data, and refuses before generation when a conservative UTF-8 byte estimate cannot
-  fit the loaded context with reply space reserved. Native Ollama calls prefer `/api/ps` `context_length`, fall back to
-  the measured configured window, and use the smallest configured window for an unknown model. Docs:
+  repeats its instructions after the data, and refuses before generation when a UTF-8 byte estimate (one token per byte, an
+  upper bound) cannot fit the context with reply space reserved. Native Ollama calls guard against the smaller of the
+  `/api/ps` `context_length` and the `num_ctx` sent, and use the smallest configured window for an unknown model;
+  `localeval.run_one` records an over-window fixture as `failed`. Docs:
   `docs/local-llm.md`. Tests: `tests/test_prompt_guard.py`, `tests/test_fake_model_server_consumer.py`.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active

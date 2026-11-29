@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from safo import bounded, output
-from safo.ollama import build_guarded_prompt, configured_loaded_context
+from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
 
 TASKS: tuple[str, ...] = (
     "issue-draft",
@@ -511,11 +511,15 @@ def run_one(
 ) -> dict[str, Any]:
     """One bounded llm-local call. Returns a run record with status ok|busy|failed."""
     argv = [exe, "--task", f"eval-{fixture.task}", "--model", model, "--wait", str(wait), "--envelope"]
-    argv.append(build_prompt(fixture, model))
     record: dict[str, Any] = {"fixture": fixture.id, "task": fixture.task, "model": model, "status": "failed"}
     started_at = clock()
     record["ts"] = started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     record["hour_utc"] = started_at.hour
+    try:
+        argv.append(build_prompt(fixture, model))
+    except PromptTooLargeError as exc:
+        record.update(error=str(exc)[:300], attempts=0, busy_retries=0, latency_s=0.0)
+        return record
     started = time.monotonic()
     attempts = 0
     busy_seen = 0

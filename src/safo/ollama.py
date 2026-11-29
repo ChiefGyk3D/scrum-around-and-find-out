@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import math
 import secrets
 import urllib.error
 import urllib.request
@@ -36,16 +35,28 @@ def configured_loaded_context(model: str) -> int:
     return CONFIGURED_LOCAL_CONTEXTS.get(model, min(CONFIGURED_LOCAL_CONTEXTS.values()))
 
 
+def guard_context(live_ctx: int | None, num_ctx: int) -> int:
+    """The window to guard against: the smaller of the live window and the `num_ctx` that will be sent.
+
+    Ollama is told `num_ctx`, so a larger live value must not let a prompt through that the call cannot hold.
+    """
+    return min(live_ctx, num_ctx) if live_ctx else num_ctx
+
+
+def estimate_tokens(prompt: str) -> int:
+    """An upper bound: one token per UTF-8 byte, the most any tokeniser can need (it never splits below a byte)."""
+    return len(prompt.encode("utf-8"))
+
+
 def prompt_fits(prompt: str, loaded_ctx: int, reserve_for_reply: int) -> bool:
     """Whether a prompt fits after reserving reply space.
 
-    UTF-8 bytes divided by three is a deliberately conservative upper-bound estimate for the local prose, logs and
-    diffs SAFO sends. The guard rounds up and refuses an unknown, invalid or exhausted context window.
+    One token per UTF-8 byte is a true upper bound, so a prompt that passes cannot be truncated whatever it holds
+    (prose, logs, diffs, non-Latin text, minified data). The guard refuses an unknown, invalid or exhausted window.
     """
     if loaded_ctx <= 0 or reserve_for_reply < 0 or loaded_ctx <= reserve_for_reply:
         return False
-    estimated_tokens = math.ceil(len(prompt.encode("utf-8")) / 3)
-    return estimated_tokens <= loaded_ctx - reserve_for_reply
+    return estimate_tokens(prompt) <= loaded_ctx - reserve_for_reply
 
 
 def build_guarded_prompt(
@@ -63,7 +74,7 @@ def build_guarded_prompt(
         f"{instructions}"
     )
     if not prompt_fits(prompt, loaded_ctx, reserve_for_reply):
-        estimate = math.ceil(len(prompt.encode("utf-8")) / 3)
+        estimate = estimate_tokens(prompt)
         raise PromptTooLargeError(
             f"estimated prompt size {estimate} tokens exceeds loaded context {loaded_ctx} "
             f"after reserving {reserve_for_reply} reply tokens; nothing was sent"

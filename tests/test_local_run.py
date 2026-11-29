@@ -327,3 +327,18 @@ def test_local_run_refuses_a_torn_log_before_any_generation(_private_home: Path,
     assert "last line is not a complete valid record" in err
     assert "A short answer." not in out and "A short answer." not in err
     assert log.read_bytes() == before
+
+
+def test_local_run_guards_against_the_num_ctx_it_sends_not_a_larger_live_window(
+    _private_home: Path, tmp_path: Path
+) -> None:
+    prompt = tmp_path / "p.txt"
+    prompt.write_text("x" * 12_000)  # fits a 131072 window, not the 8192 sent
+    with FakeOllama(A_MODELS, A_MODELS).serve() as a, FakeOllama(B_MODELS, B_MODELS).serve() as b:
+        a.contexts = {"small-4b-agent": 131072}
+        agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
+        code, out, _ = cli(
+            "local", "run", "--shape", "ci-log-summary", "--prompt-file", str(prompt), "--agents", str(agents),
+            "--log", str(tmp_path / "o.jsonl"), home=_private_home,
+        )  # fmt: skip
+        assert code != 0 and a.generates == [] and b.generates == [], out

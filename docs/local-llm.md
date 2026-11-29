@@ -90,10 +90,11 @@ can push a resident out of memory. The guard exists so a convenience call can ne
 ### Prompt truncation guard
 
 Every SAFO path that sends third-party text to a local model frames it as data under a fresh random delimiter and repeats
-the instructions after the data. Before sending, SAFO conservatively estimates tokens as UTF-8 bytes divided by three,
-rounding up, and reserves 1,024 tokens for the reply. A prompt that does not fit is refused with exit 2 and is never sent.
-The native Ollama paths use the model's `context_length` from `GET /api/ps` when the server supplies it, otherwise the
-measured configured context. A model with no known measurement uses the smallest configured context, 8,192 tokens, so an
+the instructions after the data. Before sending, SAFO estimates tokens as one per UTF-8 byte (an upper bound
+for any tokeniser, so a passing prompt cannot be truncated, at the cost of a smaller usable prompt), and reserves 1,024 tokens for the reply. A prompt that does not fit is refused with exit 2 and is never sent.
+The native Ollama paths guard against the smaller of the model's `context_length` from `GET /api/ps` (when the server
+supplies it) and the `num_ctx` they send, so a larger live window never lets through a prompt the call cannot hold.
+`safo-eval` records an over-window fixture as a failed run instead of aborting the run. A model with no known measurement uses the smallest configured context, 8,192 tokens, so an
 unknown window fails closed rather than assuming a larger one. The `num_ctx` sent to Ollama remains the exact configured
 loaded value because changing it can reload and evict a resident model.
 

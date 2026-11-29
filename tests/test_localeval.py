@@ -1568,3 +1568,8 @@ def test_adoption_patterns_run_fast_on_a_long_hostile_input() -> None:
         for p in f.forbidden:
             re.search(p, hostile, re.IGNORECASE)
         assert time.perf_counter() - t0 < 2.0, fid
+
+
+def test_an_over_window_prompt_is_recorded_as_failed_not_raised() -> None:
+    rec = le.run_one(fx(input="x" * 60_000), "qwen3.5:4b", exe="/nonexistent/llm-local")
+    assert rec["status"] == "failed" and "nothing was sent" in rec["error"] and rec["attempts"] == 0

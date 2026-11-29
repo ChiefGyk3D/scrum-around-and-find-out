@@ -9,9 +9,9 @@ from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_lo
 
 
 def test_prompt_fits_uses_conservative_utf8_byte_estimate_and_reply_reserve() -> None:
-    assert prompt_fits("a" * 30, loaded_ctx=20, reserve_for_reply=10)
-    assert not prompt_fits("a" * 31, loaded_ctx=20, reserve_for_reply=10)
-    assert not prompt_fits("€" * 11, loaded_ctx=20, reserve_for_reply=10)
+    assert prompt_fits("a" * 10, loaded_ctx=20, reserve_for_reply=10)
+    assert not prompt_fits("a" * 11, loaded_ctx=20, reserve_for_reply=10)
+    assert not prompt_fits("€" * 4, loaded_ctx=20, reserve_for_reply=10)  # 12 bytes
 
 
 def test_guarded_prompt_repeats_instructions_after_the_data() -> None:
@@ -40,3 +40,18 @@ def test_guarded_prompt_refuses_an_estimated_over_window_prompt() -> None:
 def test_unknown_model_context_fails_closed_to_the_smallest_configured_window() -> None:
     assert configured_loaded_context("gemma4:12b") == 131072
     assert configured_loaded_context("unknown-model") == 8192
+
+
+def test_the_guard_window_is_the_smaller_of_the_live_window_and_the_num_ctx_sent() -> None:
+    from safo.ollama import guard_context
+
+    assert guard_context(131072, 8192) == 8192, "a larger live value must not widen what Ollama is told to use"
+    assert guard_context(4096, 8192) == 4096
+    assert guard_context(None, 8192) == 8192
+
+
+def test_the_estimate_is_an_upper_bound_for_byte_level_tokenisers() -> None:
+    # one token per UTF-8 byte is the worst case any tokeniser can reach, so no prompt is under-counted
+    assert not prompt_fits("x" * 100, loaded_ctx=110, reserve_for_reply=10 + 1)
+    assert prompt_fits("x" * 99, loaded_ctx=110, reserve_for_reply=10 + 1)
+    assert not prompt_fits("€" * 40, loaded_ctx=100, reserve_for_reply=0)
