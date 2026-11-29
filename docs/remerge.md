@@ -1,8 +1,8 @@
 # safo-remerge
 
 `safo-remerge` brings `origin/main` into a feature branch and settles the one kind of conflict that needs no judgment:
-two branches that each added a line to the same changelog, home page or README list. Anything else it hands back to an
-agent. It never pushes. It is a separate entry point, not a `safo` subcommand.
+it keeps the base `CHANGELOG.md` unchanged and combines additions to home page or README lists. Anything else it hands
+back to an agent. It never pushes. It is a separate entry point, not a `safo` subcommand.
 
 ## Run it
 
@@ -22,7 +22,8 @@ directory (an editor, a shell, an agent) makes it refuse.
    progress, a clean tree (untracked files count) and no other live process using it as a working directory.
 2. `git fetch origin`, then `git merge --no-ff --no-commit origin/main`. Already up to date is exit 0.
 3. For each conflicted path, only these are settled by code:
-   - `CHANGELOG.md`, inside its `## Unreleased` section only.
+   - `CHANGELOG.md`, by taking the merge base unchanged. Pull requests add separate files under `changelog.d/`, so they
+     do not edit the shared changelog.
    - `docs/home.md` and `README.md`.
    - `pyproject.toml`, inside its console-scripts table only: both sides may add lines of the exact shape
      `key = "MODULE:FUNCTION"` (the value must be a module of this package, lower case with digits and underscores,
@@ -58,9 +59,9 @@ directory (an editor, a shell, an agent) makes it refuse.
 | 13 | A git step failed; the merge was aborted |
 | 14 | The tree could not be restored; look at it by hand |
 
-## Replacing the changelog rule
+## Changelog entries
 
-The changelog rule is one function, `resolve_changelog`, listed in `RESOLVERS`. When changelog fragments land (#581) a
-fragments-aware function replaces that one entry; the merge, the abort and the test run stay as they are.
+Add `changelog.d/<pull-request-number>.<type>.md` instead of editing `CHANGELOG.md`. The changelog resolver remains
+listed in `RESOLVERS` and keeps the base file unchanged if an old branch still causes a conflict.
 
 Tests: `tests/test_remerge.py`, on real temporary git repositories.

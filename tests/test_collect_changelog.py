@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Behavior tests for scripts/collect_changelog.py.
+
+The script runs in-process from a copy placed under a temporary repository's scripts/ directory, so its ROOT resolves
+to that temporary repository and no subprocess is started.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+from pathlib import Path
+from types import ModuleType
+from typing import NamedTuple
+
+import pytest
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "collect_changelog.py"
+
+
+class Done(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def repository(tmp_path: Path) -> tuple[Path, ModuleType]:
+    root = tmp_path / "repo"
+    scripts = root / "scripts"
+    fragments = root / "changelog.d"
+    scripts.mkdir(parents=True)
+    fragments.mkdir()
+    copied = scripts / SCRIPT.name
+    shutil.copyfile(SCRIPT, copied)
+    (root / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## Unreleased\n\nRelease notes are collected from fragments.\n\n"
+        "## 0.1.0 (2026-01-01)\n\n- Old entry\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("collect_changelog_under_test", copied)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert root == module.ROOT, "the copied script must resolve ROOT to the temporary repository"
+    return root, module
+
+
+def run(module: ModuleType, capsys: pytest.CaptureFixture[str], *args: str) -> Done:
+    returncode = module.main(list(args))
+    captured = capsys.readouterr()
+    return Done(returncode, captured.out, captured.err)
+
+
+def test_fragments_are_grouped_by_type_and_ordered_by_number(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, module = repository(tmp_path)
+    fragments = root / "changelog.d"
+    (fragments / "20.fixed.md").write_text("Twentieth fix", encoding="utf-8")
+    (fragments / "3.fixed.md").write_text("Third fix", encoding="utf-8")
+    (fragments / "10.added.md").write_text("New command", encoding="utf-8")
+    (fragments / "2.policy.md").write_text("New policy", encoding="utf-8")
+    done = run(module, capsys, "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert changelog == (
+        "# Changelog\n\n## Unreleased\n\nRelease notes are collected from fragments.\n\n"
+        "## 0.2.0 (2026-11-29)\n\n"
+        "### Added\n\n- New command\n\n"
+        "### Fixed\n\n- Third fix\n- Twentieth fix\n\n"
+        "### Policy\n\n- New policy\n\n"
+        "## 0.1.0 (2026-01-01)\n\n- Old entry\n"
+    )
+    assert done.stdout.splitlines() == [
+        "remove: changelog.d/2.policy.md",
+        "remove: changelog.d/3.fixed.md",
+        "remove: changelog.d/10.added.md",
+        "remove: changelog.d/20.fixed.md",
+    ]
+    assert all(path.exists() for path in fragments.glob("*.md"))
+
+
+def test_dry_run_prints_the_section_without_editing_the_changelog(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, module = repository(tmp_path)
+    fragment = root / "changelog.d" / "7.changed.md"
+    fragment.write_text("Changed behavior", encoding="utf-8")
+    before = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    done = run(module, capsys, "--dry-run", "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == (
+        "## 0.2.0 (2026-11-29)\n\n### Changed\n\n- Changed behavior\nremove: changelog.d/7.changed.md\n"
+    )
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == before
+    assert fragment.exists()
+
+
+def test_readme_is_ignored(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, module = repository(tmp_path)
+    fragments = root / "changelog.d"
+    (fragments / "README.md").write_text("Instructions, not a fragment.", encoding="utf-8")
+    (fragments / "8.added.md").write_text("Useful feature", encoding="utf-8")
+    done = run(module, capsys, "--dry-run", "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    assert "Instructions" not in done.stdout
+    assert "remove: changelog.d/README.md" not in done.stdout
+    assert "- Useful feature" in done.stdout
+
+
+def test_malformed_fragment_name_is_refused_and_named(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, module = repository(tmp_path)
+    malformed = root / "changelog.d" / "not-a-number.fixed.md"
+    malformed.write_text("A fix", encoding="utf-8")
+    before = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    done = run(module, capsys, "0.2.0", "2026-11-29")
+    assert done.returncode == 2
+    assert "changelog.d/not-a-number.fixed.md" in done.stderr
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == before
+    assert malformed.exists()

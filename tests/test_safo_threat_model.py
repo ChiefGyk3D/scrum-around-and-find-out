@@ -365,7 +365,13 @@ def test_the_forbidden_token_check_bites() -> None:
 
 
 def test_no_public_file_contains_a_private_identifier() -> None:
-    files = [ROOT / "README.md", ROOT / "CHANGELOG.md", MODEL, *sorted((ROOT / "docs").glob("*.md"))]
+    files = [
+        ROOT / "README.md",
+        ROOT / "CHANGELOG.md",
+        MODEL,
+        *sorted((ROOT / "docs").glob("*.md")),
+        *sorted((ROOT / "changelog.d").glob("*.md")),
+    ]
     assert len(files) > 20
     hits = [
         str(f.relative_to(ROOT))
