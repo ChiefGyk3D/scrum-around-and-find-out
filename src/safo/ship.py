@@ -93,6 +93,7 @@ PROTECTED_WORDS = ("policy", "protect", "required status", "required review", "n
 OK_REQUIRED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 FAILING = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
 SHA = re.compile(r"[0-9a-f]{40}")
+SERVER_ERROR = re.compile(r"\bHTTP 5\d\d\b")  # gh prints the status of a failed API call on stderr
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 BODY_LIMIT = 600  # characters of a review comment printed per thread; never more
@@ -117,6 +118,10 @@ class ShipError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
+
+
+class TransientError(ShipError):
+    """A server error (HTTP 5xx) on one read. The watch retries it at the next poll; never a result, never a success."""
 
 
 @dataclass(frozen=True)
@@ -1104,7 +1109,15 @@ class Watcher:
 
     def canary_jobs(self, repo: str, run_id: str) -> dict[str, bool]:
         """{job id: True when every failed step of that job is the EX-0001 canary, and at least one failed}."""
-        data = self.gh.json("run", "view", run_id, "-R", repo, "--json", "jobs")
+        code, out, err = self.gh.gh_call("run", "view", run_id, "-R", repo, "--json", "jobs")
+        if code != 0 and SERVER_ERROR.search(err):  # a 5xx on one read is retried at the next poll, never decided here
+            raise TransientError(EXIT_ERROR, f"the jobs of run {run_id} gave a server error")
+        if code != 0:
+            raise ShipError(EXIT_ERROR, f"gh run view failed: {err.strip()[:200]}")
+        try:
+            data = bounded.loads(out)
+        except ValueError as error:
+            raise ShipError(EXIT_ERROR, "gh run view gave unreadable JSON") from error
         jobs: dict[str, bool] = {}
         for job in (data.get("jobs") or []) if isinstance(data, dict) else []:
             failed = [s for s in job.get("steps") or [] if str(s.get("conclusion") or "").lower() == "failure"]
@@ -1165,10 +1178,15 @@ class Watcher:
                 if held:
                     last = f"waiting for the re-run of {', '.join(c.name for c in held)} to register"
                 else:
-                    ended = self.handle_failure(repo, verdict, cancels, canaries, grace)
-                    if ended is not None:
-                        return ended
-                    last = "re-ran a job; waiting"
+                    try:
+                        ended = self.handle_failure(repo, verdict, cancels, canaries, grace)
+                    except TransientError as error:  # nothing was re-run: the next poll judges the rollup again
+                        self.say(f"NOTICE {clean(str(error), 200)[0]}; retrying at the next poll")
+                        last = "a run lookup got a server error; retrying"
+                    else:
+                        if ended is not None:
+                            return ended
+                        last = "re-ran a job; waiting"
             else:
                 last = verdict.why
             if (
