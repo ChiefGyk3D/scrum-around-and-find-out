@@ -24,6 +24,23 @@ most one degraded notice per hour. Logs contain counts only.
 | `idle.max_blocks_per_hour` | `SAFO_IDLE_MAX_BLOCKS_PER_HOUR` | `3` |
 | ready statuses | `SAFO_READY_STATUSES` | `Next` |
 
+The hook message holds only the ready count and the first issue key (`owner/repo#N`) plus fixed words; titles and card
+text never reach it. `safo ready` skips a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
+value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB bounded reader, and prints through the
+log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
+
+State lives in `idle-policy.json` beside the idle log (`SAFO_IDLE_LOG`). A missing state directory is created owner-only;
+an existing one is never chmodded, and one that is a symlink or belongs to another user is not used (the hook then only
+warns). Updates run under a lock file (`idle-policy.lock`, tried for 2 seconds) and replace the state file atomically,
+so two Stop events cannot lose each other's block count; an event that cannot take the lock only warns. The owner-message
+check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
+when the newest row is malformed, repeats a key or is not an object, or when no owner or assistant row is in the window.
+
+Which check runs: with `SAFO_READY_FILE`, or with no `SAFO_IDLE_QUEUE`, the policy above runs. Setting
+`SAFO_IDLE_QUEUE` (and no `SAFO_READY_FILE`) deliberately keeps the older queue-file check of `docs/idle-check.md`
+(queue lines and open PRs against a worker floor); it does not use `safo ready`, the owner-message guard or the debounce.
+Unset `SAFO_IDLE_QUEUE` to move to the policy.
+
 Run warn mode cleanly for one week, review counts and degraded events, then ask the owner to approve changing the mode
 to `block`. No settings file is changed by SAFO. If the Stop hook entry is absent, the exact line for the owner to add
 inside the Stop hook's `hooks` array is:

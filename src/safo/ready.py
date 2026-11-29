@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from safo import boardmap, cards
-from safo.bounded import loads
+from safo.bounded import MAX_BYTES, loads, read_bounded
 from safo.context import LocalContext
 from safo.credentials import find_gh
 from safo.errors import EXIT_OK, ConfigError
@@ -47,7 +47,7 @@ class LocalFileAdapter:
 
     def read(self) -> Mapping[str, Any]:
         try:
-            data = loads(self.path.read_bytes())
+            data = loads(read_bounded(self.path, MAX_BYTES + 1))
         except (OSError, ValueError) as err:
             raise ConfigError("ready source is unreadable") from err
         if not isinstance(data, dict):
@@ -86,7 +86,7 @@ class ProjectBoardAdapter:
                     "body": answer.get("body") or "",
                     "status": status,
                     "priority": values["Priority"] or "",
-                    "agent_running": status == "In progress" and bool(agent),
+                    "agent_running": isinstance(agent, str) and bool(agent),
                 }
             )
         return {"workers": len(running), "items": items}
@@ -128,6 +128,10 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
             or not isinstance(title, str)
         ):
             continue
+        try:
+            boardmap.parse_key(ident)  # the identifier reaches a one-line hook message: only a real issue key
+        except ConfigError:
+            continue
         if ident in denied or row.get("agent_running") is True or BLOCKED_BY.search(str(row.get("body", ""))):
             continue
         items.append(Item(ident, number, title, str(row.get("priority", ""))))
@@ -152,20 +156,19 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     blocked = ctx.env.get("SAFO_OWNER_BLOCKED_FILE")
     result = collect(adapter, statuses, Path(blocked) if blocked else None)
     if args.json:
-        ctx.out.write(
-            json.dumps(
-                {
-                    "items": [x.__dict__ for x in result.items],
-                    "workers": result.workers,
-                    "state_hash": result.state_hash,
-                },
-                sort_keys=True,
-            )
-            + "\n"
+        document = json.dumps(
+            {
+                "items": [x.__dict__ for x in result.items],
+                "workers": result.workers,
+                "state_hash": result.state_hash,
+            },
+            sort_keys=True,
         )
+        # still valid JSON, and no `::` for the log to read as a workflow command
+        ctx.say(document.replace("::", ":" + chr(92) + "u003a"))
     else:
         for item in result.items:
-            ctx.out.write(item.ident + "\n")
+            ctx.say(item.ident)
     return EXIT_OK
 
 

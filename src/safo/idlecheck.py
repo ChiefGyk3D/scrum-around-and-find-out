@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
 import io
 import json
 import os
@@ -45,6 +46,7 @@ HEAD_BYTES = 4096
 TAIL_BYTES = 8192
 LIST_CAP = 10
 LOG_CAP = 5_000_000
+LOCK_WAIT = 2.0
 PR_FIELDS = "number,title,headRefName,isDraft,mergeable,reviewDecision,statusCheckRollup,author,isCrossRepository"
 DEFAULT_QUEUE = ".local/share/agent-box-dev/QUEUE.md"
 DEFAULT_LOG = ".local/share/safo-dev/idle-check.log"
@@ -55,10 +57,72 @@ NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "o
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
-def _clean_title(text: str) -> str:
-    text = re.sub(r"\[([^]]*)\]\([^)]*\)", r"\1", text)
-    text = "".join(ch for ch in text if ch.isprintable() and ch not in "\r\n")
-    return text[:80]
+def private_dir(path: Path) -> bool:
+    """True when `path` is a directory this user may keep state in. A missing one is created owner-only (each missing
+    level made with mode 0o700 and never chmodded afterwards); an existing one is used as it is, never chmodded, and
+    refused when it is a symlink or belongs to another user, so a path chosen through the environment cannot make this
+    code change the mode of a folder it did not create."""
+    missing: list[Path] = []
+    here = path
+    while True:
+        try:
+            info = here.lstat()
+        except FileNotFoundError:
+            missing.append(here)
+            if here.parent == here:
+                return False
+            here = here.parent
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        break
+    for level in reversed(missing):
+        try:
+            os.mkdir(level, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+
+
+def locked(directory: Path) -> int | None:
+    """An exclusive lock on `idle-policy.lock` in `directory`, tried for LOCK_WAIT seconds; the open descriptor (closing
+    it releases the lock), or None when it could not be taken. Never waits without a bound."""
+    try:
+        fd = os.open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    until = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= until:
+                os.close(fd)
+                return None
+            time.sleep(0.01)
+
+
+def write_private(path: Path, data: Any) -> None:
+    """Replace `path` atomically with a 0o600 file, so a reader never sees half a document."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def apply_policy(
@@ -70,35 +134,39 @@ def apply_policy(
     if mode == "off" or result.workers >= cap or not result.items:
         return {}, False
     first = result.items[0]
-    line = (
-        f"idle-check: {len(result.items)} ready; {first.ident} {_clean_title(first.title)}; "
-        "dispatch ready work before ending the turn"
-    )
+    # only the issue number and fixed words: a title is third-party text and never reaches the model
+    line = f"idle-check: {len(result.items)} ready; {first.ident}; dispatch ready work before ending the turn"
     if mode != "block" or not owner_answered:
         return {"systemMessage": line}, False
-    directory.mkdir(parents=True, exist_ok=True)
-    # 0o700 is owner-only, and a directory needs the x bit.
-    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-    os.chmod(directory, 0o700)
-    path = directory / "idle-policy.json"
-    state: dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError, TypeError):
-        state = loads(path.read_bytes())
-    blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
-    same = state.get("last_hash") == result.state_hash
-    gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
-    capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
-    blocked = not (same or gap or capped)
-    if blocked:
-        blocks.append(now)
-    saved = {
-        "last_hash": result.state_hash,
-        "last_block": now if blocked else state.get("last_block", 0),
-        "blocks": blocks,
-    }
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(saved, fh)
+    if not private_dir(directory):
+        return {"systemMessage": line}, False  # no safe place to remember a block, so none is made
+    guard = locked(directory)
+    if guard is None:
+        return {"systemMessage": line}, False  # another event holds the state; this one only warns
+    try:
+        path = directory / "idle-policy.json"
+        state: dict[str, Any] = {}
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            loaded = loads(path.read_bytes())
+            state = loaded if isinstance(loaded, dict) else {}
+        blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
+        same = state.get("last_hash") == result.state_hash
+        gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
+        capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
+        blocked = not (same or gap or capped)
+        if blocked:
+            blocks.append(now)
+        saved = {
+            "last_hash": result.state_hash,
+            "last_block": now if blocked else state.get("last_block", 0),
+            "blocks": blocks,
+        }
+        try:
+            write_private(path, saved)
+        except OSError:
+            blocked = False  # a block that cannot be remembered would repeat, so it is only a warning
+    finally:
+        os.close(guard)
     return ({"decision": "block", "reason": line} if blocked else {"systemMessage": line}), blocked
 
 
@@ -111,33 +179,47 @@ def degraded_notice(env: Mapping[str, str], now: float, text: str) -> dict[str, 
     if last > 0 and now - last < 3600:
         return {}
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # 0o700 is owner-only, and a directory needs the x bit.
-        # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-        os.chmod(path.parent, 0o700)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"ts": now}, fh)
+        if private_dir(path.parent):
+            write_private(path, {"ts": now})
     except OSError:
         pass
     return {"systemMessage": text}
 
 
+def transcript_tail(path: str) -> list[bytes]:
+    """The whole lines of the last INPUT_CAP bytes of a transcript, read through a window (never the whole file). When
+    the window starts inside a line, that cut line is dropped. An unreadable file gives no lines."""
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - INPUT_CAP)
+            fh.seek(max(0, start - 1))
+            data = fh.read(size - start + (1 if start else 0))
+    except OSError:
+        return []
+    if start:
+        cut = data[:1] != b"\n"
+        data = data[1:]
+        if cut:
+            _, _, data = data.partition(b"\n")  # the first line began before the window: it is not evidence
+    return [x for x in data.splitlines() if x.strip()]
+
+
 def owner_message_answered(payload: Mapping[str, Any]) -> bool:
-    """True only when the bounded transcript tail proves an assistant turn followed the last owner turn."""
+    """True only when the bounded transcript tail proves an assistant turn followed the last owner turn. A row that
+    cannot be read (malformed, a repeated key, not an object) before that proof is found means False: the hook then
+    only warns, it never blocks on a guess."""
     path = payload.get("transcript_path")
     if not isinstance(path, str) or not path:
         return False
-    try:
-        lines = Path(path).read_bytes()[-INPUT_CAP:].splitlines()
-    except OSError:
-        return False
-    for raw in reversed(lines):
+    for raw in reversed(transcript_tail(path)):
         try:
             row = loads(raw)
         except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("type") in ("user", "assistant"):
+            return False
+        if not isinstance(row, dict):
+            return False
+        if row.get("type") in ("user", "assistant"):
             return bool(row.get("type") == "assistant")
     return False
 
