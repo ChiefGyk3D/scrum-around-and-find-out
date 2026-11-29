@@ -264,3 +264,17 @@ def test_a_private_hostname_as_a_json_key_is_found_and_not_used_as_a_label() -> 
 def test_a_plain_clean_key_still_labels_its_value() -> None:
     code, err = hook({"tool_input": {"prompt": GH}})
     assert code == 2 and "tool_input.prompt:1: credential" in err
+
+
+PEM_BODY = ["MIIEowIBAAKCAQEAsynthbodyline1", "QwertyZxcvb2ndSynthBodyLine", "-----END " + "RSA PRIVATE" + " KEY-----"]
+
+
+def test_a_private_key_header_makes_the_text_unredactable_with_its_body() -> None:
+    text = "tool --flag\n" + PEM + "\n" + "\n".join(PEM_BODY)
+    with pytest.raises(bs.Unredactable):
+        bs.redact_text(text, "[REDACTED]", [])
+
+
+def test_a_clean_text_with_a_token_still_redacts_and_does_not_raise() -> None:
+    out = bs.redact_text("tool " + GH + " end", "[REDACTED]", [])
+    assert GH not in out and "[REDACTED]" in out

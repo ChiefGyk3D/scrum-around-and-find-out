@@ -18,6 +18,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -37,7 +38,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
-from safo import gemini, guardlog, leadwait, output, tracking
+from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
 from safo.agentsfile import AgentsFile
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
@@ -376,6 +377,10 @@ class Run:
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
+    capture_text: str = ""  # Bash command only; never copied from the environment
+    capture_tool: str = ""
+    capture_verdict: str = "allow"
+    capture_rule: str = ""
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -1279,7 +1284,17 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
     if payload.get("tool_name") == BASH_TOOL:
-        shell_vendor_check(payload, deadline)
+        tool_input = payload.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if isinstance(command, str):
+            run.capture_text = command
+            run.capture_tool = BASH_TOOL
+        try:
+            shell_vendor_check(payload, deadline)
+        except GeminiEventDeny as err:
+            run.capture_verdict = "deny"
+            run.capture_rule = err.code
+            raise
         lead_wait(ctx, args, payload, deadline, run)
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
@@ -1479,6 +1494,8 @@ def lead_wait(
     )
     verdict = Verdict((LEAD_WAITS,), (leadwait.message(kinds),), "", False, False)
     decision = "allow" if exempt else decide(verdict, effective)
+    run.capture_verdict = decision
+    run.capture_rule = LEAD_WAITS
     run.deny = decision == "deny"
     seen = Seen() if slow else read_notices(folder, path, False, run)  # bounded; none after a slow state folder
     marker = seen.marker
@@ -1500,6 +1517,42 @@ def lead_wait(
     finish(
         ctx, run, folder, output, notices, record, "", marker[1] if marker else None, None, path if bound_repo else None
     )
+
+
+CAPTURE_TIMEOUT_SECONDS = 0.5
+
+
+def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run) -> None:
+    """Best-effort capture after the host answer is fixed. Failure and timeout can never alter that answer."""
+    if not run.capture_tool:
+        return
+
+    def work() -> None:
+        try:
+            config = load_agents_for(ctx, args).guard_capture
+            # The configured deny list, read the same way the brief scan reads it. A config error raises here, and
+            # the record is then not written at all: fail closed.
+            deny = localdraft.load_deny(ctx.env, io.StringIO())
+            guardcapture.record(
+                config,
+                run.capture_text,
+                run.capture_tool,
+                run.capture_verdict,
+                run.capture_rule,
+                ctx.now,
+                deny,
+            )
+        except Exception:
+            guardcapture.FAILURES.add()
+
+    worker = threading.Thread(target=work, daemon=True, name="safo-guard-capture")
+    worker.start()
+    remaining = CAPTURE_TIMEOUT_SECONDS
+    if run.hard is not None:
+        remaining = min(remaining, max(0.0, run.hard - time.monotonic()))
+    worker.join(remaining)
+    if worker.is_alive():
+        guardcapture.FAILURES.add()
 
 
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
@@ -1530,6 +1583,7 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
                 diagnostic(ctx, code, run=run, deny=deny, check_ms=check_ms)
             except Exception:
                 run.failed = True
+    capture_after_verdict(ctx, args, run)
     return exit_code(run)
 
 
@@ -1854,13 +1908,32 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-ACTIONS = {
+def run_capture_status(ctx: LocalContext, args: argparse.Namespace) -> int:
+    report = guardcapture.status(load_agents_for(ctx, args).guard_capture.directory)
+    ctx.say(report.render())
+    return EXIT_OK
+
+
+def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
+    directory = load_agents_for(ctx, args).guard_capture.directory
+    if ctx.dry_run:
+        ctx.say(f"dry run: would wipe guard capture in {directory}")
+        return EXIT_OK
+    removed = guardcapture.wipe(directory)
+    noun = "file" if removed == 1 else "files"
+    ctx.say(f"removed {removed} capture {noun}; no command text was printed")
+    return EXIT_OK
+
+
+ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "install": run_install,
     "probe": run_probe,
     "guard": guard_process,
     "stop": run_stop,
     "mode": run_mode,
     "status": run_status,
+    "capture-status": run_capture_status,
+    "capture-wipe": run_capture_wipe,
 }
 
 
@@ -1894,6 +1967,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(status)
     status.add_argument("--settings", default="", help="the settings file to inspect (default ~/.claude/settings.json)")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
+    capture_status = sub.add_parser("capture-status", help="print capture file, record and byte counts only")
+    add_agents_arguments(capture_status)
+    capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")
+    add_agents_arguments(capture_wipe)
 
 
 register_local(

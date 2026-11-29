@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 from datetime import UTC, datetime
@@ -243,6 +244,21 @@ def test_failure_is_recorded_with_reason(tmp_path: Path) -> None:
 def test_junk_envelope_is_a_failure(tmp_path: Path) -> None:
     rec = le.run_one(fx(), "m", exe=str(make_shim(tmp_path, "junk")), sleep=lambda _s: None)
     assert rec["status"] == "failed" and "envelope" in rec["error"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"call_id":"abc123","response":"ok","response":"changed"}',
+        '{"call_id":"abc123","response":"ok","extra":"field"}',
+    ],
+)
+def test_run_one_rejects_an_envelope_outside_the_closed_schema(tmp_path: Path, reply: str) -> None:
+    shim = make_shim(tmp_path)
+    shim.write_text(f"#!/bin/bash\nprintf '%s' {shlex.quote(reply)}\n", encoding="utf-8")
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    rec = le.run_one(fx(), "m", exe=str(shim), sleep=lambda _s: None)
+    assert rec["status"] == "failed" and rec["error"] == "unparseable envelope from llm-local"
 
 
 def test_missing_executable_is_a_failure(tmp_path: Path) -> None:

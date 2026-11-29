@@ -2,18 +2,13 @@
 
 ## Unreleased
 
-- `safo-suite` (#719, epic #654): run a heavy command (a full suite, a mutation loop) for a worktree on a configured target
-  instead of the workstation. Adapters: `runner-ra-remote` (a detached checkout of the exact commit under the allowed dev
-  folder, the plan first, the log under `runner-logs`, the real exit code) and `local`; an unknown target is a clear error and
-  the registry is the extension point for a cluster pool. Optional (`enabled: false`); config `heavy_work` in
-  `~/.config/safo/heavy.yaml`. An unreachable, busy or refusing target stops with exit 75 and offers exactly one fallback,
-  `--local` (niced 10, one heavy local job at a time through a lock file). Commands are argument lists, never shell strings;
-  it never touches the ra-remote deny file or allow list, ssh config or keys. A remote run first checks the target for
-  the tools the tests call (`ssh-keygen` and others; `--check` does only that; the runner image needs the OpenSSH client
-  package, an owner-side change), remote pytest gets compact arguments and a failure cap, and the helper prints the result
-  line, failed and errored counts and top causes grouped by message from the streamed output (`safo.heavy_report`). Docs: `docs/heavy-offload.md`, example
-  `examples/heavy.example.yaml`. Tests: `tests/test_heavy.py`, `tests/test_heavy_report.py`. Review hardening (PR 722): the allowed folder must be owned, unlinked and closed to others' writes; a partial tool check counts as unverified; an existing log folder is tightened to 0700; `--local --with-uncommitted` works from any worktree.
-
+- Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
+  (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
+  and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
+  OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
+  Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
+  Review (PR 724): the tests that run the binary use the same resolved candidate as the gate (not a fixed
+  `/usr/bin`), the gate helper is `skip_marked_absent`, and the hardware-key flag tests run without the client.
 - Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
