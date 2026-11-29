@@ -4,8 +4,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 SAFE_PRIVILEGES = ("no tools", "no write", "no secrets")
+
+
+class DecisionPoint(StrEnum):
+    NONE_DISPLAY_ONLY = "NONE_DISPLAY_ONLY"
+    CODE_RULE = "CODE_RULE"
+    HUMAN = "HUMAN"
 
 
 @dataclass(frozen=True)
@@ -22,6 +29,9 @@ class ModelPath:
     guard: str
     status: str = "CLOSED"
     open_reason: str = ""
+    decision_point: DecisionPoint = DecisionPoint.NONE_DISPLAY_ONLY
+    decision_function: str = ""
+    output_reaches_effect: bool = False
 
 
 MODEL_PATHS = (
@@ -39,6 +49,8 @@ MODEL_PATHS = (
         "data block with per-call canary (a hit refuses), counts-only events log",
         "OPEN",
         "S6 must put instructions after untrusted text",
+        DecisionPoint.HUMAN,
+        output_reaches_effect=True,
     ),
     ModelPath(
         "draft-digest",
@@ -53,19 +65,22 @@ MODEL_PATHS = (
         "code groups and caps input; data block with per-call canary (a hit withholds the summary); "
         "counts-only events log; output never parsed or acted on",
         "OPEN",
-        "S6 must put instructions after untrusted text and prove truncation behavior",
+        "epic #657 follow-up S6 must put instructions after untrusted text and prove truncation behavior",
     ),
     ModelPath(
         "local-evaluation",
         "safo.localeval",
         "run_one",
-        "safo-eval",
+        "safo-eval and safo-eval-canary",
         "versioned evaluation cases, including hostile issue and log fixtures",
         "explicit local model through llm-local",
-        "strict envelope is parsed and aggregate measurements are written locally",
+        "stored as evaluation data; the canary maps validated scores to an alert state through dropped",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
         "fixed argv, closed stdin, timeout, and the shared size, depth, duplicate-key and closed-schema validator",
+        decision_point=DecisionPoint.CODE_RULE,
+        decision_function="safo.evalcanary.dropped",
+        output_reaches_effect=True,
     ),
     ModelPath(
         "truncation-canary",
@@ -74,10 +89,13 @@ MODEL_PATHS = (
         "safo-eval-canary",
         "synthetic canary prompt generated in code",
         "explicit local model through llm-local",
-        "displayed and recorded as an evaluation result only",
+        "validated probe state is mapped to an alert exit through probe_decision",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
         "fixed argv, closed stdin, bounded wait, synthetic input, and enumerated result states",
+        decision_point=DecisionPoint.CODE_RULE,
+        decision_function="safo.evalcanary.probe_decision",
+        output_reaches_effect=True,
     ),
     ModelPath(
         "local-run",
@@ -102,6 +120,9 @@ MODEL_PATHS = (
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
         "counts-only prompt and the shared exact closed-label validator over the full response",
+        decision_point=DecisionPoint.CODE_RULE,
+        decision_function="safo.headline.headline_decision",
+        output_reaches_effect=True,
     ),
     ModelPath(
         "ollama-generate-transport",
@@ -165,6 +186,8 @@ MODEL_PATHS = (
             guard,
             "OPEN",
             reason,
+            DecisionPoint.HUMAN,
+            output_reaches_effect=True,
         )
         for kind, privileges, network, guard, reason in (
             (
@@ -213,8 +236,8 @@ def render_model_paths_table(paths: tuple[ModelPath, ...] = MODEL_PATHS) -> str:
     """Render the committed Markdown inventory from the code-built registry."""
     lines = [
         "| ID | Module and function | Trigger | Untrusted input | Model | Output use | Privileges | Network | Guard "
-        "| State |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Decision point | State |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for path in paths:
         state = path.status if path.status == "CLOSED" else f"OPEN: {path.open_reason}"
@@ -229,6 +252,11 @@ def render_model_paths_table(paths: tuple[ModelPath, ...] = MODEL_PATHS) -> str:
             "; ".join(path.privileges),
             path.network,
             path.guard,
+            (
+                f"{path.decision_point.value}: `{path.decision_function.replace('.', '&#46;')}`"
+                if path.decision_function
+                else path.decision_point.value
+            ),
             state,
         )
         lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")

@@ -3,7 +3,7 @@
 
 `safo status --post` groups and counts the cards in code. Here a local model (the `status-headline` shape in
 agents.yaml) is asked for a single sentence over those counts. It is given no card titles, so a title cannot steer
-it, and the caller uses the line only if `headline_acceptable` passes. Configuration, transport, decoding and
+it, and the caller uses the line only if it is an exact member of the closed prose list. Configuration, transport, decoding and
 response-validation failures return None. Programmer defects such as
 AssertionError are not hidden. Code always renders the count sentence; only a fixed, validated prose clause may follow.
 """
@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import io
 from collections.abc import Mapping
+from enum import StrEnum
 
 from safo.context import LocalContext
 from safo.errors import SafoError
@@ -25,6 +26,17 @@ from safo.statusgroups import PROSE_CLAUSES, Groups
 
 SHAPE = "status-headline"
 TIMEOUT_SECONDS = 30.0
+
+
+class Headline(StrEnum):
+    STEADY = "A steady week."
+    QUIET = "A quiet week."
+    CONTINUES = "Work continues."
+
+
+def headline_decision(label: Headline | None) -> str | None:
+    """Return only a validated closed-set label for the status actor."""
+    return label.value if label is not None else None
 
 
 def prompt_for(groups: Groups) -> str:
@@ -63,7 +75,9 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         )
     except (SafoError, OSError, TimeoutError, UnicodeError, ValueError):
         return None
+    # Validate the entire response. Embedded CR/LF, quoting and Markdown are not removed.
     try:
-        return closed_label(answer.response, PROSE_CLAUSES)
+        text = closed_label(answer.response.strip(" "), PROSE_CLAUSES)
     except ModelOutputRejected:
         return None
+    return headline_decision(Headline(text))

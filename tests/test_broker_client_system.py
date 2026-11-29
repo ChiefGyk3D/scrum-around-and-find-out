@@ -87,6 +87,7 @@ def live(tmp_path: Path, key: Path) -> Live:
     return Live(tmp_path, key)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_text_call_works_end_to_end_against_the_real_server(live: Live) -> None:
     assert live.run(d.text_params()) == 0
     assert live.err.getvalue() == ""
@@ -94,6 +95,7 @@ def test_a_text_call_works_end_to_end_against_the_real_server(live: Live) -> Non
     assert live.rig.vendor.requests[0] is not None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_vendor_429_is_exit_3_with_the_retry_hint_and_is_not_repeated(live: Live) -> None:
     live.rig.vendor.mode = "status"
     live.rig.vendor.status = 429
@@ -103,6 +105,7 @@ def test_a_vendor_429_is_exit_3_with_the_retry_hint_and_is_not_repeated(live: Li
     assert len(live.rig.vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_vendor_that_goes_silent_is_outcome_unknown_with_the_broker_receipt(live: Live) -> None:
     live.rig.vendor.mode = "timeout"
     assert live.run(d.text_params()) == 4
@@ -116,6 +119,7 @@ def test_the_off_switch_is_reported_before_anything_is_signed(live: Live) -> Non
     assert "disabled" in live.err.getvalue() and live.events == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_call_writes_a_private_file_and_a_receipt_beside_it(tmp_path: Path, key: Path) -> None:
     folder = tmp_path / "images"
     folder.mkdir(mode=0o700)
@@ -445,6 +449,7 @@ def test_a_different_missing_module_inside_the_writer_is_not_hidden(monkeypatch:
 # -- the signer --------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_default_signer_runs_ssh_keygen_with_a_fixed_vector_and_a_clean_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -509,6 +514,7 @@ def command(tmp_path: Path, prompt: str = d.PROMPT, **over: str) -> list[str]:
     return [x for pair in words.items() for x in pair]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_command_line_runs_the_paid_flow(tmp_path: Path, key: Path) -> None:
     rig = d.make_rig(key)
     out, err = io.StringIO(), io.StringIO()
@@ -517,6 +523,7 @@ def test_the_command_line_runs_the_paid_flow(tmp_path: Path, key: Path) -> None:
     assert rig.broker.requests[0]["model"] == "flat-test" and rig.broker.requests[0]["max_usd"] == "0.5"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_command_line_reads_an_image_request(tmp_path: Path, key: Path) -> None:
     rig = d.make_rig(key, ["approve job-img"])
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
@@ -621,6 +628,7 @@ def test_a_relative_socket_path_is_refused_as_such() -> None:
         client.connect_unix("relative.sock", owner=os.geteuid())
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_command_without_an_aspect_ratio_asks_for_one_to_one(tmp_path: Path, key: Path) -> None:
     rig = d.make_rig(key)
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))

@@ -32,6 +32,16 @@ no version flag we may call, so it is checked for presence only and never run. P
 
 Development tools (ruff, mypy, pytest and friends) are hash-locked in `requirements-dev.txt`; `make venv` installs them.
 
+## Running the tests without the OpenSSH client
+
+The test suite does not need `ssh-keygen`. A key a test merely needs is made in process (`tests/sshkeys.py`, with the
+locked `cryptography` dev dependency). A test that runs the binary, or checks a signature with it, carries the
+`needs_ssh_keygen` marker: when no `ssh-keygen` is in `/usr/bin`, `/bin` or `/usr/local/bin` it is skipped, never
+passed and never an error, the skip reason says why (`-rs` lists them), and the run ends with a line that counts the
+skips. A test that asserts a security property through the binary is therefore visibly skipped, not vacuously green.
+To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYGEN=1` and a `PATH` that does not hold
+`ssh-keygen` (git signs release tags through that name); an unmarked test that needs the binary then fails loudly.
+
 ## External tools
 
 | Tool | Need | Minimum | Seen | Why, and how the minimum was found |
