@@ -16,6 +16,7 @@ import yaml
 from agentsdata import agents_dict
 from hooksdata import agents_file, hooks
 from safo import guardcapture as gc
+from safo import localfiles
 from safo.agentsfile import parse_agents
 from safo.errors import ConfigError
 from safo.modes import hooks as hooks_mode
@@ -333,7 +334,7 @@ def test_configured_deny_value_is_never_written_verbatim(tmp_path: Path) -> None
 
 
 def _slow_config_load(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
-    real = hooks_mode.load_agents_for
+    real = localfiles.load_agents_for
 
     def slow(*args: Any, **kwargs: Any) -> Any:
         # A stand-in for a loaded runner; only the capture worker thread is slowed.
@@ -341,7 +342,7 @@ def _slow_config_load(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
             threading.Event().wait(seconds)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(hooks_mode, "load_agents_for", slow)
+    monkeypatch.setattr("safo.modes.hooks.load_agents_for", slow)
 
 
 def test_slow_config_load_still_records_within_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
