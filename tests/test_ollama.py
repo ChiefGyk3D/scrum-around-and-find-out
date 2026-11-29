@@ -9,7 +9,7 @@ from agentsdata import A_MODELS, agents_with
 from fakeollama import FakeOllama
 from safo.agentsfile import Endpoint
 from safo.errors import ApiError
-from safo.ollama import EndpointUnreachableError, generate, probe
+from safo.ollama import EndpointUnreachableError, PromptTooLargeError, build_guarded_prompt, generate, probe
 
 
 def endpoint(url: str) -> Endpoint:
@@ -38,6 +38,14 @@ def test_generate_sends_think_and_num_ctx_and_reports_the_speed() -> None:
         generate(endpoint(server.url), A_MODELS[1], "x", think=False, num_ctx=8192, timeout=5, keep_alive="30s")
         assert server.generates[1]["keep_alive"] == "30s"
         assert done.response == "A short answer." and done.eval_count == 100 and done.tokens_per_second == 50.0
+
+
+def test_an_over_window_prompt_is_refused_before_any_generate_request() -> None:
+    with FakeOllama(installed=A_MODELS, loaded=A_MODELS).serve() as server:
+        with pytest.raises(PromptTooLargeError, match="nothing was sent"):
+            prompt = build_guarded_prompt("Keep the rule.", "x" * 30_000, 8192)
+            generate(endpoint(server.url), A_MODELS[1], prompt, think=False, num_ctx=8192, timeout=5)
+        assert server.requests == []
 
 
 def test_a_server_error_and_a_dropped_connection_are_distinct() -> None:

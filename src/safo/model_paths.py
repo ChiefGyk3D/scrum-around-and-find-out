@@ -35,9 +35,10 @@ MODEL_PATHS = (
         "checked, shown for confirmation unless --yes, then written to GitHub",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "byte caps, check_draft, deny list, fixed argv, and confirmation",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, byte caps, "
+        "check_draft, deny list, fixed argv, and confirmation",
         "OPEN",
-        "S4 must close unsafe output forms and S6 must put instructions after untrusted text",
+        "S4 must close unsafe output forms",
     ),
     ModelPath(
         "draft-digest",
@@ -49,9 +50,8 @@ MODEL_PATHS = (
         "displayed only",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "code groups and caps input; output is never parsed or acted on",
-        "OPEN",
-        "S6 must put instructions after untrusted text and prove truncation behavior",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, code-grouped capped "
+        "input, and display-only output",
     ),
     ModelPath(
         "local-evaluation",
@@ -63,7 +63,8 @@ MODEL_PATHS = (
         "strict envelope is parsed and aggregate measurements are written locally",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "fixed argv, closed stdin, timeout, size caps, and result schema checks",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, fixed argv, closed "
+        "stdin, timeout, size caps, and result schema checks",
         "OPEN",
         "S5 owns strict llm-local --json envelope parsing",
     ),
@@ -89,6 +90,7 @@ MODEL_PATHS = (
         "displayed and logged as a draft outcome only",
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
+        "guarded prompt with repeated instructions and a random data delimiter, live or configured context refusal, "
         "bounded file read, checked routing, pinned endpoint, timeout, and draft-only label",
     ),
     ModelPath(
@@ -101,7 +103,8 @@ MODEL_PATHS = (
         "closed-list sentence appended to code-rendered status prose",
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
-        "counts-only prompt and full-response closed-list validation",
+        "guarded counts-only prompt with repeated instructions, live or configured context refusal, and full-response "
+        "closed-list validation",
         "OPEN",
         "S5 owns the headline closed-list path and its proof",
     ),

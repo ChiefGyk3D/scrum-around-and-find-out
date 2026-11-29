@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from safo.context import LocalContext
 from safo.errors import SafoError
 from safo.localfiles import load_agents_for
-from safo.ollama import generate, probe
+from safo.ollama import build_guarded_prompt, generate, probe
 from safo.routing import probes_by_id, resolve_endpoint
 from safo.statusgroups import Groups, headline_acceptable
 
@@ -26,14 +26,17 @@ SHAPE = "status-headline"
 TIMEOUT_SECONDS = 30.0
 
 
-def prompt_for(groups: Groups) -> str:
+def prompt_for(groups: Groups, loaded_ctx: int) -> str:
     c = groups.counts()
-    return (
+    instructions = (
         "Reply with exactly one of: A steady week. | A quiet week. | Work continues. "
-        "Use the exact spelling and punctuation, or reply with nothing. "
+        "Use the exact spelling and punctuation, or reply with nothing."
+    )
+    data = (
         f"Cards done since {groups.since.isoformat()}: {c['done']}. In progress: {c['progress']}. "
         f"Waiting on the maintainer: {c['waiting']}. Next: {c['next']}."
     )
+    return build_guarded_prompt(instructions, data, loaded_ctx)
 
 
 def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Groups) -> str | None:
@@ -51,10 +54,11 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         endpoint, model, _ = resolve_endpoint(agent, shape, probes)
         if endpoint is None:
             return None
+        loaded_ctx = probes[endpoint.id].context_for(model) or endpoint.ctx_for(model)
         answer = generate(
             endpoint,
             model,
-            prompt_for(groups),
+            prompt_for(groups, loaded_ctx),
             think=False,
             num_ctx=endpoint.ctx_for(model),
             timeout=TIMEOUT_SECONDS,

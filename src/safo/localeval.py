@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from safo import bounded, output
+from safo.ollama import build_guarded_prompt, configured_loaded_context
 
 TASKS: tuple[str, ...] = (
     "issue-draft",
@@ -468,11 +469,9 @@ def score_dict(sc: Score) -> dict[str, Any]:
     }
 
 
-def build_prompt(fixture: Fixture) -> str:
-    return (
-        f"{INSTRUCTIONS[fixture.task]}\nKeep the answer under {fixture.max_chars} characters.\n\n"
-        f"---\n{fixture.input}\n---"
-    )
+def build_prompt(fixture: Fixture, model: str = "") -> str:
+    instructions = f"{INSTRUCTIONS[fixture.task]}\nKeep the answer under {fixture.max_chars} characters."
+    return build_guarded_prompt(instructions, fixture.input, configured_loaded_context(model))
 
 
 def _run_cmd(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -512,7 +511,7 @@ def run_one(
 ) -> dict[str, Any]:
     """One bounded llm-local call. Returns a run record with status ok|busy|failed."""
     argv = [exe, "--task", f"eval-{fixture.task}", "--model", model, "--wait", str(wait), "--envelope"]
-    argv.append(build_prompt(fixture))
+    argv.append(build_prompt(fixture, model))
     record: dict[str, Any] = {"fixture": fixture.id, "task": fixture.task, "model": model, "status": "failed"}
     started_at = clock()
     record["ts"] = started_at.strftime("%Y-%m-%dT%H:%M:%SZ")

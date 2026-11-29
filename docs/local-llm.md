@@ -87,6 +87,16 @@ can push a resident out of memory. The guard exists so a convenience call can ne
 
 ## The `llm-local` wrapper
 
+### Prompt truncation guard
+
+Every SAFO path that sends third-party text to a local model frames it as data under a fresh random delimiter and repeats
+the instructions after the data. Before sending, SAFO conservatively estimates tokens as UTF-8 bytes divided by three,
+rounding up, and reserves 1,024 tokens for the reply. A prompt that does not fit is refused with exit 2 and is never sent.
+The native Ollama paths use the model's `context_length` from `GET /api/ps` when the server supplies it, otherwise the
+measured configured context. A model with no known measurement uses the smallest configured context, 8,192 tokens, so an
+unknown window fails closed rather than assuming a larger one. The `num_ctx` sent to Ollama remains the exact configured
+loaded value because changing it can reload and evict a resident model.
+
 Every local call goes through `llm-local`, the maintainer's own wrapper around the Ollama endpoint. It lives in the
 maintainer's dotfiles, not in this repository; the details below are what its code and `--help` say, and the
 repository reads its log (`safo local report`, `safo spend`, `safo-eval`, `safo-draft`).

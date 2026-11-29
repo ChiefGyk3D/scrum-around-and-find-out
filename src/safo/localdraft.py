@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import TextIO
 
 from safo import bounded
+from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -1286,8 +1287,9 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
     facts = _read_facts(args.facts, ctx.stdin)
     if not args.prompt and not facts:
         raise Failure("give a short prompt or --facts FILE", EXIT_ERROR)
-    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}\n\nFacts:\n{facts}"
     model = args.model or DRAFT_MODEL
+    untrusted = f"Request: {args.prompt or ''}\n\nFacts:\n{facts}"
+    prompt = build_guarded_prompt(_INSTRUCTIONS[kind], untrusted, configured_loaded_context(model))
     ctx.model, ctx.chars_in = model, len(prompt)
     if kind != "comment" and len(args.title) > MAX_TITLE_CHARS:  # refused before any model call; never echo the title
         raise Failure(
@@ -1357,10 +1359,11 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
     grouped = "\n".join(f"{n} x {line}" for n, line in groups[:30])
     ctx.out.write(f"--- grouped (counted in code) ---\n{grouped}\n")
     what = "CI failure lines" if args.what == "ci-log" else "board drift lines"
-    prompt = (
+    instructions = (
         f"Summarize these grouped {what} in exactly five short lines. The counts are correct; do not recount, "
-        f"regroup or invent items. No em dashes.\n\n{grouped}"
+        "regroup or invent items. No em dashes."
     )
+    prompt = build_guarded_prompt(instructions, grouped, configured_loaded_context(DIGEST_MODEL))
     ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
     ctx.project = project_of(ctx.env, None)
     summary = call_local(ctx.env, ctx.sleep, ctx.sub, DIGEST_MODEL, prompt, ctx.ids)
@@ -1482,6 +1485,9 @@ def main(
     except Failure as problem:
         err.write(f"safo-draft: {problem}\n")
         code = problem.code
+    except PromptTooLargeError as problem:
+        err.write(f"safo-draft: {problem}\n")
+        code = EXIT_ERROR
     except OSError as problem:
         err.write(f"safo-draft: {problem}\n")
         code = EXIT_ERROR

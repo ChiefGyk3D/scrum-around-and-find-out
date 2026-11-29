@@ -20,10 +20,11 @@ from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
 from safo.localfiles import add_agents_arguments, load_agents_for, outcomes_is_default, outcomes_path
 from safo.modes import LocalMode, local_report, register_local
-from safo.ollama import EndpointUnreachableError, generate, probe
+from safo.ollama import EndpointUnreachableError, build_guarded_prompt, generate, probe
 from safo.routing import probes_by_id, resolve_endpoint
 
 MAX_PROMPT_BYTES = 1_048_576
+LOCAL_INSTRUCTIONS = "Complete the requested local-model task using only the data block."
 
 
 def fallback_of(doc: AgentsFile, shape_name: str) -> str:
@@ -84,11 +85,13 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     label = model
     think = endpoint.think if args.think is None else args.think
     num_ctx = args.num_ctx or endpoint.ctx_for(model)
+    loaded_ctx = probes[endpoint.id].context_for(model) or num_ctx
+    guarded_prompt = build_guarded_prompt(LOCAL_INSTRUCTIONS, prompt.decode("utf-8", "replace"), loaded_ctx=loaded_ctx)
     try:
         result = generate(
             endpoint,
             model,
-            prompt.decode("utf-8", "replace"),
+            guarded_prompt,
             think=think,
             num_ctx=num_ctx,
             timeout=args.timeout,
