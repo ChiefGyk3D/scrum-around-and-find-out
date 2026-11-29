@@ -333,16 +333,23 @@ def test_configured_deny_value_is_never_written_verbatim(tmp_path: Path) -> None
     assert captured[0].get("text_omitted") == "scan-error"
 
 
-def _slow_config_load(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+def _slow_config_load(
+    monkeypatch: pytest.MonkeyPatch, seconds: float
+) -> tuple[threading.Event, list[threading.Thread]]:
+    """Slow only the capture worker's config load. It waits on the returned gate (at most `seconds`, so a forgotten
+    release still ends), and the threads it slowed are returned so a test can release and join them."""
     real = localfiles.load_agents_for
+    gate = threading.Event()
+    slowed: list[threading.Thread] = []
 
     def slow(*args: Any, **kwargs: Any) -> Any:
-        # A stand-in for a loaded runner; only the capture worker thread is slowed.
         if threading.current_thread().name == "safo-guard-capture":
-            threading.Event().wait(seconds)
+            slowed.append(threading.current_thread())
+            gate.wait(seconds)
         return real(*args, **kwargs)
 
     monkeypatch.setattr("safo.modes.hooks.load_agents_for", slow)
+    return gate, slowed
 
 
 def test_slow_config_load_still_records_within_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -359,13 +366,20 @@ def test_production_budget_drops_a_record_that_misses_it_and_counts_it(
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    config, directory = _capture_on(tmp_path, home)
+    config, directory = _capture_on(tmp_path, home)  # the capture target is under tmp_path
     monkeypatch.setattr(hooks_mode, "CAPTURE_TIMEOUT_SECONDS", 0.2)
-    _slow_config_load(monkeypatch, 0.6)
+    gate, slowed = _slow_config_load(monkeypatch, 30.0)
     before = gc.FAILURES.value
-    _guard_bash(config, home, "echo late")
-    assert gc.FAILURES.value == before + 1
-    assert rows(directory) == []
+    try:
+        _guard_bash(config, home, "echo late")
+        assert gc.FAILURES.value == before + 1
+        assert rows(directory) == []
+    finally:
+        gate.set()  # release the late worker, then wait for it so nothing writes after the test
+        for worker in slowed:
+            worker.join(10)
+    assert slowed
+    assert not any(worker.is_alive() for worker in slowed)
 
 
 def test_empty_bash_command_still_reaches_the_recorder(tmp_path: Path) -> None:
