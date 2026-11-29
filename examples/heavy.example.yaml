@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# The config for `safo-suite` (docs/heavy-offload.md): where full test suites and other heavy jobs run. Copy it to
+# ~/.config/safo/heavy.yaml (or point SAFO_HEAVY_CONFIG at it) and replace every value marked REPLACE. Offload is
+# optional: with no file the defaults below apply, and `enabled: false` keeps all heavy work on this machine.
+# Nothing here is a secret: `key` is the PATH of a key made for the runner only, never the key itself.
+version: 1
+
+heavy_work:
+  # false: no offload at all. `safo-suite` then runs the command here (niced, one at a time) and never calls ra-remote.
+  enabled: true
+
+  # runner-ra-remote  the CI runner, reached with the ra-remote tool (implemented)
+  # local             this machine (implemented; the target the --local fallback uses)
+  # Any other name is refused with a clear error until an adapter is registered for it (a cluster pool: see the docs).
+  target: runner-ra-remote
+
+  # Where the detached checkout of the exact commit is made, named by the commit. ra-remote only accepts worktrees under
+  # its own allowed dev folders; for this repository that is the default below.
+  checkout_root: ~/.local/share/safo-dev/agents
+
+  # Before a remote run, ask the target which tools the tests call are missing (needs ssh-keygen, git, bash, sh, python3
+  # there) and stop with a clear message instead of burning a long run. `safo-suite --check` does only this.
+  preflight: true
+
+  # Remote pytest runs get -q, --tb=line, -rfE and --maxfail=N unless you gave your own; the summary is printed from the output.
+  pytest: {compact: true, maxfail: 500}
+
+  # Defaults for every job; each can be overridden on the command line (--timeout, --cpus, --memory, --py, --no-deps).
+  limits:
+    timeout_seconds: 3600 # 5..7200
+    cpus: 8 # 1..16
+    memory: 32g # 1g..64g
+    python: "3.13" # 3.11, 3.12 or 3.13
+    no_deps: false
+
+  # The three settings ra-remote needs. Leave one out (or empty) to take it from RA_RUNNER_HOST, RA_RUNNER_KEY or
+  # RA_RUNNER_USER in your environment instead.
+  ra_remote:
+    command: ra-remote
+    host: REPLACE-with-the-ssh-config-alias-of-the-runner
+    key: /REPLACE/path/to/the/runner-only-key
+    user: REPLACE-with-the-runner-account
