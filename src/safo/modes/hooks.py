@@ -949,6 +949,7 @@ TOP_LEVEL_COMMANDS = (
     "profiles",
     "protection",
     "ratebudget",
+    "ready",
     "reconcile",
     "route",
     "spend",
