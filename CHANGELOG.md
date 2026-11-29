@@ -2,36 +2,13 @@
 
 ## Unreleased
 
-- Fix (#714, review items on round 4): the `safo-draft` splice test follows the effective command word past
-  assignment prefixes and wrappers, refuses positional and special parameters (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`,
-  `$-`, `$$`) as a command word with arguments and any lexed command word still holding `$`, a brace or a backtick;
-  an unclosed quote is judged on the effective word after prefixes, redirection words and wrappers. Over-blocking is in
-  `docs/local-draft.md`.
-- Fix (#714, security review round 4): `safo-draft` detects shell syntax structurally before any command table: process
-  substitution, ANSI-C quotes, redirections and here-strings written against their target, and quote, backslash,
-  variable or brace splices in a first word, whatever the first word is. The lexer splits on whitespace as a shell does
-  and runs first; any redirection after a shell or evaluator family is a command; a leading `>` is read both as a quote
-  marker and as a redirection; capitalized `PowerShell` and `Cmd` with a real operand are refused. Over-blocking
-  (comparisons without spaces, lines starting with a backslash path) is documented in `docs/local-draft.md`.
-- Fix (#714, security review round 3): `safo-draft` no longer files model text unreviewed on `--yes`: the confirmation
-  prompt is required, and the new `--post-without-review` flag (trusted scripts only) files without asking and logs a
-  counts-only `unreviewed` event; no automation in this repository used `--yes` with drafts, only tests and docs. The
-  command detector reads segments with a POSIX shell lexer (quoted, escaped and empty operands), fails closed on an
-  unparseable segment after a known word and on a wrapper chain that runs out of words, recognizes here-strings and
-  leading redirections, a lone shell or command left after unwrapping, and more families (runners, R, Julia, JVM,
-  more shells, awk); the street-suffix stop list no longer applies to street, avenue and boulevard; the differential
-  replay walks the fixture path without following any symlink. The command list is documented as best-effort.
-- Fix (#714, security review round 2): `safo-draft` command detection unwraps wrapper options and operands
-  (`env -u HOME rm x`, `env -S`, `nice`, `timeout`, `time`, `ionice`, `stdbuf`, `flock` and nested chains) and refuses
-  shells (`csh`, `tcsh`, `fish` and more) and inline-program interpreters in any case; the street-address rule is
-  case-insensitive for the whole suffix vocabulary (`123 main rd`); the differential replay opens its fixture with
-  no-follow, non-blocking, regular-file and byte limits (8,000,000 after the corpus grew to 3510 cases).
-- Fix (#714, epic #657, security review round 1 of #687): `safo-draft` withholds every refused draft (the older
-  private-value checks no longer echo it), refuses shell command lines, secret shapes, national-identifier, phone and
-  street-address shapes on raw and normalized text (`src/safo/draftscan.py`), and never echoes a match. The differential
-  script's replay validates its fixture and exits non-zero for an empty or stale one, and its write mode only writes the
-  repository fixture, atomically. Limits (names, free-form details, mid-sentence commands, over-blocking of prose that
-  starts with a command word) are in `docs/local-draft.md`.
+- Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
+  (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
+  and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
+  OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
+  Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
+  Review (PR 724): the tests that run the binary use the same resolved candidate as the gate (not a fixed
+  `/usr/bin`), the gate helper is `skip_marked_absent`, and the hardware-key flag tests run without the client.
 - Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
@@ -273,6 +250,7 @@
   pane `mods/ai-activity/`, which runs `safo-activity --table` only when it is on the path. Tests:
   `tests/test_activity.py` (loopback fake Ollama, fake `gh`, fixture rollouts and ledgers), `mods/ai-activity/hooks/ai-activity.test.tsx`.
   Docs: `docs/activity.md`. Process-launch hardening of the activity provider was added. Review follow-ups: the ledger tail was lowered from 2000 to 1000 lines (`LEDGER_TAIL_LINES`) in the CI-fix commit c9c97a2 so that parsing through the bounded JSON loader stays fast on a status line; a call started more than 1000 rows back can look absent. A refresh where most pull request reads fail now counts as failed and backs off; conditional requests (ETag), a 15-call budget with oldest-first rotation, paging to 10 pages, one bounded Ollama listing thread, and checks on cached counts. Earlier: views read the Copilot cache only and a single locked background refresh fetches it (call budget, rate-limit check, backoff, paging), the pane finds `gh` and `ss` again, and several smaller input and cache checks.
+Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the release step collects them.
 
 ## 0.2.0 (2026-11-09)
 

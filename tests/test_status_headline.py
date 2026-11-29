@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import argparse
+import datetime as dt
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -14,6 +18,7 @@ from fakegh import FakeGitHub
 from fakeollama import FakeOllama
 from safo.graphql import Client
 from safo.modes.status import run
+from safo.statusgroups import Groups
 from test_status import ns, populate
 from world import build_world, load_test_board, make_context
 
@@ -97,6 +102,34 @@ def test_a_two_line_answer_is_rejected_in_full(fake: FakeGitHub, client: Client,
         a.reply["response"] = "A quiet week.\nHere is some more explanation nobody asked for."
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         assert post(fake, client, agents) == TEMPLATE
+
+
+def test_a_closed_label_is_validated_by_the_shared_model_output_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import safo.headline as headline
+
+    seen: list[tuple[object, tuple[str, ...]]] = []
+    real = cast(Callable[[object, tuple[str, ...]], str], vars(headline)["closed_label"])
+
+    def recording(value: object, allowed: tuple[str, ...]) -> str:
+        seen.append((value, allowed))
+        return real(value, allowed)
+
+    endpoint = SimpleNamespace(ctx_for=lambda _model: 8192, keep_alive_for=lambda _model: None)
+    agent = SimpleNamespace(kind="ollama", endpoints=())
+    document = SimpleNamespace(
+        shape=lambda _name: SimpleNamespace(chain=("local",)),
+        agent=lambda _name: agent,
+    )
+    monkeypatch.setattr(headline, "load_agents_for", lambda *_args: document)
+    monkeypatch.setattr(headline, "probes_by_id", lambda _probes: {})
+    monkeypatch.setattr(headline, "resolve_endpoint", lambda *_args: (endpoint, "model", ""))
+    monkeypatch.setattr(headline, "generate", lambda *_args, **_kwargs: SimpleNamespace(response="A steady week."))
+    monkeypatch.setattr(headline, "closed_label", recording)
+    groups = Groups(dt.date(2026, 10, 6), (), (), (), ())
+    assert headline.local_headline({"HOME": "/private"}, argparse.Namespace(), groups) == "A steady week."
+    assert seen == [("A steady week.", ("A steady week.", "A quiet week.", "Work continues."))]
 
 
 def test_an_unreachable_endpoint_gives_the_template(fake: FakeGitHub, client: Client, tmp_path: Path) -> None:

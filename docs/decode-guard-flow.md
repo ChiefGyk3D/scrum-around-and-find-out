@@ -202,13 +202,16 @@ whole seconds), `decision`, `mode`, `model`, `local_reachable`, `local_step`, `n
 session ID, or correlation key. The 2026-11-28 aggregate baseline of 7,888 dispatches, 592 denies, and 473 warns remains
 useful only as an operational count, not as replay coverage.
 
-Stage 0 changes no rule. After explicit owner opt-in, add a small local-only capture that records each shell command's
-text, the guard verdict, and a generated stable record ID together in one owner-only record. Cap the first capture at
-10,000 commands; a window comparable to the baseline is expected to produce no more than that cap, with the observed
-shell-command count reported rather than inferred from the 7,888 mixed dispatch rows. Refuse symlinks and special
-files, cap each record and the corpus, retain it only through changed-answer review, and delete the raw capture and
-working copies after the owner records the decision. Raw command text never enters a public log, issue, commit,
-artifact, or report. Without owner opt-in, Stage 0 does not capture and measurement does not advance.
+Stage 0 changes no rule. The implementation is off by default and enabled only by an explicit `guard_capture.enabled`
+setting in the user's strict SAFO configuration. After the guard fixes its answer, a bounded, fail-open recorder stores
+the shell command after the existing private-data and credential detectors have redacted every exact hit, together with
+the verdict and a generated stable record ID, in owner-only local JSONL. If scanning fails, times out, leaves a finding
+whose exact span is unavailable, or receives more than 64 KiB, the record contains no text. The configured byte cap
+rotates the oldest files first and retention is enforced at each write; `safo hooks capture-status` prints counts and
+sizes only and `capture-wipe` removes the corpus. Refuse symlinks and special files. Retain capture and working copies
+only through changed-answer review and delete them after the owner records the decision. Captured text never enters a
+public log, issue, commit, artifact or report. Without owner opt-in, Stage 0 does not capture and measurement does not
+advance.
 
 For each replayable shell command, run three classifiers offline with no network and no command execution:
 

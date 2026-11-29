@@ -30,7 +30,6 @@ and a reason names only the entry number, never the value. See docs/local-draft.
 
 from __future__ import annotations
 
-import argparse
 import bisect
 import collections
 import contextlib
@@ -52,9 +51,12 @@ import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from safo import bounded, canary, draftscan
+
+if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
+    import argparse
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -1613,6 +1615,8 @@ class Ctx:
 
 
 def parser() -> argparse.ArgumentParser:
+    import argparse  # not at module top: the guard path imports this module and must never load argparse
+
     p = argparse.ArgumentParser(
         prog="safo-draft", description="local-first drafts and digests (llm-local)", epilog=EXIT_TABLE
     )

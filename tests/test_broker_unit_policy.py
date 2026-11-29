@@ -360,6 +360,7 @@ def test_the_checker_bites_when_the_harmless_list_is_widened(monkeypatch: pytest
 # ---- the installer applies it after the signature, before anything is built ----------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_installer_refuses_a_release_with_a_hidden_override(tmp_path: Path) -> None:
     from installdata import make_world
 

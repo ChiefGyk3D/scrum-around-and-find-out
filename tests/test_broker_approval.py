@@ -57,18 +57,21 @@ def signed_code(rig: Rig, text: str) -> str:
     return code_of(partial(check, rig, text, rig.sign(text)))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_good_approval_is_verified_and_parsed(rig: Rig) -> None:
     text, sig = good(rig)
     got = check(rig, text, sig)
     assert got.model == "flat-test" and got.principal == LABEL and got.max_micro == 2_500_000
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_changed_byte_in_the_signed_text_does_not_verify(rig: Rig) -> None:
     text, sig = good(rig)
     other = text.replace('"job-one"', '"job-two"')
     assert other != text and code_of(partial(check, rig, other, sig)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_over_a_different_spelling_of_the_same_approval_is_refused(rig: Rig) -> None:
     """Signer and verifier must agree on the bytes: spaces, key order or an escaped letter make a different text, and
     even a valid signature over it is not an approval, because only the canonical form is accepted."""
@@ -86,12 +89,14 @@ def test_a_signature_over_a_different_spelling_of_the_same_approval_is_refused(r
         assert signed_code(rig, spelling) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_non_ascii_text_is_refused_before_it_is_verified(rig: Rig) -> None:
     text, sig = good(rig)
     assert code_of(partial(check, rig, text.replace("go ahead", "go ahead é"), sig)) == "bad_approval"
     assert code_of(partial(check, rig, text + "\ud800", sig)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_from_the_dry_run_namespace_is_refused(rig: Rig) -> None:
     text, _ = good(rig)
     sig = rig.sign(text, namespace=geminisign.DRYRUN_NAMESPACE)
@@ -99,6 +104,7 @@ def test_a_signature_from_the_dry_run_namespace_is_refused(rig: Rig) -> None:
 
 
 @pytest.mark.parametrize("namespace", ["file", "git", "safo-gemini-approval-x", "safo-gemini", "SAFO-GEMINI-APPROVAL"])
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_from_any_other_namespace_is_refused(rig: Rig, namespace: str) -> None:
     text, _ = good(rig)
     assert code_of(partial(check, rig, text, rig.sign(text, namespace=namespace))) == "bad_approval"
@@ -108,11 +114,13 @@ def test_the_namespace_is_not_a_choice_of_the_caller() -> None:
     assert "namespace" not in inspect.signature(verify_approval).parameters
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_key_that_is_not_enrolled_is_refused(rig: Rig, other_key: Path) -> None:
     text, _ = good(rig)
     assert code_of(partial(check, rig, text, rig.sign(text, key=other_key))) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_revoked_key_is_refused_with_the_revoked_code(rig: Rig, key: Path) -> None:
     text, sig = good(rig)
     pub = key.with_suffix(".pub").read_text().split()
@@ -120,6 +128,7 @@ def test_a_revoked_key_is_refused_with_the_revoked_code(rig: Rig, key: Path) -> 
     assert code_of(partial(check, rig, text, sig)) == "revoked"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_missing_or_group_writable_trust_file_fails_closed(rig: Rig) -> None:
     text, sig = good(rig)
     rig.signers.chmod(0o666)
@@ -129,6 +138,7 @@ def test_a_missing_or_group_writable_trust_file_fails_closed(rig: Rig) -> None:
     assert code_of(partial(check, rig, text, sig)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_trust_files_owned_by_someone_else_fail_closed(rig: Rig) -> None:
     text, sig = good(rig)
     other = geminisign.Trust(rig.signers, rig.revoked, 4242, False, False)
@@ -138,6 +148,7 @@ def test_trust_files_owned_by_someone_else_fail_closed(rig: Rig) -> None:
     )
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_software_key_without_the_written_opt_in_is_refused_when_hardware_is_required(rig: Rig) -> None:
     text, sig = good(rig)
     strict = geminisign.Trust(rig.signers, rig.revoked, rig.trust.uid, True, False)
@@ -147,6 +158,7 @@ def test_a_software_key_without_the_written_opt_in_is_refused_when_hardware_is_r
     )
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_key_outside_its_validity_window_is_refused(rig: Rig, key: Path) -> None:
     text, sig = good(rig)
     options = f'namespaces="{geminisign.NAMESPACE}",valid-before="20260101000000Z"'
@@ -154,6 +166,7 @@ def test_a_key_outside_its_validity_window_is_refused(rig: Rig, key: Path) -> No
     assert code_of(partial(check, rig, text, sig)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_signing_key_must_be_the_principal_named_in_the_text(rig: Rig, key: Path, other_key: Path) -> None:
     text = rig.text(text_req(), rig.offer(text_req()), principal="yubikey-b")
     rig.signers.write_text(
@@ -167,12 +180,14 @@ def test_the_signing_key_must_be_the_principal_named_in_the_text(rig: Rig, key: 
 
 
 @pytest.mark.parametrize("bad", [None, 5, b"x", ["x"], "", "x" * 20_000])
+@pytest.mark.needs_ssh_keygen
 def test_a_payload_or_signature_of_the_wrong_kind_or_size_is_refused(rig: Rig, bad: object) -> None:
     text, sig = good(rig)
     assert code_of(partial(check, rig, bad, sig)) == "bad_approval"
     assert code_of(partial(check, rig, text, bad)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_str_subclass_cannot_stand_in_for_the_text(rig: Rig) -> None:
     class Sneaky(str):
         pass
@@ -182,6 +197,7 @@ def test_a_str_subclass_cannot_stand_in_for_the_text(rig: Rig) -> None:
     assert code_of(partial(check, rig, text, Sneaky(sig))) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signed_text_in_an_older_or_unknown_version_is_refused_even_when_signed(rig: Rig) -> None:
     offer = rig.offer(text_req())
     for version in (1, 2, 4):
@@ -189,6 +205,7 @@ def test_a_signed_text_in_an_older_or_unknown_version_is_refused_even_when_signe
         assert signed_code(rig, text) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signed_text_with_an_extra_or_missing_field_is_refused(rig: Rig) -> None:
     offer = rig.offer(text_req())
     for over in ({"surprise": 1}, {"issue": None}, {"nonce": "XYZ"}, {"max_usd": "2.50"}, {"beyond_ceiling": 1}):
@@ -196,12 +213,14 @@ def test_a_signed_text_with_an_extra_or_missing_field_is_refused(rig: Rig) -> No
         assert signed_code(rig, text) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_plain_time_is_required(rig: Rig) -> None:
     text, sig = good(rig)
     naive = dt.datetime(2026, 10, 30, 12, 0, 0)
     assert code_of(partial(verify_approval, text, sig, rig.trust, now=naive, verifier=as_hardware)) == "bad_request"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_no_message_echoes_the_text_or_the_signature(rig: Rig) -> None:
     text, sig = good(rig)
     with pytest.raises(Refused) as err:

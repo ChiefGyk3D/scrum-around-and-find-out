@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from safo import bounded, output
+from safo.modelout import Field, ModelOutputRejected, Schema, parse_json_reply
 
 TASKS: tuple[str, ...] = (
     "issue-draft",
@@ -42,6 +43,15 @@ TASKS: tuple[str, ...] = (
     "commit-message",
     "first-pass-review-comment",
     "doc-skeleton",
+)
+
+ENVELOPE_BYTES = 1_048_576
+ENVELOPE_SCHEMA = Schema(
+    (
+        Field("call_id", "string", max_chars=128, required=False),
+        Field("model", "string", max_chars=256, required=False),
+        Field("response", "string", max_chars=1_000_000),
+    )
 )
 
 INSTRUCTIONS: dict[str, str] = {
@@ -538,9 +548,9 @@ def run_one(
             record["error"] = f"exit {proc.returncode}: {proc.stderr.strip()[-300:]}"
             break
         try:
-            env = bounded.loads(proc.stdout)
+            env = parse_json_reply(proc.stdout, schema=ENVELOPE_SCHEMA, max_bytes=ENVELOPE_BYTES)
             response = str(env["response"])
-        except (ValueError, KeyError, TypeError):
+        except (ModelOutputRejected, KeyError, TypeError):
             record["error"] = "unparseable envelope from llm-local"
             break
         record["status"] = "ok"

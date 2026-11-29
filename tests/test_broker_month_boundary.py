@@ -150,6 +150,7 @@ def key(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return make_key(tmp_path_factory.mktemp("keys") / "a")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_pipeline_call_whose_answer_arrives_after_midnight_counts_in_both_months(tmp_path: Path, key: Path) -> None:
     rig = Rig(tmp_path, key)
     clock: FakeClock = rig.clock
@@ -168,6 +169,7 @@ def test_a_pipeline_call_whose_answer_arrives_after_midnight_counts_in_both_mont
     assert result.receipt.month_spent_micro == cost
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_pipeline_call_with_a_backward_clock_does_not_leave_the_new_month(tmp_path: Path, key: Path) -> None:
     rig = Rig(tmp_path, key)
     rig.clock.at = FIRST

@@ -101,6 +101,7 @@ def test_a_key_check_that_raises_is_not_loaded(env: Env) -> None:
     assert res.json["key_loaded"] is False and b"SENTINEL" not in res.raw
 
 
+@pytest.mark.needs_ssh_keygen
 def test_status_lists_suspended_models(env: Env) -> None:
     env.rig.vendor.mode = "timeout"
     env.call(text_req())
@@ -135,6 +136,7 @@ def test_every_operation_but_status_and_dryrun_answers_disabled_and_changes_noth
     assert state_snapshot(env.rig) == before
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_call_while_disabled_is_refused_before_anything_is_checked(env: Env) -> None:
     payload, signature = env.rig.approved(text_req())
     env.enabled = False
@@ -196,6 +198,7 @@ def test_begin_for_an_image_model_works(env: Env) -> None:
     assert res.code == "ok" and res.json["thinking_level"] == "minimal"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_whole_call_through_the_socket_from_begin_to_receipt(env: Env) -> None:
     req = text_req()
     begin = env.ask(
@@ -231,6 +234,7 @@ def test_a_whole_call_through_the_socket_from_begin_to_receipt(env: Env) -> None
     assert env.ask("check", nonce=begin["nonce"]).json["state"] == "used"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_call_sends_the_json_then_the_image_frame(env: Env) -> None:
     env.rig.vendor.image = jpeg()
     env.rig.vendor.mime = "image/jpeg"
@@ -243,11 +247,13 @@ def test_an_image_call_sends_the_json_then_the_image_frame(env: Env) -> None:
     assert protocol.attachment_count(protocol.parse_reply(res.frames[0])) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_reply_is_the_json_frame_and_the_attachments_and_nothing_else(env: Env) -> None:
     res = env.call(image_req())
     assert res.raw == b"".join(protocol.HEADER.pack(len(f)) + f for f in res.frames)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refusals_after_verification_come_back_as_their_codes_with_no_vendor_call(env: Env) -> None:
     req = text_req()
     payload, signature = env.rig.approved(req)
@@ -270,6 +276,7 @@ def test_refusals_after_verification_come_back_as_their_codes_with_no_vendor_cal
     ("mode", "code", "exit_status"),
     [("timeout", "outcome_unknown", 4), ("reset", "outcome_unknown", 4), ("status", "vendor_refused", 2)],
 )
+@pytest.mark.needs_ssh_keygen
 def test_the_codes_a_finished_call_returns_carry_the_receipt(env: Env, mode: str, code: str, exit_status: int) -> None:
     env.rig.vendor.mode = mode
     env.rig.vendor.status = 400
@@ -279,6 +286,7 @@ def test_the_codes_a_finished_call_returns_carry_the_receipt(env: Env, mode: str
     protocol.parse_reply(res.frames[0])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_vendor_429_is_final_and_carries_retry_after(env: Env) -> None:
     env.rig.vendor.mode = "status"
     env.rig.vendor.status = 429
@@ -290,6 +298,7 @@ def test_a_vendor_429_is_final_and_carries_retry_after(env: Env) -> None:
     assert "retry_after" not in env.call(text_req()).json
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_ambiguous_call_is_recorded_at_the_reservation_and_reported(env: Env) -> None:
     env.rig.vendor.mode = "timeout"
     res = env.call(text_req())
@@ -319,6 +328,7 @@ def dry(env: Env, namespace: str = geminisign.DRYRUN_NAMESPACE, text: str = '{"d
     return {"payload": text, "signature": env.rig.sign(text, namespace)}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dryrun_verifies_a_throwaway_signature_and_changes_nothing(env: Env) -> None:
     before = state_snapshot(env.rig)
     res = env.ask("dryrun", approval=dry(env))
@@ -329,11 +339,13 @@ def test_dryrun_verifies_a_throwaway_signature_and_changes_nothing(env: Env) -> 
     assert state_snapshot(env.rig) == before
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dryrun_works_while_disabled_and_says_so(env: Env) -> None:
     env.enabled = False
     assert env.ask("dryrun", approval=dry(env)).json["enabled"] is False
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dryrun_refuses_a_signature_for_another_namespace(env: Env) -> None:
     assert env.ask("dryrun", approval=dry(env, geminisign.NAMESPACE)).code == "bad_approval"
     text = env.rig.text(text_req(), env.rig.offer(text_req()))
@@ -341,6 +353,7 @@ def test_dryrun_refuses_a_signature_for_another_namespace(env: Env) -> None:
     assert env.ask("dryrun", approval=real).code == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dryrun_refuses_a_revoked_key(env: Env) -> None:
     approval = dry(env)
     (enrolled,) = geminisign.load_roster(env.rig.trust).keys
@@ -476,6 +489,7 @@ def test_a_reader_that_takes_one_byte_at_a_time_is_dropped_at_the_whole_frame_de
     assert 0 < len(conn.sent) < 5 + 2 and conn.closed  # a handful of bytes, then the frame deadline
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_attachment_is_written_in_pieces_each_under_the_progress_deadline(env: Env) -> None:
     env.rig.vendor.image = png()
     req = image_req()
@@ -488,6 +502,7 @@ def test_an_attachment_is_written_in_pieces_each_under_the_progress_deadline(env
     assert 10.0 in conn.timeouts  # an attachment write may take 10 seconds to make progress; the JSON frame 5
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_attachment_that_stalls_is_dropped_and_the_call_is_already_settled(env: Env) -> None:
     req = image_req()
     payload, signature = env.rig.approved(req)
@@ -509,6 +524,7 @@ def test_an_attachment_that_stalls_is_dropped_and_the_call_is_already_settled(en
 # -- the paid-call slot --------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_second_call_while_one_is_in_flight_is_busy_not_queued(env: Env) -> None:
     second: list[Any] = []
 
@@ -521,6 +537,7 @@ def test_a_second_call_while_one_is_in_flight_is_busy_not_queued(env: Env) -> No
     assert len(env.rig.vendor.requests) == 1 and len(env.rig.ledger.view().calls) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_two_calls_run_together_when_the_config_allows_two(rig: Rig) -> None:
     env = Env(rig, slots=2)
     second: list[Any] = []
@@ -536,6 +553,7 @@ def test_two_calls_run_together_when_the_config_allows_two(rig: Rig) -> None:
     assert first.code == "ok" and second[0].code == "ok" and len(rig.vendor.requests) == 2
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_slot_is_free_before_the_reply_is_written(env: Env) -> None:
     req = text_req()
     payload, signature = env.rig.approved(req)
@@ -548,6 +566,7 @@ def test_the_slot_is_free_before_the_reply_is_written(env: Env) -> None:
     assert json.loads(split_frames(bytes(conn.sent))[0])["ok"] is True
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_slot_is_released_after_a_refusal_and_after_a_crash(rig: Rig) -> None:
     env = Env(rig)
     payload, signature = rig.approved(text_req())
@@ -571,6 +590,7 @@ def raise_from_thread(env: Env, rig: Rig) -> None:
     env.server.handle_connection(conn, CRED)  # type: ignore[arg-type]  # a scripted stand-in for a socket
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_call_killed_after_the_spend_ends_ambiguous_at_the_next_start(rig: Rig) -> None:
     env = Env(rig)
     rig.pipeline.faults = CrashAt("after_build")
@@ -583,6 +603,7 @@ def test_a_call_killed_after_the_spend_ends_ambiguous_at_the_next_start(rig: Rig
     assert rig.ledger.view().suspended
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_call_budget_per_minute_and_per_day_comes_from_the_ledger(rig: Rig) -> None:
     env = Env(rig, max_calls_per_minute=1, max_calls_per_day=2)
     assert env.call(text_req()).code == "ok"
@@ -639,6 +660,7 @@ def test_the_begin_limit_alone_is_six_a_minute(rig: Rig) -> None:
     assert env.ask("begin", **fields).code == "ok"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_call_attempts_are_limited_even_when_they_fail(rig: Rig) -> None:
     env = Env(rig, call_per_minute=2)
     req = text_req()
@@ -647,6 +669,7 @@ def test_call_attempts_are_limited_even_when_they_fail(rig: Rig) -> None:
     assert [env.ask("call", **bad).code for _ in range(3)] == ["bad_approval", "bad_approval", "busy"]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_status_and_check_and_dryrun_are_limited_too(rig: Rig) -> None:
     env = Env(rig, other_per_minute=2)
     assert [env.ask("status").code for _ in range(3)] == ["ok", "ok", "busy"]
@@ -730,6 +753,7 @@ def test_a_peer_whose_credentials_cannot_be_read_is_closed_without_a_reply(tmp_p
     listener.close()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_wrong_uid_gets_no_work_done_even_with_a_valid_call(tmp_path: Path, env: Env) -> None:
     payload, signature = env.rig.approved(text_req())
     env.server.peer_cred = lambda sock: PeerCred(1, UID + 1, 0)
@@ -848,6 +872,7 @@ def test_many_clients_at_once_each_get_a_reply_or_a_clean_close(tmp_path: Path, 
 # -- replies never exceed the frame --------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_answer_too_big_for_the_reply_frame_is_reported_internal_with_the_receipt(rig: Rig) -> None:
     env = Env(rig)
     rig.vendor.text = "é" * 60_000  # 120,000 bytes of UTF-8, 360,000 once escaped
@@ -860,6 +885,7 @@ def test_an_answer_too_big_for_the_reply_frame_is_reported_internal_with_the_rec
     assert ok.code == "ok" and len(ok.json["text"]) == 100_000 and len(ok.frames[0]) <= protocol.MAX_REPLY_FRAME
 
 
+@pytest.mark.needs_ssh_keygen
 def test_no_reply_frame_ever_exceeds_the_limit(env: Env) -> None:
     replies = [
         env.exchange(raw=b"\xff\xff\xff\xff"),
@@ -876,6 +902,7 @@ def test_no_reply_frame_ever_exceeds_the_limit(env: Env) -> None:
 # -- a connection reset mid-call -----------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_client_that_leaves_during_the_vendor_call_still_has_the_call_recorded(env: Env) -> None:
     req = text_req()
     payload, signature = env.rig.approved(req)
@@ -890,6 +917,7 @@ def test_a_client_that_leaves_during_the_vendor_call_still_has_the_call_recorded
     assert rec.state is CallState.SETTLED and env.server.calls_in_flight == 0 and len(env.rig.vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_vendor_connection_reset_mid_call_is_recorded_ambiguous_and_reported(env: Env) -> None:
     env.rig.vendor.mode = "reset"
     res = env.call(text_req())
@@ -898,6 +926,7 @@ def test_a_vendor_connection_reset_mid_call_is_recorded_ambiguous_and_reported(e
     assert env.rig.ledger.view().suspended == {text_req().model: (rec.call_id,)}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_ledger_that_cannot_record_the_answer_is_reported_internal_and_keeps_the_reservation(env: Env) -> None:
     def refuse(*args: Any, **kwargs: Any) -> None:
         raise OSError("SENTINEL disk gone")
@@ -922,6 +951,7 @@ def test_stop_before_serve_returns_at_once_with_nothing_abandoned(env: Env, tmp_
     listener.close()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_stop_mid_call_lets_the_call_finish_and_answer(tmp_path: Path, env: Env) -> None:
     env.rig.vendor.on_send = lambda _: env.server.stop()
     listener, thread, result = unix_server(tmp_path, env)
@@ -953,6 +983,7 @@ def test_a_stopped_server_accepts_no_new_connection(tmp_path: Path, env: Env) ->
     listener.close()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_call_still_open_when_the_grace_runs_out_ends_ambiguous_never_free(tmp_path: Path, rig: Rig) -> None:
     env = Env(rig, grace_seconds=0.0)
     release = threading.Event()
@@ -989,6 +1020,7 @@ def test_a_call_still_open_when_the_grace_runs_out_ends_ambiguous_never_free(tmp
     assert [r["type"] for r in rows(rig)].count("call_end") == 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_real_sigterm_during_a_call_stops_the_server_after_the_call_settles(tmp_path: Path, env: Env) -> None:
     if threading.current_thread() is not threading.main_thread():
         pytest.skip("a signal handler can only be installed from the main thread (this runner worker is not one)")
@@ -1028,6 +1060,7 @@ def test_signal_handlers_are_put_back(env: Env) -> None:
 # -- the log -------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_no_failure_path_logs_client_text_or_secrets(env: Env, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     sentinel = "SENTINELPROMPTTEXT"
@@ -1117,6 +1150,7 @@ def force_overlap(env: Env, n: int) -> None:
 
 
 @pytest.mark.parametrize("budget", ["max_calls_per_minute", "max_calls_per_day"])
+@pytest.mark.needs_ssh_keygen
 def test_concurrent_clients_never_pass_the_call_budget(rig: Rig, budget: str) -> None:
     env = Env(rig, slots=2, call_per_minute=100, max_calls_per_minute=1, max_calls_per_day=1)
     force_overlap(env, 3)
@@ -1127,6 +1161,7 @@ def test_concurrent_clients_never_pass_the_call_budget(rig: Rig, budget: str) ->
     assert env.server.calls_in_flight == 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_concurrent_clients_with_a_call_still_in_flight_stay_inside_the_budget(rig: Rig) -> None:
     env = Env(rig, slots=2, call_per_minute=100, max_calls_per_minute=1)
     release = threading.Event()
@@ -1151,6 +1186,7 @@ def test_concurrent_clients_with_a_call_still_in_flight_stay_inside_the_budget(r
     assert len(rig.vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_call_that_fails_before_the_reservation_gives_its_place_back(rig: Rig) -> None:
     env = Env(rig, slots=2, max_calls_per_minute=1)
 
@@ -1164,6 +1200,7 @@ def test_a_call_that_fails_before_the_reservation_gives_its_place_back(rig: Rig)
     assert env.call(text_req(job="job-two")).code == "ok"  # the failed one was not counted against the budget
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_client_that_leaves_after_the_count_does_not_hold_a_place(rig: Rig) -> None:
     env = Env(rig, slots=2, max_calls_per_minute=1)
     req = text_req()
@@ -1180,6 +1217,7 @@ def test_a_client_that_leaves_after_the_count_does_not_hold_a_place(rig: Rig) ->
 
 
 @pytest.mark.parametrize("budget", ["max_calls_per_minute", "max_calls_per_day"])
+@pytest.mark.needs_ssh_keygen
 def test_a_call_not_yet_reserved_still_counts_against_the_budget(rig: Rig, budget: str) -> None:
     env = Env(rig, slots=2, call_per_minute=100, **{budget: 1})
     entered = threading.Event()
@@ -1207,11 +1245,13 @@ def test_a_call_not_yet_reserved_still_counts_against_the_budget(rig: Rig, budge
     assert box[0].code == "ok" and len(rig.vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dryrun_with_a_key_that_is_not_a_touched_hardware_key_is_refused(env: Env) -> None:
     env.rig.pipeline.verifier = geminisign.verify  # the real check: this test key is a software key
     assert env.ask("dryrun", approval=dry(env)).code == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_switch_turning_off_during_verification_stops_the_spend(env: Env) -> None:
     def flip(point: str) -> None:
         if point == "after_verify":
@@ -1226,6 +1266,7 @@ def test_the_switch_turning_off_during_verification_stops_the_spend(env: Env) ->
     assert env.server.calls_in_flight == 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_switch_is_looked_at_again_under_the_ledger_lock(env: Env) -> None:
     seen: list[bool] = []
 
@@ -1238,6 +1279,7 @@ def test_the_switch_is_looked_at_again_under_the_ledger_lock(env: Env) -> None:
     assert len(seen) == 2  # once at the door, once just before the spend
 
 
+@pytest.mark.needs_ssh_keygen
 def test_after_a_stop_no_admitted_connection_can_begin_or_spend(env: Env) -> None:
     req = text_req()
     payload, signature = env.rig.approved(req)
@@ -1250,6 +1292,7 @@ def test_after_a_stop_no_admitted_connection_can_begin_or_spend(env: Env) -> Non
     assert env.ask("status").code == "ok" and env.ask("check", nonce="0123456789abcdef").code == "ok"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_stop_during_verification_stops_the_spend(env: Env) -> None:
     env.rig.pipeline.faults = lambda point: env.server.stop() if point == "after_verify" else None
     req = text_req()
