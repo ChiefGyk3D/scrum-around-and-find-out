@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
+  accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
+  The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
+  live API. Tests: `tests/test_cards.py`.
 - Reader and actor separation (#660, epic #657): every untrusted-model path now records whether model output is data,
   passes through a named deterministic decision function, or needs human authorization. Registry tests reject an
   effect path marked display-only and prove hostile prose cannot alter either code decision after validation. The
