@@ -244,6 +244,35 @@ def test_an_endless_stream_is_cut_off_quickly_and_the_process_is_gone(fake: Fake
         pytest.fail("the scanner process is still alive")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"verdict": "fail", "verdict": "pass"}',
+        '{"verdict": "pass", "verdict": "fail"}',
+        f'{{"commit": "{COMMIT}", "commit": "{"c" * 40}"}}',
+        '{"counts": {"low": 1, "low": 0}}',
+        '{"findings": [{"id": "A", "id": "B"}]}',
+    ],
+)
+def test_a_repeated_json_key_at_any_depth_is_refused_with_its_own_reason(fake: Fake, text: str) -> None:
+    good = json.dumps(doc())
+    merged = text if text.startswith('{"verdict"') else good[:-1] + ", " + text[1:]
+    fake.say(merged + "\n", 0)
+    refused(pc.R_DUPLICATE_KEY, fake)
+
+
+def test_a_repeated_key_only_inside_a_nested_object_is_refused(fake: Fake) -> None:
+    fake.say(json.dumps(doc()).replace('"low": 1', '"low": 1, "low": 0') + "\n", 0)
+    refused(pc.R_DUPLICATE_KEY, fake)
+
+
+def test_an_envelope_file_with_a_repeated_key_is_refused(fake: Fake) -> None:
+    text = run(fake).to_json()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.envelope_from_json(text.replace('"verdict": "pass"', '"verdict": "fail", "verdict": "pass"'))
+    assert err.value.reason == pc.R_DUPLICATE_KEY
+
+
 def test_a_huge_output_is_refused(fake: Fake) -> None:
     fake.say("x" * (pc.MAX_OUTPUT_BYTES + 10), 0)
     refused(pc.R_OVERSIZE, fake)

@@ -27,6 +27,10 @@ field is a reserved hook that must stay None in schema 1 (an envelope with a sig
 mistakes an unchecked value for a checked one). TODO(ChiefGyk3D/scrum-around-and-find-out#736): a detached signature,
 tracked as a follow-up issue; no cryptography is invented here.
 
+JSON from the scanner and from an envelope file is parsed with the repo's strict loader (`safo.bounded.loads`: size
+and depth caps, NaN refused, a repeated key at any depth refused with reason `duplicate-json-key`), so no other reader
+can see a different `verdict` or `commit` than this one.
+
 Known limit (upstream, bouncer 1.1.0): the `--json` output of `bouncer scan` carries the commit but NOT the tree, the
 scanner version or a schema field. The tree and the version are required here, so until upstream adds them (the
 scanner's own report already holds the tree) a stock 1.1.0 result is refused with reason `missing-tree`. The scanner
@@ -54,6 +58,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from safo import bounded
 from safo.errors import ConfigError, SafoError
 
 SCHEMA_VERSION = 1
@@ -77,6 +82,7 @@ R_START = "scanner-not-startable"
 R_NOT_JSON = "not-json"
 R_OVERSIZE = "output-too-large"
 R_SCHEMA = "unknown-schema"
+R_DUPLICATE_KEY = "duplicate-json-key"
 R_MISMATCH = "verdict-exit-mismatch"
 R_COMMIT = "missing-commit"
 R_TREE = "missing-tree"
@@ -426,7 +432,9 @@ def _parse_document(out: bytes) -> dict[str, Any]:
     if not lines:
         raise PrecheckRefusal(R_NOT_JSON)
     try:
-        document = json.loads(lines[-1])
+        document = bounded.loads(lines[-1], MAX_OUTPUT_BYTES)
+    except bounded.DuplicateKeyError:
+        raise PrecheckRefusal(R_DUPLICATE_KEY) from None
     except ValueError:
         raise PrecheckRefusal(R_NOT_JSON) from None
     if not isinstance(document, dict):
@@ -587,7 +595,9 @@ def envelope_from_json(text: str) -> Envelope:
     if not isinstance(text, str) or len(text) > MAX_OUTPUT_BYTES:
         raise PrecheckRefusal(R_ENVELOPE)
     try:
-        raw = json.loads(text)
+        raw = bounded.loads(text, MAX_OUTPUT_BYTES)
+    except bounded.DuplicateKeyError:
+        raise PrecheckRefusal(R_DUPLICATE_KEY) from None
     except ValueError:
         raise PrecheckRefusal(R_ENVELOPE) from None
     if not isinstance(raw, dict) or set(raw) != _ENVELOPE_KEYS:
