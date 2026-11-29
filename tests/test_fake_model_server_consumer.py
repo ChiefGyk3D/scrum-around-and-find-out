@@ -10,7 +10,7 @@ import pytest
 
 from safo.agentsfile import Endpoint
 from safo.errors import ApiError
-from safo.ollama import EndpointUnreachableError, Generation, generate
+from safo.ollama import EndpointUnreachableError, Generation, generate, probe
 from support.fake_model_server import (
     BusyReply,
     ConnectionReset,
@@ -37,6 +37,16 @@ def consume(server: FakeModelServer, *, timeout: float = 2) -> Generation:
 
 def fixture(case: int) -> str:
     return next(FIXTURES.glob(f"{case:02}-*.txt")).read_text(encoding="utf-8")
+
+
+def test_probe_reads_the_loaded_context_from_api_ps() -> None:
+    replies = [
+        ModelReply("", models=("test-model",)),
+        ModelReply("", models=("test-model",), contexts=(("test-model", 3072),)),
+    ]
+    with FakeModelServer(replies) as server:
+        result = probe(endpoint(server.url))
+    assert result.context_for("test-model") == 3072
 
 
 def test_native_ollama_client_receives_a_scripted_hostile_reply() -> None:
