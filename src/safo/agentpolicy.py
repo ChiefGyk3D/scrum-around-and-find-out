@@ -80,6 +80,10 @@ CODEX_CLASS_ROLE: Mapping[str, str] = {
     "copy": "reader",
     "review": "reviewer",
     "security": "reviewer",
+    # Reports about security work are security work (#721): same read-only role as the review itself.
+    "security-report": "reviewer",
+    "security-handoff": "reviewer",
+    "security-remediation": "reviewer",
     "implementer": "implementer",
 }
 CODEX_SANDBOX: Mapping[str, str] = {"read-only": "read-only", "workspace-write": "workspace-write"}
