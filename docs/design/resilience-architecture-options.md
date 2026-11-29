@@ -173,9 +173,9 @@ Whether D4 is worth its latency stays a measured decision, not a design one.
 
 SHIT is public. Port decisions already recorded in the pull requests: D2 is SHIT #99, D3 is SHIT #100, guard capture is
 SHIT #96 (VERIFIED: PR bodies). The pipeline port (Option A, after the owner's choice) is not a SAFO-only change, so it
-needs its own portable-edition issue as `CLAUDE.md` requires. That issue is not yet filed; the lead files it in SHIT
-(configurable, no private detail) before the first pipeline task starts, and the link is added here. Until then the
-port is tracked by this document only.
+needs its own portable-edition issue as `CLAUDE.md` requires. That issue is filed in SHIT (configurable, no private
+detail) and is linked at the end of this section. Until the first pipeline task starts, the port is tracked by that
+issue and this document.
 
 | Option | Port shape | Configurable settings | What would be hard-coded wrongly |
 |---|---|---|---|
@@ -187,6 +187,8 @@ Operators with one provider use the same module with one adapter configured. Wit
 chosen by the task-class routing the operator already sets. A mixed or tool-less worker setup (SHIT's stated goal) needs
 only the local adapter. The port must not assume a Claude or OpenAI plan, a quota meter or a second provider (checked
 against the hard design rule above).
+
+The portable-edition issue for the pipeline port is filed as [#120](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/120).
 
 ## Decision
 
