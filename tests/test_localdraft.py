@@ -8,6 +8,7 @@ import io
 import json
 import re
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -725,63 +726,73 @@ _F4_FAMILIES = (
     ("a:", ""),
     ("<!--", ""),
 )
-_F4_LIMIT = 3.5  # linear is about 2, quadratic about 4
-_F4_BASE = {"a.": 700, "http://": 200, "\n": 400, "a:": 700, "<!--": 350}
+_F4_LIMIT = 2.6  # exact line counts: linear is about 2.0, quadratic about 4.0
+_F4_BASE = {"a.": 300, "http://": 100, "\n": 200, "a:": 300, "<!--": 150}
 
 
-def _f4_cpu(text: str, reps: int = 3) -> float:
-    """Smallest CPU time of 3 runs, GC off: process_time ignores machine load, min and no GC cut jitter."""
-    import gc
-    import time
+def _f4_work(text: str, extra: Any = ()) -> int:
+    """Exact count of Python line events executed in the repo's own modules (localdraft, draftscan), plus any
+    code object in `extra`, while the checks scan `text`. Deterministic: no clock, so a loaded runner cannot
+    change it. The tracer is always removed (even on failure) and is per thread, so nothing is left behind
+    for another test or xdist worker."""
+    files = {m.__file__ for m in (localdraft, sys.modules.get("safo.draftscan")) if m is not None}
+    codes = set(extra)
+    count = 0
 
-    best = float("inf")
-    was_enabled = gc.isenabled()
-    gc.disable()
+    def local(frame: Any, event: str, arg: Any) -> Any:
+        nonlocal count
+        if event == "line":
+            count += 1
+        return local
+
+    def tracer(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code in codes or frame.f_code.co_filename in files:
+            return local
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(tracer)
     try:
-        for _ in range(reps):
-            start = time.process_time()
-            localdraft.check_text("comment", text)
-            localdraft.check_draft("issue", text[:300], text)
-            best = min(best, time.process_time() - start)
+        localdraft.check_text("comment", text)
+        localdraft.check_draft("issue", text[:300], text)
     finally:
-        if was_enabled:
-            gc.enable()
-    return best
+        sys.settrace(previous)
+    return count
 
 
-def _f4_ratios(build: Any, base: int, floor: float = 0.01, reps: int = 3) -> list[float]:
-    """CPU-time ratios t(2n)/t(n) and t(4n)/t(2n); a step is skipped when its base is under the noise floor."""
-    times: list[float] = []
-    for k in (1, 2, 4):
+def _f4_ratio(build: Any, base: int, extra: Any = ()) -> float:
+    """Line events at size 2n over size n; the hang guard bounds each measurement, not the whole test."""
+    work: list[int] = []
+    for k in (1, 2):
         text = build(base * k)
-        # hang guard per measurement (CPU of one size), not for the whole test
-        _within_deadline(20, lambda t=text: times.append(_f4_cpu(t, reps)))
-    return [times[i + 1] / times[i] for i in range(2) if times[i] >= floor]
+        _within_deadline(20, lambda t=text: work.append(_f4_work(t, extra)))
+    return work[1] / work[0]
 
 
 def test_f4_checks_are_linear() -> None:
-    # Speed-independent: linear code doubles its time when the input doubles (ratio about 2), quadratic
-    # code quadruples it (about 4). A generous absolute cap only stops a hang.
-    checked = 0
+    # Linear code doubles its line count when the input doubles (ratio about 2), quadratic code
+    # quadruples it (about 4). Counts are exact, so the result does not depend on runner speed.
     for unit, suffix in _F4_FAMILIES:
-        ratios = _f4_ratios(lambda n, u=unit, x=suffix: u * (n - 1 if x else n) + x, _F4_BASE[unit])
-        checked += len(ratios)
-        assert all(r < _F4_LIMIT for r in ratios), (unit, suffix, ratios)
-    assert checked, "every step fell under the noise floor: the guard measured nothing"
+        ratio = _f4_ratio(lambda n, u=unit, x=suffix: u * (n - 1 if x else n) + x, _F4_BASE[unit])
+        assert ratio < _F4_LIMIT, (unit, suffix, ratio)
+
+
+def _f4_quadratic_cost(text: str) -> None:
+    for _ in range(len(text) * len(text) * 4):
+        pass
 
 
 def test_f4_ratio_guard_bites(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Negative case: make check_text quadratic and the same measuring code must report a ratio over the limit.
+    # Negative case: a quadratic cost inside check_text must push the same measurement over the limit.
     real = localdraft.check_text
 
     def quadratic(kind: str, text: str, *a: Any, **k: Any) -> Any:
-        sum(range(64 * len(text) * len(text)))
+        _f4_quadratic_cost(text)
         return real(kind, text, *a, **k)
 
     monkeypatch.setattr(localdraft, "check_text", quadratic)
-    ratios = _f4_ratios(lambda n: "a." * n, 80, floor=0.002, reps=2)
-    # quadratic measures about 4.1: its mean must clear the limit and each step must sit well above linear (about 2)
-    assert len(ratios) == 2 and sum(ratios) / 2 > _F4_LIMIT and min(ratios) > 2.7, ratios
+    ratio = _f4_ratio(lambda n: "a." * n, 150, extra=(_f4_quadratic_cost.__code__,))
+    assert ratio > 3.2, ratio
 
 
 def test_f4_deadline_helper_bites() -> None:
