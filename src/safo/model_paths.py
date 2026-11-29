@@ -175,29 +175,34 @@ MODEL_PATHS = (
                 "implementer",
                 ("Codex tools", "workspace write", "Codex authentication state"),
                 "model service network; sandbox network is configured off for tools",
-                "owner-only bounded prompt, secret scan, allow-list environment, fixed sandbox and timeout",
-                "the class intentionally has tools, write access, and readable authentication state",
+                "owner-only bounded prompt, secret scan, allow-list environment, policy-checked sandbox and timeout",
+                "tools and write access by design; sandbox mode and offline sandbox network are policy-enforced "
+                "(docs/agent-sandbox-policy.md), but authentication state is readable, the data block is not "
+                "enforced, and the lead-only external write is doctrine",
             ),
             (
                 "review",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, allow-list environment, fixed read-only sandbox and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
             (
                 "copy",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, bwrap read confinement, fixed read-only sandbox and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
             (
                 "security",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, bwrap read confinement, fixed cyber tier and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
         )
     ),
