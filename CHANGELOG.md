@@ -6,13 +6,25 @@
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
   live API. Tests: `tests/test_cards.py`.
+
+- Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
+  lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
+  fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
+  closed: the output is withheld, nothing is filed (exit 1), and the event is logged. New `untrusted-events.jsonl`
+  records block, canary-hit and validator-reject events as path id, reason code and counts only, never prompt or
+  output text. Not yet covered: the other model paths in `docs/untrusted-model-paths.md` (S4 to S6 stay OPEN).
+  Docs: `docs/untrusted-data-canaries.md`. Tests: `tests/test_canary.py`, `tests/test_localdraft.py`.
+
+- `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
+  executable link schemes, shell-shaped text (no override flag; path-qualified and wrapped shell pipes included), bare `www.` links, malformed link destinations, option-shaped text, control and bidi characters,
+  and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.
+
 - `safo ready` and idle policy (#674): one deterministic ready-work source, event-driven warn-by-default enforcement,
   owner-message protection, debounce, gap and hourly block caps, and counts-only degraded handling. Review round: the
   hook message carries no card text; state directories are created owner-only and never chmodded, symlinked or foreign
   ones are refused; state updates are locked and atomic; a malformed latest transcript row or a cut window fails closed;
   `safo ready` validates ids, treats any assigned agent as running, bounds its file read and sanitizes its output; the
   legacy `SAFO_IDLE_QUEUE` path is documented as deliberate.
-
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
