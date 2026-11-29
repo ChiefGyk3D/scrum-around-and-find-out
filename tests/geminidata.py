@@ -10,7 +10,6 @@ import base64
 import datetime as dt
 import hashlib
 import json
-import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -20,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+import sshkeys
 
 FAKE_KEY = "FAKE-KEY-for-tests-0123456789"
 NOW = dt.datetime(2026, 10, 29, 20, 0, tzinfo=dt.UTC)  # 13:00 on 2026-10-29 in Pacific time
@@ -231,11 +232,10 @@ NAMESPACE = "safo-gemini-approval"
 
 
 def make_key(path: Path) -> Path:
-    """A passphrase-less software ed25519 key. The hardware path is the same code with an sk key."""
-    subprocess.run(  # noqa: S603 - the system ssh-keygen with arguments built here, no shell
-        [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path)], check=True
-    )
-    return path
+    """A passphrase-less software ed25519 key in the OpenSSH file format, made in process (no ssh-keygen needed to
+    set a test up). The hardware path is the same code with an sk key. A test that signs or verifies with the key
+    through the binary carries the `needs_ssh_keygen` marker."""
+    return sshkeys.write_ed25519(path)
 
 
 def pub_parts(pub: Path) -> tuple[str, str]:

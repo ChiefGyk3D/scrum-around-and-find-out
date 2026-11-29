@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
+  (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
+  and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
+  OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
+  Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
+
 - Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
   lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
   behavior, synthetic tests, and the configurable SHIT #112 port.

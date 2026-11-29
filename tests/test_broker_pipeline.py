@@ -65,6 +65,7 @@ def assert_ambiguous(rig: Rig, result: CallResult, reason: str) -> None:
 # -- the good path -------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_good_text_call_is_verified_spent_first_sent_once_and_settled(rig: Rig) -> None:
     req = text_req()
     seen: dict[str, Any] = {}
@@ -87,6 +88,7 @@ def test_a_good_text_call_is_verified_spent_first_sent_once_and_settled(rig: Rig
     assert result.receipt.month_spent_micro == cost and result.receipt.tokens_in and not result.receipt.estimated
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_request_that_leaves_is_the_fixed_template_with_the_approved_prompt_and_limit(rig: Rig) -> None:
     req = text_req(prompt='quote " and \\ and \n newline and café')
     rig.run(req)
@@ -98,6 +100,7 @@ def test_the_request_that_leaves_is_the_fixed_template_with_the_approved_prompt_
     assert sent.timeout_seconds == 180.0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_receipt_holds_no_prompt_no_quote_and_no_key(rig: Rig) -> None:
     req = text_req(prompt="SENTINEL-PROMPT go")
     result = rig.run(req)
@@ -105,6 +108,7 @@ def test_the_receipt_holds_no_prompt_no_quote_and_no_key(rig: Rig) -> None:
     assert "SENTINEL" not in shown and "go ahead" not in shown and result.receipt.prompt_sha256 in shown
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_replayed_approval_is_refused_and_never_reaches_the_vendor(rig: Rig) -> None:
     req = text_req()
     payload, signature = rig.approved(req)
@@ -115,6 +119,7 @@ def test_a_replayed_approval_is_refused_and_never_reaches_the_vendor(rig: Rig) -
     assert row_types(rig).count("call_start") == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_approval_for_other_bytes_is_refused_before_anything_is_spent(rig: Rig) -> None:
     req = text_req()
     payload, signature = rig.approved(req)
@@ -129,6 +134,7 @@ def test_an_approval_for_other_bytes_is_refused_before_anything_is_spent(rig: Ri
     assert rig.ledger.view().calls == {} and rig.vendor.requests == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_nonce_the_broker_did_not_issue_is_refused_before_anything_is_spent(rig: Rig) -> None:
     req = text_req()
     offer = rig.offer(req)
@@ -139,11 +145,13 @@ def test_a_nonce_the_broker_did_not_issue_is_refused_before_anything_is_spent(ri
     assert err.value.code == "bad_approval" and rig.ledger.view().calls == {}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_issued_nonce_is_consumed_by_the_spend(rig: Rig) -> None:
     rig.run(text_req())
     assert os.listdir(rig.ledger.dir / "issued") == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_key_revoked_after_verification_and_before_the_spend_is_caught(rig: Rig, key: Path) -> None:
     pub = key.with_suffix(".pub").read_text().split()
 
@@ -157,6 +165,7 @@ def test_a_key_revoked_after_verification_and_before_the_spend_is_caught(rig: Ri
     assert rig.ledger.view().calls == {} and rig.vendor.requests == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_issued_nonce_that_expires_between_the_checks_is_caught_under_the_lock(rig: Rig) -> None:
     req = text_req()
     offer = rig.offer(req)
@@ -178,6 +187,7 @@ def test_an_issued_nonce_that_expires_between_the_checks_is_caught_under_the_loc
 # -- failures that leave nothing billed ----------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failure_after_the_spend_and_before_the_send_ends_as_not_sent_and_frees_the_money(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -193,6 +203,7 @@ def test_a_failure_after_the_spend_and_before_the_send_ends_as_not_sent_and_free
     assert row_types(rig)[-1] == "call_end" and "call_sent" not in row_types(rig)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_request_body_that_is_not_the_approved_prompt_is_never_sent(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -206,6 +217,7 @@ def test_a_request_body_that_is_not_the_approved_prompt_is_never_sent(
     assert rig.vendor.requests == [] and only_call(rig).actual_micro == 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failure_while_writing_call_sent_makes_the_call_ambiguous(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     def broken(*_: Any, **__: Any) -> None:
         raise OSError("disk")
@@ -225,6 +237,7 @@ def test_a_failure_while_writing_call_sent_makes_the_call_ambiguous(rig: Rig, mo
     ("header", "want"),
     [("30", 30), ("0.5", 1), ("nan", None), ("inf", None), ("-5", None), ("99999999", None), ("x", None)],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_429_is_final_costs_nothing_keeps_the_nonce_spent_and_does_not_suspend(
     rig: Rig, header: str, want: int | None
 ) -> None:
@@ -238,12 +251,14 @@ def test_a_429_is_final_costs_nothing_keeps_the_nonce_spent_and_does_not_suspend
     assert len(rig.vendor.requests) == 1 and result.receipt.released_micro == rec.reserved_micro
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_429_without_a_retry_after_header_gives_none(rig: Rig) -> None:
     rig.vendor.mode, rig.vendor.status = "status", 429
     assert rig.run(text_req()).retry_after is None
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 499])
+@pytest.mark.needs_ssh_keygen
 def test_a_definite_4xx_is_vendor_refused_costs_nothing_and_does_not_suspend(rig: Rig, status: int) -> None:
     rig.vendor.mode, rig.vendor.status = "status", status
     rig.vendor.error_body = b'{"error":{"message":"SENTINEL-VENDOR-BODY"}}'
@@ -253,6 +268,7 @@ def test_a_definite_4xx_is_vendor_refused_costs_nothing_and_does_not_suspend(rig
     assert rec.state is CallState.SETTLED and rec.actual_micro == 0 and rig.ledger.view().suspended == {}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_spent_approval_stays_spent_after_a_429_or_a_refusal(rig: Rig) -> None:
     req = text_req()
     payload, signature = rig.approved(req)
@@ -267,33 +283,39 @@ def test_a_spent_approval_stays_spent_after_a_429_or_a_refusal(rig: Rig) -> None
 # -- ambiguous outcomes --------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_timeout_is_ambiguous(rig: Rig) -> None:
     rig.vendor.mode = "timeout"
     assert_ambiguous(rig, rig.run(text_req()), "timeout")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reset_connection_is_ambiguous(rig: Rig) -> None:
     rig.vendor.mode = "reset"
     assert_ambiguous(rig, rig.run(text_req()), "connection")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_slow_answer_that_arrives_after_the_deadline_is_ambiguous_and_its_content_is_dropped(rig: Rig) -> None:
     rig.vendor.mode = "slow"
     assert_ambiguous(rig, rig.run(text_req()), "timeout")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_answer_exactly_at_the_deadline_still_counts(rig: Rig) -> None:
     rig.vendor.on_send = lambda request: rig.clock.advance(request.timeout_seconds)
     assert rig.run(text_req()).code == "ok"
 
 
 @pytest.mark.parametrize("status", [100, 201, 204, 206, 301, 302, 307, 308, 408, 500, 502, 503, 504, 599, 600, 700])
+@pytest.mark.needs_ssh_keygen
 def test_a_status_that_does_not_tell_what_was_billed_is_ambiguous(rig: Rig, status: int) -> None:
     rig.vendor.mode, rig.vendor.status = "status", status
     assert_ambiguous(rig, rig.run(text_req()), "status")
 
 
 @pytest.mark.parametrize("mode", ["malformed", "truncated", "oversized", "wrong_model", "duplicated_part"])
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_that_cannot_be_trusted_is_ambiguous(rig: Rig, mode: str) -> None:
     rig.vendor.mode = mode
     if mode == "malformed":
@@ -305,17 +327,20 @@ def test_a_reply_that_cannot_be_trusted_is_ambiguous(rig: Rig, mode: str) -> Non
     "body",
     [b"", b"null", b'{"a":1,"a":2}', b'{"usageMetadata":NaN}', b"[" * 50_000 + b"]" * 50_000, b"\xff\xff"],
 )
+@pytest.mark.needs_ssh_keygen
 def test_hostile_json_is_ambiguous_and_never_escapes_as_an_error(rig: Rig, body: bytes) -> None:
     rig.vendor.body = body
     assert_ambiguous(rig, rig.run(text_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_content_length_that_does_not_match_the_body_is_ambiguous(rig: Rig) -> None:
     rig.vendor.headers = {"content-length": "99999"}
     assert_ambiguous(rig, rig.run(text_req()), "unreadable")
 
 
 @pytest.mark.parametrize("length", ["-1", "1e3", "٣", " 5", "0x10", ""])
+@pytest.mark.needs_ssh_keygen
 def test_a_content_length_that_is_not_a_plain_number_is_ambiguous(rig: Rig, length: str) -> None:
     rig.vendor.headers = {"Content-Length": length}
     assert_ambiguous(rig, rig.run(text_req()), "unreadable")
@@ -333,12 +358,14 @@ def test_a_content_length_that_is_not_a_plain_number_is_ambiguous(rig: Rig, leng
         {"promptTokenCount": 10**9, "candidatesTokenCount": 3},
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_usage_that_cannot_be_trusted_is_ambiguous_with_the_whole_reservation_counted(rig: Rig, usage: Any) -> None:
     rig.vendor.usage = usage
     rig.vendor.text = "twenty-four bytes of text"
     assert_ambiguous(rig, rig.run(text_req()), "usage")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_ambiguous_call_stops_the_model_until_root_resolves_and_clears_it(rig: Rig) -> None:
     rig.vendor.mode = "timeout"
     rig.run(text_req())
@@ -356,6 +383,7 @@ def test_an_ambiguous_call_stops_the_model_until_root_resolves_and_clears_it(rig
     assert len(rig.vendor.requests) == 2
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_suspension_for_one_model_does_not_stop_another(rig: Rig) -> None:
     rig.vendor.mode = "timeout"
     rig.run(text_req())
@@ -363,6 +391,7 @@ def test_a_suspension_for_one_model_does_not_stop_another(rig: Rig) -> None:
     assert rig.run(image_req()).code == "ok"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_suspended_model_refuses_a_call_even_with_an_approval_issued_before(rig: Rig) -> None:
     req = text_req()
     payload, signature = rig.approved(req)
@@ -374,6 +403,7 @@ def test_a_suspended_model_refuses_a_call_even_with_an_approval_issued_before(ri
     assert err.value.code == "model_suspended" and len(rig.vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_transport_that_raises_something_unexpected_is_ambiguous_not_a_crash(rig: Rig) -> None:
     def explode(_: Any) -> Any:
         raise ValueError("anything at all")
@@ -382,6 +412,7 @@ def test_a_transport_that_raises_something_unexpected_is_ambiguous_not_a_crash(r
     assert_ambiguous(rig, rig.run(text_req()), "connection")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_settle_that_fails_after_a_good_answer_leaves_the_call_ambiguous(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -398,6 +429,7 @@ def test_a_settle_that_fails_after_a_good_answer_leaves_the_call_ambiguous(
 # -- the output cap (decision 13) ----------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_over_the_signed_cap_is_a_breach_settled_at_the_higher_figure_and_stops_the_model(rig: Rig) -> None:
     rig.vendor.mode = "over_cap"  # 501 output tokens against a cap of 500
     result = rig.run(text_req())
@@ -413,6 +445,7 @@ def test_a_reply_over_the_signed_cap_is_a_breach_settled_at_the_higher_figure_an
     assert rig.ledger.view().month_spent(NOW) == rec.actual_micro
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_that_reports_less_than_the_cap_costs_is_recorded_at_the_cap(rig: Rig) -> None:
     """Over the cap by one token with a small input: the reported usage costs less than the cap allowed, and the
     cap's figure (the higher of the two) is what is recorded."""
@@ -425,6 +458,7 @@ def test_a_reply_that_reports_less_than_the_cap_costs_is_recorded_at_the_cap(rig
     assert only_call(rig).actual_micro == at_cap and result.receipt.actual_micro == at_cap
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_far_over_the_cap_is_settled_at_what_it_reports(rig: Rig) -> None:
     rig.vendor.tokens_out = 90_000
     result = rig.run(text_req())
@@ -435,12 +469,14 @@ def test_a_reply_far_over_the_cap_is_settled_at_what_it_reports(rig: Rig) -> Non
     assert rec.actual_micro > rec.reserved_micro and result.receipt.released_micro == 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_exactly_at_the_cap_is_not_a_breach(rig: Rig) -> None:
     rig.vendor.tokens_out = 500
     result = rig.run(text_req())
     assert not result.receipt.cap_breach and not result.receipt.breach and rig.ledger.view().suspended == {}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_model_whose_cap_is_not_verified_still_breaches_inside_its_larger_reservation(rig: Rig) -> None:
     """With `cap_verified` false the reservation covers the documented limit, so money stays inside it; the cap the
     broker sent was still ignored, and that alone suspends the model."""
@@ -454,12 +490,14 @@ def test_a_model_whose_cap_is_not_verified_still_breaches_inside_its_larger_rese
     assert rec.actual_micro >= input_part + 500 * 2_500_000 // 1_000_000  # at least the cap's worth of output
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_thinking_tokens_count_against_the_cap(rig: Rig) -> None:
     rig.vendor.usage = {"promptTokenCount": 10, "candidatesTokenCount": 300, "thoughtsTokenCount": 201}
     rig.vendor.text = "x" * 30
     assert rig.run(text_req()).receipt.cap_breach
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_breach_is_counted_in_the_month_and_the_next_call_for_that_model_is_refused(rig: Rig) -> None:
     rig.vendor.mode = "over_cap"
     rig.run(text_req())
@@ -472,6 +510,7 @@ def test_a_breach_is_counted_in_the_month_and_the_next_call_for_that_model_is_re
 # -- images --------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_good_image_call_returns_one_checked_image_with_a_receipt(rig: Rig) -> None:
     rig.vendor.image = png(1024, 1024)
     result = rig.run(image_req())
@@ -488,6 +527,7 @@ def test_a_good_image_call_returns_one_checked_image_with_a_receipt(rig: Rig) ->
 
 
 @pytest.mark.parametrize(("mime", "data"), [("image/jpeg", jpeg()), ("image/webp", webp())])
+@pytest.mark.needs_ssh_keygen
 def test_the_other_allowed_formats_pass(rig: Rig, mime: str, data: bytes) -> None:
     rig.vendor.image, rig.vendor.mime = data, mime
     assert rig.run(image_req()).images[0].mime == mime
@@ -513,6 +553,7 @@ def refused_image(rig: Rig, result: CallResult) -> None:
         b"\x89PNG\r\n\x1a\n",
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_an_image_that_fails_the_checks_is_not_handed_on_and_its_cost_is_counted(rig: Rig, image: bytes) -> None:
     rig.vendor.image = image
     refused_image(rig, rig.run(image_req()))
@@ -522,6 +563,7 @@ def test_an_image_that_fails_the_checks_is_not_handed_on_and_its_cost_is_counted
     ("mime", "data"),
     [("image/gif", png()), ("image/jpeg", png()), ("text/html", png()), ("image/png", jpeg())],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_type_off_the_list_or_a_type_that_lies_is_not_handed_on(
     tmp_path: Path, key: Path, mime: str, data: bytes
 ) -> None:
@@ -530,6 +572,7 @@ def test_a_type_off_the_list_or_a_type_that_lies_is_not_handed_on(
     refused_image(rig, rig.run(image_req()))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_with_no_image_is_refused_with_its_cost_counted(rig: Rig) -> None:
     rig.vendor.part = {"type": "text", "text": "I cannot draw that"}
     result = rig.run(image_req())
@@ -537,6 +580,7 @@ def test_a_reply_with_no_image_is_refused_with_its_cost_counted(rig: Rig) -> Non
     assert only_call(rig).actual_micro > 0
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_second_identical_part_is_dropped_the_first_kept_and_both_are_billed(rig: Rig) -> None:
     rig.vendor.mode = "duplicated_part"
     rig.vendor.tokens_out = 2 * 1120 + 50  # two 1K images' worth of tokens
@@ -545,6 +589,7 @@ def test_a_second_identical_part_is_dropped_the_first_kept_and_both_are_billed(r
     assert only_call(rig).actual_micro >= 2 * 33_600  # the floor counts every image item that came back
 
 
+@pytest.mark.needs_ssh_keygen
 def test_more_images_than_were_approved_are_never_decoded(rig: Rig) -> None:
     rig.vendor.extra_parts = [{"type": "image", "data": "!!not base64!!", "mime_type": "image/png"}] * 3
     rig.vendor.tokens_out = 4 * 1120 + 50
@@ -561,6 +606,7 @@ def test_more_images_than_were_approved_are_never_decoded(rig: Rig) -> None:
         {"type": "image", "data": "AAAA"},
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_name_a_path_or_a_link_in_the_answer_makes_the_call_ambiguous_and_nothing_is_passed_on(
     rig: Rig, part: dict[str, Any]
 ) -> None:
@@ -568,6 +614,7 @@ def test_a_name_a_path_or_a_link_in_the_answer_makes_the_call_ambiguous_and_noth
     assert_ambiguous(rig, rig.run(image_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_reply_that_goes_over_the_cap_is_a_breach_and_the_image_is_still_returned(rig: Rig) -> None:
     rig.vendor.mode = "over_cap"
     result = rig.run(image_req())
@@ -575,11 +622,13 @@ def test_an_image_reply_that_goes_over_the_cap_is_a_breach_and_the_image_is_stil
     assert only_call(rig).state is CallState.SUSPENDED
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_oversized_image_body_is_ambiguous_because_the_request_left(rig: Rig) -> None:
     rig.vendor.mode = "oversized"
     assert_ambiguous(rig, rig.run(image_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_approval_for_one_size_cannot_be_used_for_another(rig: Rig) -> None:
     req = image_req()
     payload, signature = rig.approved(req)
@@ -615,6 +664,7 @@ def crash_run(tmp: Path, key: Path, point: str) -> tuple[Rig, str, str]:
 
 
 @pytest.mark.parametrize("point", ALL_POINTS)
+@pytest.mark.needs_ssh_keygen
 def test_a_kill_at_any_step_leaves_the_call_unspent_settled_or_ambiguous_never_free_budget(
     tmp_path: Path, key: Path, point: str
 ) -> None:
@@ -645,6 +695,7 @@ def test_a_kill_at_any_step_leaves_the_call_unspent_settled_or_ambiguous_never_f
     "point",
     ["after_append", "after_marker", "after_reserve", "after_build", "after_sent", "after_send", "before_settle"],
 )
+@pytest.mark.needs_ssh_keygen
 def test_recovery_after_a_kill_is_stable_when_run_twice(tmp_path: Path, key: Path, point: str) -> None:
     rig, _, _ = crash_run(tmp_path, key, point)
     rig.restart()
@@ -653,6 +704,7 @@ def test_recovery_after_a_kill_is_stable_when_run_twice(tmp_path: Path, key: Pat
     assert (rig.ledger.dir / "ledger.jsonl").read_bytes() == first
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_kill_after_the_request_left_is_counted_at_the_reservation_even_if_the_reply_was_good(
     tmp_path: Path, key: Path
 ) -> None:
@@ -663,6 +715,7 @@ def test_a_kill_after_the_request_left_is_counted_at_the_reservation_even_if_the
     assert rig.ledger.view().month_spent(NOW) == rec.reserved_micro and rec.unresolved
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_kill_before_the_spend_leaves_the_budget_untouched_and_a_fresh_approval_works(
     tmp_path: Path, key: Path
 ) -> None:
@@ -674,6 +727,7 @@ def test_a_kill_before_the_spend_leaves_the_budget_untouched_and_a_fresh_approva
 # -- properties ----------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_what_is_recorded_is_never_less_than_the_reported_usage_costs(tmp_path: Path, key: Path) -> None:
     """For random reported usage, whatever the broker settles is at least the exact cost of the tokens reported (FLAT
     prices one micro-dollar per input token and ten per output token), and the month never counts less than that."""
@@ -731,6 +785,7 @@ def test_settle_never_records_less_than_the_actual_for_any_amount(tmp_path: Path
             ledger.clear(FLAT, NOW)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_ambiguous_call_always_counts_the_whole_reservation(tmp_path: Path, key: Path) -> None:
     for i, mode in enumerate(["timeout", "reset", "malformed", "slow", "oversized", "wrong_model"]):
         (tmp_path / str(i)).mkdir()
@@ -742,6 +797,7 @@ def test_an_ambiguous_call_always_counts_the_whole_reservation(tmp_path: Path, k
         assert rig.ledger.view().month_spent(NOW) == only_call(rig).reserved_micro
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failure_path_never_puts_a_vendor_body_or_prompt_in_a_result_or_the_ledger(rig: Rig) -> None:
     req = text_req(prompt="SENTINEL-PROMPT")
     rig.vendor.mode = "status"
@@ -766,17 +822,20 @@ def test_only_a_call_that_returned_an_answer_can_breach_the_output_cap(tmp_path:
 
 
 @pytest.mark.parametrize("tokens_out", [0, 1, 100, 1119])
+@pytest.mark.needs_ssh_keygen
 def test_an_image_whose_reported_output_is_below_the_size_it_must_have_is_ambiguous(rig: Rig, tokens_out: int) -> None:
     """A 1K image is 1120 output tokens. A figure below that cannot be true, so the cost is not taken from it."""
     rig.vendor.tokens_out = tokens_out
     assert_ambiguous(rig, rig.run(image_req()), "usage")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_at_exactly_the_size_it_must_have_is_priced_from_its_usage(rig: Rig) -> None:
     rig.vendor.tokens_out = 1120
     assert rig.run(image_req()).code == "ok"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_large_image_is_not_accepted_on_the_figure_of_a_small_one(rig: Rig) -> None:
     """4K is 3780 output tokens on this model: a reply that reports the 1K figure would be recorded far too low."""
     req = image_req(image_size="4K", max_output_tokens=5000)
@@ -784,6 +843,7 @@ def test_a_large_image_is_not_accepted_on_the_figure_of_a_small_one(rig: Rig) ->
     assert_ambiguous(rig, rig.run(req), "usage")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_large_image_at_its_own_size_is_recorded_at_more_than_the_smallest_figure(tmp_path: Path, key: Path) -> None:
     rig = Rig(tmp_path, key)
     rig.vendor.tokens_out = 3780
@@ -792,12 +852,14 @@ def test_a_large_image_at_its_own_size_is_recorded_at_more_than_the_smallest_fig
     assert result.receipt.actual_micro > 33_600
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_with_no_image_is_not_held_to_an_image_size(rig: Rig) -> None:
     rig.vendor.part = {"type": "text", "text": "I cannot draw that"}
     rig.vendor.tokens_out = 5
     assert rig.run(image_req()).code == "vendor_refused"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_lone_surrogate_in_the_answer_text_makes_the_call_ambiguous(rig: Rig) -> None:
     rig.vendor.body = (
         b'{"modelVersion":"flat-test","candidates":[{"content":{"parts":[{"text":"\\ud800 abc"}]}}],'
@@ -814,11 +876,13 @@ def test_a_lone_surrogate_in_the_answer_text_makes_the_call_ambiguous(rig: Rig) 
         pytest.param("1" + "0" * 40, id="41-digits"),
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_content_length_with_an_absurd_number_of_digits_makes_the_call_ambiguous(rig: Rig, length: str) -> None:
     rig.vendor.headers = {"Content-Length": length}
     assert_ambiguous(rig, rig.run(text_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_anything_that_goes_wrong_while_reading_the_answer_makes_the_call_ambiguous_not_open(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -830,6 +894,7 @@ def test_anything_that_goes_wrong_while_reading_the_answer_makes_the_call_ambigu
     assert rig.ledger.view().suspended != {}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_error_after_the_call_is_settled_does_not_turn_it_into_an_ambiguous_one(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -843,6 +908,7 @@ def test_an_error_after_the_call_is_settled_does_not_turn_it_into_an_ambiguous_o
     assert rec.state is CallState.SETTLED and not rec.ambiguous and rec.actual_micro is not None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_text_answer_that_names_no_model_is_ambiguous(rig: Rig) -> None:
     rig.vendor.body = (
         b'{"candidates":[{"content":{"parts":[{"text":"hello there"}]}}],'
@@ -851,6 +917,7 @@ def test_a_text_answer_that_names_no_model_is_ambiguous(rig: Rig) -> None:
     assert_ambiguous(rig, rig.run(text_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_answer_that_names_no_model_is_ambiguous(rig: Rig) -> None:
     from fakevendor import b64
 
@@ -861,6 +928,7 @@ def test_an_image_answer_that_names_no_model_is_ambiguous(rig: Rig) -> None:
     assert_ambiguous(rig, rig.run(image_req()), "unreadable")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_two_images_cannot_be_paid_for_at_the_token_count_of_one(rig: Rig) -> None:
     """One 4K image is 3780 tokens. Two image parts with that figure are under-reported by half."""
     rig.vendor.mode = "duplicated_part"
@@ -868,6 +936,7 @@ def test_two_images_cannot_be_paid_for_at_the_token_count_of_one(rig: Rig) -> No
     assert_ambiguous(rig, rig.run(image_req(image_size="4K", max_output_tokens=5000)), "usage")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_two_images_that_report_enough_tokens_are_recorded_at_the_requested_size_each(
     tmp_path: Path, key: Path
 ) -> None:
