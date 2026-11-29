@@ -737,6 +737,12 @@ def check_attestation(envelope: Envelope, config: PrecheckConfig) -> None:
         raise PrecheckRefusal(R_ENVELOPE, "policy version")
     if not all(FINDING_ID.fullmatch(f) for f in e.finding_ids):
         raise PrecheckRefusal(R_FINDINGS)
+    # One id may name many findings (the checker repeats an id per file), so ids are a unique set that must be there
+    # when there are findings, and cannot be more than the findings the counts declare.
+    if len(set(e.finding_ids)) != len(e.finding_ids) or (sum(counts.values()) == 0) != (not e.finding_ids):
+        raise PrecheckRefusal(R_FINDINGS)
+    if len(e.finding_ids) > sum(counts.values()):
+        raise PrecheckRefusal(R_FINDINGS)
     if _check_operations(e.allowed_operations, config) != e.allowed_operations:
         raise PrecheckRefusal(R_OPS)
     created, expires = _parse_stamp(e.created_at), _parse_stamp(e.expires_at)

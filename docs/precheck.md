@@ -32,7 +32,8 @@ refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON lo
 
 `check_attestation(envelope, config)` is the only place that says what a pass or a warn means (field types, https source on the
 allowlist, a safe ref, a full-hash ref equal to the commit, commit and tree ids, counts with no critical, high or unknown and a
-medium only under a warn, versions, finding ids, well-formed sorted unique operations inside the policy, the exception fields
+medium only under a warn, versions, finding ids (unique, present when the counts declare findings, never more than the
+findings declared; one id may name many findings because the checker repeats an id per file), well-formed sorted unique operations inside the policy, the exception fields
 agreeing with the verdict, a sane lifetime that does not outlive its exception). `run_check` builds an envelope from the
 checker's answer and runs it through this function; `verify` (called by `acquire` for every envelope, including a signed one)
 runs the same function and then the clock rules. The two cannot drift.

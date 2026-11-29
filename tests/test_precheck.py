@@ -1145,6 +1145,10 @@ def zero(**over: int) -> dict[str, int]:
         ({"scanner_version": 3}, pc.R_VERSION),
         ({"finding_ids": ("bad id",)}, pc.R_FINDINGS),
         ({"finding_ids": "A-1"}, pc.R_ENVELOPE),
+        ({"finding_ids": ()}, pc.R_FINDINGS),  # the counts declare a finding with no id
+        ({"counts": zero(low=2), "finding_ids": ("F-1", "F-1")}, pc.R_FINDINGS),
+        ({"finding_ids": ("F-1", "F-2")}, pc.R_FINDINGS),  # more ids than findings
+        ({"counts": zero(), "finding_ids": ("F-1",)}, pc.R_FINDINGS),  # an id with no finding
         ({"schema": True}, pc.R_ENVELOPE),
         ({"schema": 2}, pc.R_SCHEMA),
         ({"created_at": 5}, pc.R_ENVELOPE),
@@ -1205,3 +1209,11 @@ def test_run_check_and_verify_apply_one_validator(fake: Fake, monkeypatch: pytes
     monkeypatch.setattr(pc, "check_attestation", spy)
     pc.verify(check(fake).envelope, cfg(fake), ("clone",), now=NOW)
     assert calls == ["pass", "pass"]
+
+
+def test_one_id_may_name_many_findings(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    """The checker repeats an id per file, so three findings can carry two ids; that must stay acceptable."""
+    envelope = hand(fake, seam, counts=zero(low=3), finding_ids=("F-1", "F-2"))
+    assert get(fake, envelope, tmp_path / "c", signature_verifier=Accepts(True)).commit == seam.first
+    fake.say(doc(counts=zero(low=3), findings=[{"id": i, "severity": "low"} for i in ("F-1", "F-1", "F-2")]), 0)
+    assert run(fake).finding_ids == ("F-1", "F-2")
