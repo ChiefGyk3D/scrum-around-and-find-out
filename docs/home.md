@@ -21,6 +21,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Threat model before build](threat-model.md): an AI-facing issue names its threat model, or says why none applies, and how the file itself is checked.
 - [SAFO threat model](safo-threat-model.md): the threat model of SAFO as a whole: assets, actors, trust boundaries, 25 ranked risks, a mitigation and a verification for each, and what SAFO does not guarantee.
 - [Untrusted model paths](untrusted-model-paths.md): every path that sends text to a model, with its inputs, outputs, privileges, guards and open gaps.
+- [Untrusted-data canaries](untrusted-data-canaries.md): the data block, per-call canary and counts-only events log for text that reaches a model.
 - [Gemini](gemini.md): the free-only provider for public material, and the approval gate on every paid call.
 - [Decode-to-execution guard flow design](decode-guard-flow.md): the proposed flow-based replacement for the decode-and-sink heuristic, with architecture choices, measurement gates, adversarial tests, and a staged rollout.
 - [Guard command capture](guard-capture.md): the off-by-default, redacted, local-only stage-0 command corpus and its count and wipe commands.
