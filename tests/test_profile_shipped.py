@@ -232,8 +232,9 @@ def test_the_runbook_docs_and_adversarial_shapes_are_reviewed_by_someone_else() 
     for name in ("ops-runbook", "technical-docs"):
         assert a.shape(name).reviewer == ("codex",)
         assert recommend(a, name, {}).reviewer == "codex"
-    assert a.shape("adversarial-review").reviewer == ("claude-sonnet", "codex")
-    assert recommend(a, "adversarial-review", {}).reviewer == "claude-sonnet"
+    # #721: a security shape reaches the cyber tier only, so it has no general-model reviewer
+    assert a.shape("adversarial-review").reviewer == ()
+    assert recommend(a, "adversarial-review", {}).reviewer is None
 
 
 def test_precedence_between_the_overlapping_shapes_is_stated_in_the_shapes_and_in_rule_6() -> None:

@@ -146,7 +146,8 @@ def test_load_allows_a_cyber_agent_for_security_shapes_only() -> None:
     data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
     data["agents"]["daybreak"]["model"] = "gpt-daybreak-blue-latest"
     data["shapes"]["adversarial-review"]["prefer"] = ["daybreak"]
-    data["shapes"]["adversarial-review"]["reviewer"] = ["claude-sonnet"]
+    data["shapes"]["adversarial-review"]["reviewer"] = []
+    data["shapes"]["adversarial-review"]["fallback"] = []
     doc = parse_agents(data)
     assert doc.agent("daybreak").model == "gpt-daybreak-blue-latest"
     assert recommend(doc, "adversarial-review", {}).agent == "daybreak"
@@ -309,8 +310,8 @@ def _shape_names() -> list[str]:
 def test_entry_load_refuses_every_non_security_shape_naming_the_tier(shape: str) -> None:
     data = agents_dict()
     data["shapes"][shape]["fallback"] = [["gpt-daybreak-blue-latest"]]
-    if may_use_cyber_tier(shape):
-        pytest.skip("a security shape")
+    if may_use_cyber_tier(shape):  # a security shape is refused too, for a fallback that is not an agent on the tier
+        data["shapes"][shape]["fallback"] = ["claude-sonnet"]
     with pytest.raises(CyberTierError, match=shape):
         parse_agents(data)
 
@@ -318,10 +319,9 @@ def test_entry_load_refuses_every_non_security_shape_naming_the_tier(shape: str)
 @pytest.mark.parametrize("shape", _shape_names())
 def test_entry_resolver_refuses_every_non_security_shape_given_the_tier(shape: str) -> None:
     doc = parse_agents(agents_dict())
-    if may_use_cyber_tier(shape):
-        pytest.skip("a security shape")
+    model = "gpt-6.1-terra" if may_use_cyber_tier(shape) else "Daybreak-Blue"
     with pytest.raises(CyberTierError, match=shape):
-        recommend(doc, shape, {}, model="Daybreak-Blue")
+        recommend(doc, shape, {}, model=model)
 
 
 @pytest.mark.parametrize("shape", _shape_names())
@@ -348,3 +348,161 @@ def test_entry_codex_builder_refuses_every_class_whose_spec_disagrees(
     monkeypatch.setitem(codexrun.SPECS, cls, bad)
     with pytest.raises(codexrun.CodexRunError, match=cls):
         codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+
+
+# -- the other direction: a security shape resolves ONLY to the cyber tier (round 1, FOUND-1) ---------------------
+
+APPROVED = "gpt-daybreak-blue-latest"
+EXTRA_SECURITY_SHAPES = ["security-report", "security-handoff", "security-remediation"]
+
+
+def secure_data() -> dict[str, Any]:
+    """The shipped agents plus the three report shapes, all on the cyber-tier agent."""
+    data = agents_dict()
+    for name in EXTRA_SECURITY_SHAPES:
+        data["shapes"][name] = {"description": "Security work report.", "prefer": ["codex-cyber"]}
+    return data
+
+
+def _security_shapes() -> list[str]:
+    return sorted(set(_shape_names()) & CYBER_CLASSES) + EXTRA_SECURITY_SHAPES
+
+
+def test_shipped_security_shape_is_on_the_cyber_tier() -> None:
+    doc = parse_agents(secure_data())
+    for name in _security_shapes():
+        assert doc.agent(doc.shape(name).prefer[0]).model == APPROVED
+        assert recommend(doc, name, {}).agent == "codex-cyber"
+
+
+def _mutations() -> dict[str, Any]:
+    def general_prefer(d: dict[str, Any], s: str) -> None:
+        d["shapes"][s]["prefer"] = ["codex"]
+
+    def empty_model(d: dict[str, Any], s: str) -> None:
+        d["agents"]["codex-cyber"]["model"] = ""
+
+    def missing_model(d: dict[str, Any], s: str) -> None:
+        del d["agents"]["codex-cyber"]["model"]
+
+    def wrong_model(d: dict[str, Any], s: str) -> None:
+        d["agents"]["codex-cyber"]["model"] = "gpt-6.1-terra"
+
+    def general_fallback(d: dict[str, Any], s: str) -> None:
+        d["shapes"][s]["fallback"] = ["claude-sonnet"]
+
+    def general_reviewer(d: dict[str, Any], s: str) -> None:
+        d["shapes"][s]["reviewer"] = ["claude-sonnet"]
+
+    def general_pace_target(d: dict[str, Any], s: str) -> None:
+        d["thresholds"].append({"agent": "codex-cyber", "meter": "five_hour", "above": 50, "then": "claude-sonnet"})
+
+    def local_model(d: dict[str, Any], s: str) -> None:
+        d["shapes"][s]["local"] = {"role": "general"}
+
+    return {
+        f.__name__: f
+        for f in (
+            general_prefer,
+            empty_model,
+            missing_model,
+            wrong_model,
+            general_fallback,
+            general_reviewer,
+            general_pace_target,
+            local_model,
+        )
+    }
+
+
+MUTATIONS = _mutations()
+AGENT_LEVEL = {"empty_model", "missing_model", "wrong_model", "general_pace_target"}
+
+
+@pytest.mark.parametrize("mutation", sorted(MUTATIONS))
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_load_refuses_a_security_shape_that_can_reach_a_general_agent(shape: str, mutation: str) -> None:
+    data = secure_data()
+    MUTATIONS[mutation](data, shape)
+    with pytest.raises(CyberTierError) as err:
+        parse_agents(data)
+    # an agent-level mutation breaks every security shape that uses the agent, so any one of them may be named first
+    named = shape in str(err.value) or (
+        mutation in AGENT_LEVEL and any(c in str(err.value) for c in _security_shapes())
+    )
+    assert named
+    assert "claude-sonnet" not in str(err.value) and "gpt-6.1" not in str(err.value)
+
+
+def test_load_refuses_a_security_shape_with_no_cyber_candidate_at_all() -> None:
+    data = secure_data()
+    data["shapes"]["adversarial-review"]["prefer"] = []
+    with pytest.raises(ConfigError):
+        parse_agents(data)
+
+
+def _resolver_mutations(doc: AgentsFile, shape: str) -> dict[str, AgentsFile]:
+    from safo.agentsfile import Threshold
+
+    s = doc.shape(shape)
+
+    def with_shape(**kw: Any) -> AgentsFile:
+        return dataclasses.replace(
+            doc, shapes=tuple(dataclasses.replace(x, **kw) if x.name == shape else x for x in doc.shapes)
+        )
+
+    def with_model(model: str) -> AgentsFile:
+        return dataclasses.replace(
+            doc, agents=tuple(dataclasses.replace(a, model=model) if a.id == s.prefer[0] else a for a in doc.agents)
+        )
+
+    return {
+        "general_prefer": with_shape(prefer=("codex",)),
+        "general_fallback": with_shape(fallback=("claude-sonnet",)),
+        "general_reviewer": with_shape(reviewer=("claude-sonnet",)),
+        "empty_model": with_model(""),
+        "wrong_model": with_model("gpt-6.1-terra"),
+        "general_pace_target": dataclasses.replace(
+            doc, thresholds=(Threshold(s.prefer[0], "five_hour", 50.0, "claude-sonnet"),)
+        ),
+        "local_model": with_shape(local_model="small-4b-agent"),
+    }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "general_prefer",
+        "general_fallback",
+        "general_reviewer",
+        "empty_model",
+        "wrong_model",
+        "general_pace_target",
+        "local_model",
+    ],
+)
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_resolver_refuses_a_security_shape_that_can_reach_a_general_agent(shape: str, mutation: str) -> None:
+    doc = parse_agents(secure_data())
+    bad = _resolver_mutations(doc, shape)[mutation]
+    headroom = {"five_hour": 90.0} if mutation == "general_pace_target" else {}
+    with pytest.raises(CyberTierError, match=shape):
+        recommend(bad, shape, headroom)
+
+
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_resolver_refuses_a_security_model_override_that_is_not_the_approved_model(shape: str) -> None:
+    doc = parse_agents(secure_data())
+    with pytest.raises(CyberTierError, match=shape):
+        recommend(doc, shape, {}, model="gpt-6.1-terra")
+    assert recommend(doc, shape, {}, model=APPROVED).agent == "codex-cyber"
+
+
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_degraded_security_shape_stops_and_reports_never_a_general_agent(shape: str) -> None:
+    from safo.agentsfile import Threshold
+
+    doc = parse_agents(secure_data())
+    tripped = dataclasses.replace(doc, thresholds=(Threshold("codex-cyber", "five_hour", 50.0, "codex-cyber"),))
+    r = recommend(tripped, shape, {"five_hour": 99.0})
+    assert r.agent is None and r.skipped

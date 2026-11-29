@@ -108,7 +108,7 @@ from typing import NoReturn
 
 from safo import gitconfig, output
 from safo.bounded import loads
-from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier, refuse_env_override
+from safo.cyber_tier import CYBER_MODEL, may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -122,7 +122,7 @@ EXIT_TIMEOUT = 124  # the code coreutils `timeout` uses
 # The general model for implementer, review and copy: the default Codex lists first in its model cache
 # (`~/.codex/models_cache.json`, priority 1, read 2026-11-24). Pinned here on purpose (design Q6); re-verify monthly.
 GENERAL_MODEL = "gpt-6.1-terra"
-DAYBREAK_MODEL = "gpt-daybreak-blue-latest"
+DAYBREAK_MODEL = CYBER_MODEL
 DAYBREAK_TIER = "daybreak_blue"
 
 DEFAULT_TIMEOUT = 1800

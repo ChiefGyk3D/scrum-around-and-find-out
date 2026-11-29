@@ -34,6 +34,10 @@ CYBER_CLASSES: frozenset[str] = frozenset(
     }
 )
 
+# The one approved cyber-tier model. A security class resolves to an agent with exactly this model (spelling and case
+# folded), never to a general agent or an agent with no model.
+CYBER_MODEL = "gpt-daybreak-blue-latest"
+
 # What names the tier once a value is lowercased and stripped of everything but letters and digits.
 _MARKERS = ("daybreak", "cyberaccess", "cyberprogram", "cybertier")
 _MAX_NODES = 5000
@@ -76,6 +80,10 @@ def names_cyber_tier(value: object) -> bool:
     return False
 
 
+def is_cyber_model(model: object) -> bool:
+    return isinstance(model, str) and _fold(model) == _fold(CYBER_MODEL)
+
+
 def _label(task_class: object) -> str:
     text = task_class if isinstance(task_class, str) else type(task_class).__name__
     return repr("".join(c for c in text[:60] if c.isprintable()))
@@ -85,6 +93,13 @@ def refuse(task_class: object, where: str) -> CyberTierError:
     return CyberTierError(
         f"class {_label(task_class)} is not security work, so it may not use the cyber tier ({where}); "
         "only security review, adversarial review and their reports may"
+    )
+
+
+def refuse_positive(task_class: object, where: str) -> CyberTierError:
+    return CyberTierError(
+        f"class {_label(task_class)} is security work and must run on the cyber tier only ({where}); "
+        "every agent it can reach must be on the cyber tier, and it needs at least one"
     )
 
 
@@ -122,6 +137,9 @@ def check_agents_document(top: Mapping[str, Any]) -> None:
             functional = {k: v for k, v in raw.items() if k not in _AGENT_PROSE} if isinstance(raw, Mapping) else raw
             if names_cyber_tier([agent_id, functional]):
                 bearing.add(str(agent_id))
+    on_tier: set[str] = set()
+    if isinstance(agents, Mapping):
+        on_tier = {str(i) for i, raw in agents.items() if isinstance(raw, Mapping) and is_cyber_model(raw.get("model"))}
     chains: dict[str, set[str]] = {}
     for name, raw in shapes.items():
         if not isinstance(raw, Mapping):
@@ -129,6 +147,9 @@ def check_agents_document(top: Mapping[str, Any]) -> None:
         refs = set(_ids(raw.get("prefer")) + _ids(raw.get("fallback")) + _ids(raw.get("reviewer")))
         chains[str(name)] = refs
         if may_use_cyber_tier(name):
+            # the other direction: a security shape reaches the cyber tier and nothing else
+            if not _ids(raw.get("prefer")) or refs - on_tier or raw.get("local"):
+                raise refuse_positive(name, "agents.yaml shape")
             continue
         functional = {k: v for k, v in raw.items() if k not in _SHAPE_PROSE}
         if names_cyber_tier([name, functional]):
@@ -137,10 +158,14 @@ def check_agents_document(top: Mapping[str, Any]) -> None:
             raise refuse(name, "agents.yaml shape reaches an agent on the cyber tier")
     thresholds = top.get("thresholds")
     for raw in thresholds if isinstance(thresholds, list) else []:
-        if not isinstance(raw, Mapping) or str(raw.get("then")) not in bearing:
+        if not isinstance(raw, Mapping):
             continue
         for name, refs in chains.items():
-            if not may_use_cyber_tier(name) and str(raw.get("agent")) in refs:
+            if str(raw.get("agent")) not in refs:
+                continue
+            if may_use_cyber_tier(name) and str(raw.get("then")) not in on_tier:
+                raise refuse_positive(name, "a pace list falls through to an agent that is not on the cyber tier")
+            if not may_use_cyber_tier(name) and str(raw.get("then")) in bearing:
                 raise refuse(name, "a pace list falls through to an agent on the cyber tier")
 
 
@@ -160,15 +185,29 @@ def agent_on_cyber_tier(agent: Any) -> bool:
 
 
 def check_agent_for_shape(shape_name: str, agent: Any) -> None:
-    if not may_use_cyber_tier(shape_name) and agent_on_cyber_tier(agent):
+    on_tier = agent.model is not None and is_cyber_model(agent.model)
+    if may_use_cyber_tier(shape_name):
+        if not on_tier:
+            raise refuse_positive(shape_name, "routing")
+    elif agent_on_cyber_tier(agent):
         raise refuse(shape_name, "routing")
 
 
 def check_shape_request(doc: Any, shape: Any, model: str = "") -> None:
-    """The resolver's entry check: a model override or a reviewer on the cyber tier for a non-security shape."""
-    if may_use_cyber_tier(shape.name):
+    """The resolver's entry check, both directions. A non-security shape may not carry a model override, a local model
+    or a reviewer on the cyber tier. A security shape may reach ONLY agents on the cyber tier (prefer, fallback,
+    reviewers and the pace-list targets of its chain), may carry no local model, and a model override must be the
+    approved model."""
+    if not may_use_cyber_tier(shape.name):
+        if names_cyber_tier([shape.name, model, shape.local_model]):
+            raise refuse(shape.name, "routing")
+        for agent_id in shape.reviewer:
+            check_agent_for_shape(shape.name, doc.agent(agent_id))
         return
-    if names_cyber_tier([shape.name, model, shape.local_model]):
-        raise refuse(shape.name, "routing")
-    for agent_id in shape.reviewer:
+    if (model and not is_cyber_model(model)) or shape.local_model or shape.local_role or not shape.prefer:
+        raise refuse_positive(shape.name, "routing")
+    for agent_id in (*shape.chain, *shape.reviewer):
         check_agent_for_shape(shape.name, doc.agent(agent_id))
+    for t in doc.thresholds:
+        if t.agent in shape.chain:
+            check_agent_for_shape(shape.name, doc.agent(t.then))

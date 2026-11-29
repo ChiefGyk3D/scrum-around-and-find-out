@@ -21,7 +21,7 @@ Find the shape of the task, then take the first agent that has headroom. The rev
 | `threat-model` | A threat model for an AI-facing change: assets, actors, trust boundaries, ranked risks, a mitigation and a verification for each, and the Threat Dragon file. The draft is evidence for the maintainer to read, not a verdict. Opus only with the maintainer's OK and the reason stated. Codex reviews, so it never drafts. The file's shape is checked by git-your-ship-together's threat-model workflow; whether it is true of the system is a person's call. | Claude Sonnet | none | Codex |
 | `security-sensitive-code` | Code whose mistakes expose a secret, widen access or replay a mutation, including security code transcribed from a plan. Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review; space Codex's jobs, because its five-hour window is the binding limit. | Claude Sonnet | none | Codex, Claude Sonnet |
 | `ops-runbook` | A runbook or operational procedure someone will follow on a live system. | Claude Sonnet | none | Codex |
-| `adversarial-review` | Try to break a finished change and its claims. | Codex | Claude Sonnet | Claude Sonnet, Codex |
+| `adversarial-review` | Try to break a finished change and its claims. Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report. | Codex (cyber tier) | none | none |
 | `ci-log-summary` | Summarise a CI log or test output so a person or a Claude model reads ten lines, not ten thousand. | Local LLM (Ollama) | Claude Haiku | Claude Sonnet |
 | `issue-triage` | Draft a triage (kind, priority, effort) for issues. Only field values a reviewer checked are applied, never the draft's verdicts. | Local LLM (Ollama) | Claude Haiku | Claude Sonnet |
 | `changelog-draft` | A first draft of a changelog fragment or a commit message. | Local LLM (Ollama) | Claude Haiku | Claude Sonnet |
@@ -132,6 +132,20 @@ Constraints:
 - Its binding constraint is the five-hour window, which reached 78% after one burst: space its jobs.
 - Its sandbox cannot commit inside a git worktree or open sockets, so the lead runs the full suite and commits.
 - Cannot resume a thread across git worktrees: hand it a self-contained prompt that reads state from files.
+
+### Codex (cyber tier)
+
+Security review, adversarial review and the reports about that work, on the cyber-program tier only; never general writing or code.
+
+Limits:
+
+- five hour window: percent used, read from the session files
+- weekly window: percent used, read from the session files
+
+Constraints:
+
+- Run only through safo-codex-run with a security class: it adds the cyber program flag and never drops it.
+- When it is short of headroom there is no fallback: stop and report, never another model (the owner decides).
 
 ### Copilot (pull request review)
 
@@ -269,6 +283,13 @@ review and the reports that come out of that work: findings reports, review tabl
 remediation advice for a reviewed change, and handoffs about it. They are never used for general writing
 that is not security work (docs, unrelated issue and pull request text, copy, voice, drafts, summaries,
 design text) or for code implementation. A class is judged by its purpose, not its verb.
+
+The rule is enforced in both directions. A non-security class may never reach the cyber tier. A security
+class may reach ONLY the cyber tier: every agent in its prefer list, fallback list, reviewers and pace-list
+targets must carry the approved cyber-tier model, it may have no local model, and it needs at least one such
+agent. A security shape with an empty or missing model, or any general agent, is refused at load and at
+resolve. When the cyber tier is short of headroom the resolver stops and reports; it never falls back to a
+general agent.
 
 The one list of allowed classes is `CYBER_CLASSES` in `src/safo/cyber_tier.py`: `adversarial-review`, `security`, `security-handoff`, `security-remediation`, `security-report`, `security-review`. A new class is
 not allowed until it is added there. It is enforced when `agents.yaml` loads (a non-security shape that names

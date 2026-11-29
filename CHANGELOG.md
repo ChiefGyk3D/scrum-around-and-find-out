@@ -7,7 +7,9 @@
   report, handoff and remediation advice), is enforced at `agents.yaml` load, in `safo route` (stops and reports in
   degraded mode, never falls through), in `safo-codex-run` (flag added for these classes only, never dropped from
   them; new `security-report`, `security-handoff` and `security-remediation` classes) and in the pace route. A new
-  class is not allowed by default. Docs: `docs/routing.md`. Tests: `tests/test_cyber_tier.py`.
+  class is not allowed by default. Enforced in both directions: a security shape may reach ONLY agents on the cyber
+  tier (new `codex-cyber` agent; `adversarial-review` has no general fallback or reviewer), and the resolver stops and
+  reports instead of falling back to a general agent. Docs: `docs/routing.md`. Tests: `tests/test_cyber_tier.py`.
 
 - Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
   lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input

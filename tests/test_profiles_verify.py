@@ -111,7 +111,7 @@ def test_promotion_is_not_reported_for_an_agent_whose_evidence_does_not_resolve(
     profile(d, "codex")["dont"] = [claim("Some claim.", "lessons:gone")]
     code, out, _ = verify(repo(tmp_path, d, outcomes=outcomes_for_codex()), _private_home)
     assert code == 1
-    assert "promotion: codex" not in out and "warning: codex" not in out
+    assert "promotion: codex " not in out and "warning: codex " not in out  # codex-cyber is another agent
 
 
 def test_promotion_is_not_reported_for_an_unmeasured_agent_or_layer(tmp_path: Path, _private_home: Path) -> None:
