@@ -149,6 +149,19 @@ def pace_edges(thresholds: Iterable[tuple[object, object]]) -> dict[str, set[str
     return edges
 
 
+def _raw_agent_on_tier(raw: Mapping[str, Any]) -> bool:
+    """The declared model is the approved one and so is every model an endpoint of the agent can serve: routing may
+    pick any of them, so a declared model alone does not say what runs."""
+    endpoints = raw.get("endpoints")
+    served = [
+        m
+        for e in (endpoints if isinstance(endpoints, list) else [])
+        if isinstance(e, Mapping)
+        for m in _ids(e.get("models"))
+    ]
+    return is_cyber_model(raw.get("model")) and all(is_cyber_model(m) for m in served)
+
+
 def check_agents_document(top: Mapping[str, Any]) -> None:
     """Refuse a raw agents document in which a non-security shape names the cyber tier, directly or through an agent
     (by model, endpoint, or an id that names it), a reviewer, or a pace-list `then` target. Runs before the schema
@@ -165,7 +178,7 @@ def check_agents_document(top: Mapping[str, Any]) -> None:
                 bearing.add(str(agent_id))
     on_tier: set[str] = set()
     if isinstance(agents, Mapping):
-        on_tier = {str(i) for i, raw in agents.items() if isinstance(raw, Mapping) and is_cyber_model(raw.get("model"))}
+        on_tier = {str(i) for i, raw in agents.items() if isinstance(raw, Mapping) and _raw_agent_on_tier(raw)}
     thresholds = top.get("thresholds")
     edges = pace_edges(
         (t.get("agent"), t.get("then"))
@@ -208,9 +221,8 @@ def agent_on_cyber_tier(agent: Any) -> bool:
 
 
 def check_agent_for_shape(shape_name: str, agent: Any) -> None:
-    on_tier = agent.model is not None and is_cyber_model(agent.model)
     if may_use_cyber_tier(shape_name):
-        if not on_tier:
+        if not is_cyber_model(agent.model):
             raise refuse_positive(shape_name, "routing")
     elif agent_on_cyber_tier(agent):
         raise refuse(shape_name, "routing")

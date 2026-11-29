@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
-from safo.cyber_tier import check_agent_for_shape, check_shape_request
+from safo.cyber_tier import check_agent_for_shape, check_shape_request, is_cyber_model, may_use_cyber_tier
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -96,6 +96,11 @@ def resolve_endpoint(
         chosen = wanted or (e.models[0] if role == "general" else "")
         if not chosen:
             skipped.append(f"{e.id}: this shape needs a model named (an embedding model)")
+            continue
+        if may_use_cyber_tier(shape.name) and not is_cyber_model(
+            chosen
+        ):  # #721: the model that will run, not the declared one
+            skipped.append(f"{e.id}: {chosen} is not the cyber-tier model, and this shape is security work")
             continue
         if chosen not in e.models:
             why = (

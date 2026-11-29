@@ -286,10 +286,10 @@ design text) or for code implementation. A class is judged by its purpose, not i
 
 The rule is enforced in both directions. A non-security class may never reach the cyber tier. A security
 class may reach ONLY the cyber tier: every agent in its prefer list, fallback list, reviewers and every
-pace-list target reachable from them, at any depth, must carry the approved cyber-tier model, it may have no local model, and it needs at least one such
-agent. A security shape with an empty or missing model, or any general agent, is refused at load and at
-resolve. When the cyber tier is short of headroom the resolver stops and reports; it never falls back to a
-general agent.
+pace-list target reachable from them, at any depth, must carry the approved cyber-tier model, it may have
+no local model, and it needs at least one such agent. A security shape with an empty or missing model, or
+any general agent, is refused at load and at resolve. When the cyber tier is short of headroom the resolver
+stops and reports; it never falls back to a general agent.
 
 The one list of allowed classes is `CYBER_CLASSES` in `src/safo/cyber_tier.py`: `adversarial-review`, `security`, `security-handoff`, `security-remediation`, `security-report`, `security-review`. A new class is
 not allowed until it is added there. It is enforced when `agents.yaml` loads (a non-security shape that names

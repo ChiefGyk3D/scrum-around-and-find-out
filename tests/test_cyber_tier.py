@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from agentsdata import agents_dict
-from safo import codexrun, pace
+from safo import agentpolicy, codexrun, pace
 from safo.agentsfile import AgentsFile, parse_agents
 from safo.cyber_tier import (
     CYBER_CLASSES,
@@ -269,7 +269,7 @@ def test_codex_refuses_a_security_class_that_drops_the_flag_or_swaps_the_model(
 
 
 def test_codex_unknown_class_is_a_refusal_not_a_key_error() -> None:
-    with pytest.raises(codexrun.CodexRunError):
+    with pytest.raises(agentpolicy.PolicyError):  # the policy table refuses it first (#666)
         codexrun.build_argv("/bin/codex", "brand-new", "/r", "/o")
 
 
@@ -721,3 +721,50 @@ def test_the_local_override_merge_is_checked_after_the_merge(tmp_path: Any) -> N
     local.write_text(yaml.safe_dump({"shapes": {"adversarial-review": {"fallback": ["claude-sonnet"]}}}))
     with pytest.raises(CyberTierError, match="adversarial-review"):
         load_agents_merged(base, local)
+
+
+# -- the effective model after endpoint selection (round 2, FOUND-2) ------------------------------------------------
+
+
+def _ollama_security_data(models: list[str]) -> dict[str, Any]:
+    """An ollama agent that declares the approved model, serving `models` on its general endpoint."""
+    data = secure_data()
+    agent = copy.deepcopy(data["agents"]["ollama"])
+    agent["model"] = APPROVED
+    agent["endpoints"] = [e for e in agent["endpoints"] if "general" in e["roles"]]
+    agent["endpoints"][0].update(models=list(models), protected_models=[], loaded_num_ctx={})
+    data["agents"]["ollama-cyber"] = agent
+    data["shapes"]["adversarial-review"] = {"description": "Security review.", "prefer": ["ollama-cyber"]}
+    return data
+
+
+def _ollama_probes() -> dict[str, Any]:
+    from safo.ollama import Probe
+
+    return {"instance-a": Probe("instance-a", "http://127.0.0.1:9", True, (), ())}
+
+
+def test_load_refuses_a_cyber_agent_whose_endpoint_serves_another_model() -> None:
+    with pytest.raises(ConfigError):
+        parse_agents(_ollama_security_data(["small-4b-agent"]))
+
+
+def test_resolver_checks_the_effective_endpoint_model_not_the_declared_one() -> None:
+    # built past the loader on purpose: the resolver must hold on its own
+    doc = parse_agents(_ollama_security_data([APPROVED]))
+    general = tuple(
+        dataclasses.replace(e, models=("small-4b-agent",)) if "general" in e.roles else e
+        for e in doc.agent("ollama-cyber").endpoints
+    )
+    bad = dataclasses.replace(
+        doc,
+        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
+    )
+    r = recommend(bad, "adversarial-review", {}, _ollama_probes())
+    assert r.agent is None and r.model == ""
+
+
+def test_resolver_serves_a_cyber_agent_whose_endpoint_serves_only_the_approved_model() -> None:
+    doc = parse_agents(_ollama_security_data([APPROVED]))
+    r = recommend(doc, "adversarial-review", {}, _ollama_probes())
+    assert (r.agent, r.model) == ("ollama-cyber", APPROVED)
