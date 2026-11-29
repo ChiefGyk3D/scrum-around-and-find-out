@@ -42,6 +42,7 @@ safo-protect-threads = "safo.protect_threads:run"
 safo-runner-check = "safo.runner_check:run"
 safo-shared-venv = "safo.sharedvenv:run"
 safo-digest = "safo.digest:run"
+safo-suite = "safo.heavy:run"
 
 [tool.setuptools.dynamic]
 version = { attr = "safo.__version__" }

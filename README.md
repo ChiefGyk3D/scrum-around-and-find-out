@@ -237,6 +237,7 @@ replaced are gone.
 - [Local-eval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Local-eval): `safo-eval`, scoring the local models on routed work
 - [Testing model clients](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Testing-model-clients): test model clients against hostile replies without a real model or external network access
 - [Runner-first](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Runner-first): `safo-runner-check`, heavy work on a public repo goes to the runner
+- [Heavy-work offload](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Heavy-offload): `safo-suite`, run a heavy command for a worktree on a configured target (the runner today, a pool later), optional, with one explicit local fallback.
 - [Prerequisites](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Prerequisites)
 - [No-hidden-work](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/No-hidden-work)
 

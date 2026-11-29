@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `safo-suite` (#719, epic #654): run a heavy command (a full suite, a mutation loop) for a worktree on a configured target
+  instead of the workstation. Adapters: `runner-ra-remote` (a detached checkout of the exact commit under the allowed dev
+  folder, the plan first, the log under `runner-logs`, the real exit code) and `local`; an unknown target is a clear error and
+  the registry is the extension point for a cluster pool. Optional (`enabled: false`); config `heavy_work` in
+  `~/.config/safo/heavy.yaml`. An unreachable, busy or refusing target stops with exit 75 and offers exactly one fallback,
+  `--local` (niced 10, one heavy local job at a time through a lock file). Commands are argument lists, never shell strings;
+  it never touches the ra-remote deny file or allow list, ssh config or keys. A remote run first checks the target for
+  the tools the tests call (`ssh-keygen` and others; `--check` does only that; the runner image needs the OpenSSH client
+  package, an owner-side change), remote pytest gets compact arguments and a failure cap, and the helper prints the result
+  line, failed and errored counts and top causes grouped by message from the streamed output (`safo.heavy_report`). Docs: `docs/heavy-offload.md`, example
+  `examples/heavy.example.yaml`. Tests: `tests/test_heavy.py`, `tests/test_heavy_report.py`.
 - Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
   lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
   fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
