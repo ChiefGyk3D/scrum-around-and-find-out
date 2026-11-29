@@ -216,11 +216,25 @@ refuse what they can recognize and nothing more; the human review step stays man
 knows every program, and it will never be complete: a command it does not know passes. The control is a human reading
 every draft before it posts, which is why `--yes` no longer posts without an answer (see above).
 
-What it does. A line, an inline code span, or a segment after a pipe, semicolon, `&&`, `||` or a prompt marker (`$`,
-`#`, `>`, `%`) is read with a POSIX shell lexer (quotes, escapes, empty and mixed-quoted operands, redirections), after
-list markers, quotes, headings, `NAME=value` prefixes and leading redirections are removed. A segment that starts with
-a word in a table below and cannot be lexed (an unclosed quote) is refused, as is a chain of wrappers that runs out of
-words. Backslash continuations are joined first.
+Layer one is structure, and it does not look at the first word. A line (or an inline code span) is refused when it
+holds shell syntax: a process substitution (`<(...)`, `>(...)`), an ANSI-C or locale quote (`$'...'`), a redirection or
+here-string written against its target (`2>&1`, `&>>out`, `>|out`, `>out`, `<in`, `sh<<<'x'`), or a first word that a
+shell would rewrite before running it (quotes, a backslash, a variable or a brace inside it: `r''m`, `r$''m`, `\rm`,
+`$cmd`, `rm{,}`, `rm${IFS}x`). A leading `>` with no space is read both ways, as a redirection and as a quote marker,
+and the line is refused if either reading finds a command.
+
+Layer two is the family tables. A line, an inline code span, or a segment after a pipe, semicolon, `&&`, `||` or a
+prompt marker (`$`, `#`, `>`, `%`) is read with a POSIX shell lexer (whitespace splits words, quotes and escapes are
+removed, operators stand apart), after list markers, quotes, headings and `NAME=value` prefixes are removed, and the
+first word the lexer returns is looked up. A shell or evaluator family with any redirection is a command. A segment
+with an unclosed quote is refused when the word under the quote is in a table. A chain of wrappers that runs out of
+words is refused. Backslash continuations are joined first.
+
+New over-blocking from layer one, accepted on purpose: a comparison written without spaces (`p95>200ms`, `a<b` is
+already refused as HTML), a quotation line that starts with `>` and no space, a path or word in the middle of prose
+that starts a line with a backslash, a quote splice or `$` inside the first word of a line (a Windows drive path at the start
+of a line), and any line holding `<(`, `>(` or `$'`. To reword, write a space around the comparison operator, put a
+space after the quote marker, or describe the command in prose instead of pasting it.
 
 Families covered (each table is best-effort):
 
@@ -241,9 +255,11 @@ Families covered (each table is best-effort):
 - Redirections to a file after a command-shaped statement, and heredocs.
 
 Words that are also common English (`find`, `make`, `go`, `install`, `git`, `python`, and similar) match when written in
-lowercase, or in any case when a flag, path, variable, quote or inline-program flag follows. For a shell or evaluator
+lowercase, or in any case when a flag, path, variable, quote or inline-program flag follows. For a Unix shell or evaluator
 family, a capitalized name matches only with such a trailer, so `Bash is the default shell` passes and `Bash 'x'`
-does not.
+does not. `PowerShell`, `Pwsh`, `Cmd`, `Cscript` and `Wscript` ignore case on their platforms, so a capitalized name
+with any operand that is not an ordinary prose word (`is`, `the`, a version number, and about 60 others) is a command:
+`PowerShell Get-Process` is refused, `PowerShell is supported` passes.
 
 Limits, stated plainly: a program missing from the tables (a new runner, a site-specific script, a function or alias, a
 less common interpreter) passes; a command written mid-sentence after prose (`then run rm x`) passes; a sentence that

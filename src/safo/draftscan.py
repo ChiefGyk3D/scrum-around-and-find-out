@@ -483,40 +483,43 @@ def _family(name: str) -> str:
 
 
 _KNOWN = frozenset(_CMD_ANY | _CMD_TOOL | _EXEC_FAMILIES | frozenset(_WRAPPERS))
-_REDIR_TARGET = r"(?:'[^']*'|\"[^\"]*\"|[^\s<>|&;]+)"
-_REDIR_LEAD = re.compile(rf"^(?:\d?(?:<<<|<<-?|<)[ \t]*{_REDIR_TARGET}|\d?(?:>>|>&?|&>){_REDIR_TARGET})[ \t]*")
-_FIRST_WORD = re.compile(r"[^\s<>|&;()'\"]+")
-_INPUT_OPS = ("<",)
 
 
-def _lex(segment: str) -> tuple[list[str], bool, bool] | None:
-    """Words of a segment as a POSIX shell lexer reads them, with redirections removed. Returns the words, whether input
-    is redirected (`<`, `<<<`) and whether any redirection was present; None when the segment cannot be parsed."""
+_OPERATOR_CHARS = frozenset("<>|&;()")
+
+
+def _lex(segment: str) -> tuple[list[str], bool, bool, bool] | None:
+    """Words of a segment as a POSIX shell lexer reads them (whitespace splits words, quotes and escapes are removed,
+    operator runs stand apart), with redirections and their targets removed. Returns the words, whether input is
+    redirected or fed (`<`, `<<<`), whether any redirection was present, and whether a process substitution was seen;
+    None when the segment cannot be parsed (an unclosed quote)."""
     try:
         lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>|&;()")
-        lexer.whitespace_split = False
+        lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return None
     words: list[str] = []
-    fed = redirected = False
+    fed = redirected = proc_subst = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok and set(tok) <= set("<>|&;()") and ("<" in tok or ">" in tok):
-            redirected = True
-            fed = fed or "<" in tok
-            if words and words[-1].isdigit() and i > 0 and tokens[i - 1] == words[-1]:
-                words.pop()  # a file descriptor number (`2>x`)
-            i += 2  # the operator and its target
-            continue
-        if tok and set(tok) <= set("|&;()"):
+        if tok and set(tok) <= _OPERATOR_CHARS:
+            if tok.endswith(("<(", ">(")) or tok in {"<(", ">("}:
+                proc_subst = True
+            elif "<" in tok or ">" in tok:
+                redirected = True
+                fed = fed or "<" in tok
+                if words and words[-1].isdigit() and i > 0 and tokens[i - 1] == words[-1]:
+                    words.pop()  # a file descriptor number (`2>x`)
+                i += 2  # the operator and its target
+                continue
             i += 1
             continue
         words.append(tok)
         i += 1
-    return words, fed, redirected
+    return words, fed, redirected, proc_subst
 
 
 def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
@@ -556,33 +559,73 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
     return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
 
 
-def _peel(segment: str) -> str:
-    """The segment without `NAME=value` prefixes and leading redirections (used to find the first word)."""
-    for _ in range(40):
-        m = _ASSIGN_PREFIX.match(segment) or _REDIR_LEAD.match(segment)
-        if not m:
-            break
-        segment = segment[m.end() :]
-    return segment
+# Shell syntax found by shape, before any table of command names is consulted. Every pattern is linear: no nested
+# repeats, single characters and bounded classes only.
+_PROC_SUBST = re.compile(r"[<>]\(")
+_ANSI_C = re.compile(r"\$['\"]")
+# a redirection operator written against its target: `2>&1`, `&>>out`, `>|out`, `<in`, `>out`, `sh<<<'x'`; not `->`,
+# `=>`, `>=`, `<=`, and not an operator followed by a space (a comparison or a quote marker)
+_ATTACHED_REDIRECT = re.compile(
+    r"(?<![-=<>|&])(?:&>>?|\d{0,2}(?:>>|>&|>\||<<<|<<-?|<&|>)|<(?![\d-]|[A-Za-z/!?][^\s<>]{0,60}>))(?![\s=<>|&(])"
+)
+_HTML_TAG = re.compile(r"<[A-Za-z/!?][^\s<>]{0,60}>")
+_CONTRACTION = re.compile(r"^[A-Za-z]+(?:'(?:s|t|d|m|ll|re|ve)|')$", re.IGNORECASE)
+_WINDOWS_SHELLS = frozenset(["powershell", "pwsh", "cmd", "cscript", "wscript"])
+# words that follow a capitalized shell name in ordinary prose (`PowerShell is supported`)
+_PROSE_NEXT = frozenset(
+    [
+        "is", "are", "was", "were", "be", "been", "has", "have", "had", "can", "could", "will", "would", "should",
+        "may", "might", "must", "does", "do", "did", "the", "a", "an", "of", "for", "in", "on", "at", "to", "and",
+        "or", "as", "with", "without", "by", "from", "it", "its", "this", "that", "these", "those", "not", "no",
+        "also", "now", "then", "still", "only", "just", "only", "support", "supports", "supported", "script",
+        "scripts", "version", "versions", "shell", "shells", "session", "sessions", "profile", "module", "modules",
+    ]
+)  # fmt: skip
+_VERSION = re.compile(r"^v?\d[\d.x]*$")
+
+
+def _first_word_spliced(first: str) -> bool:
+    """A word at a command position that a shell would rewrite before running it: quotes, a backslash, a variable or a
+    brace in the middle (`r''m`, `r$''m`, `\\rm`, `$cmd`, `rm{,}`, `rm${IFS}x`). One enclosing quote pair and a
+    contraction are ordinary prose."""
+    if first[:1] == "$" and first[1:2] and (first[1].isalpha() or first[1] in "_{(\"'"):
+        return True
+    if len(first) > 1 and first[0] == first[-1] and first[0] in "'\"":
+        first = first[1:-1]
+    elif _CONTRACTION.match(first):
+        return False
+    return bool(re.search(r"['\"\\]|[A-Za-z0-9_][$]|[A-Za-z0-9_][{]", first))
+
+
+def _structural(segment: str) -> bool:
+    """Shell syntax that makes a line refused whatever its first word is."""
+    plain = _HTML_TAG.sub(" ", segment)  # a tag is refused by the HTML rule; its `>` is not a redirection
+    if _PROC_SUBST.search(segment) or _ANSI_C.search(segment) or _ATTACHED_REDIRECT.search(plain):
+        return True
+    words = segment.split(None, 1)
+    return bool(words) and _first_word_spliced(words[0])
 
 
 def _is_command(segment: str, depth: int = 0) -> bool:
     stripped = _strip_lead(segment)
-    peeled = _peel(stripped)
-    first = _FIRST_WORD.match(peeled)
-    if not first:
-        return False
-    if first.group().rsplit("/", 1)[-1].lower() in _CMD_ANY and len(peeled.split()) > 1:
-        return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
-    name = first.group().rstrip(":,").rsplit("/", 1)[-1]
-    if _family(name) not in _KNOWN and name.lower() not in _KNOWN:
-        return False  # prose or an unknown word; the lexer below runs only for a word the tables know
+    if _structural(stripped):
+        return True
     lexed = _lex(stripped)
     if lexed is None:
-        return True  # a known command word with a segment no shell lexer can parse: fail closed
-    words, fed, _ = lexed
+        # an unclosed quote: refuse when the word under the quote is a name the tables know
+        word = stripped.lstrip("'\"\\").split(None, 1)
+        return bool(word) and _is_known(word[0].rstrip("'\""))
+    words, fed, redirected, proc_subst = lexed
+    if proc_subst:
+        return True
     while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
         words.pop(0)  # NAME=value prefixes
+    if not words:
+        return False
+    if words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
+        return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
+    if not _is_known(words[0]):
+        return False  # prose or an unknown word; the structural layer above already judged the syntax
     words, script, dropped, exhausted = _unwrap(words)
     if exhausted:
         return True
@@ -593,7 +636,7 @@ def _is_command(segment: str, depth: int = 0) -> bool:
     name = words[0].rstrip(":,").rsplit("/", 1)[-1]
     fam = _family(name)
     rest = " ".join(words[1:])
-    after_wrapper = dropped > 0 or fed
+    after_wrapper = dropped > 0 or fed or redirected
     if fam in _CMD_ANY or name.lower() in _CMD_ANY:
         return len(words) > 1 or after_wrapper
     if fam in _EXEC_FAMILIES:
@@ -601,13 +644,38 @@ def _is_command(segment: str, depth: int = 0) -> bool:
             return len(words) > 1 or after_wrapper
         if after_wrapper:
             return True
-        return len(words) > 1 and bool(
-            _ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest)
-        )
+        if len(words) < 2:
+            return False
+        if fam in _WINDOWS_SHELLS and words[1].lower() not in _PROSE_NEXT and not _VERSION.match(words[1]):
+            return True  # these platforms ignore case: a capitalized name with a real operand is a command
+        return bool(_ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest))
     if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
         if len(words) < 2:
             return after_wrapper and name == name.lower()
         return name == name.lower() or bool(_ARGISH.search(" " + rest))
+    return False
+
+
+def _is_known(word: str) -> bool:
+    name = word.rstrip(":,").rsplit("/", 1)[-1]
+    return _family(name) in _KNOWN or name.lower() in _KNOWN
+
+
+_BLOCKQUOTE = re.compile(r"^[ \t]*(?:>[ \t]*)+")
+
+
+def _piece_has_command(piece: str) -> bool:
+    if _structural(_strip_lead(piece)) or _PROC_SUBST.search(piece):
+        return True
+    readings = [piece]
+    if (alt := _BLOCKQUOTE.sub("", piece)) != piece:
+        readings.append(alt)  # a leading `>` is a quote marker or a redirection: both readings are checked
+    for reading in readings:
+        if any(_is_command(seg) for seg in _SPLIT.split(reading)):
+            return True
+        redirected = bool(_REDIRECT.search(reading) or _HEREDOC.search(reading))
+        if redirected and _REDIRECT_CMD.match(_strip_lead(reading)):
+            return True
     return False
 
 
@@ -616,12 +684,7 @@ def _command_lines_in(text: str) -> int:
     for line in _logical_lines(text):
         pieces = [line]
         pieces += [m.group(1) for m in _CODE_SPAN.finditer(line)]  # an inline code span is read as a line of its own
-        hit = False
-        for piece in pieces:
-            redirected = bool(_REDIRECT.search(piece) or _HEREDOC.search(piece))
-            hit = hit or any(_is_command(seg) for seg in _SPLIT.split(piece))
-            hit = hit or (redirected and bool(_REDIRECT_CMD.match(_strip_lead(piece))))
-        count += int(hit)
+        count += int(any(_piece_has_command(piece) for piece in pieces))
     return count
 
 

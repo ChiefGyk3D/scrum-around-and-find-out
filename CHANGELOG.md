@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fix (#714, security review round 4): `safo-draft` detects shell syntax structurally before any command table: process
+  substitution, ANSI-C quotes, redirections and here-strings written against their target, and quote, backslash,
+  variable or brace splices in a first word, whatever the first word is. The lexer splits on whitespace as a shell does
+  and runs first; any redirection after a shell or evaluator family is a command; a leading `>` is read both as a quote
+  marker and as a redirection; capitalized `PowerShell` and `Cmd` with a real operand are refused. Over-blocking
+  (comparisons without spaces, lines starting with a backslash path) is documented in `docs/local-draft.md`.
 - Fix (#714, security review round 3): `safo-draft` no longer files model text unreviewed on `--yes`: the confirmation
   prompt is required, and the new `--post-without-review` flag (trusted scripts only) files without asking and logs a
   counts-only `unreviewed` event; no automation in this repository used `--yes` with drafts, only tests and docs. The
