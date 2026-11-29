@@ -258,16 +258,17 @@ def pytest_configure(config: pytest.Config) -> None:
         sshkeygen_gate.install_absence_simulation()
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    marked = sshkeygen_gate.skip_unmarked_absent(items, present=sshkeygen_gate.binary_present())
-    config.stash[_SKIPPED_FOR_SSH_KEYGEN] = marked
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    sshkeygen_gate.skip_unmarked_absent(items, present=sshkeygen_gate.binary_present())
 
 
-_SKIPPED_FOR_SSH_KEYGEN = pytest.StashKey[int]()
-
-
-def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
-    skipped = config.stash.get(_SKIPPED_FOR_SSH_KEYGEN, 0)
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    """Count the skips in the controller from the reports, so it also works under pytest-xdist."""
+    skipped = sum(
+        1
+        for report in terminalreporter.stats.get("skipped", [])
+        if isinstance(report.longrepr, tuple) and report.longrepr[2].endswith(sshkeygen_gate.REASON)
+    )
     if skipped:
         terminalreporter.write_sep(
             "=", f"{skipped} test(s) skipped: {sshkeygen_gate.REASON} (marker {sshkeygen_gate.MARKER})"
