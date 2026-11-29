@@ -53,7 +53,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TextIO
 
-from safo import bounded
+from safo import bounded, canary
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -128,7 +128,26 @@ _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a 
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
-_URL = re.compile(r"(?i)\b(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
+# A bare `www.` host autolinks after start, whitespace, `_`, `*`, `~` and `(`; other characters extend a longer token.
+_LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
+# A scheme URL is found by rewinding over letters only (cmark-gfm), so only a letter before it hides it: `xhttps://` is
+# the unsafe scheme `xhttps`, which GitHub leaves as text, while `-https://`, `.https://`, `/https://`, `@https://` and
+# `1https://` are all autolinked.
+_SCHEME_BEFORE = r"(?<![A-Za-z])"
+_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
+# GitHub links an email address in two ways, found by differential test against its renderer
+# (scripts/gfm_differential.py).
+# GitHub caps no length (local part, host label or whole address, measured up to 5000 characters), so none is
+# applied here; the angle host pattern is a superset of the scanner's (letters, digits, dots, hyphens) and stays linear.
+# A bare address (`a@b.c`) goes through the autolink extension: letters, digits and `.+-_` before the `@`, then a
+# dot-separated host that may begin with a dot (`a@.b.c` links). An address in angle brackets goes through the wider
+# cmark-gfm scanner (scanners.re): the local part may hold `.!#$%&'*+/=?^_`{|}~-`, and a one-label host is enough. Any
+# address is refused, because a mail link is never a link host on the allowlist; the over-block of an address written
+# as text is accepted on purpose: write `name at host` instead. Forms GitHub leaves as text (a quoted local part, an
+# unlisted mark at the end of a bare local part) have no match here unless a shorter address inside them does.
+# the lookbehind starts a match only at the start of a run, so a long run with no `@` is scanned once, not per start
+_EMAIL = re.compile(r"(?i)(?<![a-z0-9._+-])[a-z0-9._+-]+@[a-z0-9_-]*(?:\.[a-z0-9_-]+)+")
+_ANGLE_EMAIL = re.compile(r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9][a-z0-9.-]*>")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
@@ -138,7 +157,7 @@ _PIPE_TO_SHELL = re.compile(
     r"(?im)\|[ \t]*(?:(?:sudo|doas|env|exec|command|nohup)(?:[ \t]+-\S+)*[ \t]+)*"
     r"(?:[^\s|]*/)?(?:ba|z|k|da|fi|c|tc|a)?sh(?:ell)?(?:[ \t;&|)]|$)"
 )  # a pipe into a shell, bare, path-qualified (`/bin/sh`) or behind a wrapper (`sudo sh`)
-_WWW = re.compile(r"(?i)(?<![\w./@-])www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
+_WWW = re.compile(rf"(?i){_LINK_BEFORE}www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
 _OPTION_LINE = re.compile(r"(?m)^--")
 _BIDI = frozenset(chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x061C, 0x200E, 0x200F))
 _DRAFT_LINK_HOSTS = ("github.com", "docs.github.com", "claude.com")
@@ -967,8 +986,11 @@ def _unsafe_output_reasons(
     if "<img" in text.casefold():
         destinations += [m.group(1) for m in _IMG_SRC.finditer(text)]
     folded = text.casefold()
-    if "://" in text or "javascript:" in folded or "data:" in folded:
+    if "://" in text or any(mark in folded for mark in ("javascript:", "data:", "mailto:", "xmpp:")):
         destinations += [m.group() for m in _URL.finditer(text)]
+    if "@" in text:
+        destinations += [f"mailto:{m.group()}" for m in _EMAIL.finditer(text)]
+        destinations += [f"mailto:{m.group()[1:-1]}" for m in _ANGLE_EMAIL.finditer(text)]
     if "www." in folded:
         destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
     # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
@@ -1083,6 +1105,13 @@ def check_text(
 def _reason_class(reason: str) -> str:
     """A reason without its line number: the same refusal found in the body, the title or the join is one reason."""
     return re.sub(r"\s*\(line \d+\)", "", reason)
+
+
+def _reject_code(why: Sequence[str]) -> str:
+    """A fixed reason code for the events log; the reason text itself may quote private words and is never logged."""
+    if any(_UNCHECKED in x for x in why):
+        return "unchecked"
+    return "deny-matched" if any(_DENY_MARK in x for x in why) else "check-failed"
 
 
 def check_draft(
@@ -1394,7 +1423,9 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
     facts = _read_facts(args.facts, ctx.stdin)
     if not args.prompt and not facts:
         raise Failure("give a short prompt or --facts FILE", EXIT_ERROR)
-    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}\n\nFacts:\n{facts}"
+    block = canary.wrap(facts, "facts file") if facts else None
+    facts_part = f"\n\nFacts:\n{block.text}\n{canary.REMINDER}" if block else "\n\nFacts:\n"
+    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}{facts_part}"
     model = args.model or DRAFT_MODEL
     ctx.model, ctx.chars_in = model, len(prompt)
     if kind != "comment" and len(args.title) > MAX_TITLE_CHARS:  # refused before any model call; never echo the title
@@ -1404,8 +1435,24 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             EXIT_ERROR,
         )
     ctx.project = project_of(ctx.env, args.repo)
+    if block:  # logged before the call, so an oversize prompt, a timeout or a service failure is still counted
+        canary.log_event(ctx.env, ctx.now, "draft-github", "block", chars_in=block.chars)
     body = call_local(ctx.env, ctx.sleep, f"draft-{kind}", model, prompt, ctx.ids)
     ctx.drafted, ctx.chars_out = True, len(body)
+    if block and canary.leaked(body, block):  # the model echoed the canary: fail closed, show nothing it wrote
+        canary.log_event(
+            ctx.env,
+            ctx.now,
+            "draft-github",
+            "canary-hit",
+            "canary-echoed",
+            chars_in=block.chars,
+            chars_out=len(body),
+        )
+        ctx.out.write(f"--- draft {kind} withheld: the model output carried the untrusted-data canary ---\n")
+        ctx.out.write("NOT FILED. The draft failed these checks:\n  - canary echoed from untrusted facts\n")
+        ctx.settle("discarded")
+        return EXIT_REFUSED
     if len(body) > MAX_CHECK_CHARS:
         raise Failure(
             f"draft too long to check safely: {len(body)} characters, the limit is {MAX_CHECK_CHARS}. "
@@ -1438,6 +1485,15 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
         else:
             ctx.out.write(f"--- draft {kind} ---\n{body}\n--- end draft ---\n")
         if why:
+            canary.log_event(
+                ctx.env,
+                ctx.now,
+                "draft-github",
+                "validator-reject",
+                _reject_code(why),
+                chars_out=len(body),
+                count=len(why),
+            )
             ctx.out.write("NOT FILED. The draft failed these checks:\n" + "".join(f"  - {x}\n" for x in why))
             ctx.settle("discarded")
             return EXIT_REFUSED
@@ -1474,15 +1530,30 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
         return EXIT_OK
     grouped = "\n".join(f"{n} x {line}" for n, line in groups[:30])
     ctx.out.write(f"--- grouped (counted in code) ---\n{grouped}\n")
+    block = canary.wrap(grouped, "grouped log lines")
     what = "CI failure lines" if args.what == "ci-log" else "board drift lines"
     prompt = (
         f"Summarize these grouped {what} in exactly five short lines. The counts are correct; do not recount, "
-        f"regroup or invent items. No em dashes.\n\n{grouped}"
+        f"regroup or invent items. No em dashes.\n\n{block.text}\n{canary.REMINDER}"
     )
     ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
     ctx.project = project_of(ctx.env, None)
+    # logged before the call, so a timeout or a service failure is still counted
+    canary.log_event(ctx.env, ctx.now, "draft-digest", "block", chars_in=block.chars)
     summary = call_local(ctx.env, ctx.sleep, ctx.sub, DIGEST_MODEL, prompt, ctx.ids)
     ctx.chars_out = len(summary)
+    if canary.leaked(summary, block):  # fail closed: the summary is never shown
+        canary.log_event(
+            ctx.env,
+            ctx.now,
+            "draft-digest",
+            "canary-hit",
+            "canary-echoed",
+            chars_in=block.chars,
+            chars_out=len(summary),
+        )
+        ctx.out.write("--- summary withheld: the model output carried the untrusted-data canary ---\n")
+        return EXIT_REFUSED
     ctx.out.write(f"--- summary (local model) ---\n{summary}\n")
     return EXIT_OK
 
@@ -1497,6 +1568,7 @@ class Ctx:
         self.project = NO_ID
         self.drafted = False
         self.outcome, self.recorded = NO_ID, False
+        self.now = dt.datetime.now(dt.UTC)
 
     @property
     def call_id(self) -> str:
@@ -1594,6 +1666,7 @@ def main(
         err.write("safo-draft: give a subcommand (issue, pr, comment, digest) or --report\n")
         return EXIT_ERROR
     ctx = Ctx(env, out, err, stdin, sleep, args.cmd)
+    ctx.now = now or ctx.now
     code = EXIT_OK
     try:
         code = _digest(args, ctx) if args.cmd == "digest" else _draft(args, ctx)
