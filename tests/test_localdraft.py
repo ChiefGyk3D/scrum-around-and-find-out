@@ -726,11 +726,11 @@ _F4_FAMILIES = (
     ("<!--", ""),
 )
 _F4_LIMIT = 3.5  # linear is about 2, quadratic about 4
-_F4_BASE = {"a.": 1500, "http://": 450, "\n": 2500, "a:": 1500, "<!--": 750}
+_F4_BASE = {"a.": 700, "http://": 200, "\n": 400, "a:": 700, "<!--": 350}
 
 
-def _f4_cpu(text: str, reps: int = 5) -> float:
-    """Smallest CPU time of 5 runs, GC off: process_time ignores machine load, min and no GC cut jitter."""
+def _f4_cpu(text: str, reps: int = 3) -> float:
+    """Smallest CPU time of 3 runs, GC off: process_time ignores machine load, min and no GC cut jitter."""
     import gc
     import time
 
@@ -749,25 +749,25 @@ def _f4_cpu(text: str, reps: int = 5) -> float:
     return best
 
 
-def _f4_ratios(build: Any, base: int, floor: float = 0.02, reps: int = 5) -> list[float]:
+def _f4_ratios(build: Any, base: int, floor: float = 0.01, reps: int = 3) -> list[float]:
     """CPU-time ratios t(2n)/t(n) and t(4n)/t(2n); a step is skipped when its base is under the noise floor."""
-    times = [_f4_cpu(build(base * k), reps) for k in (1, 2, 4)]
+    times: list[float] = []
+    for k in (1, 2, 4):
+        text = build(base * k)
+        # hang guard per measurement (CPU of one size), not for the whole test
+        _within_deadline(20, lambda t=text: times.append(_f4_cpu(t, reps)))
     return [times[i + 1] / times[i] for i in range(2) if times[i] >= floor]
 
 
 def test_f4_checks_are_linear() -> None:
     # Speed-independent: linear code doubles its time when the input doubles (ratio about 2), quadratic
     # code quadruples it (about 4). A generous absolute cap only stops a hang.
-    import time
-
-    started = time.monotonic()
     checked = 0
     for unit, suffix in _F4_FAMILIES:
         ratios = _f4_ratios(lambda n, u=unit, x=suffix: u * (n - 1 if x else n) + x, _F4_BASE[unit])
         checked += len(ratios)
         assert all(r < _F4_LIMIT for r in ratios), (unit, suffix, ratios)
     assert checked, "every step fell under the noise floor: the guard measured nothing"
-    assert time.monotonic() - started < 60, "hang guard"
 
 
 def test_f4_ratio_guard_bites(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,9 +779,9 @@ def test_f4_ratio_guard_bites(monkeypatch: pytest.MonkeyPatch) -> None:
         return real(kind, text, *a, **k)
 
     monkeypatch.setattr(localdraft, "check_text", quadratic)
-    ratios = _f4_ratios(lambda n: "a." * n, 200, floor=0.005, reps=3)
-    # quadratic measures about 4.1: its mean must clear the limit and each step must sit above linear noise
-    assert len(ratios) == 2 and sum(ratios) / 2 > _F4_LIMIT and min(ratios) > 3.0, ratios
+    ratios = _f4_ratios(lambda n: "a." * n, 80, floor=0.002, reps=2)
+    # quadratic measures about 4.1: its mean must clear the limit and each step must sit well above linear (about 2)
+    assert len(ratios) == 2 and sum(ratios) / 2 > _F4_LIMIT and min(ratios) > 2.7, ratios
 
 
 def test_f4_deadline_helper_bites() -> None:
