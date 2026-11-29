@@ -584,17 +584,67 @@ _PROSE_NEXT = frozenset(
 _VERSION = re.compile(r"^v?\d[\d.x]*$")
 
 
-def _first_word_spliced(first: str) -> bool:
-    """A word at a command position that a shell would rewrite before running it: quotes, a backslash, a variable or a
-    brace in the middle (`r''m`, `r$''m`, `\\rm`, `$cmd`, `rm{,}`, `rm${IFS}x`). One enclosing quote pair and a
-    contraction are ordinary prose."""
-    if first[:1] == "$" and first[1:2] and (first[1].isalpha() or first[1] in "_{(\"'"):
-        return True
+_ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _first_word_spliced(first: str, has_args: bool = True) -> bool:
+    """A word at a command position that a shell would rewrite before running it: quotes, a backslash, a variable, a
+    positional or special parameter, or a brace in the middle (`r''m`, `r$''m`, `\\rm`, `$cmd`, `$1`, `$@`, `rm{,}`,
+    `rm${IFS}x`). One enclosing quote pair and a contraction are ordinary prose."""
+    core = first
     if len(first) > 1 and first[0] == first[-1] and first[0] in "'\"":
-        first = first[1:-1]
+        core = first[1:-1]
     elif _CONTRACTION.match(first):
         return False
-    return bool(re.search(r"['\"\\]|[A-Za-z0-9_][$]|[A-Za-z0-9_][{]", first))
+    if has_args and core[:1] == "$" and core[1:2] and (core[1].isalnum() or core[1] in "_{(\"'@*#?!-$"):
+        return True
+    return bool(re.search(r"['\"\\]|[A-Za-z0-9_][$]|[A-Za-z0-9_][{]", core))
+
+
+def _effective_spliced(segment: str, has_args: bool = True) -> bool:
+    """The splice test on the effective command word, taken from the un-lexed words: assignment prefixes, redirection
+    words and wrapper words (and, after a wrapper, up to a few option operands) are passed over."""
+    wrapper = False
+    for word in segment.split()[:8]:
+        if _first_word_spliced(word, has_args):
+            return True
+        base = word.rsplit("/", 1)[-1].lower()
+        if _ASSIGN_WORD.match(word) or word[:1] in "<>" or word[:1] == "-":
+            continue
+        if base in _WRAPPERS:
+            wrapper = True
+            continue
+        if not wrapper:
+            return False
+    return False
+
+
+def _unclosed_hit(segment: str) -> bool:
+    """A segment with an unclosed quote cannot be lexed. After assignment prefixes, redirection words and wrappers, a
+    word the tables know (the effective command, or one of the next few words after a wrapper) is refused."""
+    wrapper = False
+    skip = 0
+    for word in segment.split()[:10]:
+        plain = word.strip("'\"\\")
+        if skip:
+            skip -= 1  # the target of a redirection word that stood alone
+            continue
+        if plain and set(plain) <= set("<>&0123456789"):
+            skip = 1
+            continue
+        if _ASSIGN_WORD.match(plain) or plain[:1] in "<>" or plain[:1] == "-" or not plain:
+            continue
+        base = plain.rsplit("/", 1)[-1].lower()
+        if base in _CMD_ANY:
+            return True  # sudo, doas, xargs and the rest are commands themselves
+        if base in _WRAPPERS:
+            wrapper = True
+            continue
+        if _is_known(plain):
+            return True
+        if not wrapper:
+            return False
+    return False
 
 
 def _structural(segment: str) -> bool:
@@ -602,8 +652,7 @@ def _structural(segment: str) -> bool:
     plain = _HTML_TAG.sub(" ", segment)  # a tag is refused by the HTML rule; its `>` is not a redirection
     if _PROC_SUBST.search(segment) or _ANSI_C.search(segment) or _ATTACHED_REDIRECT.search(plain):
         return True
-    words = segment.split(None, 1)
-    return bool(words) and _first_word_spliced(words[0])
+    return _effective_spliced(segment, len(segment.split(None, 2)) > 1)
 
 
 def _is_command(segment: str, depth: int = 0) -> bool:
@@ -612,9 +661,7 @@ def _is_command(segment: str, depth: int = 0) -> bool:
         return True
     lexed = _lex(stripped)
     if lexed is None:
-        # an unclosed quote: refuse when the word under the quote is a name the tables know
-        word = stripped.lstrip("'\"\\").split(None, 1)
-        return bool(word) and _is_known(word[0].rstrip("'\""))
+        return _unclosed_hit(stripped)  # an unclosed quote: refuse when the effective word is one the tables know
     words, fed, redirected, proc_subst = lexed
     if proc_subst:
         return True
@@ -622,6 +669,8 @@ def _is_command(segment: str, depth: int = 0) -> bool:
         words.pop(0)  # NAME=value prefixes
     if not words:
         return False
+    if (len(words) > 1 or words[0][:1] != "$") and any(c in words[0] for c in "${`"):
+        return True  # a command word that still holds an expansion after lexing is not a plain word
     if words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
         return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
     if not _is_known(words[0]):
@@ -633,6 +682,8 @@ def _is_command(segment: str, depth: int = 0) -> bool:
         return True
     if not words:
         return False
+    if (len(words) > 1 or words[0][:1] != "$") and any(c in words[0] for c in "${`"):
+        return True
     name = words[0].rstrip(":,").rsplit("/", 1)[-1]
     fam = _family(name)
     rest = " ".join(words[1:])

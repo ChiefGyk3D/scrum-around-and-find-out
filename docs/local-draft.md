@@ -227,10 +227,16 @@ Layer two is the family tables. A line, an inline code span, or a segment after 
 prompt marker (`$`, `#`, `>`, `%`) is read with a POSIX shell lexer (whitespace splits words, quotes and escapes are
 removed, operators stand apart), after list markers, quotes, headings and `NAME=value` prefixes are removed, and the
 first word the lexer returns is looked up. A shell or evaluator family with any redirection is a command. A segment
-with an unclosed quote is refused when the word under the quote is in a table. A chain of wrappers that runs out of
+with an unclosed quote is refused when its effective command word (after `NAME=value` prefixes, redirection words and
+wrappers) is in a table. A chain of wrappers that runs out of
 words is refused. Backslash continuations are joined first.
 
-New over-blocking from layer one, accepted on purpose: a comparison written without spaces (`p95>200ms`, `a<b` is
+The splice test follows the effective command word: it looks past assignment prefixes and wrappers, and refuses a
+positional or special parameter (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`, `$-`, `$$`) as a command word with arguments, and
+any lexed command word that still holds `$`, a brace or a backtick. A lone `$1` in a code span is prose and passes.
+
+New over-blocking from layer one, accepted on purpose: a line that starts with a dollar amount and more words (`$5 per
+run`), a line that starts with `NAME="two words" word`, a comparison written without spaces (`p95>200ms`, `a<b` is
 already refused as HTML), a quotation line that starts with `>` and no space, a path or word in the middle of prose
 that starts a line with a backslash, a quote splice or `$` inside the first word of a line (a Windows drive path at the start
 of a line), and any line holding `<(`, `>(` or `$'`. To reword, write a space around the comparison operator, put a

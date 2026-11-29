@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix (#714, review items on round 4): the `safo-draft` splice test follows the effective command word past
+  assignment prefixes and wrappers, refuses positional and special parameters (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`,
+  `$-`, `$$`) as a command word with arguments and any lexed command word still holding `$`, a brace or a backtick;
+  an unclosed quote is judged on the effective word after prefixes, redirection words and wrappers. Over-blocking is in
+  `docs/local-draft.md`.
 - Fix (#714, security review round 4): `safo-draft` detects shell syntax structurally before any command table: process
   substitution, ANSI-C quotes, redirections and here-strings written against their target, and quote, backslash,
   variable or brace splices in a first word, whatever the first word is. The lexer splits on whitespace as a shell does
