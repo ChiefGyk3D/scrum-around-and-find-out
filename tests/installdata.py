@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import sshkeys
 from safo_broker_install import Hooks, Layout, default_fetch, default_self_test, make_hooks
 from unitdata import UNIT_DIR
 
@@ -46,8 +47,8 @@ def git(repo: Path, *args: str, input_text: str | None = None) -> str:
 
 
 def make_key(path: Path) -> str:
-    """Create a throwaway ed25519 key pair at `path`; return the public key text (type and key)."""
-    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f", str(path)])
+    """Create a throwaway ed25519 key pair at `path` (in process); return the public key text (type and key)."""
+    sshkeys.write_ed25519(path, comment="throwaway")
     return " ".join(Path(f"{path}.pub").read_text().split()[:2])
 
 

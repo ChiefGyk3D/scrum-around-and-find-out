@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+import sshkeygen_gate
 from fakegh import FakeGitHub
 from hooksdata import agents_file, set_mode, set_probe
 from safo.graphql import Client
@@ -179,7 +180,8 @@ def client(fake: FakeGitHub, sleeps: list[float]) -> Client:
 
 @pytest.fixture(scope="session")
 def _gemini_session_keys(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Two software ed25519 keys made once per session by ssh-keygen (public halves only matter to the code under test).
+    """Two software ed25519 keys made once per session in process, so no test needs the OpenSSH client just to start
+    (public halves only matter to the code under test).
     A real approval key is a hardware sk key; see docs/gemini.md for what a software key cannot prove."""
     from geminidata import make_key
 
@@ -249,3 +251,25 @@ def strict_only(_private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
     for name in ("SAFO_AGENTS", "SAFO_AGENTS_LOCAL"):
         monkeypatch.delenv(name, raising=False)
     return strict
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if sshkeygen_gate.simulating_absence():
+        sshkeygen_gate.install_absence_simulation()
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    sshkeygen_gate.skip_marked_absent(items, present=sshkeygen_gate.binary_present())
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    """Count the skips in the controller from the reports, so it also works under pytest-xdist."""
+    skipped = sum(
+        1
+        for report in terminalreporter.stats.get("skipped", [])
+        if isinstance(report.longrepr, tuple) and report.longrepr[2].endswith(sshkeygen_gate.REASON)
+    )
+    if skipped:
+        terminalreporter.write_sep(
+            "=", f"{skipped} test(s) skipped: {sshkeygen_gate.REASON} (marker {sshkeygen_gate.MARKER})"
+        )

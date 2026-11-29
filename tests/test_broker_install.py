@@ -38,6 +38,7 @@ def do_install(w: World, version: str, **kw: object) -> install.Report:
 # ---- the happy path and the dry-run default -------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_dry_run_is_the_default_and_changes_nothing(world: World) -> None:
     world.release("1.0.0")
     before = world.tree_snapshot(world.root)
@@ -51,6 +52,7 @@ def test_dry_run_is_the_default_and_changes_nothing(world: World) -> None:
     assert not (world.layout.version_file).exists()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_apply_installs_a_good_signed_tag(world: World) -> None:
     sha = world.release("1.0.0")
     report = do_install(world, "1.0.0", apply=True)
@@ -75,6 +77,7 @@ def test_apply_installs_a_good_signed_tag(world: World) -> None:
     assert "install 1.0.0" in log
 
 
+@pytest.mark.needs_ssh_keygen
 def test_review_shows_versions_signer_commit_and_dependency_changes(world: World) -> None:
     world.release("1.0.0")
     do_install(world, "1.0.0", apply=True)
@@ -91,6 +94,7 @@ def test_review_shows_versions_signer_commit_and_dependency_changes(world: World
     assert "index.example.invalid" in text
 
 
+@pytest.mark.needs_ssh_keygen
 def test_wrong_confirmation_stops_before_any_change(world: World) -> None:
     world.release("1.0.0")
     world.answer = "1.0.1"
@@ -121,6 +125,7 @@ def test_refuses_a_lightweight_tag(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_tag_signed_by_a_key_not_in_the_signers_file(world: World, tmp_path: Path) -> None:
     other = tmp_path / "otherkey"
     make_key(other)
@@ -130,6 +135,7 @@ def test_refuses_a_tag_signed_by_a_key_not_in_the_signers_file(world: World, tmp
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_tag_signed_by_an_approval_key(world: World, tmp_path: Path) -> None:
     """The approval keys live in another file; the release signers file does not list them."""
     approval = tmp_path / "approvalkey"
@@ -141,6 +147,7 @@ def test_refuses_a_tag_signed_by_an_approval_key(world: World, tmp_path: Path) -
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_tampered_tag_object(world: World) -> None:
     world.release("1.0.0")
     raw = git(world.repo, "cat-file", "tag", "v1.0.0")
@@ -151,6 +158,7 @@ def test_refuses_a_tampered_tag_object(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_signed_tag_object_stored_under_another_name(world: World) -> None:
     """A genuine signed v1.0.0 object replayed as v9.9.9 verifies, but its own name line says v1.0.0."""
     world.release("1.0.0")
@@ -159,6 +167,7 @@ def test_refuses_a_signed_tag_object_stored_under_another_name(world: World) -> 
         do_install(world, "9.9.9")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_tag_whose_name_disagrees_with_the_codes_version(world: World) -> None:
     world.commit_release("1.0.0", code_version="0.9.0")
     world.sign_tag("v1.0.0")
@@ -196,6 +205,7 @@ def test_parse_tag_object_returns_the_commit() -> None:
 # ---- the version floor and monotonic rules ------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_lower_version_and_an_equal_one(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -207,6 +217,7 @@ def test_refuses_a_lower_version_and_an_equal_one(world: World) -> None:
     assert current_name(world.layout) == "1.1.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_reinstall_flag_allows_the_same_version_under_a_new_directory(world: World) -> None:
     world.release("1.0.0")
     do_install(world, "1.0.0", apply=True)
@@ -216,6 +227,7 @@ def test_reinstall_flag_allows_the_same_version_under_a_new_directory(world: Wor
     assert os.readlink(world.layout.opt_dir / "previous").endswith("releases/1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_downgrade_needs_the_explicit_flag_naming_the_version_and_keeps_the_highest(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -228,6 +240,7 @@ def test_downgrade_needs_the_explicit_flag_naming_the_version_and_keeps_the_high
     assert "downgrade" in world.layout.log_file.read_text()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_floor_refuses_even_with_the_downgrade_flag(world: World) -> None:
     world.release("1.0.0")
     world.layout.floor_file.write_text("1.0.1\n")
@@ -235,6 +248,7 @@ def test_the_floor_refuses_even_with_the_downgrade_flag(world: World) -> None:
         do_install(world, "1.0.0", apply=True, allow_downgrade="1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_missing_floor_file_refuses(world: World) -> None:
     world.release("1.0.0")
     world.layout.floor_file.unlink()
@@ -242,6 +256,7 @@ def test_a_missing_floor_file_refuses(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_version_file_missing_with_a_live_install_refuses(world: World) -> None:
     world.release("1.0.0")
     do_install(world, "1.0.0", apply=True)
@@ -251,6 +266,7 @@ def test_a_version_file_missing_with_a_live_install_refuses(world: World) -> Non
         do_install(world, "1.1.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_garbled_version_file_refuses(world: World) -> None:
     world.release("1.0.0")
     world.layout.version_file.write_text("banana\n")
@@ -261,6 +277,7 @@ def test_a_garbled_version_file_refuses(world: World) -> None:
 # ---- root-owned file rules ----------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_signers_file_writable_by_the_group(world: World) -> None:
     world.release("1.0.0")
     world.layout.signers.chmod(0o664)
@@ -268,6 +285,7 @@ def test_refuses_a_signers_file_writable_by_the_group(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_signers_file_that_is_a_symlink(world: World, tmp_path: Path) -> None:
     world.release("1.0.0")
     real = tmp_path / "elsewhere"
@@ -278,6 +296,7 @@ def test_refuses_a_signers_file_that_is_a_symlink(world: World, tmp_path: Path) 
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_file_owned_by_someone_else(world: World) -> None:
     world.release("1.0.0")
     other = Layout(**{**world.layout.__dict__, "uid": os.getuid() + 1})
@@ -285,6 +304,7 @@ def test_refuses_a_file_owned_by_someone_else(world: World) -> None:
         install.install("1.0.0", other, world.hooks(), out=lambda s: None)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_group_writable_parent_directory(world: World) -> None:
     world.release("1.0.0")
     world.layout.signers.parent.chmod(0o775)
@@ -292,6 +312,7 @@ def test_refuses_a_group_writable_parent_directory(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_an_opt_dir_that_is_a_symlink(world: World, tmp_path: Path) -> None:
     world.release("1.0.0")
     real = tmp_path / "realopt"
@@ -346,6 +367,7 @@ def test_lock_parser_refuses(text: str) -> None:
         install.parse_lock(text)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_dependency_without_a_hash_refuses_the_release(world: World) -> None:
     make_wheel(world.wheels, "otherdep", "2.0")
     lock = "fakedep==1.0 --hash=sha256:" + "a" * 64 + "\notherdep==2.0\n"
@@ -354,6 +376,7 @@ def test_a_dependency_without_a_hash_refuses_the_release(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_sdist_in_the_download_is_refused(world: World) -> None:
     world.release("1.0.0")
     (world.wheels / "fakedep-1.0.tar.gz").write_bytes(b"not a wheel")
@@ -361,6 +384,7 @@ def test_an_sdist_in_the_download_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_with_the_wrong_hash_is_refused(world: World) -> None:
     world.release("1.0.0")
     wheel = next(world.wheels.iterdir())
@@ -369,6 +393,7 @@ def test_a_wheel_with_the_wrong_hash_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_the_lock_does_not_name_is_refused(world: World) -> None:
     world.release("1.0.0")
     make_wheel(world.wheels, "surprise", "1.0")
@@ -376,6 +401,7 @@ def test_a_wheel_the_lock_does_not_name_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_locked_package_with_no_wheel_is_refused(world: World) -> None:
     good = hashlib.sha256(next(world.wheels.iterdir()).read_bytes()).hexdigest()
     world.release("1.0.0", lock=lock_text([("fakedep", "1.0", [good]), ("ghost", "1.0", ["b" * 64])]))
@@ -400,6 +426,7 @@ def test_wheel_filenames_are_strict(bad: str) -> None:
     install.check_wheel_name("fakedep-1.0-py3-none-any.whl")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_member_with_path_traversal_is_refused(world: World) -> None:
     for w in world.wheels.iterdir():
         w.unlink()
@@ -409,6 +436,7 @@ def test_a_wheel_member_with_path_traversal_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_with_an_absolute_member_is_refused(world: World) -> None:
     for w in world.wheels.iterdir():
         w.unlink()
@@ -418,6 +446,7 @@ def test_a_wheel_with_an_absolute_member_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_with_a_pth_file_is_refused(world: World) -> None:
     for w in world.wheels.iterdir():
         w.unlink()
@@ -427,6 +456,7 @@ def test_a_wheel_with_a_pth_file_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_with_console_scripts_or_data_scripts_is_refused(world: World) -> None:
     for files, why in (
         ({"fakedep-1.0.dist-info/entry_points.txt": b"[console_scripts]\nx = fakedep:main\n"}, "entry"),
@@ -502,6 +532,7 @@ def test_real_pip_refuses_an_unhashed_requirement_and_accepts_a_hashed_wheel(tmp
 # ---- build, self-test with the real venv, units ----------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_staged_venv_imports_the_broker_and_its_dependency(world: World) -> None:
     world.release("1.0.0")
     hooks = world.hooks(
@@ -511,6 +542,7 @@ def test_the_staged_venv_imports_the_broker_and_its_dependency(world: World) -> 
     assert current_name(world.layout) == "1.0.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failing_self_test_leaves_nothing_active(world: World) -> None:
     world.release("1.0.0")
     hooks = world.hooks(
@@ -523,6 +555,7 @@ def test_a_failing_self_test_leaves_nothing_active(world: World) -> None:
     assert [p.name for p in (world.layout.opt_dir / "releases").iterdir()] == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_installed_source_matches_the_verified_commit_and_extras_are_refused(world: World) -> None:
     world.release("1.0.0")
     do_install(world, "1.0.0", apply=True)
@@ -543,6 +576,7 @@ def test_the_installed_source_matches_the_verified_commit_and_extras_are_refused
     assert any("__main__.py" in p for p in install.verify_manifest(clone))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_tracked_symlink_in_the_release_tree_is_refused(world: World) -> None:
     world.commit_release("1.0.0")
     (world.repo / "src/safo/leak.py").symlink_to("/etc/passwd")
@@ -553,6 +587,7 @@ def test_a_tracked_symlink_in_the_release_tree_is_refused(world: World) -> None:
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_unit_verifier_is_run_on_the_staged_units_and_can_veto(world: World) -> None:
     world.release("1.0.0")
 
@@ -590,6 +625,7 @@ def test_default_unit_verifier_accepts_the_shipped_units_and_rejects_a_bad_one(w
 
 
 @pytest.mark.parametrize("point", FAULT_POINTS)
+@pytest.mark.needs_ssh_keygen
 def test_a_crash_at_every_point_leaves_the_old_or_the_new_release_active(world: World, point: str) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -625,6 +661,7 @@ def test_a_crash_at_every_point_leaves_the_old_or_the_new_release_active(world: 
 @pytest.mark.parametrize(
     "point", [p for p in FAULT_POINTS if p not in ("before_build", "after_build", "before_swap", "after_version_write")]
 )
+@pytest.mark.needs_ssh_keygen
 def test_an_error_after_activation_rolls_back_and_keeps_the_version_file(world: World, point: str) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -640,6 +677,7 @@ def test_an_error_after_activation_rolls_back_and_keeps_the_version_file(world: 
     assert unit == (world.layout.opt_dir / "releases" / "1.0.0" / "units" / "safo-broker.service").read_text()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_health_check_failure_rolls_back(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -652,6 +690,7 @@ def test_a_health_check_failure_rolls_back(world: World) -> None:
     assert ("try-restart", "safo-broker.socket", "safo-broker.service") in world.calls
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failed_first_install_leaves_no_current_link(world: World) -> None:
     world.release("1.0.0")
     world.health_fails = True
@@ -661,6 +700,7 @@ def test_a_failed_first_install_leaves_no_current_link(world: World) -> None:
     assert not world.layout.version_file.exists()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_swap_is_a_rename_over_a_temporary_link(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.release("1.0.0")
     seen: list[tuple[str, str]] = []
@@ -677,6 +717,7 @@ def test_the_swap_is_a_rename_over_a_temporary_link(world: World, monkeypatch: p
     assert not os.readlink(world.layout.opt_dir / "current").startswith("/")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_previous_releases_are_kept_and_old_ones_pruned(world: World) -> None:
     for v in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
         world.release(v)
@@ -686,6 +727,7 @@ def test_previous_releases_are_kept_and_old_ones_pruned(world: World) -> None:
     assert os.readlink(world.layout.opt_dir / "previous").endswith("releases/1.2.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_swaps_back_and_restores_the_units(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0", units={"safo-broker.socket": socket_v2()})
@@ -705,6 +747,7 @@ def test_rollback_swaps_back_and_restores_the_units(world: World) -> None:
     assert install.rollback(world.layout, world.hooks(), out=lambda s: None) == "1.1.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_with_nothing_to_roll_back_to_refuses(world: World) -> None:
     world.release("1.0.0")
     do_install(world, "1.0.0", apply=True)
@@ -712,6 +755,7 @@ def test_rollback_with_nothing_to_roll_back_to_refuses(world: World) -> None:
         install.rollback(world.layout, world.hooks(), out=lambda s: None)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_refuses_a_release_below_the_floor(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -723,6 +767,7 @@ def test_rollback_refuses_a_release_below_the_floor(world: World) -> None:
     assert current_name(world.layout) == "1.1.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_refuses_a_previous_link_that_points_outside_the_releases(world: World, tmp_path: Path) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -735,6 +780,7 @@ def test_rollback_refuses_a_previous_link_that_points_outside_the_releases(world
     assert current_name(world.layout) == "1.1.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_to_a_named_version(world: World) -> None:
     for v in ("1.0.0", "1.1.0", "1.2.0"):
         world.release(v)
@@ -749,6 +795,7 @@ def test_rollback_to_a_named_version(world: World) -> None:
 # ---- the state directory is never touched ----------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_installer_never_touches_the_state_directory(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -835,6 +882,7 @@ def test_the_state_directory_guard_bites_on_a_later_use_of_the_constant_or_the_l
     assert any("STATE_DIR" in f for f in state_directory_uses(in_the_exempted_tuple))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_apply_as_a_non_root_user_is_refused_by_the_cli(world: World) -> None:
     world.release("1.0.0")
     if os.geteuid() == 0:
@@ -844,6 +892,7 @@ def test_apply_as_a_non_root_user_is_refused_by_the_cli(world: World) -> None:
         install.main(["install", "1.0.0", "--apply"], layout=real, hooks=world.hooks())
 
 
+@pytest.mark.needs_ssh_keygen
 def test_cli_dry_run_default_and_plan(world: World, capsys: pytest.CaptureFixture[str]) -> None:
     world.release("1.0.0")
     assert install.main(["install", "1.0.0"], layout=world.layout, hooks=world.hooks()) == 0
@@ -859,6 +908,7 @@ def test_cli_dry_run_default_and_plan(world: World, capsys: pytest.CaptureFixtur
 # ---- review round 1: state directory, locking, stale policy, self-test sandbox -------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_work_directory_the_group_can_write(world: World) -> None:
     world.release("1.0.0")
     world.layout.work_dir.mkdir(mode=0o700)
@@ -868,6 +918,7 @@ def test_refuses_a_work_directory_the_group_can_write(world: World) -> None:
     assert current_name(world.layout) is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_a_work_directory_that_is_a_symlink(world: World, tmp_path: Path) -> None:
     world.release("1.0.0")
     elsewhere = tmp_path / "elsewhere"
@@ -878,6 +929,7 @@ def test_refuses_a_work_directory_that_is_a_symlink(world: World, tmp_path: Path
     assert list(elsewhere.iterdir()) == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_refuses_an_installer_state_directory_the_group_can_write(world: World) -> None:
     world.release("1.0.0")
     world.layout.version_file.parent.chmod(0o775)
@@ -885,6 +937,7 @@ def test_refuses_an_installer_state_directory_the_group_can_write(world: World) 
         do_install(world, "1.0.0", apply=True)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_second_install_while_one_holds_the_lock_is_refused(world: World) -> None:
     import fcntl
 
@@ -903,6 +956,7 @@ def test_a_second_install_while_one_holds_the_lock_is_refused(world: World) -> N
     assert current_name(world.layout) == "1.0.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_floor_raised_during_the_review_is_honored_before_the_swap(world: World) -> None:
     world.release("1.0.0")
 
@@ -919,6 +973,7 @@ def test_a_floor_raised_during_the_review_is_honored_before_the_swap(world: Worl
     assert [p.name for p in (world.layout.opt_dir / "releases").iterdir()] == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_version_recorded_during_the_review_is_honored_before_the_swap(world: World) -> None:
     world.release("1.0.0")
 
@@ -1068,6 +1123,7 @@ def test_a_failed_sandboxed_self_test_fails_the_install_and_names_no_state(tmp_p
 @pytest.mark.parametrize(
     "member", ["fakedep-1.0.data/data/bin/python", "fakedep-1.0.data/headers/x.h", "fakedep-1.0.data/data/etc/x"]
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_data_scheme_outside_site_packages_is_refused(world: World, member: str) -> None:
     for w in world.wheels.iterdir():
         w.unlink()
@@ -1077,6 +1133,7 @@ def test_a_wheel_data_scheme_outside_site_packages_is_refused(world: World, memb
         do_install(world, "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_wheel_purelib_data_scheme_is_still_accepted(world: World) -> None:
     for w in world.wheels.iterdir():
         w.unlink()
@@ -1102,6 +1159,7 @@ def test_the_venv_bin_check_refuses_extra_files_and_a_regular_interpreter(tmp_pa
         install.check_venv_bin(bin_dir)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rollback_validates_the_installer_state_directory(world: World) -> None:
     world.release("1.0.0")
     world.release("1.1.0")
@@ -1113,6 +1171,7 @@ def test_rollback_validates_the_installer_state_directory(world: World) -> None:
     assert current_name(world.layout) == "1.1.0"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_file_dropped_into_the_venv_bin_by_the_install_step_is_caught(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1146,6 +1205,7 @@ def mode_map(release: Path) -> dict[str, int]:
 
 
 @pytest.mark.parametrize("mask", [0o002, 0o077, 0o022, 0o000])
+@pytest.mark.needs_ssh_keygen
 def test_the_activated_release_has_the_same_modes_under_any_caller_umask(world: World, mask: int) -> None:
     world.release("1.0.0")
     old = os.umask(mask)
@@ -1169,6 +1229,7 @@ def test_the_activated_release_has_the_same_modes_under_any_caller_umask(world: 
     assert modes == mode_map(other.layout.opt_dir / "releases" / "1.0.0")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_files_copied_group_writable_by_the_environment_builder_are_normalized(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1219,6 +1280,7 @@ def test_normalization_never_follows_a_symlink(world: World, tmp_path: Path) -> 
         install.check_links(tree)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_build_runs_under_an_explicit_umask(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.release("1.0.0")
     seen: list[int] = []
@@ -1241,6 +1303,7 @@ def test_the_build_runs_under_an_explicit_umask(world: World, monkeypatch: pytes
     assert seen == [0o022]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_log_and_the_version_record_are_root_only(world: World) -> None:
     """Nothing but the installer reads them, so neither is world readable."""
     world.release("1.0.0")
