@@ -1154,6 +1154,33 @@ _DEAF_CODE = (
     "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
     "print('up', flush=True); print('deaf-child-stderr', file=sys.stderr, flush=True); time.sleep(60)"
 )
+_SILENT_CODE = "import time; time.sleep(30)"  # never prints a ready line
+_EXITS_CODE = "import sys; print('early-exit-stderr', file=sys.stderr); sys.exit(0)"  # exits before its ready line
+_PARTIAL_CODE = (
+    "import sys, time; sys.stdout.write('partial-no-newline'); sys.stdout.flush(); time.sleep(30)"  # no line end, ever
+)
+
+
+def _read_until_line(fd: int, timeout: float) -> tuple[bytes, str]:
+    """Read from fd until a newline, EOF or the overall deadline; return (bytes read, "line" | "eof" | "timeout").
+
+    select() only says some bytes or EOF are waiting, so a partial line with no newline would block a readline() for
+    as long as the child stalls. This reads with os.read under one deadline, so it can never block past timeout."""
+    deadline = time.monotonic() + timeout
+    data = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return data, "timeout"
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            return data, "timeout"
+        chunk = os.read(fd, 4096)
+        if chunk == b"":
+            return data, "eof"
+        data += chunk
+        if b"\n" in data:
+            return data, "line"
 
 
 def signal_a_monitor(
@@ -1170,7 +1197,16 @@ def signal_a_monitor(
         )
         try:
             assert proc.stdout is not None
-            proc.stdout.readline()  # the first line proves the handlers are installed
+            # the ready line is printed only after the monitor has installed its handlers; the wait for it is bounded
+            # by the same limit, so a child that never gets there fails with its stderr instead of blocking the run
+            data, outcome = _read_until_line(proc.stdout.fileno(), timeout)
+            if outcome == "timeout":
+                pytest.fail(
+                    f"monitor {args} printed no ready line within {timeout}s (partial {data[-200:]!r}); "
+                    f"stderr: {err_path.read_text()[-2000:]!r}"
+                )
+            if outcome == "eof":
+                pytest.fail(f"monitor {args} exited before its ready line; stderr: {err_path.read_text()[-2000:]!r}")
             proc.send_signal(sig)
             try:
                 rc = proc.wait(timeout=timeout)
@@ -1196,6 +1232,25 @@ def test_a_signal_ends_a_monitor_cleanly_and_promptly(box: Box, sig: signal.Sign
 def test_the_monitor_harness_fails_on_a_hung_child_with_its_stderr(box: Box) -> None:
     with pytest.raises(pytest.fail.Exception, match=r"did not exit within 1.*deaf-child-stderr"):
         signal_a_monitor(box, signal.SIGTERM, [], code=_DEAF_CODE, timeout=1)
+
+
+def test_the_monitor_harness_bounds_the_wait_for_the_ready_line(box: Box) -> None:
+    # a child that never prints its ready line must fail within the bound, not block the run
+    with pytest.raises(pytest.fail.Exception, match=r"no ready line within 1s"):
+        signal_a_monitor(box, signal.SIGTERM, [], code=_SILENT_CODE, timeout=1)
+
+
+def test_the_monitor_harness_fails_when_the_child_exits_before_ready(box: Box) -> None:
+    with pytest.raises(pytest.fail.Exception, match=r"exited before its ready line.*early-exit-stderr"):
+        signal_a_monitor(box, signal.SIGTERM, [], code=_EXITS_CODE, timeout=1)
+
+
+def test_the_monitor_harness_gives_up_at_the_deadline_on_a_partial_ready_line(box: Box) -> None:
+    # #647 review: select() proved only that some bytes were there; a partial line must not block a readline
+    started = time.monotonic()
+    with pytest.raises(pytest.fail.Exception, match=r"no ready line within 1s.*partial-no-newline"):
+        signal_a_monitor(box, signal.SIGTERM, [], code=_PARTIAL_CODE, timeout=1)
+    assert time.monotonic() - started < 10  # it ended at the deadline, not when the child finally exited
 
 
 def test_a_stop_flag_set_by_a_handler_inside_its_own_wait_ends_that_wait(monkeypatch: pytest.MonkeyPatch) -> None:
