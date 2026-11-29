@@ -717,18 +717,62 @@ def _within_deadline(seconds: int, fn: Any) -> None:
         signal.signal(signal.SIGALRM, previous)
 
 
-def test_f4_checks_are_linear() -> None:
+_F4_FAMILIES = (
+    ("a.", ""),
+    ("a.", "invalid"),
+    ("http://", ""),
+    ("\n", ""),
+    ("a:", ""),
+    ("<!--", ""),
+)
+_F4_BASE = {"a.": 1500, "http://": 450, "\n": 2500, "a:": 1500, "<!--": 750}
+
+
+def _f4_cpu(text: str) -> float:
+    """Smallest CPU time of 3 runs: process_time ignores machine load, min cuts jitter."""
     import time
 
-    def measure(text: str) -> None:
+    best = float("inf")
+    for _ in range(3):
         start = time.process_time()
         localdraft.check_text("comment", text)
         localdraft.check_draft("issue", text[:300], text)
-        # CPU time, not wall clock: load on the machine cannot fail it, quadratic code still does
-        assert time.process_time() - start < 2.0, text[:12]
+        best = min(best, time.process_time() - start)
+    return best
 
-    for text in ("a." * 10000, "a." * 9990 + "invalid", "http://" * 2800, "\n" * 20000, "a:" * 10000, "<!--" * 5000):
-        _within_deadline(6, lambda t=text: measure(t))
+
+def _f4_ratios(build: Any, base: int, floor: float = 0.02) -> list[float]:
+    """CPU-time ratios t(2n)/t(n) and t(4n)/t(2n); a step is skipped when its base is under the noise floor."""
+    times = [_f4_cpu(build(base * k)) for k in (1, 2, 4)]
+    return [times[i + 1] / times[i] for i in range(2) if times[i] >= floor]
+
+
+def test_f4_checks_are_linear() -> None:
+    # Speed-independent: linear code doubles its time when the input doubles (ratio about 2), quadratic
+    # code quadruples it (about 4). A generous absolute cap only stops a hang.
+    import time
+
+    started = time.monotonic()
+    checked = 0
+    for unit, suffix in _F4_FAMILIES:
+        ratios = _f4_ratios(lambda n, u=unit, x=suffix: u * (n - 1 if x else n) + x, _F4_BASE[unit])
+        checked += len(ratios)
+        assert all(r < 3.0 for r in ratios), (unit, suffix, ratios)
+    assert checked, "every step fell under the noise floor: the guard measured nothing"
+    assert time.monotonic() - started < 60, "hang guard"
+
+
+def test_f4_ratio_guard_bites(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Negative case: make check_text quadratic and the same measuring code must report a ratio over 3.
+    real = localdraft.check_text
+
+    def quadratic(kind: str, text: str, *a: Any, **k: Any) -> Any:
+        sum(range(4 * len(text) * len(text)))
+        return real(kind, text, *a, **k)
+
+    monkeypatch.setattr(localdraft, "check_text", quadratic)
+    ratios = _f4_ratios(lambda n: "a." * n, 500, floor=0.005)
+    assert ratios and all(r > 3.0 for r in ratios), ratios
 
 
 def test_f4_deadline_helper_bites() -> None:
