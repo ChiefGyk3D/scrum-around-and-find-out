@@ -243,7 +243,7 @@ the stated limit of this detector; the human review step stays mandatory.
 Over-blocking accepted on purpose: any redirection operator (a tag-shaped `<foo>bar` included; HTML is refused by its own rule as well), an inline code span that starts a clause or touches a word (`` `x` is new `` as a line, `a`b``), a backslash line read two ways (with the shell's escape rule and with the backslash kept), and so a comparison or an arrow (`a < b`, `x<=y`, `a>b`,
 `Latency rose -> 5.0 seconds`, `x -> y`) is refused whether or not spaces surround it (write "less than", "to"); a
 backtick or `$(` outside an inline code span; a line whose first word has a glob, tilde or `$`; a line of code inside a
-fence that starts with a table word; a line of `[label](url)` that starts with the bracket; `Bash`, `Node` and the like
+fence that starts with a table word; a line of `[label]` followed by a parenthesized target that starts with the bracket; `Bash`, `Node` and the like
 with a flag. Quotes are read like a shell reads them, so `The value is ">out".` and `The example is "ok; rm victim".`
 pass, and an unclosed quote is read without the quote (it runs nothing). To reword, avoid the operator characters and
 describe the command in prose.
