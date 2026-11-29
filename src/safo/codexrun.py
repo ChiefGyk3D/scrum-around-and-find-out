@@ -108,7 +108,7 @@ from typing import Any, NoReturn
 
 from safo import agentpolicy, gitconfig, output
 from safo.bounded import loads
-from safo.cyber_tier import CYBER_MODEL, may_use_cyber_tier, names_cyber_tier, refuse_env_override
+from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -182,9 +182,13 @@ SPECS: Mapping[str, ClassSpec] = {
 NEEDS_WORKTREE = ("implementer", "review")
 
 
-def _check_table() -> None:  # a class in SPECS that disagrees with the one list of security classes cannot be imported
-    for name, spec in SPECS.items():
-        if bool(spec.tier) != may_use_cyber_tier(name) or names_cyber_tier(spec.model) != may_use_cyber_tier(name):
+def _check_table(specs: Mapping[str, ClassSpec] | None = None) -> None:
+    """A class in SPECS that disagrees with the one list of security classes cannot be imported. A security row must
+    carry exactly the approved model; any other row must not name the cyber tier, however it is spelled."""
+    for name, spec in (SPECS if specs is None else specs).items():
+        secure = may_use_cyber_tier(name)
+        model_ok = is_cyber_model(spec.model) if secure else not names_cyber_tier(spec.model)
+        if bool(spec.tier) != secure or not model_ok:
             raise RuntimeError(f"codexrun.SPECS[{name!r}] disagrees with safo.cyber_tier.CYBER_CLASSES")
 
 

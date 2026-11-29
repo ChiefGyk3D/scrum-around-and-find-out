@@ -815,3 +815,22 @@ def test_resolver_refuses_a_lookalike_effective_model(name: str) -> None:
     assert recommend(bad, "adversarial-review", {}, _ollama_probes()).agent is None
     with pytest.raises(CyberTierError):
         recommend(doc, "adversarial-review", {}, _ollama_probes(), model=name)
+
+
+# -- the Codex table check is exact for security rows (round 4, FOUND-4) ----------------------------------------------
+
+
+@pytest.mark.parametrize("name", LOOKALIKES)
+def test_codex_table_check_refuses_a_lookalike_model_on_a_security_row(name: str) -> None:
+    specs = dict(codexrun.SPECS)
+    specs["security"] = dataclasses.replace(specs["security"], model=name)
+    with pytest.raises(RuntimeError):
+        codexrun._check_table(specs)
+
+
+def test_codex_table_check_refuses_a_non_security_row_that_names_the_tier() -> None:
+    specs = dict(codexrun.SPECS)
+    specs["review"] = dataclasses.replace(specs["review"], model=APPROVED.upper())
+    with pytest.raises(RuntimeError):
+        codexrun._check_table(specs)
+    codexrun._check_table(dict(codexrun.SPECS))

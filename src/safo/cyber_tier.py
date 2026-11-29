@@ -34,8 +34,8 @@ CYBER_CLASSES: frozenset[str] = frozenset(
     }
 )
 
-# The one approved cyber-tier model. A security class resolves to an agent with exactly this model (spelling and case
-# folded), never to a general agent or an agent with no model.
+# The one approved cyber-tier model. A security class resolves to an agent with exactly this model (exact,
+# case-sensitive equality; only the deny direction folds spelling), never to a general agent or an agent with no model.
 CYBER_MODEL = "gpt-daybreak-blue-latest"
 
 # What names the tier once a value is lowercased and stripped of everything but letters and digits.
