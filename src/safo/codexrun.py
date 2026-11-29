@@ -104,9 +104,9 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import Any, NoReturn
 
-from safo import gitconfig, output
+from safo import agentpolicy, gitconfig, output
 from safo.bounded import loads
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
@@ -635,6 +635,7 @@ class RunConfig:
     confine: bool
     ro_paths: tuple[str, ...]
     rw_paths: tuple[str, ...]
+    network_hosts: tuple[str, ...] = agentpolicy.DEFAULT_IMPLEMENTER_HOSTS  # policy only; the sandbox stays offline
 
 
 def _path_list(config: Mapping[str, object], key: str, home: str) -> tuple[str, ...]:
@@ -716,7 +717,16 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
         confine=confine,
         ro_paths=_path_list(config, "ro_paths", home),
         rw_paths=_path_list(config, "rw_paths", home),
+        network_hosts=_network_hosts(config),
     )
+
+
+def _network_hosts(config: dict[str, Any]) -> tuple[str, ...]:
+    """The implementer host allowlist from the config; a bad value is a normal exit-2 refusal, never a traceback."""
+    try:
+        return agentpolicy.validate_hosts(config.get("network_hosts", list(agentpolicy.DEFAULT_IMPLEMENTER_HOSTS)))
+    except agentpolicy.PolicyError as e:
+        raise CodexRunError(f'the codex-run config key "network_hosts" is not usable: {e}; nothing was run') from None
 
 
 def child_path(codex: str, node: str | None) -> str:
@@ -789,7 +799,10 @@ def child_env(home: str, codex: str, node: str | None, codex_home: str, scratch:
 
 
 def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
+    allowed = agentpolicy.codex_sandbox(cls)  # refuses an unknown class (#666)
     spec = SPECS[cls]
+    if spec.sandbox != allowed or spec.network_off is not (allowed == "workspace-write"):
+        raise agentpolicy.PolicyError(f"class {cls} is wider than its policy row; nothing was run")
     argv = [
         codex,
         "exec",

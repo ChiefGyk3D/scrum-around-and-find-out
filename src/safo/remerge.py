@@ -5,18 +5,17 @@
 
 In one worktree: refuse unless it is a clean branch checkout that no other live process uses as a working directory;
 `git fetch origin`; `git merge --no-ff --no-commit origin/main`. A conflict is settled by code only when the path is
-CHANGELOG.md (inside its Unreleased section), docs/home.md or README.md and BOTH sides only added list or table lines
-(the lines are kept, this branch's first, no marker left, no line twice). Any other conflicted path, or any change
-that is not a pure addition on both sides, aborts the merge, restores the tree and exits 11 with the paths. After a
-clean result the caller's test command runs (an argv list, never a shell); only if it exits 0 is the merge
+CHANGELOG.md (the base side is kept unchanged), or docs/home.md or README.md when BOTH sides only added list or table
+lines (the lines are kept, this branch's first, no marker left, no line twice). Any other conflicted path, or any
+change that is not a pure addition on both sides, aborts the merge, restores the tree and exits 11 with the paths.
+After a clean result the caller's test command runs (an argv list, never a shell); only if it exits 0 is the merge
 committed with a fixed message. Nothing is pushed.
 
 Exit codes: 0 merged and committed (or already up to date); 2 usage; 10 refused (dirty, busy, wrong branch);
 11 needs an agent (paths printed); 12 the tests failed or timed out (merge aborted); 13 a git step failed
 (merge aborted); 14 the tree could not be restored (look at it by hand).
 
-The CHANGELOG rule sits behind `RESOLVERS` so a fragments-aware version (#581) can replace one function. Because the
-rule reads the whole file, a branch that also edited an old line of one of these files goes to an agent.
+The CHANGELOG rule sits behind `RESOLVERS`; changelog entries live in separate fragment files and do not collide.
 """
 
 from __future__ import annotations
@@ -147,14 +146,9 @@ def merge_additions(
 
 
 def resolve_changelog(base: str, ours: str, theirs: str) -> str | None:
-    """CHANGELOG.md: additions only, and only inside the Unreleased section. Replace this for fragments (#581)."""
-    lines = base.splitlines(keepends=True)
-    starts = [n for n, line in enumerate(lines) if line.rstrip() == "## Unreleased"]
-    if len(starts) != 1:
-        return None
-    first = starts[0] + 1
-    last = next((n for n in range(first, len(lines)) if lines[n].startswith("## ")), len(lines))
-    return merge_additions(base, ours, theirs, allowed_at=lambda i: first <= i <= last)
+    """CHANGELOG.md: fragments prevent normal edits, so keep the merge base unchanged."""
+    del ours, theirs
+    return base
 
 
 def resolve_table_page(base: str, ours: str, theirs: str) -> str | None:

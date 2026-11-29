@@ -4,8 +4,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 SAFE_PRIVILEGES = ("no tools", "no write", "no secrets")
+
+
+class DecisionPoint(StrEnum):
+    NONE_DISPLAY_ONLY = "NONE_DISPLAY_ONLY"
+    CODE_RULE = "CODE_RULE"
+    HUMAN = "HUMAN"
 
 
 @dataclass(frozen=True)
@@ -22,6 +29,9 @@ class ModelPath:
     guard: str
     status: str = "CLOSED"
     open_reason: str = ""
+    decision_point: DecisionPoint = DecisionPoint.NONE_DISPLAY_ONLY
+    decision_function: str = ""
+    output_reaches_effect: bool = False
 
 
 MODEL_PATHS = (
@@ -39,6 +49,8 @@ MODEL_PATHS = (
         "data block with per-call canary (a hit refuses), counts-only events log",
         "OPEN",
         "S6 must put instructions after untrusted text",
+        DecisionPoint.HUMAN,
+        output_reaches_effect=True,
     ),
     ModelPath(
         "draft-digest",
@@ -53,21 +65,24 @@ MODEL_PATHS = (
         "code groups and caps input; data block with per-call canary (a hit withholds the summary); "
         "counts-only events log; output never parsed or acted on",
         "OPEN",
-        "S6 must put instructions after untrusted text and prove truncation behavior",
+        "epic #657 follow-up S6 must put instructions after untrusted text and prove truncation behavior",
     ),
     ModelPath(
         "local-evaluation",
         "safo.localeval",
         "run_one",
-        "safo-eval",
+        "safo-eval and safo-eval-canary",
         "versioned evaluation cases, including hostile issue and log fixtures",
         "explicit local model through llm-local",
-        "strict envelope is parsed and aggregate measurements are written locally",
+        "stored as evaluation data; the canary maps validated scores to an alert state through dropped",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
         "fixed argv, closed stdin, timeout, size caps, and result schema checks",
         "OPEN",
-        "S5 owns strict llm-local --json envelope parsing",
+        "epic #657 follow-up S5 owns strict llm-local --json envelope parsing",
+        DecisionPoint.CODE_RULE,
+        "safo.evalcanary.dropped",
+        True,
     ),
     ModelPath(
         "truncation-canary",
@@ -76,10 +91,13 @@ MODEL_PATHS = (
         "safo-eval-canary",
         "synthetic canary prompt generated in code",
         "explicit local model through llm-local",
-        "displayed and recorded as an evaluation result only",
+        "validated probe state is mapped to an alert exit through probe_decision",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
         "fixed argv, closed stdin, bounded wait, synthetic input, and enumerated result states",
+        decision_point=DecisionPoint.CODE_RULE,
+        decision_function="safo.evalcanary.probe_decision",
+        output_reaches_effect=True,
     ),
     ModelPath(
         "local-run",
@@ -105,7 +123,10 @@ MODEL_PATHS = (
         "the configured local model endpoint only",
         "counts-only prompt and full-response closed-list validation",
         "OPEN",
-        "S5 owns the headline closed-list path and its proof",
+        "epic #657 follow-up S5 owns the headline closed-list path and its proof",
+        DecisionPoint.CODE_RULE,
+        "safo.headline.headline_decision",
+        True,
     ),
     ModelPath(
         "ollama-generate-transport",
@@ -169,35 +190,42 @@ MODEL_PATHS = (
             guard,
             "OPEN",
             reason,
+            DecisionPoint.HUMAN,
+            output_reaches_effect=True,
         )
         for kind, privileges, network, guard, reason in (
             (
                 "implementer",
                 ("Codex tools", "workspace write", "Codex authentication state"),
                 "model service network; sandbox network is configured off for tools",
-                "owner-only bounded prompt, secret scan, allow-list environment, fixed sandbox and timeout",
-                "the class intentionally has tools, write access, and readable authentication state",
+                "owner-only bounded prompt, secret scan, allow-list environment, policy-checked sandbox and timeout",
+                "tools and write access by design; sandbox mode and offline sandbox network are policy-enforced "
+                "(docs/agent-sandbox-policy.md), but authentication state is readable, the data block is not "
+                "enforced, and the lead-only external write is doctrine",
             ),
             (
                 "review",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, allow-list environment, fixed read-only sandbox and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
             (
                 "copy",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, bwrap read confinement, fixed read-only sandbox and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
             (
                 "security",
                 ("Codex read tools", "no write", "Codex authentication state"),
                 "model service network",
                 "owner-only bounded prompt, secret scan, bwrap read confinement, fixed cyber tier and timeout",
-                "the class has read tools and readable authentication state",
+                "read-only sandbox is policy-enforced (docs/agent-sandbox-policy.md); authentication state stays "
+                "readable and the data block and lead-only external write are not code-enforced",
             ),
         )
     ),
@@ -212,8 +240,8 @@ def render_model_paths_table(paths: tuple[ModelPath, ...] = MODEL_PATHS) -> str:
     """Render the committed Markdown inventory from the code-built registry."""
     lines = [
         "| ID | Module and function | Trigger | Untrusted input | Model | Output use | Privileges | Network | Guard "
-        "| State |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Decision point | State |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for path in paths:
         state = path.status if path.status == "CLOSED" else f"OPEN: {path.open_reason}"
@@ -228,6 +256,11 @@ def render_model_paths_table(paths: tuple[ModelPath, ...] = MODEL_PATHS) -> str:
             "; ".join(path.privileges),
             path.network,
             path.guard,
+            (
+                f"{path.decision_point.value}: `{path.decision_function.replace('.', '&#46;')}`"
+                if path.decision_function
+                else path.decision_point.value
+            ),
             state,
         )
         lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
