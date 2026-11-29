@@ -10,15 +10,16 @@ against the option names in board.yaml (and the repository against its repositor
 bad entry refuses the whole table. Area falls back to the repository's `default_area` and Priority to
 `rules.new_item_defaults`, only when the card has none.
 
-The normal path never lists the board. Per card: the persisted item id (or one qualified REST search, with a bounded
-title fallback); a card that is
-not on the board is classified as an issue or pull request with one REST read and added with one POST (`plan` says
-which type it would add and sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at
-most ten cursor-linked 30-item pages. One PATCH carries the fields that differ; one read (`fields=` list) after each
-PATCH must show every value, or the run stops with an error. The first failure stops the run, an unknown outcome is
-never replayed, and every call goes through the shared budget (`ghw` rules). Duplicate recovery searches first, then
-follows at most ten cursor-linked 30-item pages. Output holds card references, field names and values from
-the table, never a response body or a token.
+The normal path never lists the board. Item lookups send no `fields=` (the live API accepts only numeric field
+ids there; the default listing already carries `content_type` and `content`). Per card: the persisted item id
+(or one qualified REST search, with a bounded title fallback); a card that is not on the board is classified as
+an issue or pull request with one REST read and added with one POST (`plan` says which type it would add and
+sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at most ten cursor-linked
+30-item pages. One PATCH carries the fields that differ; one read (numeric field ids in a `fields=` list) after
+each PATCH must show every value, or the run stops with an error. The first failure stops the run, an unknown
+outcome is never replayed, and every call goes through the shared budget (`ghw` rules). Duplicate recovery
+searches first, then follows at most ten cursor-linked 30-item pages. Output holds card references, field names
+and values from the table, never a response body or a token.
 """
 
 from __future__ import annotations
@@ -49,7 +50,6 @@ ROW_KEYS = frozenset({"repo", "issue", "kind", "epic", "effort", "area", "priori
 REQUIRED = ("repo", "issue", "kind", "epic", "effort")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 _CURSOR = re.compile(r"[A-Za-z0-9._~-]{1,512}")
-_ITEM_FIELDS = "id,content_type,content"
 
 
 @dataclass(frozen=True)
@@ -228,7 +228,7 @@ def find_item(
     query = quote(f"repo:{owner}/{repo} {number}", safe="")
     listing = _get(
         transport,
-        f"{board.project}/items?q={query}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+        f"{board.project}/items?q={query}&per_page=30",
         key,
     )
     if not isinstance(listing, list):
@@ -237,7 +237,7 @@ def find_item(
     if item_id is None:
         listing = _get(
             transport,
-            f"{board.project}/items?q={quote(title, safe='')}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+            f"{board.project}/items?q={quote(title, safe='')}&per_page=30",
             key,
         )
         if not isinstance(listing, list):
@@ -309,7 +309,7 @@ def find_existing_item_after_duplicate(
     query = quote(f"repo:{owner}/{repo} {number}", safe="")
     listing = _get(
         transport,
-        f"{board.project}/items?q={query}&per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}",
+        f"{board.project}/items?q={query}&per_page=30",
         f"{key}: duplicate add recovery",
     )
     if not isinstance(listing, list):
@@ -325,7 +325,7 @@ def find_existing_item_after_duplicate(
         suffix = "" if cursor is None else f"&after={quote(cursor, safe='')}"
         reply = transport(
             "GET",
-            f"{board.project}/items?per_page=30&fields={quote(_ITEM_FIELDS, safe=',')}{suffix}",
+            f"{board.project}/items?per_page=30{suffix}",
             None,
         )
         if not reply.ok:

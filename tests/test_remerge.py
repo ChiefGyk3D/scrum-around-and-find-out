@@ -67,7 +67,7 @@ def clean(work: Path) -> bool:
     return git(work, "status", "--porcelain", "--untracked-files=all") == ""
 
 
-def test_both_sides_add_to_changelog_and_home_keep_both(tmp_path: Path) -> None:
+def test_changelog_keeps_base_while_home_and_readme_keep_both(tmp_path: Path) -> None:
     base = {"CHANGELOG.md": CHANGELOG, "docs/home.md": HOME, "README.md": HOME}
     ours = {
         "CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- ours entry\n"),
@@ -86,9 +86,7 @@ def test_both_sides_add_to_changelog_and_home_keep_both(tmp_path: Path) -> None:
     for name in base:
         text = (work / name).read_text()
         assert "<<<<<<<" not in text and "=======" not in text and ">>>>>>>" not in text
-    log = (work / "CHANGELOG.md").read_text()
-    assert log.count("- ours entry\n") == 1 and log.count("- theirs entry\n") == 1
-    assert log.index("ours entry") < log.index("theirs entry")  # stable order: this branch's lines first
+    assert (work / "CHANGELOG.md").read_text() == CHANGELOG
     assert (work / "README.md").read_text().count("[T](t.md)") == 1
     assert clean(work)
     parents = git(work, "rev-list", "--parents", "-n", "1", "HEAD").split()
@@ -123,13 +121,14 @@ def test_same_line_edit_aborts_and_restores(tmp_path: Path) -> None:
     assert not (work / ".git" / "MERGE_HEAD").exists()
 
 
-def test_edit_of_a_base_line_in_an_allowed_file_aborts(tmp_path: Path) -> None:
+def test_changelog_conflict_with_edits_keeps_the_base(tmp_path: Path) -> None:
     base = {"CHANGELOG.md": CHANGELOG}
     ours = {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry reworded\n- ours entry\n")}
     theirs = {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- theirs entry\n")}
     _, work = scene(tmp_path, base, ours, theirs)
     done = run(work)
-    assert done.returncode == remerge.EXIT_NEEDS_AGENT
+    assert done.returncode == 0, done.stdout
+    assert (work / "CHANGELOG.md").read_text() == CHANGELOG
     assert clean(work)
 
 
@@ -179,12 +178,13 @@ def test_a_non_list_line_added_by_both_sides_aborts(tmp_path: Path) -> None:
     assert clean(work)
 
 
-def test_changelog_additions_outside_unreleased_abort(tmp_path: Path) -> None:
+def test_changelog_additions_outside_unreleased_keep_the_base(tmp_path: Path) -> None:
     ours = {"CHANGELOG.md": CHANGELOG + "- ours old\n"}
     theirs = {"CHANGELOG.md": CHANGELOG + "- theirs old\n"}
     _, work = scene(tmp_path, {"CHANGELOG.md": CHANGELOG}, ours, theirs)
     done = run(work)
-    assert done.returncode == remerge.EXIT_NEEDS_AGENT
+    assert done.returncode == 0, done.stdout
+    assert (work / "CHANGELOG.md").read_text() == CHANGELOG
     assert clean(work)
 
 
@@ -293,14 +293,14 @@ def test_works_in_a_real_linked_worktree(tmp_path: Path) -> None:
     make_repo(wt, {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- ours\n")}, message="o")
     make_repo(origin, {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- theirs\n")}, message="t")
     assert run(wt).returncode == 0
-    assert "- theirs" in (wt / "CHANGELOG.md").read_text()
+    assert (wt / "CHANGELOG.md").read_text() == CHANGELOG
 
 
-def test_changelog_resolver_is_a_replaceable_interface() -> None:
+def test_changelog_resolver_is_registered_and_returns_the_base() -> None:
     assert remerge.RESOLVERS["CHANGELOG.md"] is remerge.resolve_changelog
     out = remerge.resolve_changelog(CHANGELOG, CHANGELOG.replace("- base entry\n", "- base entry\n- o\n"), CHANGELOG)
-    assert out is not None and "- o\n" in out
-    assert remerge.resolve_changelog(CHANGELOG, "x\n", CHANGELOG) is None
+    assert out == CHANGELOG
+    assert remerge.resolve_changelog(CHANGELOG, "x\n", "y\n") == CHANGELOG
 
 
 def test_console_script_registered_and_not_a_safo_subcommand() -> None:
@@ -330,14 +330,14 @@ def test_a_list_row_with_its_continuation_still_merges(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("tail", ["## v0.1.0\n\n- old\n", ""])
-def test_additions_at_the_end_of_unreleased_merge(tmp_path: Path, tail: str) -> None:
+def test_changelog_additions_at_either_end_keep_the_base(tmp_path: Path, tail: str) -> None:
     base = "# Changelog\n\n## Unreleased\n- base\n" + tail
     ours = {"CHANGELOG.md": base.replace("- base\n", "- base\n- ours\n")}
     theirs = {"CHANGELOG.md": base.replace("- base\n", "- base\n- theirs\n")}
     _, work = scene(tmp_path, {"CHANGELOG.md": base}, ours, theirs)
     done = run(work)
     assert done.returncode == 0, done.stdout
-    assert "- ours\n- theirs\n" in (work / "CHANGELOG.md").read_text()
+    assert (work / "CHANGELOG.md").read_text() == base
 
 
 def test_a_git_timeout_mid_merge_restores_the_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
