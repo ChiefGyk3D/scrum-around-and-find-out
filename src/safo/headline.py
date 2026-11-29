@@ -3,8 +3,8 @@
 
 `safo status --post` groups and counts the cards in code. Here a local model (the `status-headline` shape in
 agents.yaml) is asked for a single sentence over those counts. It is given no card titles, so a title cannot steer
-it, and the caller uses the line only if `headline_acceptable` passes. Configuration, transport, decoding and
-response-validation failures return None. Programmer defects such as
+it, and the caller uses the line only if it is an exact member of the closed prose list. Configuration, transport,
+decoding and response-validation failures return None. Programmer defects such as
 AssertionError are not hidden. Code always renders the count sentence; only a fixed, validated prose clause may follow.
 """
 
@@ -19,9 +19,10 @@ from enum import StrEnum
 from safo.context import LocalContext
 from safo.errors import SafoError
 from safo.localfiles import load_agents_for
+from safo.modelout import ModelOutputRejected, closed_label
 from safo.ollama import generate, probe
 from safo.routing import probes_by_id, resolve_endpoint
-from safo.statusgroups import Groups, headline_acceptable
+from safo.statusgroups import PROSE_CLAUSES, Groups
 
 SHAPE = "status-headline"
 TIMEOUT_SECONDS = 30.0
@@ -75,6 +76,8 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
     except (SafoError, OSError, TimeoutError, UnicodeError, ValueError):
         return None
     # Validate the entire response. Embedded CR/LF, quoting and Markdown are not removed.
-    text = answer.response.strip(" ")
-    label = Headline(text) if headline_acceptable(text, groups) else None
-    return headline_decision(label)
+    try:
+        text = closed_label(answer.response.strip(" "), PROSE_CLAUSES)
+    except ModelOutputRejected:
+        return None
+    return headline_decision(Headline(text))
