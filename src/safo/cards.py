@@ -11,15 +11,15 @@ bad entry refuses the whole table. Area falls back to the repository's `default_
 `rules.new_item_defaults`, only when the card has none.
 
 The normal path never lists the board. Item lookups send no `fields=` (the live API accepts only numeric field
-ids there; the default listing already carries `content_type` and `content`). Per card: the persisted item id (or one qualified REST search, with a bounded
-title fallback); a card that is
-not on the board is classified as an issue or pull request with one REST read and added with one POST (`plan` says
-which type it would add and sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at
-most ten cursor-linked 30-item pages. One PATCH carries the fields that differ; one read (numeric field ids in a `fields=` list) after each
-PATCH must show every value, or the run stops with an error. The first failure stops the run, an unknown outcome is
-never replayed, and every call goes through the shared budget (`ghw` rules). Duplicate recovery searches first, then
-follows at most ten cursor-linked 30-item pages. Output holds card references, field names and values from
-the table, never a response body or a token.
+ids there; the default listing already carries `content_type` and `content`). Per card: the persisted item id
+(or one qualified REST search, with a bounded title fallback); a card that is not on the board is classified as
+an issue or pull request with one REST read and added with one POST (`plan` says which type it would add and
+sends nothing). Only an exact duplicate-item 422 triggers a bounded recovery list of at most ten cursor-linked
+30-item pages. One PATCH carries the fields that differ; one read (numeric field ids in a `fields=` list) after
+each PATCH must show every value, or the run stops with an error. The first failure stops the run, an unknown
+outcome is never replayed, and every call goes through the shared budget (`ghw` rules). Duplicate recovery
+searches first, then follows at most ten cursor-linked 30-item pages. Output holds card references, field names
+and values from the table, never a response body or a token.
 """
 
 from __future__ import annotations
