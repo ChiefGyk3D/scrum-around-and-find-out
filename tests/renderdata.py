@@ -28,11 +28,13 @@ TEMPLATE = "Work from this prompt alone.\n\n{{task}}\n\nFiles you may edit:\n\n{
 RENDER_PATHS = (
     "caller/claude/claude-haiku.md",
     "caller/claude/claude-sonnet.md",
+    "caller/codex/codex-cyber.md",
     "caller/codex/codex.md",
     "caller/copilot/copilot.md",
     "caller/local/ollama.md",
     "claude/claude-haiku.md",
     "claude/claude-sonnet.md",
+    "codex/codex-cyber.prompt.md",
     "codex/codex.prompt.md",
     "copilot/ISSUE_TEMPLATE/copilot-task.yml",
     "copilot/copilot-instructions.md",

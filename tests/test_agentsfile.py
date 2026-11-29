@@ -64,7 +64,7 @@ def test_the_measured_routes() -> None:
     assert a.shape("security-sensitive-code").prefer == ("claude-sonnet",)
     assert a.shape("security-sensitive-code").reviewer == ("codex", "claude-sonnet")
     assert a.shape("ops-runbook").prefer == ("claude-sonnet",)
-    assert a.shape("adversarial-review").prefer == ("codex",)
+    assert a.shape("adversarial-review").prefer == ("codex-cyber",)
     assert a.shape("decision").prefer == ("maintainer",)
     assert a.agent("claude-opus").approval_required is True
     for local in ("ci-log-summary", "issue-triage", "changelog-draft", "docs-proofread", "duplicate-issue-search"):

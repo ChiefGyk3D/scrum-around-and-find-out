@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
+from safo.cyber_tier import check_agent_for_shape, check_shape_request, is_cyber_model, may_use_cyber_tier
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -96,6 +97,11 @@ def resolve_endpoint(
         if not chosen:
             skipped.append(f"{e.id}: this shape needs a model named (an embedding model)")
             continue
+        if may_use_cyber_tier(shape.name) and not is_cyber_model(
+            chosen
+        ):  # #721: the model that will run, not the declared one
+            skipped.append(f"{e.id}: {chosen} is not the cyber-tier model, and this shape is security work")
+            continue
         if chosen not in e.models:
             why = (
                 "it would load a model that could evict a protected one"
@@ -134,6 +140,7 @@ def recommend(
     num_ctx: int | None = None,
 ) -> Recommendation:
     shape = doc.shape(shape_name)
+    check_shape_request(doc, shape, model)  # #721: refuse, never fall through to the cyber tier
     probes = probes or {}
     order = list(shape.chain)
     seen: set[str] = set()
@@ -145,6 +152,7 @@ def recommend(
     while index < len(order):
         agent = doc.agent(order[index])
         index += 1
+        check_agent_for_shape(shape.name, agent)  # a then-target from a pace list is checked too
         if agent.id in seen:
             continue
         seen.add(agent.id)

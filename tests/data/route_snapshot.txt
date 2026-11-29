@@ -1,15 +1,13 @@
 ## adversarial-review  exit=0
 shape: adversarial-review
-recommended: codex (put Agent = Codex on the card)
-why: first in the chain with headroom (codex, claude-sonnet)
-required review: claude-sonnet: ready (independent reviewer)
-required review: codex: unavailable (required gate unavailable: ask for a fresh identity or wait)
-reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-headroom unknown for: five_hour, weekly (not blocking)
-chain: codex -> claude-sonnet
+recommended: codex-cyber (put Agent = Codex on the card)
+why: first in the chain with headroom (codex-cyber)
+reviewer: nobody (no review is defined for this shape)
+note: Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report.
+chain: codex-cyber
 safo route only recommends: the lead sets the card and hands the work out.
 ## adversarial-review --json exit=0
-{"shape":"adversarial-review","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["five_hour","weekly"],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"adversarial-review","agent":"codex-cyber","why":"first in the chain with headroom (codex-cyber)","skipped":[],"reviewer":null,"reviewer_why":"no review is defined for this shape","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report.","card_label":"Codex","fallback_chain":["codex-cyber"],"reviews":[],"local_role":"","warnings":[]}
 ## changelog-draft  exit=0
 shape: changelog-draft
 recommended: claude-haiku (put Agent = Claude on the card)
