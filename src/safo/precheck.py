@@ -41,10 +41,12 @@ import ipaddress
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -209,6 +211,7 @@ class Envelope:
     expires_at: str
     finding_ids: tuple[str, ...]
     exception_id: str | None = None
+    exception_expires_at: str | None = None  # a warn is valid only until the human exception ends
     schema: int = SCHEMA_VERSION
     signature: str | None = None  # reserved hook, must be None in schema 1; see the module docstring
     content_sha256: str = field(default="")
@@ -230,6 +233,7 @@ class Envelope:
             "expires_at": self.expires_at,
             "finding_ids": list(self.finding_ids),
             "exception_id": self.exception_id,
+            "exception_expires_at": self.exception_expires_at,
             "signature": self.signature,
         }
 
@@ -342,28 +346,67 @@ def scanner_env(config: PrecheckConfig, environ: Mapping[str, str] | None = None
 
 
 def _run_bounded(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int, bytes]:
-    """Run an argument list with no stdin, kill its whole process group on timeout, bound the output we keep."""
+    """Run an argument list with no stdin; read stdout and stderr incrementally under one deadline.
+
+    At most MAX_OUTPUT_BYTES + 1 bytes of stdout are ever held, and stderr is counted and thrown away; the moment either
+    stream passes the cap, or the deadline passes, the whole process group is killed and the call is refused."""
     try:
         proc = subprocess.Popen(  # noqa: S603 - an argument list, never a shell string
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=env,
             start_new_session=True,
         )
     except OSError:
         raise PrecheckRefusal(R_START) from None
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+
+    def kill() -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        proc.wait()
+
+    if proc.stdout is None or proc.stderr is None:  # not reachable: both were requested as pipes
+        kill()
+        raise PrecheckRefusal(R_START)
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    held = 0
+    seen_err = 0
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ, ("out", proc.stdout.fileno()))
+        sel.register(proc.stderr, selectors.EVENT_READ, ("err", proc.stderr.fileno()))
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                kill()
+                raise PrecheckRefusal(R_TIMEOUT)
+            for key, _ in sel.select(timeout=min(left, 1.0)):
+                name, fd = key.data
+                data = os.read(fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                if name == "out":
+                    chunks.append(data)
+                    held += len(data)
+                else:
+                    seen_err += len(data)
+                if held > MAX_OUTPUT_BYTES or seen_err > MAX_OUTPUT_BYTES:
+                    kill()
+                    raise PrecheckRefusal(R_OVERSIZE)
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), 0.1))
+    except subprocess.TimeoutExpired:
+        kill()
         raise PrecheckRefusal(R_TIMEOUT) from None
-    if len(out) > MAX_OUTPUT_BYTES:
-        raise PrecheckRefusal(R_OVERSIZE)
-    return proc.returncode, out
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)  # a grandchild that outlived the scanner
+    return proc.returncode, b"".join(chunks)
 
 
 def _scanner_version(config: PrecheckConfig, env: dict[str, str], document: Mapping[str, Any]) -> str:
@@ -424,7 +467,7 @@ def _bind_exception(exception: HumanException, commit: str, ops: tuple[str, ...]
         or not set(ops) <= covered
         or not FINDING_ID.fullmatch(exception.exception_id)
         or exception.expires_at.tzinfo is None
-        or exception.expires_at <= now
+        or _utc(exception.expires_at) <= now
     ):
         raise PrecheckRefusal(R_EXCEPTION)
 
@@ -485,6 +528,9 @@ def scan(
             raise PrecheckRefusal(R_WARN)
         _bind_exception(exception, commit, ops, moment)
 
+    expires = moment + timedelta(seconds=config.ttl_seconds)
+    if verdict == "warn" and exception is not None:
+        expires = min(expires, _utc(exception.expires_at))
     return Envelope(
         source_url=source,
         requested_ref=requested_ref,
@@ -496,9 +542,10 @@ def scan(
         policy_version=config.policy_version,
         allowed_operations=ops,
         created_at=_stamp(moment),
-        expires_at=_stamp(moment + timedelta(seconds=config.ttl_seconds)),
+        expires_at=_stamp(expires),
         finding_ids=ids,
         exception_id=exception.exception_id if verdict == "warn" and exception else None,
+        exception_expires_at=_stamp(_utc(exception.expires_at)) if verdict == "warn" and exception else None,
     ).sealed()
 
 
@@ -551,8 +598,9 @@ def envelope_from_json(text: str) -> Envelope:
     stamps = ("created_at", "expires_at", "content_sha256")
     if not all(isinstance(raw[k], str) for k in (*strings, *stamps)):
         raise PrecheckRefusal(R_ENVELOPE)
-    if raw["exception_id"] is not None and not isinstance(raw["exception_id"], str):
-        raise PrecheckRefusal(R_ENVELOPE)
+    for key in ("exception_id", "exception_expires_at"):
+        if raw[key] is not None and not isinstance(raw[key], str):
+            raise PrecheckRefusal(R_ENVELOPE)
     if raw["signature"] is not None and not isinstance(raw["signature"], str):
         raise PrecheckRefusal(R_ENVELOPE)
     for key in ("allowed_operations", "finding_ids"):
@@ -575,6 +623,7 @@ def envelope_from_json(text: str) -> Envelope:
         expires_at=raw["expires_at"],
         finding_ids=tuple(raw["finding_ids"]),
         exception_id=raw["exception_id"],
+        exception_expires_at=raw["exception_expires_at"],
         schema=raw["schema"],
         signature=raw["signature"],
         content_sha256=raw["content_sha256"],
@@ -616,6 +665,14 @@ def verify(
         raise PrecheckRefusal(R_ENVELOPE, "created in the future")
     if moment >= expires:
         raise PrecheckRefusal(R_EXPIRED)
+    if (envelope.exception_id is None) != (envelope.exception_expires_at is None):
+        raise PrecheckRefusal(R_ENVELOPE)
+    if envelope.exception_expires_at is not None:
+        exception_ends = _parse_stamp(envelope.exception_expires_at)
+        if expires > exception_ends:
+            raise PrecheckRefusal(R_ENVELOPE, "outlives its exception")
+        if moment >= exception_ends:
+            raise PrecheckRefusal(R_EXPIRED)
     if envelope.policy_version != config.policy_version:
         raise PrecheckRefusal(R_POLICY)
     ops = _check_operations(operations, config)

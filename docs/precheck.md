@@ -42,3 +42,11 @@ result is refused with `missing-tree` until upstream adds it (the scanner's own 
 `enabled` (false), `bouncer_command` (`["bouncer"]`), `scan_timeout_seconds`, `git_timeout_seconds`, `allowed_hosts`
 (`["github.com"]`), `allowed_operations` (`["clone", "read"]`), `policy_version`, `ttl_seconds` (at most 86400),
 `env_passthrough`. Nothing is tied to a machine. SHIT port: same module, same settings (configurable port).
+
+## Review round 1 (security review of c4da452)
+
+- Scanner output is read incrementally: at most 1 MiB of stdout is ever held, stderr is counted and discarded, and one
+  deadline covers the run. Passing either cap, or the deadline, kills the whole process group and refuses (`output-too-large`
+  or `timeout`).
+- A warn envelope expires at the earlier of the ttl and its human exception; the exception expiry is stored in the digested
+  body (`exception_expires_at`), and `verify()` refuses after it, or if the envelope outlives it.

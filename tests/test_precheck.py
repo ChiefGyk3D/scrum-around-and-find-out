@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,12 @@ HERE_FAKE = textwrap.dedent(
         sys.exit(0)
     json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open(os.path.join(here, "calls.json"), "w"))
     time.sleep(canned.get("sleep", 0))
+    if canned.get("endless"):
+        open(os.path.join(here, "pid"), "w").write(str(os.getpid()))
+        stream = sys.stderr if canned["endless"] == "err" else sys.stdout
+        while True:
+            stream.write("x" * 65536)
+            stream.flush()
     sys.stdout.write(canned["stdout"])
     sys.exit(canned["code"])
     """
@@ -152,6 +159,40 @@ def test_a_warn_passes_only_with_a_bound_human_exception(fake: Fake) -> None:
         refused(pc.R_EXCEPTION, fake, exception=bad)
 
 
+def test_a_warn_envelope_ends_when_its_exception_ends(fake: Fake) -> None:
+    fake.say(doc(verdict="warn", counts={**doc()["counts"], "medium": 1}), 3)
+    ends = NOW + timedelta(minutes=10)
+    env = run(fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", ends))
+    assert env.expires_at == "2026-11-29T12:10:00Z" and env.exception_expires_at == "2026-11-29T12:10:00Z"
+    pc.verify(env, cfg(fake), ("clone",), now=NOW + timedelta(minutes=9))
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.verify(env, cfg(fake), ("clone",), now=NOW + timedelta(minutes=10))
+    assert err.value.reason == pc.R_EXPIRED
+    # A longer exception does not stretch the ttl.
+    later = run(fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", NOW + timedelta(days=3)))
+    assert later.expires_at == "2026-11-29T13:00:00Z"
+
+
+def test_the_exception_expiry_is_inside_the_digest_and_must_outlast_the_envelope(fake: Fake) -> None:
+    fake.say(doc(verdict="warn", counts={**doc()["counts"], "medium": 1}), 3)
+    env = run(fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", NOW + timedelta(minutes=10)))
+    stretched = replace(env, exception_expires_at="2030-01-01T00:00:00Z")
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.verify(stretched, cfg(fake), ("clone",), now=NOW)
+    assert err.value.reason == pc.R_DIGEST
+    # Re-sealed by someone who also stretched the envelope's own expiry: still no, the exception is the older bound.
+    inconsistent = replace(env, exception_expires_at="2026-11-29T12:05:00Z").sealed()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.verify(inconsistent, cfg(fake), ("clone",), now=NOW)
+    assert err.value.reason == pc.R_ENVELOPE
+    for broken in (
+        replace(env, exception_expires_at=None),
+        replace(env, exception_id=None, verdict="pass"),
+    ):
+        with pytest.raises(pc.PrecheckRefusal):
+            pc.verify(broken.sealed(), cfg(fake), ("clone",), now=NOW)
+
+
 # ------------------------------------------------------------------------------------------ refusals
 
 
@@ -184,6 +225,23 @@ def test_only_the_last_line_counts_so_chatter_cannot_forge_a_result(fake: Fake) 
     assert run(fake).verdict == "pass"
     fake.say(json.dumps(doc()) + "\nafter\n", 0)
     refused(pc.R_NOT_JSON, fake)
+
+
+@pytest.mark.parametrize("stream", ["out", "err"])
+def test_an_endless_stream_is_cut_off_quickly_and_the_process_is_gone(fake: Fake, stream: str) -> None:
+    fake.say(doc(), 0, endless=stream)
+    started = time.monotonic()
+    refused(pc.R_OVERSIZE, fake, config=cfg(fake, scan_timeout_seconds=60))
+    assert time.monotonic() - started < 20
+    pid = int((fake.folder / "pid").read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the scanner process is still alive")
 
 
 def test_a_huge_output_is_refused(fake: Fake) -> None:
