@@ -140,6 +140,7 @@ def paid_args(tmp_path: Path) -> list[str]:
     return [x for pair in values.items() for x in pair]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_paid_runs_one_call_through_the_broker(broker: FakeBroker, wired: Wired, tmp_path: Path) -> None:
     code, out, err = run(tmp_path, "paid", *paid_args(tmp_path))
     assert code == 0, err + out
@@ -166,6 +167,7 @@ def test_paid_global_dry_run_sends_nothing_and_opens_no_socket(
     assert code == 0 and "dry run" in out and wired.events == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_paid_dryrun_tests_the_signer_against_the_broker_and_spends_nothing(
     broker: FakeBroker, wired: Wired, tmp_path: Path
 ) -> None:
@@ -175,6 +177,7 @@ def test_paid_dryrun_tests_the_signer_against_the_broker_and_spends_nothing(
     assert broker.rig.vendor.requests == [] and wired.events == []  # the call signer never ran
 
 
+@pytest.mark.needs_ssh_keygen
 def test_paid_dryrun_says_when_the_broker_switch_is_off(broker: FakeBroker, wired: Wired, tmp_path: Path) -> None:
     broker.env.enabled = False
     code, out, _ = run(tmp_path, "paid-dryrun")
@@ -187,6 +190,7 @@ def test_paid_dryrun_needs_a_person_at_a_terminal(broker: FakeBroker, wired: Wir
     assert code == 2 and "terminal" in out + err
 
 
+@pytest.mark.needs_ssh_keygen
 def test_paid_dryrun_reports_an_unreachable_broker(wired: Wired, tmp_path: Path) -> None:
     def nothing() -> socket.socket:
         raise FileNotFoundError

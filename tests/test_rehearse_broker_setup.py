@@ -68,6 +68,7 @@ STEP_COUNT = len(runbook.steps("maintainer"))
 ROOT_ONLY = ("R1", "R3", "R4", "R6", "R8", "R10", "R11")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_every_runbook_step_has_a_row_named_by_its_number(shipped: list[Any]) -> None:
     rows = by_step(shipped)
     assert STEP_COUNT == 13, "the runbook changed: update the rehearsal and this count together"
@@ -75,12 +76,14 @@ def test_every_runbook_step_has_a_row_named_by_its_number(shipped: list[Any]) ->
         assert f"R{n}" in rows, f"no row for runbook step {n}"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_shipped_docs_and_runbook_pass_the_rehearsal(shipped: list[Any]) -> None:
     assert len(shipped) > STEP_COUNT, "collected too little: the rehearsal must also walk the enrollment steps"
     failed = [(r.step, r.detail) for r in shipped if r.status == "FAIL"]
     assert failed == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_steps_that_need_root_or_systemd_say_skipped_with_a_reason(shipped: list[Any]) -> None:
     rows = by_step(shipped)
     for step in ROOT_ONLY:
@@ -88,17 +91,20 @@ def test_steps_that_need_root_or_systemd_say_skipped_with_a_reason(shipped: list
         assert re.search(r"root|systemd|nft|hardware", rows[step].detail), (step, rows[step].detail)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_steps_that_can_run_rootless_really_ran(shipped: list[Any]) -> None:
     rows = by_step(shipped)
     for step in ("R2", "R5", "R7", "R9", "R12", "R13", "E0", "Ea4", "Ec", "Ed", "Ee2", "DRYRUN"):
         assert rows[step].status == "PASS", (step, rows[step].detail)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_dry_run_made_no_vendor_call_and_recorded_no_approval(shipped: list[Any]) -> None:
     detail = by_step(shipped)["DRYRUN"].detail
     assert "0 vendor requests" in detail and "no approval recorded" in detail
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_table_names_each_step_and_ends_with_a_total(shipped: list[Any]) -> None:
     text = load().render(shipped)
     assert re.search(r"^R2\s+PASS", text, re.MULTILINE)
@@ -106,11 +112,13 @@ def test_the_table_names_each_step_and_ends_with_a_total(shipped: list[Any]) -> 
     assert re.search(r"^total: \d+ pass, 0 fail, \d+ skipped$", text, re.MULTILINE)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_r3_is_skipped_not_passed_because_the_root_review_is_not_done(shipped: list[Any]) -> None:
     row = by_step(shipped)["R3"]
     assert row.status == "SKIPPED" and "mandatory root review" in row.detail
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_uncontained_run_exits_zero_and_every_line_says_so(prefix: Path) -> None:
     out = io.StringIO()
     assert load().main(["--prefix", str(prefix), "--no-containment"], out=out) == 0
@@ -206,6 +214,7 @@ def test_the_sandbox_has_no_network_and_cannot_see_the_home_folder_or_the_caller
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_service_user_that_never_exists_makes_r13_fail_like_the_real_command(
     prefix: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -216,6 +225,7 @@ def test_a_service_user_that_never_exists_makes_r13_fail_like_the_real_command(
     assert by_step(mod.rehearse(prefix))["R13"].status == "FAIL"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_preflight_host_checks_never_touch_the_real_machine(prefix: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import gemini_preflight
 
@@ -234,6 +244,7 @@ def test_the_preflight_host_checks_never_touch_the_real_machine(prefix: Path, mo
 # -- the guard bites ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_broker_config_the_loader_refuses_is_reported_as_a_failed_step_9(
     prefix: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -241,6 +252,7 @@ def test_a_broker_config_the_loader_refuses_is_reported_as_a_failed_step_9(
     assert by_step(load().rehearse(prefix))["R9"].status == "FAIL"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_runbook_line_with_a_shell_syntax_error_is_reported(prefix: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real = runbook.steps
 
@@ -255,6 +267,7 @@ def test_a_runbook_line_with_a_shell_syntax_error_is_reported(prefix: Path, monk
     assert by_step(load().rehearse(prefix))["R2"].status == "FAIL"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_doctored_page_whose_failure_count_is_wrong_is_reported(prefix: Path) -> None:
     doc = (ROOT / "docs" / "gemini-enrollment.md").read_text()
     sample = "summary: 3 pass, 4 warn, 4 fail; exit 1"
@@ -263,6 +276,7 @@ def test_a_doctored_page_whose_failure_count_is_wrong_is_reported(prefix: Path) 
     assert by_step(load().rehearse(prefix, doc=wrong))["E0"].status == "FAIL"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_hard_coded_release_key_type_is_reported_as_a_failed_step_5(
     prefix: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -272,6 +286,7 @@ def test_a_hard_coded_release_key_type_is_reported_as_a_failed_step_5(
     assert row.status == "FAIL" and "ecdsa-sk" in row.detail
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_page_that_calls_the_merged_commands_unmerged_is_reported(prefix: Path) -> None:
     doc = (ROOT / "docs" / "gemini-enrollment.md").read_text() + "\nThis needs the unmerged broker code.\n"
     assert by_step(load().rehearse(prefix, doc=doc))["Ed"].status == "FAIL"

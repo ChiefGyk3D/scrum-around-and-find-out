@@ -45,6 +45,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,24 @@ _MODEL_FAILURE = re.compile(r"exit [34]:.*", re.DOTALL)  # the model's own failu
 
 Runner = Callable[[Any, str], dict[str, Any]]
 ProbeRunner = Callable[[str, str], tuple[int, str]]  # (model, prompt) -> (llm-local exit code, its stderr)
+
+
+class ProbeState(StrEnum):
+    OK = "ok"
+    CHANGED = "changed"
+    UNREACHABLE = "unreachable"
+    BUSY = "busy"
+
+
+def probe_decision(state: ProbeState) -> int:
+    """Map a validated probe state to the process state transition."""
+    return {
+        ProbeState.OK: EXIT_OK,
+        ProbeState.CHANGED: EXIT_DROP,
+        ProbeState.UNREACHABLE: EXIT_UNREACHABLE,
+        ProbeState.BUSY: EXIT_BUSY,
+    }[state]
+
 
 PROBE_EXPECTED_CAP = 4098  # the prompt token count qwen3.5:4b is silently cut to once a prompt passes its 8K context
 PROBE_MIN_CHARS = 30_000  # about 8,000 to 10,000 tokens of prose: past the 8K loaded context, over the 4098 cut
@@ -354,25 +373,29 @@ def probe_prompt(nonce: str) -> str:
     return text
 
 
-def classify_probe(code: int, stderr: str, expected: int) -> tuple[str, str]:
+def classify_probe(code: int, stderr: str, expected: int) -> tuple[ProbeState, str]:
     """('ok'|'changed'|'unreachable'|'busy', detail). llm-local exit 3 is the cut: the expected answer."""
     if code == EXIT_BUSY:
-        return "busy", ""
+        return ProbeState.BUSY, ""
     if code == 0:  # the guard saw a full prompt: the server no longer cuts it
-        return "changed", "no cut reported (the server now takes the whole prompt)"
+        return ProbeState.CHANGED, "no cut reported (the server now takes the whole prompt)"
     if code == 3:
         for line in stderr.splitlines():
             m = _CUT_LINE.fullmatch(line.strip())
             if m:
                 n = int(m.group(1))
-                return ("ok", f"cut at {n}") if n == expected else ("changed", f"cut at {n}, expected {expected}")
-    return "unreachable", ""
+                return (
+                    (ProbeState.OK, f"cut at {n}")
+                    if n == expected
+                    else (ProbeState.CHANGED, f"cut at {n}, expected {expected}")
+                )
+    return ProbeState.UNREACHABLE, ""
 
 
 def measure_probe(
     model: str, expected: int, runner: ProbeRunner, busy_retries: int, sleep: Callable[[float], None], nonce: str
-) -> tuple[str, str]:
-    state = ("busy", "")
+) -> tuple[ProbeState, str]:
+    state = (ProbeState.BUSY, "")
     prompt = probe_prompt(nonce)
     for attempt in range(busy_retries + 1):
         state = classify_probe(*runner(model, prompt), expected)
@@ -469,13 +492,14 @@ def _probe(
     call = probe_runner or _default_probe_runner(args.wait)
     model = localdraft.DIGEST_MODEL
     state, detail = measure_probe(model, expected, call, args.busy_retries, sleep, nonce or secrets.token_hex(8))
-    if state == "unreachable":
+    decision = probe_decision(state)
+    if decision == EXIT_UNREACHABLE:
         output.write(sys.stderr, f"eval-canary: truncation probe: unreachable or failed (no verdict): {model}")
         return EXIT_UNREACHABLE
-    if state == "busy":
+    if decision == EXIT_BUSY:
         output.write(sys.stderr, f"eval-canary: truncation probe: busy after retries (no verdict): {model}")
         return EXIT_BUSY
-    if state == "changed":
+    if decision == EXIT_DROP:
         output.write(sys.stderr, f"ALERT eval-canary: truncation probe: {model} {detail}; a server setting changed")
         return EXIT_DROP
     output.write(sys.stdout, f"eval-canary: truncation probe ok: {model} {detail}")

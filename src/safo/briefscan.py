@@ -38,12 +38,19 @@ _BEARER = (
     re.compile(rf"(?i)\bbearer\s+(?={_TOKCLASS}*\d){_TOKCLASS}{{24,}}"),
 )
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+# Header-only detectors: the match is the header line, and the secret body after it is not matched by any shape, so
+# replacing the match alone would leave the secret in the text. Any hit makes the text unredactable (fail closed).
+_HEADER_ONLY = (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),)
 _ASSIGN = re.compile(
     r"(?i)(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)[\w-]{0,20}\s*[:=]\s*['\"]?"
     r"([A-Za-z0-9/+_.~=-]{16,})"
 )
 
 Finding = tuple[str, str]  # (type, hash tag or "-")
+
+
+class Unredactable(ValueError):
+    """The detector found sensitive text whose exact span is not safe to infer."""
 
 
 def _tag(text: str) -> str:
@@ -128,6 +135,29 @@ def scan_text(
         if "deny-list " + r.rsplit(" ", 1)[1] not in seen
     ]
     return rows, allowed
+
+
+def redact_text(text: str, placeholder: str, deny: Sequence[localdraft.DenyEntry]) -> str:
+    """Replace credential detector hits, then prove no detector still fires.
+
+    Private-data and configured deny-list detectors intentionally expose only a class, not the sensitive span. A caller
+    that needs stored text must therefore omit the whole text when one remains after exact credential replacement.
+    `deny` is the configured deny list (file and SAFO_DRAFT_DENY), the same entries the brief scan applies.
+    """
+    if any(shape.search(text) for shape in _HEADER_ONLY):
+        raise Unredactable("header-only detector hit; the secret body is not an exact span")
+    spans: list[tuple[int, int]] = []
+    for shape in SECRET_SHAPES + _BEARER + (_JWT,):
+        spans.extend((match.start(), match.end()) for match in shape.finditer(text))
+    spans.extend((match.start(1), match.end(1)) for match in _ASSIGN.finditer(text) if _is_value(match.group(1)))
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + placeholder + text[end:]
+    # Public placeholders are the only allowed private forms; any other hit, including a configured deny value, is
+    # omitted by its caller rather than partially redacted.
+    rows, _ = scan_text(text, {"N0CALL", "N0TST", "FN31PR"}, deny, markers=False)
+    if rows:
+        raise Unredactable("sensitive detector hit remains")
+    return text
 
 
 def _safe(label: str) -> str:

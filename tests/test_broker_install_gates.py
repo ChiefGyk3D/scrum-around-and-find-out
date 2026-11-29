@@ -34,6 +34,7 @@ def real_self_test(w: World, modules: tuple[str, ...] = ("fakedep",)) -> install
 # ---- M4: the self-test imports every broker module and runs the entry in its self-test mode ----------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_syntax_error_in_a_broker_module_fails_the_install_before_activation(world: World) -> None:
     world.release("1.0.0", extra={"src/safo/broker/ledger.py": "def broken(:\n"})
     with pytest.raises(InstallError, match="self-test"):
@@ -43,6 +44,7 @@ def test_a_syntax_error_in_a_broker_module_fails_the_install_before_activation(w
     assert [p.name for p in (world.layout.opt_dir / "releases").iterdir()] == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_import_error_in_a_broker_module_fails_the_install(world: World) -> None:
     world.release("1.0.0", extra={"src/safo/broker/policy.py": "import a_module_that_is_not_there\n"})
     with pytest.raises(InstallError, match="self-test"):
@@ -50,6 +52,7 @@ def test_an_import_error_in_a_broker_module_fails_the_install(world: World) -> N
     assert current_name(world) is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_entry_point_that_fails_its_self_test_mode_fails_the_install(world: World) -> None:
     world.release("1.0.0", extra={"src/safo/broker/__main__.py": "import sys\nsys.exit(7)\n"})
     with pytest.raises(InstallError, match="self-test"):
@@ -57,12 +60,14 @@ def test_an_entry_point_that_fails_its_self_test_mode_fails_the_install(world: W
     assert current_name(world) is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_release_without_an_entry_point_fails_the_install(world: World) -> None:
     world.release("1.0.0", extra={"src/safo/broker/__main__.py": "raise SystemExit(3)\n"})
     with pytest.raises(InstallError, match="self-test"):
         install.install("1.0.0", world.layout, real_self_test(world), apply=True, out=lambda s: None)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_release_whose_modules_all_import_passes_the_self_test(world: World) -> None:
     world.release("1.0.0", extra={"src/safo/broker/ledger.py": "X = 1\n", "src/safo/broker/__main__.py": "pass\n"})
     install.install("1.0.0", world.layout, real_self_test(world), apply=True, out=lambda s: None)
@@ -119,6 +124,7 @@ def test_the_interpreter_is_resolved_through_links_before_it_is_judged(tmp_path:
         install.check_interpreter(link, uid=os.getuid(), anchor=tmp_path)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_default_layout_checks_the_interpreter_and_the_release_must_link_to_it(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -137,6 +143,7 @@ def test_the_default_layout_checks_the_interpreter_and_the_release_must_link_to_
 # ---- L3: release signing keys must be hardware keys -------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_software_release_key_is_refused_by_default(world: World) -> None:
     world.release("1.0.0")
     strict = dataclasses.replace(world.layout, key_types=install.SK_KEY_TYPES)
@@ -221,6 +228,7 @@ def test_one_bad_line_among_good_ones_refuses_the_file(tmp_path: Path) -> None:
     install.check_signer_key_types(_signers(tmp_path, good), install.SK_KEY_TYPES)  # the good line alone passes
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_installer_refuses_a_ca_line_before_it_fetches_anything(world: World) -> None:
     world.release("1.0.0")
     world.layout.signers.write_text(f'ca cert-authority,namespaces="git" {_SK} {_BODY}\n')
@@ -260,6 +268,7 @@ def test_an_empty_signers_file_is_refused(tmp_path: Path) -> None:
         install.check_signer_key_types(f, install.SK_KEY_TYPES)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_root_can_name_the_allowed_key_types_on_the_command_line(world: World) -> None:
     world.release("1.0.0")
     strict = dataclasses.replace(world.layout, key_types=install.SK_KEY_TYPES)
@@ -283,6 +292,7 @@ def test_the_runbook_template_installs_a_hardware_key_type() -> None:
 # ---- the egress helper is installed once by root, never from a release ------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_apply_refuses_when_the_egress_helper_is_missing_or_not_trusted(world: World) -> None:
     world.release("1.0.0")
     helper = world.layout.egress_helper
@@ -298,6 +308,7 @@ def test_apply_refuses_when_the_egress_helper_is_missing_or_not_trusted(world: W
     assert current_name(world) is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_release_cannot_replace_the_helper_and_the_units_name_it_by_a_fixed_path(world: World) -> None:
     world.release("1.0.0")
     install.install("1.0.0", world.layout, world.hooks(), apply=True, out=lambda s: None)
@@ -334,6 +345,7 @@ def test_nothing_is_stopped_when_no_unit_goes_away(world: World) -> None:
     assert world.calls == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_failed_install_on_a_first_install_stops_the_egress_units_it_started(world: World) -> None:
     world.release("1.0.0")
     world.health_fails = True
@@ -347,6 +359,7 @@ def test_a_failed_install_on_a_first_install_stops_the_egress_units_it_started(w
     assert reload_after, "the units are stopped before the reload that forgets them"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_verify_tag_refuses_a_signature_that_ssh_keygen_reports_as_made_through_a_certificate(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

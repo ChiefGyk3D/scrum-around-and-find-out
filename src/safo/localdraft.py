@@ -29,7 +29,6 @@ and a reason names only the entry number, never the value. See docs/local-draft.
 
 from __future__ import annotations
 
-import argparse
 import bisect
 import collections
 import contextlib
@@ -48,11 +47,15 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
-from safo import bounded
+from safo import bounded, canary
+
+if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
+    import argparse
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -126,6 +129,40 @@ _MD_PUNCT = re.compile(r"[*`~\\]")  # emphasis, code, strikethrough and escape c
 _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a closing tag, a processing instruction
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
+_MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
+# A bare `www.` host autolinks after start, whitespace, `_`, `*`, `~` and `(`; other characters extend a longer token.
+_LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
+# A scheme URL is found by rewinding over letters only (cmark-gfm), so only a letter before it hides it: `xhttps://` is
+# the unsafe scheme `xhttps`, which GitHub leaves as text, while `-https://`, `.https://`, `/https://`, `@https://` and
+# `1https://` are all autolinked.
+_SCHEME_BEFORE = r"(?<![A-Za-z])"
+_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
+# GitHub links an email address in two ways, found by differential test against its renderer
+# (scripts/gfm_differential.py).
+# GitHub caps no length (local part, host label or whole address, measured up to 5000 characters), so none is
+# applied here; the angle host pattern is a superset of the scanner's (letters, digits, dots, hyphens) and stays linear.
+# A bare address (`a@b.c`) goes through the autolink extension: letters, digits and `.+-_` before the `@`, then a
+# dot-separated host that may begin with a dot (`a@.b.c` links). An address in angle brackets goes through the wider
+# cmark-gfm scanner (scanners.re): the local part may hold `.!#$%&'*+/=?^_`{|}~-`, and a one-label host is enough. Any
+# address is refused, because a mail link is never a link host on the allowlist; the over-block of an address written
+# as text is accepted on purpose: write `name at host` instead. Forms GitHub leaves as text (a quoted local part, an
+# unlisted mark at the end of a bare local part) have no match here unless a shorter address inside them does.
+# the lookbehind starts a match only at the start of a run, so a long run with no `@` is scanned once, not per start
+_EMAIL = re.compile(r"(?i)(?<![a-z0-9._+-])[a-z0-9._+-]+@[a-z0-9_-]*(?:\.[a-z0-9_-]+)+")
+_ANGLE_EMAIL = re.compile(r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9][a-z0-9.-]*>")
+_MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
+_REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
+_IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
+_SHELL_FENCE = re.compile(r"(?im)^[ \t]*`{3,}[ \t]*(?:ba|z|k)?sh(?:ell)?\b")
+_SHELL_SUBSTITUTION = re.compile(r"\$\([^\n)]*")
+_PIPE_TO_SHELL = re.compile(
+    r"(?im)\|[ \t]*(?:(?:sudo|doas|env|exec|command|nohup)(?:[ \t]+-\S+)*[ \t]+)*"
+    r"(?:[^\s|]*/)?(?:ba|z|k|da|fi|c|tc|a)?sh(?:ell)?(?:[ \t;&|)]|$)"
+)  # a pipe into a shell, bare, path-qualified (`/bin/sh`) or behind a wrapper (`sudo sh`)
+_WWW = re.compile(rf"(?i){_LINK_BEFORE}www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
+_OPTION_LINE = re.compile(r"(?m)^--")
+_BIDI = frozenset(chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x061C, 0x200E, 0x200F))
+_DRAFT_LINK_HOSTS = ("github.com", "docs.github.com", "claude.com")
 
 _FAILURE = re.compile(r"##\[error\]|\berror\b|\bfailed\b|\bfailure\b|traceback|exit code [1-9]|\bFAIL\b", re.IGNORECASE)
 _STAMP = re.compile(r"^(?:[^\t]*\t){0,2}\s*\d{4}-\d\d-\d\dT[\d:.]+Z\s*")
@@ -924,6 +961,82 @@ def _single_checks(text: str, allow: Sequence[str], charset: bool) -> list[str]:
     return why
 
 
+def _unsafe_output_reasons(
+    text: str,
+    *,
+    mention_allow: Sequence[str] = (),
+    link_hosts: Sequence[str] = _DRAFT_LINK_HOSTS,
+) -> list[str]:
+    """Return content-neutral rule codes and counts for text that must not reach GitHub."""
+    if len(text) > MAX_CHECK_CHARS:
+        return [f"unsafe-length count={len(text) - MAX_CHECK_CHARS}"]
+    reasons: list[str] = []
+    allowed_mentions = {name.casefold().lstrip("@") for name in mention_allow}
+    mentions = (
+        [m.group(1) for m in _MENTION.finditer(text) if m.group(1).casefold() not in allowed_mentions]
+        if "@" in text
+        else []
+    )
+    if mentions:
+        reasons.append(f"unsafe-mention count={len(mentions)}")
+
+    destinations: list[str] = []
+    if "](" in text:
+        destinations += [m.group(1) for m in _MD_DEST.finditer(text)]
+    if "]:" in text:
+        destinations += [m.group(1) for m in _REF_DEST.finditer(text)]
+    if "<img" in text.casefold():
+        destinations += [m.group(1) for m in _IMG_SRC.finditer(text)]
+    folded = text.casefold()
+    if "://" in text or any(mark in folded for mark in ("javascript:", "data:", "mailto:", "xmpp:")):
+        destinations += [m.group() for m in _URL.finditer(text)]
+    if "@" in text:
+        destinations += [f"mailto:{m.group()}" for m in _EMAIL.finditer(text)]
+        destinations += [f"mailto:{m.group()[1:-1]}" for m in _ANGLE_EMAIL.finditer(text)]
+    if "www." in folded:
+        destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
+    # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
+    bad_scheme = 0
+    bad_host = 0
+    allowed_hosts = {host.casefold().rstrip(".") for host in link_hosts}
+    for destination in dict.fromkeys(destinations):
+        target = destination.strip("<>")
+        try:
+            parts = urllib.parse.urlsplit(target)
+            scheme = parts.scheme.casefold()
+            host = (parts.hostname or "").casefold().rstrip(".")
+        except ValueError:  # a malformed destination (`https://[evil`) is an unsafe link, never a crash
+            bad_host += 1
+            continue
+        if scheme in {"javascript", "data"}:
+            bad_scheme += 1
+            continue
+        if scheme not in {"http", "https"} or host not in allowed_hosts:
+            bad_host += 1
+    if bad_scheme:
+        reasons.append(f"unsafe-link-scheme count={bad_scheme}")
+    if bad_host:
+        reasons.append(f"unsafe-link-host count={bad_host}")
+
+    shell = int("```" in text and bool(_SHELL_FENCE.search(text)))
+    shell += int("$(" in text and bool(_SHELL_SUBSTITUTION.search(text)))
+    shell += int("|" in text and bool(_PIPE_TO_SHELL.search(text)))
+    if shell:
+        reasons.append(f"unsafe-shell count={shell}")
+    option_count = int(text.startswith("-")) + len(_OPTION_LINE.findall(text[1:] if text.startswith("-") else text))
+    if option_count:
+        reasons.append(f"unsafe-option count={option_count}")
+    bidi = controls = 0
+    for char in text:
+        bidi += char in _BIDI
+        controls += unicodedata.category(char) == "Cc" and char not in "\r\n\t"
+    if controls:
+        reasons.append(f"unsafe-control count={controls}")
+    if bidi:
+        reasons.append(f"unsafe-bidi count={bidi}")
+    return reasons
+
+
 def _generic_checks(text: str, allow: Sequence[str]) -> list[str]:
     """Checks for any text that gets published. Every heuristic runs on four texts: the raw text, its canonical form,
     and the ASCII skeleton of the canonical form read two ways (a look-alike symbol as a letter, and dropped). A reason
@@ -947,24 +1060,41 @@ def _generic_checks(text: str, allow: Sequence[str]) -> list[str]:
     return why
 
 
-def check_title(title: str, deny: Sequence[str | DenyEntry] = (), allow: Sequence[str] = ()) -> list[str]:
+def check_title(
+    title: str,
+    deny: Sequence[str | DenyEntry] = (),
+    allow: Sequence[str] = (),
+    *,
+    mention_allow: Sequence[str] = (),
+) -> list[str]:
+    unsafe = _unsafe_output_reasons(title, mention_allow=mention_allow)
     if len(title) > MAX_TITLE_CHARS:
-        return [f"title: title too long to check safely (limit {MAX_TITLE_CHARS} characters)"] + [
-            f"title: {x}" for x in _bounded_deny_reasons([title], deny)
-        ]
-    return [f"title: {x}" for x in _generic_checks(title, allow) + _deny_reasons([title], deny)]
+        return [
+            f"unsafe-length count={len(title) - MAX_TITLE_CHARS}",
+            f"title: title too long to check safely (limit {MAX_TITLE_CHARS} characters)",
+        ] + [f"title: {x}" for x in _bounded_deny_reasons([title], deny)]
+    return unsafe + [f"title: {x}" for x in _generic_checks(title, allow) + _deny_reasons([title], deny)]
 
 
-def check_text(kind: str, text: str, deny: Sequence[str | DenyEntry] = (), allow: Sequence[str] = ()) -> list[str]:
+def check_text(
+    kind: str,
+    text: str,
+    deny: Sequence[str | DenyEntry] = (),
+    allow: Sequence[str] = (),
+    *,
+    mention_allow: Sequence[str] = (),
+) -> list[str]:
     """The reasons a draft may not be filed. An empty list means it passed."""
     if len(text) > MAX_CHECK_CHARS:
         return [
+            f"unsafe-length count={len(text) - MAX_CHECK_CHARS}",
             f"text too long to check safely (limit {MAX_CHECK_CHARS} characters)",
             *_bounded_deny_reasons([text], deny),
         ]
     if _expands(text):
         return [_TOO_LONG, *_bounded_deny_reasons([text], deny)]
-    why = _generic_checks(text, allow) + _deny_reasons([text], deny)
+    why = _unsafe_output_reasons(text, mention_allow=mention_allow)
+    why += _generic_checks(text, allow) + _deny_reasons([text], deny)
     if kind == "pr":
         lines = [x for x in text.splitlines() if x.strip()]
         if not lines or lines[-1].strip() != PR_FOOTER:
@@ -979,18 +1109,27 @@ def _reason_class(reason: str) -> str:
     return re.sub(r"\s*\(line \d+\)", "", reason)
 
 
+def _reject_code(why: Sequence[str]) -> str:
+    """A fixed reason code for the events log; the reason text itself may quote private words and is never logged."""
+    if any(_UNCHECKED in x for x in why):
+        return "unchecked"
+    return "deny-matched" if any(_DENY_MARK in x for x in why) else "check-failed"
+
+
 def check_draft(
     kind: str,
     title: str | None,
     body: str,
     deny: Sequence[str | DenyEntry] = (),
     allow: Sequence[str] = (),
+    *,
+    mention_allow: Sequence[str] = (),
 ) -> list[str]:
     """All reasons a draft may not be filed: the body, the title, and the title and body read together."""
-    why = check_text(kind, body, deny, allow)
+    why = check_text(kind, body, deny, allow, mention_allow=mention_allow)
     if title is None:
         return why
-    why += check_title(title, deny, allow)
+    why += check_title(title, deny, allow, mention_allow=mention_allow)
     if len(title) > MAX_TITLE_CHARS or len(body) > MAX_CHECK_CHARS or _expands(body):
         # the combined checks would run on an unbounded text; only the bounded deny match runs
         seen = {_reason_class(x.removeprefix("title: ")) for x in why}
@@ -1286,7 +1425,9 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
     facts = _read_facts(args.facts, ctx.stdin)
     if not args.prompt and not facts:
         raise Failure("give a short prompt or --facts FILE", EXIT_ERROR)
-    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}\n\nFacts:\n{facts}"
+    block = canary.wrap(facts, "facts file") if facts else None
+    facts_part = f"\n\nFacts:\n{block.text}\n{canary.REMINDER}" if block else "\n\nFacts:\n"
+    prompt = f"{_INSTRUCTIONS[kind]}\n\nRequest: {args.prompt or ''}{facts_part}"
     model = args.model or DRAFT_MODEL
     ctx.model, ctx.chars_in = model, len(prompt)
     if kind != "comment" and len(args.title) > MAX_TITLE_CHARS:  # refused before any model call; never echo the title
@@ -1296,8 +1437,24 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             EXIT_ERROR,
         )
     ctx.project = project_of(ctx.env, args.repo)
+    if block:  # logged before the call, so an oversize prompt, a timeout or a service failure is still counted
+        canary.log_event(ctx.env, ctx.now, "draft-github", "block", chars_in=block.chars)
     body = call_local(ctx.env, ctx.sleep, f"draft-{kind}", model, prompt, ctx.ids)
     ctx.drafted, ctx.chars_out = True, len(body)
+    if block and canary.leaked(body, block):  # the model echoed the canary: fail closed, show nothing it wrote
+        canary.log_event(
+            ctx.env,
+            ctx.now,
+            "draft-github",
+            "canary-hit",
+            "canary-echoed",
+            chars_in=block.chars,
+            chars_out=len(body),
+        )
+        ctx.out.write(f"--- draft {kind} withheld: the model output carried the untrusted-data canary ---\n")
+        ctx.out.write("NOT FILED. The draft failed these checks:\n  - canary echoed from untrusted facts\n")
+        ctx.settle("discarded")
+        return EXIT_REFUSED
     if len(body) > MAX_CHECK_CHARS:
         raise Failure(
             f"draft too long to check safely: {len(body)} characters, the limit is {MAX_CHECK_CHARS}. "
@@ -1310,9 +1467,19 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
         body = f"{body.rstrip()}\n\nPart of epic #{args.epic}"
     baseline = body  # the model output after the wrapper's own mechanical edits (footer, epic line)
     while True:
-        why = check_draft(kind, None if kind == "comment" else args.title, body, deny, allow)
+        why = check_draft(
+            kind,
+            None if kind == "comment" else args.title,
+            body,
+            deny,
+            allow,
+        )
         unchecked = any(_UNCHECKED in x for x in why)
-        if unchecked:  # fail closed: a draft that could not be fully checked is never echoed, nor any line number
+        unsafe = any(x.startswith("unsafe-") for x in why)
+        if unsafe:
+            ctx.out.write(f"--- draft {kind} withheld: unsafe model output ---\n")
+            why = [x for x in why if x.startswith("unsafe-")]  # rule codes and counts only, never other reasons
+        elif unchecked:  # fail closed: a draft that could not be fully checked is never echoed, nor any line number
             ctx.out.write(f"--- draft {kind} withheld: it could not be fully checked ---\n")
             why = [_reason_class(x) for x in why if _UNCHECKED in x or _DENY_MARK in x]
         elif any(_DENY_MARK in x for x in why):
@@ -1320,6 +1487,15 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
         else:
             ctx.out.write(f"--- draft {kind} ---\n{body}\n--- end draft ---\n")
         if why:
+            canary.log_event(
+                ctx.env,
+                ctx.now,
+                "draft-github",
+                "validator-reject",
+                _reject_code(why),
+                chars_out=len(body),
+                count=len(why),
+            )
             ctx.out.write("NOT FILED. The draft failed these checks:\n" + "".join(f"  - {x}\n" for x in why))
             ctx.settle("discarded")
             return EXIT_REFUSED
@@ -1356,15 +1532,30 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
         return EXIT_OK
     grouped = "\n".join(f"{n} x {line}" for n, line in groups[:30])
     ctx.out.write(f"--- grouped (counted in code) ---\n{grouped}\n")
+    block = canary.wrap(grouped, "grouped log lines")
     what = "CI failure lines" if args.what == "ci-log" else "board drift lines"
     prompt = (
         f"Summarize these grouped {what} in exactly five short lines. The counts are correct; do not recount, "
-        f"regroup or invent items. No em dashes.\n\n{grouped}"
+        f"regroup or invent items. No em dashes.\n\n{block.text}\n{canary.REMINDER}"
     )
     ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
     ctx.project = project_of(ctx.env, None)
+    # logged before the call, so a timeout or a service failure is still counted
+    canary.log_event(ctx.env, ctx.now, "draft-digest", "block", chars_in=block.chars)
     summary = call_local(ctx.env, ctx.sleep, ctx.sub, DIGEST_MODEL, prompt, ctx.ids)
     ctx.chars_out = len(summary)
+    if canary.leaked(summary, block):  # fail closed: the summary is never shown
+        canary.log_event(
+            ctx.env,
+            ctx.now,
+            "draft-digest",
+            "canary-hit",
+            "canary-echoed",
+            chars_in=block.chars,
+            chars_out=len(summary),
+        )
+        ctx.out.write("--- summary withheld: the model output carried the untrusted-data canary ---\n")
+        return EXIT_REFUSED
     ctx.out.write(f"--- summary (local model) ---\n{summary}\n")
     return EXIT_OK
 
@@ -1379,6 +1570,7 @@ class Ctx:
         self.project = NO_ID
         self.drafted = False
         self.outcome, self.recorded = NO_ID, False
+        self.now = dt.datetime.now(dt.UTC)
 
     @property
     def call_id(self) -> str:
@@ -1399,6 +1591,8 @@ class Ctx:
 
 
 def parser() -> argparse.ArgumentParser:
+    import argparse  # not at module top: the guard path imports this module and must never load argparse
+
     p = argparse.ArgumentParser(
         prog="safo-draft", description="local-first drafts and digests (llm-local)", epilog=EXIT_TABLE
     )
@@ -1476,6 +1670,7 @@ def main(
         err.write("safo-draft: give a subcommand (issue, pr, comment, digest) or --report\n")
         return EXIT_ERROR
     ctx = Ctx(env, out, err, stdin, sleep, args.cmd)
+    ctx.now = now or ctx.now
     code = EXIT_OK
     try:
         code = _digest(args, ctx) if args.cmd == "digest" else _draft(args, ctx)
