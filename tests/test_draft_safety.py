@@ -265,7 +265,6 @@ _OLDER_RULES = [
     ("Claude-Session trailer found", "Claude-Session: abcdef", "abcdef"),
     ("em dash found", "this — that", "this"),
     ("markdown links are not allowed", "See [label](https://github.com/o/r)", "label"),
-    ("HTML is not allowed", "See <b>bold text</b>", "bold text"),
 ]
 
 

@@ -216,3 +216,44 @@ def test_round7_comparisons_are_refused_as_redirections(text: str) -> None:
 @pytest.mark.parametrize("text", ROUND7_QUOTED_PASS)
 def test_round7_quoted_operators_are_literal(text: str) -> None:
     assert localdraft.check_draft("comment", None, text) == [], text
+
+
+# round 8 (F-26 and two review items)
+ROUND8_REFUSED = [
+    # F-26: a tag-shaped word is still a redirection
+    "evil <foo>bar",
+    "evil<foo>bar",
+    "evil <b>out",
+    # a code span at a command position or attached to a word is read by the shell as a substitution
+    "`rm victim` now",
+    "x; `rm victim`",
+    "echo x`rm victim`y",
+    "The`rm victim`",
+    "see `rm victim`x",
+    # a backslash before a quote or an operator reads differently with and without the shell's escape rule
+    "evil \\<in",
+    "evil \\>out",
+    "r\\'m' victim",
+    'rm\\" victim',
+    "C:\\Windows\\System32\\cmd.EXE /c dir",
+    "\\rm victim",
+    "echo \\'; rm victim; echo \\'",
+    'echo \\"; rm victim; echo \\"',
+    # a span whose own text is harmless can still be the command the shell runs
+    "`evil` victim",
+    "x; `evil` victim",
+    "echo x`evil`y",
+    "The`evil`",
+]
+
+
+@pytest.mark.parametrize("text", ROUND8_REFUSED)
+def test_round8_forms_are_refused(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+
+
+@pytest.mark.parametrize(
+    "text", ["Use `code` in the text.", "The option `verbose` is new.", "The flag `--all` is new."]
+)
+def test_round8_prose_with_spans_still_passes(text: str) -> None:
+    assert not any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text

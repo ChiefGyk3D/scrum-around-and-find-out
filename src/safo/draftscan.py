@@ -488,9 +488,6 @@ _NUMBER = re.compile(r"^\d[\d.,:%/-]*[A-Za-z]{0,2}$")  # `3`, `95%`, `2026-11-29
 _ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SUBST = re.compile(r"\$[({'\"]|`|[<>]\(")
 _APOSTROPHE = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")  # `don't` is a contraction; the shell would join the letters
-_HTML_TAG = re.compile(
-    r"<[A-Za-z/!?][^\s<>]{0,60}>"
-)  # refused by the HTML rule on its own; its angle brackets are not redirections
 _FENCE = re.compile(r"^[ \t]*`{3,}[\w+-]*[ \t]*$")
 _CODE_SPAN = re.compile(r"(?<!`)`{1,3}([^`]{1,500})`{1,3}(?!`)")
 _PROMPT = re.compile(r"^(?:PS [^>]*>|[$#%>])[ \t]+")
@@ -564,19 +561,13 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
     return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
 
 
-def _clauses(line: str) -> list[list[str]] | None:
-    """The words of each clause of a line, lexed once as a POSIX shell does (whitespace splits words, quotes and escapes
-    are removed, `;`, `|`, `&` and parentheses end a clause). None when the line holds a redirection of any form or a
-    substitution, which are refused whatever the words are."""
-    if _SUBST.search(line):
-        return None
-    text = _HTML_TAG.sub(" ", _APOSTROPHE.sub("", line)).replace("\\ ", "-")  # an escaped space is part of a word
+def _lex_clauses(text: str, escape: str) -> list[list[str]] | None:
     for attempt in (text, text.replace("'", "").replace('"', "")):  # an unclosed quote runs nothing: read it without
         try:
             lexer = shlex.shlex(attempt, posix=True, punctuation_chars="<>|&;()")
             lexer.whitespace_split = True
             lexer.commenters = ""
-            lexer.escape = ""  # a backslash stays in the word, where the active-character test sees it
+            lexer.escape = escape
             tokens = list(lexer)
             break
         except ValueError:
@@ -592,6 +583,23 @@ def _clauses(line: str) -> list[list[str]] | None:
         else:
             clauses[-1].append(tok)
     return [c for c in clauses if c]
+
+
+def _clauses(line: str) -> list[list[list[str]]] | None:
+    """The clauses of a line, lexed as a POSIX shell does (whitespace splits words, quotes and escapes are removed,
+    `;`, `|`, `&` and parentheses end a clause), in two readings: with the shell's backslash rule, and with a backslash
+    kept in its word (where the active-character test sees it). None when the line holds a redirection of any form (a
+    tag-shaped `<foo>bar` included) or a substitution, which are refused whatever the words are."""
+    if _SUBST.search(line):
+        return None
+    text = _APOSTROPHE.sub("", line)
+    readings = []
+    for escape, source in (("\\", text), ("", text.replace("\\ ", "-"))):  # an escaped space is part of a word
+        clauses = _lex_clauses(source, escape)
+        if clauses is None:
+            return None
+        readings.append(clauses)
+    return readings
 
 
 _ACTIVE = re.compile(r"[\\~*?\[\]${}()!'\"]")  # characters a shell rewrites in a word before running it
@@ -649,8 +657,14 @@ def _clause_is_command(words: list[str], depth: int) -> bool:
 
 
 def _line_is_command(line: str, depth: int = 0) -> bool:
-    clauses = _clauses(_strip_lead(line))
-    return clauses is None or any(_clause_is_command(c, depth) for c in clauses)
+    readings = _clauses(_strip_lead(line))
+    return readings is None or any(_clause_is_command(c, depth) for clauses in readings for c in clauses)
+
+
+def _attached(line: str, span: re.Match[str]) -> bool:
+    before = line[span.start() - 1 : span.start()]
+    after = line[span.end() : span.end() + 1]
+    return bool(re.match(r"[\w/$-]", before) or re.match(r"[\w/$-]", after))
 
 
 def _command_lines_in(text: str) -> int:
@@ -658,9 +672,14 @@ def _command_lines_in(text: str) -> int:
     for line in _logical_lines(text):
         if _FENCE.match(line):
             continue
-        outer = _CODE_SPAN.sub(" code ", line)  # an inline code span is judged as a line of its own
-        pieces = [outer] + [m.group(1) for m in _CODE_SPAN.finditer(line)]
-        count += int(any(_line_is_command(piece) for piece in pieces))
+        spans = list(_CODE_SPAN.finditer(line))
+        if any(_attached(line, m) for m in spans):
+            count += 1  # a span glued to a word is one the shell would run as part of that word
+            continue
+        # an inline code span is judged as a line of its own; in the line it stands for a word a shell would rewrite,
+        # which is refused at a command position
+        outer = _CODE_SPAN.sub(" $span ", line)
+        count += int(any(_line_is_command(piece) for piece in [outer] + [m.group(1) for m in spans]))
     return count
 
 
