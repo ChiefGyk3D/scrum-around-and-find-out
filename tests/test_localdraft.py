@@ -2430,3 +2430,19 @@ def test_digest_echoing_model_is_withheld_and_logged(env: Env) -> None:
 def test_digest_clean_reply_shows_summary(env: Env) -> None:
     code, out, _ = env.run(["digest", "ci-log"], stdin="error: build failed\n")
     assert code == 0 and "--- summary (local model) ---" in out
+
+
+# review thread: the unreviewed marker means a draft was filed, so a failed gh call must not set it
+def test_unreviewed_marker_is_not_logged_when_gh_fails(env: Env) -> None:
+    (env.dir / "gh.fail").write_text("1")
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
+    assert code == localdraft.EXIT_GH_FAILED
+    assert "unreviewed post" not in err
+    assert "unreviewed" not in env.metrics()[-1]
+
+
+def test_unreviewed_marker_is_logged_when_gh_succeeds(env: Env) -> None:
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "5", "--post-without-review", "x"])
+    assert code == 0
+    assert "unreviewed post (1 draft" in err
+    assert env.metrics()[-1]["unreviewed"] is True

@@ -1542,10 +1542,11 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
                 cmd += [flag, value]
     else:
         cmd = ["issue", "comment", str(args.number), "--repo", args.repo]
+    filed = _gh(ctx.env, cmd, body)  # raises on a gh failure or timeout: nothing below runs, nothing is marked filed
     if args.post_without_review:
         ctx.unreviewed = True
         ctx.err.write(f"safo-draft: unreviewed post (1 draft, {len(body)} characters); no human confirmation\n")
-    ctx.out.write(_gh(ctx.env, cmd, body) + "\n")
+    ctx.out.write(filed + "\n")
     ctx.settle("accepted" if body == baseline else "rewritten")  # only after gh succeeded; never changes the exit code
     return EXIT_OK
 
