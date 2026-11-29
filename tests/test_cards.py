@@ -99,7 +99,9 @@ class FakeApi:
                 answer["pull_request"] = {"url": f"https://api.github.com/repos/ChiefGyk3D/widgets/pulls/{number}"}
             return self.ok(answer)
         if method == "GET" and url.path == f"{PROJECT}/items" and "q" in query:
-            if int(query.get("per_page", ["0"])[0]) > 30 or "fields" not in query:
+            if "fields" in query:  # live API: only numeric field ids are accepted here (#690)
+                return bm.Reply(False, b"", 'exit 1: status 400 {"invalid_ids":["id","content_type","content"]}')
+            if int(query.get("per_page", ["0"])[0]) > 30:
                 return bm.Reply(True, b"x" * 1_000_001)
             words = query["q"][0].split()
             if words and words[0] == "repo:ChiefGyk3D/widgets" and words[-1].isdigit():
@@ -128,7 +130,9 @@ class FakeApi:
                 else []
             )
         if method == "GET" and url.path == f"{PROJECT}/items":
-            if int(query.get("per_page", ["0"])[0]) > 30 or "fields" not in query:
+            if "fields" in query:  # live API: only numeric field ids are accepted here (#690)
+                return bm.Reply(False, b"", 'exit 1: status 400 {"invalid_ids":["id","content_type","content"]}')
+            if int(query.get("per_page", ["0"])[0]) > 30:
                 return bm.Reply(True, b"x" * 1_000_001)
             after = query.get("after", [None])[0]
             page = 1 if after is None else int(after.removeprefix("CURSOR_"))
@@ -368,7 +372,7 @@ def test_item_list_reads_stay_under_the_fake_response_cap(tmp_path: Path) -> Non
     code, _, err = run(tmp_path, api, [row(8)], mode="plan")
     assert code == 0, err
     listing = next(path for method, path, _ in api.calls if method == "GET" and "items?q=" in path)
-    assert "per_page=30" in listing and "fields=" in listing
+    assert "per_page=30" in listing and "fields=" not in listing
 
 
 def test_other_422_add_error_stops_without_listing_the_board(tmp_path: Path) -> None:
@@ -547,3 +551,33 @@ def test_the_add_body_is_the_documented_owner_repo_number_shape(tmp_path: Path) 
     run(tmp_path, api, [row(8)])
     post = next(c for c in api.calls if c[0] == "POST")
     assert json.loads(post[2] or "") == {"type": "Issue", "owner": "ChiefGyk3D", "repo": "widgets", "number": 8}
+
+
+def test_item_lookups_send_no_fields_parameter(tmp_path: Path) -> None:
+    """The live API rejects non-numeric `fields=` on item lookups with HTTP 400 (#690); every lookup omits it."""
+    repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+    # qualified search plus title fallback (the first search finds nothing)
+    api = FakeApi({8: 108}, titles={8: "Widget eight"}, search_results={8: []})
+    run(tmp_path, api, [row(8)], mode="plan")
+    # duplicate-recovery search and cursor pages
+    dup = FakeApi(
+        duplicate_adds={8},
+        search_results={8: []},
+        listed_pages={1: [{"id": 701, "content_type": "Issue", "content": {"number": 8, "repository_url": repo}}]},
+    )
+    dup.items[701] = {}
+    other = tmp_path / "dup"  # a separate home, so the first run's remembered item id is not reused
+    other.mkdir()
+    run(other, dup, [row(8)])
+    lookups = [p for a in (api, dup) for m, p, _ in a.calls if m == "GET" and "items?" in p]
+    assert any("items?q=" in p for p in lookups) and any("items?per_page=30" in p for p in lookups)
+    assert all("fields=" not in p for p in lookups), lookups
+
+
+def test_default_listing_shape_resolves_the_item(tmp_path: Path) -> None:
+    repo = "https://api.github.com/repos/ChiefGyk3D/widgets"
+    shape = [{"id": 108, "content_type": "Issue", "content": {"number": 8, "repository_url": repo}}]
+    api = FakeApi({8: 108}, search_results={8: shape})
+    code, _, err = run(tmp_path, api, [row(8)], mode="plan")
+    assert code == 0, err
+    assert not any(m == "POST" for m, _, _ in api.calls)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
+  accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
+  The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
+  live API. Tests: `tests/test_cards.py`.
 - Hardening (#707, security review of the email rule): the angle-bracket address pattern no longer caps the local part
   at 254 characters or a host label at 63; the live renderer links addresses of every length tried (up to 5000
   characters), and a run of marks over 254 characters passed the rule. The pattern is linear (hostile-input time
