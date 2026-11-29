@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import io
 from collections.abc import Mapping
+from enum import StrEnum
 
 from safo.context import LocalContext
 from safo.errors import SafoError
@@ -24,6 +25,17 @@ from safo.statusgroups import Groups, headline_acceptable
 
 SHAPE = "status-headline"
 TIMEOUT_SECONDS = 30.0
+
+
+class Headline(StrEnum):
+    STEADY = "A steady week."
+    QUIET = "A quiet week."
+    CONTINUES = "Work continues."
+
+
+def headline_decision(label: Headline | None) -> str | None:
+    """Return only a validated closed-set label for the status actor."""
+    return label.value if label is not None else None
 
 
 def prompt_for(groups: Groups) -> str:
@@ -64,4 +76,5 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         return None
     # Validate the entire response. Embedded CR/LF, quoting and Markdown are not removed.
     text = answer.response.strip(" ")
-    return text if headline_acceptable(text, groups) else None
+    label = Headline(text) if headline_acceptable(text, groups) else None
+    return headline_decision(label)
