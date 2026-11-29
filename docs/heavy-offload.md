@@ -30,7 +30,7 @@ quotes are plain text. In order it:
 
 The exit code is the command's own. `2` is a refusal or bad usage; `75` means the target was unavailable or the local job
 slot was taken, and nothing ran. Uncommitted files are not sent unless you pass `--with-uncommitted`; that flag needs the
-worktree itself to sit under the allowed folder (after links are resolved), because `ra-remote` reads that worktree directly.
+worktree itself to sit under the allowed folder (after links are resolved), because `ra-remote` reads that worktree directly. With `--local` the worktree may be anywhere. The allowed folder must be a real directory (no link in its path below your home folder) that you own and others cannot write to, or the run is refused. An existing log folder is set to mode 0700. A tool check that answers for fewer tools than were asked is treated as unverified.
 A runner-only failure is a lead to confirm in CI, not a verdict: the runner has about the same toolchain as CI, not the same.
 
 ## Config

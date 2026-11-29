@@ -31,6 +31,7 @@ with open(os.environ["FAKE_LOG"], "a") as f:
 PY
 if printf '%s\n' "$@" | grep -qx safo-probe; then
   for t in "$@"; do
+    if [ -n "$PROBE_ONLY_FIRST" ] && [ "$t" != "git" ]; then continue; fi
     case "$t" in
       git|bash|sh|python3|gh|node) echo "safo-probe ok $t";;
       ssh-keygen) if [ -n "$NO_SSHKEYGEN" ]; then echo "safo-probe missing $t"; else echo "safo-probe ok $t"; fi;;
@@ -439,7 +440,7 @@ def test_the_local_flag_runs_niced_never_on_the_target_and_in_the_exact_checkout
     )
     sha = git(repo, "rev-parse", "HEAD")
     assert code == 0 and calls(fake) == []
-    assert f"nice {os.nice(0) + 10} {agents(home) / f'suite-{sha[:16]}'}" in out
+    assert f"nice {min(19, os.nice(0) + 10)} {agents(home) / f'suite-{sha[:16]}'}" in out
 
 
 def test_one_heavy_local_job_at_a_time(home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -646,3 +647,52 @@ def test_the_summary_is_printed_from_the_streamed_output(
     assert code == 0
     assert "summary: 2 errors, 1 failed, 7 passed in 3.21s" in out and "failed=1 errored=2" in out
     assert "2 x FileNotFoundError" in out and "1 x AssertionError" in out
+
+
+def test_a_truncated_probe_is_not_trusted_as_verified(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_ONLY_FIRST", "1")  # exit 0 but only one tool line: the rest were never checked
+    code, _, err = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_PREREQ and "could not be verified" in err
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 0 and "could not be verified" in err
+
+
+def test_a_root_through_a_symlink_or_open_to_others_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    link = home / ".local" / "share" / "safo-dev" / "linked"
+    link.symlink_to(real)
+    body = CONFIG.replace("ra_remote:", f"checkout_root: {link / 'agents'}\n  ra_remote:")
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, body))
+    assert code == 2 and "refused" in err and not (real / "agents").exists() and calls(fake) == []
+    open_root = home / ".local" / "share" / "safo-dev" / "open"
+    open_root.mkdir(mode=0o700)
+    open_root.chmod(0o777)
+    body = CONFIG.replace("ra_remote:", f"checkout_root: {open_root}\n  ra_remote:")
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, body))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_an_existing_log_folder_open_to_others_is_closed_to_them(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = home / ".local" / "share" / "safo-dev" / "runner-logs"
+    logs.mkdir(parents=True)
+    logs.chmod(0o755)
+    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    assert stat.S_IMODE(logs.stat().st_mode) == 0o700
+
+
+def test_local_with_uncommitted_runs_a_worktree_anywhere(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "new.txt").write_text("x\n")  # the repo is outside the allowed folder
+    cfg = write_config(home, CONFIG)
+    code, _, err = suite(capsys, "--local", "--with-uncommitted", str(repo), "--", "true", config=cfg)
+    assert code == 0 and "allowed folder" not in err and calls(fake) == []
+    code, _, err = suite(capsys, "--with-uncommitted", str(repo), "--", "true", config=cfg)
+    assert code == 2 and "allowed folder" in err  # the remote path still needs it

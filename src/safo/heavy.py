@@ -454,9 +454,24 @@ def _verified(checkout: Path, root_real: Path, worktree: Path, sha: str) -> bool
     return True
 
 
+def private_root(root: Path) -> None:
+    """The allowed folder must be a real directory (no link in its path below the home folder) owned by this user and
+    closed to others' writes, before a checkout is made or reused in it."""
+    home = Path.home()
+    here = root
+    while here != here.parent and here != home:
+        if here.is_symlink():
+            refuse("the allowed folder, or a folder above it, is a link")
+        here = here.parent
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = root.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        refuse("the allowed folder is not a directory owned by this user and closed to others' writes")
+
+
 def ensure_checkout(worktree: Path, sha: str, root: Path) -> Path:
     """A detached checkout of `sha` under `root`, named by the commit; made once and reused. The caller is untouched."""
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    private_root(root)
     root_real = root.resolve()
     checkout = root_real / f"suite-{sha[:16]}"
     if checkout.is_symlink() or checkout.exists():
@@ -492,6 +507,8 @@ def private_dir(path: Path) -> Path:
     info = path.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         refuse("the log folder is not a directory owned by this user and closed to others")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        path.chmod(0o700)  # ours, and readable by others: close it (names and times of logs are not for them)
     return path
 
 
@@ -719,7 +736,8 @@ def run_preflight(
     if why:
         return _stop_unavailable(adapter, why, rc, log_path)
     present, missing = parse_probe(seen)
-    if rc != 0 or not (present or missing):
+    asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
+    if rc != 0 or not (present | missing) >= asked or present & missing:
         warn(f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified")
         if check:
             _report(adapter, "unverified", EXIT_PREREQ, log_path)
@@ -763,7 +781,7 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if args.with_uncommitted:
         if args.commit:
             refuse("--with-uncommitted runs the worktree as it is: it cannot be combined with --commit")
-        if not strictly_under(worktree, root.resolve()):
+        if not adapter.local and not strictly_under(worktree, root.resolve()):
             refuse("--with-uncommitted needs the worktree itself under the allowed folder; make or move it there")
         sha = resolve_commit(worktree, "HEAD")
         checkout = worktree
