@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Docs (#699, epic #629): add `docs/design/resilience-architecture-options.md`, the state of each resilience lane, the
+  gaps left after the open pull requests, three architecture options (shared pipeline, per-path guards with a
+  conformance test, gateway) with a recommendation, and the SHIT port shape. Design only; the owner picks.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
