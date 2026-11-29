@@ -1356,9 +1356,12 @@ def test_a_partial_clone_is_refused_and_a_missing_object_is_not_fetched(tmp_path
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
 
+    # Auto maintenance is off: a lazy fetch would otherwise start a detached `maintenance run` in the clone (see below).
+    quiet = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+
     def run(cwd: Path, *args: str, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(  # noqa: S603 - fixed argv
-            [gitbin, *ident, *args], cwd=cwd, env={**env, **(extra or {})}, capture_output=True, check=False
+            [gitbin, *quiet, *ident, *args], cwd=cwd, env={**env, **(extra or {})}, capture_output=True, check=False
         )
 
     assert run(src, "init", "-q").returncode == 0
@@ -1370,8 +1373,11 @@ def test_a_partial_clone_is_refused_and_a_missing_object_is_not_fetched(tmp_path
     cloned = run(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{src}", str(dst))
     if cloned.returncode != 0:
         pytest.skip("this git cannot make a partial clone over file://")
-    control = run(dst, "cat-file", "-p", "HEAD:f")
+    control = run(dst, "cat-file", "-p", "HEAD:f", extra={"GIT_TRACE": "1"})
     assert control.returncode == 0 and control.stdout == b"one\n"  # plain git fetches the missing blob lazily
+    # The lazy fetch must not leave a detached `git maintenance run` in dst: it writes maintenance.lock there and races
+    # the rmtree below (FileNotFoundError on 'maintenance.lock').
+    assert b"maintenance run" not in control.stderr
     shutil.rmtree(dst)
     assert (
         run(tmp_path, "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{src}", str(dst)).returncode == 0
