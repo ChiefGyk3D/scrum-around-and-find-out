@@ -71,3 +71,4 @@ python_version = "3.11"
 testpaths = ["tests"]
 pythonpath = ["src", "tests", "packaging"]
 addopts = "-q --strict-markers"
+markers = ["needs_ssh_keygen: runs the OpenSSH client (ssh-keygen) or checks a signature with it; skipped when the binary is absent"]
