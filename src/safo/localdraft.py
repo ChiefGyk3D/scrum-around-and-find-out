@@ -137,6 +137,8 @@ _SCHEME_BEFORE = r"(?<![A-Za-z])"
 _URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
 # GitHub links an email address in two ways, found by differential test against its renderer
 # (scripts/gfm_differential.py).
+# GitHub caps no length (local part, host label or whole address, measured up to 5000 characters), so none is
+# applied here; the angle host pattern is a superset of the scanner's (letters, digits, dots, hyphens) and stays linear.
 # A bare address (`a@b.c`) goes through the autolink extension: letters, digits and `.+-_` before the `@`, then a
 # dot-separated host that may begin with a dot (`a@.b.c` links). An address in angle brackets goes through the wider
 # cmark-gfm scanner (scanners.re): the local part may hold `.!#$%&'*+/=?^_`{|}~-`, and a one-label host is enough. Any
@@ -145,10 +147,7 @@ _URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|
 # unlisted mark at the end of a bare local part) have no match here unless a shorter address inside them does.
 # the lookbehind starts a match only at the start of a run, so a long run with no `@` is scanned once, not per start
 _EMAIL = re.compile(r"(?i)(?<![a-z0-9._+-])[a-z0-9._+-]+@[a-z0-9_-]*(?:\.[a-z0-9_-]+)+")
-_ANGLE_EMAIL = re.compile(
-    r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,254}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*>"
-)
+_ANGLE_EMAIL = re.compile(r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9][a-z0-9.-]*>")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")

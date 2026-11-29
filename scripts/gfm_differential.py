@@ -38,7 +38,7 @@ sys.path.insert(0, str(ROOT / "src"))  # the checkout's own package, not an inst
 localdraft = importlib.import_module("safo.localdraft")
 
 FIXTURE = ROOT / "tests" / "data" / "gfm_differential.json"
-CORPUS_VERSION = 2
+CORPUS_VERSION = 3
 BATCH = 100
 PAUSE = 1.0  # seconds between requests
 GH_TIMEOUT = 60
@@ -177,6 +177,17 @@ def _email_forms() -> tuple[tuple[str, str], ...]:
     for name, host in _HOST_SHAPES:
         forms.append((f"email-host-{name}", "a@" + host))
         forms.append((f"angle-email-host-{name}", "<1@" + host + ">"))
+    # lengths: does GitHub cap the local part, a host label or the whole address?
+    for n in (253, 254, 255, 256, 300, 5000):
+        forms.append((f"email-len-local-{n}", "1" + "a" * (n - 1) + "@{H}"))
+        forms.append((f"angle-email-len-local-{n}", "<1" + "a" * (n - 1) + "@{H}>"))
+        forms.append((f"angle-email-len-marks-{n}", "<" + "#" * n + "@{H}>"))
+    for n in (63, 64, 70):
+        forms.append((f"email-len-label-{n}", "a@" + "b" * n + ".{H}"))
+        forms.append((f"angle-email-len-label-{n}", "<1@" + "b" * n + ".{H}>"))
+    forms.append(("email-len-total", "a@" + ("b" * 50 + ".") * 60 + "{H}"))
+    forms.append(("angle-email-len-total", "<1@" + ("b" * 50 + ".") * 60 + "{H}>"))
+    forms.append(("angle-email-len-total-local", "<" + "1" * 300 + "@" + ("b" * 50 + ".") * 60 + "{H}>"))
     forms.append(("email-mailto-punct", "mailto:a!b@{H}"))
     forms.append(("email-mailto-start-punct", "mailto:!a@{H}"))
     forms.append(("email-xmpp-punct", "xmpp:a$b@{H}"))

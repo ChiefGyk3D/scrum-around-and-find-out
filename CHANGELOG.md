@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hardening (#707, security review of the email rule): the angle-bracket address pattern no longer caps the local part
+  at 254 characters or a host label at 63; the live renderer links addresses of every length tried (up to 5000
+  characters), and a run of marks over 254 characters passed the rule. The pattern is linear (hostile-input time
+  tests added), corpus 3 (3510 cases, 36 requests), fixture refreshed.
 - Hardening (#707, review thread on PR 713): the email rule now matches both ways GitHub links an address. The corpus
   grew to 3348 cases (every local-part mark at the start, middle and end, bare and in angle brackets, quoted and
   unusual shapes, host shapes; 34 requests); the live run showed 100 fail-opens before the change (`<name!@host>`

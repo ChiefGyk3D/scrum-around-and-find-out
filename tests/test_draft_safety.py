@@ -83,6 +83,10 @@ _LINKED_EMAILS = [
     *(f"<1{ch}@evil.example>" for ch in _EMAIL_PUNCT),  # punctuation at the end of the local part
     *(f"<{ch}1@evil.example>" for ch in _EMAIL_PUNCT if ch not in "!?"),  # at the start (`<!` and `<?` are HTML)
     *(f"<1{ch}2@evil.example>" for ch in _EMAIL_PUNCT),  # in the middle
+    *(f"<1{'a' * (n - 1)}@evil.example>" for n in (254, 255, 256, 300, 5000)),  # GitHub caps no length
+    *(f"<{'#' * n}@evil.example>" for n in (253, 254, 255, 256, 300, 5000)),  # marks only: no bare address inside
+    *(f"<1@{'b' * n}.evil.example>" for n in (63, 64, 70)),
+    f"<1@{('b' * 50 + '.') * 60}evil.example>",
     "<1@evil>",  # a one-label host
     "<1@h1>",
     "<1@x-y.evil.example>",
@@ -121,6 +125,12 @@ def test_address_forms_github_leaves_as_text_are_not_refused_by_the_link_rule(te
 
 def test_address_scan_is_bounded_on_hostile_input() -> None:
     hostile = [
+        "#" * 19000,  # a long run of allowed marks with no at sign
+        "<" + "#" * 19000,  # a long local part with no at sign
+        "<#" * 9000 + "@x",  # many angle brackets
+        "<" + "#" * 9000 + "@" + "b" * 9000,  # a long local part and a long host with no closing bracket
+        "<a@" + "b." * 9000,
+        "<a@" + "b" * 19000,
         "<" + "a" * 20000,
         "<a@" + "a-" * 8000,
         "a@" + "a." * 8000 + "-",
