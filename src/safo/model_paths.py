@@ -45,10 +45,11 @@ MODEL_PATHS = (
         "checked, shown for confirmation unless --yes, then written to GitHub",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "byte caps, fail-closed unsafe-output checks, deny list, --body-file stdin, fixed argv, confirmation, "
-        "data block with per-call canary (a hit refuses), counts-only events log",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, byte caps, "
+        "fail-closed unsafe-output checks, deny list, --body-file stdin, fixed argv, confirmation, per-call canary "
+        "(a hit refuses), counts-only events log",
         "OPEN",
-        "S6 must put instructions after untrusted text",
+        "S4 must close unsafe output forms",
         DecisionPoint.HUMAN,
         output_reaches_effect=True,
     ),
@@ -62,10 +63,8 @@ MODEL_PATHS = (
         "displayed only",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "code groups and caps input; data block with per-call canary (a hit withholds the summary); "
-        "counts-only events log; output never parsed or acted on",
-        "OPEN",
-        "epic #657 follow-up S6 must put instructions after untrusted text and prove truncation behavior",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, code-grouped "
+        "capped input, per-call canary (a hit withholds the summary), counts-only events log, display-only output",
     ),
     ModelPath(
         "local-evaluation",
@@ -77,7 +76,8 @@ MODEL_PATHS = (
         "stored as evaluation data; the canary maps validated scores to an alert state through dropped",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "fixed argv, closed stdin, timeout, and the shared size, depth, duplicate-key and closed-schema validator",
+        "guarded prompt with repeated instructions and a random data delimiter, context refusal, fixed argv, "
+        "closed stdin, timeout, and the shared size, depth, duplicate-key and closed-schema validator",
         decision_point=DecisionPoint.CODE_RULE,
         decision_function="safo.evalcanary.dropped",
         output_reaches_effect=True,
@@ -107,6 +107,7 @@ MODEL_PATHS = (
         "displayed and logged as a draft outcome only",
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
+        "guarded prompt with repeated instructions and a random data delimiter, live or configured context refusal, "
         "bounded file read, checked routing, pinned endpoint, timeout, and draft-only label",
     ),
     ModelPath(
@@ -119,7 +120,8 @@ MODEL_PATHS = (
         "closed-list sentence appended to code-rendered status prose",
         SAFE_PRIVILEGES,
         "the configured local model endpoint only",
-        "counts-only prompt and the shared exact closed-label validator over the full response",
+        "guarded counts-only prompt with repeated instructions, live or configured context refusal, and the shared "
+        "exact closed-label validator over the full response",
         decision_point=DecisionPoint.CODE_RULE,
         decision_function="safo.headline.headline_decision",
         output_reaches_effect=True,

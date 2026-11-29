@@ -30,7 +30,7 @@ from typing import Any, TextIO
 
 from safo import output
 from safo.bounded import loads
-from safo.ready import Result
+from safo.ready import QueueScan, QueueSourceAdapter, Result
 
 DEFAULT_FLOOR = 6
 DEFAULT_WINDOW = 300.0
@@ -44,7 +44,6 @@ INPUT_WAIT = 10.0
 QUEUE_CAP = 1_048_576
 HEAD_BYTES = 4096
 TAIL_BYTES = 8192
-LIST_CAP = 10
 LOG_CAP = 5_000_000
 LOCK_WAIT = 2.0
 PR_FIELDS = "number,title,headRefName,isDraft,mergeable,reviewDecision,statusCheckRollup,author,isCrossRepository"
@@ -135,7 +134,9 @@ def apply_policy(
         return {}, False
     first = result.items[0]
     # only the issue number and fixed words: a title is third-party text and never reaches the model
-    line = f"idle-check: {len(result.items)} ready; {first.ident}; dispatch ready work before ending the turn"
+    line = output.line(
+        f"idle-check: {len(result.items)} ready; {first.ident}; dispatch ready work before ending the turn"
+    )
     if mode != "block" or not owner_answered:
         return {"systemMessage": line}, False
     if not private_dir(directory):
@@ -598,17 +599,6 @@ def log_row(env: Mapping[str, str], row: dict[str, Any]) -> bool:
     return True
 
 
-def reason_text(running: int, floor: int, ready: list[str], notes: list[str]) -> str:
-    lines = [
-        f"idle-check: {running} of {floor} workers running and ready work exists. Dispatch it before ending the turn:"
-    ]
-    lines += [f"- {output.line(x)}" for x in ready[:LIST_CAP]]
-    if len(ready) > LIST_CAP:
-        lines.append(f"- ...and {len(ready) - LIST_CAP} more")
-    lines += [f"DEGRADED: {output.line(n)}" for n in notes]
-    return "\n".join(lines)
-
-
 def decide(
     payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
@@ -645,7 +635,51 @@ def decide(
                 "degraded": [],
             },
         )
-    floor = as_int(cfg.get("floor"), DEFAULT_FLOOR)
+    return decide_queue(payload, env, runner, now, cfg)
+
+
+def decide_queue(
+    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The `SAFO_IDLE_QUEUE` input (queue files, open pull requests) decided by the same policy as every other input."""
+    result, scan = QueueSourceAdapter(lambda: scan_queue_sources(payload, env, runner, now, cfg)).result()
+    if result is None:  # the running workers are unknown: no policy decision on a guess, only a notice
+        text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
+        fields: dict[str, Any] = {
+            "running": None,
+            "ready": len(scan.refs),
+            "floor": queue_cap(cfg),
+            "skipped_untrusted": scan.skipped,
+        }
+        fields["degraded"] = [n.split(":")[0] for n in scan.notes]
+        notice = degraded_notice(env, now, text)
+        return notice, "degraded", fields
+    answer, blocked = apply_policy(
+        result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, owner_message_answered(payload)
+    )
+    fields = {"running": result.workers, "ready": len(result.items), "floor": queue_cap(cfg)}
+    fields["skipped_untrusted"] = scan.skipped
+    fields["degraded"] = [n.split(":")[0] for n in scan.notes]
+    if answer:
+        key = "reason" if "reason" in answer else "systemMessage"
+        answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in scan.notes)
+        return answer, "block" if blocked else "warn", fields
+    if scan.notes:
+        text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
+        return degraded_notice(env, now, text), "degraded", fields
+    return {}, "allow", fields
+
+
+def queue_cap(cfg: Mapping[str, Any]) -> int:
+    """The worker cap of the queue source: `cap` when set, else the older `floor` (SAFO_IDLE_FLOOR) it replaces."""
+    return as_int(cfg.get("cap", cfg.get("floor")), DEFAULT_FLOOR)
+
+
+def scan_queue_sources(
+    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+) -> QueueScan:
+    """The input of `SAFO_IDLE_QUEUE`: running workers, queue-file items and open pull requests that need work. Every
+    source failure is a note, never raised; the idle policy decides what to do with the result."""
     window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
     notes: list[str] = []
     busy: list[str] = []
@@ -688,22 +722,7 @@ def decide(
     )
     ready.extend(found)
     unknown = any(n.startswith(("agents:", "processes:")) for n in notes)
-    running = len(busy)
-    fields: dict[str, Any] = {"running": None if unknown else running, "ready": len(ready), "floor": floor}
-    fields["skipped_untrusted"] = skipped
-    fields["degraded"] = [n.split(":")[0] for n in notes]
-    if not unknown and running < floor and ready:
-        text = reason_text(running, floor, ready, notes)
-        if str(cfg.get("mode", "block")) == "warn":
-            return {"systemMessage": text}, "warn", fields
-        return {"decision": "block", "reason": text}, "block", fields
-    if notes:
-        return (
-            {"systemMessage": "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)},
-            "degraded",
-            fields,
-        )
-    return {}, "allow", fields
+    return QueueScan(None if unknown else len(busy), tuple(ready), tuple(notes), skipped)
 
 
 def main_with(stdin: TextIO, stdout: TextIO, env: Mapping[str, str], runner: Runner = subprocess.run) -> int:

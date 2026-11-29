@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import bounded, output
+from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 from safo.trust import read_trusted_regular_file
 
@@ -75,7 +76,7 @@ _ROUTES: dict[str, tuple[str, str, str, str, str]] = {  # normal, shift, lean, h
 
 def route(task_class: str, mode: object) -> str:
     """The engine for one task class. The security class returns D before the mode is looked at, in any mode."""
-    if task_class == SECURITY_REVIEW:
+    if may_use_cyber_tier(task_class):  # #721: security work and its reports; no other class can reach D
         return "D"
     row = _ROUTES.get(task_class)
     if row is None:

@@ -142,7 +142,7 @@ def test_a_range_over_twelve_months_or_a_bad_grammar_raises_from_the_loader(tmp_
 
 def test_a_missing_source_file_is_an_error_for_the_agents_that_cite_it(tmp_path: Path) -> None:
     v = verified(repo(tmp_path, lessons=None))
-    assert set(v.errors_by_agent) == {"codex", "claude-haiku"}
+    assert set(v.errors_by_agent) == {"codex", "codex-cyber", "claude-haiku"}
     assert "lessons" in v.errors_by_agent["codex"][0]
 
 
