@@ -65,10 +65,11 @@ why: first in the chain with headroom (claude-sonnet, codex)
 required review: codex: ready (independent reviewer)
 required review: claude-sonnet: unavailable (required gate unavailable: ask for a fresh identity or wait)
 reviewer: codex (a fresh reviewer: not the author, with headroom)
+note: Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.
 chain: claude-sonnet -> codex
 safo route only recommends: the lead sets the card and hands the work out.
 ## integration-code --json exit=0
-{"shape":"integration-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet, codex)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Claude","fallback_chain":["claude-sonnet","codex"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"integration-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet, codex)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.","card_label":"Claude","fallback_chain":["claude-sonnet","codex"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
 ## issue-triage  exit=0
 shape: issue-triage
 recommended: claude-haiku (put Agent = Claude on the card)
@@ -97,11 +98,10 @@ why: first in the chain with headroom (codex, claude-sonnet, claude-lead)
 required review: claude-sonnet: ready (independent reviewer)
 required review: codex: unavailable (required gate unavailable: ask for a fresh identity or wait)
 reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-headroom unknown for: five_hour, weekly (not blocking)
 chain: codex -> claude-sonnet -> claude-lead
 safo route only recommends: the lead sets the card and hands the work out.
 ## plan-writing --json exit=0
-{"shape":"plan-writing","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet, claude-lead)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["five_hour","weekly"],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet","claude-lead"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"plan-writing","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet, claude-lead)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet","claude-lead"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
 ## project-retrieval  exit=0
 shape: project-retrieval
 recommended: rag (put Agent = RAG on the card)
@@ -131,11 +131,11 @@ recommended: chatgpt (put Agent = ChatGPT on the card)
 why: first in the chain with headroom (chatgpt, claude-sonnet)
 required review: maintainer: ready (independent reviewer)
 reviewer: maintainer (a fresh reviewer: not the author, with headroom)
-note: The maintainer's judgment from his own use, not a benchmark. The voice skill is a Claude Code skill, so its text and rules must be supplied to ChatGPT (setup NOT YET DONE); Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
+note: The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
 chain: chatgpt -> claude-sonnet
 safo route only recommends: the lead sets the card and hands the work out.
 ## prose-in-voice --json exit=0
-{"shape":"prose-in-voice","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, claude-sonnet)","skipped":[],"reviewer":"maintainer","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The maintainer's judgment from his own use, not a benchmark. The voice skill is a Claude Code skill, so its text and rules must be supplied to ChatGPT (setup NOT YET DONE); Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.","card_label":"ChatGPT","fallback_chain":["chatgpt","claude-sonnet"],"reviews":[{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"prose-in-voice","agent":"chatgpt","why":"first in the chain with headroom (chatgpt, claude-sonnet)","skipped":[],"reviewer":"maintainer","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.","card_label":"ChatGPT","fallback_chain":["chatgpt","claude-sonnet"],"reviews":[{"reviewer":"maintainer","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## public-source-research  exit=0
 shape: public-source-research
 recommended: gemini (put Agent = Gemini on the card)
@@ -155,11 +155,10 @@ why: first in the chain with headroom (codex, claude-sonnet)
 required review: claude-sonnet: ready (independent reviewer)
 required review: codex: unavailable (required gate unavailable: ask for a fresh identity or wait)
 reviewer: claude-sonnet (a fresh reviewer: not the author, with headroom)
-headroom unknown for: five_hour, weekly (not blocking)
 chain: codex -> claude-sonnet
 safo route only recommends: the lead sets the card and hands the work out.
 ## research --json exit=0
-{"shape":"research","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["five_hour","weekly"],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"research","agent":"codex","why":"first in the chain with headroom (codex, claude-sonnet)","skipped":[],"reviewer":"claude-sonnet","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","claude-sonnet"],"reviews":[{"reviewer":"claude-sonnet","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
 ## security-sensitive-code  exit=0
 shape: security-sensitive-code
 recommended: claude-sonnet (put Agent = Claude on the card)
@@ -167,11 +166,11 @@ why: first in the chain with headroom (claude-sonnet)
 required review: codex: ready (independent reviewer)
 required review: claude-sonnet: unavailable (required gate unavailable: ask for a fresh identity or wait)
 reviewer: codex (a fresh reviewer: not the author, with headroom)
-note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review; space Codex's jobs, because its five-hour window is the binding limit.
+note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.
 chain: claude-sonnet
 safo route only recommends: the lead sets the card and hands the work out.
 ## security-sensitive-code --json exit=0
-{"shape":"security-sensitive-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review; space Codex's jobs, because its five-hour window is the binding limit.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"security-sensitive-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
 ## security-sensitive-design  exit=0
 shape: security-sensitive-design
 recommended: claude-lead (put Agent = Claude on the card)

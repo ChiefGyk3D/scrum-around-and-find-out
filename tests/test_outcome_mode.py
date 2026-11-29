@@ -192,6 +192,46 @@ def test_without_the_new_flags_no_new_key_is_written(_private_home: Path, tmp_pa
     assert not new & set(json.loads(log.read_text()))
 
 
+def test_gated_use_flags_are_stored_with_the_outcome(_private_home: Path, tmp_path: Path) -> None:
+    log = tmp_path / "o.jsonl"
+    code, _, _ = _add(
+        log,
+        _private_home,
+        "--model",
+        "claude-opus-4-6",
+        "--gated-project",
+        "routing-docs",
+        "--gated-reason",
+        "Complicated integration judgment",
+        "--first-pass-ci",
+        "passed",
+        "--review-findings-count",
+        "3",
+        "--rework-rounds",
+        "2",
+    )
+    row = json.loads(log.read_text())
+    assert code == 0
+    assert row["gated_project"] == "routing-docs"
+    assert row["gated_reason"] == "Complicated integration judgment"
+    assert row["first_pass_ci"] == "passed"
+    assert row["review_findings_count"] == 3 and row["rework_rounds"] == 2
+
+
+def test_malformed_gated_use_flags_write_nothing(_private_home: Path, tmp_path: Path) -> None:
+    log = tmp_path / "o.jsonl"
+    for extra in (
+        ["--gated-project", "two words"],
+        ["--gated-reason", "line one\nline two"],
+        ["--first-pass-ci", "all green"],
+        ["--review-findings-count", "1000000000001"],
+        ["--rework-rounds", "1001"],
+    ):
+        code, _, _ = _add(log, _private_home, *extra)
+        assert code == 2, extra
+        assert not log.exists(), extra
+
+
 def test_bad_new_flag_values_write_nothing_and_exit_nonzero(_private_home: Path, tmp_path: Path) -> None:
     log = tmp_path / "o.jsonl"
     assert _add(log, _private_home)[0] == 0

@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from safo.agents import read_codex, read_copilot
+from safo.agents import CodexLimits, read_codex, read_copilot
 from safo.context import Context
 from safo.errors import EXIT_OK, ConfigError, MalformedDataError
 from safo.guardlog import guard_lines
@@ -19,6 +19,12 @@ HOURS_MAX = 24 * 366
 # Agents with no session or task list a shell can read: their work is only the cards that name them.
 CARD_ONLY_AGENTS = ("ChatGPT", "Ollama", "RAG", "Gemini")
 UNKNOWN = "(unknown agent)"
+
+
+def codex_limit_line(plan: CodexLimits) -> str:
+    """Render the weekly quota with the plan the session data reports; legacy primary-window fields are ignored."""
+    return f"  plan {plan.plan or '?'}: weekly {plan.weekly_percent}% (resets {plan.weekly_resets})"
+
 
 Q_AGENT_ITEMS = """query AgentItems(
   $id: ID!, $statusField: String!, $agentField: String!, $endCursor: String
@@ -101,11 +107,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         for s in report.sessions:
             ctx.say(f"  {time.strftime('%H:%M', time.localtime(s.when))}  {s.state:<10} {s.cwd:<32} {s.last}")
         if report.limits:
-            lim = report.limits
-            ctx.say(
-                f"  plan {lim.plan}: 5-hour window {lim.five_hour_percent}% (resets {lim.five_hour_resets}), "
-                f"weekly {lim.weekly_percent}% (resets {lim.weekly_resets})"
-            )
+            ctx.say(codex_limit_line(report.limits))
     if not args.no_copilot:
         ctx.say("\nCopilot coding agent: recent tasks")
         tasks = read_copilot()

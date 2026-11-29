@@ -45,7 +45,8 @@ def test_the_rendering_names_shapes_agents_thresholds_and_says_it_is_generated()
     text = render_routing(load_agents(ROOT / "agents.yaml"))
     assert "Generated from `agents.yaml`" in text
     assert "| `research` |" in text and "Codex" in text
-    assert "Codex above 80% of the 5-hour window: use Claude Sonnet instead." in text
+    assert "5-hour" not in text
+    assert "weekly pace" in text
     assert "Copilot (pull request review) above 70% of the month's AI credits: use Claude Haiku instead." in text
     assert "send exactly the loaded num_ctx (small-4b-agent=8192)" in text
     assert "resident-safety" not in text and "11435" not in text
@@ -53,3 +54,41 @@ def test_the_rendering_names_shapes_agents_thresholds_and_says_it_is_generated()
     assert "cannot commit inside a git worktree" in text
     assert "Needs the maintainer's OK before it is used." in text
     assert "—" not in text
+
+
+def test_the_final_routing_table_keeps_every_task_class_and_evidence_caveat() -> None:
+    text = render_routing(load_agents(ROOT / "agents.yaml"))
+    for task_class in (
+        "Public voice copy",
+        "Internal text (issue/PR bodies, triage, digests, status)",
+        "Implementer code, well-specified",
+        "Implementer code, integration or ambiguous",
+        "Code review (non-security)",
+        "Adversarial security review",
+        "Design and judgment (design, threat model, decisions)",
+        "Lead and coordination",
+        "Cheap mechanical edits",
+        "Text-in/text-out local work",
+    ):
+        assert f"| {task_class} |" in text
+    assert "MEASURED (screening), non-separating" in text
+    assert "MEASURED (screening) but ceiling effect" in text
+    assert "## Model coverage notes" in text and "## Still thin after the bake-off" in text
+    assert "Opus and Fable cells not run" in text
+
+
+def test_a_custom_five_hour_threshold_renders_instead_of_raising() -> None:
+    from agentsdata import agents_dict
+    from safo.agentsfile import parse_agents
+
+    data = agents_dict()
+    data["thresholds"].append({"agent": "codex", "meter": "five_hour", "above": 80, "then": "claude-sonnet"})
+    text = render_routing(parse_agents(data))
+    assert "Codex above 80% of the 5-hour window: use Claude Sonnet instead." in text
+
+
+def test_the_pace_rule_uses_the_settled_0_9x_threshold_and_says_route_does_not_read_pace() -> None:
+    text = render_routing(load_agents(ROOT / "agents.yaml"))
+    assert "above 1.0x pace" not in text and "(above 1.0x)" not in text
+    assert "0.9x or higher" in text
+    assert "manual lead policy" in text and "`safo route` does not read Claude pace" in text

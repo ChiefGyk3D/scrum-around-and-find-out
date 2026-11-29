@@ -20,8 +20,8 @@ def test_route_recommends_from_live_headroom_and_dispatches_nothing(_private_hom
         code, out, _ = cli("route", "research", "--agents", str(agents), home=_private_home)
         assert a.generates == [] and b.generates == []
     assert code == 0
-    assert "recommended: claude-sonnet (put Agent = Claude on the card)" in out
-    assert "codex: the 5-hour window is at 83%, above 80%" in out
+    assert "recommended: codex (put Agent = Codex on the card)" in out
+    assert "5-hour" not in out, "a Codex reading is no routing gate: only the quota used is shown elsewhere"
     assert "safo route only recommends" in out
 
 

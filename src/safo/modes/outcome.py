@@ -51,6 +51,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         args.attempts,
         args.intervention_minutes,
         args.defects_after_approval,
+        args.gated_project,
+        args.gated_reason,
+        args.first_pass_ci,
+        args.review_findings_count,
+        args.rework_rounds,
     )
     outcomes.validate(json.loads(record.to_json()), "outcome")
     path: Path = outcomes_path(ctx, args)
@@ -99,6 +104,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--defects-after-approval", type=count, default=None, help="defects found after the work was approved"
     )
+    parser.add_argument("--gated-project", default=None, help="project token for an owner-gated Opus or Fable use")
+    parser.add_argument("--gated-reason", default=None, help="reason for an owner-gated Opus or Fable use")
+    parser.add_argument("--first-pass-ci", default=None, help="first-pass CI result token for a gated use")
+    parser.add_argument("--review-findings-count", type=count, default=None, help="review findings for a gated use")
+    parser.add_argument("--rework-rounds", type=count, default=None, help="rework rounds for a gated use")
     parser.add_argument("--note", default="")
     parser.add_argument(
         "--log", default="", help="the outcomes log (default: $SAFO_OUTCOMES, else ~/.local/state/safo/outcomes.jsonl)"

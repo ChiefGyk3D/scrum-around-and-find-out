@@ -58,18 +58,33 @@ agents:
     strengths:
       - The hardest design judgment.
     constraints:
-      - Only with the maintainer's OK and the reason stated; never upgraded silently.
+      - Only for a more complicated named project, with the maintainer's OK per use and the reason stated; never upgraded silently.
+  claude-fable:
+    name: Claude Fable
+    kind: claude
+    model: fable
+    approval_required: true
+    role: An owner-gated judgment model whose added value over Sonnet has not been measured.
+    limits: {plan: "about twice Opus per token; Opus is about twice Sonnet per token, from the 2026-11-25 price report"}
+    constraints:
+      - Only for a more complicated named project, with the maintainer's OK per use and the reason stated; never upgraded silently.
+      - What Fable adds over Sonnet is not measured.
+    profile:
+      status: unmeasured
+      brief:
+        inline: Do the named judgment task only, and distinguish evidence from inference in the result.
   codex:
     name: Codex
     kind: codex
-    role: Research, plans, and adversarial review of risky changes; implementation only when its window allows.
-    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files"}
+    role: Research, plans, specified implementation when weekly Claude pace is 0.9x or higher, and adversarial review of risky changes.
+    limits: {weekly_window: "Pro weekly percent used, read from the session files; there is no five-hour quota gate"}
     strengths:
       - "Adversarial review is a strong second reviewer: it found three real issues in one pull request."
       - "Adversarial review found a high-severity issue the Sonnet reviews missed on two security-sensitive changes the same day: mutation replay after an ambiguous failure, and an authenticated-scan claim with no proof of sign-in."
       - Writes long plans; a plan it wrote still needs a preflight scan before anyone builds from it.
     constraints:
-      - "Its binding constraint is the five-hour window, which reached 78% after one burst: space its jobs."
+      - "General models Astra (gpt-6.2-astra), Sol (gpt-6.2-sol) and Terra (gpt-6.1-terra) are not eligible for daybreak_blue and cannot do adversarial work."
+      - "The daybreak_blue-eligible general alternatives are gpt-reserve, gpt-6-luna, gpt-6-sol and gpt-5.6-sol/terra/luna; adversarial review stays on gpt-daybreak-blue-latest with the cyber flag."
       - Its sandbox cannot commit inside a git worktree or open sockets, so the lead runs the full suite and commits.
       - "Cannot resume a thread across git worktrees: hand it a self-contained prompt that reads state from files."
     profile:
@@ -80,8 +95,6 @@ agents:
         - text: Give it a self-contained prompt that reads its state from files.
           evidence: "lessons:codex-cannot-resume-a-thread-across-git-worktrees"
         - text: Use it for adversarial review of security-sensitive changes, after the Sonnet review.
-          evidence: "lessons:codexs-adversarial-review-found-what-the-sonnet-reviews-missed-2026-10-07-evening"
-        - text: Space its jobs, because the five-hour window is its binding limit.
           evidence: "lessons:codexs-adversarial-review-found-what-the-sonnet-reviews-missed-2026-10-07-evening"
       dont:
         - text: Rely on resuming a thread from another git worktree; threads are found per repository path.
@@ -137,7 +150,7 @@ agents:
     name: ChatGPT (general models)
     kind: chatgpt
     role: "Authors non-technical, public-facing language in the maintainer's voice, and the wording and patterns that steer a local model. Its output is a draft."
-    limits: {plan: "ChatGPT Plus; the allowance is read in the client"}
+    limits: {plan: "ChatGPT Pro; the allowance is read in the client"}
     strengths:
       - "The maintainer's judgment on 2026-10-20, from his own use and not a benchmark: its general (non-cybersecurity) models sound markedly more natural for greetings, jokes and roast copy, social posts, captions and scripts."
       - "It heavily improved a Discord bot's welcome-greeter copy (Penguin Overlord pull request 319, merged 2026-10-18)."
@@ -146,7 +159,7 @@ agents:
       - "Everything it writes is a draft: the maintainer reviews anything public."
       - "No repository access in this workflow: it works through briefs and pasted text, and Claude integrates its output into the project."
       - "Not for technical documentation, runbooks, code or reviews: those stay with Claude."
-      - "The maintainer's voice skill is a Claude Code skill and ChatGPT cannot load it, so its text and rules must be supplied as a ChatGPT Project file or instructions. Setup status: NOT YET DONE."
+      - "The voice rules have been exported for use through Codex since 2026-11-08; the maintainer still reviews every public draft."
     profile:
       status: profiled
       brief:
@@ -286,6 +299,7 @@ shapes:
     prefer: [claude-sonnet]
     fallback: [codex]
     reviewer: [codex, claude-sonnet]
+    note: Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.
   well-specified-code:
     description: Code from a complete plan with the files, the change and the test all named.
     prefer: [claude-haiku]
@@ -314,7 +328,7 @@ shapes:
     prefer: [claude-sonnet]
     fallback: []
     reviewer: [codex, claude-sonnet]
-    note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review; space Codex's jobs, because its five-hour window is the binding limit.
+    note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.
   ops-runbook:
     description: A runbook or operational procedure someone will follow on a live system.
     prefer: [claude-sonnet]
@@ -375,7 +389,7 @@ shapes:
     prefer: [chatgpt]
     fallback: [claude-sonnet]
     reviewer: [maintainer]
-    note: The maintainer's judgment from his own use, not a benchmark. The voice skill is a Claude Code skill, so its text and rules must be supplied to ChatGPT (setup NOT YET DONE); Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
+    note: The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape.
   prompt-language-for-local-llm:
     description: The language and patterns that steer a local model (system-prompt wording, angle pools, formats, few-shot exemplars, banned phrases, fallback banks).
     prefer: [chatgpt]
@@ -401,11 +415,9 @@ profile_migration:
   agents: [claude-lead, claude-sonnet, claude-opus]
 
 # `safo route` skips an agent whose measured headroom is below the line and says why.
-# Meters: five_hour and weekly (Codex, percent used), monthly_percent (Copilot, percent of the monthly AI-credit quota used;
+# Meters: monthly_percent (Copilot, percent of the monthly AI-credit quota used;
 # the billing read must report the same unit as `monthly_ai_credits`, so check it on first use).
 thresholds:
-  - {agent: codex, meter: five_hour, above: 80, then: claude-sonnet}
-  - {agent: codex, meter: weekly, above: 90, then: claude-sonnet}
   - {agent: copilot, meter: monthly_percent, above: 70, then: claude-haiku}
 
 # What `safo hooks` enforces in a Claude Code session. A brief for an agent marked approval_required (Opus) must contain
@@ -451,3 +463,8 @@ rules_of_thumb:
   - The reviewer is a different agent or model from the author, and starts with no memory of the work.
   - Run agents in parallel only when their work is independent.
   - Read the limits before a batch, not during it.
+  - "Settled quota rule: ChatGPT is Pro, Codex quota is weekly only, and the lead applies weekly Claude pace (used percent divided by elapsed percent) by hand, never a five-hour reading or a raw weekly-percent cutoff; `safo route` does not read pace."
+  - "Settled implementation rule: specified implementer work goes to Codex first when weekly Claude pace is 0.9x or higher; otherwise Sonnet is first."
+  - "Settled adversarial rule: gpt-daybreak-blue-latest with the daybreak_blue cyber flag is first and there is no Sonnet fallback; ask the maintainer if it cannot run."
+  - "Settled voice rule: the voice rules have been exported for use through Codex since 2026-11-08; they are no longer waiting for setup."
+  - "Settled judgment-model rule: Opus and Fable each require the maintainer's OK per use; Fable is about twice Opus per token and Opus about twice Sonnet per token in the 2026-11-25 price report, while what either adds over Sonnet is not measured."

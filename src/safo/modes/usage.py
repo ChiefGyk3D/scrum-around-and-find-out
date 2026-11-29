@@ -31,9 +31,7 @@ def codex_lines(c: CodexUsage) -> list[str]:
     if not c.found:
         return ["Codex: no session files found"]
     lines = [
-        f"Codex ({c.plan or '?'} plan): "
-        f"5-hour window {_pct(c.five_hour_percent)} (resets {_reset(c.five_hour_resets_at)}), "
-        f"weekly {_pct(c.weekly_percent)} (resets {_reset(c.weekly_resets_at)})",
+        f"Codex ({c.plan or '?'} plan): weekly {_pct(c.weekly_percent)} (resets {_reset(c.weekly_resets_at)})",
         f"  {len(c.sessions)} sessions in the window, {c.input_tokens:,} input tokens",
     ]
     lines += [f"  {s.name[:24]:<24} {s.cwd:<24} in {s.input_tokens:,} out {s.output_tokens:,}" for s in c.sessions]
