@@ -16,7 +16,9 @@ import math
 import re
 import shlex
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from fnmatch import fnmatchcase
+from functools import lru_cache
 
 MAX_FORM_CHARS = 80_000  # a normalized form is cut here; the caller has already capped the raw text
 
@@ -477,9 +479,14 @@ def _strip_lead(segment: str) -> str:
     return segment.strip()
 
 
+_EXE_SUFFIX = re.compile(r"\.(?:exe|com|bat|cmd)$")
+
+
 def _family(name: str) -> str:
-    """A command name in lowercase, without a path or a trailing version (`/usr/bin/Python3.12` is `python`)."""
-    return re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].lower())
+    """A command name in lowercase, without a path, a Windows executable suffix or a trailing version
+    (`/usr/bin/Python3.12` is `python`, `C:\\Windows\\CMD.EXE` is `cmd`)."""
+    base = re.split(r"[/\\]", name)[-1].lower()
+    return re.sub(r"[\d.]+$", "", _EXE_SUFFIX.sub("", base))
 
 
 _KNOWN = frozenset(_CMD_ANY | _CMD_TOOL | _EXEC_FAMILIES | frozenset(_WRAPPERS))
@@ -564,9 +571,10 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
 _PROC_SUBST = re.compile(r"[<>]\(")
 _ANSI_C = re.compile(r"\$['\"]")
 # a redirection operator written against its target: `2>&1`, `&>>out`, `>|out`, `<in`, `>out`, `sh<<<'x'`; not `->`,
-# `=>`, `>=`, `<=`, and not an operator followed by a space (a comparison or a quote marker)
+# `=>`, `>=`, `<=`, and not an operator followed by a space (a comparison or a quote marker); `<3` and `<-x` are
+# redirections when a space or the line start comes before them (`a<1` and `<- ` stay comparisons and arrows)
 _ATTACHED_REDIRECT = re.compile(
-    r"(?<![-=<>|&])(?:&>>?|\d{0,2}(?:>>|>&|>\||<<<|<<-?|<&|>)|<(?![\d-]|[A-Za-z/!?][^\s<>]{0,60}>))(?![\s=<>|&(])"
+    r"(?<![-=<>|&])(?:&>>?|\d{0,2}(?:>>|>&|>\||<<<|<<-?|<&|>)|(?:(?<!\S)<(?!-\s)|<(?![\d-]))(?![A-Za-z/!?][^\s<>]{0,60}>))(?![\s=<>|&(])"
 )
 _HTML_TAG = re.compile(r"<[A-Za-z/!?][^\s<>]{0,60}>")
 _CONTRACTION = re.compile(r"^[A-Za-z]+(?:'(?:s|t|d|m|ll|re|ve)|')$", re.IGNORECASE)
@@ -585,65 +593,85 @@ _VERSION = re.compile(r"^v?\d[\d.x]*$")
 
 
 _ASSIGN_WORD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# a redirection word standing alone takes the next word as its target; one with the target attached stands by itself
+_REDIR_ALONE = re.compile(r"^(?:\d{0,2}(?:>>|<<<|<<-?|>&|<&|>\||<>|>|<)|&>>?)$")
+_REDIR_START = re.compile(r"^(?:\d{0,2}[<>]|&>)")
+_AMOUNT = re.compile(r"^\$\d[\d,.]*$")  # `$5`, `$12.50`: a price, not a positional parameter
+_TILDE = re.compile(r"^~[\w-]*(?:/|$)")
+_GLOB = re.compile(r"[*?\[]")
+_CMDLET = re.compile(r"^[A-Z][a-z]+-[A-Z]\w+$")
+_GLOB_MAX = 64
+
+
+def _command_words(segment: str) -> Iterator[str]:
+    """The words at the command position, from the un-lexed segment: assignment prefixes and redirection words (with
+    the target of a lone one) are passed over; the first other word is the effective command word, and when it is a
+    wrapper the words after it (options, operands, the wrapped command) are yielded too. Every check on the effective
+    word walks this one function; there is no word-count cap."""
+    wrapper = skip = False
+    for word in segment.split():
+        if skip:
+            skip = False
+            continue
+        if _REDIR_ALONE.match(word):
+            skip = True
+            continue
+        if _REDIR_START.match(word) or _ASSIGN_WORD.match(word) or (wrapper and word[:1] == "-"):
+            continue
+        yield word
+        if word.rsplit("/", 1)[-1].lower() in _WRAPPERS:
+            wrapper = True
+        elif not wrapper:
+            return
+
+
+@lru_cache(maxsize=4096)
+def _glob_names_a_command(pattern: str) -> bool:
+    """Whether a shell glob could expand to a command name the tables know (`[r]m`, `r?`)."""
+    return len(pattern) > _GLOB_MAX or any(fnmatchcase(k, pattern) for k in _KNOWN)
+
+
+def _holds_expansion(word: str, has_args: bool) -> bool:
+    """A command word the shell would expand before running it: a variable, a command substitution, a brace or a
+    backtick. A price alone on a line (`$5`) is not."""
+    return (has_args or not _AMOUNT.match(word)) and any(c in word for c in "${`")
 
 
 def _first_word_spliced(first: str, has_args: bool = True) -> bool:
     """A word at a command position that a shell would rewrite before running it: quotes, a backslash, a variable, a
-    positional or special parameter, or a brace in the middle (`r''m`, `r$''m`, `\\rm`, `$cmd`, `$1`, `$@`, `rm{,}`,
-    `rm${IFS}x`). One enclosing quote pair and a contraction are ordinary prose."""
+    positional or special parameter, a brace in the middle, a tilde, or a glob that matches a known command name
+    (`r''m`, `r$''m`, `\\rm`, `$cmd`, `$1`, `$@`, `rm{,}`, `rm${IFS}x`, `~/x`, `[r]m`, `r?`). One enclosing quote pair
+    and a contraction are ordinary prose."""
     core = first
     if len(first) > 1 and first[0] == first[-1] and first[0] in "'\"":
         core = first[1:-1]
     elif _CONTRACTION.match(first):
         return False
-    if has_args and core[:1] == "$" and core[1:2] and (core[1].isalnum() or core[1] in "_{(\"'@*#?!-$"):
+    if not has_args and _AMOUNT.match(core):
+        return False  # a price on a line of its own
+    if core[:1] == "$" and core[1:2] and (core[1].isalnum() or core[1] in "_{(\"'@*#?!-$"):
         return True
+    if _TILDE.match(core):
+        return True
+    if core != "*" and _GLOB.search(core) and _glob_names_a_command(core):
+        return True  # a lone `*` is a list marker; other globs are judged by what they could expand to
     return bool(re.search(r"['\"\\]|[A-Za-z0-9_][$]|[A-Za-z0-9_][{]", core))
 
 
-def _effective_spliced(segment: str, has_args: bool = True) -> bool:
-    """The splice test on the effective command word, taken from the un-lexed words: assignment prefixes, redirection
-    words and wrapper words (and, after a wrapper, up to a few option operands) are passed over."""
-    wrapper = False
-    for word in segment.split()[:8]:
-        if _first_word_spliced(word, has_args):
-            return True
-        base = word.rsplit("/", 1)[-1].lower()
-        if _ASSIGN_WORD.match(word) or word[:1] in "<>" or word[:1] == "-":
-            continue
-        if base in _WRAPPERS:
-            wrapper = True
-            continue
-        if not wrapper:
-            return False
-    return False
+def _effective_spliced(segment: str) -> bool:
+    """The splice test on the effective command word (and the words a wrapper passes on to the command)."""
+    has_args = len(segment.split(None, 2)) > 1
+    return any(_first_word_spliced(word, has_args) for word in _command_words(segment))
 
 
 def _unclosed_hit(segment: str) -> bool:
-    """A segment with an unclosed quote cannot be lexed. After assignment prefixes, redirection words and wrappers, a
-    word the tables know (the effective command, or one of the next few words after a wrapper) is refused."""
-    wrapper = False
-    skip = 0
-    for word in segment.split()[:10]:
+    """A segment with an unclosed quote cannot be lexed. A word the tables know, at the effective command position or
+    after a wrapper, is refused."""
+    for word in _command_words(segment):
         plain = word.strip("'\"\\")
-        if skip:
-            skip -= 1  # the target of a redirection word that stood alone
-            continue
-        if plain and set(plain) <= set("<>&0123456789"):
-            skip = 1
-            continue
-        if _ASSIGN_WORD.match(plain) or plain[:1] in "<>" or plain[:1] == "-" or not plain:
-            continue
         base = plain.rsplit("/", 1)[-1].lower()
-        if base in _CMD_ANY:
-            return True  # sudo, doas, xargs and the rest are commands themselves
-        if base in _WRAPPERS:
-            wrapper = True
-            continue
-        if _is_known(plain):
+        if plain and base not in _WRAPPERS and (base in _CMD_ANY or _is_known(plain)):
             return True
-        if not wrapper:
-            return False
     return False
 
 
@@ -652,7 +680,7 @@ def _structural(segment: str) -> bool:
     plain = _HTML_TAG.sub(" ", segment)  # a tag is refused by the HTML rule; its `>` is not a redirection
     if _PROC_SUBST.search(segment) or _ANSI_C.search(segment) or _ATTACHED_REDIRECT.search(plain):
         return True
-    return _effective_spliced(segment, len(segment.split(None, 2)) > 1)
+    return _effective_spliced(segment)
 
 
 def _is_command(segment: str, depth: int = 0) -> bool:
@@ -669,7 +697,7 @@ def _is_command(segment: str, depth: int = 0) -> bool:
         words.pop(0)  # NAME=value prefixes
     if not words:
         return False
-    if (len(words) > 1 or words[0][:1] != "$") and any(c in words[0] for c in "${`"):
+    if _holds_expansion(words[0], len(words) > 1):
         return True  # a command word that still holds an expansion after lexing is not a plain word
     if words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
         return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
@@ -682,7 +710,7 @@ def _is_command(segment: str, depth: int = 0) -> bool:
         return True
     if not words:
         return False
-    if (len(words) > 1 or words[0][:1] != "$") and any(c in words[0] for c in "${`"):
+    if _holds_expansion(words[0], len(words) > 1):
         return True
     name = words[0].rstrip(":,").rsplit("/", 1)[-1]
     fam = _family(name)
@@ -697,8 +725,10 @@ def _is_command(segment: str, depth: int = 0) -> bool:
             return True
         if len(words) < 2:
             return False
-        if fam in _WINDOWS_SHELLS and words[1].lower() not in _PROSE_NEXT and not _VERSION.match(words[1]):
-            return True  # these platforms ignore case: a capitalized name with a real operand is a command
+        if fam in _WINDOWS_SHELLS:  # these platforms ignore case: a capitalized name with a real operand is a command
+            prose = words[1].lower() in _PROSE_NEXT or _VERSION.match(words[1])
+            if not prose or any(_CMDLET.match(w) or _is_known(w) for w in words[2:]):
+                return True
         return bool(_ARGISH.search(" " + rest) or _QUOTE.search(segment) or _INLINE_FLAG.search(" " + rest))
     if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
         if len(words) < 2:

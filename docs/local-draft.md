@@ -233,7 +233,14 @@ words is refused. Backslash continuations are joined first.
 
 The splice test follows the effective command word: it looks past assignment prefixes and wrappers, and refuses a
 positional or special parameter (`$1`, `$@`, `$*`, `$#`, `$?`, `$!`, `$-`, `$$`) as a command word with arguments, and
-any lexed command word that still holds `$`, a brace or a backtick. A lone `$1` in a code span is prose and passes.
+any lexed command word that still holds `$`, a brace or a backtick, alone on a line or not (a lone `$HOME` or `$cmd` is
+refused; a price such as `$5` alone on a line passes). One function walks the command position for the splice test and
+the unclosed-quote test: assignment prefixes, redirection words and wrappers are passed over, with no word-count limit.
+A command word that starts with `~` (`~/x`, `~user/x`, `~`) is refused, and so is a word with a glob character
+(`*`, `?`, `[`) that could expand to a command name in the tables (`[r]m`, `r?`, `r*`); a lone `*` stays a list marker.
+A redirection written with a digit or a dash against its target (`echo <3`, `echo <-x`) is a redirection when a space
+or the line start comes before it; `a<1` and `<- ` stay comparisons and arrows. The title and the body read together
+get the same command checks as each alone.
 
 New over-blocking from layer one, accepted on purpose: a line that starts with a dollar amount and more words (`$5 per
 run`), a line that starts with `NAME="two words" word`, a comparison written without spaces (`p95>200ms`, `a<b` is
@@ -265,7 +272,9 @@ lowercase, or in any case when a flag, path, variable, quote or inline-program f
 family, a capitalized name matches only with such a trailer, so `Bash is the default shell` passes and `Bash 'x'`
 does not. `PowerShell`, `Pwsh`, `Cmd`, `Cscript` and `Wscript` ignore case on their platforms, so a capitalized name
 with any operand that is not an ordinary prose word (`is`, `the`, a version number, and about 60 others) is a command:
-`PowerShell Get-Process` is refused, `PowerShell is supported` passes.
+`PowerShell Get-Process` is refused, `PowerShell is supported` passes, and `PowerShell is Get-Process` (a cmdlet name or
+a known command after the prose word) is refused. A Windows executable suffix (`.exe`, `.com`, `.bat`, `.cmd`, in any
+case) is dropped before the family lookup, so `PowerShell.exe` and `CMD.EXE` are the same family as `PowerShell`/`cmd`.
 
 Limits, stated plainly: a program missing from the tables (a new runner, a site-specific script, a function or alias, a
 less common interpreter) passes; a command written mid-sentence after prose (`then run rm x`) passes; a sentence that

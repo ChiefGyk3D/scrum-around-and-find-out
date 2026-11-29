@@ -1147,7 +1147,12 @@ def check_draft(
             f"title and body combined: {x}" for x in _bounded_deny_reasons([title, body], deny) if x not in seen
         ]
     seen = {_reason_class(x.removeprefix("title: ")) for x in why}
-    combined = [x for joiner in ("\n", "") for x in _generic_checks(f"{title}{joiner}{body}", allow)]
+    combined = [
+        x
+        for joiner in ("\n", "")
+        for joined in (f"{title}{joiner}{body}",)
+        for x in _unsafe_output_reasons(joined, mention_allow=mention_allow) + _generic_checks(joined, allow)
+    ]
     for x in combined + _deny_reasons([title, body], deny):
         if (cls := _reason_class(x)) not in seen:
             seen.add(cls)

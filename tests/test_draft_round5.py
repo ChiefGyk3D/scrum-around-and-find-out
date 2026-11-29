@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Round 5 (review findings F-18 to F-21 and the batched automated-review items on the effective command word).
+
+One effective-command-word walk serves the splice test and the unclosed-quote test; redirections, assignment prefixes
+and wrappers are passed over the same way everywhere. Fixtures are synthetic.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from safo import localdraft
+
+REFUSED = [
+    # F-18 a redirection written against a digit or a dash
+    "echo <3",
+    "echo <-x",
+    "echo <3 <-x",
+    "echo hi <9",
+    # F-19 glob, bracket and tilde words at a command position
+    "[r]m victim",
+    "r? victim",
+    "r* victim",
+    "~ victim",
+    "~/bin/x victim",
+    "~root/x victim",
+    "FOO=1 [r]m victim",
+    "env [r]m victim",
+    # F-20 executable suffixes
+    "PowerShell.exe Get-Process",
+    "PoWeRsHeLl.ExE Get-Process",
+    "CMD.EXE /c dir",
+    "cmd.exe /c dir",
+    "C:\\Windows\\System32\\cmd.EXE /c dir",
+    "pwsh.exe -Command x",
+    "Python.exe -c x",
+    "sudo PowerShell.exe Get-Process",
+    # batched: the capitalized-shell prose exemption does not cover a cmdlet
+    "PowerShell is Get-Process",
+    "Cmd is Remove-Item",
+    # batched: a redirection with its target attached does not swallow the command word
+    ">&1 rm victim 'y",
+    '2>&1 rm victim "y',
+    ">out rm victim 'y",
+    # batched: a digit-led word is not a redirection
+    "nice 5 rm victim 'y",
+    'timeout 5 rm victim "y',
+    # batched: the word walk has no ten-word cap
+    "FOO=1 " * 12 + "rm victim 'y",
+    "env " + "A=1 " * 12 + "rm victim 'y",
+    "nice -n 5 -n 5 -n 5 -n 5 -n 5 -n 5 rm victim 'y",
+    # batched: a lone expansion is a command word too
+    "$cmd",
+    "${cmd}",
+    "`cmd`",
+    "FOO=1 $cmd",
+]
+
+
+@pytest.mark.parametrize("text", REFUSED)
+def test_round5_forms_are_refused(text: str) -> None:
+    assert any(r.startswith("unsafe-command") for r in localdraft._unsafe_output_reasons(text)), text
+    assert any(r.startswith("unsafe-command count=") for r in localdraft.check_draft("comment", None, text)), text
+
+
+def test_title_and_body_combined_forms_are_checked_for_commands() -> None:
+    # F-21: a command split across the title and the body is only one line when the two are joined
+    for title, body in [("r\\", "m victim"), ("[r]", "m victim"), ("echo hi", ">out")]:
+        why = localdraft.check_draft("issue", title, body + "\nEpic: #1")
+        assert any("unsafe-command" in r for r in why), (title, body, why)
+    why = localdraft.check_draft("comment", "r\\", "m victim")
+    assert any("title and body combined" in r and "unsafe-command" in r for r in why), why
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use `$1` in the script.",
+        "Cost: $5 per run.",
+        "$12.50",
+        "* a bullet about the build",
+        "* Note: the build is green.",
+        "**Note:** the build is green.",
+        "Really? Yes it is.",
+        "What? Nothing changed.",
+        "PowerShell is supported.",
+        "PowerShell 7 is supported.",
+        "Cmd is the old shell.",
+        "Pick a number from 1 to 5.",
+        "It works in about ~5 minutes.",
+        "Weather is fine today.",
+    ],
+)
+def test_round5_prose_still_passes(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text
+
+
+@pytest.mark.parametrize(
+    "text", ["[" * 5_000 + "x y", "* " * 9_000 + "r? x", "?" * 20_000 + " x", "A=1 " * 5_000 + "$x"]
+)
+def test_round5_checks_run_in_bounded_time(text: str) -> None:
+    start = time.monotonic()
+    localdraft._unsafe_output_reasons(text)
+    assert time.monotonic() - start < 5
