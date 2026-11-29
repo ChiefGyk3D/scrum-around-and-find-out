@@ -21,6 +21,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Threat model before build](threat-model.md): an AI-facing issue names its threat model, or says why none applies, and how the file itself is checked.
 - [SAFO threat model](safo-threat-model.md): the threat model of SAFO as a whole: assets, actors, trust boundaries, 25 ranked risks, a mitigation and a verification for each, and what SAFO does not guarantee.
 - [Untrusted model paths](untrusted-model-paths.md): every path that sends text to a model, with its inputs, outputs, privileges, guards and open gaps.
+- [Untrusted-data canaries](untrusted-data-canaries.md): the data block, per-call canary and counts-only events log for text that reaches a model.
 - [Gemini](gemini.md): the free-only provider for public material, and the approval gate on every paid call.
 - [Decode-to-execution guard flow design](decode-guard-flow.md): the proposed flow-based replacement for the decode-and-sink heuristic, with architecture choices, measurement gates, adversarial tests, and a staged rollout.
 - [Gemini keys](gemini-keys.md): enrolling, rotating, backing up and revoking the security keys that sign paid approvals.
@@ -32,6 +33,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
+- [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.
