@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -506,3 +507,217 @@ def test_degraded_security_shape_stops_and_reports_never_a_general_agent(shape: 
     tripped = dataclasses.replace(doc, thresholds=(Threshold("codex-cyber", "five_hour", 50.0, "codex-cyber"),))
     r = recommend(tripped, shape, {"five_hour": 99.0})
     assert r.agent is None and r.skipped
+
+
+# -- reachability through pace-list threshold chains (PR 723 review thread) -----------------------------------------
+
+import time  # noqa: E402
+
+from safo.agentsfile import Threshold  # noqa: E402
+from safo.cyber_tier import check_agents_document  # noqa: E402
+
+
+def hop_data(chain: list[tuple[str, bool]], shape: str, cycle_back: bool = False) -> dict[str, Any]:
+    """Agents h0..hn (True = on the cyber tier) joined by pace thresholds h0 -> h1 -> ...; `shape` points at h0 only."""
+    data = secure_data()
+    for i, (name, cyber) in enumerate(chain):
+        data["agents"][name] = copy.deepcopy(data["agents"]["codex"])
+        if cyber:
+            data["agents"][name]["model"] = APPROVED
+        if i + 1 < len(chain):
+            data["thresholds"].append({"agent": name, "meter": "five_hour", "above": 50, "then": chain[i + 1][0]})
+    if cycle_back:
+        data["thresholds"].append({"agent": chain[-1][0], "meter": "weekly", "above": 50, "then": chain[0][0]})
+    data["shapes"][shape].update(prefer=[chain[0][0]], fallback=[], reviewer=[])
+    data["shapes"][shape].pop("local", None)
+    return data
+
+
+G, C = False, True
+NON_SECURITY_CHAINS = {
+    "two-hop": [("h0", G), ("h1", G), ("h2", C)],
+    "three-hop": [("h0", G), ("h1", G), ("h2", G), ("h3", C)],
+    "cyclic": [("h0", G), ("h1", C), ("h2", G)],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(NON_SECURITY_CHAINS))
+def test_load_refuses_a_non_security_shape_that_reaches_the_tier_through_a_threshold_chain(kind: str) -> None:
+    data = hop_data(NON_SECURITY_CHAINS[kind], "technical-docs", cycle_back=kind == "cyclic")
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        parse_agents(data)
+
+
+def test_load_allows_a_general_threshold_cycle_and_does_not_hang() -> None:
+    chain = [("h0", G), ("h1", G), ("h2", G)]
+    parse_agents(hop_data(chain, "technical-docs", cycle_back=True))
+
+
+@pytest.mark.parametrize(
+    ("chain", "cycle"),
+    [
+        ([("h0", C), ("h1", C), ("h2", G)], False),
+        ([("h0", C), ("h1", C), ("h2", C), ("h3", G)], False),
+        ([("h0", C), ("h1", C), ("h2", G)], True),
+    ],
+)
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_load_refuses_a_security_shape_whose_chain_ends_on_a_general_agent(
+    shape: str, chain: list[tuple[str, bool]], cycle: bool
+) -> None:
+    with pytest.raises(CyberTierError):
+        parse_agents(hop_data(chain, shape, cycle_back=cycle))
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_load_allows_a_security_shape_when_every_hop_is_on_the_tier(shape: str, cycle: bool) -> None:
+    chain = [("h0", C), ("h1", C), ("h2", C)]
+    doc = parse_agents(hop_data(chain, shape, cycle_back=cycle))
+    assert recommend(doc, shape, {}).agent == "h0"
+    assert recommend(doc, shape, {"five_hour": 99.0, "weekly": 99.0}).agent in ("h1", "h2", None)
+
+
+def _resolver_doc(shape: str, thresholds: tuple[Threshold, ...]) -> AgentsFile:
+    """A loader-approved document with the threshold list replaced afterwards, so only the resolver can refuse."""
+    base = parse_agents(secure_data())
+    extra = (
+        *tuple(
+            dataclasses.replace(base.agent("codex"), id=f"h{i}", model=APPROVED if i >= 100 else "") for i in range(4)
+        ),
+        dataclasses.replace(base.agent("codex-cyber"), id="c0"),
+        dataclasses.replace(base.agent("codex-cyber"), id="c1"),
+    )
+    return dataclasses.replace(base, agents=(*base.agents, *extra), thresholds=thresholds)
+
+
+def _t(a: str, b: str, meter: str = "five_hour") -> Threshold:
+    return Threshold(a, meter, 50.0, b)
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [("h0", "h1"), ("h1", "codex-cyber")],  # two hops
+        [("h0", "h1"), ("h1", "h2"), ("h2", "codex-cyber")],  # three hops
+        [("h0", "h1"), ("h1", "h0"), ("h1", "codex-cyber")],  # cycle with an exit to the tier
+    ],
+)
+def test_resolver_refuses_a_non_security_shape_that_reaches_the_tier_through_a_chain(
+    edges: list[tuple[str, str]],
+) -> None:
+    doc = _resolver_doc("technical-docs", tuple(_t(a, b) for a, b in edges))
+    shape = dataclasses.replace(doc.shape("technical-docs"), prefer=("h0",), fallback=(), reviewer=())
+    doc = dataclasses.replace(doc, shapes=tuple(shape if s.name == "technical-docs" else s for s in doc.shapes))
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        recommend(doc, "technical-docs", {})
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [("c0", "c1"), ("c1", "h0")],  # two hops ending general
+        [("c0", "c1"), ("c1", "codex-cyber"), ("codex-cyber", "h1")],  # three hops
+        [("c0", "c1"), ("c1", "c0"), ("c1", "h2")],  # cycle with a general exit
+    ],
+)
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_resolver_refuses_a_security_shape_whose_chain_ends_on_a_general_agent(
+    shape: str, edges: list[tuple[str, str]]
+) -> None:
+    doc = _resolver_doc(shape, tuple(_t(a, b) for a, b in edges))
+    s = dataclasses.replace(doc.shape(shape), prefer=("c0",), fallback=(), reviewer=())
+    doc = dataclasses.replace(doc, shapes=tuple(s if x.name == shape else x for x in doc.shapes))
+    with pytest.raises(CyberTierError, match=shape):
+        recommend(doc, shape, {})
+
+
+@pytest.mark.parametrize("shape", _security_shapes())
+def test_resolver_allows_an_all_cyber_cycle(shape: str) -> None:
+    doc = _resolver_doc(shape, (_t("c0", "c1"), _t("c1", "c0"), _t("c1", "codex-cyber")))
+    s = dataclasses.replace(doc.shape(shape), prefer=("c0",), fallback=(), reviewer=())
+    doc = dataclasses.replace(doc, shapes=tuple(s if x.name == shape else x for x in doc.shapes))
+    assert recommend(doc, shape, {}).agent == "c0"
+
+
+def test_a_long_chain_and_a_cycle_finish_quickly_at_load_and_resolve() -> None:
+    n = 400
+    agents = {f"a{i}": {"name": "x", "kind": "codex", "role": "r"} for i in range(n)}
+    thresholds = [{"agent": f"a{i}", "meter": "five_hour", "above": 50, "then": f"a{(i + 1) % n}"} for i in range(n)]
+    top: dict[str, Any] = {
+        "agents": agents,
+        "shapes": {"technical-docs": {"prefer": ["a0"]}},
+        "thresholds": thresholds,
+    }
+    start = time.monotonic()
+    check_agents_document(top)  # a 400-agent cycle with no cyber agent: allowed, and not a hang
+    top["agents"]["a399"]["model"] = APPROVED
+    with pytest.raises(CyberTierError):
+        check_agents_document(top)
+    base = parse_agents(secure_data())
+    many = tuple(dataclasses.replace(base.agent("codex"), id=f"a{i}") for i in range(n))
+    ts = tuple(Threshold(f"a{i}", "five_hour", 50.0, f"a{(i + 1) % n}") for i in range(n))
+    doc = dataclasses.replace(base, agents=(*base.agents, *many), thresholds=ts)
+    s = dataclasses.replace(doc.shape("technical-docs"), prefer=("a0",), fallback=(), reviewer=())
+    doc = dataclasses.replace(doc, shapes=tuple(s if x.name == "technical-docs" else x for x in doc.shapes))
+    assert recommend(doc, "technical-docs", {}).agent == "a0"
+    assert time.monotonic() - start < 5
+
+
+def test_a_graph_over_the_node_bound_is_refused_not_walked_forever() -> None:
+    n = 3000
+    agents = {f"a{i}": {"name": "x", "kind": "codex", "role": "r"} for i in range(n)}
+    thresholds = [{"agent": f"a{i}", "meter": "five_hour", "above": 50, "then": f"a{i + 1}"} for i in range(n - 1)]
+    top = {"agents": agents, "shapes": {"technical-docs": {"prefer": ["a0"]}}, "thresholds": thresholds}
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        check_agents_document(top)
+
+
+# -- model values, aliases and the local-override merge -----------------------------
+
+
+@pytest.mark.parametrize("model", [7, [APPROVED], {"m": APPROVED}, None])
+def test_a_model_that_is_not_a_string_is_not_on_the_tier(model: Any) -> None:
+    data = secure_data()
+    data["agents"]["codex-cyber"]["model"] = model
+    with pytest.raises(ConfigError):
+        parse_agents(data)
+
+
+def test_a_number_model_on_a_general_agent_is_not_a_cyber_reference() -> None:
+    top = {"agents": {"g": {"model": 7}}, "shapes": {"technical-docs": {"prefer": ["g"]}}}
+    check_agents_document(top)  # neither on the tier nor naming it: no refusal here (the schema rejects the number)
+
+
+def test_yaml_aliases_and_merge_keys_on_the_model_are_refused_before_the_check(tmp_path: Any) -> None:
+    from safo.agentsfile import load_agents
+
+    for text in (
+        "version: 1\nagents:\n  a: &m\n    model: gpt-daybreak-blue-latest\n  b:\n    model: *m\nshapes: {}\n",
+        "version: 1\nagents:\n  a:\n    <<: {model: gpt-daybreak-blue-latest}\nshapes: {}\n",
+    ):
+        p = tmp_path / "agents.yaml"
+        p.write_text(text)
+        p.chmod(0o600)
+        with pytest.raises(ConfigError, match=r"aliases|merge keys"):
+            load_agents(p)
+
+
+def test_the_local_override_merge_is_checked_after_the_merge(tmp_path: Any) -> None:
+    import yaml
+
+    from safo.agentsfile import load_agents_merged
+
+    base = tmp_path / "agents.yaml"
+    base.write_text(yaml.safe_dump(secure_data()))
+    base.chmod(0o600)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "lessons.md").write_bytes((Path(__file__).parent.parent / "docs" / "lessons.md").read_bytes())
+    local = tmp_path / "agents.local.yaml"
+    local.write_text(yaml.safe_dump({"shapes": {"technical-docs": {"fallback": ["codex-cyber"]}}}))
+    local.chmod(0o600)
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        load_agents_merged(base, local)
+    local.write_text(yaml.safe_dump({"shapes": {"adversarial-review": {"fallback": ["claude-sonnet"]}}}))
+    with pytest.raises(CyberTierError, match="adversarial-review"):
+        load_agents_merged(base, local)

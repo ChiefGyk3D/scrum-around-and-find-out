@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from safo.errors import ConfigError
@@ -123,6 +123,32 @@ def _ids(value: object) -> list[str]:
     return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
 
 
+_MAX_REACH = 500  # agents one shape may reach through pace lists; a bigger graph is refused, not walked
+
+
+def reach(roots: Iterable[str], edges: Mapping[str, set[str]]) -> set[str] | None:
+    """Every agent reachable from `roots` through pace-list edges (agent -> targets), to a fixpoint. Iterative, with a
+    visited set (cycles end) and a node bound: None means the graph is too large and the caller must refuse."""
+    seen: set[str] = set()
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if len(seen) > _MAX_REACH:
+            return None
+        stack.extend(edges.get(node, ()))
+    return seen
+
+
+def pace_edges(thresholds: Iterable[tuple[object, object]]) -> dict[str, set[str]]:
+    edges: dict[str, set[str]] = {}
+    for agent, then in thresholds:
+        edges.setdefault(str(agent), set()).add(str(then))
+    return edges
+
+
 def check_agents_document(top: Mapping[str, Any]) -> None:
     """Refuse a raw agents document in which a non-security shape names the cyber tier, directly or through an agent
     (by model, endpoint, or an id that names it), a reviewer, or a pace-list `then` target. Runs before the schema
@@ -140,33 +166,30 @@ def check_agents_document(top: Mapping[str, Any]) -> None:
     on_tier: set[str] = set()
     if isinstance(agents, Mapping):
         on_tier = {str(i) for i, raw in agents.items() if isinstance(raw, Mapping) and is_cyber_model(raw.get("model"))}
-    chains: dict[str, set[str]] = {}
+    thresholds = top.get("thresholds")
+    edges = pace_edges(
+        (t.get("agent"), t.get("then"))
+        for t in (thresholds if isinstance(thresholds, list) else [])
+        if isinstance(t, Mapping)
+    )
     for name, raw in shapes.items():
         if not isinstance(raw, Mapping):
             continue
         refs = set(_ids(raw.get("prefer")) + _ids(raw.get("fallback")) + _ids(raw.get("reviewer")))
-        chains[str(name)] = refs
-        if may_use_cyber_tier(name):
-            # the other direction: a security shape reaches the cyber tier and nothing else
-            if not _ids(raw.get("prefer")) or refs - on_tier or raw.get("local"):
-                raise refuse_positive(name, "agents.yaml shape")
+        reachable = reach(refs, edges)  # shape references, then pace-list targets, repeatedly
+        secure = may_use_cyber_tier(name)
+        if reachable is None:
+            raise (refuse_positive if secure else refuse)(name, "agents.yaml shape reaches too many agents to check")
+        if secure:
+            # the other direction: a security shape reaches the cyber tier, at any depth, and nothing else
+            if not _ids(raw.get("prefer")) or reachable - on_tier or raw.get("local"):
+                raise refuse_positive(name, "agents.yaml shape or a pace list reaches an agent not on the cyber tier")
             continue
         functional = {k: v for k, v in raw.items() if k not in _SHAPE_PROSE}
         if names_cyber_tier([name, functional]):
             raise refuse(name, "agents.yaml shape")
-        if refs & bearing:
-            raise refuse(name, "agents.yaml shape reaches an agent on the cyber tier")
-    thresholds = top.get("thresholds")
-    for raw in thresholds if isinstance(thresholds, list) else []:
-        if not isinstance(raw, Mapping):
-            continue
-        for name, refs in chains.items():
-            if str(raw.get("agent")) not in refs:
-                continue
-            if may_use_cyber_tier(name) and str(raw.get("then")) not in on_tier:
-                raise refuse_positive(name, "a pace list falls through to an agent that is not on the cyber tier")
-            if not may_use_cyber_tier(name) and str(raw.get("then")) in bearing:
-                raise refuse(name, "a pace list falls through to an agent on the cyber tier")
+        if reachable & bearing:
+            raise refuse(name, "agents.yaml shape or a pace list reaches an agent on the cyber tier")
 
 
 # -- the routing resolver ---------------------------------------------------------------------------------------------
@@ -201,13 +224,21 @@ def check_shape_request(doc: Any, shape: Any, model: str = "") -> None:
     if not may_use_cyber_tier(shape.name):
         if names_cyber_tier([shape.name, model, shape.local_model]):
             raise refuse(shape.name, "routing")
-        for agent_id in shape.reviewer:
+        for agent_id in reachable_agents(doc, shape):
             check_agent_for_shape(shape.name, doc.agent(agent_id))
         return
     if (model and not is_cyber_model(model)) or shape.local_model or shape.local_role or not shape.prefer:
         raise refuse_positive(shape.name, "routing")
-    for agent_id in (*shape.chain, *shape.reviewer):
+    for agent_id in reachable_agents(doc, shape):
         check_agent_for_shape(shape.name, doc.agent(agent_id))
-    for t in doc.thresholds:
-        if t.agent in shape.chain:
-            check_agent_for_shape(shape.name, doc.agent(t.then))
+
+
+def reachable_agents(doc: Any, shape: Any) -> set[str]:
+    """The shape's references (prefer, fallback, reviewers) and every pace-list target reachable from them, to a
+    fixpoint: the same graph the loader checks, so load and resolve agree."""
+    found = reach((*shape.chain, *shape.reviewer), pace_edges((t.agent, t.then) for t in doc.thresholds))
+    if found is None:
+        raise (refuse_positive if may_use_cyber_tier(shape.name) else refuse)(
+            shape.name, "routing reaches too many agents"
+        )
+    return found
