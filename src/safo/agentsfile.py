@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from safo import netguard
+from safo.cyber_tier import check_agents_document
 from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
 from safo.profile import Budget, Profile, check_profiles, parse_profile, template_path_problem
@@ -570,6 +571,7 @@ def parse_agents(
         },
         {"version", "agents", "shapes"},
     )
+    check_agents_document(top)  # #721: the cyber tier is for security work only
     budget = Budget(r)
     if top["version"] != 1:
         raise r.fail("version", "only version 1 is supported")

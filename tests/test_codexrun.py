@@ -41,6 +41,8 @@ def expected(cls: str, root: str, out: str) -> list[str]:
         "review": ("read-only", "gpt-6.1-terra", [], []),
         "copy": ("read-only", "gpt-6.1-terra", [], []),
         "security": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
+        "security-report": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
+        "security-handoff": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
     }[cls]
     return [*COMMON, "-s", sandbox, "-m", model, *tier, *net, "-C", root, "-o", out, "-"]
 
@@ -48,7 +50,7 @@ def expected(cls: str, root: str, out: str) -> list[str]:
 # -- 1. the exact argument vector of each class -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("cls", ["implementer", "review", "copy", "security"])
+@pytest.mark.parametrize("cls", ["implementer", "review", "copy", "security", "security-report", "security-handoff"])
 def test_argument_vector_per_class(world: World, cls: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert go(world, cls) == 0
     (call,) = world.calls()

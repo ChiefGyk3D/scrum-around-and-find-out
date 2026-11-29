@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hardening (#721, epic #682): the cyber tier (the Daybreak model and the cyber program flag) is for security work and
+  its reports only. One list, `CYBER_CLASSES` in `safo.cyber_tier` (security review, adversarial review, security
+  report, handoff and remediation advice), is enforced at `agents.yaml` load, in `safo route` (stops and reports in
+  degraded mode, never falls through), in `safo-codex-run` (flag added for these classes only, never dropped from
+  them; new `security-report`, `security-handoff` and `security-remediation` classes) and in the pace route. A new
+  class is not allowed by default. Docs: `docs/routing.md`. Tests: `tests/test_cyber_tier.py`.
+
 - Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
   lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
   behavior, synthetic tests, and the configurable SHIT #112 port.

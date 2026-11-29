@@ -262,6 +262,21 @@ Constraints:
 
 - Merges are the one gate that never moves.
 
+## The cyber tier is for security work
+
+The cyber-tier model (the Daybreak tier) and the cyber program flag are for security review, adversarial
+review and the reports that come out of that work: findings reports, review tables, suggestions and
+remediation advice for a reviewed change, and handoffs about it. They are never used for general writing
+that is not security work (docs, unrelated issue and pull request text, copy, voice, drafts, summaries,
+design text) or for code implementation. A class is judged by its purpose, not its verb.
+
+The one list of allowed classes is `CYBER_CLASSES` in `src/safo/cyber_tier.py`: `adversarial-review`, `security`, `security-handoff`, `security-remediation`, `security-report`, `security-review`. A new class is
+not allowed until it is added there. It is enforced when `agents.yaml` loads (a non-security shape that names
+the cyber model or flag, directly or through an agent, a reviewer or a pace list, is refused by shape name),
+in `safo route` (it stops and reports, and never falls through to the cyber tier when every other agent is
+short of headroom), in `safo-codex-run` (the flag is added for these classes only and never dropped from
+them; a cyber-tier override in the environment is refused for any other class) and in the pace route.
+
 ## Rules of thumb
 
 - Routing order 1: text-in/text-out work (summaries, triage, classification, first drafts, log and CI digests) goes to the local LLM first, and a Claude model checks anything that will be applied.

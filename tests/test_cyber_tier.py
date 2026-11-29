@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The cyber tier is for security work and its reports only (#721): one set of classes, enforced at config load, in the
+routing resolver, in the Codex command builder and in the pace route. Hostile configs must be refused by class name
+without echoing the config."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from typing import Any
+
+import pytest
+
+from agentsdata import agents_dict
+from safo import codexrun, pace
+from safo.agentsfile import AgentsFile, parse_agents
+from safo.cyber_tier import (
+    CYBER_CLASSES,
+    CyberTierError,
+    may_use_cyber_tier,
+    names_cyber_tier,
+    refuse_env_override,
+)
+from safo.errors import ConfigError
+from safo.routing import recommend
+
+SECURITY = sorted(CYBER_CLASSES)
+NOT_SECURITY = [
+    "implementer",
+    "review",
+    "copy",
+    "docs",
+    "draft",
+    "voice",
+    "summary",
+    "design",
+    "prose-in-voice",
+    "public-copy",
+    "technical-docs",
+    "security-sensitive-code",  # writing security code is implementation, not security review
+    "security-sensitive-design",
+    "threat-model",
+    "",
+    "Security",  # not an exact match: fails closed
+    "security ",
+    "unknown-new-class",
+]
+HIDDEN = [
+    "gpt-daybreak-blue-latest",
+    "GPT-DAYBREAK-BLUE-LATEST",
+    "  gpt-daybreak-blue-latest  ",
+    "daybreak_blue",
+    "day" + chr(0x200B) + "break",  # zero-width space inside
+    "".join(chr(ord(c) + 0xFEE0) for c in "daybreak"),  # fullwidth letters
+    "--cyber-access-program",
+    "Cyber Access Program",
+]
+
+
+def test_the_set_is_security_work_and_its_reports() -> None:
+    assert {"security", "security-review", "adversarial-review"} <= CYBER_CLASSES
+    assert {"security-report", "security-handoff", "security-remediation"} <= CYBER_CLASSES
+    assert not CYBER_CLASSES & {"implementer", "review", "copy", "docs", "draft", "voice", "design", "summary"}
+
+
+@pytest.mark.parametrize("cls", SECURITY)
+def test_security_classes_may(cls: str) -> None:
+    assert may_use_cyber_tier(cls)
+
+
+@pytest.mark.parametrize("cls", NOT_SECURITY)
+def test_every_other_class_may_not(cls: str) -> None:
+    assert not may_use_cyber_tier(cls)
+
+
+def test_a_new_class_defaults_to_not_allowed() -> None:
+    assert not may_use_cyber_tier("brand-new-class-nobody-listed")
+    assert not may_use_cyber_tier(None)  # hostile non-string input
+
+
+@pytest.mark.parametrize("hidden", HIDDEN)
+def test_detection_sees_hostile_spellings_in_nested_values(hidden: str) -> None:
+    assert names_cyber_tier(hidden)
+    assert names_cyber_tier({"a": [{"b": ("x", [hidden])}]})
+    assert names_cyber_tier({hidden: 1})
+
+
+def test_detection_does_not_flag_ordinary_text() -> None:
+    assert not names_cyber_tier(["gpt-6.1-terra", {"model": "small-4b-agent"}, 3, None])
+
+
+def test_detection_fails_closed_on_a_too_deep_value() -> None:
+    deep: Any = "x"
+    for _ in range(200):
+        deep = [deep]
+    assert names_cyber_tier(deep)
+
+
+# -- config load ------------------------------------------------------------------------------------------------------
+
+
+def with_shape_edit(shape: str, **edit: Any) -> dict[str, Any]:
+    data = agents_dict()
+    data["shapes"][shape].update(edit)
+    return data
+
+
+@pytest.mark.parametrize("hidden", HIDDEN)
+def test_load_refuses_a_cyber_model_in_a_non_security_shape(hidden: str) -> None:
+    for field in ("local", "fallback", "reviewer", "prefer", "extra-key"):
+        data = with_shape_edit("technical-docs", **{field: [{"deep": [hidden]}]})
+        with pytest.raises(ConfigError) as err:
+            parse_agents(data)
+        assert "technical-docs" in str(err.value)
+        assert hidden.strip().lower() not in str(err.value).lower()
+        assert "claude-sonnet" not in str(err.value)  # unrelated config is not echoed
+
+
+def test_load_refuses_a_cyber_agent_used_by_a_non_security_shape() -> None:
+    data = agents_dict()
+    data["agents"]["codex"]["model"] = "gpt-daybreak-blue-latest"
+    with pytest.raises(CyberTierError) as err:
+        parse_agents(data)
+    assert "research" in str(err.value) or "technical-docs" in str(err.value) or "shape" in str(err.value)
+
+
+def test_load_refuses_an_alias_agent_name() -> None:
+    data = agents_dict()
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
+    data["shapes"]["technical-docs"]["fallback"] = ["daybreak"]
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        parse_agents(data)
+
+
+def test_load_refuses_a_cyber_agent_reachable_through_a_pace_list() -> None:
+    data = agents_dict()
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
+    data["agents"]["daybreak"]["model"] = "Daybreak_Blue"
+    data["thresholds"].append({"agent": "codex", "meter": "five_hour", "above": 50, "then": "daybreak"})
+    with pytest.raises(CyberTierError):
+        parse_agents(data)
+
+
+def test_load_allows_a_cyber_agent_for_security_shapes_only() -> None:
+    data = agents_dict()
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
+    data["agents"]["daybreak"]["model"] = "gpt-daybreak-blue-latest"
+    data["shapes"]["adversarial-review"]["prefer"] = ["daybreak"]
+    data["shapes"]["adversarial-review"]["reviewer"] = ["claude-sonnet"]
+    doc = parse_agents(data)
+    assert doc.agent("daybreak").model == "gpt-daybreak-blue-latest"
+    assert recommend(doc, "adversarial-review", {}).agent == "daybreak"
+
+
+@pytest.mark.parametrize("shape", ["security-report", "security-handoff", "security-remediation"])
+def test_a_security_report_shape_resolves_to_the_cyber_tier_when_configured(shape: str) -> None:
+    data = agents_dict()
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
+    data["agents"]["daybreak"]["model"] = "gpt-daybreak-blue-latest"
+    data["shapes"][shape] = {"description": "A report on a security review.", "prefer": ["daybreak"]}
+    assert recommend(parse_agents(data), shape, {}).agent == "daybreak"
+    data["shapes"]["docs-report"] = {"description": "A docs report.", "prefer": ["daybreak"]}
+    with pytest.raises(CyberTierError, match="docs-report"):
+        parse_agents(data)
+
+
+def test_prose_that_mentions_the_cyber_tier_is_not_a_config_reference() -> None:
+    data = agents_dict()
+    data["shapes"]["technical-docs"]["note"] = "Adversarial work stays on the cyber program tier."
+    parse_agents(data)  # no refusal: prose is not routing
+
+
+def test_shipped_agents_file_loads() -> None:
+    parse_agents(agents_dict())
+
+
+# -- the resolver, including degraded mode ----------------------------------------------------------------------------
+
+
+def bad_doc(shape: str = "technical-docs") -> AgentsFile:
+    """A document that bypassed the loader: the resolver must still refuse."""
+    doc = parse_agents(agents_dict())
+    agents = tuple(
+        dataclasses.replace(a, model="gpt-daybreak-blue-latest") if a.id == "codex" else a for a in doc.agents
+    )
+    return dataclasses.replace(doc, agents=agents)
+
+
+@pytest.mark.parametrize("shape", ["research", "technical-docs", "prose-in-voice", "well-specified-code", "decision"])
+def test_resolver_refuses_when_a_non_security_shape_reaches_a_cyber_agent(shape: str) -> None:
+    doc = bad_doc()
+    names_codex = "codex" in doc.shape(shape).chain or "codex" in doc.shape(shape).reviewer
+    if not names_codex:
+        pytest.skip("shape does not touch codex")
+    with pytest.raises(CyberTierError):
+        recommend(doc, shape, {})
+
+
+def test_resolver_refuses_a_cyber_model_override_for_a_non_security_shape() -> None:
+    doc = parse_agents(agents_dict())
+    with pytest.raises(CyberTierError, match="technical-docs"):
+        recommend(doc, "technical-docs", {}, model=" GPT-Daybreak-Blue-Latest ")
+
+
+def test_degraded_mode_never_falls_through_to_the_cyber_tier() -> None:
+    doc = parse_agents(agents_dict())
+    busy = {"five_hour": 100.0, "weekly": 100.0, "monthly_percent": 100.0}
+    for shape in doc.shapes:
+        if may_use_cyber_tier(shape.name):
+            continue
+        r = recommend(doc, shape.name, busy)
+        assert r.agent is None or "daybreak" not in (r.model or "").lower()
+        assert not names_cyber_tier([r.agent, r.model, r.endpoint, r.fallback_chain, r.reviewer])
+
+
+# -- the Codex command builder ----------------------------------------------------------------------------------------
+
+
+CODEX_SECURITY = [c for c in SECURITY if c in codexrun.SPECS]
+
+
+def test_codex_has_the_security_report_classes() -> None:
+    assert {"security", "security-report", "security-handoff", "security-remediation"} <= set(CODEX_SECURITY)
+
+
+@pytest.mark.parametrize("cls", CODEX_SECURITY)
+def test_codex_security_classes_carry_the_cyber_tier(cls: str) -> None:
+    argv = codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+    assert argv[argv.index("-m") + 1] == codexrun.DAYBREAK_MODEL
+    assert argv[argv.index("--cyber-access-program") + 1] == codexrun.DAYBREAK_TIER
+
+
+@pytest.mark.parametrize("cls", ["implementer", "review", "copy"])
+def test_codex_other_classes_never_carry_it(cls: str) -> None:
+    argv = codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+    assert "--cyber-access-program" not in argv and not names_cyber_tier(argv[argv.index("-m") + 1])
+
+
+def test_codex_every_spec_is_in_the_table() -> None:
+    assert set(codexrun.SPECS) == {"implementer", "review", "copy"} | {c for c in CYBER_CLASSES if c in codexrun.SPECS}
+    for cls, spec in codexrun.SPECS.items():
+        assert bool(spec.tier) == may_use_cyber_tier(cls) == names_cyber_tier(spec.model)
+
+
+@pytest.mark.parametrize("cls", ["implementer", "review", "copy"])
+def test_codex_refuses_a_non_security_class_given_the_tier(cls: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = dataclasses.replace(codexrun.SPECS[cls], tier=codexrun.DAYBREAK_TIER)
+    monkeypatch.setitem(codexrun.SPECS, cls, spec)
+    with pytest.raises(codexrun.CodexRunError, match=cls):
+        codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+    spec = dataclasses.replace(codexrun.SPECS[cls], tier="", model=" Daybreak-Blue ")
+    monkeypatch.setitem(codexrun.SPECS, cls, spec)
+    with pytest.raises(codexrun.CodexRunError, match=cls):
+        codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+
+
+@pytest.mark.parametrize("cls", CODEX_SECURITY)
+def test_codex_refuses_a_security_class_that_drops_the_flag_or_swaps_the_model(
+    cls: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(codexrun.SPECS, cls, dataclasses.replace(codexrun.SPECS[cls], tier=""))
+    with pytest.raises(codexrun.CodexRunError, match=cls):
+        codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+    monkeypatch.setitem(codexrun.SPECS, cls, dataclasses.replace(codexrun.SPECS[cls], tier="daybreak_blue", model="x"))
+    with pytest.raises(codexrun.CodexRunError, match=cls):
+        codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+
+
+def test_codex_unknown_class_is_a_refusal_not_a_key_error() -> None:
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.build_argv("/bin/codex", "brand-new", "/r", "/o")
+
+
+# -- environment override ---------------------------------------------------------------------------------------------
+
+
+def test_env_override_refused_for_a_non_security_class() -> None:
+    with pytest.raises(CyberTierError, match="copy"):
+        refuse_env_override("copy", {"SAFO_CODEX_MODEL": " Gpt-DayBreak-Blue-Latest", "PATH": "/bin"})
+    with pytest.raises(CyberTierError):
+        refuse_env_override("copy", {"CODEX_ARGS": "--cyber-access-program x"})
+
+
+def test_env_override_is_fine_for_security_and_for_unrelated_values() -> None:
+    refuse_env_override("security", {"SAFO_CODEX_MODEL": "gpt-daybreak-blue-latest"})
+    refuse_env_override("copy", {"SAFO_X": "1", "PATH": "/home/daybreak/bin"})  # PATH is not a routing variable
+
+
+# -- the pace route ---------------------------------------------------------------------------------------------------
+
+
+def test_pace_routes_only_security_classes_to_the_cyber_tier() -> None:
+    assert pace.route("security-review", "normal") == "D"
+    for row in pace._ROUTES.values():
+        assert "D" not in row
+    for cls in pace._ROUTES:
+        for mode in pace.LADDER:
+            assert pace.route(cls, mode) != "D"
+
+
+# -- the real entry points, every class and shape (the wiring, not only the helper) ---------------------------------
+
+
+def _shape_names() -> list[str]:
+    return [s.name for s in parse_agents(agents_dict()).shapes]
+
+
+@pytest.mark.parametrize("shape", _shape_names())
+def test_entry_load_refuses_every_non_security_shape_naming_the_tier(shape: str) -> None:
+    data = agents_dict()
+    data["shapes"][shape]["fallback"] = [["gpt-daybreak-blue-latest"]]
+    if may_use_cyber_tier(shape):
+        pytest.skip("a security shape")
+    with pytest.raises(CyberTierError, match=shape):
+        parse_agents(data)
+
+
+@pytest.mark.parametrize("shape", _shape_names())
+def test_entry_resolver_refuses_every_non_security_shape_given_the_tier(shape: str) -> None:
+    doc = parse_agents(agents_dict())
+    if may_use_cyber_tier(shape):
+        pytest.skip("a security shape")
+    with pytest.raises(CyberTierError, match=shape):
+        recommend(doc, shape, {}, model="Daybreak-Blue")
+
+
+@pytest.mark.parametrize("shape", _shape_names())
+def test_entry_resolver_refuses_every_non_security_shape_whose_agent_is_on_the_tier(shape: str) -> None:
+    """The per-agent call inside the loop: the chain reaches a cyber-tier agent that the loader never saw."""
+    doc = parse_agents(agents_dict())
+    if may_use_cyber_tier(shape):
+        pytest.skip("a security shape")
+    first = doc.shape(shape).chain[0]
+    agents = tuple(dataclasses.replace(a, model="gpt-daybreak-blue-latest") if a.id == first else a for a in doc.agents)
+    with pytest.raises(CyberTierError, match=shape):
+        recommend(dataclasses.replace(doc, agents=agents), shape, {})
+
+
+@pytest.mark.parametrize("cls", sorted(codexrun.SPECS))
+def test_entry_codex_builder_refuses_every_class_whose_spec_disagrees(
+    cls: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = codexrun.SPECS[cls]
+    if may_use_cyber_tier(cls):
+        bad = dataclasses.replace(spec, tier="")
+    else:
+        bad = dataclasses.replace(spec, tier=codexrun.DAYBREAK_TIER)
+    monkeypatch.setitem(codexrun.SPECS, cls, bad)
+    with pytest.raises(codexrun.CodexRunError, match=cls):
+        codexrun.build_argv("/bin/codex", cls, "/r", "/o")

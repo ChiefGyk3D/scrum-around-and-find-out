@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
+from safo.cyber_tier import check_agent_for_shape, check_shape_request
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -134,6 +135,7 @@ def recommend(
     num_ctx: int | None = None,
 ) -> Recommendation:
     shape = doc.shape(shape_name)
+    check_shape_request(doc, shape, model)  # #721: refuse, never fall through to the cyber tier
     probes = probes or {}
     order = list(shape.chain)
     seen: set[str] = set()
@@ -145,6 +147,7 @@ def recommend(
     while index < len(order):
         agent = doc.agent(order[index])
         index += 1
+        check_agent_for_shape(shape.name, agent)  # a then-target from a pace list is checked too
         if agent.id in seen:
             continue
         seen.add(agent.id)

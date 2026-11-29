@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The cyber tier is for security work and its reports (#721, epic #682).
+
+Owner rule 2026-11-29: the cyber-tier model (the Daybreak tier) and the cyber program flag are used for security
+review, adversarial review and the reports that come out of that work (findings reports, review tables, suggestions
+and remediation advice for a reviewed change, handoffs about that work). They are never used for general writing that
+is not security work (docs, issue and pull request text unrelated to a security review, copy, voice, drafts,
+summaries, design text) or for code implementation. The test is the PURPOSE of the class, not the verb.
+
+`CYBER_CLASSES` is the only list. A class not in it is refused: a new class defaults to NOT allowed. The checks that
+use it: config load (`agentsfile.parse_agents`), the routing resolver (`routing.recommend`), the Codex command builder
+(`codexrun.build_argv`) and the pace route (`pace.route`). SHIT port: the configurable version is SHIT #117.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Mapping
+from typing import Any
+
+from safo.errors import ConfigError
+
+# Class names from the three vocabularies in the code: codexrun classes (`security`, `security-report`, ...), the pace
+# route class (`security-review`) and agents.yaml shapes (`adversarial-review`). Exact, case-sensitive matches only.
+CYBER_CLASSES: frozenset[str] = frozenset(
+    {
+        "security",
+        "security-review",
+        "adversarial-review",
+        "security-report",  # a findings report or review table about a security review
+        "security-handoff",  # a handoff about that security work
+        "security-remediation",  # suggestions or remediation advice for a reviewed change
+    }
+)
+
+# What names the tier once a value is lowercased and stripped of everything but letters and digits.
+_MARKERS = ("daybreak", "cyberaccess", "cyberprogram", "cybertier")
+_MAX_NODES = 5000
+_MAX_DEPTH = 40
+_ROUTING_ENV_PREFIXES = ("SAFO_", "CODEX_")
+
+
+class CyberTierError(ConfigError):
+    """A class that is not security work asked for the cyber tier. Names the class, never the config."""
+
+
+def may_use_cyber_tier(task_class: object) -> bool:
+    return isinstance(task_class, str) and task_class in CYBER_CLASSES
+
+
+def _fold(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", text).lower())
+
+
+def names_cyber_tier(value: object) -> bool:
+    """True when any string, key or nested item of `value` names the cyber-tier model, tier or program flag. Too deep
+    or too large to inspect counts as a hit: the check fails closed."""
+    stack: list[tuple[object, int]] = [(value, 0)]
+    seen = 0
+    while stack:
+        item, depth = stack.pop()
+        seen += 1
+        if seen > _MAX_NODES or depth > _MAX_DEPTH:
+            return True
+        if isinstance(item, str):
+            folded = _fold(item)
+            if any(m in folded for m in _MARKERS):
+                return True
+        elif isinstance(item, Mapping):
+            for k, v in item.items():
+                stack.append((k, depth + 1))
+                stack.append((v, depth + 1))
+        elif isinstance(item, list | tuple | set | frozenset):
+            stack.extend((x, depth + 1) for x in item)
+    return False
+
+
+def _label(task_class: object) -> str:
+    text = task_class if isinstance(task_class, str) else type(task_class).__name__
+    return repr("".join(c for c in text[:60] if c.isprintable()))
+
+
+def refuse(task_class: object, where: str) -> CyberTierError:
+    return CyberTierError(
+        f"class {_label(task_class)} is not security work, so it may not use the cyber tier ({where}); "
+        "only security review, adversarial review and their reports may"
+    )
+
+
+def refuse_env_override(task_class: str, env: Mapping[str, str]) -> None:
+    """A routing environment variable (SAFO_* or CODEX_*) that names the cyber tier is refused for a non-security
+    class. Other variables (PATH, HOME) are not routing and are not inspected."""
+    if may_use_cyber_tier(task_class):
+        return
+    for key, value in env.items():
+        if key.upper().startswith(_ROUTING_ENV_PREFIXES) and names_cyber_tier([key, value]):
+            raise refuse(task_class, "an environment override")
+
+
+# -- config load ------------------------------------------------------------------------------------------------------
+
+_AGENT_PROSE = {"name", "role", "strengths", "constraints", "profile"}
+_SHAPE_PROSE = {"description", "note"}
+
+
+def _ids(value: object) -> list[str]:
+    return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+
+def check_agents_document(top: Mapping[str, Any]) -> None:
+    """Refuse a raw agents document in which a non-security shape names the cyber tier, directly or through an agent
+    (by model, endpoint, or an id that names it), a reviewer, or a pace-list `then` target. Runs before the schema
+    check so a hidden value is refused by class name, not echoed in a schema error. Prose is not inspected."""
+    agents = top.get("agents")
+    shapes = top.get("shapes")
+    if not isinstance(shapes, Mapping):
+        return
+    bearing: set[str] = set()
+    if isinstance(agents, Mapping):
+        for agent_id, raw in agents.items():
+            functional = {k: v for k, v in raw.items() if k not in _AGENT_PROSE} if isinstance(raw, Mapping) else raw
+            if names_cyber_tier([agent_id, functional]):
+                bearing.add(str(agent_id))
+    chains: dict[str, set[str]] = {}
+    for name, raw in shapes.items():
+        if not isinstance(raw, Mapping):
+            continue
+        refs = set(_ids(raw.get("prefer")) + _ids(raw.get("fallback")) + _ids(raw.get("reviewer")))
+        chains[str(name)] = refs
+        if may_use_cyber_tier(name):
+            continue
+        functional = {k: v for k, v in raw.items() if k not in _SHAPE_PROSE}
+        if names_cyber_tier([name, functional]):
+            raise refuse(name, "agents.yaml shape")
+        if refs & bearing:
+            raise refuse(name, "agents.yaml shape reaches an agent on the cyber tier")
+    thresholds = top.get("thresholds")
+    for raw in thresholds if isinstance(thresholds, list) else []:
+        if not isinstance(raw, Mapping) or str(raw.get("then")) not in bearing:
+            continue
+        for name, refs in chains.items():
+            if not may_use_cyber_tier(name) and str(raw.get("agent")) in refs:
+                raise refuse(name, "a pace list falls through to an agent on the cyber tier")
+
+
+# -- the routing resolver ---------------------------------------------------------------------------------------------
+
+
+def agent_on_cyber_tier(agent: Any) -> bool:
+    """True when an agent (or an endpoint of it) is configured with the cyber-tier model, tier or flag."""
+    return names_cyber_tier(
+        [
+            agent.id,
+            agent.model,
+            agent.limits,
+            [(e.id, e.models, e.on_demand_models, e.protected_models) for e in agent.endpoints],
+        ]
+    )
+
+
+def check_agent_for_shape(shape_name: str, agent: Any) -> None:
+    if not may_use_cyber_tier(shape_name) and agent_on_cyber_tier(agent):
+        raise refuse(shape_name, "routing")
+
+
+def check_shape_request(doc: Any, shape: Any, model: str = "") -> None:
+    """The resolver's entry check: a model override or a reviewer on the cyber tier for a non-security shape."""
+    if may_use_cyber_tier(shape.name):
+        return
+    if names_cyber_tier([shape.name, model, shape.local_model]):
+        raise refuse(shape.name, "routing")
+    for agent_id in shape.reviewer:
+        check_agent_for_shape(shape.name, doc.agent(agent_id))

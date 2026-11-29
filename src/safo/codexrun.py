@@ -108,6 +108,7 @@ from typing import NoReturn
 
 from safo import gitconfig, output
 from safo.bounded import loads
+from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -173,8 +174,21 @@ SPECS: Mapping[str, ClassSpec] = {
     "review": ClassSpec(GENERAL_MODEL, "read-only", "", "worktree", False),
     "copy": ClassSpec(GENERAL_MODEL, "read-only", "", "empty", False),
     "security": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    # Reports about security work are security work (#721): same tier, same sandbox, same empty folder.
+    "security-report": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    "security-handoff": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    "security-remediation": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
 }
 NEEDS_WORKTREE = ("implementer", "review")
+
+
+def _check_table() -> None:  # a class in SPECS that disagrees with the one list of security classes cannot be imported
+    for name, spec in SPECS.items():
+        if bool(spec.tier) != may_use_cyber_tier(name) or names_cyber_tier(spec.model) != may_use_cyber_tier(name):
+            raise RuntimeError(f"codexrun.SPECS[{name!r}] disagrees with safo.cyber_tier.CYBER_CLASSES")
+
+
+_check_table()
 
 
 def account_home() -> str:
@@ -788,7 +802,27 @@ def child_env(home: str, codex: str, node: str | None, codex_home: str, scratch:
     return env
 
 
+def check_tier(cls: str, argv: Sequence[str]) -> None:
+    """#721: the cyber model and flag are on the command line exactly when the class is security work (or a report
+    about it): never added for another class, never silently dropped from a security class."""
+    flag = "--cyber-access-program"
+    model = argv[argv.index("-m") + 1] if "-m" in argv else ""
+    settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
+    if may_use_cyber_tier(cls):
+        ok = (
+            model == DAYBREAK_MODEL
+            and argv.count(flag) == 1
+            and argv[argv.index(flag) + 1 : argv.index(flag) + 2] == [DAYBREAK_TIER]
+        )
+        if not ok:
+            raise CodexRunError(f"class {cls!r} is security work and must carry the cyber tier; nothing was run")
+    elif flag in argv or names_cyber_tier([model, settings]):
+        raise CodexRunError(f"class {cls!r} is not security work and may not use the cyber tier; nothing was run")
+
+
 def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
+    if cls not in SPECS:
+        raise CodexRunError(f"class {cls!r} is not a Codex class; nothing was run")
     spec = SPECS[cls]
     argv = [
         codex,
@@ -810,6 +844,7 @@ def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
     if spec.network_off:
         argv += ["-c", "sandbox_workspace_write.network_access=false"]
     argv += ["-C", root, "-o", out, "-"]
+    check_tier(cls, argv)
     return argv
 
 
@@ -1117,6 +1152,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     spec = SPECS[cls]
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
+    refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
     del caller_env  # nothing is inherited from the caller: not PATH, not CODEX_HOME
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
