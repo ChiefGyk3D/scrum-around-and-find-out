@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
+  lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
+  fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
+  closed: the output is withheld, nothing is filed (exit 1), and the event is logged. New `untrusted-events.jsonl`
+  records block, canary-hit and validator-reject events as path id, reason code and counts only, never prompt or
+  output text. Not yet covered: the other model paths in `docs/untrusted-model-paths.md` (S4 to S6 stay OPEN).
+  Docs: `docs/untrusted-data-canaries.md`. Tests: `tests/test_canary.py`, `tests/test_localdraft.py`.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
