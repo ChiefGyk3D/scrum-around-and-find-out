@@ -103,3 +103,35 @@ def test_a_quoted_redirect_character_is_not_a_redirection(text: str) -> None:
 def test_unquoted_operators_still_split_and_refuse() -> None:
     assert draftscan._clauses("echo > file") is None
     assert draftscan._clauses("echo a | rm x") == [[["echo", "a"], ["rm", "x"]]] * 2
+
+
+# Daybreak finding on the quote masking: the quote state must not depend on the apostrophe strip, and the mask
+# stand-ins must not collide with input characters.
+def _words(text: str) -> list[list[list[str]]]:
+    readings = draftscan._clauses(text)
+    assert readings is not None, text
+    return readings
+
+
+@pytest.mark.parametrize(
+    "text", ["rm 'a'a | a'a'", "rm x 'a'a | a'a' y", "echo it's ok | sh", "echo don't 'a'a | a'a'"]
+)
+def test_an_apostrophe_strip_cannot_turn_a_real_pipe_into_quoted_text(text: str) -> None:
+    # at least one reading must see the real pipe as a clause break (a word list with no joined `aa | aa` word only)
+    readings = _words(text)
+    assert any(all(" | " not in w for clause in r for w in clause) for r in readings), readings
+
+
+def test_a_closed_quote_decision_that_survives_the_strip_keeps_one_reading_pair() -> None:
+    assert len(_words('rm "|"')) == 2  # no differential: the usual two readings
+
+
+@pytest.mark.parametrize("text", ["ok|rm x", "rm x ", "echo ", "rm '|' "])
+def test_private_use_mask_characters_in_the_input_are_refused_as_unreadable(text: str) -> None:
+    assert draftscan._clauses(text) is None
+    assert draftscan.count_commands(text) >= 1
+
+
+@pytest.mark.parametrize("text", ['rm "a|b', "rm 'a|b", "rm \"a'|'b\" | x", "rm 'a\"|\"b' | x", 'echo "it\'s" | rm x'])
+def test_nested_and_unbalanced_quotes_still_see_a_real_pipe(text: str) -> None:
+    assert draftscan.count_commands(text) >= 1, text

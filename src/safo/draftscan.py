@@ -561,6 +561,7 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
     return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
 
 
+_MASK_RANGE = re.compile(r"[\ue000-\ue07f]")  # the stand-ins below; a line holding any of them is refused unread
 _MASK_BASE = 0xE000  # private-use code points stand in for an operator character that sat inside quotes
 
 
@@ -596,8 +597,8 @@ def _unmask(tok: str) -> str:
     return "".join(chr(ord(c) - _MASK_BASE) if _MASK_BASE <= ord(c) < _MASK_BASE + 0x80 else c for c in tok)
 
 
-def _lex_clauses(text: str, escape: str) -> list[list[str]] | None:
-    masked = _mask_quoted_operators(text, escape)
+def _lex_clauses(text: str, escape: str, mask: bool = True) -> list[list[str]] | None:
+    masked = _mask_quoted_operators(text, escape) if mask else None
     attempts = [masked] if masked is not None else []
     attempts.append(text.replace("'", "").replace('"', ""))  # an unclosed quote runs nothing: read it without
     for attempt in attempts:
@@ -630,6 +631,8 @@ def _clauses(line: str) -> list[list[list[str]]] | None:
     tag-shaped `<foo>bar` included) or a substitution, which are refused whatever the words are."""
     if _SUBST.search(line):
         return None
+    if _MASK_RANGE.search(line):
+        return None  # the mask stand-ins live in this range: a line that holds one cannot be read safely
     text = _APOSTROPHE.sub("", line)
     readings = []
     for escape, source in (("\\", text), ("", text.replace("\\ ", "-"))):  # an escaped space is part of a word
@@ -637,6 +640,16 @@ def _clauses(line: str) -> list[list[list[str]]] | None:
         if clauses is None:
             return None
         readings.append(clauses)
+        # the quote state is also read on the line as written; where the apostrophe strip changed it, lex once more
+        # with no masking, so a real operator that the stripped text hid inside quotes still ends its clause
+        written = line if escape else line.replace("\\ ", "-")
+        if _APOSTROPHE.sub("", _mask_quoted_operators(written, escape) or "\0") != (
+            _mask_quoted_operators(source, escape) or "\0"
+        ):
+            plain = _lex_clauses(source, escape, mask=False)
+            if plain is None:
+                return None
+            readings.append(plain)
     return readings
 
 
