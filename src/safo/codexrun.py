@@ -106,7 +106,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import gitconfig, output
+from safo import agentpolicy, gitconfig, output
 from safo.bounded import loads
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
@@ -789,7 +789,10 @@ def child_env(home: str, codex: str, node: str | None, codex_home: str, scratch:
 
 
 def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
+    allowed = agentpolicy.codex_sandbox(cls)  # refuses an unknown class (#666)
     spec = SPECS[cls]
+    if spec.sandbox != allowed or spec.network_off is not (allowed == "workspace-write"):
+        raise agentpolicy.PolicyError(f"class {cls} is wider than its policy row; nothing was run")
     argv = [
         codex,
         "exec",

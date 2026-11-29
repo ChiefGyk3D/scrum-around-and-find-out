@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Policy (#666, epic #657): provider-neutral agent sandbox policy table in `src/safo/agentpolicy.py` and
+  `docs/agent-sandbox-policy.md` (reader, reviewer, implementer, lead: read-only except the implementer, no sandbox
+  network, no secrets, lead performs every external write). `safo-codex-run` now refuses an unknown class or any class
+  wider than its role's row; network for implementers and agent-posted comments were not chosen by the owner.
+  Tests: `tests/test_agentpolicy.py`.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
