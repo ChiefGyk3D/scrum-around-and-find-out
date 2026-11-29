@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from safo import bounded
+from safo import bounded, output
 from safo.errors import ConfigError, SafoError
 
 SCHEMA_VERSION = 1
@@ -581,7 +581,7 @@ def _record(record: Callable[[dict[str, str]], None] | None, entry: dict[str, st
     if record is not None:
         record(entry)
         return
-    sys.stderr.write("safo precheck: " + " ".join(f"{k}={v}" for k, v in sorted(entry.items())) + "\n")
+    output.write(sys.stderr, "safo precheck: " + " ".join(f"{k}={v}" for k, v in sorted(entry.items())))
 
 
 # ---------------------------------------------------------------------------------------------- envelope
