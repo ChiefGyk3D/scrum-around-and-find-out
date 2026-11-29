@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Docs (#699, epic #629): add `docs/design/resilience-architecture-options.md`, the state of each resilience lane, the
+  gaps left after the open pull requests, three architecture options (shared pipeline, per-path guards with a
+  conformance test, gateway) with a recommendation, and the SHIT port shape. Design only; the owner picks.
 - Policy (#666, epic #657): provider-neutral agent sandbox policy table in `src/safo/agentpolicy.py` and
   `docs/agent-sandbox-policy.md` (reader, reviewer, implementer, lead: read-only except the implementer, no sandbox
   network except the implementer allowlist, no secrets, lead performs every external write). `safo-codex-run` now refuses an unknown class or any class
