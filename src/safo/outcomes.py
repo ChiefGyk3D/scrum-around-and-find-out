@@ -9,6 +9,10 @@ without them stays valid and is written without those keys. Four more optional k
 maintainer spent, self-reported at acceptance, 0 to 10080) and `defects_after_approval` (a count). All are whole
 numbers or a fixed word, never free text. Appended one line at a time.
 
+Five individually optional fields capture an owner-gated Opus or Fable use: `gated_project`, `gated_reason`,
+`first_pass_ci`, `review_findings_count`, and `rework_rounds`. Project and CI are bounded tokens, reason is bounded
+one-line text, and the two measures are bounded whole numbers.
+
 The `outcome` rule is strict. A record with no `outcome` key at all is a legacy record (the log used to hold only
 finished tasks) and is accepted by definition: it reads back unchanged and is never rewritten. A record that has the
 key must carry `accepted` or `abandoned`: `"outcome": null`, a number, an unknown word or any other type is invalid and
@@ -75,6 +79,11 @@ OPTIONAL_KEYS = (
     "attempts",
     "intervention_minutes",
     "defects_after_approval",
+    "gated_project",
+    "gated_reason",
+    "first_pass_ci",
+    "review_findings_count",
+    "rework_rounds",
 )
 MAX_LOG_BYTES = 4 * 1024 * 1024
 
@@ -96,6 +105,11 @@ class Outcome:
     attempts: int | None = None
     intervention_minutes: int | None = None
     defects_after_approval: int | None = None
+    gated_project: str | None = None
+    gated_reason: str | None = None
+    first_pass_ci: str | None = None
+    review_findings_count: int | None = None
+    rework_rounds: int | None = None
 
     def to_json(self) -> str:
         data = {k: v for k, v in self.__dict__.items() if v is not None or k not in OPTIONAL_KEYS}  # unset: no key
@@ -195,6 +209,24 @@ def validate(raw: Any, where: str = "outcome") -> Outcome:
         for key in ("intervention_minutes", "defects_after_approval"):
             if raw.get(key) is not None:
                 raise ConfigError(f"{where}.{key}: not allowed on an abandoned task (it was never accepted)")
+    for key in ("gated_project", "first_pass_ci"):
+        value = raw.get(key)
+        if value is not None and not (isinstance(value, str) and IDENTIFIER.fullmatch(value)):
+            raise ConfigError(f"{where}.{key}: expected a token of letters, digits, . _ - (at most 64), or null")
+    gated_reason = raw.get("gated_reason")
+    if gated_reason is not None and (
+        not isinstance(gated_reason, str)
+        or not gated_reason
+        or NOTE_FORBIDDEN.search(gated_reason)
+        or len(gated_reason) > NOTE_LIMIT
+    ):
+        raise ConfigError(f"{where}.gated_reason: expected one line of text (1 to 500 characters), or null")
+    for key in ("review_findings_count", "rework_rounds"):
+        value = raw.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_ROUNDS
+        ):
+            raise ConfigError(f"{where}.{key}: expected an integer from 0 to {MAX_ROUNDS}, or null")
     note = raw.get("note", "")
     if not isinstance(note, str) or NOTE_FORBIDDEN.search(note) or len(note) > NOTE_LIMIT:
         raise ConfigError(f"{where}.note: expected one line of text (printable, at most 500 characters)")
@@ -214,6 +246,11 @@ def validate(raw: Any, where: str = "outcome") -> Outcome:
         raw.get("attempts"),
         raw.get("intervention_minutes"),
         raw.get("defects_after_approval"),
+        raw.get("gated_project"),
+        gated_reason,
+        raw.get("first_pass_ci"),
+        raw.get("review_findings_count"),
+        raw.get("rework_rounds"),
     )
 
 

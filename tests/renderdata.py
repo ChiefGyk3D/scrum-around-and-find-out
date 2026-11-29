@@ -26,12 +26,14 @@ PERSONA = (
 )
 TEMPLATE = "Work from this prompt alone.\n\n{{task}}\n\nFiles you may edit:\n\n{{files_in_scope}}\n"
 RENDER_PATHS = (
+    "caller/claude/claude-fable.md",
     "caller/claude/claude-haiku.md",
     "caller/claude/claude-sonnet.md",
     "caller/codex/codex-cyber.md",
     "caller/codex/codex.md",
     "caller/copilot/copilot.md",
     "caller/local/ollama.md",
+    "claude/claude-fable.md",
     "claude/claude-haiku.md",
     "claude/claude-sonnet.md",
     "codex/codex-cyber.prompt.md",

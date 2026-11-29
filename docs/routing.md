@@ -14,12 +14,12 @@ Find the shape of the task, then take the first agent that has headroom. The rev
 | `research` | Find out how something works or what exists; no code to merge. | Codex | Claude Sonnet | Claude Sonnet, Codex |
 | `public-source-research` | Find out what public sources say about an organization, a product, a CVE, a vendor change or a public document, each claim tied to its URL. Public material only, authorized and defensive, never about a private individual. Free tier only, and only for public material: its prompts may be used for training and read by people. A 429 or a spent local quota sends the work to the fallback and never to paid Gemini; paid use is disabled (docs/gemini.md). Every cited claim is checked at its source before it is used. | Gemini (free tier, public-source research) | Claude Sonnet | Claude Sonnet, Codex |
 | `plan-writing` | Turn a spec into a plan another agent can build from. | Codex, Claude Sonnet | Claude lead | Claude Sonnet, Codex |
-| `integration-code` | Code that touches several files of an existing codebase. | Claude Sonnet | Codex | Codex, Claude Sonnet |
+| `integration-code` | Code that touches several files of an existing codebase. Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28. | Claude Sonnet | Codex | Codex, Claude Sonnet |
 | `well-specified-code` | Code from a complete plan with the files, the change and the test all named. Haiku transcribes the plan's code exactly, its bugs included, so the review reads the plan's code as well. | Claude Haiku | Claude Sonnet | Claude Sonnet, Codex |
 | `small-mechanical-pr` | A small pull request with an exact change. | Claude Haiku | Claude Sonnet | Claude Sonnet |
 | `security-sensitive-design` | A design whose mistakes expose a secret or widen access. Opus only with the maintainer's OK and the reason stated. | Claude lead | none | Codex |
 | `threat-model` | A threat model for an AI-facing change: assets, actors, trust boundaries, ranked risks, a mitigation and a verification for each, and the Threat Dragon file. The draft is evidence for the maintainer to read, not a verdict. Opus only with the maintainer's OK and the reason stated. Codex reviews, so it never drafts. The file's shape is checked by git-your-ship-together's threat-model workflow; whether it is true of the system is a person's call. | Claude Sonnet | none | Codex |
-| `security-sensitive-code` | Code whose mistakes expose a secret, widen access or replay a mutation, including security code transcribed from a plan. Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review; space Codex's jobs, because its five-hour window is the binding limit. | Claude Sonnet | none | Codex, Claude Sonnet |
+| `security-sensitive-code` | Code whose mistakes expose a secret, widen access or replay a mutation, including security code transcribed from a plan. Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag. | Claude Sonnet | none | Codex, Claude Sonnet |
 | `ops-runbook` | A runbook or operational procedure someone will follow on a live system. | Claude Sonnet | none | Codex |
 | `adversarial-review` | Try to break a finished change and its claims. Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report. | Codex (cyber tier) | none | none |
 | `ci-log-summary` | Summarise a CI log or test output so a person or a Claude model reads ten lines, not ten thousand. | Local LLM (Ollama) | Claude Haiku | Claude Sonnet |
@@ -29,15 +29,13 @@ Find the shape of the task, then take the first agent that has headroom. The rev
 | `duplicate-issue-search` | Recommend an embedding-search route; local run does not execute embedding or similarity search. | Local LLM (Ollama) | Claude Haiku | Claude Sonnet |
 | `project-retrieval` | Find the passages in the project's docs and the issues that bear on a question, with their sources. RAG returns sources, not verdicts. Claude reads the passages and answers; the answer is checked against the source, never taken from the retrieval alone. | RAG (retrieval over project docs and issues) | Claude Haiku | Claude Sonnet |
 | `status-headline` | An optional fixed prose clause for a status update; code renders the groups and the entire count sentence. Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead. | Local LLM (Ollama) | none | The maintainer |
-| `prose-in-voice` | Non-technical, public-facing language that must sound human and in the maintainer's voice (greetings, jokes and roast copy, social posts, captions, scripts). The maintainer's judgment from his own use, not a benchmark. The voice skill is a Claude Code skill, so its text and rules must be supplied to ChatGPT (setup NOT YET DONE); Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape. | ChatGPT (general models) | Claude Sonnet | The maintainer |
+| `prose-in-voice` | Non-technical, public-facing language that must sound human and in the maintainer's voice (greetings, jokes and roast copy, social posts, captions, scripts). The maintainer's judgment from his own use, not a benchmark. The voice rules have been exported and used through Codex since 2026-11-08. Claude Sonnet with the skill is the fallback. A draft until the maintainer approves it. For public README or docs prose, technical-docs owns the technical correctness and only the voice pass is this shape. | ChatGPT (general models) | Claude Sonnet | The maintainer |
 | `prompt-language-for-local-llm` | The language and patterns that steer a local model (system-prompt wording, angle pools, formats, few-shot exemplars, banned phrases, fallback banks). Ollama runs the generation, ChatGPT authors the wording, Claude integrates it as data and measures the local output (repetition, adherence), and the maintainer approves public copy. | ChatGPT (general models) | Claude Sonnet | Claude Sonnet, The maintainer |
 | `technical-docs` | Technical documentation and reference pages. When the page is a runbook or procedure someone follows on a live system, ops-runbook wins; it has the same chain. For public README or docs prose, this shape owns the technical correctness with Claude, and only the voice pass is prose-in-voice language work. | Claude Sonnet | none | Codex |
 | `decision` | A trade-off, or anything that touches hardware. The lead frames the options and recommends; the maintainer decides. Opus only with the maintainer's OK and the reason stated. | The maintainer | none | none |
 
 ## When an agent is short of headroom
 
-- Codex above 80% of the 5-hour window: use Claude Sonnet instead.
-- Codex above 90% of the weekly window: use Claude Sonnet instead.
 - Copilot (pull request review) above 70% of the month's AI credits: use Claude Haiku instead.
 
 ## The agents
@@ -110,16 +108,30 @@ Strengths:
 
 Constraints:
 
-- Only with the maintainer's OK and the reason stated; never upgraded silently.
+- Only for a more complicated named project, with the maintainer's OK per use and the reason stated; never upgraded silently.
 
-### Codex
+### Claude Fable
 
-Research, plans, and adversarial review of risky changes; implementation only when its window allows.
+An owner-gated judgment model whose added value over Sonnet has not been measured.
+
+Needs the maintainer's OK before it is used.
 
 Limits:
 
-- five hour window: percent used, read from the session files
-- weekly window: percent used, read from the session files
+- plan: about twice Opus per token; Opus is about twice Sonnet per token, from the 2026-11-25 price report
+
+Constraints:
+
+- Only for a more complicated named project, with the maintainer's OK per use and the reason stated; never upgraded silently.
+- What Fable adds over Sonnet is not measured.
+
+### Codex
+
+Research, plans, specified implementation when weekly Claude pace is 0.9x or higher, and adversarial review of risky changes.
+
+Limits:
+
+- weekly window: Pro weekly percent used, read from the session files; there is no five-hour quota gate
 
 Strengths:
 
@@ -129,7 +141,8 @@ Strengths:
 
 Constraints:
 
-- Its binding constraint is the five-hour window, which reached 78% after one burst: space its jobs.
+- General models Astra (gpt-6.2-astra), Sol (gpt-6.2-sol) and Terra (gpt-6.1-terra) are not eligible for daybreak_blue and cannot do adversarial work.
+- The daybreak_blue-eligible general alternatives are gpt-reserve, gpt-6-luna, gpt-6-sol and gpt-5.6-sol/terra/luna; adversarial review stays on gpt-daybreak-blue-latest with the cyber flag.
 - Its sandbox cannot commit inside a git worktree or open sockets, so the lead runs the full suite and commits.
 - Cannot resume a thread across git worktrees: hand it a self-contained prompt that reads state from files.
 
@@ -172,7 +185,7 @@ Authors non-technical, public-facing language in the maintainer's voice, and the
 
 Limits:
 
-- plan: ChatGPT Plus; the allowance is read in the client
+- plan: ChatGPT Pro; the allowance is read in the client
 
 Strengths:
 
@@ -185,7 +198,7 @@ Constraints:
 - Everything it writes is a draft: the maintainer reviews anything public.
 - No repository access in this workflow: it works through briefs and pasted text, and Claude integrates its output into the project.
 - Not for technical documentation, runbooks, code or reviews: those stay with Claude.
-- The maintainer's voice skill is a Claude Code skill and ChatGPT cannot load it, so its text and rules must be supplied as a ChatGPT Project file or instructions. Setup status: NOT YET DONE.
+- The voice rules have been exported for use through Codex since 2026-11-08; the maintainer still reviews every public draft.
 
 ### Local LLM (Ollama)
 
@@ -313,3 +326,51 @@ them; a cyber-tier override in the environment is refused for any other class) a
 - The reviewer is a different agent or model from the author, and starts with no memory of the work.
 - Run agents in parallel only when their work is independent.
 - Read the limits before a batch, not during it.
+- Settled quota rule: ChatGPT is Pro, Codex quota is weekly only, and the lead applies weekly Claude pace (used percent divided by elapsed percent) by hand, never a five-hour reading or a raw weekly-percent cutoff; `safo route` does not read pace.
+- Settled implementation rule: specified implementer work goes to Codex first when weekly Claude pace is 0.9x or higher; otherwise Sonnet is first.
+- Settled adversarial rule: gpt-daybreak-blue-latest with the daybreak_blue cyber flag is first and there is no Sonnet fallback; ask the maintainer if it cannot run.
+- Settled voice rule: the voice rules have been exported for use through Codex since 2026-11-08; they are no longer waiting for setup.
+- Settled judgment-model rule: Opus and Fable each require the maintainer's OK per use; Fable is about twice Opus per token and Opus about twice Sonnet per token in the 2026-11-25 price report, while what either adds over Sonnet is not measured.
+
+## Routing table
+
+Screening evidence below is from five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
+
+| Task class | Recommended | Fallback | Pace rule (0.9x or higher) | Evidence |
+|---|---|---|---|---|
+| Public voice copy | Astra or Sonnet (both viable). Codex path: output verbatim, owner reviews. Sonnet path: voice skill, and the voice brief says "no hashtags unless the brief asks" | The other of the two. Sol never won; Luna won once but missed a length rule (46 words against 60 to 100) | Codex Astra first; no change otherwise | MEASURED at n = 5, owner picked the top pick per brief only (blind): Astra 2, Sonnet 2, Luna 1, Sol 0. No winner at this n |
+| Internal text (issue/PR bodies, triage, digests, status) | llm-local first: gemma4:12b for faithfulness-critical, qwen3.5:4b for classification and short summaries; code does grouping and counts [T01, X01-X03] | Claude Haiku, checked by Sonnet | No change (local is free); keep lead messages short [I07] | strong for local shapes (592 synthetic calls); thin for Haiku fallback |
+| Implementer code, well-specified | All candidates passed 5/5 (Sonnet, Astra, Sol): choose by cost and quota. Codex first at 0.9x or higher pace; Haiku or Sonnet otherwise | Claude Sonnet | Codex first for specified work; Haiku applier; no new Sonnet implementers [I07, M04] | MEASURED (screening), non-separating: tasks too easy. Cost per cell: Sonnet about $0.88 list; Astra about 185K to 220K tokens, Sol about 215K to 385K |
+| Implementer code, integration or ambiguous | Claude Sonnet [I10] | Codex (Astra or Sol) | Keep on Claude only if judgment-heavy; otherwise Codex [I08] | thin: the bake-off tasks were well-specified, so this row is not tested |
+| Code review (non-security) | Claude Sonnet reviewer, Codex second review [R03, I10] | Haiku for mechanical checks [SAFO personas.md] | Second reviews go to Codex at 0.9x or higher [R03] | thin (cost per run strong, finding quality per model none) |
+| Adversarial security review | gpt-daybreak-blue-latest with the cyber flag, bounded rounds [S01-S04]. Default by rule | None active; ask first. Reserve is flagged for a harder test (see recall result). Models that offer daybreak_blue: gpt-reserve, gpt-6-sol, gpt-6-luna, gpt-5.6-*; NOT gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra [F12] | No change: always Daybreak, pace or not [S01] | MEASURED (screening) but ceiling effect (synthetic repo is easy): 17 seeded defects, 8 decoys. All arms 17/17. Reserve 0 decoy hits, 9 unmatched (626K tokens); Daybreak Blue 3 decoy hits, 12 unmatched (2.37M tokens); plain Sonnet 11 decoy hits, 22 unmatched (about $2.87). Unmatched not adjudicated. The Sonnet arm had no cyber flag, so it is not a cyber-tier comparison |
+| Design and judgment (design, threat model, decisions) | Claude lead and Sonnet drafting; the owner decides [D06, D07] | Opus or Fable: NOT benchmarked, owner-gated per use, only for more complicated projects, with a named project and a reason | Stays on Claude; keep reports short | thin: Sonnet only (5 outputs); Opus and Fable cells not run (separate owner approval needed). Their value over Sonnet is NOT MEASURED |
+| Lead and coordination | Claude Sonnet lead, short messages, fresh session at natural pauses [L01, L05] | none | Shorten messages; waits go to background [L04] | strong for cost shape (L01-L03); none for quality of an alternative lead [G08] |
+| Cheap mechanical edits | All candidates passed 5/5 (Haiku, Luna, Reserve): choose by cost and quota. Codex first at 0.9x or higher pace (Luna or Reserve); Haiku or Sonnet otherwise | Claude Sonnet | Codex first; Haiku applier of Codex diffs [M04] | MEASURED (screening), non-separating: tasks too easy. Haiku about $0.20 per cell list; Luna about 113K to 143K tokens, Reserve about 100K to 156K |
+| Text-in/text-out local work | gemma4:12b (131072) default; qwen3.5:4b (8192, under about 6k tokens) for classification and short summaries [X01-X04] | Claude Haiku, checked by Sonnet | No change (zero cost); overflow may go to the runner's server [X07] | strong on synthetic prompts, medium confidence; calibration gate not found [X06, G09] |
+
+## Model coverage notes
+
+- Haiku: cheap edits, text fallback; price in F04.
+- Sonnet: default implementer, reviewer, lead; 98% of recent turns [F03]; viable for voice with the no-hashtag line.
+- Opus and Fable: not benchmarked, owner-gated per use, for more complicated projects only, with a named project and reason; list prices about 2x and 4x Sonnet per token [F04].
+- Astra: implementer and voice candidate, passed 5/5, won 2 voice briefs; no daybreak tier.
+- Sol: passed 5/5 implementer; never won voice; no daybreak tier here.
+- Terra: no result; no daybreak tier.
+- Luna: cheap tier 5/5; won 1 voice brief, missed a length rule once; daybreak-capable.
+- Reserve: cheap tier 5/5; most precise on recall; daybreak-capable; flagged for a harder test.
+- gpt-daybreak-blue-latest: security only, default for it [S01].
+- Local: gemma4:12b, qwen3.5:4b [X01]; qwen3:14b not adopted [X02].
+
+## Still thin after the bake-off
+
+1. Design and judgment: Opus and Fable cells not run; needs separate owner approval per use.
+2. Lead model quality: no data (G08).
+3. Recall: ceiling effect, so a harder seeded repo is needed; Reserve vs Daybreak precision is not settled, and unmatched findings are not adjudicated.
+4. Cheap and implementer: non-separating; harder tasks needed to rank.
+5. Voice: n = 5, top pick per brief only, no full rankings.
+6. Integration or ambiguous implementer work: not tested.
+
+## Record model outcomes
+
+Record the model for each finished task with `safo outcome add --model MODEL`. The field is optional, so legacy and unknown-model records remain valid; `safo usage --report` groups future evidence by agent and model. For an owner-gated Opus or Fable use, the optional gated-use flags record project, reason, first-pass CI result, review findings count, and rework rounds with the outcome. This real-use log replaces a synthetic Opus and Fable benchmark (owner decision 2026-11-28).

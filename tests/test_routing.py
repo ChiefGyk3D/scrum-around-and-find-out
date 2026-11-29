@@ -34,15 +34,12 @@ def test_with_headroom_the_preferred_agent_wins_and_the_reviewer_is_someone_else
     assert r.fallback_chain == ("codex", "claude-sonnet")
 
 
-def test_codex_above_80_percent_of_its_5_hour_window_goes_to_sonnet_and_says_why() -> None:
-    r = recommend(DOC, "research", {"five_hour": 83.0, "weekly": 10.0})
-    assert r.agent == "claude-sonnet" and r.card_label == "Claude"
-    assert "codex: the 5-hour window is at 83%, above 80%" in r.why
-    assert r.reviewer is None and "no other reviewer has headroom" in r.reviewer_why
+def test_codex_primary_and_weekly_quota_percentages_are_not_routing_gates() -> None:
+    r = recommend(DOC, "research", {"five_hour": 100.0, "weekly": 100.0})
+    assert r.agent == "codex" and r.card_label == "Codex"
 
 
-def test_the_weekly_threshold_and_the_copilot_month_threshold() -> None:
-    assert recommend(DOC, "research", {"weekly": 95.0}).agent == "claude-sonnet"
+def test_the_copilot_month_threshold() -> None:
     r = recommend(DOC_COPILOT, "small-mechanical-pr", {"monthly_percent": 75.0})
     assert r.agent == "claude-haiku" and r.reviewer == "claude-sonnet"
     assert recommend(DOC_COPILOT, "small-mechanical-pr", {"monthly_percent": 70.0}).agent == "copilot"
@@ -50,7 +47,7 @@ def test_the_weekly_threshold_and_the_copilot_month_threshold() -> None:
 
 def test_unknown_headroom_never_blocks_and_is_reported() -> None:
     r = recommend(DOC, "research", {"five_hour": None, "weekly": None})
-    assert r.agent == "codex" and r.unknown == ("five_hour", "weekly")
+    assert r.agent == "codex" and r.unknown == ()
 
 
 def test_nobody_has_headroom_is_said_plainly() -> None:

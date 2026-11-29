@@ -105,14 +105,16 @@ def test_the_shipped_copilot_is_review_only_so_its_harness_is_review_guidance() 
     assert copilot is not None and copilot.harness_mode == "review"
 
 
-def test_chatgpt_authors_public_language_and_the_voice_skill_setup_step_is_recorded_as_not_done() -> None:
+def test_chatgpt_authors_public_language_and_the_voice_export_is_recorded_as_done() -> None:
     a = shipped()
     chatgpt = a.agent("chatgpt")
     assert chatgpt.kind == "chatgpt"
     p = chatgpt.profile
     assert p is not None and p.brief is not None and p.brief.inline
     assert any("draft" in c.text.lower() for c in (*p.do, *p.dont))
-    assert any("NOT YET DONE" in c for c in chatgpt.constraints)
+    # 12cc1f5 settled the voice setup step: exported for use through Codex since 2026-11-08.
+    assert any("exported for use through Codex since 2026-11-08" in c for c in chatgpt.constraints)
+    assert not any("NOT YET DONE" in c for c in chatgpt.constraints)
     assert all(e.evidence.ref.startswith("chatgpt-") for e in (*p.do, *p.dont))
 
 
