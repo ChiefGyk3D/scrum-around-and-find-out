@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
+  executable link schemes, shell-shaped text without `--code-block`, option-shaped text, control and bidi characters,
+  and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.
+
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.

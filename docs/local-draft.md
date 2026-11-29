@@ -174,6 +174,14 @@ safo audit | safo-draft digest board-drift -
   nothing was sent; it is not truncated. Model output over 20000 characters is refused as `draft too long to check safely` (exit 2, nothing filed). A title over 300 characters is refused as `title too long` (exit 2, before any model call, nothing filed; the message never echoes the title), and `check_draft` and `check_text` refuse over-long inputs themselves. `--facts` is decoded as UTF-8 with replacement. A timeout of `llm-local`
   (900 s) exits 11, with the line saying the VPN and the server were NOT verified. A timeout of `gh` (120 s) exits 11 and says the filing
   state is unknown: check with `gh` before retrying.
+- **Unsafe model output.** Before any confirmation or GitHub call, drafts reject user or team `@mentions`, links and
+  images outside the code-owned host allowlist, `javascript:` and `data:` destinations, shell fences, command
+  substitutions and pipes to a shell, option-shaped leading text, control and bidirectional-override characters, and
+  over-length text. Refusals withhold the draft and report only an `unsafe-*` rule code and count. Shell-shaped text is
+  allowed only when the caller explicitly passes `--code-block`. Mention exceptions are available only through the
+  internal `check_draft(..., mention_allow=...)` API and default to none. GitHub bodies always use `--body-file -` and
+  stdin, never a body argument. A prompt is required, and either `--yes` or interactive confirmation remains mandatory
+  before a checked draft can be posted.
 - **Any other failure** exits non-zero, prints the exact failure, and states that the VPN and the local server were NOT
   verified. There is no fallback to a Claude model; the decision to use one is the owner's.
 
