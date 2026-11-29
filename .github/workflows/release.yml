@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   package:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-package-release.yml@534b437ccbdee84396ac9b6be6cdceeb3f57aaa5 # v1.40.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-package-release.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions:
       contents: write       # the GitHub release and its assets
       id-token: write       # build provenance
