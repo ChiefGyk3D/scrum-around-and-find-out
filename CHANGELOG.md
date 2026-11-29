@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
+  accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
+  The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
+  live API. Tests: `tests/test_cards.py`.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
