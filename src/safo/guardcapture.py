@@ -94,7 +94,9 @@ def _directory(path: Path, *, create: bool) -> int:
     except FileNotFoundError:
         if not create:
             raise
-        path.mkdir(mode=0o700, parents=True)
+        # Concurrent recorders race on the first create; a directory another
+        # thread just made is fine, and the checks below still apply to it.
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
         raise PermissionError("capture directory is not a real directory")
