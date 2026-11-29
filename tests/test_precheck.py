@@ -6,8 +6,12 @@ and prints a canned answer and exit code."""
 
 from __future__ import annotations
 
+import copy
+import inspect
 import json
 import os
+import pickle
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -15,7 +19,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -24,6 +28,7 @@ from safo.errors import ConfigError
 
 NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
 URL = "https://github.com/example/widget"
+DISPLAY = "github.com/example/widget"  # what the checker prints as its target
 COMMIT = "a" * 40
 TREE = "b" * 40
 HERE_FAKE = textwrap.dedent(
@@ -32,11 +37,6 @@ HERE_FAKE = textwrap.dedent(
     import json, os, sys, time
     here = os.path.dirname(os.path.abspath(__file__))
     canned = json.load(open(os.path.join(here, "canned.json")))
-    if sys.argv[1:] == ["--version"]:
-        if canned.get("version_code", 0):
-            sys.exit(canned["version_code"])
-        print("git-bouncer " + canned.get("version", "1.1.0"))
-        sys.exit(0)
     json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open(os.path.join(here, "calls.json"), "w"))
     time.sleep(canned.get("sleep", 0))
     if canned.get("endless"):
@@ -53,9 +53,13 @@ HERE_FAKE = textwrap.dedent(
 
 def doc(**over: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
+        "schema": 1,
+        "outcome": "pass",
         "verdict": "pass",
+        "reason_codes": [],
+        "scanner_version": "1.1.0",
         "counts": {"critical": 0, "high": 0, "medium": 0, "low": 1, "info": 0, "unknown": 0},
-        "target": URL,
+        "target": DISPLAY,
         "commit": COMMIT,
         "tree": TREE,
         "problems": [],
@@ -63,6 +67,12 @@ def doc(**over: Any) -> dict[str, Any]:
     }
     base.update(over)
     return base
+
+
+def warn_doc(**over: Any) -> dict[str, Any]:
+    counts = {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0, "unknown": 0}
+    findings = [{"id": "MED-THING", "severity": "medium"}]
+    return doc(**{"verdict": "warn", "outcome": "warn", "counts": counts, "findings": findings, **over})
 
 
 class Fake:
@@ -98,9 +108,15 @@ def cfg(fake: Fake, **over: Any) -> pc.PrecheckConfig:
     return pc.PrecheckConfig(**base)
 
 
-def run(fake: Fake, **kw: Any) -> pc.Envelope:
+def check(fake: Fake, **kw: Any) -> pc.Verified:
     config = kw.pop("config", None) or cfg(fake)
-    return pc.scan(config, kw.pop("url", URL), kw.pop("ref", "main"), kw.pop("operations", ("clone",)), now=NOW, **kw)
+    return pc.run_check(
+        config, kw.pop("url", URL), kw.pop("ref", "main"), kw.pop("operations", ("clone",)), now=NOW, **kw
+    )
+
+
+def run(fake: Fake, **kw: Any) -> pc.Envelope:
+    return check(fake, **kw).envelope
 
 
 def refused(reason: str, fake: Fake, **kw: Any) -> None:
@@ -131,20 +147,34 @@ def test_the_scanner_is_called_with_an_argument_list_and_a_scrubbed_environment(
     monkeypatch.setenv("GITHUB_TOKEN", "must-not-leak")
     monkeypatch.setenv("GIT_DIR", "/elsewhere")
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/example.sock")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1")
     run(fake)
     call = fake.calls()
     assert call["argv"] == ["scan", URL, "--ref", "main", "--json"]
-    assert set(call["env"]) <= {"PATH", "HOME", "LC_ALL", "DOCKER_HOST", "XDG_RUNTIME_DIR"}
-    assert call["env"]["DOCKER_HOST"] == "unix:///run/example.sock"
+    assert set(call["env"]) == {"PATH", "HOME", "LC_ALL"}
 
 
-def test_the_version_can_come_from_the_json(fake: Fake) -> None:
-    fake.say(doc(scanner_version="2.0.1"), 0, version_code=9)
-    assert run(fake).scanner_version == "2.0.1"
+def test_the_scanner_gets_an_empty_temporary_home_that_is_removed_afterwards(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(fake.folder))
+    run(fake)
+    home = fake.calls()["env"]["HOME"]
+    assert home != str(fake.folder) and "safo-precheck-" in home
+    assert not Path(home).exists()
+
+
+def test_only_the_named_variables_are_passed_through(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/example.sock")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1")
+    run(fake, config=cfg(fake, checker_env_passthrough=("DOCKER_HOST", "NOT_SET_ANYWHERE")))
+    env = fake.calls()["env"]
+    assert env["DOCKER_HOST"] == "unix:///run/example.sock"
+    assert "XDG_RUNTIME_DIR" not in env and "NOT_SET_ANYWHERE" not in env
 
 
 def test_a_warn_passes_only_with_a_bound_human_exception(fake: Fake) -> None:
-    warn = doc(verdict="warn", counts={**doc()["counts"], "medium": 1})
+    warn = warn_doc()
     fake.say(warn, 3)
     refused(pc.R_WARN, fake)
     good = pc.HumanException(COMMIT, ("clone", "read"), "EXC-1", NOW + timedelta(days=1))
@@ -160,7 +190,7 @@ def test_a_warn_passes_only_with_a_bound_human_exception(fake: Fake) -> None:
 
 
 def test_a_warn_envelope_ends_when_its_exception_ends(fake: Fake) -> None:
-    fake.say(doc(verdict="warn", counts={**doc()["counts"], "medium": 1}), 3)
+    fake.say(warn_doc(), 3)
     ends = NOW + timedelta(minutes=10)
     env = run(fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", ends))
     assert env.expires_at == "2026-11-29T12:10:00Z" and env.exception_expires_at == "2026-11-29T12:10:00Z"
@@ -174,7 +204,7 @@ def test_a_warn_envelope_ends_when_its_exception_ends(fake: Fake) -> None:
 
 
 def test_the_exception_expiry_is_inside_the_digest_and_must_outlast_the_envelope(fake: Fake) -> None:
-    fake.say(doc(verdict="warn", counts={**doc()["counts"], "medium": 1}), 3)
+    fake.say(warn_doc(), 3)
     env = run(fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", NOW + timedelta(minutes=10)))
     stretched = replace(env, exception_expires_at="2030-01-01T00:00:00Z")
     with pytest.raises(pc.PrecheckRefusal) as err:
@@ -294,13 +324,59 @@ def test_a_result_with_no_tree_key_at_all_is_refused(fake: Fake) -> None:
     document = doc()
     del document["tree"]
     fake.say(document, 0)
-    refused(pc.R_TREE, fake)
+    refused(pc.R_FIELDS, fake)
 
 
 @pytest.mark.parametrize("schema", [0, 2, "1", True, None])
 def test_an_unknown_schema_is_refused(fake: Fake, schema: Any) -> None:
     fake.say(doc(schema=schema), 0)
     refused(pc.R_SCHEMA, fake)
+
+
+def test_a_missing_schema_is_refused(fake: Fake) -> None:
+    document = doc()
+    del document["schema"]
+    fake.say(document, 0)
+    refused(pc.R_SCHEMA, fake)
+
+
+@pytest.mark.parametrize("extra", ["note", "stage", "error", "Verdict"])
+def test_an_unknown_top_level_field_is_refused(fake: Fake, extra: str) -> None:
+    fake.say(doc(**{extra: "x"}), 0)
+    refused(pc.R_FIELDS, fake)
+
+
+@pytest.mark.parametrize(
+    "missing", ["outcome", "reason_codes", "target", "scanner_version", "counts", "problems", "findings"]
+)
+def test_a_missing_known_field_is_refused(fake: Fake, missing: str) -> None:
+    document = doc()
+    del document[missing]
+    fake.say(document, 0)
+    refused(pc.R_FIELDS, fake)
+
+
+@pytest.mark.parametrize("outcome", ["warn", "fail", "error", "incomplete", "", None, 0])
+def test_an_outcome_that_contradicts_the_verdict_is_refused(fake: Fake, outcome: Any) -> None:
+    fake.say(doc(outcome=outcome), 0)
+    refused(pc.R_MISMATCH, fake)
+    fake.say(warn_doc(outcome="pass"), 3)
+    refused(pc.R_MISMATCH, fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", NOW + timedelta(days=1)))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [None, "", "github.com/example/other", "github.com/other/widget", URL, "evil.example.com/example/widget", 7, ["x"]],
+)
+def test_the_checker_target_must_equal_the_requested_source(fake: Fake, target: Any) -> None:
+    fake.say(doc(target=target), 0)
+    refused(pc.R_TARGET, fake)
+
+
+def test_reason_codes_on_a_pass_are_refused(fake: Fake) -> None:
+    for reasons in (["DEP-INSTALL-FAILED"], "x", None):
+        fake.say(doc(reason_codes=reasons), 0)
+        refused(pc.R_INCOMPLETE, fake)
 
 
 def test_a_verdict_that_disagrees_with_the_exit_code_is_refused(fake: Fake) -> None:
@@ -326,14 +402,56 @@ def test_bad_counts_are_refused(fake: Fake, counts: Any) -> None:
     refused(pc.R_COUNTS, fake)
 
 
+def with_finding(severity: str, fid: str = "X-1") -> dict[str, Any]:
+    """A document whose counts and findings agree and hold one finding of the given severity."""
+    counts = {k: 0 for k in pc.SEVERITIES}
+    counts["unknown" if severity not in pc.SEVERITIES else severity] += 1
+    return doc(counts=counts, findings=[{"id": fid, "severity": severity}])
+
+
+@pytest.mark.parametrize("severity", ["critical", "high", "unknown", "bogus", ""])
+def test_a_severe_or_unknown_finding_is_refused_even_under_a_pass_verdict(fake: Fake, severity: str) -> None:
+    fake.say(with_finding(severity), 0)
+    refused(pc.R_FAILED, fake)
+
+
+def test_a_finding_without_a_severity_is_refused(fake: Fake) -> None:
+    fake.say(doc(findings=[{"id": "X-1", "severity": None}]), 0)
+    refused(pc.R_FINDINGS, fake)
+
+
 @pytest.mark.parametrize("key", ["critical", "high", "unknown"])
-def test_a_severe_or_unknown_count_is_refused_even_under_a_pass_verdict(fake: Fake, key: str) -> None:
-    fake.say(doc(counts={**doc()["counts"], key: 1}), 0)
+def test_a_severe_count_is_refused_even_under_a_pass_verdict(fake: Fake, key: str) -> None:
+    fake.say(with_finding(key), 0)
     refused(pc.R_FAILED, fake)
 
 
 def test_a_pass_that_counts_a_medium_is_refused(fake: Fake) -> None:
-    fake.say(doc(counts={**doc()["counts"], "medium": 1}), 0)
+    fake.say(with_finding("medium"), 0)
+    refused(pc.R_COUNTS, fake)
+
+
+def test_a_warn_without_a_medium_finding_is_refused(fake: Fake) -> None:
+    fake.say(warn_doc(counts=doc()["counts"], findings=doc()["findings"]), 3)
+    refused(pc.R_COUNTS, fake, exception=pc.HumanException(COMMIT, ("clone",), "EXC-1", NOW + timedelta(days=1)))
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        [],  # counts say one low finding
+        [{"id": "A-1", "severity": "critical"}],  # counts say one low finding
+        [{"id": "A-1", "severity": "low"}, {"id": "A-2", "severity": "low"}],
+        [{"id": "A-1", "severity": "high"}],
+    ],
+)
+def test_findings_that_disagree_with_the_counts_are_refused(fake: Fake, findings: Any) -> None:
+    fake.say(doc(findings=findings), 0)
+    refused(pc.R_COUNTS, fake)
+
+
+def test_a_critical_finding_hidden_under_a_low_count_is_refused(fake: Fake) -> None:
+    fake.say(doc(findings=[{"id": "EVIL-1", "severity": "critical"}]), 0)
     refused(pc.R_COUNTS, fake)
 
 
@@ -361,10 +479,9 @@ def test_malformed_finding_ids_are_refused(fake: Fake, findings: Any) -> None:
     refused(pc.R_FINDINGS, fake)
 
 
-def test_a_missing_scanner_version_is_refused(fake: Fake) -> None:
-    fake.say(doc(), 0, version_code=3)
-    refused(pc.R_VERSION, fake)
-    fake.say(doc(), 0, version="not a version; rm -rf")
+@pytest.mark.parametrize("version", [None, "", "not a version; rm -rf", 3, "1.1"])
+def test_a_missing_or_bad_scanner_version_is_refused(fake: Fake, version: Any) -> None:
+    fake.say(doc(scanner_version=version), 0)
     refused(pc.R_VERSION, fake)
 
 
@@ -483,13 +600,6 @@ def test_an_envelope_is_bound_to_the_policy_version_and_the_operations(fake: Fak
     assert err.value.reason == pc.R_OPS
 
 
-def test_a_signature_field_is_refused_until_there_is_a_real_check_for_it(fake: Fake) -> None:
-    env = replace(run(fake), signature="deadbeef").sealed()
-    with pytest.raises(pc.PrecheckRefusal) as err:
-        pc.verify(env, cfg(fake), ("clone",), now=NOW)
-    assert err.value.reason == pc.R_SIGNATURE
-
-
 def test_an_unknown_envelope_schema_or_shape_is_refused(fake: Fake) -> None:
     body = json.loads(run(fake).to_json())
     for edit, reason in (({"schema": 2}, pc.R_SCHEMA), ({"extra": 1}, pc.R_ENVELOPE), ({"commit": 5}, pc.R_ENVELOPE)):
@@ -515,7 +625,7 @@ def test_it_is_off_by_default_and_says_so_loudly_without_running_anything(fake: 
     assert pc.PrecheckConfig().enabled is False
     seen: list[dict[str, str]] = []
     result = pc.run_precheck(cfg(fake, enabled=False), URL, "main", record=seen.append)
-    assert (result.status, result.envelope) == ("skipped-by-config", None)
+    assert (result.status, result.verified) == ("skipped-by-config", None)
     assert "NOT checked" in result.reason
     assert seen == [{"check": "skipped", "reason": "disabled-by-config", "status": "skipped-by-config"}]
     assert not fake.was_run()
@@ -530,7 +640,7 @@ def test_when_off_the_skip_is_still_written_to_stderr_by_default(capsys: pytest.
 def test_when_on_it_scans_and_records_the_verdict(fake: Fake) -> None:
     seen: list[dict[str, str]] = []
     result = pc.run_precheck(cfg(fake), URL, "main", now=NOW, record=seen.append)
-    assert result.status == "cleared" and result.envelope is not None
+    assert result.status == "cleared" and result.verified is not None
     assert seen == [{"check": "cleared", "verdict": "pass", "commit": COMMIT}]
 
 
@@ -557,7 +667,8 @@ def test_settings_are_validated_and_configurable() -> None:
         {"allowed_hosts": ["GitHub.com"]},
         {"allowed_operations": ["deploy"]},
         {"bouncer_command": []},
-        {"env_passthrough": ["lower"]},
+        {"checker_env_passthrough": ["lower"]},
+        {"git_path": "git"},
         {"policy_version": "has space"},
     ]
     for bad in bad_settings:
@@ -633,33 +744,35 @@ def origin(tmp_path: Path) -> Origin:
     return Origin(base)
 
 
-def envelope_for(commit: str, tree: str, **over: Any) -> pc.Envelope:
-    base = pc.Envelope(
-        source_url=URL,
-        requested_ref="main",
-        commit=commit,
-        tree=tree,
-        verdict="pass",
-        counts={k: 0 for k in pc.SEVERITIES},
-        scanner_version="1.1.0",
-        policy_version="1",
-        allowed_operations=("clone", "read"),
-        created_at="2026-11-29T12:00:00Z",
-        expires_at="2026-11-29T13:00:00Z",
-        finding_ids=(),
-    )
-    return replace(base, **over).sealed()
+GIT = shutil.which("git") or "/usr/bin/git"
 
 
-def get(env: pc.Envelope, dest: Path, origin: Origin, **over: Any) -> pc.Checkout:
-    kw: dict[str, Any] = {"allow_file_transport": True, "source_override": origin.url, "now": NOW}
-    kw.update(over)
-    return pc.acquire(env, pc.PrecheckConfig(enabled=True), dest, ("clone",), **kw)
+@pytest.fixture
+def seam(origin: Origin, monkeypatch: pytest.MonkeyPatch) -> Origin:
+    """Point the fetch at the local bare repository over file://, the only way a test reaches it."""
+    monkeypatch.setattr(pc, "_remote_url", lambda envelope: origin.url)
+    monkeypatch.setattr(pc, "_PROTOCOLS", "https:file")
+    return origin
 
 
-def test_the_attested_commit_is_fetched_verified_and_the_remote_is_gone(origin: Origin, tmp_path: Path) -> None:
-    dest = tmp_path / "checkout"
-    done = get(envelope_for(origin.first, origin.tree(origin.first)), dest, origin)
+def acq_cfg(fake: Fake, **over: Any) -> pc.PrecheckConfig:
+    return cfg(fake, **{"git_path": GIT, **over})
+
+
+def verified_for(fake: Fake, origin: Origin, commit: str | None = None, tree: str | None = None) -> pc.Verified:
+    fake.say(doc(commit=commit or origin.first, tree=tree or origin.tree(origin.first)), 0)
+    return check(fake)
+
+
+def get(fake: Fake, authority: Any, dest: Path, config: pc.PrecheckConfig | None = None, **kw: Any) -> pc.Checkout:
+    return pc.acquire(authority, config or acq_cfg(fake), dest, ("clone",), now=kw.pop("now", NOW), **kw)
+
+
+def test_the_attested_commit_is_fetched_verified_and_the_remote_is_gone(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    origin, dest = seam, tmp_path / "checkout"
+    done = get(fake, verified_for(fake, origin), dest)
     assert done.path == dest and (dest / "README").read_text() == "one\n"
     assert sh("rev-parse", "HEAD", cwd=dest) == origin.first
     assert sh("rev-parse", "HEAD^{tree}", cwd=dest) == origin.tree(origin.first)
@@ -670,110 +783,299 @@ def test_the_attested_commit_is_fetched_verified_and_the_remote_is_gone(origin: 
     assert (dest.stat().st_mode & 0o777) == 0o700
 
 
-def test_a_branch_that_moved_after_the_scan_does_not_change_what_is_cloned(origin: Origin, tmp_path: Path) -> None:
-    attested = envelope_for(origin.first, origin.tree(origin.first))
-    moved = origin.advance()
-    assert moved != origin.first
+def test_a_branch_that_moved_after_the_scan_does_not_change_what_is_cloned(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    origin = seam
+    attested = verified_for(fake, origin)
+    assert origin.advance() != origin.first
     dest = tmp_path / "checkout"
-    get(attested, dest, origin)
+    get(fake, attested, dest)
     assert sh("rev-parse", "HEAD", cwd=dest) == origin.first
     assert (dest / "README").read_text() == "one\n"
 
 
-def test_a_commit_the_remote_does_not_have_is_refused_and_nothing_is_left(origin: Origin, tmp_path: Path) -> None:
+def test_a_commit_the_remote_does_not_have_is_refused_and_nothing_is_left(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
     dest = tmp_path / "checkout"
     with pytest.raises(pc.PrecheckRefusal) as err:
-        get(envelope_for("e" * 40, origin.tree(origin.first)), dest, origin)
+        get(fake, verified_for(fake, seam, commit="e" * 40), dest)
     assert err.value.reason == pc.R_ACQUIRE
     assert not dest.exists()
 
 
 def test_a_wrong_tree_is_refused_before_any_file_is_checked_out(
-    origin: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake: Fake, seam: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dest = tmp_path / "checkout"
     seen: list[str] = []
-    real = subprocess.run
+    real = pc._run_bounded
 
-    def spy(argv: list[str], **kw: Any) -> Any:
+    def spy(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int, bytes]:
         seen.append(" ".join(argv))
-        return real(argv, **kw)
+        return real(argv, env, timeout)
 
-    monkeypatch.setattr(subprocess, "run", spy)
+    attested = verified_for(fake, seam, tree="f" * 40)
+    monkeypatch.setattr(pc, "_run_bounded", spy)
     with pytest.raises(pc.PrecheckRefusal) as err:
-        get(envelope_for(origin.first, "f" * 40), dest, origin)
+        get(fake, attested, dest)
     assert err.value.reason == pc.R_TREE_MISMATCH
     assert not dest.exists()
     assert any(" fetch " in call for call in seen)
     assert not any(" checkout " in call for call in seen)
 
 
-def test_a_tree_id_given_as_the_commit_is_refused(origin: Origin, tmp_path: Path) -> None:
+def test_a_tree_id_given_as_the_commit_is_refused(fake: Fake, seam: Origin, tmp_path: Path) -> None:
     dest = tmp_path / "checkout"
-    tree = origin.tree(origin.first)
+    tree = seam.tree(seam.first)
     with pytest.raises(pc.PrecheckRefusal):
-        get(envelope_for(tree, tree), dest, origin)
+        get(fake, verified_for(fake, seam, commit=tree, tree=tree), dest)
     assert not dest.exists()
 
 
-def test_an_expired_or_edited_envelope_is_refused_before_anything_is_created(origin: Origin, tmp_path: Path) -> None:
+def test_an_expired_check_is_refused_before_anything_is_created(fake: Fake, seam: Origin, tmp_path: Path) -> None:
     dest = tmp_path / "checkout"
-    env = envelope_for(origin.first, origin.tree(origin.first))
     with pytest.raises(pc.PrecheckRefusal) as err:
-        get(env, dest, origin, now=NOW + timedelta(hours=2))
+        get(fake, verified_for(fake, seam), dest, now=NOW + timedelta(hours=2))
     assert err.value.reason == pc.R_EXPIRED
-    with pytest.raises(pc.PrecheckRefusal) as err:
-        get(replace(env, tree="f" * 40), dest, origin)
-    assert err.value.reason == pc.R_DIGEST
     assert not dest.exists()
-
-
-def test_file_transport_needs_both_test_parameters(origin: Origin, tmp_path: Path) -> None:
-    env = envelope_for(origin.first, origin.tree(origin.first))
-    for kw in ({"allow_file_transport": False}, {"source_override": None}):
-        with pytest.raises(pc.PrecheckRefusal) as err:
-            get(env, tmp_path / "c", origin, **kw)
-        assert err.value.reason == pc.R_ACQUIRE
-    assert not (tmp_path / "c").exists()
 
 
 def test_the_https_only_protocol_list_blocks_a_file_url(
-    origin: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake: Fake, origin: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Both test parameters are given, but the environment is the one a production call gets: https only.
+    # The remote is a file:// url but the protocol list is the production one: https only.
+    monkeypatch.setattr(pc, "_remote_url", lambda envelope: origin.url)
     dest = tmp_path / "checkout"
-    env = envelope_for(origin.first, origin.tree(origin.first))
-    real = pc._git_env
-    monkeypatch.setattr(pc, "_git_env", lambda allow_file: real(False))
     with pytest.raises(pc.PrecheckRefusal):
-        pc.acquire(
-            env,
-            pc.PrecheckConfig(enabled=True),
-            dest,
-            ("clone",),
-            now=NOW,
-            allow_file_transport=True,
-            source_override=origin.url,
-        )
+        get(fake, verified_for(fake, origin), dest)
     assert not dest.exists()
 
 
+def test_the_public_api_has_no_file_transport_or_url_override() -> None:
+    params = set(inspect.signature(pc.acquire).parameters)
+    assert params == {"authority", "config", "dest", "operations", "now", "signature_verifier"}
+    assert pc._PROTOCOLS == "https"
+
+
 @pytest.mark.parametrize("name", ["exists", "relative", "no-parent"])
-def test_the_destination_must_be_a_fresh_absolute_path(origin: Origin, tmp_path: Path, name: str) -> None:
-    env = envelope_for(origin.first, origin.tree(origin.first))
+def test_the_destination_must_be_a_fresh_absolute_path(fake: Fake, seam: Origin, tmp_path: Path, name: str) -> None:
     dest = {"exists": tmp_path, "relative": Path("rel-dest"), "no-parent": tmp_path / "x" / "y"}[name]
     marker = tmp_path / "keep.txt"
     marker.write_text("mine")
     with pytest.raises(pc.PrecheckRefusal) as err:
-        get(env, dest, origin)
+        get(fake, verified_for(fake, seam), dest)
     assert err.value.reason == pc.R_ACQUIRE
     assert marker.read_text() == "mine"
 
 
 def test_a_requested_filter_and_a_submodule_in_the_fetched_repository_do_nothing(
-    origin: Origin, tmp_path: Path
+    fake: Fake, seam: Origin, tmp_path: Path
 ) -> None:
     dest = tmp_path / "checkout"
-    get(envelope_for(origin.first, origin.tree(origin.first)), dest, origin)
+    get(fake, verified_for(fake, seam), dest)
     assert not (dest / "x").exists()
     assert "filter" not in (dest / ".git" / "config").read_text().replace("filter.lfs", "")
+
+
+# ------------------------------------------------------------------------------------------ authority
+
+
+def test_verified_cannot_be_built_copied_or_pickled(fake: Fake) -> None:
+    verified = check(fake)
+    with pytest.raises(TypeError):
+        pc.Verified(object(), verified.envelope)
+    with pytest.raises(TypeError):
+        pc.Verified(cast(Any, None), verified.envelope)
+    for attempt in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError):
+            attempt(verified)
+
+
+def test_acquire_refuses_anything_that_is_not_a_verified_or_an_envelope(fake: Fake, tmp_path: Path) -> None:
+    envelope_dict = json.loads(run(fake).to_json())
+    for bad in (envelope_dict, run(fake).to_json(), None):
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            get(fake, bad, tmp_path / "c")
+        assert err.value.reason == pc.R_AUTH
+    assert not (tmp_path / "c").exists()
+
+
+class Accepts:
+    def __init__(self, ok: bool) -> None:
+        self.ok = ok
+        self.payloads: list[bytes] = []
+
+    def verify(self, payload: bytes, signature: str) -> bool:
+        self.payloads.append(payload)
+        return self.ok and signature == "sig-ok"
+
+
+def signed(fake: Fake, origin: Origin, signature: str | None = "sig-ok") -> pc.Envelope:
+    return replace(verified_for(fake, origin).envelope, signature=signature).sealed()
+
+
+def test_an_envelope_from_disk_is_refused_without_a_signature_verifier(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    on_disk = pc.envelope_from_json(signed(fake, seam).to_json())
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, on_disk, tmp_path / "c")
+    assert err.value.reason == pc.R_UNSIGNED
+    assert not (tmp_path / "c").exists()
+
+
+def test_a_forged_envelope_with_a_recomputed_digest_does_not_authorize_a_fetch(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    forged = replace(run(fake), commit=seam.first, tree=seam.tree(seam.first)).sealed()
+    assert forged.content_sha256 == forged.digest()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, forged, tmp_path / "c")
+    assert err.value.reason == pc.R_UNSIGNED
+
+
+def test_a_verifier_that_rejects_or_a_missing_signature_is_refused(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    for envelope, ok in (
+        (signed(fake, seam), False),
+        (signed(fake, seam, signature=None), True),
+        (signed(fake, seam, ""), True),
+    ):
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            get(fake, envelope, tmp_path / "c", signature_verifier=Accepts(ok))
+        assert err.value.reason == pc.R_BAD_SIGNATURE
+    assert not (tmp_path / "c").exists()
+
+
+def test_a_signature_the_verifier_accepts_is_enough_and_covers_the_body(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    verifier = Accepts(True)
+    envelope = signed(fake, seam)
+    done = get(fake, envelope, tmp_path / "c", signature_verifier=verifier)
+    assert done.commit == seam.first
+    assert verifier.payloads == [envelope.signing_payload()]
+    assert b"sig-ok" not in envelope.signing_payload() and seam.first.encode() in envelope.signing_payload()
+
+
+def test_an_accepted_signature_does_not_excuse_a_broken_digest_or_an_expired_envelope(
+    fake: Fake, seam: Origin, tmp_path: Path
+) -> None:
+    envelope = signed(fake, seam)
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, replace(envelope, tree="f" * 40), tmp_path / "c", signature_verifier=Accepts(True))
+    assert err.value.reason == pc.R_DIGEST
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, envelope, tmp_path / "c", signature_verifier=Accepts(True), now=NOW + timedelta(hours=2))
+    assert err.value.reason == pc.R_EXPIRED
+
+
+# ------------------------------------------------------------------------------------------ git binary and bounds
+
+
+def script(folder: Path, body: str, mode: int = 0o700) -> Path:
+    path = folder / "fakegit"
+    path.write_text(f"#!{sys.executable}\nimport os, sys, time, subprocess\n" + textwrap.dedent(body))
+    path.chmod(mode)
+    return path
+
+
+def test_the_git_binary_must_be_configured_absolute_regular_executable_and_not_world_writable(
+    fake: Fake, tmp_path: Path
+) -> None:
+    good = script(tmp_path, "sys.exit(0)\n")
+    assert pc.check_git(str(good)) == str(good)
+    world = script(tmp_path, "sys.exit(0)\n", 0o777)
+    plain = tmp_path / "plain"
+    plain.write_text("x")
+    plain.chmod(0o600)
+    for bad in ("", "git", "./fakegit", str(tmp_path / "missing"), str(tmp_path), str(world), str(plain)):
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            pc.check_git(bad)
+        assert err.value.reason == pc.R_GIT
+
+
+def test_acquire_checks_git_first_and_never_looks_on_path(
+    fake: Fake, seam: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verified = verified_for(fake, seam)
+    monkeypatch.setenv("PATH", str(Path(GIT).parent))
+    for config in (cfg(fake), cfg(fake, git_path="git")):
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            get(fake, verified, tmp_path / "c", config)
+        assert err.value.reason == pc.R_GIT
+    assert not (tmp_path / "c").exists()
+
+
+def test_git_runs_with_a_path_of_only_its_own_folder(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    folder = tmp_path / "g"
+    folder.mkdir()
+    log = folder / "env.json"
+    git = script(
+        folder,
+        f"json.dump(dict(os.environ), open({str(log)!r}, 'w'))\nsys.exit(1)\n".replace(
+            "json.dump", "__import__('json').dump"
+        ),
+    )
+    with pytest.raises(pc.PrecheckRefusal):
+        get(fake, verified_for(fake, seam), tmp_path / "c", acq_cfg(fake, git_path=str(git)))
+    env = json.loads(log.read_text())
+    assert env["PATH"] == str(folder) and "HOME" in env and env["HOME"] == "/nonexistent"
+    assert env["GIT_ALLOW_PROTOCOL"] == "https:file"  # the seam in this test; production is https
+
+
+def gone(pid: int) -> bool:
+    for _ in range(60):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_endless_git_output_is_cut_off_and_the_process_is_gone(
+    fake: Fake, seam: Origin, tmp_path: Path, stream: str
+) -> None:
+    folder = tmp_path / "g"
+    folder.mkdir()
+    pidfile = folder / "pid"
+    git = script(
+        folder,
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        f"while True:\n    sys.{stream}.write('x' * 65536)\n    sys.{stream}.flush()\n",
+    )
+    started = time.monotonic()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, verified_for(fake, seam), tmp_path / "c", acq_cfg(fake, git_path=str(git), git_timeout_seconds=60))
+    assert err.value.reason == pc.R_OVERSIZE
+    assert time.monotonic() - started < 30
+    assert gone(int(pidfile.read_text()))
+    assert not (tmp_path / "c").exists()
+
+
+def test_a_hung_git_is_killed_at_the_deadline(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    folder = tmp_path / "g"
+    folder.mkdir()
+    pidfile = folder / "pid"
+    git = script(folder, f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(300)\n")
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, verified_for(fake, seam), tmp_path / "c", acq_cfg(fake, git_path=str(git), git_timeout_seconds=1))
+    assert err.value.reason == pc.R_TIMEOUT
+    assert gone(int(pidfile.read_text()))
+
+
+def test_a_descendant_that_outlives_git_is_killed_with_its_group(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    folder = tmp_path / "g"
+    folder.mkdir()
+    pidfile = folder / "child"
+    git = script(
+        folder,
+        "child = subprocess.Popen(['/bin/sleep', '300'])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\nsys.exit(0)\n",
+    )
+    with pytest.raises(pc.PrecheckRefusal):
+        get(fake, verified_for(fake, seam), tmp_path / "c", acq_cfg(fake, git_path=str(git)))
+    assert gone(int(pidfile.read_text()))

@@ -1,40 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """A pre-clone check around `git-bouncer` (`bouncer`): scan first, clone only the attested commit (issue #736).
 
-What it does, in order:
+1. `run_check()` runs `bouncer scan <url> --ref <ref> --json` (an argument list, no shell, one deadline, capped output,
+   an environment of PATH, an empty temporary HOME and the names in `checker_env_passthrough`), validates the exact
+   answer (schema 1, the exact field set, verdict, outcome and exit code in agreement, the checker's own target equal to
+   the requested one, findings reconciled with the counts) and returns a `Verified`. `Verified` can only be made
+   here, in this process: it is the authority `acquire()` accepts.
+2. It REFUSES, with a typed `PrecheckRefusal` carrying a short reason code, on anything but a clean pass (see the docs
+   page for the list). A warning passes only with a `HumanException` bound to that commit and those operations.
+3. `acquire()` fetches ONLY the attested commit with the configured absolute git binary into a fresh directory, with
+   hooks, filters, LFS, submodules and every protocol except https off, checks that the commit and the tree equal the
+   envelope BEFORE any file is checked out and again after, and removes the remote.
+4. OFF by default and loud when off: `run_precheck()` then returns and records `skipped-by-config`.
 
-1. `scan()` runs `bouncer scan <url> --ref <ref> --json` (an argument list, no shell, a bounded time, a minimal
-   environment), reads the one JSON answer and builds an `Envelope` that records exactly what was scanned: canonical
-   source, requested ref, commit, tree, verdict, counts, scanner and policy version, the operations the verdict
-   covers, a creation and an expiry time, and the finding IDS (never finding text: that text comes from the scanned
-   repository and is hostile).
-2. It REFUSES, with a typed `PrecheckRefusal` carrying a short reason code, on anything but a clean pass: a failed,
-   incomplete or errored run (exit 1, 2 or any other code), a warning with no recorded human exception, a timeout,
-   output that is not JSON, a missing or malformed commit or tree, an unknown schema, an unknown severity, a URL that
-   is not https on an allowlisted host (IP literals and private names are never allowed), and an envelope that has
-   expired, was edited, or does not cover the operation asked for. A warning passes only with a `HumanException`
-   bound to that commit and those operations.
-3. `acquire()` fetches ONLY the attested commit into a fresh directory with hooks, filters, LFS, submodules and every
-   protocol except https switched off, checks that the commit and the tree equal the envelope BEFORE any file is
-   checked out and again after, and removes the remote. A branch that moved after the scan has no effect: the fetch is
-   by commit id.
-4. The whole thing is OFF by default and loud when off: `run_precheck()` then returns a recorded
-   `skipped-by-config` result and calls the `record` hook with it, so a skipped check is never silent.
-
-The envelope carries a sha256 CONTENT DIGEST. That detects accidental or careless edits. It is NOT a signature and
-proves nothing about who wrote the envelope: whoever can write the file can recompute the digest. The `signature`
-field is a reserved hook that must stay None in schema 1 (an envelope with a signature is refused so that nobody
-mistakes an unchecked value for a checked one). TODO(ChiefGyk3D/scrum-around-and-find-out#736): a detached signature,
-tracked as a follow-up issue; no cryptography is invented here.
+The `Envelope` is a record of what was checked (finding ids only, never finding text). Its sha256 `content_sha256` is an
+INTEGRITY check against accidents and NOT authentication: whoever can write the file can recompute it. So `acquire()`
+never trusts an envelope read from disk: it takes a `Verified` from this process, or an `Envelope` whose signature an
+injected `SignatureVerifier` accepts (interface only; the signing backends are #738). With no verifier a disk envelope
+is refused with `no-signature-verifier`.
 
 JSON from the scanner and from an envelope file is parsed with the repo's strict loader (`safo.bounded.loads`: size
-and depth caps, NaN refused, a repeated key at any depth refused with reason `duplicate-json-key`), so no other reader
-can see a different `verdict` or `commit` than this one.
-
-Known limit (upstream, bouncer 1.1.0): the `--json` output of `bouncer scan` carries the commit but NOT the tree, the
-scanner version or a schema field. The tree and the version are required here, so until upstream adds them (the
-scanner's own report already holds the tree) a stock 1.1.0 result is refused with reason `missing-tree`. The scanner
-version falls back to `bouncer --version`.
+and depth caps, NaN refused, a repeated key at any depth refused with reason `duplicate-json-key`).
 """
 
 from __future__ import annotations
@@ -48,14 +34,16 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from safo import bounded, output
@@ -93,12 +81,17 @@ R_EXCEPTION = "exception-not-bound"
 R_DIGEST = "digest-mismatch"
 R_EXPIRED = "expired"
 R_POLICY = "policy-version-mismatch"
-R_SIGNATURE = "signature-not-supported"
 R_ENVELOPE = "malformed-envelope"
 R_ACQUIRE = "acquire-failed"
 R_COMMIT_MISMATCH = "commit-mismatch"
 R_TREE_MISMATCH = "tree-mismatch"
 R_REMOTE_LEFT = "remote-not-removed"
+R_FIELDS = "unknown-or-missing-field"
+R_TARGET = "target-mismatch"
+R_UNSIGNED = "no-signature-verifier"
+R_BAD_SIGNATURE = "signature-rejected"
+R_AUTH = "unauthorized-input"
+R_GIT = "git-not-trusted"
 
 HEX_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 FINDING_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -126,14 +119,18 @@ class PrecheckConfig:
 
     enabled: bool = False
     bouncer_command: tuple[str, ...] = ("bouncer",)
+    # Absolute path of the git binary used to fetch. Required to acquire; never looked up on PATH.
+    git_path: str = ""
     scan_timeout_seconds: int = 900
     git_timeout_seconds: int = 300
     allowed_hosts: tuple[str, ...] = ("github.com",)
     allowed_operations: tuple[str, ...] = ("clone", "read")
     policy_version: str = "1"
     ttl_seconds: int = 3600
-    # Names copied from the caller's environment into the scanner's. PATH and HOME are always copied.
-    env_passthrough: tuple[str, ...] = ("DOCKER_HOST", "XDG_RUNTIME_DIR")
+    # Names (never values) copied from the caller's environment into the scanner's, which otherwise gets only PATH, an
+    # empty temporary HOME and LC_ALL. EACH NAME WIDENS THE TRUST BOUNDARY: a container socket variable lets the
+    # scanned repository's sandbox talk to that daemon. Default: none.
+    checker_env_passthrough: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> PrecheckConfig:
@@ -168,9 +165,11 @@ class PrecheckConfig:
             raise ConfigError(f"precheck.allowed_operations: each must be one of {', '.join(KNOWN_OPERATIONS)}")
         if not isinstance(self.policy_version, str) or not POLICY_VERSION.fullmatch(self.policy_version):
             raise ConfigError("precheck.policy_version must be a short plain string")
-        _check_str_tuple("env_passthrough", self.env_passthrough, minimum=0)
-        if any(not ENV_NAME.fullmatch(n) for n in self.env_passthrough):
-            raise ConfigError("precheck.env_passthrough holds a name that is not an upper-case variable name")
+        _check_str_tuple("checker_env_passthrough", self.checker_env_passthrough, minimum=0)
+        if any(not ENV_NAME.fullmatch(n) for n in self.checker_env_passthrough):
+            raise ConfigError("precheck.checker_env_passthrough holds a name that is not an upper-case variable name")
+        if not isinstance(self.git_path, str) or (self.git_path and not os.path.isabs(self.git_path)):
+            raise ConfigError("precheck.git_path must be an absolute path")
 
 
 def _tupled(value: Any) -> Any:
@@ -244,9 +243,15 @@ class Envelope:
         }
 
     def digest(self) -> str:
-        """sha256 over the canonical JSON of the body. Tamper EVIDENCE only; it is not a signature."""
+        """sha256 over the canonical JSON of the body: an integrity check against accidents, NOT authentication (anyone
+        who can write the file can recompute it)."""
         blob = json.dumps(self.body(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(blob.encode("ascii")).hexdigest()
+
+    def signing_payload(self) -> bytes:
+        """The bytes a signature covers: the canonical body without the signature field (backends come in #738)."""
+        body = {k: v for k, v in self.body().items() if k != "signature"}
+        return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
     def sealed(self) -> Envelope:
         return _replace(self, content_sha256=self.digest())
@@ -261,11 +266,39 @@ def _replace(env: Envelope, **changes: Any) -> Envelope:
     return Envelope(**values)
 
 
+class SignatureVerifier(Protocol):
+    """The interface a signature backend implements (#738). `payload` is `Envelope.signing_payload()`."""
+
+    def verify(self, payload: bytes, signature: str) -> bool: ...
+
+
+_MINT = object()
+
+
+class Verified:
+    """Proof that `run_check` ran the scanner in THIS process and it passed. It cannot be built from a dict or a file:
+    the constructor needs a private token, and copying or pickling it is refused."""
+
+    __slots__ = ("_envelope",)
+
+    def __init__(self, token: object, envelope: Envelope) -> None:
+        if token is not _MINT:
+            raise TypeError("Verified is created only by run_check")
+        self._envelope = envelope
+
+    @property
+    def envelope(self) -> Envelope:
+        return self._envelope
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        raise TypeError("Verified cannot be copied or pickled")
+
+
 @dataclass(frozen=True)
 class PrecheckResult:
     status: str  # "skipped-by-config" or "cleared"
     reason: str
-    envelope: Envelope | None
+    verified: Verified | None
 
 
 @dataclass(frozen=True)
@@ -342,11 +375,11 @@ def _check_operations(requested: Sequence[str], config: PrecheckConfig) -> tuple
 # ---------------------------------------------------------------------------------------------- scanner
 
 
-def scanner_env(config: PrecheckConfig, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The minimum environment: PATH, HOME and the configured names. No token, no proxy, no git variable."""
+def scanner_env(config: PrecheckConfig, home: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """PATH, an empty temporary HOME, LC_ALL and the configured names; nothing else (no token, proxy or socket)."""
     source = os.environ if environ is None else environ
-    names = ("PATH", "HOME", *config.env_passthrough)
-    env = {n: source[n] for n in names if n in source}
+    env = {n: source[n] for n in ("PATH", *config.checker_env_passthrough) if n in source}
+    env["HOME"] = home
     env["LC_ALL"] = "C"
     return env
 
@@ -383,6 +416,7 @@ def _run_bounded(argv: list[str], env: dict[str, str], timeout: int) -> tuple[in
     chunks: list[bytes] = []
     held = 0
     seen_err = 0
+    reaped = False
     with selectors.DefaultSelector() as sel:
         sel.register(proc.stdout, selectors.EVENT_READ, ("out", proc.stdout.fileno()))
         sel.register(proc.stderr, selectors.EVENT_READ, ("err", proc.stderr.fileno()))
@@ -391,6 +425,11 @@ def _run_bounded(argv: list[str], env: dict[str, str], timeout: int) -> tuple[in
             if left <= 0:
                 kill()
                 raise PrecheckRefusal(R_TIMEOUT)
+            if proc.poll() is not None and not reaped:
+                # The scanner has exited: anything still holding its pipes is a descendant, and is killed now.
+                reaped = True
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             for key, _ in sel.select(timeout=min(left, 1.0)):
                 name, fd = key.data
                 data = os.read(fd, 65536)
@@ -415,16 +454,12 @@ def _run_bounded(argv: list[str], env: dict[str, str], timeout: int) -> tuple[in
     return proc.returncode, b"".join(chunks)
 
 
-def _scanner_version(config: PrecheckConfig, env: dict[str, str], document: Mapping[str, Any]) -> str:
-    claimed = document.get("scanner_version")
-    if claimed is None:
-        code, out = _run_bounded([*config.bouncer_command, "--version"], env, 60)
-        if code != 0:
-            raise PrecheckRefusal(R_VERSION)
-        claimed = out.decode("utf-8", "replace").strip().split()[-1] if out.strip() else None
-    if not isinstance(claimed, str) or not VERSION.fullmatch(claimed):
-        raise PrecheckRefusal(R_VERSION)
-    return claimed
+_CHECKER_FIELDS = frozenset(
+    {
+        "schema", "outcome", "verdict", "reason_codes", "target", "commit", "tree",
+        "scanner_version", "counts", "problems", "findings",
+    }
+)  # fmt: skip
 
 
 def _parse_document(out: bytes) -> dict[str, Any]:
@@ -439,12 +474,14 @@ def _parse_document(out: bytes) -> dict[str, Any]:
         raise PrecheckRefusal(R_NOT_JSON) from None
     if not isinstance(document, dict):
         raise PrecheckRefusal(R_NOT_JSON)
-    if "schema" in document and (document["schema"] != SCHEMA_VERSION or isinstance(document["schema"], bool)):
+    if "schema" not in document or document["schema"] != SCHEMA_VERSION or isinstance(document["schema"], bool):
         raise PrecheckRefusal(R_SCHEMA)
+    if set(document) != _CHECKER_FIELDS:
+        raise PrecheckRefusal(R_FIELDS)
     return document
 
 
-def _counts(document: Mapping[str, Any]) -> dict[str, int]:
+def _declared_counts(document: Mapping[str, Any]) -> dict[str, int]:
     raw = document.get("counts")
     if not isinstance(raw, dict) or set(raw) != set(SEVERITIES):
         raise PrecheckRefusal(R_COUNTS)
@@ -454,17 +491,25 @@ def _counts(document: Mapping[str, Any]) -> dict[str, int]:
     return {k: int(raw[k]) for k in SEVERITIES}
 
 
-def _finding_ids(document: Mapping[str, Any]) -> tuple[str, ...]:
+def _reconciled(document: Mapping[str, Any]) -> tuple[dict[str, int], tuple[str, ...]]:
+    """The counts recomputed from the findings themselves, which must equal the declared counts exactly, and the ids."""
+    declared = _declared_counts(document)
     findings = document.get("findings")
     if not isinstance(findings, list) or len(findings) > MAX_FINDINGS:
         raise PrecheckRefusal(R_FINDINGS)
+    counted = dict.fromkeys(SEVERITIES, 0)
     ids: set[str] = set()
     for finding in findings:
-        fid = finding.get("id") if isinstance(finding, dict) else None
-        if not isinstance(fid, str) or not FINDING_ID.fullmatch(fid):
+        if not isinstance(finding, dict):
             raise PrecheckRefusal(R_FINDINGS)
+        fid, severity = finding.get("id"), finding.get("severity")
+        if not isinstance(fid, str) or not FINDING_ID.fullmatch(fid) or not isinstance(severity, str):
+            raise PrecheckRefusal(R_FINDINGS)
+        counted[severity if severity in SEVERITIES[:-1] else "unknown"] += 1
         ids.add(fid)
-    return tuple(sorted(ids))
+    if counted != declared:
+        raise PrecheckRefusal(R_COUNTS)
+    return counted, tuple(sorted(ids))
 
 
 def _bind_exception(exception: HumanException, commit: str, ops: tuple[str, ...], now: datetime) -> None:
@@ -480,7 +525,7 @@ def _bind_exception(exception: HumanException, commit: str, ops: tuple[str, ...]
         raise PrecheckRefusal(R_EXCEPTION)
 
 
-def scan(
+def run_check(
     config: PrecheckConfig,
     url: str,
     ref: str,
@@ -489,17 +534,20 @@ def scan(
     exception: HumanException | None = None,
     now: datetime | None = None,
     environ: Mapping[str, str] | None = None,
-) -> Envelope:
-    """Run the scanner and return a sealed envelope for a pass (or a warn with a bound human exception), else refuse."""
+) -> Verified:
+    """Run the scanner; return a `Verified` for a pass (or a warn with a bound human exception), else refuse."""
     config.validate()
     moment = _utc(now)
     source = canonical_source(url, config.allowed_hosts)
     requested_ref = _check_ref(ref)
     ops = _check_operations(operations, config)
 
-    env = scanner_env(config, environ)
     argv = [*config.bouncer_command, "scan", source, "--ref", requested_ref, "--json"]
-    code, out = _run_bounded(argv, env, config.scan_timeout_seconds)
+    home = tempfile.mkdtemp(prefix="safo-precheck-")  # an empty HOME, removed below: the scanner never sees ours
+    try:
+        code, out = _run_bounded(argv, scanner_env(config, home, environ), config.scan_timeout_seconds)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
     if code == 1:
         raise PrecheckRefusal(R_FAILED)
     if code == 2:
@@ -510,27 +558,30 @@ def scan(
         raise PrecheckRefusal(R_EXIT)
 
     document = _parse_document(out)
-    verdict = document.get("verdict")
-    if (code, verdict) not in ((0, "pass"), (3, "warn")):
+    verdict = document["verdict"]
+    if (code, verdict, document["outcome"]) not in ((0, "pass", "pass"), (3, "warn", "warn")):
         raise PrecheckRefusal(R_MISMATCH)
-    commit = document.get("commit")
+    if document["target"] != source.removeprefix("https://"):
+        raise PrecheckRefusal(R_TARGET)
+    commit = document["commit"]
     if not isinstance(commit, str) or not HEX_ID.fullmatch(commit):
         raise PrecheckRefusal(R_COMMIT)
     if HEX_ID.fullmatch(requested_ref) and requested_ref != commit:
         raise PrecheckRefusal(R_COMMIT_MISMATCH)
-    tree = document.get("tree")
+    tree = document["tree"]
     if not isinstance(tree, str) or not HEX_ID.fullmatch(tree):
         raise PrecheckRefusal(R_TREE)
-    counts = _counts(document)
+    counts, ids = _reconciled(document)
     if counts["critical"] or counts["high"] or counts["unknown"]:
         raise PrecheckRefusal(R_FAILED)
     if (verdict == "pass") == bool(counts["medium"]):
         raise PrecheckRefusal(R_COUNTS)
-    problems = document.get("problems", [])
-    if not isinstance(problems, list) or problems:
+    reasons = document["reason_codes"]
+    if not isinstance(reasons, list) or reasons or document["problems"] != []:
         raise PrecheckRefusal(R_INCOMPLETE)
-    ids = _finding_ids(document)
-    version = _scanner_version(config, env, document)
+    version = document["scanner_version"]
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise PrecheckRefusal(R_VERSION)
     if verdict == "warn":
         if exception is None:  # unreachable: exit 3 without one was refused above; kept so it can never pass
             raise PrecheckRefusal(R_WARN)
@@ -539,7 +590,7 @@ def scan(
     expires = moment + timedelta(seconds=config.ttl_seconds)
     if verdict == "warn" and exception is not None:
         expires = min(expires, _utc(exception.expires_at))
-    return Envelope(
+    envelope = Envelope(
         source_url=source,
         requested_ref=requested_ref,
         commit=commit,
@@ -555,6 +606,7 @@ def scan(
         exception_id=exception.exception_id if verdict == "warn" and exception else None,
         exception_expires_at=_stamp(_utc(exception.expires_at)) if verdict == "warn" and exception else None,
     ).sealed()
+    return Verified(_MINT, envelope)
 
 
 def run_precheck(
@@ -572,9 +624,10 @@ def run_precheck(
         result = PrecheckResult("skipped-by-config", "precheck.enabled is false: this source was NOT checked", None)
         _record(record, {"check": "skipped", "reason": "disabled-by-config", "status": result.status})
         return result
-    envelope = scan(config, url, ref, operations, exception=exception, now=now)
+    verified = run_check(config, url, ref, operations, exception=exception, now=now)
+    envelope = verified.envelope
     _record(record, {"check": "cleared", "verdict": envelope.verdict, "commit": envelope.commit})
-    return PrecheckResult("cleared", "scanned and attested", envelope)
+    return PrecheckResult("cleared", "scanned and attested", verified)
 
 
 def _record(record: Callable[[dict[str, str]], None] | None, entry: dict[str, str]) -> None:
@@ -618,7 +671,7 @@ def envelope_from_json(text: str) -> Envelope:
             raise PrecheckRefusal(R_ENVELOPE)
     if not isinstance(raw["counts"], dict):
         raise PrecheckRefusal(R_ENVELOPE)
-    counts = _counts({"counts": raw["counts"]})
+    counts = _declared_counts({"counts": raw["counts"]})
     return Envelope(
         source_url=raw["source_url"],
         requested_ref=raw["requested_ref"],
@@ -651,8 +704,6 @@ def verify(
     moment = _utc(now)
     if envelope.schema != SCHEMA_VERSION:
         raise PrecheckRefusal(R_SCHEMA)
-    if envelope.signature is not None:
-        raise PrecheckRefusal(R_SIGNATURE)
     if envelope.content_sha256 != envelope.digest():
         raise PrecheckRefusal(R_DIGEST)
     if canonical_source(envelope.source_url, config.allowed_hosts) != envelope.source_url:
@@ -712,62 +763,86 @@ _GIT_HARDENING = (
 _REF = "refs/precheck/attested"
 
 
-def _git_env(allow_file: bool) -> dict[str, str]:
+# Test seams, never parameters of the public API: a test replaces these to reach a local bare repository.
+_PROTOCOLS = "https"
+
+
+def _remote_url(envelope: Envelope) -> str:
+    return envelope.source_url
+
+
+def _git_env(git: str) -> dict[str, str]:
     return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.path.dirname(git),
         "HOME": "/nonexistent",
         "XDG_CONFIG_HOME": "/nonexistent",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ALLOW_PROTOCOL": "https:file" if allow_file else "https",
+        "GIT_ALLOW_PROTOCOL": _PROTOCOLS,
         "GIT_LFS_SKIP_SMUDGE": "1",
         "LC_ALL": "C",
     }
 
 
+def check_git(path: str) -> str:
+    """The configured git binary, or a refusal: absolute, a regular executable, not world-writable. No PATH lookup."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        raise PrecheckRefusal(R_GIT, "path")
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise PrecheckRefusal(R_GIT, "missing") from None
+    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK) or info.st_mode & stat.S_IWOTH:
+        raise PrecheckRefusal(R_GIT, "mode")
+    return path
+
+
 def acquire(
-    envelope: Envelope,
+    authority: Verified | Envelope,
     config: PrecheckConfig,
     dest: Path,
     operations: Sequence[str] = ("clone",),
     *,
     now: datetime | None = None,
-    allow_file_transport: bool = False,
-    source_override: str | None = None,
+    signature_verifier: SignatureVerifier | None = None,
 ) -> Checkout:
     """Fetch only the attested commit into the fresh directory `dest`, verify it, remove the remote.
 
-    `dest` must not exist; this function creates it (mode 0700) and removes it again on any failure, so a refused
-    checkout leaves nothing behind. `allow_file_transport` and `source_override` exist for tests against a local bare
-    repository and are refused unless both are given together."""
+    `authority` is either a `Verified` made by `run_check` in this process, or an `Envelope` read from somewhere else,
+    which is accepted only if `signature_verifier` accepts its signature. A disk envelope with no verifier is refused:
+    the digest alone proves nothing about who wrote it. `dest` must not exist; this function creates it (mode 0700) and
+    removes it again on any failure, so a refused checkout leaves nothing behind."""
+    git_path = check_git(config.git_path)
+    if isinstance(authority, Verified):
+        envelope = authority.envelope
+    elif isinstance(authority, Envelope):
+        envelope = authority
+        if signature_verifier is None:
+            raise PrecheckRefusal(R_UNSIGNED)
+        if not envelope.signature or not signature_verifier.verify(envelope.signing_payload(), envelope.signature):
+            raise PrecheckRefusal(R_BAD_SIGNATURE)
+    else:
+        raise PrecheckRefusal(R_AUTH)
     verify(envelope, config, operations, now=now)
-    if (source_override is None) != (not allow_file_transport):
-        raise PrecheckRefusal(R_ACQUIRE, "file transport needs both parameters")
-    url = source_override if source_override is not None else envelope.source_url
+    url = _remote_url(envelope)
     dest = Path(dest)
     if not dest.is_absolute() or dest.exists() or dest.is_symlink() or not dest.parent.is_dir():
         raise PrecheckRefusal(R_ACQUIRE, "destination")
-    env = _git_env(allow_file_transport)
-    prefix = ["git"]
+    env = _git_env(git_path)
+    prefix = [git_path]
     for setting in _GIT_HARDENING:
         prefix += ["-c", setting]
-    if allow_file_transport:
+    if "file" in _PROTOCOLS.split(":"):
         prefix += ["-c", "protocol.file.allow=always"]
-    timeout = config.git_timeout_seconds
 
     def git(*args: str, inside: bool = True) -> str:
         argv = [*prefix, *(["-C", str(dest)] if inside else []), *args]
-        try:
-            done = subprocess.run(  # noqa: S603 - an argument list, never a shell string
-                argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False
-            )
-        except (OSError, subprocess.SubprocessError):
-            raise PrecheckRefusal(R_ACQUIRE) from None
-        if done.returncode != 0:
+        code, out = _run_bounded(argv, env, config.git_timeout_seconds)
+        if code != 0:
             raise PrecheckRefusal(R_ACQUIRE, args[0])
-        return done.stdout.decode("utf-8", "replace").strip()
+        return out.decode("utf-8", "replace").strip()
 
     def check(name: str, expected: str, reason: str) -> None:
         if git("rev-parse", "--verify", "--quiet", name) != expected:
