@@ -342,3 +342,21 @@ def test_capture_directory_path_with_symlinked_ancestor_is_refused(tmp_path: Pat
     with pytest.raises(PermissionError):
         gc.record(enabled(link / "capture"), "echo safe", "Bash", "allow", "", NOW)
     assert not (real / "capture").exists()
+
+
+def test_private_key_block_omits_the_whole_text_including_body(tmp_path: Path) -> None:
+    header = "-----BEGIN " + "RSA PRIVATE" + " KEY-----"
+    body = ["MIIEowIBAAKCAQEAsynthbodyline1", "QwertyZxcvb2ndSynthBodyLine"]
+    command = "tool --key\n" + header + "\n" + "\n".join(body)
+    gc.record(enabled(tmp_path / "capture"), command, "Bash", "allow", "", NOW)
+    raw = next((tmp_path / "capture").glob("capture-*.jsonl")).read_text()
+    assert header not in raw
+    for line in body:
+        assert line not in raw
+    record = rows(tmp_path / "capture")[0]
+    assert "text" not in record and record["text_omitted"] == "scan-error"
+
+
+def test_text_without_a_private_key_header_is_still_recorded(tmp_path: Path) -> None:
+    gc.record(enabled(tmp_path / "capture"), "echo harmless", "Bash", "allow", "", NOW)
+    assert rows(tmp_path / "capture")[0]["text"] == "echo harmless"
