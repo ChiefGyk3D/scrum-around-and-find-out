@@ -140,7 +140,7 @@ def imports_of(root: Path, rel: str, name: str, is_pkg: bool, known: set[str]) -
 
 
 def is_doc(path: str) -> bool:
-    return path.startswith("docs/") or path.endswith(".md") or path in DOC_NAMES
+    return path.startswith(("docs/", "changelog.d/")) or path.endswith(".md") or path in DOC_NAMES
 
 
 def named_tests(root: Path, stem: str) -> set[str]:
