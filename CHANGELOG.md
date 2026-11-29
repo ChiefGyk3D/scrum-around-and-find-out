@@ -17,6 +17,10 @@
   replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and
   `xmpp:` links, now refused; `www.`, `https://`, `ftp://`, protocol-relative, entity and HTML forms had none. Docs:
   `docs/local-draft.md`.
+- Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
+  lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
+  behavior, synthetic tests, and the configurable SHIT #112 port.
+
 - Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
   lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
   fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
