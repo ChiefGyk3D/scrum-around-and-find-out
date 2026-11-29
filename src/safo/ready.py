@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Machine-readable ready work, from one bounded adapter."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from safo import boardmap, cards
+from safo.bounded import MAX_BYTES, loads, read_bounded
+from safo.context import LocalContext
+from safo.credentials import find_gh
+from safo.errors import EXIT_OK, ConfigError
+from safo.modes import LocalMode, register_local
+
+BLOCKED_BY = re.compile(r"(?im)^\s*blocked by\s*:?\s+\S+")
+
+
+@dataclass(frozen=True)
+class Item:
+    ident: str
+    number: int
+    title: str
+    priority: str
+
+
+@dataclass(frozen=True)
+class Result:
+    items: tuple[Item, ...]
+    workers: int
+    state_hash: str
+
+
+class Adapter(Protocol):
+    def read(self) -> Mapping[str, Any]: ...
+
+
+class LocalFileAdapter:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def read(self) -> Mapping[str, Any]:
+        try:
+            data = loads(read_bounded(self.path, MAX_BYTES + 1))
+        except (OSError, ValueError) as err:
+            raise ConfigError("ready source is unreadable") from err
+        if not isinstance(data, dict):
+            raise ConfigError("ready source is not an object")
+        return data
+
+
+class ProjectBoardAdapter:
+    """Read only mapped cards with bounded REST calls; never list project items."""
+
+    def __init__(self, board: boardmap.BoardMap, transport: boardmap.Transport):
+        self.board = board
+        self.transport = transport
+
+    def read(self) -> Mapping[str, Any]:
+        names = ["Status", "Priority", "Agent"]
+        missing = [name for name in names if name not in self.board.fields]
+        if missing:
+            cards.learn_fields(self.board, self.transport, missing)
+        items: list[dict[str, Any]] = []
+        running: set[str] = set()
+        for ident, item_id in sorted(self.board.items.items()):
+            owner, repo, number = boardmap.parse_key(ident)
+            values = cards.current_values(self.board, self.transport, ident, item_id, names)
+            answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
+            if not isinstance(answer, dict):
+                raise ConfigError("ready source issue read returned no object")
+            status, agent = values["Status"], values["Agent"]
+            if status == "In progress" and isinstance(agent, str) and agent:
+                running.add(agent)
+            items.append(
+                {
+                    "id": ident,
+                    "number": number,
+                    "title": answer.get("title"),
+                    "body": answer.get("body") or "",
+                    "status": status,
+                    "priority": values["Priority"] or "",
+                    "agent_running": isinstance(agent, str) and bool(agent),
+                }
+            )
+        return {"workers": len(running), "items": items}
+
+
+def blocked_ids(path: Path | None) -> set[str]:
+    if path is None or not path.exists():
+        return set()
+    try:
+        return {
+            line.strip() for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")
+        }
+    except OSError as err:
+        raise ConfigError("owner-blocked file is unreadable") from err
+
+
+def state_hash(ids: list[str], workers: int) -> str:
+    return hashlib.sha256(
+        json.dumps({"ids": sorted(ids), "workers": workers}, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = None) -> Result:
+    data = adapter.read()
+    raw = data.get("items")
+    workers = data.get("workers", 0)
+    if not isinstance(raw, list) or isinstance(workers, bool) or not isinstance(workers, int):
+        raise ConfigError("ready source has invalid items or worker count")
+    denied = blocked_ids(owner_blocked)
+    items: list[Item] = []
+    for row in raw:
+        if not isinstance(row, dict) or row.get("status") not in statuses or row.get("status") == "Blocked":
+            continue
+        ident, number, title = row.get("id"), row.get("number"), row.get("title")
+        if (
+            not isinstance(ident, str)
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or not isinstance(title, str)
+        ):
+            continue
+        try:
+            boardmap.parse_key(ident)  # the identifier reaches a one-line hook message: only a real issue key
+        except ConfigError:
+            continue
+        if ident in denied or row.get("agent_running") is True or BLOCKED_BY.search(str(row.get("body", ""))):
+            continue
+        items.append(Item(ident, number, title, str(row.get("priority", ""))))
+    items.sort(key=lambda x: (x.priority, x.number, x.ident))
+    return Result(tuple(items), workers, state_hash([x.ident for x in items], workers))
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", action="store_true")
+
+
+def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    path = ctx.env.get("SAFO_READY_FILE")
+    adapter: Adapter
+    if path:
+        adapter = LocalFileAdapter(Path(path))
+    else:
+        board = boardmap.load(boardmap.map_path(ctx.env))
+        transport = boardmap.gh_transport(ctx.env, run=ctx.run, gh=find_gh(ctx.env, home_ok=True))
+        adapter = ProjectBoardAdapter(board, transport)
+    statuses = {x.strip() for x in ctx.env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
+    blocked = ctx.env.get("SAFO_OWNER_BLOCKED_FILE")
+    result = collect(adapter, statuses, Path(blocked) if blocked else None)
+    if args.json:
+        document = json.dumps(
+            {
+                "items": [x.__dict__ for x in result.items],
+                "workers": result.workers,
+                "state_hash": result.state_hash,
+            },
+            sort_keys=True,
+        )
+        # still valid JSON, and no `::` for the log to read as a workflow command
+        ctx.say(document.replace("::", ":" + chr(92) + "u003a"))
+    else:
+        for item in result.items:
+            ctx.say(item.ident)
+    return EXIT_OK
+
+
+register_local(LocalMode("ready", "print ready work from the configured source", add_arguments, run))
