@@ -1154,6 +1154,8 @@ _DEAF_CODE = (
     "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
     "print('up', flush=True); print('deaf-child-stderr', file=sys.stderr, flush=True); time.sleep(60)"
 )
+_SILENT_CODE = "import time; time.sleep(30)"  # never prints a ready line
+_EXITS_CODE = "import sys; print('early-exit-stderr', file=sys.stderr); sys.exit(0)"  # exits before its ready line
 
 
 def signal_a_monitor(
@@ -1170,7 +1172,15 @@ def signal_a_monitor(
         )
         try:
             assert proc.stdout is not None
-            proc.stdout.readline()  # the first line proves the handlers are installed
+            # the ready line is printed only after the monitor has installed its handlers; the wait for it is bounded
+            # by the same limit, so a child that never gets there fails with its stderr instead of blocking the run
+            ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            if not ready:
+                pytest.fail(
+                    f"monitor {args} printed no ready line within {timeout}s; stderr: {err_path.read_text()[-2000:]!r}"
+                )
+            if proc.stdout.readline() == "":
+                pytest.fail(f"monitor {args} exited before its ready line; stderr: {err_path.read_text()[-2000:]!r}")
             proc.send_signal(sig)
             try:
                 rc = proc.wait(timeout=timeout)
@@ -1196,6 +1206,17 @@ def test_a_signal_ends_a_monitor_cleanly_and_promptly(box: Box, sig: signal.Sign
 def test_the_monitor_harness_fails_on_a_hung_child_with_its_stderr(box: Box) -> None:
     with pytest.raises(pytest.fail.Exception, match=r"did not exit within 1.*deaf-child-stderr"):
         signal_a_monitor(box, signal.SIGTERM, [], code=_DEAF_CODE, timeout=1)
+
+
+def test_the_monitor_harness_bounds_the_wait_for_the_ready_line(box: Box) -> None:
+    # a child that never prints its ready line must fail within the bound, not block the run
+    with pytest.raises(pytest.fail.Exception, match=r"no ready line within 1s"):
+        signal_a_monitor(box, signal.SIGTERM, [], code=_SILENT_CODE, timeout=1)
+
+
+def test_the_monitor_harness_fails_when_the_child_exits_before_ready(box: Box) -> None:
+    with pytest.raises(pytest.fail.Exception, match=r"exited before its ready line.*early-exit-stderr"):
+        signal_a_monitor(box, signal.SIGTERM, [], code=_EXITS_CODE, timeout=1)
 
 
 def test_a_stop_flag_set_by_a_handler_inside_its_own_wait_ends_that_wait(monkeypatch: pytest.MonkeyPatch) -> None:
