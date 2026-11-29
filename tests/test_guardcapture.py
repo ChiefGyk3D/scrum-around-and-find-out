@@ -8,6 +8,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -20,6 +21,14 @@ from safo.errors import ConfigError
 from safo.modes import hooks as hooks_mode
 
 NOW = dt.datetime(2026, 11, 28, 12, 34, 56, tzinfo=dt.UTC)
+
+
+@pytest.fixture(autouse=True)
+def _roomy_capture_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The capture worker is joined, not slept on, so a large budget costs nothing when it finishes early. The
+    production 0.5 s budget made these tests depend on runner speed (issue 731: a slow Python 3.14 runner under
+    xdist dropped the row). The budget itself is tested below, with the slowness made deterministic."""
+    monkeypatch.setattr(hooks_mode, "CAPTURE_TIMEOUT_SECONDS", 60.0)
 
 
 def enabled(path: Path, *, max_bytes: int = 100_000, retention_days: int = 7) -> gc.Config:
@@ -321,6 +330,41 @@ def test_configured_deny_value_is_never_written_verbatim(tmp_path: Path) -> None
     assert len(captured) == 1, captured
     assert value not in json.dumps(captured)
     assert captured[0].get("text_omitted") == "scan-error"
+
+
+def _slow_config_load(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    real = hooks_mode.load_agents_for
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        # A stand-in for a loaded runner; only the capture worker thread is slowed.
+        if threading.current_thread().name == "safo-guard-capture":
+            threading.Event().wait(seconds)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(hooks_mode, "load_agents_for", slow)
+
+
+def test_slow_config_load_still_records_within_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    config, directory = _capture_on(tmp_path, home)
+    _slow_config_load(monkeypatch, 0.7)  # longer than the production budget, shorter than the test one
+    _guard_bash(config, home, "echo slow")
+    assert len(rows(directory)) == 1
+
+
+def test_production_budget_drops_a_record_that_misses_it_and_counts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    config, directory = _capture_on(tmp_path, home)
+    monkeypatch.setattr(hooks_mode, "CAPTURE_TIMEOUT_SECONDS", 0.2)
+    _slow_config_load(monkeypatch, 0.6)
+    before = gc.FAILURES.value
+    _guard_bash(config, home, "echo late")
+    assert gc.FAILURES.value == before + 1
+    assert rows(directory) == []
 
 
 def test_empty_bash_command_still_reaches_the_recorder(tmp_path: Path) -> None:
