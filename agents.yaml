@@ -283,7 +283,7 @@ shapes:
     prefer: [claude-sonnet]
     fallback: [codex]
     reviewer: [codex, claude-sonnet]
-    note: At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.
+    note: Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28.
   well-specified-code:
     description: Code from a complete plan with the files, the change and the test all named.
     prefer: [claude-haiku]
@@ -447,7 +447,7 @@ rules_of_thumb:
   - The reviewer is a different agent or model from the author, and starts with no memory of the work.
   - Run agents in parallel only when their work is independent.
   - Read the limits before a batch, not during it.
-  - "Settled quota rule: ChatGPT is Pro, Codex quota is weekly only, and routing uses weekly pace (used percent divided by elapsed percent), never a five-hour reading or a raw weekly-percent cutoff."
+  - "Settled quota rule: ChatGPT is Pro, Codex quota is weekly only, and the lead applies weekly Claude pace (used percent divided by elapsed percent) by hand, never a five-hour reading or a raw weekly-percent cutoff; `safo route` does not read pace."
   - "Settled implementation rule: specified implementer work goes to Codex first when weekly Claude pace is 0.9x or higher; otherwise Sonnet is first."
   - "Settled adversarial rule: gpt-daybreak-blue-latest with the daybreak_blue cyber flag is first and there is no Sonnet fallback; ask the maintainer if it cannot run."
   - "Settled voice rule: the voice rules have been exported for use through Codex since 2026-11-08; they are no longer waiting for setup."

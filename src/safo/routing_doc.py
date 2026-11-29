@@ -7,25 +7,26 @@ from __future__ import annotations
 from safo.agentsfile import AgentsFile
 
 METER_LABELS = {
+    "five_hour": "the 5-hour window",  # kept: a custom agents file may still carry a threshold on it
     "weekly": "the weekly window",
     "monthly_percent": "the month's AI credits",
 }
 
 FINAL_ROUTING_TABLE = """## Routing table
 
-Screening evidence below is from five briefs per cell. The pace column says what changes when Claude weekly pace (used percent divided by elapsed percent) is above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
+Screening evidence below is from five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
 
-| Task class | Recommended | Fallback | Pace rule (above 1.0x) | Evidence |
+| Task class | Recommended | Fallback | Pace rule (0.9x or higher) | Evidence |
 |---|---|---|---|---|
 | Public voice copy | Astra or Sonnet (both viable). Codex path: output verbatim, owner reviews. Sonnet path: voice skill, and the voice brief says "no hashtags unless the brief asks" | The other of the two. Sol never won; Luna won once but missed a length rule (46 words against 60 to 100) | Codex Astra first; no change otherwise | MEASURED at n = 5, owner picked the top pick per brief only (blind): Astra 2, Sonnet 2, Luna 1, Sol 0. No winner at this n |
 | Internal text (issue/PR bodies, triage, digests, status) | llm-local first: gemma4:12b for faithfulness-critical, qwen3.5:4b for classification and short summaries; code does grouping and counts [T01, X01-X03] | Claude Haiku, checked by Sonnet | No change (local is free); keep lead messages short [I07] | strong for local shapes (592 synthetic calls); thin for Haiku fallback |
-| Implementer code, well-specified | All candidates passed 5/5 (Sonnet, Astra, Sol): choose by cost and quota. Codex first above 1.0x pace; Haiku or Sonnet otherwise | Claude Sonnet | Codex first for specified work; Haiku applier; no new Sonnet implementers [I07, M04] | MEASURED (screening), non-separating: tasks too easy. Cost per cell: Sonnet about $0.88 list; Astra about 185K to 220K tokens, Sol about 215K to 385K |
+| Implementer code, well-specified | All candidates passed 5/5 (Sonnet, Astra, Sol): choose by cost and quota. Codex first at 0.9x or higher pace; Haiku or Sonnet otherwise | Claude Sonnet | Codex first for specified work; Haiku applier; no new Sonnet implementers [I07, M04] | MEASURED (screening), non-separating: tasks too easy. Cost per cell: Sonnet about $0.88 list; Astra about 185K to 220K tokens, Sol about 215K to 385K |
 | Implementer code, integration or ambiguous | Claude Sonnet [I10] | Codex (Astra or Sol) | Keep on Claude only if judgment-heavy; otherwise Codex [I08] | thin: the bake-off tasks were well-specified, so this row is not tested |
 | Code review (non-security) | Claude Sonnet reviewer, Codex second review [R03, I10] | Haiku for mechanical checks [SAFO personas.md] | Second reviews go to Codex at 0.9x or higher [R03] | thin (cost per run strong, finding quality per model none) |
 | Adversarial security review | gpt-daybreak-blue-latest with the cyber flag, bounded rounds [S01-S04]. Default by rule | None active; ask first. Reserve is flagged for a harder test (see recall result). Models that offer daybreak_blue: gpt-reserve, gpt-6-sol, gpt-6-luna, gpt-5.6-*; NOT gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra [F12] | No change: always Daybreak, pace or not [S01] | MEASURED (screening) but ceiling effect (synthetic repo is easy): 17 seeded defects, 8 decoys. All arms 17/17. Reserve 0 decoy hits, 9 unmatched (626K tokens); Daybreak Blue 3 decoy hits, 12 unmatched (2.37M tokens); plain Sonnet 11 decoy hits, 22 unmatched (about $2.87). Unmatched not adjudicated. The Sonnet arm had no cyber flag, so it is not a cyber-tier comparison |
 | Design and judgment (design, threat model, decisions) | Claude lead and Sonnet drafting; the owner decides [D06, D07] | Opus or Fable: NOT benchmarked, owner-gated per use, only for more complicated projects, with a named project and a reason | Stays on Claude; keep reports short | thin: Sonnet only (5 outputs); Opus and Fable cells not run (separate owner approval needed). Their value over Sonnet is NOT MEASURED |
 | Lead and coordination | Claude Sonnet lead, short messages, fresh session at natural pauses [L01, L05] | none | Shorten messages; waits go to background [L04] | strong for cost shape (L01-L03); none for quality of an alternative lead [G08] |
-| Cheap mechanical edits | All candidates passed 5/5 (Haiku, Luna, Reserve): choose by cost and quota. Codex first above 1.0x pace (Luna or Reserve); Haiku or Sonnet otherwise | Claude Sonnet | Codex first; Haiku applier of Codex diffs [M04] | MEASURED (screening), non-separating: tasks too easy. Haiku about $0.20 per cell list; Luna about 113K to 143K tokens, Reserve about 100K to 156K |
+| Cheap mechanical edits | All candidates passed 5/5 (Haiku, Luna, Reserve): choose by cost and quota. Codex first at 0.9x or higher pace (Luna or Reserve); Haiku or Sonnet otherwise | Claude Sonnet | Codex first; Haiku applier of Codex diffs [M04] | MEASURED (screening), non-separating: tasks too easy. Haiku about $0.20 per cell list; Luna about 113K to 143K tokens, Reserve about 100K to 156K |
 | Text-in/text-out local work | gemma4:12b (131072) default; qwen3.5:4b (8192, under about 6k tokens) for classification and short summaries [X01-X04] | Claude Haiku, checked by Sonnet | No change (zero cost); overflow may go to the runner's server [X07] | strong on synthetic prompts, medium confidence; calibration gate not found [X06, G09] |
 
 ## Model coverage notes

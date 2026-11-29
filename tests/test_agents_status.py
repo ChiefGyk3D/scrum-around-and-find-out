@@ -43,11 +43,12 @@ LIMITS: dict[str, Any] = {
 }
 
 
-def test_codex_limit_line_is_pro_weekly_only() -> None:
+def test_codex_limit_line_keeps_the_reported_plan_and_is_weekly_only() -> None:
     limits = CodexLimits("plus", "29", "old-primary-reset", "10", "weekly-reset")
     line = codex_limit_line(limits)
-    assert line == "  plan Pro: weekly 10% (resets weekly-reset)"
+    assert line == "  plan plus: weekly 10% (resets weekly-reset)"
     assert "5-hour" not in line and "old-primary-reset" not in line
+    assert codex_limit_line(CodexLimits("", "1", "x", "10", "w")) == "  plan ?: weekly 10% (resets w)"
 
 
 def test_codex_sessions_state_and_the_last_message(tmp_path: Path) -> None:
@@ -139,7 +140,7 @@ def test_the_board_sections_group_working_cards_by_agent_and_list_what_waits_on_
     assert "Codex        Next         acme/widgets#2  Review me" in text
     assert "#4" not in text, "closed cards are not work in progress"
     assert "Routing guard (mode: warn)\n" in text and "  no dispatches logged yet" in text
-    assert "plan Pro: weekly 10%" in text and "5-hour" not in text
+    assert "plan plus: weekly 10%" in text and "5-hour" not in text
     assert "cannot be listed from a shell" in text
     assert fake.mutations == []
 

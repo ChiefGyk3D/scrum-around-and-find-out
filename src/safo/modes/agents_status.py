@@ -22,8 +22,9 @@ UNKNOWN = "(unknown agent)"
 
 
 def codex_limit_line(plan: CodexLimits) -> str:
-    """Render the current Pro quota gate; legacy primary-window fields are deliberately ignored."""
-    return f"  plan Pro: weekly {plan.weekly_percent}% (resets {plan.weekly_resets})"
+    """Render the weekly quota with the plan the session data reports; legacy primary-window fields are ignored."""
+    return f"  plan {plan.plan or '?'}: weekly {plan.weekly_percent}% (resets {plan.weekly_resets})"
+
 
 Q_AGENT_ITEMS = """query AgentItems(
   $id: ID!, $statusField: String!, $agentField: String!, $endCursor: String

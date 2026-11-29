@@ -25,6 +25,7 @@ CARD_LABELS = {
     "human": "You",
 }
 METER_NAMES = {
+    "five_hour": "the 5-hour window",  # kept: a custom agents file may still carry a threshold on it
     "weekly": "the weekly window",
     "monthly_percent": "the month's AI credits",
 }

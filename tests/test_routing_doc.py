@@ -75,3 +75,20 @@ def test_the_final_routing_table_keeps_every_task_class_and_evidence_caveat() ->
     assert "MEASURED (screening) but ceiling effect" in text
     assert "## Model coverage notes" in text and "## Still thin after the bake-off" in text
     assert "Opus and Fable cells not run" in text
+
+
+def test_a_custom_five_hour_threshold_renders_instead_of_raising() -> None:
+    from agentsdata import agents_dict
+    from safo.agentsfile import parse_agents
+
+    data = agents_dict()
+    data["thresholds"].append({"agent": "codex", "meter": "five_hour", "above": 80, "then": "claude-sonnet"})
+    text = render_routing(parse_agents(data))
+    assert "Codex above 80% of the 5-hour window: use Claude Sonnet instead." in text
+
+
+def test_the_pace_rule_uses_the_settled_0_9x_threshold_and_says_route_does_not_read_pace() -> None:
+    text = render_routing(load_agents(ROOT / "agents.yaml"))
+    assert "above 1.0x pace" not in text and "(above 1.0x)" not in text
+    assert "0.9x or higher" in text
+    assert "manual lead policy" in text and "`safo route` does not read Claude pace" in text

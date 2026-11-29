@@ -16,11 +16,13 @@ from safo.meters.codex import CodexUsage
 from safo.modes.usage import codex_lines
 
 
-def test_codex_plan_line_is_pro_weekly_only() -> None:
+def test_codex_plan_line_keeps_the_reported_plan_and_is_weekly_only() -> None:
     usage = CodexUsage(True, "plus", 56.0, 1_800_000_000, 14.0, 1_800_400_000, ())
     line = codex_lines(usage)[0]
-    assert line == "Codex (Pro plan): weekly 14% (resets Tue 23:06 UTC)"
+    assert line == "Codex (plus plan): weekly 14% (resets Tue 23:06 UTC)"
     assert "5-hour" not in line
+    unknown = CodexUsage(True, "", 56.0, 1_800_000_000, 14.0, 1_800_400_000, ())
+    assert codex_lines(unknown)[0].startswith("Codex (? plan): weekly 14%")
 
 
 def test_usage_prints_every_meter_from_local_files(_private_home: Path, tmp_path: Path) -> None:
@@ -30,7 +32,7 @@ def test_usage_prints_every_meter_from_local_files(_private_home: Path, tmp_path
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         code, out, _ = cli("usage", "--agents", str(agents), home=_private_home)
     assert code == 0
-    assert "Codex (Pro plan): weekly 14%" in out and "27,000,000 input tokens" in out
+    assert "Codex (plus plan): weekly 14%" in out and "27,000,000 input tokens" in out
     assert "5-hour" not in out
     assert "sonnet      1 messages" in out
     assert "Copilot: gh is not available" in out

@@ -104,3 +104,12 @@ def test_an_empty_embedding_model_name_is_not_guessed() -> None:
     )
     assert r.agent == "claude-haiku" and any("needs a model named" in s for s in r.skipped)
     assert doc  # the unmodified file still parses
+
+
+def test_a_custom_five_hour_threshold_still_loads_and_explains_itself_without_a_key_error() -> None:
+    data = agents_dict()
+    data["thresholds"].append({"agent": "codex", "meter": "five_hour", "above": 80, "then": "claude-sonnet"})
+    doc = parse_agents(data)
+    r = recommend(doc, "research", {"five_hour": 85.0})
+    assert r.agent == "claude-sonnet"
+    assert any("the 5-hour window is at 85%, above 80%" in s for s in r.skipped)

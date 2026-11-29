@@ -7,6 +7,10 @@
   the final evidence-labeled task table; `safo usage` and `agents-status` no longer print the obsolete five-hour gate.
   `safo outcome add` records the optional model and owner-gated Opus/Fable project, reason, first-pass CI result,
   review findings count and rework rounds without changing legacy records.
+  Review round: the pace column is documented as manual lead policy at 0.9x or higher (`safo route` does not read
+  Claude pace); `safo usage` and `agents-status` print the plan the session data reports (`?` when absent) instead of a
+  fixed Pro; a custom `five_hour` threshold keeps its label and no longer raises `KeyError` in `route` or the generated
+  page; the route snapshot is updated for the removed Codex gates and the empty adversarial fallback.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
