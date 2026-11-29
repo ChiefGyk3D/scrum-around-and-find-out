@@ -28,6 +28,15 @@ needs a plain-token `id` and a `severity`; counts are recomputed from the findin
 a critical, high or unknown finding, a pass that counts a medium, a warn with none, any `reason_codes` or `problems` are
 refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON loader).
 
+## One validator
+
+`check_attestation(envelope, config)` is the only place that says what a pass or a warn means (field types, https source on the
+allowlist, a safe ref, a full-hash ref equal to the commit, commit and tree ids, counts with no critical, high or unknown and a
+medium only under a warn, versions, finding ids, well-formed sorted unique operations inside the policy, the exception fields
+agreeing with the verdict, a sane lifetime that does not outlive its exception). `run_check` builds an envelope from the
+checker's answer and runs it through this function; `verify` (called by `acquire` for every envelope, including a signed one)
+runs the same function and then the clock rules. The two cannot drift.
+
 ## Refusals (typed `PrecheckRefusal`, with a short `reason`)
 
 Exit 1, 2 or any other code; a warn without a bound exception; timeout; oversize output on either stream; not a JSON object;

@@ -560,15 +560,15 @@ def test_an_edited_envelope_fails_its_digest(fake: Fake) -> None:
     edits: list[dict[str, Any]] = [
         {"commit": "c" * 40},
         {"tree": "d" * 40},
-        {"verdict": "warn"},
-        {"expires_at": "2027-01-01T00:00:00Z"},
+        {"requested_ref": "other"},
+        {"expires_at": "2026-11-29T12:30:00Z"},
     ]
     for edit in edits:
         with pytest.raises(pc.PrecheckRefusal) as err:
             pc.verify(replace(env, **edit), cfg(fake), ("clone",), now=NOW)
         assert err.value.reason == pc.R_DIGEST
     edited = json.loads(env.to_json())
-    edited["allowed_operations"] = ["clone", "run"]
+    edited["allowed_operations"] = ["clone", "read"]
     with pytest.raises(pc.PrecheckRefusal) as err:
         pc.verify(pc.envelope_from_json(json.dumps(edited)), cfg(fake), ("clone",), now=NOW)
     assert err.value.reason == pc.R_DIGEST
@@ -1079,3 +1079,129 @@ def test_a_descendant_that_outlives_git_is_killed_with_its_group(fake: Fake, sea
     with pytest.raises(pc.PrecheckRefusal):
         get(fake, verified_for(fake, seam), tmp_path / "c", acq_cfg(fake, git_path=str(git)))
     assert gone(int(pidfile.read_text()))
+
+
+# ------------------------------------------------------------------------------------------ hand-built signed envelopes
+
+
+def hand(fake: Fake, origin: Origin, **over: Any) -> pc.Envelope:
+    """An envelope built by hand: valid digest, signature the stub accepts, everything else as the test says."""
+    return replace(signed(fake, origin), **over).sealed()
+
+
+def hand_warn(fake: Fake, origin: Origin, **over: Any) -> pc.Envelope:
+    base = signed(fake, origin)
+    counts = {**base.counts, "medium": 1}
+    fields = {"verdict": "warn", "counts": counts, "exception_id": "EXC-1", "exception_expires_at": base.expires_at}
+    return replace(base, **{**fields, **over}).sealed()
+
+
+def refused_signed(envelope: pc.Envelope, fake: Fake, tmp_path: Path, reason: str) -> None:
+    verifier = Accepts(True)
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        get(fake, envelope, tmp_path / "c", signature_verifier=verifier)
+    assert err.value.reason == reason
+    assert envelope.content_sha256 == envelope.digest()  # the digest was fine: only the invariants refused it
+    assert not (tmp_path / "c").exists()
+
+
+def test_the_hand_built_baseline_is_accepted(fake: Fake, seam: Origin, tmp_path: Path) -> None:
+    assert get(fake, hand(fake, seam), tmp_path / "a", signature_verifier=Accepts(True)).commit == seam.first
+    ok = hand_warn(fake, seam)
+    assert get(fake, ok, tmp_path / "b", signature_verifier=Accepts(True)).commit == seam.first
+
+
+def zero(**over: int) -> dict[str, int]:
+    return {**{k: 0 for k in pc.SEVERITIES}, **over}
+
+
+@pytest.mark.parametrize(
+    ("over", "reason"),
+    [
+        ({"requested_ref": "a" * 40}, pc.R_COMMIT_MISMATCH),
+        ({"requested_ref": "--upload-pack=x"}, pc.R_REF),
+        ({"counts": zero(critical=1)}, pc.R_FAILED),
+        ({"counts": zero(high=1)}, pc.R_FAILED),
+        ({"counts": zero(unknown=1)}, pc.R_FAILED),
+        ({"counts": zero(medium=1)}, pc.R_COUNTS),
+        ({"counts": {"low": 1}}, pc.R_COUNTS),
+        ({"counts": zero(low=-1)}, pc.R_COUNTS),
+        ({"verdict": "fail"}, pc.R_ENVELOPE),
+        ({"verdict": "warn"}, pc.R_COUNTS),
+        ({"exception_id": "EXC-1"}, pc.R_ENVELOPE),
+        ({"exception_expires_at": "2026-11-29T12:30:00Z"}, pc.R_ENVELOPE),
+        ({"allowed_operations": ("run",)}, pc.R_OPS),
+        ({"allowed_operations": ("read", "clone")}, pc.R_OPS),
+        ({"allowed_operations": ("clone", "clone")}, pc.R_OPS),
+        ({"allowed_operations": ()}, pc.R_OPS),
+        ({"allowed_operations": ("bogus",)}, pc.R_OPS),
+        ({"allowed_operations": "clone"}, pc.R_ENVELOPE),
+        ({"allowed_operations": ["clone"]}, pc.R_ENVELOPE),
+        ({"commit": 7}, pc.R_COMMIT),
+        ({"commit": "A" * 40}, pc.R_COMMIT),
+        ({"tree": None}, pc.R_TREE),
+        ({"tree": "z" * 40}, pc.R_TREE),
+        ({"scanner_version": "x"}, pc.R_VERSION),
+        ({"scanner_version": 3}, pc.R_VERSION),
+        ({"finding_ids": ("bad id",)}, pc.R_FINDINGS),
+        ({"finding_ids": "A-1"}, pc.R_ENVELOPE),
+        ({"schema": True}, pc.R_ENVELOPE),
+        ({"schema": 2}, pc.R_SCHEMA),
+        ({"created_at": 5}, pc.R_ENVELOPE),
+        ({"expires_at": "2026-11-30T12:00:01Z"}, pc.R_ENVELOPE),
+        ({"expires_at": "2026-11-29T11:59:59Z"}, pc.R_ENVELOPE),
+        ({"policy_version": "bad policy"}, pc.R_ENVELOPE),
+        ({"source_url": "https://evil.example.com/example/widget"}, pc.R_URL),
+    ],
+)
+def test_a_signed_envelope_must_pass_the_same_invariants_as_a_checker_result(
+    fake: Fake, seam: Origin, tmp_path: Path, over: dict[str, Any], reason: str
+) -> None:
+    refused_signed(hand(fake, seam, **over), fake, tmp_path, reason)
+
+
+@pytest.mark.parametrize(
+    ("over", "reason"),
+    [
+        ({"counts": zero(medium=1, critical=1)}, pc.R_FAILED),
+        ({"counts": zero()}, pc.R_COUNTS),
+        ({"exception_id": None}, pc.R_WARN),
+        ({"exception_expires_at": None}, pc.R_WARN),
+        ({"exception_id": "bad id"}, pc.R_EXCEPTION),
+        ({"exception_expires_at": "2026-11-29T12:30:00Z"}, pc.R_ENVELOPE),
+        ({"exception_expires_at": "nope"}, pc.R_ENVELOPE),
+    ],
+)
+def test_a_signed_warn_envelope_must_have_a_consistent_exception(
+    fake: Fake, seam: Origin, tmp_path: Path, over: dict[str, Any], reason: str
+) -> None:
+    refused_signed(hand_warn(fake, seam, **over), fake, tmp_path, reason)
+
+
+@pytest.mark.parametrize("field", ["commit", "signature", "exception_expires_at", "content_sha256", "counts"])
+def test_an_envelope_file_with_a_missing_or_extra_field_is_refused_even_if_signed(
+    fake: Fake, seam: Origin, field: str
+) -> None:
+    body = json.loads(signed(fake, seam).to_json())
+    del body[field]
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.envelope_from_json(json.dumps(body))
+    assert err.value.reason == pc.R_ENVELOPE
+    body = json.loads(signed(fake, seam).to_json())
+    body["extra"] = "x"
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.envelope_from_json(json.dumps(body))
+    assert err.value.reason == pc.R_ENVELOPE
+
+
+def test_run_check_and_verify_apply_one_validator(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    real = pc.check_attestation
+
+    def spy(envelope: pc.Envelope, config: pc.PrecheckConfig) -> None:
+        calls.append(envelope.verdict)
+        real(envelope, config)
+
+    monkeypatch.setattr(pc, "check_attestation", spy)
+    pc.verify(check(fake).envelope, cfg(fake), ("clone",), now=NOW)
+    assert calls == ["pass", "pass"]

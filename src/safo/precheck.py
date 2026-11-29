@@ -563,41 +563,24 @@ def run_check(
         raise PrecheckRefusal(R_MISMATCH)
     if document["target"] != source.removeprefix("https://"):
         raise PrecheckRefusal(R_TARGET)
-    commit = document["commit"]
-    if not isinstance(commit, str) or not HEX_ID.fullmatch(commit):
-        raise PrecheckRefusal(R_COMMIT)
-    if HEX_ID.fullmatch(requested_ref) and requested_ref != commit:
-        raise PrecheckRefusal(R_COMMIT_MISMATCH)
-    tree = document["tree"]
-    if not isinstance(tree, str) or not HEX_ID.fullmatch(tree):
-        raise PrecheckRefusal(R_TREE)
     counts, ids = _reconciled(document)
-    if counts["critical"] or counts["high"] or counts["unknown"]:
-        raise PrecheckRefusal(R_FAILED)
-    if (verdict == "pass") == bool(counts["medium"]):
-        raise PrecheckRefusal(R_COUNTS)
     reasons = document["reason_codes"]
     if not isinstance(reasons, list) or reasons or document["problems"] != []:
         raise PrecheckRefusal(R_INCOMPLETE)
-    version = document["scanner_version"]
-    if not isinstance(version, str) or not VERSION.fullmatch(version):
-        raise PrecheckRefusal(R_VERSION)
+    expires = moment + timedelta(seconds=config.ttl_seconds)
     if verdict == "warn":
         if exception is None:  # unreachable: exit 3 without one was refused above; kept so it can never pass
             raise PrecheckRefusal(R_WARN)
-        _bind_exception(exception, commit, ops, moment)
-
-    expires = moment + timedelta(seconds=config.ttl_seconds)
-    if verdict == "warn" and exception is not None:
+        _bind_exception(exception, document["commit"], ops, moment)
         expires = min(expires, _utc(exception.expires_at))
     envelope = Envelope(
         source_url=source,
         requested_ref=requested_ref,
-        commit=commit,
-        tree=tree,
-        verdict=str(verdict),
+        commit=document["commit"],
+        tree=document["tree"],
+        verdict=verdict,
         counts=counts,
-        scanner_version=version,
+        scanner_version=document["scanner_version"],
         policy_version=config.policy_version,
         allowed_operations=ops,
         created_at=_stamp(moment),
@@ -605,7 +588,9 @@ def run_check(
         finding_ids=ids,
         exception_id=exception.exception_id if verdict == "warn" and exception else None,
         exception_expires_at=_stamp(_utc(exception.expires_at)) if verdict == "warn" and exception else None,
-    ).sealed()
+    )
+    check_attestation(envelope, config)  # the same rules `verify` applies to any envelope
+    envelope = envelope.sealed()
     return Verified(_MINT, envelope)
 
 
@@ -693,6 +678,82 @@ def envelope_from_json(text: str) -> Envelope:
     )
 
 
+def _str_tuple(value: Any) -> bool:
+    return isinstance(value, tuple) and all(isinstance(v, str) for v in value)
+
+
+_STRING_FIELDS = (
+    "source_url",
+    "requested_ref",
+    "commit",
+    "tree",
+    "verdict",
+    "scanner_version",
+    "policy_version",
+    "created_at",
+    "expires_at",
+    "content_sha256",
+)
+
+
+def check_attestation(envelope: Envelope, config: PrecheckConfig) -> None:
+    """The ONE place that says what a pass or a warn means. `run_check` builds an envelope from the checker's answer
+    and calls this; `verify` calls it on any envelope handed to `acquire`. No clock here: time rules are in `verify`."""
+    e = envelope
+    for name, reason in (("commit", R_COMMIT), ("tree", R_TREE), ("scanner_version", R_VERSION)):
+        if not isinstance(getattr(e, name), str):
+            raise PrecheckRefusal(reason)
+    if not (
+        isinstance(e.schema, int)
+        and not isinstance(e.schema, bool)
+        and all(isinstance(getattr(e, n), str) for n in _STRING_FIELDS)
+        and isinstance(e.counts, dict)
+        and _str_tuple(e.allowed_operations)
+        and _str_tuple(e.finding_ids)
+        and all(isinstance(v, str) or v is None for v in (e.exception_id, e.exception_expires_at, e.signature))
+    ):
+        raise PrecheckRefusal(R_ENVELOPE, "field types")
+    if e.schema != SCHEMA_VERSION:
+        raise PrecheckRefusal(R_SCHEMA)
+    if canonical_source(e.source_url, config.allowed_hosts) != e.source_url:
+        raise PrecheckRefusal(R_URL)
+    _check_ref(e.requested_ref)
+    if not HEX_ID.fullmatch(e.commit):
+        raise PrecheckRefusal(R_COMMIT)
+    if not HEX_ID.fullmatch(e.tree):
+        raise PrecheckRefusal(R_TREE)
+    if HEX_ID.fullmatch(e.requested_ref) and e.requested_ref != e.commit:
+        raise PrecheckRefusal(R_COMMIT_MISMATCH)
+    counts = _declared_counts({"counts": e.counts})
+    if counts["critical"] or counts["high"] or counts["unknown"]:
+        raise PrecheckRefusal(R_FAILED)
+    if e.verdict not in ("pass", "warn"):
+        raise PrecheckRefusal(R_ENVELOPE, "verdict")
+    if (e.verdict == "pass") == bool(counts["medium"]):  # a pass has no medium finding, a warn has at least one
+        raise PrecheckRefusal(R_COUNTS)
+    if not VERSION.fullmatch(e.scanner_version):
+        raise PrecheckRefusal(R_VERSION)
+    if not POLICY_VERSION.fullmatch(e.policy_version):
+        raise PrecheckRefusal(R_ENVELOPE, "policy version")
+    if not all(FINDING_ID.fullmatch(f) for f in e.finding_ids):
+        raise PrecheckRefusal(R_FINDINGS)
+    if _check_operations(e.allowed_operations, config) != e.allowed_operations:
+        raise PrecheckRefusal(R_OPS)
+    created, expires = _parse_stamp(e.created_at), _parse_stamp(e.expires_at)
+    if expires <= created or (expires - created).total_seconds() > MAX_TTL_SECONDS:
+        raise PrecheckRefusal(R_ENVELOPE, "lifetime")
+    if e.verdict == "pass":
+        if e.exception_id is not None or e.exception_expires_at is not None:
+            raise PrecheckRefusal(R_ENVELOPE, "exception on a pass")
+    else:
+        if e.exception_id is None or e.exception_expires_at is None:
+            raise PrecheckRefusal(R_WARN)
+        if not FINDING_ID.fullmatch(e.exception_id):
+            raise PrecheckRefusal(R_EXCEPTION)
+        if expires > _parse_stamp(e.exception_expires_at):
+            raise PrecheckRefusal(R_ENVELOPE, "outlives its exception")
+
+
 def verify(
     envelope: Envelope,
     config: PrecheckConfig,
@@ -700,44 +761,21 @@ def verify(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Refuse unless the envelope is intact, unexpired, for this policy and covers every operation asked for."""
+    """Refuse unless the envelope is intact, valid, unexpired, for this policy and covers every operation asked for."""
     moment = _utc(now)
-    if envelope.schema != SCHEMA_VERSION:
-        raise PrecheckRefusal(R_SCHEMA)
+    check_attestation(envelope, config)
     if envelope.content_sha256 != envelope.digest():
         raise PrecheckRefusal(R_DIGEST)
-    if canonical_source(envelope.source_url, config.allowed_hosts) != envelope.source_url:
-        raise PrecheckRefusal(R_URL)
-    if not HEX_ID.fullmatch(envelope.commit):
-        raise PrecheckRefusal(R_COMMIT)
-    if not HEX_ID.fullmatch(envelope.tree):
-        raise PrecheckRefusal(R_TREE)
-    if envelope.verdict not in ("pass", "warn") or (envelope.verdict == "warn") != (envelope.exception_id is not None):
-        raise PrecheckRefusal(R_WARN if envelope.verdict == "warn" else R_ENVELOPE)
-    if not FINDING_ID.fullmatch(envelope.exception_id or "x") or not VERSION.fullmatch(envelope.scanner_version):
-        raise PrecheckRefusal(R_ENVELOPE)
-    if not all(FINDING_ID.fullmatch(f) for f in envelope.finding_ids):
-        raise PrecheckRefusal(R_FINDINGS)
-    created = _parse_stamp(envelope.created_at)
-    expires = _parse_stamp(envelope.expires_at)
-    if expires <= created or (expires - created).total_seconds() > MAX_TTL_SECONDS:
-        raise PrecheckRefusal(R_ENVELOPE)
+    created, expires = _parse_stamp(envelope.created_at), _parse_stamp(envelope.expires_at)
     if created > moment + timedelta(seconds=CLOCK_SKEW_SECONDS):
         raise PrecheckRefusal(R_ENVELOPE, "created in the future")
     if moment >= expires:
         raise PrecheckRefusal(R_EXPIRED)
-    if (envelope.exception_id is None) != (envelope.exception_expires_at is None):
-        raise PrecheckRefusal(R_ENVELOPE)
-    if envelope.exception_expires_at is not None:
-        exception_ends = _parse_stamp(envelope.exception_expires_at)
-        if expires > exception_ends:
-            raise PrecheckRefusal(R_ENVELOPE, "outlives its exception")
-        if moment >= exception_ends:
-            raise PrecheckRefusal(R_EXPIRED)
+    if envelope.exception_expires_at is not None and moment >= _parse_stamp(envelope.exception_expires_at):
+        raise PrecheckRefusal(R_EXPIRED)
     if envelope.policy_version != config.policy_version:
         raise PrecheckRefusal(R_POLICY)
-    ops = _check_operations(operations, config)
-    if not set(ops) <= set(envelope.allowed_operations):
+    if not set(_check_operations(operations, config)) <= set(envelope.allowed_operations):
         raise PrecheckRefusal(R_OPS)
 
 
