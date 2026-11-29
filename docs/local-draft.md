@@ -205,7 +205,7 @@ count is reported. A refusal names the rule and a count, never the matched text.
 | `unsafe-secret` | code-host, chat, payment and package tokens, cloud access key ids, signed web tokens, private key block markers, `Authorization` header text, a `bearer` or `basic` credential, and a long random-looking value assigned after a word such as key, token, secret, password or credential |
 | `unsafe-national-id` | United States, Canadian, United Kingdom and Spanish identifier shapes, and a value after a cue such as `SSN` or `passport number` |
 | `unsafe-phone` | telephone number shapes with separators, international `+` numbers, and digits after a cue such as `phone` or `mobile` |
-| `unsafe-address` | a house number followed by a street name and a street word (`Street`, `Ave`, `Boulevard`, ...), and `P.O. Box` numbers |
+| `unsafe-address` | a house number followed by a name and a street word or its abbreviation (`street`, `st`, `ave`, `rd`, `drive`, `dr`, `way`, ...) in any case, and `P.O. Box` numbers; a name made only of ordinary prose words (`2 tests in place`) is not read as a street |
 | `unsafe-command` | shell command lines (below) |
 
 These are limits, not guarantees. Arbitrary names, free-form personal details, an address written in words, a number
@@ -218,6 +218,13 @@ command name followed by an argument. Backslash continuations are joined first, 
 command. The names cover file removal, copy, move, permission and ownership changes, network fetchers, privilege and
 service tools, editors, interpreters, package managers, version control and container tools, and a redirection to a
 file (`> notes.txt`, `>> /etc/x`) after a command-shaped statement or a heredoc.
+
+Wrappers are unwrapped with their own options and operands, so the wrapped command is found behind `env -u NAME`,
+`env -S '...'`, `nice -n 5`, `timeout 5`, `time -p`, `ionice -c 3`, `stdbuf -o0`, `flock FILE`, `exec -a NAME`,
+`command`, `builtin`, `setsid`, `busybox` and nested chains of them (the wrapper words match in any case). A shell
+(`bash`, `sh`, `zsh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`, `ash` and similar) or an interpreter (`python`, `perl`,
+`ruby`, `node`, `php`, `lua`, `pwsh`) is refused in lowercase with anything after it, and in any other case when a
+flag, path, variable, quote or inline-program flag (`-c`, `-e`, `-r`, `-Command`) follows.
 
 The trade is deliberate: ordinary prose that starts a line with a command word is over-blocked, for example
 `find the cause` or a bullet `- make sure it runs`. Words that are also common English (`find`, `make`, `go`, `install`,
@@ -246,7 +253,8 @@ python scripts/gfm_differential.py --write    # the same, then rewrite tests/dat
 python scripts/gfm_differential.py --replay   # no network: the checked-in fixture against the current rules
 ```
 
-`--replay` validates the fixture first (schema, corpus version, digest, the exact generated case ids and texts, the
+`--replay` opens the fixture without following a symlink and without blocking on a FIFO, requires a regular file, and
+refuses one larger than 4,000,000 bytes (the real fixture is about 416,000; the limit is ten times that) before reading it. It then validates the fixture (schema, corpus version, digest, the exact generated case ids and texts, the
 renderer metadata, the request count and at least 200 cases where GitHub produced an outside link) and exits non-zero
 for an empty, malformed or stale one. `--fixture PATH` is for replay only: `--write` refuses any path but the
 repository fixture, refuses a symlink or a non-regular file, and replaces the file atomically from the same directory.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix (#714, security review round 2): `safo-draft` command detection unwraps wrapper options and operands
+  (`env -u HOME rm x`, `env -S`, `nice`, `timeout`, `time`, `ionice`, `stdbuf`, `flock` and nested chains) and refuses
+  shells (`csh`, `tcsh`, `fish` and more) and inline-program interpreters in any case; the street-address rule is
+  case-insensitive for the whole suffix vocabulary (`123 main rd`); the differential replay opens its fixture with
+  no-follow, non-blocking, regular-file and 4,000,000-byte limits.
 - Fix (#714, epic #657, security review round 1 of #687): `safo-draft` withholds every refused draft (the older
   private-value checks no longer echo it), refuses shell command lines, secret shapes, national-identifier, phone and
   street-address shapes on raw and normalized text (`src/safo/draftscan.py`), and never echoes a match. The differential

@@ -27,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,7 @@ CORPUS_VERSION = 1
 BATCH = 100
 PAUSE = 1.0  # seconds between requests
 GH_TIMEOUT = 60
+MAX_FIXTURE_BYTES = 4_000_000  # the real fixture is about 416 KB; ten times that is far past any honest refresh
 MIN_OUTSIDE = 200  # a fixture where GitHub linked fewer cases than this proves nothing
 HOSTS = ("a1.example.invalid", "a2.example.test", "a3.example.com")
 
@@ -388,10 +390,26 @@ def validate_fixture(data: object) -> dict[str, Any]:
     return data
 
 
-def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
+def _read_bounded(path: Path) -> bytes:
+    """Read a regular file of at most MAX_FIXTURE_BYTES, never following a symlink and never blocking on a FIFO."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as problem:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as problem:
+        raise FixtureError(f"cannot open the fixture: {type(problem).__name__}") from None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        _need(stat.S_ISREG(info.st_mode), "the fixture is not a regular file")
+        _need(info.st_size <= MAX_FIXTURE_BYTES, f"the fixture is larger than {MAX_FIXTURE_BYTES} bytes")
+        data = handle.read(MAX_FIXTURE_BYTES + 1)  # a file that grew after fstat is still cut here
+    _need(len(data) <= MAX_FIXTURE_BYTES, f"the fixture is larger than {MAX_FIXTURE_BYTES} bytes")
+    return data
+
+
+def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
+    raw = _read_bounded(path)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as problem:
         raise FixtureError(f"cannot read the fixture: {type(problem).__name__}") from None
     return validate_fixture(data)
 

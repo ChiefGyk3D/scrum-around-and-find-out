@@ -117,13 +117,100 @@ _PHONE = re.compile(
 )
 _PHONE_INTL = re.compile(r"(?<![\w+])\+\d{1,3}(?:[ .-]?\d{1,5}){2,5}(?![\w-])")
 _PHONE_CUE = re.compile(r"(?i)\b(?:phone|tel|telephone|mobile|cell|fax|whatsapp)\b[\s:#=.]*(\+?[\d(][\d\s().-]{5,}\d)")
-_STREET_WORDS = r"(?:[A-Z0-9][\w.'-]*\s+){1,4}"
-_STREET_TITLE = (
-    r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Way|Place|Pl|Terrace|Highway|Hwy|"
-    r"Parkway|Pkwy|Circle|Cir|Square|Sq)"
+_STREET_SUFFIX = (
+    r"(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|court|ct|way|place|pl|terrace|ter|highway|hwy|"
+    r"parkway|pkwy|circle|cir|square|sq)"
 )
-_ADDRESS = re.compile(rf"(?<![\w.#-])\d{{1,6}}[ \t]+{_STREET_WORDS}{_STREET_TITLE}\b")
-_ADDRESS_LONG = re.compile(r"(?i)(?<![\w.#-])\d{1,6}[ \t]+(?:[\w.'-]+[ \t]+){1,4}(?:street|avenue|boulevard)\b")
+# the whole vocabulary is case-insensitive (`123 main rd`); common words that sit before a suffix word in prose
+# (`2 tests in place`, `5 minutes drive`) are not street names, so a match that names only such words is skipped
+_ADDRESS = re.compile(rf"(?i)(?<![\w.#-])\d{{1,6}}[ \t]+((?:[\w.'-]+[ \t]+){{1,4}}){_STREET_SUFFIX}\b")
+_NOT_A_STREET = frozenset(
+    [
+        "a",
+        "an",
+        "the",
+        "in",
+        "on",
+        "of",
+        "to",
+        "by",
+        "for",
+        "and",
+        "or",
+        "is",
+        "are",
+        "was",
+        "were",
+        "at",
+        "as",
+        "it",
+        "its",
+        "this",
+        "that",
+        "new",
+        "more",
+        "other",
+        "same",
+        "one",
+        "two",
+        "no",
+        "all",
+        "any",
+        "some",
+        "each",
+        "every",
+        "test",
+        "tests",
+        "file",
+        "files",
+        "issue",
+        "issues",
+        "item",
+        "items",
+        "line",
+        "lines",
+        "job",
+        "jobs",
+        "run",
+        "runs",
+        "retry",
+        "retries",
+        "time",
+        "times",
+        "check",
+        "checks",
+        "step",
+        "steps",
+        "minute",
+        "minutes",
+        "min",
+        "mins",
+        "second",
+        "seconds",
+        "sec",
+        "secs",
+        "hour",
+        "hours",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "ms",
+        "out",
+        "up",
+        "down",
+        "back",
+        "way",
+        "review",
+        "approval",
+        "pr",
+        "prs",
+    ]
+)
 _PO_BOX = re.compile(r"(?i)\bP\.?[ \t]?O\.?[ \t]+Box[ \t]+\d+")
 
 
@@ -142,8 +229,13 @@ def _phone_in(text: str) -> int:
     return n
 
 
+def _is_street(words: str) -> bool:
+    """A name made only of ordinary prose words is not a street; any other word makes it one."""
+    return any(w.strip(".,'-").lower() not in _NOT_A_STREET for w in words.split())
+
+
 def _address_in(text: str) -> int:
-    return len(_ADDRESS.findall(text)) + len(_ADDRESS_LONG.findall(text)) + len(_PO_BOX.findall(text))
+    return sum(1 for m in _ADDRESS.finditer(text) if _is_street(m.group(1))) + len(_PO_BOX.findall(text))
 
 
 def count_national_ids(text: str) -> int:
@@ -294,7 +386,42 @@ _CMD_TOOL = frozenset(
         "command",
     ]
 )
-_WRAPPERS = frozenset(["sudo", "doas", "env", "exec", "command", "nohup", "time", "nice", "xargs"])
+# Wrappers that run the command after their own options. Per wrapper: the short options that take a value, the long
+# options that take a value, and how many plain operands come before the wrapped command.
+_WRAPPERS: dict[str, tuple[str, frozenset[str], int]] = {
+    "env": ("uCaS", frozenset(["unset", "chdir", "argv0", "split-string", "block-signal", "default-signal"]), 0),
+    "sudo": ("ughpCDRTUrt", frozenset(["user", "group", "host", "prompt", "chdir", "role", "type"]), 0),
+    "doas": ("uC", frozenset(), 0),
+    "nice": ("n", frozenset(["adjustment"]), 0),
+    "nohup": ("", frozenset(), 0),
+    "time": ("fo", frozenset(["format", "output"]), 0),
+    "timeout": ("sk", frozenset(["signal", "kill-after"]), 1),
+    "xargs": ("IniPLdEsa", frozenset(["replace", "max-args", "max-procs", "delimiter", "arg-file"]), 0),
+    "exec": ("a", frozenset(), 0),
+    "command": ("", frozenset(), 0),
+    "builtin": ("", frozenset(), 0),
+    "setsid": ("", frozenset(), 0),
+    "ionice": ("cnpPt", frozenset(["class", "classdata", "pid"]), 0),
+    "stdbuf": ("ioe", frozenset(["input", "output", "error"]), 0),
+    "flock": ("wE", frozenset(["timeout", "conflict-exit-code"]), 1),
+    "taskset": ("c", frozenset(["cpu-list"]), 1),
+    "chrt": ("", frozenset(), 1),
+    "watch": ("ndw", frozenset(["interval"]), 0),
+    "strace": ("oeEpsPuabO", frozenset(["output", "expr"]), 0),
+    "busybox": ("", frozenset(), 0),
+}
+# Shell families run a script from a file, from standard input or inline (`-c`); an interpreter with an inline program
+# flag runs code. Both are refused in any case once anything follows them that is not plain prose.
+_SHELLS = frozenset(
+    ["bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "elvish", "nu", "xonsh"]
+)
+_INTERPRETERS = frozenset(
+    ["python", "perl", "ruby", "node", "nodejs", "php", "lua", "pwsh", "powershell", "deno", "bun"]
+)
+_INLINE_FLAG = re.compile(
+    r"(?i)(?:^|\s)(?:-[A-Za-z]*[ceErCp]\b|--(?:command|eval|print|exec)\b|-(?:command|encodedcommand|ec)\b)"
+)
+_QUOTE = re.compile(r"[\"']")
 _PROMPT = re.compile(r"^(?:PS [^>]*>|[$#%>])[ \t]+")
 _LEAD = re.compile(r"^(?:[ \t]*(?:>[ \t]?)+|[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+|[ \t]*#{1,6}[ \t]+|[ \t]+)")
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+")
@@ -336,25 +463,68 @@ def _strip_lead(segment: str) -> str:
     return segment.strip()
 
 
-def _is_command(segment: str) -> bool:
+def _family(name: str) -> str:
+    """A command name in lowercase, without a path or a trailing version (`/usr/bin/Python3.12` is `python`)."""
+    return re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].lower())
+
+
+def _unwrap(words: list[str]) -> tuple[list[str], str]:
+    """Drop wrapper words and their options. Returns the words that start the wrapped command and, for `env -S`, the
+    command string it names (which is checked as a command line of its own)."""
+    extra = ""
+    for _ in range(12):  # wrappers nest (`env nice timeout 5 rm x`); the depth is bounded
+        if len(words) < 2 or (name := words[0].rsplit("/", 1)[-1].lower()) not in _WRAPPERS:
+            break
+        short, long_opts, operands = _WRAPPERS[name]
+        rest = words[1:]
+        while rest and rest[0].startswith("-") and rest[0] != "-":
+            opt = rest.pop(0)
+            if opt == "--":
+                break
+            if opt.startswith("--"):
+                key, has_value, value = opt[2:].partition("=")
+                if key == "split-string":
+                    extra = " ".join([value, *rest]).strip()
+                if key in long_opts and not has_value and rest:
+                    rest.pop(0)
+                continue
+            for i, ch in enumerate(opt[1:], 1):
+                if ch in short:
+                    if ch == "S" and name == "env":
+                        extra = " ".join([opt[i + 1 :], *rest]).strip()
+                    if i == len(opt) - 1 and rest:
+                        rest.pop(0)  # the value is the next word
+                    break
+        if name == "env":
+            while rest and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", rest[0]):
+                rest.pop(0)  # NAME=value operands
+        del rest[:operands]
+        words = rest
+    return words, extra
+
+
+def _is_command(segment: str, depth: int = 0) -> bool:
     segment = _strip_lead(segment)
     while m := _ASSIGN_PREFIX.match(segment):
         segment = segment[m.end() :]
     words = segment.split()
-    while len(words) > 1 and words[0].lower().rsplit("/", 1)[-1] in _WRAPPERS:
-        if words[0].lower().rsplit("/", 1)[-1] in _CMD_ANY:
-            return True  # a privilege or exec wrapper followed by anything is already a command
-        words = words[1:]
-        while words and words[0].startswith("-"):
-            words = words[1:]
+    if words and words[0].rsplit("/", 1)[-1].lower() in _CMD_ANY and len(words) > 1:
+        return True  # sudo, doas, xargs, nohup and the rest: refused with anything after them
+    words, script = _unwrap(words)
+    if script and depth < 3 and _is_command(script.strip("'\""), depth + 1):
+        return True
     if len(words) < 2:
         return False
-    first = words[0].rstrip(":,")
-    name = first.rsplit("/", 1)[-1]
+    name = words[0].rstrip(":,").rsplit("/", 1)[-1]
+    fam = _family(name)
     rest = " ".join(words[1:])
-    if name.lower() in _CMD_ANY:
+    if fam in _CMD_ANY or name.lower() in _CMD_ANY:
         return True
-    if name.lower() in _CMD_TOOL:
+    if fam in _SHELLS or fam in _INTERPRETERS:
+        if name == name.lower():
+            return True
+        return bool(_ARGISH.search(" " + rest) or _QUOTE.search(rest) or _INLINE_FLAG.search(" " + rest))
+    if name.lower() in _CMD_TOOL or fam in _CMD_TOOL:
         return name == name.lower() or bool(_ARGISH.search(" " + rest))
     return False
 

@@ -180,6 +180,50 @@ COMMANDS = [
     "chown root file",
     "touch /tmp/x",
     "make install",
+    # wrapper option operands are not the wrapped command (round 2, F-06)
+    "env -u HOME rm victim",
+    "Env -u HOME rm victim",
+    "env -uHOME rm victim",
+    "env --unset=HOME rm victim",
+    "env --unset HOME rm victim",
+    "env -C /tmp rm victim",
+    "env -i FOO=1 rm victim",
+    "env -S 'rm victim'",
+    "env --split-string='rm victim'",
+    "env -- rm victim",
+    "nice -n 5 rm victim",
+    "nice -5 rm victim",
+    "time -p rm victim",
+    "time -o /tmp/t rm victim",
+    "timeout 5 rm victim",
+    "timeout -s KILL 5 rm victim",
+    "timeout -k 1 5 rm victim",
+    "setsid rm victim",
+    "ionice -c 3 rm victim",
+    "stdbuf -o0 rm victim",
+    "flock /tmp/lock rm victim",
+    "exec -a name rm victim",
+    "command -p rm victim",
+    "builtin rm victim",
+    "busybox rm victim",
+    "env nice timeout 5 env -u X rm victim",
+    "Bash 'rm victim'",
+    "BASH -c 'rm victim'",
+    "csh -c 'rm victim'",
+    "tcsh -c 'rm victim'",
+    "Fish -c 'rm victim'",
+    "ksh -c 'rm victim'",
+    "Dash -c 'rm victim'",
+    "zsh -ec 'rm victim'",
+    "ash -c 'rm victim'",
+    "Python3 -c 'print(1)'",
+    "python3.12 -c 'print(1)'",
+    "Perl -e 'unlink 1'",
+    "RUBY -e 'x'",
+    "Node -e 'x'",
+    "php -r 'x();'",
+    "PowerShell -Command x",
+    "sh -c 'x'",
 ]
 
 
@@ -268,3 +312,73 @@ def test_hostile_long_runs_are_scanned_in_bounded_time(text: str) -> None:
     start = time.monotonic()
     localdraft._unsafe_output_reasons(text)
     assert time.monotonic() - start < 5
+
+
+_SUFFIXES = [
+    "street",
+    "st",
+    "avenue",
+    "ave",
+    "road",
+    "rd",
+    "boulevard",
+    "blvd",
+    "lane",
+    "ln",
+    "drive",
+    "dr",
+    "court",
+    "ct",
+    "way",
+    "place",
+    "pl",
+    "terrace",
+    "ter",
+    "highway",
+    "hwy",
+    "parkway",
+    "pkwy",
+    "circle",
+    "cir",
+    "square",
+    "sq",
+]
+
+
+@pytest.mark.parametrize("suffix", _SUFFIXES)
+@pytest.mark.parametrize("shape", ["lower", "mixed", "upper", "dotted"])
+def test_every_address_suffix_is_matched_in_any_case(suffix: str, shape: str) -> None:
+    word = {"lower": suffix, "mixed": suffix.capitalize(), "upper": suffix.upper(), "dotted": suffix + "."}[shape]
+    text = f"lives at 123 main {word}"
+    assert any(r.startswith("unsafe-address count=") for r in localdraft.check_draft("comment", None, text)), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Fixed 2 tests in place.",
+        "Took 5 minutes drive time.",
+        "Ran 3 jobs by the way.",
+        "Closed 12 issues on the way out.",
+        "Added 4 new tests to the court of review.",
+    ],
+)
+def test_prose_with_a_suffix_word_still_passes(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Time to ship it.",
+        "env vars are set in CI.",
+        "nice work on the review.",
+        "Exec summary is below.",
+        "Bash is the default shell here.",
+        "Python is installed on the runner.",
+        "timeout is five seconds.",
+        "command not found was the error.",
+    ],
+)
+def test_wrapper_words_in_prose_still_pass(text: str) -> None:
+    assert localdraft.check_draft("comment", None, text) == [], text

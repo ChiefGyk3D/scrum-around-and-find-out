@@ -243,3 +243,48 @@ def test_write_fixture_will_not_write_an_invalid_fixture(tmp_path: Path, monkeyp
     with pytest.raises(gd.FixtureError):
         gd.write_fixture({"cases": {}}, target)
     assert not target.exists()
+
+
+# F-08 of the round 2 review: replay opens the fixture without blocking, without following links, and bounded.
+def _no_hang(seconds: int = 10) -> None:
+    import signal
+
+    def boom(*_: object) -> None:
+        raise AssertionError("replay blocked")
+
+    signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+
+
+def test_replay_refuses_a_fifo_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "f.json"
+    os.mkfifo(fifo)
+    _no_hang()
+    try:
+        assert gd.main(["--replay", "--fixture", str(fifo)]) != 0
+    finally:
+        import signal
+
+        signal.alarm(0)
+
+
+def test_replay_refuses_a_symlinked_fixture(tmp_path: Path) -> None:
+    link = tmp_path / "link.json"
+    link.symlink_to(gd.FIXTURE)
+    with pytest.raises(gd.FixtureError):
+        gd.load_fixture(link)
+    assert gd.main(["--replay", "--fixture", str(link)]) != 0
+
+
+def test_replay_refuses_an_oversized_fixture_before_reading(tmp_path: Path) -> None:
+    big = tmp_path / "big.json"
+    with big.open("wb") as handle:
+        handle.truncate(gd.MAX_FIXTURE_BYTES + 1)  # sparse: nothing is written, the size alone is refused
+    with pytest.raises(gd.FixtureError, match="larger than"):
+        gd.load_fixture(big)
+    assert gd.main(["--replay", "--fixture", str(big)]) != 0
+
+
+def test_real_fixture_fits_the_limit_with_headroom() -> None:
+    assert gd.FIXTURE.stat().st_size * 4 < gd.MAX_FIXTURE_BYTES
+    assert gd.main(["--replay"]) == 0
