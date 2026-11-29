@@ -128,7 +128,9 @@ _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a 
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
-_URL = re.compile(r"(?i)\b(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
+# GitHub autolinks after `_`, `*`, `~` and `(`: only characters that extend a longer token may precede a link.
+_LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
+_URL = re.compile(rf"(?i){_LINK_BEFORE}(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
@@ -138,7 +140,7 @@ _PIPE_TO_SHELL = re.compile(
     r"(?im)\|[ \t]*(?:(?:sudo|doas|env|exec|command|nohup)(?:[ \t]+-\S+)*[ \t]+)*"
     r"(?:[^\s|]*/)?(?:ba|z|k|da|fi|c|tc|a)?sh(?:ell)?(?:[ \t;&|)]|$)"
 )  # a pipe into a shell, bare, path-qualified (`/bin/sh`) or behind a wrapper (`sudo sh`)
-_WWW = re.compile(r"(?i)(?<![\w./@-])www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
+_WWW = re.compile(rf"(?i){_LINK_BEFORE}www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
 _OPTION_LINE = re.compile(r"(?m)^--")
 _BIDI = frozenset(chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x061C, 0x200E, 0x200F))
 _DRAFT_LINK_HOSTS = ("github.com", "docs.github.com", "claude.com")

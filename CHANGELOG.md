@@ -12,6 +12,7 @@
   ones are refused; state updates are locked and atomic; a malformed latest transcript row or a cut window fails closed;
   `safo ready` validates ids, treats any assigned agent as running, bounds its file read and sanitizes its output; the
   legacy `SAFO_IDLE_QUEUE` path is documented as deliberate.
+- Fix (#679): the bare `www.` and URL-scheme link rules in `safo-draft` no longer treat `_` as part of a word, so `_www.host/p` and `_https://host/p` (autolinked by GitHub) are checked against the link-host allowlist; letters, digits, dot, slash, at-sign and hyphen still bind the host to a longer token.
 
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
