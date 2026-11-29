@@ -7,6 +7,14 @@
   replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and
   `xmpp:` links, now refused; `www.`, `https://`, `ftp://`, protocol-relative, entity and HTML forms had none. Docs:
   `docs/local-draft.md`.
+- Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
+  lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
+  fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
+  closed: the output is withheld, nothing is filed (exit 1), and the event is logged. New `untrusted-events.jsonl`
+  records block, canary-hit and validator-reject events as path id, reason code and counts only, never prompt or
+  output text. Not yet covered: the other model paths in `docs/untrusted-model-paths.md` (S4 to S6 stay OPEN).
+  Docs: `docs/untrusted-data-canaries.md`. Tests: `tests/test_canary.py`, `tests/test_localdraft.py`.
+
 - `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
   executable link schemes, shell-shaped text (no override flag; path-qualified and wrapped shell pipes included), bare `www.` links, malformed link destinations, option-shaped text, control and bidi characters,
   and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.
