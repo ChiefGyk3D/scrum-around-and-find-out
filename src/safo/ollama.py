@@ -14,12 +14,14 @@ import secrets
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from safo import netguard
-from safo.agentsfile import Endpoint
 from safo.bounded import MAX_BYTES, count, loads
 from safo.errors import ApiError, SafoError
+
+if TYPE_CHECKING:  # runtime import would close the cycle agentsfile -> guardcapture -> briefscan -> localdraft -> ollama
+    from safo.agentsfile import Endpoint
 
 PROBE_TIMEOUT = 3.0
 REPLY_TOKEN_RESERVE = 1024

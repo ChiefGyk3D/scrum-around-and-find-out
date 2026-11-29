@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from safo import netguard
+from safo import guardcapture, netguard
 from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
 from safo.profile import Budget, Profile, check_profiles, parse_profile, template_path_problem
@@ -245,6 +245,7 @@ class AgentsFile:
     promotion: Promotion = field(default_factory=Promotion)
     profile_migration: tuple[str, ...] = ()  # the cohort members still allowed to have no profile
     evidence_sources: EvidenceSources = field(default_factory=EvidenceSources)
+    guard_capture: guardcapture.Config = field(default_factory=guardcapture.Config)
 
     def agent(self, agent_id: str) -> Agent:
         found = next((a for a in self.agents if a.id == agent_id), None)
@@ -534,6 +535,28 @@ def _evidence_sources(r: Reader, value: object) -> EvidenceSources:
     return EvidenceSources(**out)
 
 
+def _guard_capture(r: Reader, value: object) -> guardcapture.Config:
+    default = guardcapture.Config()
+    m = r.mapping(
+        value if value is not None else {},
+        "guard_capture",
+        {"enabled", "max_bytes", "retention_days", "directory"},
+    )
+    enabled = m.get("enabled", default.enabled)
+    if not isinstance(enabled, bool):
+        raise r.fail("guard_capture.enabled", "expected true or false")
+    max_bytes = r.integer(m.get("max_bytes", default.max_bytes), "guard_capture.max_bytes", minimum=1024)
+    if max_bytes > 1024 * 1024 * 1024:
+        raise r.fail("guard_capture.max_bytes", "expected at most 1073741824")
+    days = r.integer(m.get("retention_days", default.retention_days), "guard_capture.retention_days", minimum=1)
+    if days > 365:
+        raise r.fail("guard_capture.retention_days", "expected at most 365")
+    directory = Path(r.string(m.get("directory", str(default.directory)), "guard_capture.directory"))
+    if not directory.is_absolute():
+        raise r.fail("guard_capture.directory", "expected an absolute path")
+    return guardcapture.Config(enabled, max_bytes, days, directory)
+
+
 def _migration(r: Reader, value: object, today: dt.date) -> tuple[str, ...]:
     m = r.mapping(value, "profile_migration", {"agents"}, {"agents"})
     listed: list[str] = []
@@ -567,6 +590,7 @@ def parse_agents(
             "profile_migration",
             "promotion",
             "evidence_sources",
+            "guard_capture",
         },
         {"version", "agents", "shapes"},
     )
@@ -706,6 +730,7 @@ def parse_agents(
         _promotion(r, top.get("promotion")),
         migrating,
         _evidence_sources(r, top.get("evidence_sources")),
+        _guard_capture(r, top.get("guard_capture")),
     )
 
 

@@ -59,6 +59,7 @@ def refused(match: str) -> pytest.RaisesExc[RefusedError]:
 # -- the signature ---------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_good_signature_names_the_enrolled_key(rig: Rig) -> None:
     who = geminisign.verify(rig.trust(), PAYLOAD, rig.sign())
     expected = subprocess.run(  # noqa: S603 - the system ssh-keygen, a path made by the test, no shell
@@ -67,18 +68,21 @@ def test_a_good_signature_names_the_enrolled_key(rig: Rig) -> None:
     assert who.label == "yubikey-a" and who.fingerprint in expected.stdout and not who.hardware
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_changed_payload_does_not_verify(rig: Rig) -> None:
     armor = rig.sign()
     with refused("does not verify"):
         geminisign.verify(rig.trust(), PAYLOAD + b" ", armor)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_for_another_namespace_is_refused(rig: Rig) -> None:
     armor = rig.sign(namespace="file")
     with refused("namespace"):
         geminisign.verify(rig.trust(), PAYLOAD, armor)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_namespace_is_also_bound_by_openssh_itself(rig: Rig) -> None:
     """Even if our own namespace comparison were skipped, OpenSSH checks the namespace it is asked for."""
     armor = rig.sign(namespace="file")
@@ -94,12 +98,14 @@ def test_the_namespace_is_also_bound_by_openssh_itself(rig: Rig) -> None:
     assert ok is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_key_that_is_not_enrolled_is_refused(rig: Rig) -> None:
     with refused("not signed by an enrolled key"):
         geminisign.verify(rig.trust(), PAYLOAD, rig.sign(rig.b))
 
 
 @pytest.mark.parametrize("how", ["public key", "fingerprint"])
+@pytest.mark.needs_ssh_keygen
 def test_a_revoked_key_is_refused_even_while_it_is_still_enrolled(rig: Rig, how: str) -> None:
     armor = rig.sign()
     assert geminisign.verify(rig.trust(), PAYLOAD, armor).label == "yubikey-a"
@@ -113,6 +119,7 @@ def test_a_revoked_key_is_refused_even_while_it_is_still_enrolled(rig: Rig, how:
         geminisign.verify(rig.trust(), PAYLOAD, armor)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_revocation_list_that_cannot_be_read_blocks_everything(rig: Rig) -> None:
     rig.revoked.write_text("this is not a key\n")
     rig.revoked.chmod(0o644)
@@ -129,16 +136,19 @@ def test_garbage_is_not_a_signature(rig: Rig) -> None:
 # -- hardware by default ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_default_refuses_a_plain_software_key(rig: Rig) -> None:
     with refused("not a hardware key"):
         geminisign.verify(rig.trust(hardware=True), PAYLOAD, rig.sign())
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_software_key_works_only_with_the_written_opt_in(rig: Rig) -> None:
     rig.set_signers(signers_line("yubikey-a", rig.a.with_suffix(".pub")), "# safo: yubikey-a allow-software")
     assert geminisign.verify(rig.trust(hardware=True), PAYLOAD, rig.sign()).label == "yubikey-a"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_opt_in_for_a_label_that_is_not_enrolled_is_refused(rig: Rig) -> None:
     rig.set_signers(signers_line("yubikey-a", rig.a.with_suffix(".pub")), "# safo: typo-a allow-software")
     with refused("not enrolled"):
@@ -162,6 +172,8 @@ class SkRig(Rig):
         )
         self.verified_called = 0
         monkeypatch.setattr(geminisign, "_ssh_keygen_verify", self._ok)
+        # the binary is never run here, so its lookup is stubbed too: these tests need no OpenSSH client
+        monkeypatch.setattr(geminisign, "ssh_keygen", lambda: "/nonexistent/ssh-keygen")
 
     def _ok(self, *args: object) -> str:
         self.verified_called += 1
@@ -247,6 +259,7 @@ def test_labels_keys_and_types_are_checked(rig: Rig) -> None:
             geminisign.load_roster(rig.trust())
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_empty_allowed_signers_file_approves_nothing(rig: Rig) -> None:
     rig.set_signers("# nobody")
     with refused("not signed by an enrolled key"):
@@ -256,6 +269,7 @@ def test_an_empty_allowed_signers_file_approves_nothing(rig: Rig) -> None:
 # -- the trust files must not be writable by the agent's account -----------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_trust_file_must_be_owned_by_the_required_account(rig: Rig) -> None:
     with refused("not owned"):
         geminisign.verify(rig.trust(uid=os.geteuid() + 1), PAYLOAD, rig.sign())
@@ -440,6 +454,7 @@ def test_canonical_json_has_no_variance() -> None:
     assert geminisign.canonical({"b": 1, "a": "é"}) == '{"a":"\\u00e9","b":1}'
 
 
+@pytest.mark.needs_ssh_keygen
 def test_check_warns_about_a_tier_two_passkey_in_the_same_file(rig: Rig) -> None:
     rig.set_signers(
         signers_line("yubikey-a", rig.a.with_suffix(".pub")),
@@ -467,6 +482,7 @@ def windowed(rig: Rig, after: str = "", before: str = "") -> None:
     rig.set_signers(signers_line("yubikey-a", rig.a.with_suffix(".pub"), options=options))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_key_inside_its_window_signs(rig: Rig) -> None:
     windowed(rig, "20260101Z", "20261231235959Z")
     assert geminisign.verify(rig.trust(), PAYLOAD, rig.sign(), now=AT).label == "yubikey-a"
@@ -476,6 +492,7 @@ def test_a_key_inside_its_window_signs(rig: Rig) -> None:
     ("after", "before", "word"),
     [("", "20260101Z", "expired"), ("", "202610291959Z", "expired"), ("20270101Z", "", "not yet valid")],
 )
+@pytest.mark.needs_ssh_keygen
 def test_an_expired_or_not_yet_valid_key_is_refused_at_verify_and_shown_as_unusable(
     rig: Rig, after: str, before: str, word: str
 ) -> None:
@@ -487,6 +504,7 @@ def test_an_expired_or_not_yet_valid_key_is_refused_at_verify_and_shown_as_unusa
     assert problems and "no usable key" in problems[0]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_window_edges_are_inclusive_and_use_the_clock_it_is_given(rig: Rig) -> None:
     windowed(rig, "20261029195900Z", "20261029200000Z")
     assert geminisign.verify(rig.trust(), PAYLOAD, rig.sign(), now=AT).label == "yubikey-a"
@@ -496,6 +514,7 @@ def test_the_window_edges_are_inclusive_and_use_the_clock_it_is_given(rig: Rig) 
         geminisign.verify(rig.trust(), PAYLOAD, rig.sign(), now=AT - dt.timedelta(minutes=1, seconds=1))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_openssh_enforces_the_window_too_even_if_our_own_check_is_bypassed(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -532,6 +551,7 @@ def run_hook(
     return seen
 
 
+@pytest.mark.needs_ssh_keygen
 def test_inputs_replaced_between_the_decision_and_ssh_keygen_change_nothing(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -554,6 +574,7 @@ def test_inputs_replaced_between_the_decision_and_ssh_keygen_change_nothing(
         geminisign.verify(rig.trust(), target, old_genuine)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_ssh_keygen_gets_sealed_descriptors_and_the_message_on_stdin(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     seen = run_hook(rig, monkeypatch, lambda argv, kwargs: None)
     geminisign.verify(rig.trust(), PAYLOAD, rig.sign())
@@ -564,6 +585,7 @@ def test_ssh_keygen_gets_sealed_descriptors_and_the_message_on_stdin(rig: Rig, m
     assert kwargs["input"] == PAYLOAD and len(kwargs["pass_fds"]) == 2
 
 
+@pytest.mark.needs_ssh_keygen
 def test_signing_feeds_the_message_on_stdin_and_reads_the_signature_from_stdout(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -574,6 +596,7 @@ def test_signing_feeds_the_message_on_stdin_and_reads_the_signature_from_stdout(
     assert kwargs["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
 
 
+@pytest.mark.needs_ssh_keygen
 def test_without_sealed_memory_nothing_is_verified(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     armor = rig.sign()
 
@@ -585,6 +608,7 @@ def test_without_sealed_memory_nothing_is_verified(rig: Rig, monkeypatch: pytest
         geminisign.verify(rig.trust(), PAYLOAD, armor)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_key_ssh_keygen_names_must_be_the_one_that_was_parsed(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     other_fp = subprocess.run(  # noqa: S603 - the system ssh-keygen, a path made by the test, no shell
         [SSH_KEYGEN, "-lf", str(rig.b) + ".pub"], capture_output=True, text=True, check=True
@@ -606,6 +630,7 @@ def test_the_key_ssh_keygen_names_must_be_the_one_that_was_parsed(rig: Rig, monk
 # -- the revocation list is required, and a trust file is read to its end -------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_missing_revocation_file_refuses_verification_by_default(rig: Rig) -> None:
     strict = Trust(rig.signers, rig.revoked, os.geteuid(), False)
     assert strict.revocation_required is True
@@ -639,6 +664,7 @@ def test_a_sealed_file_cannot_be_written_resized_or_reopened_for_writing() -> No
         os.close(fd)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_label_ssh_keygen_names_must_be_the_one_that_was_checked(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     armor = rig.sign()
     fp = geminisign.load_roster(rig.trust()).keys[0].fingerprint

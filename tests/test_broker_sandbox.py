@@ -185,6 +185,7 @@ def test_the_total_deadline_ends_the_check_with_the_step_it_was_in(
     assert not outcome.ok and any("timed out" in line for line in outcome.steps), outcome.steps
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_unit_that_starts_but_answers_nothing_fails_each_step_without_hanging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

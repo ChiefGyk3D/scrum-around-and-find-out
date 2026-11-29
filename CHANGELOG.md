@@ -2,21 +2,13 @@
 
 ## Unreleased
 
-- Fix (#680, epic #629): every local-model path that carries untrusted text now uses a random per-call data delimiter,
-  repeats its instructions after the data, and refuses before generation when a UTF-8 byte estimate (one token per byte, an
-  upper bound) cannot fit the context with reply space reserved. Native Ollama calls guard against the smaller of the
-  `/api/ps` `context_length` and the `num_ctx` sent, and use the smallest configured window for an unknown model;
-  `localeval.run_one` records an over-window fixture as `failed`. Docs:
-  `docs/local-llm.md`. Tests: `tests/test_prompt_guard.py`, `tests/test_fake_model_server_consumer.py`.
-- Policy (#666, epic #657): provider-neutral agent sandbox policy table in `src/safo/agentpolicy.py` and
-  `docs/agent-sandbox-policy.md` (reader, reviewer, implementer, lead: read-only except the implementer, no sandbox
-  network except the implementer allowlist, no secrets, lead performs every external write). `safo-codex-run` now refuses an unknown class or any class
-  wider than its role's row. Owner decision 2026-11-29: implementers may be given an allowlist of HTTPS hosts
-  (`network_hosts` in the codex-run config, default `github.com` and `api.github.com`, validated); readers and
-  reviewers stay offline and agents never post comments. Codex host filtering is unverified, so the Codex sandbox stays
-  offline and the allowlist is policy only.
-  A bad `network_hosts` value is now a normal exit-2 refusal, not a traceback (review thread on #700).
-  Tests: `tests/test_agentpolicy.py`, `tests/test_codexrun.py`.
+- Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
+  (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
+  and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
+  OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
+  Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
+  Review (PR 724): the tests that run the binary use the same resolved candidate as the gate (not a fixed
+  `/usr/bin`), the gate helper is `skip_marked_absent`, and the hardware-key flag tests run without the client.
 - Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
@@ -258,6 +250,7 @@
   pane `mods/ai-activity/`, which runs `safo-activity --table` only when it is on the path. Tests:
   `tests/test_activity.py` (loopback fake Ollama, fake `gh`, fixture rollouts and ledgers), `mods/ai-activity/hooks/ai-activity.test.tsx`.
   Docs: `docs/activity.md`. Process-launch hardening of the activity provider was added. Review follow-ups: the ledger tail was lowered from 2000 to 1000 lines (`LEDGER_TAIL_LINES`) in the CI-fix commit c9c97a2 so that parsing through the bounded JSON loader stays fast on a status line; a call started more than 1000 rows back can look absent. A refresh where most pull request reads fail now counts as failed and backs off; conditional requests (ETag), a 15-call budget with oldest-first rotation, paging to 10 pages, one bounded Ollama listing thread, and checks on cached counts. Earlier: views read the Copilot cache only and a single locked background refresh fetches it (call budget, rate-limit check, backoff, paging), the pane finds `gh` and `ss` again, and several smaller input and cache checks.
+Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the release step collects them.
 
 ## 0.2.0 (2026-11-09)
 
