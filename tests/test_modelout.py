@@ -131,6 +131,23 @@ def test_bounded_text_rejects_rendering_shell_and_invisible_controls(text: str, 
     assert caught.value.reason == reason and text not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see --!> here",
+        "<!-- note --!>",
+        "<img src=x",
+        "</b",
+        "<!DOCTYPE",
+        "<?xml",
+    ],
+)
+def test_bounded_text_rejects_every_html_comment_and_tag_form(text: str) -> None:
+    with pytest.raises(ModelOutputRejected) as caught:
+        bounded_text(text, 200)
+    assert caught.value.reason == "markup" and text not in str(caught.value)
+
+
 def test_bounded_text_accepts_clearly_plain_text_and_honors_length() -> None:
     assert bounded_text("A quiet week.", 20) == "A quiet week."
     with pytest.raises(ModelOutputRejected, match="text_too_long"):

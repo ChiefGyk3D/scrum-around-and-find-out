@@ -186,7 +186,10 @@ _SCHEME = re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|mailto:|tel:|data:|javascri
 _WWW = re.compile(r"(?i)(?<![\w])www\.")
 _DOMAIN = re.compile(r"(?i)(?<![\w@])(?:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.)+(?:[a-z]{2,63})(?:[/?:#]|\b)")
 _DEFANGED = re.compile(r"(?i)(?:\bhxxps?://|(?:[a-z0-9-]+\[\.\])+(?:[a-z]{2,63})\b)")
-_HTML = re.compile(r"</?[a-zA-Z][^>]*>|<!--|-->")
+# Any "<" that opens a tag, end tag, markup declaration or processing instruction,
+# plus both comment closers ("-->" and the "--!>" form). Requiring a closing ">"
+# was the bug: an unterminated tag or a bare "--!>" passed the filter.
+_HTML = re.compile(r"<[!/?a-zA-Z]|-->|--!>")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _AUTOLINK = re.compile(r"<[^>]+>")
 _MARKDOWN = re.compile(
