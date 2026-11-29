@@ -128,9 +128,13 @@ _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a 
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
-# GitHub autolinks after `_`, `*`, `~` and `(`: only characters that extend a longer token may precede a link.
+# A bare `www.` host autolinks after start, whitespace, `_`, `*`, `~` and `(`; other characters extend a longer token.
 _LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
-_URL = re.compile(rf"(?i){_LINK_BEFORE}(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
+# A scheme URL is found by rewinding over letters only (cmark-gfm), so only a letter before it hides it: `xhttps://` is
+# the unsafe scheme `xhttps`, which GitHub leaves as text, while `-https://`, `.https://`, `/https://`, `@https://` and
+# `1https://` are all autolinked.
+_SCHEME_BEFORE = r"(?<![A-Za-z])"
+_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
