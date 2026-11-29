@@ -45,6 +45,7 @@ def call_request(rig: d.Rig) -> dict[str, Any]:
 # -- the happy path and what was signed --------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_text_call_runs_begin_then_one_call_and_prints_the_answer(rig: d.Rig) -> None:
     assert rig.run() == 0
     assert rig.broker.ops == ["begin", "call"]
@@ -56,6 +57,7 @@ def test_a_text_call_runs_begin_then_one_call_and_prints_the_answer(rig: d.Rig) 
     assert [c.closed for c in rig.broker.channels] == [True, True]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_steps_happen_in_the_designed_order(rig: d.Rig) -> None:
     rig.run()
     assert rig.events == TEXT_FLOW
@@ -76,6 +78,7 @@ def test_the_begin_request_asks_for_the_numbers_the_user_named(rig: d.Rig) -> No
     }
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_signed_text_is_the_text_sent_and_binds_the_broker_numbers(rig: d.Rig) -> None:
     rig.run()
     (payload,) = rig.signer.payloads
@@ -96,12 +99,14 @@ def test_the_signed_text_is_the_text_sent_and_binds_the_broker_numbers(rig: d.Ri
     assert call_request(rig)["prompt"] == d.PROMPT
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_signature_is_made_in_the_approval_namespace(rig: d.Rig) -> None:
     rig.run()
     armor = call_request(rig)["approval"]["signature"]
     assert geminisign.parse_signature(armor).namespace == geminisign.NAMESPACE
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_in_another_namespace_is_never_sent(rig: d.Rig, key: Path) -> None:
     rig.signer.armor_override = geminisign.sign(str(key), b"x", geminisign.DRYRUN_NAMESPACE, {})
     assert rig.run() == 2
@@ -121,6 +126,7 @@ def test_an_offer_that_has_already_expired_is_not_signed(rig: d.Rig) -> None:
     assert rig.signer.payloads == [] and rig.broker.ops == ["begin"]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_approval_that_ran_out_while_the_person_read_is_not_sent(rig: d.Rig) -> None:
     def slow(prompt: str) -> str:
         rig.clock.at += dt.timedelta(minutes=30)
@@ -131,6 +137,7 @@ def test_an_approval_that_ran_out_while_the_person_read_is_not_sent(rig: d.Rig) 
     assert rig.broker.ops == ["begin"] and "expired" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_call_signs_the_image_fields(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     rig.broker.answer("call", d.ok_call(text="", rcpt=d.image_receipt(), images=(d.PNG,)))
@@ -199,6 +206,7 @@ def test_the_screen_shows_the_cost_the_cap_and_the_digest(rig: d.Rig) -> None:
     assert "you are approving up to 0.5 USD on flat-test for job job-one" in screen
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_whole_prompt_is_shown_line_by_line_and_escaped(rig: d.Rig) -> None:
     prompt = "first line\nsecond ünïcode\n\x1b[31mred\x1b[0m and a tab\there\nlast-line-marker"
     rig.broker.answer("call", d.ok_call(rcpt=d.receipt(prompt)))
@@ -210,6 +218,7 @@ def test_the_whole_prompt_is_shown_line_by_line_and_escaped(rig: d.Rig) -> None:
     assert "the WHOLE prompt starts" in screen and "the prompt ends" in screen
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_prompt_of_exactly_the_limit_is_shown_to_its_last_character(rig: d.Rig) -> None:
     prompt = ("x" * (gemini.MAX_APPROVED_PROMPT_CHARS - 9)) + "ENDMARK-1"
     assert len(prompt) == gemini.MAX_APPROVED_PROMPT_CHARS
@@ -241,6 +250,7 @@ def test_a_private_term_hit_stops_everything(rig: d.Rig) -> None:
     assert rig.broker.opened == 0 and rig.signer.payloads == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_private_term_that_appears_only_at_the_second_check_stops_the_send(rig: d.Rig) -> None:
     seen: list[str] = []
 
@@ -261,6 +271,7 @@ def test_a_wrong_confirmation_signs_nothing_and_sends_nothing(key: Path, answer:
     assert r.signer.payloads == [] and r.broker.ops == ["begin"]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_confirmation_phrase_may_carry_surrounding_blanks(key: Path) -> None:
     r = d.make_rig(key, ["  approve job-one \n"])
     assert r.run() == 0
@@ -364,6 +375,7 @@ def test_a_begin_reply_that_never_comes_spends_nothing_and_says_so(rig: d.Rig) -
 
 
 @pytest.mark.parametrize("code", sorted(protocol.REPLY_CODES))
+@pytest.mark.needs_ssh_keygen
 def test_every_reply_code_to_a_call_maps_to_its_exit_and_one_safe_message(rig: d.Rig, code: str) -> None:
     extra: dict[str, Any] = {"receipt": d.receipt()} if code in CHARGE_CODES else {}
     rig.broker.answer("call", d.err(code, **extra))
@@ -379,12 +391,14 @@ def test_every_reply_code_to_a_call_maps_to_its_exit_and_one_safe_message(rig: d
     assert d.ANSWER not in rig.out.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_internal_failure_without_a_receipt_may_still_have_charged(rig: d.Rig) -> None:
     rig.broker.answer("call", d.err("internal"))
     assert rig.run() == 4
     assert CHARGED in rig.err.getvalue() and "no receipt arrived" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_rate_limited_shows_the_retry_hint_and_asks_for_nothing_more(rig: d.Rig) -> None:
     rig.broker.answer("call", d.err("rate_limited", receipt=d.receipt(actual_usd="0"), retry_after=30))
     assert rig.run() == 3
@@ -393,6 +407,7 @@ def test_rate_limited_shows_the_retry_hint_and_asks_for_nothing_more(rig: d.Rig)
 
 
 @pytest.mark.parametrize("hint", [-1, 86_401, "30", 1.5, True, None])
+@pytest.mark.needs_ssh_keygen
 def test_a_bad_retry_hint_makes_the_whole_reply_a_bad_reply(rig: d.Rig, hint: Any) -> None:
     rig.broker.answer("call", d.err("rate_limited", receipt=d.receipt(), retry_after=hint))
     assert rig.run() == 4, "the shared parser refuses it; it is neither a rate limit nor a success"
@@ -401,6 +416,7 @@ def test_a_bad_retry_hint_makes_the_whole_reply_a_bad_reply(rig: d.Rig, hint: An
     assert "rate_limited" not in text and rig.broker.ops == ["begin", "call"]
 
 
+@pytest.mark.needs_ssh_keygen
 def test_outcome_unknown_says_it_was_counted_and_not_repeated(rig: d.Rig) -> None:
     rig.broker.answer("call", d.err("outcome_unknown", receipt=d.receipt()))
     assert rig.run() == 4
@@ -408,6 +424,7 @@ def test_outcome_unknown_says_it_was_counted_and_not_repeated(rig: d.Rig) -> Non
 
 
 @pytest.mark.parametrize("code", ["busy", "disabled", "needs_block_approval"])
+@pytest.mark.needs_ssh_keygen
 def test_a_refusal_before_any_spend_says_no_receipt_was_issued(key: Path, code: str) -> None:
     r = d.make_rig(key)
     r.broker.answer("call", d.err(code))
@@ -415,6 +432,7 @@ def test_a_refusal_before_any_spend_says_no_receipt_was_issued(key: Path, code: 
     assert "no receipt was issued" in r.err.getvalue() and CHARGED not in r.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_needs_block_approval_does_not_ask_again_by_itself(rig: d.Rig) -> None:
     rig.broker.answer("call", d.err("needs_block_approval"))
     assert rig.run() == 2
@@ -437,19 +455,23 @@ def lost(rig: d.Rig, items: list[d.Item]) -> str:
     return text
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_truncated_reply_is_outcome_unknown(rig: d.Rig) -> None:
     whole = d.raw(d.ok_call()[0])
     assert "short reply" in lost(rig, [whole[: len(whole) // 2]])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_cut_inside_its_length_header_is_outcome_unknown(rig: d.Rig) -> None:
     assert "short reply" in lost(rig, [b"\x00\x00"])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_silent_close_after_the_request_is_outcome_unknown(rig: d.Rig) -> None:
     assert "short reply" in lost(rig, [])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_oversize_declared_reply_is_refused_without_reading_it(rig: d.Rig) -> None:
     huge = protocol.HEADER.pack(protocol.MAX_REPLY_FRAME + 1) + b"x" * 64
     assert "oversize reply" in lost(rig, [huge])
@@ -457,14 +479,17 @@ def test_an_oversize_declared_reply_is_refused_without_reading_it(rig: d.Rig) ->
     assert len(rig.broker.channels[1].asked) == 1, "the body of an oversize frame is not read"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reset_after_the_send_is_outcome_unknown_and_not_retried(rig: d.Rig) -> None:
     assert "connection lost" in lost(rig, [ConnectionResetError()])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_timeout_after_the_send_is_outcome_unknown_and_not_retried(rig: d.Rig) -> None:
     assert "timeout" in lost(rig, [TimeoutError()])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_deadline_that_has_passed_is_a_timeout(rig: d.Rig) -> None:
     def slow(fields: dict[str, Any]) -> list[d.Item]:
         rig.clock.advance(100_000)
@@ -475,6 +500,7 @@ def test_a_deadline_that_has_passed_is_a_timeout(rig: d.Rig) -> None:
     assert "timeout" in rig.err.getvalue() and rig.broker.opened == 2
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_wait_is_bounded_by_the_configured_seconds(rig: d.Rig) -> None:
     rig.run()
     waits = rig.broker.channels[1].timeouts
@@ -494,23 +520,27 @@ def test_the_wait_is_bounded_by_the_configured_seconds(rig: d.Rig) -> None:
         b'{"v":1,"ok":false}',
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_malformed_reply_is_outcome_unknown(key: Path, body: bytes) -> None:
     assert "malformed reply" in lost(d.make_rig(key), [d.reply_frame(body)])
 
 
 @pytest.mark.parametrize("tweak", [{"message": "all fine"}, {"exit": 0}, {"code": "made_up"}])
+@pytest.mark.needs_ssh_keygen
 def test_an_error_reply_with_the_wrong_sentence_exit_or_code_is_malformed(key: Path, tweak: dict[str, Any]) -> None:
     body = json.loads(protocol.error_body("busy"))
     body.update(tweak)
     assert "malformed reply" in lost(d.make_rig(key), [d.reply_frame(json.dumps(body).encode())])
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_send_failure_on_the_call_is_treated_as_unknown(rig: d.Rig) -> None:
     rig.broker.send_error[1] = BrokenPipeError()
     assert rig.run() == 4
     assert CHARGED in rig.err.getvalue() and rig.broker.ops == ["begin"] and rig.broker.opened == 2
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_connect_failure_for_the_call_is_nothing_sent(rig: d.Rig) -> None:
     rig.broker.connect_error[1] = ConnectionRefusedError()
     assert rig.run() == 2
@@ -518,12 +548,14 @@ def test_a_connect_failure_for_the_call_is_nothing_sent(rig: d.Rig) -> None:
     assert "approval" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_keyboard_interrupt_while_waiting_is_outcome_unknown(rig: d.Rig) -> None:
     rig.broker.answer("call", [KeyboardInterrupt()])
     assert rig.run() == 4
     assert CHARGED in rig.err.getvalue() and "(interrupted)" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_reply_for_another_prompt_is_discarded(rig: d.Rig) -> None:
     rig.broker.answer("call", d.ok_call(rcpt=d.receipt("a completely different prompt")))
     assert rig.run() == 4
@@ -543,18 +575,21 @@ def test_a_reply_for_another_prompt_is_discarded(rig: d.Rig) -> None:
         {"image_size": "2K"},
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_receipt_for_another_nonce_epoch_model_or_shape_is_discarded(rig: d.Rig, over: dict[str, Any]) -> None:
     rig.broker.answer("call", d.ok_call(rcpt=d.receipt(**over)))
     assert rig.run() == 4
     assert d.ANSWER not in rig.everything and CHARGED in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_error_reply_with_another_digest_is_not_trusted(rig: d.Rig) -> None:
     rig.broker.answer("call", d.err("vendor_refused", receipt=d.receipt("a different prompt")))
     assert rig.run() == 4
     assert "vendor_refused" not in rig.err.getvalue() and "does not belong to this request" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_digest_that_differs_in_one_character_is_discarded(rig: d.Rig) -> None:
     digest = gemini.prompt_binding(d.PROMPT)[0]
     flipped = digest[:-1] + ("0" if digest[-1] != "0" else "1")
@@ -562,6 +597,7 @@ def test_a_digest_that_differs_in_one_character_is_discarded(rig: d.Rig) -> None
     assert rig.run() == 4 and d.ANSWER not in rig.everything
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_success_without_a_receipt_is_discarded(rig: d.Rig) -> None:
     rig.broker.answer("call", [d.reply_frame(protocol.ok_body({"text": d.ANSWER, "attachments": []}))])
     assert rig.run() == 4 and d.ANSWER not in rig.everything
@@ -584,17 +620,20 @@ def test_a_success_without_a_receipt_is_discarded(rig: d.Rig) -> None:
         {"ledger_head_after": "short"},
     ],
 )
+@pytest.mark.needs_ssh_keygen
 def test_a_receipt_with_a_field_of_the_wrong_shape_is_discarded(rig: d.Rig, over: dict[str, Any]) -> None:
     rig.broker.answer("call", d.ok_call(rcpt=d.receipt(**over)))
     assert rig.run() == 4 and d.ANSWER not in rig.everything
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_receipt_with_no_token_figures_is_accepted_and_says_unknown(rig: d.Rig) -> None:
     rig.broker.answer("call", d.ok_call(rcpt=d.receipt(tokens_in=None, tokens_out=None)))
     assert rig.run() == 0
     assert "tokens: unknown in, unknown out" in rig.out.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_text_reply_that_carries_an_attachment_is_discarded(rig: d.Rig) -> None:
     rig.broker.answer("call", d.ok_call(images=(d.PNG,)))
     assert rig.run() == 4 and d.ANSWER not in rig.everything and rig.writer.calls == []
@@ -603,6 +642,7 @@ def test_a_text_reply_that_carries_an_attachment_is_discarded(rig: d.Rig) -> Non
 # -- the answer is untrusted output ------------------------------------------------------------------------------------
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_answer_cannot_write_escapes_to_the_terminal(rig: d.Rig) -> None:
     nasty = "plain\x1b[2J\x1b]0;title\x07 bidi \u202e text \u2028 next ::set-output name=x::y\x00 nul"
     rig.broker.answer("call", d.ok_call(text=nasty))
@@ -612,6 +652,7 @@ def test_an_answer_cannot_write_escapes_to_the_terminal(rig: d.Rig) -> None:
     assert "\\x1b[2J" in out and "\\u202e" in out
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_answer_that_is_not_text_is_discarded(rig: d.Rig) -> None:
     rig.broker.answer("call", [d.reply_frame(protocol.ok_body({"receipt": d.receipt(), "text": 5, "attachments": []}))])
     assert rig.run() == 4
@@ -627,6 +668,7 @@ def image_rig(rig: d.Rig, data: bytes = d.PNG, mime: str = "image/png", **over: 
     rig.broker.answer("call", d.ok_call(text="", rcpt=receipt, images=(data,), desc=[d.described(data, mime)]))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_image_is_written_through_the_writer_and_only_its_summary_is_printed(rig: d.Rig) -> None:
     image_rig(rig)
     assert rig.run(d.image_params()) == 0
@@ -644,12 +686,14 @@ def test_an_image_is_written_through_the_writer_and_only_its_summary_is_printed(
     ("data", "mime", "kind"),
     [(d.PNG, "image/png", "png"), (d.JPEG, "image/jpeg", "jpeg"), (d.WEBP, "image/webp", "webp")],
 )
+@pytest.mark.needs_ssh_keygen
 def test_the_sniffed_type_is_printed_for_each_allowed_format(rig: d.Rig, data: bytes, mime: str, kind: str) -> None:
     image_rig(rig, data, mime)
     assert rig.run(d.image_params()) == 0
     assert f"type {kind})" in rig.out.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_sidecar_holds_the_receipt_and_says_unreviewed(rig: d.Rig) -> None:
     image_rig(rig)
     rig.run(d.image_params())
@@ -661,6 +705,7 @@ def test_the_sidecar_holds_the_receipt_and_says_unreviewed(rig: d.Rig) -> None:
     assert "receipt file:" in rig.out.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_sidecar_failure_is_a_warning_and_the_image_stays_saved(rig: d.Rig) -> None:
     image_rig(rig)
     rig.sidecar.fail = OSError("disk full")
@@ -668,6 +713,7 @@ def test_a_sidecar_failure_is_a_warning_and_the_image_stays_saved(rig: d.Rig) ->
     assert "the receipt file was not written" in rig.err.getvalue() and "disk full" not in rig.everything
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_tampered_attachment_is_not_written(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     tampered = d.PNG[:-1] + b"\x01"
@@ -679,6 +725,7 @@ def test_a_tampered_attachment_is_not_written(rig: d.Rig) -> None:
     assert "did not match its description" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_truncated_attachment_is_not_written(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     whole = d.ok_call(text="", rcpt=d.image_receipt(), images=(d.PNG,), desc=[d.described(d.PNG)])
@@ -688,6 +735,7 @@ def test_a_truncated_attachment_is_not_written(rig: d.Rig) -> None:
     assert "did not arrive whole" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_attachment_longer_than_described_is_not_written(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     head = d.ok_call(text="", rcpt=d.image_receipt(d.PNG), images=(), desc=[d.described(d.PNG)])
@@ -695,6 +743,7 @@ def test_an_attachment_longer_than_described_is_not_written(rig: d.Rig) -> None:
     assert rig.run(d.image_params()) == 4 and rig.writer.calls == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_missing_attachment_for_an_image_call_is_reported(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     rig.broker.answer("call", d.ok_call(text="", rcpt=d.image_receipt(d.PNG, images=[]), images=()))
@@ -702,6 +751,7 @@ def test_a_missing_attachment_for_an_image_call_is_reported(rig: d.Rig) -> None:
     assert CHARGED in rig.err.getvalue() and "the reply carried no image" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_receipt_that_disagrees_with_the_attachment_description_is_discarded(rig: d.Rig) -> None:
     rig.broker.answer("begin", d.offer_reply(thinking_level="minimal"))
     other = d.described(d.JPEG, "image/jpeg")
@@ -709,17 +759,20 @@ def test_a_receipt_that_disagrees_with_the_attachment_description_is_discarded(r
     assert rig.run(d.image_params()) == 4 and rig.writer.calls == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_bytes_whose_type_disagrees_with_the_named_mime_are_not_written(rig: d.Rig) -> None:
     image_rig(rig, d.JPEG, "image/png")
     assert rig.run(d.image_params()) == 4 and rig.writer.calls == []
     assert "image was NOT saved" in rig.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_bytes_that_are_not_an_image_are_not_written(rig: d.Rig) -> None:
     image_rig(rig, b"<html>not an image at all, long enough</html>", "image/png")
     assert rig.run(d.image_params()) == 4 and rig.writer.calls == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_writer_failure_says_money_was_spent_and_gives_the_digest(rig: d.Rig) -> None:
     image_rig(rig)
     rig.writer.fail = OSError("no space")
@@ -729,6 +782,7 @@ def test_a_writer_failure_says_money_was_spent_and_gives_the_digest(rig: d.Rig) 
     assert rig.sidecar.calls == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_name_never_comes_from_the_reply(rig: d.Rig) -> None:
     image_rig(rig)
     rig.broker.answer(
@@ -849,6 +903,7 @@ def test_the_signer_failure_text_never_reaches_the_user(key: Path) -> None:
     assert r.run() == 2 and "ZEBRA" not in r.err.getvalue()
 
 
+@pytest.mark.needs_ssh_keygen
 def test_no_failure_falls_back_to_the_free_tier(key: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def forbidden(*args: object, **kw: object) -> None:
         raise AssertionError("the free tier was called")
@@ -929,6 +984,7 @@ def test_only_the_first_bytes_name_an_image_type() -> None:
     assert client.sniff_image_type(b"GIF89a") is None and client.sniff_image_type(b"") is None
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_signature_with_a_non_ascii_tail_is_never_sent(rig: d.Rig, key: Path) -> None:
     good = geminisign.sign(str(key), b"x", geminisign.NAMESPACE, {})
     rig.signer.armor_override = good + "\u3000"
@@ -936,6 +992,7 @@ def test_a_signature_with_a_non_ascii_tail_is_never_sent(rig: d.Rig, key: Path) 
     assert rig.broker.ops == ["begin"] and rig.broker.opened == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_unexpected_failure_after_the_send_is_reported_as_possibly_charged(rig: d.Rig) -> None:
     def broken(data: bytes, directory: str, stem: str, limit: int) -> str:
         raise RuntimeError("ZEBRA-PROMPT-7731 inside a bug")
@@ -971,6 +1028,7 @@ def test_an_interrupt_at_the_confirmation_sends_nothing(rig: d.Rig) -> None:
     assert rig.run() == 130 and rig.signer.payloads == []
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_interrupt_after_the_reply_arrived_is_still_possibly_charged(rig: d.Rig) -> None:
     def interrupted(data: bytes, directory: str, stem: str, limit: int) -> str:
         raise KeyboardInterrupt
