@@ -15,6 +15,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from safo import bounded
+
 MAX_DEPTH = 64
 
 Kind = Literal["string", "text", "label", "integer", "object", "array", "boolean"]
@@ -70,27 +72,6 @@ class RejectionCounter:
         return dict(self._counts)
 
 
-class _DuplicateKey(ValueError):
-    pass
-
-
-class _NonfiniteNumber(ValueError):
-    pass
-
-
-def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise _DuplicateKey
-        result[key] = value
-    return result
-
-
-def _constant(_value: str) -> None:
-    raise _NonfiniteNumber
-
-
 def _check_depth(text: str) -> None:
     depth = 0
     quoted = escaped = False
@@ -116,15 +97,16 @@ _FENCE = re.compile(r"\A```(?:json)?[ \t]*\r?\n(?P<body>[\s\S]*?)\r?\n```\Z", re
 
 
 def _decode(text: str) -> Any:
+    """Decode through the one strict loader; size and depth were checked before this call."""
     reason: str
     try:
-        return json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
-    except _DuplicateKey:
+        return bounded.loads(text, limit=len(text))
+    except bounded.DuplicateKeyError:
         reason = "duplicate_key"
-    except _NonfiniteNumber:
-        reason = "nonfinite_number"
-    except (json.JSONDecodeError, UnicodeError):
+    except json.JSONDecodeError:
         reason = "invalid_json"
+    except ValueError:  # bounded.loads raises a plain ValueError for NaN and Infinity
+        reason = "nonfinite_number"
     raise ModelOutputRejected(reason)
 
 
