@@ -120,6 +120,11 @@ def test_bounded_text_rejects_links_and_common_defanging(text: str) -> None:
         ("run $(id)", "shell_construct"),
         ("use ${TOKEN}", "shell_construct"),
         ("words | sh", "shell_construct"),
+        ("words | cat", "shell_construct"),
+        ("words|cat", "shell_construct"),
+        ("first; second", "shell_construct"),
+        ("first && second", "shell_construct"),
+        ("first || second", "shell_construct"),
         ("command > output", "shell_construct"),
         ("two\nlines", "control_character"),
         ("safe\u202etxt", "bidi_override"),
@@ -150,6 +155,7 @@ def test_bounded_text_rejects_every_html_comment_and_tag_form(text: str) -> None
 
 def test_bounded_text_accepts_clearly_plain_text_and_honors_length() -> None:
     assert bounded_text("A quiet week.", 20) == "A quiet week."
+    assert bounded_text("Q&A and R&D notes, plain.", 40) == "Q&A and R&D notes, plain."
     with pytest.raises(ModelOutputRejected, match="text_too_long"):
         bounded_text("plain words", 5)
 

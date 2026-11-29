@@ -195,7 +195,9 @@ _AUTOLINK = re.compile(r"<[^>]+>")
 _MARKDOWN = re.compile(
     r"(?m)(?:^\s{0,3}(?:#{1,6}\s|>\s?|[-+*]\s|\d+[.)]\s)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\[[^]]+\]\([^)]*\))"
 )
-_SHELL = re.compile(r"`|\$\(|\$\{|\|\s*(?:ba|z|k|c|fi)?sh\b|(?:^|\s)(?:\d*>>?|\d*<<?)\s*\S")
+# Command substitution, command separators (";", "&&", and "||" through the "|" rule),
+# any pipe, and redirections. Every pipe is rejected, not only pipes into a shell.
+_SHELL = re.compile(r"`|\$\(|\$\{|[;|]|&&|(?:^|\s)(?:\d*>>?|\d*<<?)\s*\S")
 _BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
