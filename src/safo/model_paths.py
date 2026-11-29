@@ -174,7 +174,7 @@ MODEL_PATHS = (
                 ("Codex tools", "workspace write", "Codex authentication state"),
                 "model service network; sandbox network is configured off for tools",
                 "owner-only bounded prompt, secret scan, allow-list environment, policy-checked sandbox and timeout",
-                "tools and write access by design; sandbox mode and network are policy-enforced "
+                "tools and write access by design; sandbox mode and offline sandbox network are policy-enforced "
                 "(docs/agent-sandbox-policy.md), but authentication state is readable, the data block is not "
                 "enforced, and the lead-only external write is doctrine",
             ),

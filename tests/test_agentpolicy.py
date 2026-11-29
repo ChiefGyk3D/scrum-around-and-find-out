@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,9 +26,76 @@ def test_only_the_implementer_may_write_the_workspace() -> None:
     assert agentpolicy.POLICY["reviewer"].access == "read-only"
 
 
-def test_no_role_has_network_or_secrets_and_untrusted_text_is_delimited() -> None:
+def test_only_the_implementer_has_network_and_only_allowlisted_hosts_over_https() -> None:
     for role, pol in agentpolicy.POLICY.items():
-        assert pol.network is False, role
+        if role == "implementer":
+            assert pol.network_https_only is True
+            assert pol.network_hosts == agentpolicy.DEFAULT_IMPLEMENTER_HOSTS
+        else:
+            assert pol.network_hosts == (), role
+
+
+def test_the_default_allowlist_is_github_only() -> None:
+    assert agentpolicy.DEFAULT_IMPLEMENTER_HOSTS == ("github.com", "api.github.com")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "*", "*.github.com", "https://github.com", "github.com:443", "github.com/x", "127.0.0.1", "10.0.0.1",
+        "[::1]", "::1", "", "-a.com", "a..com", "localhost", "a_b.com", "x" * 300, "user@github.com", "0x7f000001",
+        "github.com.", 1, None,
+    ],
+)  # fmt: skip
+def test_hosts_refuse_wildcards_schemes_ports_paths_and_ip_literals(bad: object) -> None:
+    with pytest.raises(agentpolicy.PolicyError):
+        agentpolicy.validate_hosts([bad])
+
+
+def test_hosts_validation_normalizes_and_rejects_non_lists() -> None:
+    assert agentpolicy.validate_hosts(["GitHub.com", "example.org", "github.com"]) == ("github.com", "example.org")
+    for bad in ("github.com", {"a": 1}, ["a.com"] * 100):
+        with pytest.raises(agentpolicy.PolicyError):
+            agentpolicy.validate_hosts(bad)
+
+
+def test_an_operator_list_is_accepted_by_check_and_an_open_one_is_not() -> None:
+    mine = dataclasses.replace(agentpolicy.POLICY["implementer"], network_hosts=("example.org",))
+    agentpolicy.check("implementer", mine)
+    for hosts in (("*",), ("https://github.com",), ("1.2.3.4",)):
+        with pytest.raises(agentpolicy.PolicyError):
+            agentpolicy.check("implementer", dataclasses.replace(mine, network_hosts=hosts))
+    with pytest.raises(agentpolicy.PolicyError):
+        agentpolicy.check("implementer", dataclasses.replace(mine, network_https_only=False))
+
+
+@pytest.mark.parametrize("role", ["reader", "reviewer", "lead"])
+def test_any_network_host_for_another_role_is_refused(role: str) -> None:
+    with pytest.raises(agentpolicy.PolicyError):
+        agentpolicy.check(role, dataclasses.replace(agentpolicy.POLICY[role], network_hosts=("github.com",)))
+
+
+def test_the_configured_allowlist_is_read_validated_and_default_is_github(tmp_path: Path) -> None:
+    from codexrundata import make_world
+
+    world = make_world(tmp_path)
+    assert codexrun.configured_binaries(str(world.home)).network_hosts == agentpolicy.DEFAULT_IMPLEMENTER_HOSTS
+    world.configure(network_hosts=["example.org"])
+    assert codexrun.configured_binaries(str(world.home)).network_hosts == ("example.org",)
+    world.configure(network_hosts=["*"])
+    with pytest.raises(agentpolicy.PolicyError):
+        codexrun.configured_binaries(str(world.home))
+
+
+def test_the_sandbox_stays_offline_even_with_an_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Codex host filtering is not verified (docs/agent-sandbox-policy.md): the argv never turns network on.
+    argv = codexrun.build_argv("/x/codex", "implementer", "/w", "/o")
+    assert "sandbox_workspace_write.network_access=false" in argv
+    assert not any("network_access=true" in a or "allowed_domains" in a for a in argv)
+
+
+def test_no_role_has_secrets_and_untrusted_text_is_delimited() -> None:
+    for role, pol in agentpolicy.POLICY.items():
         assert pol.secrets is False, role
         assert pol.external_writer == "lead", role
         assert pol.untrusted_in_data_block is True, role
@@ -41,7 +109,8 @@ def test_unknown_role_is_refused() -> None:
 @pytest.mark.parametrize(
     "change",
     [
-        {"network": True},
+        {"network_hosts": ("*",)},
+        {"network_https_only": False},
         {"secrets": True},
         {"external_writer": "agent"},
         {"untrusted_in_data_block": False},

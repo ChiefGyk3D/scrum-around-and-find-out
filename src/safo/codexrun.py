@@ -635,6 +635,7 @@ class RunConfig:
     confine: bool
     ro_paths: tuple[str, ...]
     rw_paths: tuple[str, ...]
+    network_hosts: tuple[str, ...] = agentpolicy.DEFAULT_IMPLEMENTER_HOSTS  # policy only; the sandbox stays offline
 
 
 def _path_list(config: Mapping[str, object], key: str, home: str) -> tuple[str, ...]:
@@ -716,6 +717,9 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
         confine=confine,
         ro_paths=_path_list(config, "ro_paths", home),
         rw_paths=_path_list(config, "rw_paths", home),
+        network_hosts=agentpolicy.validate_hosts(
+            config.get("network_hosts", list(agentpolicy.DEFAULT_IMPLEMENTER_HOSTS))
+        ),
     )
 
 
