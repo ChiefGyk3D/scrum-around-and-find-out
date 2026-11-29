@@ -138,6 +138,59 @@ def test_plain_text_fragment_becomes_one_bullet(tmp_path: Path, capsys: pytest.C
     assert "### Fixed\n\n- Plain line\n  wrapped line\n" in done.stdout
 
 
+def test_duplicate_fragment_number_is_refused_and_both_named(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, module = repository(tmp_path)
+    changed = root / "changelog.d" / "715.changed.md"
+    fixed = root / "changelog.d" / "715.fixed.md"
+    changed.write_text("Changed behavior", encoding="utf-8")
+    fixed.write_text("Fixed behavior", encoding="utf-8")
+    before = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    done = run(module, capsys, "0.2.0", "2026-11-29")
+    assert done.returncode == 2
+    assert "changelog.d/715.changed.md" in done.stderr
+    assert "changelog.d/715.fixed.md" in done.stderr
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == before
+    assert changed.exists() and fixed.exists()
+
+
+def test_single_migration_fragment_with_prefix_zero_is_accepted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, module = repository(tmp_path)
+    (root / "changelog.d" / "0000.changed.md").write_text("Migrated block", encoding="utf-8")
+    done = run(module, capsys, "--dry-run", "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    assert "- Migrated block" in done.stdout
+
+
+def test_symlinked_changelog_is_refused_and_outside_file_untouched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, module = repository(tmp_path)
+    outside = tmp_path / "outside-notes.md"
+    outside.write_text("Private outside text\n", encoding="utf-8")
+    changelog = root / "CHANGELOG.md"
+    changelog.unlink()
+    changelog.symlink_to(outside)
+    (root / "changelog.d" / "9.added.md").write_text("New thing", encoding="utf-8")
+    reads: list[Path] = []
+    original_read_text = Path.read_text
+
+    def spy_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        reads.append(self)
+        return original_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    done = run(module, capsys, "0.2.0", "2026-11-29")
+    assert done.returncode == 2
+    assert "CHANGELOG.md" in done.stderr
+    assert not any(path.resolve() == outside.resolve() for path in reads)
+    assert outside.read_text(encoding="utf-8") == "Private outside text\n"
+    assert changelog.is_symlink()
+
+
 def test_real_changelog_dry_run_has_no_double_bullet(capsys: pytest.CaptureFixture[str]) -> None:
     spec = importlib.util.spec_from_file_location("collect_changelog_real", SCRIPT)
     assert spec is not None and spec.loader is not None

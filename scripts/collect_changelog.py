@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -37,7 +38,19 @@ def read_fragments() -> list[tuple[int, str, Path, str]]:
         if not text:
             raise CollectionError(f"empty changelog fragment: {path.relative_to(ROOT)}")
         found.append((int(match.group(1)), match.group(2), path, text))
+    seen: dict[int, Path] = {}
+    for number, _, path, _ in sorted(found, key=lambda item: (item[0], item[2].name)):
+        if number in seen:
+            raise CollectionError(
+                f"one changelog fragment per number: {seen[number].relative_to(ROOT)} and {path.relative_to(ROOT)}"
+            )
+        seen[number] = path
     return sorted(found, key=lambda item: (item[0], item[2].name))
+
+
+def require_regular_changelog() -> None:
+    if not stat.S_ISREG(os.lstat(CHANGELOG).st_mode):
+        raise CollectionError(f"CHANGELOG.md is not a regular file: {CHANGELOG.relative_to(ROOT)}")
 
 
 def bullet(text: str) -> str:
@@ -98,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(section, end="")
         else:
+            require_regular_changelog()
             write_atomic(CHANGELOG, insert_section(CHANGELOG.read_text(encoding="utf-8"), section))
         for _, _, path, _ in fragments:
             print(f"remove: {path.relative_to(ROOT)}")
