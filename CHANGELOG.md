@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Hardening (#707, review thread on PR 713): the email rule now matches both ways GitHub links an address. The corpus
+  grew to 3348 cases (every local-part mark at the start, middle and end, bare and in angle brackets, quoted and
+  unusual shapes, host shapes; 34 requests); the live run showed 100 fail-opens before the change (`<name!@host>`
+  with any mark outside `.+-_` at the end of the local part, `<name@host>` with a one-label host, and `name@.host`)
+  and 0 after. The scan is bounded: the old pattern took seconds on a long run with no match. Docs:
+  `docs/local-draft.md`.
 - Tests (#707, epic #629): add an opt-in differential test of the `safo-draft` link rules against GitHub's own Markdown
   renderer (`scripts/gfm_differential.py`, 2160 synthetic cases, 22 requests, fixture `tests/data/gfm_differential.json`
   replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and

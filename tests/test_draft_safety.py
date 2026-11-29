@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,67 @@ def test_hostile_draft_rules_return_code_and_count_without_text(rule: str, text:
     reasons = localdraft.check_draft("comment", None, text)
     assert any(reason.startswith(f"{rule} count=") for reason in reasons), reasons
     assert all(text not in reason for reason in reasons)
+
+
+# Forms GitHub rendered as a `mailto:` link in the live differential run (scripts/gfm_differential.py, corpus 2).
+# A bare address links through the autolink extension (letters, digits and `.+-_` before the `@`, a dot-separated
+# host that may start with a dot); one in angle brackets links through the wider cmark-gfm scanner grammar, with a
+# one-label host.
+_EMAIL_PUNCT = ".!#$%&'*+/=?^_`{|}~-"
+_LINKED_EMAILS = [
+    *(f"<1{ch}@evil.example>" for ch in _EMAIL_PUNCT),  # punctuation at the end of the local part
+    *(f"<{ch}1@evil.example>" for ch in _EMAIL_PUNCT if ch not in "!?"),  # at the start (`<!` and `<?` are HTML)
+    *(f"<1{ch}2@evil.example>" for ch in _EMAIL_PUNCT),  # in the middle
+    "<1@evil>",  # a one-label host
+    "<1@h1>",
+    "<1@x-y.evil.example>",
+    "<1@evil.example.>",
+    "a@.evil.example",  # a host that starts with a dot
+    "word a@.evil.example",
+    "*a@.evil.example*",
+    "a@evil.example.",
+    "a.b+c-d_e@sub.evil.example",
+    "a@x-y.evil.example",
+    "a@x1.evil.example",
+    "a@x_y.evil.example",
+]
+
+
+@pytest.mark.parametrize("text", _LINKED_EMAILS)
+def test_every_address_form_github_links_is_refused_even_with_mentions_allowed(text: str) -> None:
+    reasons = localdraft.check_draft("comment", None, text, mention_allow=("evil", "x-y", "h1"))
+    assert any(reason.startswith("unsafe-link-host count=") for reason in reasons), reasons
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Quoted "a b"@evil.example is text.',  # GitHub leaves a quoted local part as text
+        "Local a!@evil.example ends in a mark.",
+        "Local a$@evil.example ends in a mark.",
+        "Plain a@evil is a one-label host.",
+        "Double a@x..evil.example is not a host.",
+    ],
+)
+def test_address_forms_github_leaves_as_text_are_not_refused_by_the_link_rule(text: str) -> None:
+    reasons = localdraft.check_draft("comment", None, text, mention_allow=("evil", "x"))
+    assert not any(reason.startswith("unsafe-link") for reason in reasons), reasons
+
+
+def test_address_scan_is_bounded_on_hostile_input() -> None:
+    hostile = [
+        "<" + "a" * 20000,
+        "<a@" + "a-" * 8000,
+        "a@" + "a." * 8000 + "-",
+        "<1@" + ("a" * 62 + ".") * 300 + "!",
+        "<" + "a!" * 8000 + "@" + "b" * 62,
+        ("<a" * 5000) + "@x",
+        ("a@" * 8000),
+    ]
+    for text in hostile:
+        started = time.monotonic()
+        localdraft.check_draft("comment", None, text[: localdraft.MAX_CHECK_CHARS])
+        assert time.monotonic() - started < 2.0, text[:20]
 
 
 @pytest.mark.parametrize(

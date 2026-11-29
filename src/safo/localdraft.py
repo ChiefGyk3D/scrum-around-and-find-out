@@ -135,10 +135,20 @@ _LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
 # `1https://` are all autolinked.
 _SCHEME_BEFORE = r"(?<![A-Za-z])"
 _URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
-# GitHub autolinks a bare email address (`a@b.c`) to `mailto:`; found by differential test against GitHub's renderer
-# (scripts/gfm_differential.py). Any address is refused, because a mail link is never a link host on the allowlist; an
-# over-block of an address written as text, accepted on purpose: write `name at host` instead.
-_EMAIL = re.compile(r"(?i)[a-z0-9._+-]+@[a-z0-9_-]+(?:\.[a-z0-9_-]+)+")
+# GitHub links an email address in two ways, found by differential test against its renderer
+# (scripts/gfm_differential.py).
+# A bare address (`a@b.c`) goes through the autolink extension: letters, digits and `.+-_` before the `@`, then a
+# dot-separated host that may begin with a dot (`a@.b.c` links). An address in angle brackets goes through the wider
+# cmark-gfm scanner (scanners.re): the local part may hold `.!#$%&'*+/=?^_`{|}~-`, and a one-label host is enough. Any
+# address is refused, because a mail link is never a link host on the allowlist; the over-block of an address written
+# as text is accepted on purpose: write `name at host` instead. Forms GitHub leaves as text (a quoted local part, an
+# unlisted mark at the end of a bare local part) have no match here unless a shorter address inside them does.
+# the lookbehind starts a match only at the start of a run, so a long run with no `@` is scanned once, not per start
+_EMAIL = re.compile(r"(?i)(?<![a-z0-9._+-])[a-z0-9._+-]+@[a-z0-9_-]*(?:\.[a-z0-9_-]+)+")
+_ANGLE_EMAIL = re.compile(
+    r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,254}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*>"
+)
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
@@ -981,6 +991,7 @@ def _unsafe_output_reasons(
         destinations += [m.group() for m in _URL.finditer(text)]
     if "@" in text:
         destinations += [f"mailto:{m.group()}" for m in _EMAIL.finditer(text)]
+        destinations += [f"mailto:{m.group()[1:-1]}" for m in _ANGLE_EMAIL.finditer(text)]
     if "www." in folded:
         destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
     # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
