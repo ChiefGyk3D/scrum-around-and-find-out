@@ -118,3 +118,33 @@ def test_malformed_fragment_name_is_refused_and_named(tmp_path: Path, capsys: py
     assert "changelog.d/not-a-number.fixed.md" in done.stderr
     assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == before
     assert malformed.exists()
+
+
+def test_multi_bullet_fragment_passes_through_unwrapped(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, module = repository(tmp_path)
+    text = "- First entry\n  continued line\n- Second entry\n"
+    (root / "changelog.d" / "5.added.md").write_text(text, encoding="utf-8")
+    done = run(module, capsys, "--dry-run", "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    assert "### Added\n\n- First entry\n  continued line\n- Second entry\n" in done.stdout
+    assert "- - " not in done.stdout
+
+
+def test_plain_text_fragment_becomes_one_bullet(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, module = repository(tmp_path)
+    (root / "changelog.d" / "6.fixed.md").write_text("Plain line\nwrapped line", encoding="utf-8")
+    done = run(module, capsys, "--dry-run", "0.2.0", "2026-11-29")
+    assert done.returncode == 0, done.stderr
+    assert "### Fixed\n\n- Plain line\n  wrapped line\n" in done.stdout
+
+
+def test_real_changelog_dry_run_has_no_double_bullet(capsys: pytest.CaptureFixture[str]) -> None:
+    spec = importlib.util.spec_from_file_location("collect_changelog_real", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert SCRIPT.parent.parent == module.ROOT
+    done = run(module, capsys, "--dry-run", "0.3.0", "2026-12-01")
+    assert done.returncode == 0, done.stderr
+    assert "remove: changelog.d/0000.changed.md" in done.stdout, "the real fragment must be collected"
+    assert "- - " not in done.stdout

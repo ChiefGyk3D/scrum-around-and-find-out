@@ -41,6 +41,8 @@ def read_fragments() -> list[tuple[int, str, Path, str]]:
 
 
 def bullet(text: str) -> str:
+    if text.startswith("- "):  # already a bullet list (a migrated block): keep every line as written
+        return text
     lines = text.splitlines()
     return "- " + lines[0] + "".join(f"\n  {line}" for line in lines[1:])
 
