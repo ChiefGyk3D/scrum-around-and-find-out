@@ -20,7 +20,7 @@ from safo.context import LocalContext
 from safo.errors import SafoError
 from safo.localfiles import load_agents_for
 from safo.modelout import ModelOutputRejected, closed_label
-from safo.ollama import generate, probe
+from safo.ollama import build_guarded_prompt, generate, guard_context, probe
 from safo.routing import probes_by_id, resolve_endpoint
 from safo.statusgroups import PROSE_CLAUSES, Groups
 
@@ -39,14 +39,17 @@ def headline_decision(label: Headline | None) -> str | None:
     return label.value if label is not None else None
 
 
-def prompt_for(groups: Groups) -> str:
+def prompt_for(groups: Groups, loaded_ctx: int) -> str:
     c = groups.counts()
-    return (
+    instructions = (
         "Reply with exactly one of: A steady week. | A quiet week. | Work continues. "
-        "Use the exact spelling and punctuation, or reply with nothing. "
+        "Use the exact spelling and punctuation, or reply with nothing."
+    )
+    data = (
         f"Cards done since {groups.since.isoformat()}: {c['done']}. In progress: {c['progress']}. "
         f"Waiting on the maintainer: {c['waiting']}. Next: {c['next']}."
     )
+    return build_guarded_prompt(instructions, data, loaded_ctx)
 
 
 def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Groups) -> str | None:
@@ -64,12 +67,14 @@ def local_headline(env: Mapping[str, str], args: argparse.Namespace, groups: Gro
         endpoint, model, _ = resolve_endpoint(agent, shape, probes)
         if endpoint is None:
             return None
+        num_ctx = endpoint.ctx_for(model)
+        loaded_ctx = guard_context(probes[endpoint.id].context_for(model), num_ctx)
         answer = generate(
             endpoint,
             model,
-            prompt_for(groups),
+            prompt_for(groups, loaded_ctx),
             think=False,
-            num_ctx=endpoint.ctx_for(model),
+            num_ctx=num_ctx,
             timeout=TIMEOUT_SECONDS,
             keep_alive=endpoint.keep_alive_for(model),
         )

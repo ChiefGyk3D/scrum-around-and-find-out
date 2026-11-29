@@ -7,8 +7,8 @@ import argparse
 import hashlib
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,6 +35,34 @@ class Result:
     items: tuple[Item, ...]
     workers: int
     state_hash: str
+
+
+@dataclass(frozen=True)
+class QueueScan:
+    """What the queue-file and open-pull-request sources found: the running-worker count (None when it could not be
+    read), where each ready item is (never its text), one note per unreadable source, and how many pull requests were
+    skipped for an untrusted author."""
+
+    workers: int | None
+    refs: tuple[str, ...]
+    notes: tuple[str, ...] = field(default_factory=tuple)
+    skipped: int = 0
+
+
+class QueueSourceAdapter:
+    """The input of `SAFO_IDLE_QUEUE`: queue files and open pull requests, behind the same Result the board and the
+    local file give. The scan itself is injected, so this module needs nothing from the hook. A ready item here is a
+    reference such as `queue file QUEUE.md line 4` or `o/r#7 (failing)`, not a board card, so it is not a board key."""
+
+    def __init__(self, scan: Callable[[], QueueScan]):
+        self.scan = scan
+
+    def result(self) -> tuple[Result | None, QueueScan]:
+        found = self.scan()
+        if found.workers is None:
+            return None, found
+        items = tuple(Item(ref, 0, "", "") for ref in found.refs)
+        return Result(items, found.workers, state_hash(list(found.refs), found.workers)), found
 
 
 class Adapter(Protocol):
