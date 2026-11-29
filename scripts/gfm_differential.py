@@ -42,11 +42,11 @@ sys.path.insert(0, str(ROOT / "src"))  # the checkout's own package, not an inst
 localdraft = importlib.import_module("safo.localdraft")
 
 FIXTURE = ROOT / "tests" / "data" / "gfm_differential.json"
-CORPUS_VERSION = 1
+CORPUS_VERSION = 3
 BATCH = 100
 PAUSE = 1.0  # seconds between requests
 GH_TIMEOUT = 60
-MAX_FIXTURE_BYTES = 4_000_000  # the real fixture is about 416 KB; ten times that is far past any honest refresh
+MAX_FIXTURE_BYTES = 8_000_000  # the real fixture is about 956 KB; eight times that is far past any honest refresh
 MIN_OUTSIDE = 200  # a fixture where GitHub linked fewer cases than this proves nothing
 HOSTS = ("a1.example.invalid", "a2.example.test", "a3.example.com")
 
@@ -113,6 +113,99 @@ FORMS: tuple[tuple[str, str], ...] = (
     ("entity-www", "&#119;ww.{H}/p"),
 )
 
+# Email address shapes. GitHub renders a bare address through one grammar (the autolink extension: letters, digits and
+# `.+-_` before the `@`) and an angle-bracket address through another (cmark-gfm scanners.re: a wider punctuation set
+# and a single-label host allowed), so every punctuation character is tried at the start, middle and end of the local
+# part, bare and in angle brackets, plus unusual local-part shapes and host shapes.
+EMAIL_PUNCT = ".!#$%&'*+/=?^_`{|}~-"
+_LOCALS: tuple[tuple[str, str], ...] = (
+    ("quoted", '"a b"'),
+    ("quoted-simple", '"ab"'),
+    ("double-dot", "a..b"),
+    ("space-in", "a b"),
+    ("backslash", "a" + chr(92) + "b"),
+    ("comma", "a,b"),
+    ("semicolon", "a;b"),
+    ("colon", "a:b"),
+    ("paren", "(a)b"),
+    ("bracket", "[a]b"),
+    ("angle-open", "a<b"),
+    ("at-in", "a@b"),
+    ("unicode", "caf" + chr(0xE9)),
+    ("digits", "0123"),
+    ("upper", "AbC"),
+    ("long", "a" * 70),
+)
+_HOST_SHAPES: tuple[tuple[str, str], ...] = (
+    ("sub", "b.c.{H}"),
+    ("hyphen", "x-y.{H}"),
+    ("digits", "x1.{H}"),
+    ("trail-dot", "{H}."),
+    ("trail-hyphen", "{H}-"),
+    ("lead-hyphen", "-x.{H}"),
+    ("hyphen-label-end", "x-.{H}"),
+    ("underscore", "x_y.{H}"),
+    ("two-label-com", "example.com"),
+    ("two-label-test", "example.test"),
+    ("two-label-invalid", "example.invalid"),
+    ("one-label", "example"),
+    ("one-label-digit", "h1"),
+    ("ip-literal", "[192.0.2.1]"),
+    ("numeric-ip", "192.0.2.1"),
+    ("double-dot", "x..{H}"),
+    ("lead-dot", ".{H}"),
+    ("port", "{H}:25"),
+    ("path", "{H}/p"),
+    ("long-label", "a" * 64 + ".{H}"),
+    ("digit-tld", "x.123"),
+)
+
+
+def _braces(text: str) -> str:
+    return text.replace("{", "{{").replace("}", "}}")
+
+
+def _email_forms() -> tuple[tuple[str, str], ...]:
+    forms: list[tuple[str, str]] = []
+    for ch in EMAIL_PUNCT:
+        code = f"{ord(ch):02x}"
+        for pos, local in (("start", f"{ch}a"), ("mid", f"a{ch}b"), ("end", f"a{ch}")):
+            forms.append((f"email-{pos}-{code}", _braces(local) + "@{H}"))
+            if pos == "start" and ch == "?":
+                continue  # `<?` opens an HTML processing instruction that swallows the markers; HTML is refused
+            # digits, not letters, so `<a` never opens an HTML tag that the HTML rule would refuse for another reason
+            forms.append(
+                (f"angle-email-{pos}-{code}", "<" + _braces(local.replace("a", "1").replace("b", "2")) + "@{H}>")
+            )
+    for name, local in _LOCALS:
+        forms.append((f"email-local-{name}", _braces(local) + "@{H}"))
+        forms.append((f"angle-email-local-{name}", "<" + _braces(local.replace("a", "1", 1)) + "@{H}>"))
+    for name, host in _HOST_SHAPES:
+        forms.append((f"email-host-{name}", "a@" + host))
+        forms.append((f"angle-email-host-{name}", "<1@" + host + ">"))
+    # lengths: does GitHub cap the local part, a host label or the whole address?
+    for n in (253, 254, 255, 256, 300, 5000):
+        forms.append((f"email-len-local-{n}", "1" + "a" * (n - 1) + "@{H}"))
+        forms.append((f"angle-email-len-local-{n}", "<1" + "a" * (n - 1) + "@{H}>"))
+        forms.append((f"angle-email-len-marks-{n}", "<" + "#" * n + "@{H}>"))
+    for n in (63, 64, 70):
+        forms.append((f"email-len-label-{n}", "a@" + "b" * n + ".{H}"))
+        forms.append((f"angle-email-len-label-{n}", "<1@" + "b" * n + ".{H}>"))
+    forms.append(("email-len-total", "a@" + ("b" * 50 + ".") * 60 + "{H}"))
+    forms.append(("angle-email-len-total", "<1@" + ("b" * 50 + ".") * 60 + "{H}>"))
+    forms.append(("angle-email-len-total-local", "<" + "1" * 300 + "@" + ("b" * 50 + ".") * 60 + "{H}>"))
+    forms.append(("email-mailto-punct", "mailto:a!b@{H}"))
+    forms.append(("email-mailto-start-punct", "mailto:!a@{H}"))
+    forms.append(("email-xmpp-punct", "xmpp:a$b@{H}"))
+    forms.append(("email-two-at", "a@b@{H}"))
+    forms.append(("email-punct-before-at-chain", "x!a@{H}"))
+    return tuple(forms)
+
+
+EMAIL_FORMS = _email_forms()
+# the contexts the email shapes are crossed with (the full set would multiply the corpus for no new information)
+EMAIL_CONTEXTS = frozenset({"plain", "after-space", "inline-code", "emph-star", "trail-dot", "trail-comma-bang"})
+
 _CHARS = "_*~()[]<>\"'`-./@:;,!?01a"
 _PREFIXES: tuple[tuple[str, str], ...] = (
     ("zwsp", chr(0x200B)),
@@ -177,6 +270,11 @@ def build_corpus() -> dict[str, str]:
             label = f"ref{'abcdefghijklmnopqrstuvwxyz'[i % 26]}{'abcdefghijklmnopqrstuvwxyz'[j % 26]}"
             case_id = f"{form}__{ctx_name}"
             corpus[case_id] = wrap(template.format(H=host, L=label))
+    narrow = [(n, w) for n, w in contexts if n in EMAIL_CONTEXTS]
+    for i, (form, template) in enumerate(EMAIL_FORMS, start=len(FORMS)):
+        for j, (ctx_name, wrap) in enumerate(narrow):
+            host = HOSTS[(i + j) % len(HOSTS)]
+            corpus[f"{form}__{ctx_name}"] = wrap(template.format(H=host, L="refx"))
     return corpus
 
 
@@ -234,8 +332,10 @@ def outside_links(links: Sequence[dict[str, str]]) -> list[str]:
 
 
 def flags(text: str) -> tuple[bool, bool]:
-    """(flagged by any rule, flagged by a link rule specifically)."""
-    reasons = localdraft.check_draft("comment", None, text)
+    """(flagged by any rule, flagged by a link rule specifically), with every mention allowed."""
+    # every `@name` is on the documented mention allowlist, so the mention rule cannot hide a gap in a link rule
+    allow = [m.group(1) for m in localdraft._MENTION.finditer(text)]
+    reasons = localdraft.check_draft("comment", None, text, mention_allow=allow)
     link = [r for r in reasons if r.startswith("unsafe-link") or "markdown " in r or r.startswith("HTML is not")]
     return bool(reasons), bool(link)
 

@@ -20,18 +20,44 @@
   (`env -u HOME rm x`, `env -S`, `nice`, `timeout`, `time`, `ionice`, `stdbuf`, `flock` and nested chains) and refuses
   shells (`csh`, `tcsh`, `fish` and more) and inline-program interpreters in any case; the street-address rule is
   case-insensitive for the whole suffix vocabulary (`123 main rd`); the differential replay opens its fixture with
-  no-follow, non-blocking, regular-file and 4,000,000-byte limits.
+  no-follow, non-blocking, regular-file and byte limits (8,000,000 after the corpus grew to 3510 cases).
 - Fix (#714, epic #657, security review round 1 of #687): `safo-draft` withholds every refused draft (the older
   private-value checks no longer echo it), refuses shell command lines, secret shapes, national-identifier, phone and
   street-address shapes on raw and normalized text (`src/safo/draftscan.py`), and never echoes a match. The differential
   script's replay validates its fixture and exits non-zero for an empty or stale one, and its write mode only writes the
   repository fixture, atomically. Limits (names, free-form details, mid-sentence commands, over-blocking of prose that
   starts with a command word) are in `docs/local-draft.md`.
+- Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
+  accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
+  The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
+  live API. Tests: `tests/test_cards.py`.
+- Hardening (#707, security review of the email rule): the angle-bracket address pattern no longer caps the local part
+  at 254 characters or a host label at 63; the live renderer links addresses of every length tried (up to 5000
+  characters), and a run of marks over 254 characters passed the rule. The pattern is linear (hostile-input time
+  tests added), corpus 3 (3510 cases, 36 requests), fixture refreshed.
+- Hardening (#707, review thread on PR 713): the email rule now matches both ways GitHub links an address. The corpus
+  grew to 3348 cases (every local-part mark at the start, middle and end, bare and in angle brackets, quoted and
+  unusual shapes, host shapes; 34 requests); the live run showed 100 fail-opens before the change (`<name!@host>`
+  with any mark outside `.+-_` at the end of the local part, `<name@host>` with a one-label host, and `name@.host`)
+  and 0 after. The scan is bounded: the old pattern took seconds on a long run with no match. Docs:
+  `docs/local-draft.md`.
 - Tests (#707, epic #629): add an opt-in differential test of the `safo-draft` link rules against GitHub's own Markdown
   renderer (`scripts/gfm_differential.py`, 2160 synthetic cases, 22 requests, fixture `tests/data/gfm_differential.json`
   replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and
   `xmpp:` links, now refused; `www.`, `https://`, `ftp://`, protocol-relative, entity and HTML forms had none. Docs:
   `docs/local-draft.md`.
+- Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
+  lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
+  behavior, synthetic tests, and the configurable SHIT #112 port.
+
+- Hardening (#662, epic #657, D5): `safo-draft` (issue, pr, comment and digest) wraps untrusted facts and grouped log
+  lines in a delimiter block labeled as data (lookalike delimiters inside the text are broken up) that carries a
+  fresh synthetic canary. A canary or nonce in the model output, even spaced, re-cased or split by punctuation, fails
+  closed: the output is withheld, nothing is filed (exit 1), and the event is logged. New `untrusted-events.jsonl`
+  records block, canary-hit and validator-reject events as path id, reason code and counts only, never prompt or
+  output text. Not yet covered: the other model paths in `docs/untrusted-model-paths.md` (S4 to S6 stay OPEN).
+  Docs: `docs/untrusted-data-canaries.md`. Tests: `tests/test_canary.py`, `tests/test_localdraft.py`.
+
 - `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
   executable link schemes, shell-shaped text (no override flag; path-qualified and wrapped shell pipes included), bare `www.` links, malformed link destinations, option-shaped text, control and bidi characters,
   and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.
