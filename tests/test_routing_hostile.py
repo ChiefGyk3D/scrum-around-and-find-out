@@ -49,8 +49,10 @@ def test_a_context_equal_to_the_cap_is_allowed_and_one_above_it_is_not() -> None
 
 
 def test_a_tripped_threshold_inserts_its_replacement_right_after_it_and_says_why() -> None:
-    doc = parse_agents(agents_dict())
-    r = recommend(doc, "research", {"five_hour": 85.0})
+    data = agents_dict()
+    data["thresholds"].append({"agent": "codex", "meter": "monthly_percent", "above": 80, "then": "claude-sonnet"})
+    doc = parse_agents(data)
+    r = recommend(doc, "research", {"monthly_percent": 85.0})
     assert r.fallback_chain[:2] == ("codex", "claude-sonnet")
     assert r.agent == "claude-sonnet" and any("85%" in s for s in r.skipped)
 

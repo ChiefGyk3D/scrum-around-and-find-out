@@ -14,10 +14,10 @@ from typing import Any
 import pytest
 
 from fakegh import FakeGitHub
-from safo.agents import read_codex, read_copilot
+from safo.agents import CodexLimits, read_codex, read_copilot
 from safo.graphql import Client
 from safo.guardlog import summarise
-from safo.modes.agents_status import run
+from safo.modes.agents_status import codex_limit_line, run
 from world import build_world, load_test_board, make_context
 
 
@@ -41,6 +41,13 @@ LIMITS: dict[str, Any] = {
         },
     },
 }
+
+
+def test_codex_limit_line_is_pro_weekly_only() -> None:
+    limits = CodexLimits("plus", "29", "old-primary-reset", "10", "weekly-reset")
+    line = codex_limit_line(limits)
+    assert line == "  plan Pro: weekly 10% (resets weekly-reset)"
+    assert "5-hour" not in line and "old-primary-reset" not in line
 
 
 def test_codex_sessions_state_and_the_last_message(tmp_path: Path) -> None:
@@ -123,9 +130,8 @@ def test_the_board_sections_group_working_cards_by_agent_and_list_what_waits_on_
     fake.add_item(project, c, Status="Blocked", Agent="Claude")
     fake.add_item(project, d, Status="In progress", Agent="Claude")
     ctx, out = make_context(fake, load_test_board(), client)
-    args = argparse.Namespace(
-        hours=12.0, codex_dir=str(tmp_path / "none"), no_codex=False, no_copilot=True, no_guard=False
-    )
+    write_session(tmp_path, "limits", [LIMITS], 60, time.time())
+    args = argparse.Namespace(hours=12.0, codex_dir=str(tmp_path), no_codex=False, no_copilot=True, no_guard=False)
     assert run(ctx, args) == 0
     text = out.getvalue()
     assert "Waiting on you (Status = Blocked)\n  Claude       acme/widgets#3  Needs a decision" in text
@@ -133,7 +139,7 @@ def test_the_board_sections_group_working_cards_by_agent_and_list_what_waits_on_
     assert "Codex        Next         acme/widgets#2  Review me" in text
     assert "#4" not in text, "closed cards are not work in progress"
     assert "Routing guard (mode: warn)\n" in text and "  no dispatches logged yet" in text
-    assert "no Codex sessions in that window" in text
+    assert "plan Pro: weekly 10%" in text and "5-hour" not in text
     assert "cannot be listed from a shell" in text
     assert fake.mutations == []
 

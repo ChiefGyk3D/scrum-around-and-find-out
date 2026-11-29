@@ -33,6 +33,7 @@ def test_the_shipped_file_loads_with_every_agent_and_shape_the_playbook_names() 
         "claude-sonnet",
         "claude-haiku",
         "claude-opus",
+        "claude-fable",
         "codex",
         "copilot",
         "maintainer",
@@ -78,7 +79,7 @@ def test_the_measured_routes() -> None:
     assert a.shape("issue-triage").local_model == a.shape("docs-proofread").local_model == ""
     assert a.warnings == ()
     assert any("mutation replay" in s and "missed" in s for s in a.agent("codex").strengths)
-    assert any("five-hour window" in c and "78%" in c for c in a.agent("codex").constraints)
+    assert any("not eligible for daybreak_blue" in c for c in a.agent("codex").constraints)
     assert any("carried the auth token" in s for s in a.agent("claude-haiku").strengths)
     assert any("Codex adversarial review" in c for c in a.agent("claude-haiku").constraints)
     assert any("id-token: write" in c for c in a.agent("copilot").constraints)

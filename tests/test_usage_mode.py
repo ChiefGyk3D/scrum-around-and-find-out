@@ -12,6 +12,15 @@ from agentsdata import A_MODELS, B_MODELS, write_agents
 from fakeollama import FakeOllama
 from localcli import cli
 from meterdata import assistant, claude_transcript, codex_session, token_count
+from safo.meters.codex import CodexUsage
+from safo.modes.usage import codex_lines
+
+
+def test_codex_plan_line_is_pro_weekly_only() -> None:
+    usage = CodexUsage(True, "plus", 56.0, 1_800_000_000, 14.0, 1_800_400_000, ())
+    line = codex_lines(usage)[0]
+    assert line == "Codex (Pro plan): weekly 14% (resets Tue 23:06 UTC)"
+    assert "5-hour" not in line
 
 
 def test_usage_prints_every_meter_from_local_files(_private_home: Path, tmp_path: Path) -> None:
@@ -21,7 +30,8 @@ def test_usage_prints_every_meter_from_local_files(_private_home: Path, tmp_path
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         code, out, _ = cli("usage", "--agents", str(agents), home=_private_home)
     assert code == 0
-    assert "Codex (plus plan): 5-hour window 56%" in out and "weekly 14%" in out and "27,000,000 input tokens" in out
+    assert "Codex (Pro plan): weekly 14%" in out and "27,000,000 input tokens" in out
+    assert "5-hour" not in out
     assert "sonnet      1 messages" in out
     assert "Copilot: gh is not available" in out
     assert "Local LLM instance-a: reachable, loaded: resident-12b-thinking, small-4b-agent" in out

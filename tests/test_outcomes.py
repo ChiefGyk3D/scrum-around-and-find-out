@@ -459,6 +459,39 @@ def test_model_names_may_carry_an_ollama_tag() -> None:
         outcomes.validate({**GOOD, "model": ":12b"})
 
 
+def test_gated_use_fields_round_trip_individually_and_stay_optional() -> None:
+    fields = {
+        "gated_project": "routing-docs",
+        "gated_reason": "Complicated integration judgment",
+        "first_pass_ci": "passed",
+        "review_findings_count": 3,
+        "rework_rounds": 2,
+    }
+    record = outcomes.validate({**GOOD, **fields})
+    assert {name: getattr(record, name) for name in fields} == fields
+    assert all(name not in json.loads(outcomes.validate(GOOD).to_json()) for name in fields)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("gated_project", "two words"),
+        ("gated_project", "../secret"),
+        ("gated_reason", "line one\nline two"),
+        ("gated_reason", "x" * 501),
+        ("first_pass_ci", "all green"),
+        ("first_pass_ci", "PASS/FAIL"),
+        ("review_findings_count", -1),
+        ("review_findings_count", True),
+        ("rework_rounds", -1),
+        ("rework_rounds", 1001),
+    ],
+)
+def test_malformed_gated_use_fields_are_rejected(field: str, value: object) -> None:
+    with pytest.raises(ConfigError, match=field):
+        outcomes.validate({**GOOD, field: value})
+
+
 # ---- round 2: model labels, and abandoned records stay out of every measure ----
 
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Routing (#683, epic #682): document the Pro weekly-only Codex quota and weekly-pace routes, current model and
+  daybreak eligibility, owner-gated Fable and Opus costs, ask-first adversarial fallback, exported voice rules, and
+  the final evidence-labeled task table; `safo usage` and `agents-status` no longer print the obsolete five-hour gate.
+  `safo outcome add` records the optional model and owner-gated Opus/Fable project, reason, first-pass CI result,
+  review findings count and rework rounds without changing legacy records.
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
