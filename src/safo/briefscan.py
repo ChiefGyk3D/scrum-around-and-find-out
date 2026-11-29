@@ -134,11 +134,12 @@ def scan_text(
     return rows, allowed
 
 
-def redact_text(text: str, placeholder: str = "[REDACTED]") -> str:
+def redact_text(text: str, placeholder: str, deny: Sequence[localdraft.DenyEntry]) -> str:
     """Replace credential detector hits, then prove no detector still fires.
 
     Private-data and configured deny-list detectors intentionally expose only a class, not the sensitive span. A caller
     that needs stored text must therefore omit the whole text when one remains after exact credential replacement.
+    `deny` is the configured deny list (file and SAFO_DRAFT_DENY), the same entries the brief scan applies.
     """
     spans: list[tuple[int, int]] = []
     for shape in SECRET_SHAPES + _BEARER + (_JWT,):
@@ -146,9 +147,9 @@ def redact_text(text: str, placeholder: str = "[REDACTED]") -> str:
     spans.extend((match.start(1), match.end(1)) for match in _ASSIGN.finditer(text) if _is_value(match.group(1)))
     for start, end in sorted(spans, reverse=True):
         text = text[:start] + placeholder + text[end:]
-    # The capture path never reads environment-backed allow or deny values. Public placeholders are the only allowed
-    # private forms; anything else is omitted by its caller rather than partially redacted.
-    rows, _ = scan_text(text, {"N0CALL", "N0TST", "FN31PR"}, (), markers=False)
+    # Public placeholders are the only allowed private forms; any other hit, including a configured deny value, is
+    # omitted by its caller rather than partially redacted.
+    rows, _ = scan_text(text, {"N0CALL", "N0TST", "FN31PR"}, deny, markers=False)
     if rows:
         raise Unredactable("sensitive detector hit remains")
     return text

@@ -18,6 +18,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -37,7 +38,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
-from safo import gemini, guardcapture, guardlog, leadwait, output, tracking
+from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
 from safo.agentsfile import AgentsFile
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
@@ -1523,12 +1524,15 @@ CAPTURE_TIMEOUT_SECONDS = 0.5
 
 def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run) -> None:
     """Best-effort capture after the host answer is fixed. Failure and timeout can never alter that answer."""
-    if not run.capture_tool or not run.capture_text:
+    if not run.capture_tool:
         return
 
     def work() -> None:
         try:
             config = load_agents_for(ctx, args).guard_capture
+            # The configured deny list, read the same way the brief scan reads it. A config error raises here, and
+            # the record is then not written at all: fail closed.
+            deny = localdraft.load_deny(ctx.env, io.StringIO())
             guardcapture.record(
                 config,
                 run.capture_text,
@@ -1536,6 +1540,7 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
                 run.capture_verdict,
                 run.capture_rule,
                 ctx.now,
+                deny,
             )
         except Exception:
             guardcapture.FAILURES.add()

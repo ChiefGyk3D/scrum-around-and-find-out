@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from safo import briefscan
+from safo import briefscan, localdraft
 
 TEXT_CAP = 64 * 1024
 REDACTED = "[REDACTED]"
@@ -64,17 +65,17 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "strict")).hexdigest()[:20]
 
 
-def redact(text: str) -> str:
-    return briefscan.redact_text(text, REDACTED)
+def redact(text: str, deny: Sequence[localdraft.DenyEntry] = ()) -> str:
+    return briefscan.redact_text(text, REDACTED, deny)
 
 
-def _scan(text: str) -> tuple[str, str]:
+def _scan(text: str, deny: Sequence[localdraft.DenyEntry]) -> tuple[str, str]:
     answer: list[str] = []
     failed = threading.Event()
 
     def work() -> None:
         try:
-            answer.append(redact(text))
+            answer.append(redact(text, deny))
         except Exception:
             failed.set()
 
@@ -89,23 +90,30 @@ def _scan(text: str) -> tuple[str, str]:
 
 
 def _directory(path: Path, *, create: bool) -> int:
+    """Open the capture directory one path component at a time, each with O_NOFOLLOW, so no ancestor or the directory
+    itself can be a symlink that redirects the capture. Creates missing components when `create` is set."""
+    parts = path.absolute().parts
+    dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if not create:
-            raise
-        # Concurrent recorders race on the first create; a directory another
-        # thread just made is fine, and the checks below still apply to it.
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-        raise PermissionError("capture directory is not a real directory")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
-    try:
+        for index, name in enumerate(parts[1:], 1):
+            try:
+                child = os.open(name, dflags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                # Concurrent recorders race on the first create; a component another thread just made is fine.
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o700 if index == len(parts) - 1 else 0o755, dir_fd=fd)
+                child = os.open(name, dflags, dir_fd=fd)
+            except OSError as problem:
+                if problem.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError("capture directory path is not a real directory") from None
+                raise
+            os.close(fd)
+            fd = child
         actual = os.fstat(fd)
-        if actual.st_uid != os.geteuid() or actual.st_mode & 0o077:
+        if not stat.S_ISDIR(actual.st_mode) or actual.st_uid != os.geteuid() or actual.st_mode & 0o077:
             raise PermissionError("capture directory must be owned by the user and mode 0700")
     except BaseException:
         os.close(fd)
@@ -205,7 +213,15 @@ def _write_all(fd: int, raw: bytes) -> None:
         view = view[written:]
 
 
-def record(config: Config, text: str, tool: str, verdict: str, rule: str, now: dt.datetime) -> None:
+def record(
+    config: Config,
+    text: str,
+    tool: str,
+    verdict: str,
+    rule: str,
+    now: dt.datetime,
+    deny: Sequence[localdraft.DenyEntry] = (),
+) -> None:
     if not config.enabled:
         return
     if now.tzinfo is None:
@@ -216,7 +232,7 @@ def record(config: Config, text: str, tool: str, verdict: str, rule: str, now: d
         clean = ""
         omitted = "oversize"
     else:
-        clean, omitted = _scan(text)
+        clean, omitted = _scan(text, deny)
     dfd = _directory(config.directory, create=True)
     try:
         with _locked(dfd):

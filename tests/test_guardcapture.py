@@ -71,7 +71,7 @@ def test_overlapping_secret_detectors_do_not_leave_part_of_a_token(tmp_path: Pat
 
 
 def test_unscannable_command_records_no_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(_text: str) -> str:
+    def fail(_text: str, _deny: object = ()) -> str:
         raise RuntimeError("scanner failed")
 
     monkeypatch.setattr(gc, "redact", fail)
@@ -84,7 +84,7 @@ def test_unscannable_command_records_no_text(tmp_path: Path, monkeypatch: pytest
 def test_scanner_timeout_records_no_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
 
-    def stall(_text: str) -> str:
+    def stall(_text: str, _deny: object = ()) -> str:
         release.wait(1)
         return "must not be written"
 
@@ -283,3 +283,62 @@ def test_hooks_capture_status_and_wipe_print_no_command_text(
     wipe_result = hooks("capture-wipe", "--agents", str(config), home=home)
     assert wipe_result[0] == 0 and "removed 1 capture file" in wipe_result[1]
     assert list(directory.glob("capture-*.jsonl")) == []
+
+
+def _capture_on(tmp_path: Path, home: Path) -> tuple[Path, Path]:
+    config = agents_file(home / "agents.yaml")
+    parsed = yaml.safe_load(config.read_text())
+    parsed["guard_capture"] = {
+        "enabled": True,
+        "max_bytes": 100_000,
+        "retention_days": 7,
+        "directory": str(tmp_path / "capture"),
+    }
+    config.write_text(yaml.safe_dump(parsed))
+    config.chmod(0o600)
+    return config, tmp_path / "capture"
+
+
+def _guard_bash(config: Path, home: Path, command: str, env: dict[str, str] | None = None) -> None:
+    payload = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "capture-deny",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        }
+    )
+    hooks("guard", "--agents", str(config), home=home, stdin=payload, env=env)
+
+
+def test_configured_deny_value_is_never_written_verbatim(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    value = "Quillfern-7731"
+    config, directory = _capture_on(tmp_path, home)
+    _guard_bash(config, home, f"deploy {value} now", env={"SAFO_DRAFT_DENY": value})
+    captured = rows(directory)
+    assert len(captured) == 1, captured
+    assert value not in json.dumps(captured)
+    assert captured[0].get("text_omitted") == "scan-error"
+
+
+def test_empty_bash_command_still_reaches_the_recorder(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    config, directory = _capture_on(tmp_path, home)
+    _guard_bash(config, home, "")
+    captured = rows(directory)
+    assert len(captured) == 1, captured
+    assert captured[0]["text"] == ""
+    assert captured[0]["tool"] == "Bash"
+
+
+def test_capture_directory_path_with_symlinked_ancestor_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(PermissionError):
+        gc.record(enabled(link / "capture"), "echo safe", "Bash", "allow", "", NOW)
+    assert not (real / "capture").exists()
