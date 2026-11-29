@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Tests (#707, epic #629): add an opt-in differential test of the `safo-draft` link rules against GitHub's own Markdown
+  renderer (`scripts/gfm_differential.py`, 2160 synthetic cases, 22 requests, fixture `tests/data/gfm_differential.json`
+  replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and
+  `xmpp:` links, now refused; `www.`, `https://`, `ftp://`, protocol-relative, entity and HTML forms had none. Docs:
+  `docs/local-draft.md`.
 - `safo-draft` (#679, epic #629): fail closed before GitHub writes on mentions, untrusted link and image hosts,
   executable link schemes, shell-shaped text (no override flag; path-qualified and wrapped shell pipes included), bare `www.` links, malformed link destinations, option-shaped text, control and bidi characters,
   and oversized drafts; refusals expose only rule codes and counts, and bodies continue through `--body-file -`.

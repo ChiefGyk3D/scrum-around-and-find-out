@@ -134,7 +134,11 @@ _LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
 # the unsafe scheme `xhttps`, which GitHub leaves as text, while `-https://`, `.https://`, `/https://`, `@https://` and
 # `1https://` are all autolinked.
 _SCHEME_BEFORE = r"(?<![A-Za-z])"
-_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
+_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
+# GitHub autolinks a bare email address (`a@b.c`) to `mailto:`; found by differential test against GitHub's renderer
+# (scripts/gfm_differential.py). Any address is refused, because a mail link is never a link host on the allowlist; an
+# over-block of an address written as text, accepted on purpose: write `name at host` instead.
+_EMAIL = re.compile(r"(?i)[a-z0-9._+-]+@[a-z0-9_-]+(?:\.[a-z0-9_-]+)+")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
@@ -973,8 +977,10 @@ def _unsafe_output_reasons(
     if "<img" in text.casefold():
         destinations += [m.group(1) for m in _IMG_SRC.finditer(text)]
     folded = text.casefold()
-    if "://" in text or "javascript:" in folded or "data:" in folded:
+    if "://" in text or any(mark in folded for mark in ("javascript:", "data:", "mailto:", "xmpp:")):
         destinations += [m.group() for m in _URL.finditer(text)]
+    if "@" in text:
+        destinations += [f"mailto:{m.group()}" for m in _EMAIL.finditer(text)]
     if "www." in folded:
         destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
     # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
