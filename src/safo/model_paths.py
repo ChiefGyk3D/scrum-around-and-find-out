@@ -35,10 +35,10 @@ MODEL_PATHS = (
         "checked, shown for confirmation unless --yes, then written to GitHub",
         SAFE_PRIVILEGES,
         "the local model endpoint only",
-        "byte caps, check_draft, deny list, fixed argv, confirmation, "
+        "byte caps, fail-closed unsafe-output checks, deny list, --body-file stdin, fixed argv, confirmation, "
         "data block with per-call canary (a hit refuses), counts-only events log",
         "OPEN",
-        "S4 must close unsafe output forms and S6 must put instructions after untrusted text",
+        "S6 must put instructions after untrusted text",
     ),
     ModelPath(
         "draft-digest",
