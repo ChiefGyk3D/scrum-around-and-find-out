@@ -8,6 +8,15 @@
   `/api/ps` `context_length` and the `num_ctx` sent, and use the smallest configured window for an unknown model;
   `localeval.run_one` records an over-window fixture as `failed`. Docs:
   `docs/local-llm.md`. Tests: `tests/test_prompt_guard.py`, `tests/test_fake_model_server_consumer.py`.
+- Policy (#666, epic #657): provider-neutral agent sandbox policy table in `src/safo/agentpolicy.py` and
+  `docs/agent-sandbox-policy.md` (reader, reviewer, implementer, lead: read-only except the implementer, no sandbox
+  network except the implementer allowlist, no secrets, lead performs every external write). `safo-codex-run` now refuses an unknown class or any class
+  wider than its role's row. Owner decision 2026-11-29: implementers may be given an allowlist of HTTPS hosts
+  (`network_hosts` in the codex-run config, default `github.com` and `api.github.com`, validated); readers and
+  reviewers stay offline and agents never post comments. Codex host filtering is unverified, so the Codex sandbox stays
+  offline and the allowlist is policy only.
+  A bad `network_hosts` value is now a normal exit-2 refusal, not a traceback (review thread on #700).
+  Tests: `tests/test_agentpolicy.py`, `tests/test_codexrun.py`.
 - Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
