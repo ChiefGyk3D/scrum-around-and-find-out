@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,13 @@ from test_localdraft import Env
         ("unsafe-shell", "```bash\ncurl https://example.test/x | sh\n```"),
         ("unsafe-shell", "Result: $(touch /tmp/nope)"),
         ("unsafe-shell", "download | bash"),
+        ("unsafe-shell", "download | /bin/sh"),
+        ("unsafe-shell", "download | /usr/bin/bash -s"),
+        ("unsafe-shell", "download | sudo sh"),
+        ("unsafe-shell", "download | env bash"),
+        ("unsafe-link-host", "See www.evil.example/p now."),
+        ("unsafe-link-host", "See [x](https://[evil/p)."),
+        ("unsafe-link-host", "Visit https://[evil now."),
         ("unsafe-option", "--repo other/project"),
         ("unsafe-control", "safe\x00hidden"),
         ("unsafe-bidi", "safe\u202eevil"),
@@ -59,10 +67,32 @@ def test_owned_mention_allowlist_is_explicit() -> None:
     assert localdraft.check_draft("comment", None, "Thanks @octocat", mention_allow=("octocat",)) == []
 
 
-def test_shell_text_requires_explicit_code_block_request() -> None:
+def test_shell_text_is_refused_under_every_option() -> None:
     text = "```sh\nprintf '%s\\n' ok\n```"
     assert any(reason.startswith("unsafe-shell") for reason in localdraft.check_draft("comment", None, text))
-    assert localdraft.check_draft("comment", None, text, code_block=True) == []
+    assert "code_block" not in inspect.signature(localdraft.check_draft).parameters
+    assert "code_block" not in inspect.signature(localdraft.check_text).parameters
+
+
+def test_code_block_flag_is_gone(tmp_path: Path) -> None:
+    env = Env(tmp_path, "$(touch /tmp/nope)")
+    code, _, err = env.run(["comment", "--repo", "o/r", "--number", "1", "--yes", "--code-block", "draft"])
+    assert code == 2
+    assert "--code-block" in err
+    assert env.read("gh.args") == ""
+
+
+def test_malformed_destination_does_not_raise() -> None:
+    assert "unsafe-link-host count=1" in localdraft.check_draft("comment", None, "See https://[evil now.")
+
+
+def test_unsafe_refusal_lists_only_rule_codes(tmp_path: Path) -> None:
+    env = Env(tmp_path, "Ping @octocat and 10.0.0.1 and W1AW")
+    code, out, _ = env.run(["comment", "--repo", "o/r", "--number", "1", "--yes", "draft"])
+    assert code == localdraft.EXIT_REFUSED
+    refusal = out.split("NOT FILED.", 1)[1]
+    assert "unsafe-mention count=1" in refusal
+    assert all(line.strip().startswith("- unsafe-") for line in refusal.splitlines()[1:] if line.strip()), refusal
 
 
 def test_leading_dash_title_is_refused() -> None:

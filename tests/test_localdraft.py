@@ -148,7 +148,7 @@ def test_interactive_accept_files(env: Env) -> None:
         ("serial: ABC123XYZ", "serial"),
         ("de W1AW calling", "callsign"),
         ("grid EM48ab is mine", "grid square"),
-        ("https://claude.ai/code/session_abc", "session URL"),
+        ("https://claude.ai/code/session_abc", "unsafe-link-host count=1"),
         ("Claude-Session: abc", "Session trailer"),
     ],
 )

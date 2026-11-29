@@ -177,8 +177,10 @@ safo audit | safo-draft digest board-drift -
 - **Unsafe model output.** Before any confirmation or GitHub call, drafts reject user or team `@mentions`, links and
   images outside the code-owned host allowlist, `javascript:` and `data:` destinations, shell fences, command
   substitutions and pipes to a shell, option-shaped leading text, control and bidirectional-override characters, and
-  over-length text. Refusals withhold the draft and report only an `unsafe-*` rule code and count. Shell-shaped text is
-  allowed only when the caller explicitly passes `--code-block`. Mention exceptions are available only through the
+  over-length text. Refusals withhold the draft and report only an `unsafe-*` rule code and count. Shell-shaped text
+  (including a pipe into a path-qualified or wrapped shell such as `/bin/sh` or `sudo sh`) and bare `www.` links are
+  refused under every option; there is no flag to allow them, and a malformed link destination counts as an unsafe
+  link. A refusal lists only the `unsafe-*` codes, never a legacy check or a deny label. Mention exceptions are available only through the
   internal `check_draft(..., mention_allow=...)` API and default to none. GitHub bodies always use `--body-file -` and
   stdin, never a body argument. A prompt is required, and either `--yes` or interactive confirmation remains mandatory
   before a checked draft can be posted.

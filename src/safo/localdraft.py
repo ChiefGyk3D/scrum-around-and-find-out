@@ -128,13 +128,17 @@ _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a 
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
-_URL = re.compile(r"(?i)\b(?:https?://|javascript:|data:)[^\s<>\]\[\"')]+")
+_URL = re.compile(r"(?i)\b(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
 _SHELL_FENCE = re.compile(r"(?im)^[ \t]*`{3,}[ \t]*(?:ba|z|k)?sh(?:ell)?\b")
 _SHELL_SUBSTITUTION = re.compile(r"\$\([^\n)]*")
-_PIPE_TO_SHELL = re.compile(r"(?im)\|[ \t]*(?:ba|z|k)?sh(?:ell)?(?:[ \t]|$)")
+_PIPE_TO_SHELL = re.compile(
+    r"(?im)\|[ \t]*(?:(?:sudo|doas|env|exec|command|nohup)(?:[ \t]+-\S+)*[ \t]+)*"
+    r"(?:[^\s|]*/)?(?:ba|z|k|da|fi|c|tc|a)?sh(?:ell)?(?:[ \t;&|)]|$)"
+)  # a pipe into a shell, bare, path-qualified (`/bin/sh`) or behind a wrapper (`sudo sh`)
+_WWW = re.compile(r"(?i)(?<![\w./@-])www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
 _OPTION_LINE = re.compile(r"(?m)^--")
 _BIDI = frozenset(chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x061C, 0x200E, 0x200F))
 _DRAFT_LINK_HOSTS = ("github.com", "docs.github.com", "claude.com")
@@ -941,7 +945,6 @@ def _unsafe_output_reasons(
     *,
     mention_allow: Sequence[str] = (),
     link_hosts: Sequence[str] = _DRAFT_LINK_HOSTS,
-    code_block: bool = False,
 ) -> list[str]:
     """Return content-neutral rule codes and counts for text that must not reach GitHub."""
     if len(text) > MAX_CHECK_CHARS:
@@ -966,17 +969,24 @@ def _unsafe_output_reasons(
     folded = text.casefold()
     if "://" in text or "javascript:" in folded or "data:" in folded:
         destinations += [m.group() for m in _URL.finditer(text)]
+    if "www." in folded:
+        destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
     # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
     bad_scheme = 0
     bad_host = 0
     allowed_hosts = {host.casefold().rstrip(".") for host in link_hosts}
     for destination in dict.fromkeys(destinations):
         target = destination.strip("<>")
-        scheme = urllib.parse.urlsplit(target).scheme.casefold()
+        try:
+            parts = urllib.parse.urlsplit(target)
+            scheme = parts.scheme.casefold()
+            host = (parts.hostname or "").casefold().rstrip(".")
+        except ValueError:  # a malformed destination (`https://[evil`) is an unsafe link, never a crash
+            bad_host += 1
+            continue
         if scheme in {"javascript", "data"}:
             bad_scheme += 1
             continue
-        host = (urllib.parse.urlsplit(target).hostname or "").casefold().rstrip(".")
         if scheme not in {"http", "https"} or host not in allowed_hosts:
             bad_host += 1
     if bad_scheme:
@@ -984,12 +994,11 @@ def _unsafe_output_reasons(
     if bad_host:
         reasons.append(f"unsafe-link-host count={bad_host}")
 
-    if not code_block:
-        shell = int("```" in text and bool(_SHELL_FENCE.search(text)))
-        shell += int("$(" in text and bool(_SHELL_SUBSTITUTION.search(text)))
-        shell += int("|" in text and bool(_PIPE_TO_SHELL.search(text)))
-        if shell:
-            reasons.append(f"unsafe-shell count={shell}")
+    shell = int("```" in text and bool(_SHELL_FENCE.search(text)))
+    shell += int("$(" in text and bool(_SHELL_SUBSTITUTION.search(text)))
+    shell += int("|" in text and bool(_PIPE_TO_SHELL.search(text)))
+    if shell:
+        reasons.append(f"unsafe-shell count={shell}")
     option_count = int(text.startswith("-")) + len(_OPTION_LINE.findall(text[1:] if text.startswith("-") else text))
     if option_count:
         reasons.append(f"unsafe-option count={option_count}")
@@ -1050,7 +1059,6 @@ def check_text(
     allow: Sequence[str] = (),
     *,
     mention_allow: Sequence[str] = (),
-    code_block: bool = False,
 ) -> list[str]:
     """The reasons a draft may not be filed. An empty list means it passed."""
     if len(text) > MAX_CHECK_CHARS:
@@ -1061,7 +1069,7 @@ def check_text(
         ]
     if _expands(text):
         return [_TOO_LONG, *_bounded_deny_reasons([text], deny)]
-    why = _unsafe_output_reasons(text, mention_allow=mention_allow, code_block=code_block)
+    why = _unsafe_output_reasons(text, mention_allow=mention_allow)
     why += _generic_checks(text, allow) + _deny_reasons([text], deny)
     if kind == "pr":
         lines = [x for x in text.splitlines() if x.strip()]
@@ -1085,10 +1093,9 @@ def check_draft(
     allow: Sequence[str] = (),
     *,
     mention_allow: Sequence[str] = (),
-    code_block: bool = False,
 ) -> list[str]:
     """All reasons a draft may not be filed: the body, the title, and the title and body read together."""
-    why = check_text(kind, body, deny, allow, mention_allow=mention_allow, code_block=code_block)
+    why = check_text(kind, body, deny, allow, mention_allow=mention_allow)
     if title is None:
         return why
     why += check_title(title, deny, allow, mention_allow=mention_allow)
@@ -1417,12 +1424,12 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             body,
             deny,
             allow,
-            code_block=args.code_block,
         )
         unchecked = any(_UNCHECKED in x for x in why)
         unsafe = any(x.startswith("unsafe-") for x in why)
         if unsafe:
             ctx.out.write(f"--- draft {kind} withheld: unsafe model output ---\n")
+            why = [x for x in why if x.startswith("unsafe-")]  # rule codes and counts only, never other reasons
         elif unchecked:  # fail closed: a draft that could not be fully checked is never echoed, nor any line number
             ctx.out.write(f"--- draft {kind} withheld: it could not be fully checked ---\n")
             why = [_reason_class(x) for x in why if _UNCHECKED in x or _DENY_MARK in x]
@@ -1525,11 +1532,6 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--facts", help="a fact file (- for stdin)")
         s.add_argument("--model", help=f"override the model (default {DRAFT_MODEL})")
         s.add_argument("--yes", action="store_true", help="file without asking (the draft is still printed)")
-        s.add_argument(
-            "--code-block",
-            action="store_true",
-            help="the caller explicitly requested shell code; allow shell-shaped output after all other checks",
-        )
         if name != "comment":
             s.add_argument("--title", required=True)
         if name == "issue":
