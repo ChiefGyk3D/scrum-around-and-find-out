@@ -104,7 +104,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from safo import agentpolicy, gitconfig, output
 from safo.bounded import loads
@@ -717,10 +717,16 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
         confine=confine,
         ro_paths=_path_list(config, "ro_paths", home),
         rw_paths=_path_list(config, "rw_paths", home),
-        network_hosts=agentpolicy.validate_hosts(
-            config.get("network_hosts", list(agentpolicy.DEFAULT_IMPLEMENTER_HOSTS))
-        ),
+        network_hosts=_network_hosts(config),
     )
+
+
+def _network_hosts(config: dict[str, Any]) -> tuple[str, ...]:
+    """The implementer host allowlist from the config; a bad value is a normal exit-2 refusal, never a traceback."""
+    try:
+        return agentpolicy.validate_hosts(config.get("network_hosts", list(agentpolicy.DEFAULT_IMPLEMENTER_HOSTS)))
+    except agentpolicy.PolicyError as e:
+        raise CodexRunError(f'the codex-run config key "network_hosts" is not usable: {e}; nothing was run') from None
 
 
 def child_path(codex: str, node: str | None) -> str:

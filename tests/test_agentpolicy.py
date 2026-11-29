@@ -83,7 +83,7 @@ def test_the_configured_allowlist_is_read_validated_and_default_is_github(tmp_pa
     world.configure(network_hosts=["example.org"])
     assert codexrun.configured_binaries(str(world.home)).network_hosts == ("example.org",)
     world.configure(network_hosts=["*"])
-    with pytest.raises(agentpolicy.PolicyError):
+    with pytest.raises(codexrun.CodexRunError):
         codexrun.configured_binaries(str(world.home))
 
 
