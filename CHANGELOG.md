@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
+  lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
+  behavior, synthetic tests, and the configurable SHIT #112 port.
+
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
