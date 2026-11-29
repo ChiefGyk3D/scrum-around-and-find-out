@@ -56,6 +56,7 @@ def opted_in_software(rig: Rig) -> Trust:
     return Trust(rig.signers, rig.revoked, os.geteuid(), True, True)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_software_key_with_the_written_opt_in_cannot_approve_a_paid_call(rig: Rig) -> None:
     req = text_req()
     text = rig.text(req, rig.offer(req))
@@ -64,6 +65,7 @@ def test_a_software_key_with_the_written_opt_in_cannot_approve_a_paid_call(rig: 
     assert code_of(lambda: verify_approval(text, rig.sign(text), trust, now=NOW)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_pipeline_refuses_a_software_key_before_anything_is_spent(rig: Rig) -> None:
     rig.trust = opted_in_software(rig)
     rig.verifier = geminisign.verify  # the production verifier, no stand-in
@@ -74,6 +76,7 @@ def test_the_pipeline_refuses_a_software_key_before_anything_is_spent(rig: Rig) 
 
 
 @pytest.mark.parametrize(("hardware", "present"), [(False, True), (True, False), (True, None), (False, None)])
+@pytest.mark.needs_ssh_keygen
 def test_a_key_must_be_hardware_and_show_a_touch(rig: Rig, hardware: bool, present: bool | None) -> None:
     req = text_req()
     text = rig.text(req, rig.offer(req))
@@ -85,6 +88,7 @@ def test_a_key_must_be_hardware_and_show_a_touch(rig: Rig, hardware: bool, prese
     assert code_of(lambda: verify_approval(text, rig.sign(text), rig.trust, now=NOW, verifier=fake)) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_hardware_key_with_a_touch_passes(rig: Rig) -> None:
     req = text_req()
     text = rig.text(req, rig.offer(req))
@@ -112,6 +116,7 @@ def test_the_offer_states_the_maximum_that_was_agreed(rig: Rig) -> None:
 
 
 @pytest.mark.parametrize("signed", ["2.5", "0.300001", "0.299999", "1"])
+@pytest.mark.needs_ssh_keygen
 def test_a_signed_maximum_that_differs_from_the_one_agreed_at_begin_is_refused(rig: Rig, signed: str) -> None:
     req = text_req()
     offer = rig.issuer.begin(req, prompt_bytes=len(req.prompt), max_micro=300_000, now=NOW)
@@ -120,6 +125,7 @@ def test_a_signed_maximum_that_differs_from_the_one_agreed_at_begin_is_refused(r
     assert rig.ledger.view().calls == {}
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_agreed_maximum_passes(rig: Rig) -> None:
     req = text_req()
     offer = rig.issuer.begin(req, prompt_bytes=len(req.prompt), max_micro=300_000, now=NOW)
@@ -127,6 +133,7 @@ def test_the_agreed_maximum_passes(rig: Rig) -> None:
     assert rig.pipeline.call(req, text, rig.sign(text)).code == "ok"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_client_cannot_sign_beyond_ceiling_to_skip_the_monthly_ceiling(rig: Rig) -> None:
     rig.policy = policy(Caps(job_micro=2_500_000, month_micro=3_000_000))
     rig.build()
@@ -137,6 +144,7 @@ def test_a_client_cannot_sign_beyond_ceiling_to_skip_the_monthly_ceiling(rig: Ri
     assert check_code(rig, small, beyond_ceiling=True) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_beyond_ceiling_must_be_signed_when_begin_said_so_and_only_then(rig: Rig) -> None:
     rig.policy = policy(Caps(job_micro=2_500_000, month_micro=3_000_000))
     rig.build()
@@ -151,6 +159,7 @@ def test_beyond_ceiling_must_be_signed_when_begin_said_so_and_only_then(rig: Rig
     assert rig.pipeline.call(big, text, rig.sign(text)).code == "ok"  # signed as begin said: allowed (the extra block)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_ledger_head_must_be_the_one_begin_gave(rig: Rig) -> None:
     req = flat_request(1000)
     rig.ledger.reserve(req, approval(req), rig.policy, epoch=EPOCH, now=NOW)
@@ -162,6 +171,7 @@ def test_the_ledger_head_must_be_the_one_begin_gave(rig: Rig) -> None:
     assert code_of(lambda: rig.pipeline.call(other, text, rig.sign(text))) == "bad_approval"
 
 
+@pytest.mark.needs_ssh_keygen
 def test_an_approval_made_before_the_nonce_was_issued_is_refused(rig: Rig) -> None:
     req = text_req()
     offer = rig.offer(req)

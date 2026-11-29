@@ -94,7 +94,7 @@ def test_changed_test_runs_itself_and_helper_maps_to_importers(tree: Path) -> No
 
 
 def test_docs_only_runs_the_guards_alone(tree: Path) -> None:
-    code, out, _ = run(tree, "docs/new.md", "README.md", "CHANGELOG.md")
+    code, out, _ = run(tree, "docs/new.md", "README.md", "CHANGELOG.md", "changelog.d/715.fixed.md")
     assert code == 0
     assert out == sorted(GUARDS)
 

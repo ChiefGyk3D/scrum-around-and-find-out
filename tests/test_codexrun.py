@@ -1419,3 +1419,18 @@ def test_exit_zero_with_a_missing_or_unreadable_result_is_incomplete(
     assert "INCOMPLETE" in capsys.readouterr().err
     (row,) = world.ledger()
     assert row["exit"] == 60 and row["codex_exit"] == 0
+
+
+@pytest.mark.parametrize("hosts", ["*", ["*"], ["https://github.com"], ["10.0.0.1"], ["localhost"], [1]])
+def test_a_bad_network_hosts_value_is_a_clean_exit_2_refusal_not_a_traceback(
+    world: World, hosts: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    config = world.home / ".config" / "safo" / "codex-run.json"
+    data = json.loads(config.read_text())
+    data["network_hosts"] = hosts
+    config.write_text(json.dumps(data))
+    assert go(world, "implementer") == 2
+    assert world.calls() == []
+    assert "nothing was run" in capsys.readouterr().err

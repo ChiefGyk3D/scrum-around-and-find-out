@@ -2,15 +2,32 @@
 
 ## Unreleased
 
-- Hardening (#721, epic #682): the cyber tier (the Daybreak model and the cyber program flag) is for security work and
-  its reports only. One list, `CYBER_CLASSES` in `safo.cyber_tier` (security review, adversarial review, security
-  report, handoff and remediation advice), is enforced at `agents.yaml` load, in `safo route` (stops and reports in
-  degraded mode, never falls through), in `safo-codex-run` (flag added for these classes only, never dropped from
-  them; new `security-report`, `security-handoff` and `security-remediation` classes) and in the pace route. A new
-  class is not allowed by default. Enforced in both directions: a security shape may reach ONLY agents on the cyber
-  tier (new `codex-cyber` agent; `adversarial-review` has no general fallback or reviewer), and the resolver stops and
-  reports instead of falling back to a general agent. Docs: `docs/routing.md`. Tests: `tests/test_cyber_tier.py`.
-
+- Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
+  (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
+  and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
+  OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
+  Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
+  Review (PR 724): the tests that run the binary use the same resolved candidate as the gate (not a fixed
+  `/usr/bin`), the gate helper is `skip_marked_absent`, and the hardware-key flag tests run without the client.
+- Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
+  accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
+  The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the
+  live API. Tests: `tests/test_cards.py`.
+- Hardening (#707, security review of the email rule): the angle-bracket address pattern no longer caps the local part
+  at 254 characters or a host label at 63; the live renderer links addresses of every length tried (up to 5000
+  characters), and a run of marks over 254 characters passed the rule. The pattern is linear (hostile-input time
+  tests added), corpus 3 (3510 cases, 36 requests), fixture refreshed.
+- Hardening (#707, review thread on PR 713): the email rule now matches both ways GitHub links an address. The corpus
+  grew to 3348 cases (every local-part mark at the start, middle and end, bare and in angle brackets, quoted and
+  unusual shapes, host shapes; 34 requests); the live run showed 100 fail-opens before the change (`<name!@host>`
+  with any mark outside `.+-_` at the end of the local part, `<name@host>` with a one-label host, and `name@.host`)
+  and 0 after. The scan is bounded: the old pattern took seconds on a long run with no match. Docs:
+  `docs/local-draft.md`.
+- Tests (#707, epic #629): add an opt-in differential test of the `safo-draft` link rules against GitHub's own Markdown
+  renderer (`scripts/gfm_differential.py`, 2160 synthetic cases, 22 requests, fixture `tests/data/gfm_differential.json`
+  replayed offline by `tests/test_gfm_differential.py`). It found 128 fail-opens, all email addresses and `mailto:` and
+  `xmpp:` links, now refused; `www.`, `https://`, `ftp://`, protocol-relative, entity and HTML forms had none. Docs:
+  `docs/local-draft.md`.
 - Design (#688, epic #518): measured, configurable, never-blocking COMPACT and SPLIT suggestions for long or drifting
   lead sessions, with debounce, private counts-only state, Stop-hook delivery, a staged handoff assembler, hostile-input
   behavior, synthetic tests, and the configurable SHIT #112 port.
@@ -33,6 +50,10 @@
   ones are refused; state updates are locked and atomic; a malformed latest transcript row or a cut window fails closed;
   `safo ready` validates ids, treats any assigned agent as running, bounds its file read and sanitizes its output; the
   legacy `SAFO_IDLE_QUEUE` path is documented as deliberate.
+- Fix (#679): the bare `www.` and URL-scheme link rules in `safo-draft` no longer treat `_` as part of a word, so `_www.host/p` and `_https://host/p` (autolinked by GitHub) are checked against the link-host allowlist; letters, digits, dot, slash, at-sign and hyphen still bind the host to a longer token.
+
+- Fix (#679): the URL-scheme link rule in `safo-draft` is preceded by a letters-only lookbehind, so `-https://`, `.https://`, `/https://`, `@https://`, `1https://` and the `javascript:` and `data:` forms are checked again; only the `www.` rule keeps the broader token lookbehind.
+
 - Tests (#630): add a stdlib-only, queue-scripted Ollama fake and synthetic hostile-reply fixtures for deterministic
   model-client tests without starting or changing a real model; its shutdown cancels delayed replies and joins active
   handlers, and consumer tests cover the native client's bounded content, cap, transport, busy, and timeout outcomes.
@@ -229,6 +250,7 @@
   pane `mods/ai-activity/`, which runs `safo-activity --table` only when it is on the path. Tests:
   `tests/test_activity.py` (loopback fake Ollama, fake `gh`, fixture rollouts and ledgers), `mods/ai-activity/hooks/ai-activity.test.tsx`.
   Docs: `docs/activity.md`. Process-launch hardening of the activity provider was added. Review follow-ups: the ledger tail was lowered from 2000 to 1000 lines (`LEDGER_TAIL_LINES`) in the CI-fix commit c9c97a2 so that parsing through the bounded JSON loader stays fast on a status line; a call started more than 1000 rows back can look absent. A refresh where most pull request reads fail now counts as failed and backs off; conditional requests (ETag), a 15-call budget with oldest-first rotation, paging to 10 pages, one bounded Ollama listing thread, and checks on cached counts. Earlier: views read the Copilot cache only and a single locked background refresh fetches it (call budget, rate-limit check, backoff, paging), the pane finds `gh` and `ss` again, and several smaller input and cache checks.
+Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the release step collects them.
 
 ## 0.2.0 (2026-11-09)
 

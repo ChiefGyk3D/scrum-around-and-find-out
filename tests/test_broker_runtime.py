@@ -874,6 +874,7 @@ def call_body(key: Path, req: Any, begin: dict[str, Any]) -> bytes:
     return protocol.request_body("call", **call_fields(req, signed, signature))
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_whole_paid_call_through_the_entry_point_with_the_fake_vendor(tree: Tree, key: Path) -> None:
     vendor = FakeVendor()
     thread, box = serve_in_thread(tree, tree.environ(), vendor)
@@ -885,6 +886,7 @@ def test_a_whole_paid_call_through_the_entry_point_with_the_fake_vendor(tree: Tr
     assert reply["text"] == "a short answer" and len(vendor.requests) == 1
 
 
+@pytest.mark.needs_ssh_keygen
 def test_the_start_recovers_an_interrupted_call_and_empties_the_issued_table(tree: Tree, key: Path) -> None:
     rig = Rig(tree.tmp, key)  # its state directory is the one the service will use
     rig.offer(text_req())
@@ -900,6 +902,7 @@ def test_the_start_recovers_an_interrupted_call_and_empties_the_issued_table(tre
     join_or_fail(thread)
 
 
+@pytest.mark.needs_ssh_keygen
 def test_a_stop_with_a_call_still_in_flight_exits_failed(tree: Tree, key: Path) -> None:
     release = threading.Event()
     entered = threading.Event()

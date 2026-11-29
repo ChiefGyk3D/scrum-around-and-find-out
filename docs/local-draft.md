@@ -187,6 +187,44 @@ safo audit | safo-draft digest board-drift -
 - **Any other failure** exits non-zero, prints the exact failure, and states that the VPN and the local server were NOT
   verified. There is no fallback to a Claude model; the decision to use one is the owner's.
 
+## Link rules against GitHub's renderer
+
+The link rules were first written from recalled cmark-gfm behavior, so they are checked against GitHub itself.
+`scripts/gfm_differential.py` builds a corpus of 3510 synthetic cases (36 link forms times 60 prefixes, contexts and
+trailing marks, plus 225 email address shapes times 6 contexts; hosts only under the reserved example names: the `invalid` and `test` top-level names and the `com` example domain), renders them
+through `gh api markdown` with mode `gfm` (36 requests of 100 cases, read-only, nothing but the synthetic text is sent),
+and collects every URL-bearing attribute from the returned HTML. A case is a fail-open when GitHub produced a link or
+image outside the allowlist and `check_draft` returned no reason; an over-block is a refusal where GitHub rendered no
+link (informational: the rules over-block on purpose, for example every Markdown link, HTML tag and email address).
+
+Email addresses link by two grammars, both measured. A bare address goes through the autolink extension: letters,
+digits and the marks `.+-_` before the `@`, then a dot-separated host that may even start with a dot. An address in
+angle brackets goes through the wider cmark-gfm scanner: the local part may hold `.!#$%&'*+/=?^_`{|}~-` (also at the
+end, which the bare grammar does not link) and a one-label host such as `<name@host>` is enough. The email rule covers
+both. GitHub leaves as text a quoted local part, a non-ASCII local part, a bare local part that ends in a mark outside
+`+-._`, a bare one-label host and a host that ends in a digit; the rule still refuses a host ending in a digit (an
+over-block, accepted on purpose so a small mismatch cannot fail open). The differential run lets every `@name`
+through the mention rule, so a gap in a link rule cannot hide behind it.
+
+GitHub applies no length limit to an address: measured with local parts of 253 to 5000 characters, host labels of 63,
+64 and 70 characters and a 3000-character host, bare and in angle brackets, every one linked. The rules therefore apply
+no cap either (a security review found the first version stopped at 254 local-part characters).
+
+The live run is by hand only; CI never touches the network:
+
+```
+python scripts/gfm_differential.py            # render live, print the table and every fail-open (exit 1 on any)
+python scripts/gfm_differential.py --write    # the same, then rewrite tests/data/gfm_differential.json
+python scripts/gfm_differential.py --replay   # no network: the checked-in fixture against the current rules
+```
+
+`tests/data/gfm_differential.json` holds GitHub's answer for every case with its date, the renderer headers
+(`x-commonmarker-version`), the request count and the corpus version. `tests/test_gfm_differential.py` replays it
+against the rules offline and checks that the generator and the fixture have the same case ids and text. Refresh the
+fixture when GitHub's renderer changes (the replay and the live run disagree, or the commonmarker version moves), and
+whenever the corpus changes: bump `CORPUS_VERSION`, run with `--write`, fix any fail-open in `localdraft.py` test-first,
+and commit the fixture with the rule change.
+
 ## Metrics
 
 Every call appends one JSON line to `~/.local/state/safo/local-share.jsonl` (`$XDG_STATE_HOME/safo/`):

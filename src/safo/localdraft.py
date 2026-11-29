@@ -29,7 +29,6 @@ and a reason names only the entry number, never the value. See docs/local-draft.
 
 from __future__ import annotations
 
-import argparse
 import bisect
 import collections
 import contextlib
@@ -51,9 +50,12 @@ import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from safo import bounded, canary
+
+if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
+    import argparse
 
 DRAFT_MODEL = "gemma4:12b"  # every draft; run4 scored it 0.78 (issue) and 0.89 (pr) against qwen at 0.51 and 0.27
 DIGEST_MODEL = "qwen3.5:4b"  # digests send short grouped lines only; run4 did not measure them, so unchanged (#514)
@@ -128,7 +130,26 @@ _HTML_START = re.compile(r"<[A-Za-z!/?]")  # a tag, a comment, a declaration, a 
 _HTML_REF = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*)(?:;|\b)")
 _EPIC = re.compile(r"^[ \t]*(?:epic\s*:\s*\S+|part of epic\s+#\d+)", re.IGNORECASE | re.MULTILINE)
 _MENTION = re.compile(r"(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))")
-_URL = re.compile(r"(?i)\b(?:https?://|javascript:|data:)[^\s<>\]\[\"')]*")
+# A bare `www.` host autolinks after start, whitespace, `_`, `*`, `~` and `(`; other characters extend a longer token.
+_LINK_BEFORE = r"(?<![A-Za-z0-9./@-])"
+# A scheme URL is found by rewinding over letters only (cmark-gfm), so only a letter before it hides it: `xhttps://` is
+# the unsafe scheme `xhttps`, which GitHub leaves as text, while `-https://`, `.https://`, `/https://`, `@https://` and
+# `1https://` are all autolinked.
+_SCHEME_BEFORE = r"(?<![A-Za-z])"
+_URL = re.compile(rf"(?i){_SCHEME_BEFORE}(?:https?://|javascript:|data:|mailto:|xmpp:)[^\s<>\]\[\"')]*")
+# GitHub links an email address in two ways, found by differential test against its renderer
+# (scripts/gfm_differential.py).
+# GitHub caps no length (local part, host label or whole address, measured up to 5000 characters), so none is
+# applied here; the angle host pattern is a superset of the scanner's (letters, digits, dots, hyphens) and stays linear.
+# A bare address (`a@b.c`) goes through the autolink extension: letters, digits and `.+-_` before the `@`, then a
+# dot-separated host that may begin with a dot (`a@.b.c` links). An address in angle brackets goes through the wider
+# cmark-gfm scanner (scanners.re): the local part may hold `.!#$%&'*+/=?^_`{|}~-`, and a one-label host is enough. Any
+# address is refused, because a mail link is never a link host on the allowlist; the over-block of an address written
+# as text is accepted on purpose: write `name at host` instead. Forms GitHub leaves as text (a quoted local part, an
+# unlisted mark at the end of a bare local part) have no match here unless a shorter address inside them does.
+# the lookbehind starts a match only at the start of a run, so a long run with no `@` is scanned once, not per start
+_EMAIL = re.compile(r"(?i)(?<![a-z0-9._+-])[a-z0-9._+-]+@[a-z0-9_-]*(?:\.[a-z0-9_-]+)+")
+_ANGLE_EMAIL = re.compile(r"(?i)<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9][a-z0-9.-]*>")
 _MD_DEST = re.compile(r"!?\[[^\]\n]*\]\(\s*([^\s)]+)")
 _REF_DEST = re.compile(r"(?m)^\s*\[[^\]\n]+\]:\s*(\S+)")
 _IMG_SRC = re.compile(r"(?i)<img\b[^>\n]{0,1000}\bsrc\s*=\s*['\"]?([^\s'\">]+)")
@@ -138,7 +159,7 @@ _PIPE_TO_SHELL = re.compile(
     r"(?im)\|[ \t]*(?:(?:sudo|doas|env|exec|command|nohup)(?:[ \t]+-\S+)*[ \t]+)*"
     r"(?:[^\s|]*/)?(?:ba|z|k|da|fi|c|tc|a)?sh(?:ell)?(?:[ \t;&|)]|$)"
 )  # a pipe into a shell, bare, path-qualified (`/bin/sh`) or behind a wrapper (`sudo sh`)
-_WWW = re.compile(r"(?i)(?<![\w./@-])www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
+_WWW = re.compile(rf"(?i){_LINK_BEFORE}www\.[^\s<>\]\[\"')]+")  # GitHub renders a bare `www.` host as a link
 _OPTION_LINE = re.compile(r"(?m)^--")
 _BIDI = frozenset(chr(n) for n in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x061C, 0x200E, 0x200F))
 _DRAFT_LINK_HOSTS = ("github.com", "docs.github.com", "claude.com")
@@ -967,8 +988,11 @@ def _unsafe_output_reasons(
     if "<img" in text.casefold():
         destinations += [m.group(1) for m in _IMG_SRC.finditer(text)]
     folded = text.casefold()
-    if "://" in text or "javascript:" in folded or "data:" in folded:
+    if "://" in text or any(mark in folded for mark in ("javascript:", "data:", "mailto:", "xmpp:")):
         destinations += [m.group() for m in _URL.finditer(text)]
+    if "@" in text:
+        destinations += [f"mailto:{m.group()}" for m in _EMAIL.finditer(text)]
+        destinations += [f"mailto:{m.group()[1:-1]}" for m in _ANGLE_EMAIL.finditer(text)]
     if "www." in folded:
         destinations += [f"https://{m.group()}" for m in _WWW.finditer(text)]
     # A Markdown destination without a scheme is still a link, and there is no host to put on the allowlist.
@@ -1567,6 +1591,8 @@ class Ctx:
 
 
 def parser() -> argparse.ArgumentParser:
+    import argparse  # not at module top: the guard path imports this module and must never load argparse
+
     p = argparse.ArgumentParser(
         prog="safo-draft", description="local-first drafts and digests (llm-local)", epilog=EXIT_TABLE
     )
