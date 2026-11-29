@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from safo import localdraft
+from safo import draftscan, localdraft
 
 REFUSED = [
     # unclosed quote after prefixes, redirections and wrappers
@@ -82,3 +82,24 @@ def test_effective_word_checks_run_in_bounded_time(text: str) -> None:
     start = time.monotonic()
     localdraft._unsafe_output_reasons(text)
     assert time.monotonic() - start < 5
+
+
+QUOTED_OPERATORS = ['rm "|"', "rm '|'", 'rm ";"', 'rm "a|b"', "rm '(x)'", 'rm "&"']
+QUOTED_REDIRECTS = ['echo ">"', "echo '<'", 'echo "a>b"']
+
+
+@pytest.mark.parametrize("text", QUOTED_OPERATORS)
+def test_a_quoted_operator_is_a_word_not_shell_syntax(text: str) -> None:
+    # shlex strips quotes, so a quoted `|` must not end the clause and hide the argument-less `rm` (review thread)
+    assert draftscan.count_commands(text) >= 1, text
+
+
+@pytest.mark.parametrize("text", QUOTED_REDIRECTS)
+def test_a_quoted_redirect_character_is_not_a_redirection(text: str) -> None:
+    clauses = draftscan._clauses(text)
+    assert clauses is not None, text  # an unquoted `>` is refused with None; a quoted one is an ordinary word
+
+
+def test_unquoted_operators_still_split_and_refuse() -> None:
+    assert draftscan._clauses("echo > file") is None
+    assert draftscan._clauses("echo a | rm x") == [[["echo", "a"], ["rm", "x"]]] * 2

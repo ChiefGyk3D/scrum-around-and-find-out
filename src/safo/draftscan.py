@@ -561,8 +561,46 @@ def _unwrap(words: list[str]) -> tuple[list[str], str, int, bool]:
     return words, extra, dropped, True  # the bound was reached with a wrapper still in front: fail closed
 
 
+_MASK_BASE = 0xE000  # private-use code points stand in for an operator character that sat inside quotes
+
+
+def _mask_quoted_operators(text: str, escape: str) -> str | None:
+    """Replace each operator character inside a closed quote with a private-use stand-in, so the lexer, which removes
+    quotes, cannot mistake a quoted `|` or `>` for shell syntax. None when a quote is left open."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and escape and i + 1 < len(text):
+                out.append(ch)
+                i += 1
+                ch = text[i]
+            if quote and ch in _OPERATOR_CHARS:
+                ch = chr(_MASK_BASE + ord(ch))
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\" and escape and i + 1 < len(text):
+            out.append(ch)
+            i += 1
+            ch = text[i]
+        out.append(ch)
+        i += 1
+    return None if quote else "".join(out)
+
+
+def _unmask(tok: str) -> str:
+    return "".join(chr(ord(c) - _MASK_BASE) if _MASK_BASE <= ord(c) < _MASK_BASE + 0x80 else c for c in tok)
+
+
 def _lex_clauses(text: str, escape: str) -> list[list[str]] | None:
-    for attempt in (text, text.replace("'", "").replace('"', "")):  # an unclosed quote runs nothing: read it without
+    masked = _mask_quoted_operators(text, escape)
+    attempts = [masked] if masked is not None else []
+    attempts.append(text.replace("'", "").replace('"', ""))  # an unclosed quote runs nothing: read it without
+    for attempt in attempts:
         try:
             lexer = shlex.shlex(attempt, posix=True, punctuation_chars="<>|&;()")
             lexer.whitespace_split = True
@@ -581,7 +619,7 @@ def _lex_clauses(text: str, escape: str) -> list[list[str]] | None:
                 return None
             clauses.append([])
         else:
-            clauses[-1].append(tok)
+            clauses[-1].append(_unmask(tok))
     return [c for c in clauses if c]
 
 
