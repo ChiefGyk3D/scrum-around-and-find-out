@@ -1305,10 +1305,11 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             EXIT_ERROR,
         )
     ctx.project = project_of(ctx.env, args.repo)
+    if block:  # logged before the call, so an oversize prompt, a timeout or a service failure is still counted
+        canary.log_event(ctx.env, ctx.now, "draft-github", "block", chars_in=block.chars)
     body = call_local(ctx.env, ctx.sleep, f"draft-{kind}", model, prompt, ctx.ids)
     ctx.drafted, ctx.chars_out = True, len(body)
     if block:
-        canary.log_event(ctx.env, ctx.now, "draft-github", "block", chars_in=block.chars)
         if canary.leaked(body, block):  # the model echoed the canary: fail closed, show nothing it wrote
             canary.log_event(
                 ctx.env,
@@ -1398,9 +1399,9 @@ def _digest(args: argparse.Namespace, ctx: Ctx) -> int:
     )
     ctx.model, ctx.chars_in = DIGEST_MODEL, len(prompt)
     ctx.project = project_of(ctx.env, None)
+    canary.log_event(ctx.env, ctx.now, "draft-digest", "block", chars_in=block.chars)  # before the call: counted on failure
     summary = call_local(ctx.env, ctx.sleep, ctx.sub, DIGEST_MODEL, prompt, ctx.ids)
     ctx.chars_out = len(summary)
-    canary.log_event(ctx.env, ctx.now, "draft-digest", "block", chars_in=block.chars)
     if canary.leaked(summary, block):  # fail closed: the summary is never shown
         canary.log_event(
             ctx.env,

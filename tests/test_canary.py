@@ -72,3 +72,11 @@ def test_log_event_never_writes_through_a_symlinked_state_dir(tmp_path: Path) ->
     (tmp_path / "state" / "safo").symlink_to(target)
     canary.log_event({"XDG_STATE_HOME": str(tmp_path / "state")}, NOW, "draft-github", "block")
     assert list(target.iterdir()) == []
+
+
+def test_log_event_never_writes_through_a_symlinked_xdg_state_home(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (tmp_path / "link").symlink_to(target)
+    canary.log_event({"XDG_STATE_HOME": str(tmp_path / "link")}, NOW, "draft-github", "block")
+    assert list(target.iterdir()) == []

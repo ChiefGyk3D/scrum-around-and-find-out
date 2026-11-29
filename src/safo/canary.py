@@ -78,9 +78,34 @@ def leaked(output: str, block: Block) -> bool:
     return any(_squash(secret) in flat for secret in (block.canary, block.nonce) if len(_squash(secret)) >= 12)
 
 
-def _events_path(env: Mapping[str, str]) -> Path:
+def _open_events(env: Mapping[str, str]) -> int | None:
+    """Open the events file for append. No symlink is followed at the state base or at its `safo` directory.
+
+    The base and `safo` are walked with directory file descriptors and O_NOFOLLOW, so a symlink planted at either
+    level (including a symlinked XDG_STATE_HOME) is refused rather than resolved. Returns None for a foreign owner.
+    """
     base = env.get("XDG_STATE_HOME") or str(Path(env.get("HOME", str(Path.home()))) / ".local" / "state")
-    return Path(base) / "safo" / EVENTS_FILE
+    Path(base).mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
+    base_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # a symlinked base is refused here
+    try:
+        try:
+            os.mkdir("safo", stat.S_IRWXU, dir_fd=base_fd)
+        except FileExistsError:
+            pass
+        safo_fd = os.open("safo", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd)
+    finally:
+        os.close(base_fd)
+    try:
+        if os.fstat(safo_fd).st_uid != os.geteuid():
+            return None  # a foreign state directory is never written
+        return os.open(
+            EVENTS_FILE,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+            stat.S_IRUSR | stat.S_IWUSR,
+            dir_fd=safo_fd,
+        )
+    finally:
+        os.close(safo_fd)
 
 
 def log_event(
@@ -106,13 +131,10 @@ def log_event(
         "chars_in": chars_in,
         "chars_out": chars_out,
     }
-    path = _events_path(env)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
-        info = path.parent.lstat()
-        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid():
-            return  # a symlinked or foreign state directory is never written
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, stat.S_IRUSR | stat.S_IWUSR)
+        fd = _open_events(env)
+        if fd is None:
+            return
         with os.fdopen(fd, "a") as handle:
             os.fchmod(handle.fileno(), stat.S_IRUSR | stat.S_IWUSR)
             handle.write(json.dumps(row) + "\n")

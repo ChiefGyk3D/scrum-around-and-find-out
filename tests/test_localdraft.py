@@ -2282,6 +2282,31 @@ def test_no_facts_means_no_block_and_no_event(env: Env) -> None:
     assert code == 0 and events(env) == []
 
 
+def test_block_is_logged_when_the_model_call_fails(env: Env) -> None:
+    (env.dir / "llm.fail").write_text("1")  # the service fails after the block was built
+    code, _, _ = env.run(
+        ["comment", "--number", "7", "--repo", "o/r", "--yes", "--facts", facts_file(env, "PRIVATEFACT synthetic")]
+    )
+    assert code == 7
+    assert [(r["path"], r["event"]) for r in events(env)] == [("draft-github", "block")]
+    assert "PRIVATEFACT" not in (env.state / "safo" / "untrusted-events.jsonl").read_text()
+
+
+def test_block_is_logged_when_the_prompt_is_refused_as_too_large(env: Env) -> None:
+    facts = facts_file(env, "x" * localdraft.MAX_PROMPT_BYTES)  # the wrapped prompt is over the prompt cap
+    code, _, err = env.run(["comment", "--number", "7", "--repo", "o/r", "--yes", "--facts", facts])
+    assert code == localdraft.EXIT_ERROR and "too large" in err
+    assert env.read("llm.count") == ""  # no model call was made
+    assert [(r["path"], r["event"]) for r in events(env)] == [("draft-github", "block")]
+
+
+def test_digest_block_is_logged_when_the_model_call_fails(env: Env) -> None:
+    (env.dir / "llm.fail").write_text("1")
+    code, _, _ = env.run(["digest", "ci-log"], stdin="error: build failed\n")
+    assert code == 7
+    assert [(r["path"], r["event"]) for r in events(env)] == [("draft-digest", "block")]
+
+
 def test_validator_rejection_is_logged_with_a_code_and_counts_only(env: Env) -> None:
     (env.dir / "llm.reply").write_text("Body with an em dash — and 10.0.0.5 inside.")
     code, _, _ = env.run(["comment", "--number", "7", "--repo", "o/r", "--yes", "a short prompt"])
