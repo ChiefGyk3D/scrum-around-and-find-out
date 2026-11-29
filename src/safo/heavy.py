@@ -1,0 +1,868 @@
+# SPDX-License-Identifier: Apache-2.0
+"""safo-suite: run one heavy command (a full test suite, a mutation loop) for a worktree on the configured target.
+
+The work leaves the workstation through an adapter. `runner-ra-remote` sends a detached checkout of the exact commit to
+the CI runner through the `ra-remote` tool; `local` runs it here. Offload is optional (`enabled: false`), and a future
+cluster target is one more entry in `ADAPTERS` (docs/heavy-offload.md).
+
+What it does, in order: reads the config, resolves the worktree and the commit, makes (or reuses) a detached checkout of
+that commit under the allowed dev folder, prints the plan (ra-remote's own `--plan`, which connects nowhere), runs,
+streams everything to a log, and prints the real exit code and the log path. If the target is unreachable, busy or
+refuses, it stops and says which; the one fallback, `--local`, runs only when the caller passes it, niced at 10,
+one local heavy job at a time through a lock file.
+
+Boundaries: every external command is an argument list, never a shell string. It writes only inside the checkout folder
+it was given and the log folder. It never reads or writes the ra-remote deny file or allow list, the ssh config or keys.
+Exit codes: the command's own code when it ran; 2 a refusal or bad usage; 75 the target is unavailable or the local job
+slot is taken (nothing ran).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import IO, NoReturn
+
+from safo import output
+from safo.errors import ConfigError, SafoError
+from safo.heavy_report import (
+    DEFAULT_MAXFAIL,
+    OPTIONAL_TOOLS,
+    REQUIRED_TOOLS,
+    Summary,
+    compact_command,
+    parse_probe,
+    probe_command,
+)
+from safo.schema import Reader, _safe_load
+from safo.trust import read_trusted_regular_file
+
+EXIT_OK, EXIT_REFUSED, EXIT_PREREQ, EXIT_UNAVAILABLE = 0, 2, 3, 75
+EXIT_TIMEOUT, EXIT_INTERRUPTED = 124, 130
+NICE_LEVEL = 10
+MAX_CONFIG_BYTES = 65_536
+MAX_LOG_BYTES = 256 * 1024 * 1024
+GIT_TIMEOUT = 120.0
+PLAN_WALL_SECONDS = 300.0
+WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
+TARGET_RA_REMOTE = "runner-ra-remote"
+TARGET_LOCAL = "local"
+PYTHONS = ("3.11", "3.12", "3.13")
+LOCK_NAME = "heavy-local.lock"
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_COMMAND = re.compile(r"/?[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}")
+_MEMORY = re.compile(r"([1-9][0-9]?)g")
+_HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class Refused(SafoError):
+    """A request this command will not carry out; printed as one sentence, exit 2."""
+
+
+def refuse(message: str) -> NoReturn:
+    raise Refused(message)
+
+
+# -- config -------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Limits:
+    timeout: int = 3600
+    cpus: int = 8
+    memory: str = "32g"
+    python: str = "3.13"
+    no_deps: bool = False
+
+
+@dataclass(frozen=True)
+class RaRemoteSettings:
+    command: str = "ra-remote"
+    host: str = ""  # the ssh config alias of the runner; empty means take RA_RUNNER_HOST from the environment
+    key: str = ""  # path to the key made for the runner only; empty means RA_RUNNER_KEY
+    user: str = ""  # account on the runner; empty means RA_RUNNER_USER
+
+
+@dataclass(frozen=True)
+class PytestSettings:
+    compact: bool = True  # add quiet output, one-line tracebacks and a failure cap to remote pytest runs
+    maxfail: int = DEFAULT_MAXFAIL
+
+
+@dataclass(frozen=True)
+class HeavyConfig:
+    enabled: bool = True
+    preflight: bool = True  # check the target for the tools the tests call before a remote run
+    pytest: PytestSettings = field(default_factory=PytestSettings)
+    target: str = TARGET_RA_REMOTE
+    checkout_root: str = "~/.local/share/safo-dev/agents"
+    limits: Limits = field(default_factory=Limits)
+    ra_remote: RaRemoteSettings = field(default_factory=RaRemoteSettings)
+
+
+def limit_problem(limits: Limits) -> tuple[str, str] | None:
+    """The first field of the limits that is out of range, as (field, message), or None."""
+    if not 5 <= limits.timeout <= 7200:
+        return "timeout_seconds", "expected 5 to 7200"
+    if not 1 <= limits.cpus <= 16:
+        return "cpus", "expected 1 to 16"
+    found = _MEMORY.fullmatch(limits.memory)
+    if not found or not 1 <= int(found.group(1)) <= 64:
+        return "memory", "expected 1g to 64g"
+    if limits.python not in PYTHONS:
+        return "python", f"expected one of {', '.join(PYTHONS)}"
+    return None
+
+
+def _expanded(text: str, where: str, reader: Reader) -> str:
+    if _CONTROL.search(text) or len(text) > 4096 or not (text.startswith("/") or text.startswith("~/")):
+        raise reader.fail(where, "expected an absolute path (or one that starts with ~/)")
+    return text
+
+
+def _flag(reader: Reader, value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise reader.fail(where, "expected true or false")
+    return value
+
+
+def parse_config(data: object, source: str) -> HeavyConfig:
+    reader = Reader(source)
+    top = reader.mapping(data, "", {"version", "heavy_work"}, {"version"})
+    if top["version"] != 1 or isinstance(top["version"], bool):
+        raise reader.fail("version", "expected 1")
+    section = reader.mapping(
+        top.get("heavy_work", {}),
+        "heavy_work",
+        {"enabled", "preflight", "pytest", "target", "checkout_root", "limits", "ra_remote"},
+    )
+    cfg = HeavyConfig()
+    enabled = _flag(reader, section["enabled"], "heavy_work.enabled") if "enabled" in section else cfg.enabled
+    preflight = _flag(reader, section["preflight"], "heavy_work.preflight") if "preflight" in section else cfg.preflight
+    pytest_cfg = cfg.pytest
+    if "pytest" in section:
+        raw_py = reader.mapping(section["pytest"], "heavy_work.pytest", {"compact", "maxfail"})
+        maxfail = (
+            reader.integer(raw_py["maxfail"], "heavy_work.pytest.maxfail", minimum=1)
+            if "maxfail" in raw_py
+            else pytest_cfg.maxfail
+        )
+        if maxfail > 100_000:
+            raise reader.fail("heavy_work.pytest.maxfail", "expected 1 to 100000")
+        compact = (
+            _flag(reader, raw_py["compact"], "heavy_work.pytest.compact") if "compact" in raw_py else pytest_cfg.compact
+        )
+        pytest_cfg = PytestSettings(compact=compact, maxfail=maxfail)
+    target = cfg.target
+    if "target" in section:
+        target = reader.string(section["target"], "heavy_work.target")
+        if not _NAME.fullmatch(target):
+            raise reader.fail("heavy_work.target", "expected a short name")
+    root = cfg.checkout_root
+    if "checkout_root" in section:
+        root = _expanded(
+            reader.string(section["checkout_root"], "heavy_work.checkout_root"), "heavy_work.checkout_root", reader
+        )
+    limits = cfg.limits
+    if "limits" in section:
+        raw = reader.mapping(
+            section["limits"], "heavy_work.limits", {"timeout_seconds", "cpus", "memory", "python", "no_deps"}
+        )
+        limits = Limits(
+            timeout=reader.integer(raw["timeout_seconds"], "heavy_work.limits.timeout_seconds")
+            if "timeout_seconds" in raw
+            else limits.timeout,
+            cpus=reader.integer(raw["cpus"], "heavy_work.limits.cpus") if "cpus" in raw else limits.cpus,
+            memory=reader.string(raw["memory"], "heavy_work.limits.memory") if "memory" in raw else limits.memory,
+            python=reader.string(raw["python"], "heavy_work.limits.python") if "python" in raw else limits.python,
+            no_deps=_flag(reader, raw["no_deps"], "heavy_work.limits.no_deps") if "no_deps" in raw else limits.no_deps,
+        )
+        problem = limit_problem(limits)
+        if problem:
+            raise reader.fail(f"heavy_work.limits.{problem[0]}", problem[1])
+    ra = cfg.ra_remote
+    if "ra_remote" in section:
+        raw = reader.mapping(section["ra_remote"], "heavy_work.ra_remote", {"command", "host", "key", "user"})
+        command = reader.string(raw["command"], "heavy_work.ra_remote.command") if "command" in raw else ra.command
+        if not _COMMAND.fullmatch(command) or ".." in command.split("/"):
+            raise reader.fail("heavy_work.ra_remote.command", "expected a command name or an absolute path")
+        values = {}
+        for key in ("host", "user"):
+            text = reader.string(raw[key], f"heavy_work.ra_remote.{key}") if key in raw else getattr(ra, key)
+            if text and not _NAME.fullmatch(text):
+                raise reader.fail(f"heavy_work.ra_remote.{key}", "expected letters, digits, dot, dash or underscore")
+            values[key] = text
+        key_path = reader.string(raw["key"], "heavy_work.ra_remote.key") if "key" in raw else ra.key
+        if key_path:
+            _expanded(key_path, "heavy_work.ra_remote.key", reader)
+        ra = RaRemoteSettings(command=command, host=values["host"], key=key_path, user=values["user"])
+    return HeavyConfig(
+        enabled=enabled,
+        preflight=preflight,
+        pytest=pytest_cfg,
+        target=target,
+        checkout_root=root,
+        limits=limits,
+        ra_remote=ra,
+    )
+
+
+def config_path(explicit: str | Path | None) -> tuple[Path, bool]:
+    """The file to read and whether it must exist (it must when the caller named it)."""
+    if explicit is not None:
+        return Path(explicit), True
+    named = os.environ.get("SAFO_HEAVY_CONFIG")
+    if named:
+        return Path(named), True
+    return Path.home() / ".config" / "safo" / "heavy.yaml", False
+
+
+def load_config(path: str | Path | None) -> HeavyConfig:
+    """The config at `path`, SAFO_HEAVY_CONFIG or the default file; the defaults when the default file is absent."""
+    target, required = config_path(path)
+    if not required and not target.exists() and not target.is_symlink():
+        return HeavyConfig()
+    raw = read_trusted_regular_file(target, MAX_CONFIG_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError("heavy-work config: not valid UTF-8") from None
+    return parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
+
+
+# -- the job and the adapters -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Job:
+    checkout: Path
+    command: tuple[str, ...]
+    limits: Limits
+    fetch: tuple[str, ...] = ()
+    with_uncommitted: bool = False
+
+
+class Adapter(ABC):
+    """Where heavy work runs. To add a target (a cluster pool): subclass this, register a factory in `ADAPTERS`, and add
+    whatever settings it needs to `parse_config`. Every method returns argument lists, never shell strings."""
+
+    name: str = ""
+    local: bool = False  # a local adapter runs niced and one at a time (the lock file)
+
+    @abstractmethod
+    def plan_argv(self, job: Job) -> list[str] | None:
+        """A command that prints what would be sent and run and connects nowhere, or None when there is none."""
+
+    @abstractmethod
+    def run_argv(self, job: Job) -> list[str]:
+        """The command that does the work."""
+
+    @abstractmethod
+    def environment(self, job: Job) -> dict[str, str]:
+        """Environment names to set for the child; the rest comes from the caller's environment."""
+
+    def wall_seconds(self, job: Job) -> float:
+        return float(job.limits.timeout) + WALL_SLACK_SECONDS
+
+    def unavailable(self, returncode: int, *, planning: bool) -> str | None:
+        """Why the target is unavailable ('unreachable', 'busy', 'refused'), or None when the exit is the job's own."""
+        return None
+
+
+class RaRemoteAdapter(Adapter):
+    name = TARGET_RA_REMOTE
+
+    def __init__(self, settings: RaRemoteSettings) -> None:
+        self.settings = settings
+
+    def _binary(self) -> str:
+        found = shutil.which(self.settings.command)
+        if not found:
+            refuse(f"the ra-remote command '{self.settings.command}' is not on PATH")
+        return found
+
+    def _argv(self, job: Job, *, plan: bool) -> list[str]:
+        limits = job.limits
+        argv = [
+            self._binary(),
+            "--timeout",
+            str(limits.timeout),
+            "--cpus",
+            str(limits.cpus),
+            "--memory",
+            limits.memory,
+            "--py",
+            limits.python,
+        ]
+        if limits.no_deps:
+            argv.append("--no-deps")
+        for rel in job.fetch:
+            argv += ["--fetch", rel]
+        if job.with_uncommitted:
+            argv.append("--with-uncommitted")
+        if plan:
+            argv.append("--plan")
+        return [*argv, str(job.checkout), "--", *job.command]
+
+    def plan_argv(self, job: Job) -> list[str] | None:
+        return self._argv(job, plan=True)
+
+    def run_argv(self, job: Job) -> list[str]:
+        return self._argv(job, plan=False)
+
+    def environment(self, job: Job) -> dict[str, str]:
+        s = self.settings
+        pairs = {"RA_RUNNER_HOST": s.host, "RA_RUNNER_KEY": os.path.expanduser(s.key), "RA_RUNNER_USER": s.user}
+        return {name: value for name, value in pairs.items() if value}
+
+    def unavailable(self, returncode: int, *, planning: bool) -> str | None:
+        # ra-remote: 255 ssh failure (runner unreachable), 75 runner busy or disk low, 2 refused locally
+        if returncode == 255:
+            return "unreachable"
+        if returncode == 75:
+            return "busy"
+        if planning and returncode != 0:
+            return "refused"
+        return None
+
+
+class LocalAdapter(Adapter):
+    name = TARGET_LOCAL
+    local = True
+
+    def plan_argv(self, job: Job) -> list[str] | None:
+        return None
+
+    def run_argv(self, job: Job) -> list[str]:
+        nice = shutil.which("nice")
+        if not nice:
+            refuse("the nice command is not on PATH, so a local heavy job cannot be niced")
+        return [nice, "-n", str(NICE_LEVEL), "--", *job.command]
+
+    def environment(self, job: Job) -> dict[str, str]:
+        return {}
+
+    def wall_seconds(self, job: Job) -> float:
+        return float(job.limits.timeout)
+
+
+def _make_ra_remote(cfg: HeavyConfig) -> Adapter:
+    for key, value in (("host", cfg.ra_remote.host), ("key", cfg.ra_remote.key), ("user", cfg.ra_remote.user)):
+        if "REPLACE" in value:
+            raise ConfigError(f"heavy_work.ra_remote.{key} is still a placeholder: set it in your own config")
+    return RaRemoteAdapter(cfg.ra_remote)
+
+
+# The extension point: target name -> factory. A future pool target registers here.
+ADAPTERS: dict[str, Callable[[HeavyConfig], Adapter]] = {
+    TARGET_RA_REMOTE: _make_ra_remote,
+    TARGET_LOCAL: lambda cfg: LocalAdapter(),
+}
+
+
+def make_adapter(cfg: HeavyConfig) -> Adapter:
+    factory = ADAPTERS.get(cfg.target)
+    if factory is None:
+        known = ", ".join(sorted(ADAPTERS))
+        raise ConfigError(f"unknown heavy-work target '{output.line(cfg.target)}' (known: {known})")
+    return factory(cfg)
+
+
+# -- git: the exact commit in a detached checkout -----------------------------------------------------------------
+
+
+def _git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def git(cwd: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argument list, no shell
+            ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH, as everywhere in this repository
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT,
+            env=_git_env(),
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        refuse(f"git could not run ({type(err).__name__})")
+    if done.returncode != 0:
+        refuse(f"git {args[0]} failed")
+    return done.stdout.strip()
+
+
+def resolve_worktree(arg: str) -> Path:
+    try:
+        real = Path(arg).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        refuse("the worktree path does not exist")
+    if not real.is_dir():
+        refuse("the worktree is not a directory")
+    top = Path(git(real, "rev-parse", "--show-toplevel")).resolve()
+    if top != real:
+        refuse("the path is not the root of a git worktree")
+    return real
+
+
+def resolve_commit(worktree: Path, ref: str) -> str:
+    if not ref or ref.startswith("-") or _CONTROL.search(ref) or len(ref) > 200:
+        refuse("the commit is not a usable revision")
+    sha = git(worktree, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    if not _HEX_SHA.fullmatch(sha):
+        refuse("git did not return a commit id")
+    return sha
+
+
+def checkout_root(cfg: HeavyConfig) -> Path:
+    return Path(os.path.expanduser(cfg.checkout_root))
+
+
+def strictly_under(path: Path, root: Path) -> bool:
+    return path != root and path.is_relative_to(root)
+
+
+def _same_repo(a: Path, b: Path) -> bool:
+    common = [Path(git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() for p in (a, b)]
+    return common[0] == common[1]
+
+
+def _verified(checkout: Path, root_real: Path, worktree: Path, sha: str) -> bool:
+    if checkout.is_symlink() or not checkout.is_dir() or checkout.resolve().parent != root_real:
+        refuse("the checkout location is a link or not a directory inside the allowed folder")
+    if git(checkout, "rev-parse", "HEAD") != sha or not _same_repo(checkout, worktree):
+        refuse("a checkout with this name exists but is not this repository at this commit")
+    return True
+
+
+def private_root(root: Path) -> None:
+    """The allowed folder must be a real directory (no link in its path below the home folder) owned by this user and
+    closed to others' writes, before a checkout is made or reused in it."""
+    home = Path.home()
+    here = root
+    while here != here.parent and here != home:
+        if here.is_symlink():
+            refuse("the allowed folder, or a folder above it, is a link")
+        here = here.parent
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = root.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        refuse("the allowed folder is not a directory owned by this user and closed to others' writes")
+
+
+def ensure_checkout(worktree: Path, sha: str, root: Path) -> Path:
+    """A detached checkout of `sha` under `root`, named by the commit; made once and reused. The caller is untouched."""
+    private_root(root)
+    root_real = root.resolve()
+    checkout = root_real / f"suite-{sha[:16]}"
+    if checkout.is_symlink() or checkout.exists():
+        _verified(checkout, root_real, worktree, sha)
+        return checkout
+    try:
+        git(worktree, "worktree", "add", "--detach", str(checkout), sha)
+    except Refused:
+        if checkout.exists():  # another run made it first
+            _verified(checkout, root_real, worktree, sha)
+            return checkout
+        raise
+    _verified(checkout, root_real, worktree, sha)
+    return checkout
+
+
+def uncommitted_notice(worktree: Path) -> bool:
+    return bool(git(worktree, "status", "--porcelain"))
+
+
+# -- logs, locks and streaming -------------------------------------------------------------------------------------
+
+
+def log_dir() -> Path:
+    return Path.home() / ".local" / "share" / "safo-dev" / "runner-logs"
+
+
+def private_dir(path: Path) -> Path:
+    if path.is_symlink():
+        refuse("the log folder is a link")
+    if not path.exists():
+        path.mkdir(parents=True, mode=0o700)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        refuse("the log folder is not a directory owned by this user and closed to others")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        path.chmod(0o700)  # ours, and readable by others: close it (names and times of logs are not for them)
+    return path
+
+
+def open_log(directory: Path, sha: str) -> tuple[IO[bytes], Path]:
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    path = directory / f"suite-{stamp}-{sha[:12]}-{secrets.token_hex(4)}.log"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    return os.fdopen(fd, "wb"), path
+
+
+@contextlib.contextmanager
+def local_slot(directory: Path) -> Iterator[bool]:
+    """True while this process holds the one local heavy-job slot; False at once when another job holds it."""
+    fd = os.open(directory / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def stream(
+    argv: Sequence[str],
+    env: dict[str, str],
+    cwd: Path | None,
+    log: IO[bytes],
+    wall: float,
+    observe: Callable[[str], None] | None = None,
+) -> int:
+    """Run `argv` (never through a shell), copy every line to the log and the screen, return the exit code."""
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - an argument list built by this module, no shell
+            list(argv),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+    except OSError as err:
+        refuse(f"the command could not start ({err.strerror or type(err).__name__})")
+    timed_out = threading.Event()
+
+    def kill_group() -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    def expire() -> None:
+        timed_out.set()
+        kill_group()
+
+    timer = threading.Timer(wall, expire)
+    timer.daemon = True
+    timer.start()
+    written = 0
+    try:
+        pipe = proc.stdout
+        if pipe is None:
+            refuse("the command's output could not be read")
+        for chunk in iter(lambda: pipe.readline(65_536), b""):
+            if written < MAX_LOG_BYTES:
+                log.write(chunk)
+                log.flush()
+                written += len(chunk)
+            text = chunk.decode("utf-8", "replace").rstrip("\r\n")
+            if observe is not None:
+                observe(text)
+            output.write(sys.stdout, text)
+        code = proc.wait()
+    except BaseException:
+        kill_group()
+        proc.wait()
+        raise
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        return EXIT_TIMEOUT
+    return code if code >= 0 else 128 + -code
+
+
+# -- the command ---------------------------------------------------------------------------------------------------
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise Refused(f"usage: {message}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = _Parser(
+        prog="safo-suite",
+        allow_abbrev=False,
+        usage="safo-suite [options] [WORKTREE] -- COMMAND [ARG...]",
+        description="Run one heavy command for a worktree on the configured heavy-work target.",
+    )
+    p.add_argument("worktree", nargs="?", default=".", help="the worktree root (default: the current directory)")
+    p.add_argument("--config", help="the heavy-work config (default: SAFO_HEAVY_CONFIG or ~/.config/safo/heavy.yaml)")
+    p.add_argument("--commit", help="the commit to run (default: the worktree's HEAD)")
+    p.add_argument(
+        "--with-uncommitted",
+        action="store_true",
+        help="send the worktree's dirty files too (it must be under the dev folder)",
+    )
+    p.add_argument("--local", action="store_true", help="the one local fallback: run here, niced, one job at a time")
+    p.add_argument("--plan-only", action="store_true", help="print the plan and stop")
+    p.add_argument("--timeout", type=int, help="seconds for the command (5..7200)")
+    p.add_argument("--cpus", type=int, help="CPU limit (1..16)")
+    p.add_argument("--memory", help="memory limit, 1g..64g")
+    p.add_argument("--py", help=f"Python for the dependency venv ({', '.join(PYTHONS)})")
+    p.add_argument("--no-deps", action="store_true", help="skip the dependency install")
+    p.add_argument(
+        "--check", action="store_true", help="only check the target for the tools the tests need; no COMMAND"
+    )
+    p.add_argument("--no-preflight", action="store_true", help="skip the tool check before a remote run")
+    p.add_argument("--no-compact", action="store_true", help="do not add compact pytest arguments")
+    p.add_argument(
+        "--fetch", action="append", default=[], help="a result file (relative path) to bring back; repeatable"
+    )
+    return p
+
+
+def split_command(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    if "--" not in argv:
+        refuse("usage: the command comes after --")
+    i = list(argv).index("--")
+    return list(argv[:i]), list(argv[i + 1 :])
+
+
+def check_command(command: Sequence[str], *, probing: bool = False) -> tuple[str, ...]:
+    if probing and not command:
+        return ("true",)
+    if not command:
+        refuse("usage: no command after --")
+    if command[0].startswith("-") or not command[0]:
+        refuse("the command may not start with a dash or be empty")
+    return tuple(command)
+
+
+def check_fetch(paths: Sequence[str]) -> tuple[str, ...]:
+    for rel in paths:
+        if not rel or rel.startswith(("/", "-")) or ".." in rel.split("/") or _CONTROL.search(rel) or len(rel) > 400:
+            refuse("--fetch takes a relative result path without .. or a leading dash")
+    return tuple(paths)
+
+
+def effective_limits(cfg: HeavyConfig, args: argparse.Namespace) -> Limits:
+    base = cfg.limits
+    limits = replace(
+        base,
+        timeout=base.timeout if args.timeout is None else args.timeout,
+        cpus=base.cpus if args.cpus is None else args.cpus,
+        memory=base.memory if args.memory is None else args.memory,
+        python=base.python if args.py is None else args.py,
+        no_deps=base.no_deps or args.no_deps,
+    )
+    problem = limit_problem(limits)
+    if problem:
+        refuse(f"limit {problem[0]}: {problem[1]}")
+    return limits
+
+
+def say(message: str) -> None:
+    output.write(sys.stdout, f"safo-suite: {message}")
+
+
+def warn(message: str) -> None:
+    output.write(sys.stderr, f"safo-suite: {message}")
+
+
+def _child_env(extra: dict[str, str]) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(extra)
+    return env
+
+
+def _report(adapter: Adapter, outcome: str, code: int, log_path: Path) -> None:
+    say(f"target={adapter.name} outcome={outcome} exit={code} log={log_path}")
+
+
+def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> int:
+    detail = {"unreachable": "unreachable", "busy": "busy (runner busy or disk low)", "refused": "refused the request"}[
+        why
+    ]
+    warn(
+        f"the heavy-work target '{adapter.name}' is unavailable: {detail} (exit {rc}). Nothing ran. "
+        "The runner or target is unavailable: tell the owner now."
+    )
+    warn(
+        f"one local fallback exists: run the same command again with --local (niced {NICE_LEVEL}, one heavy local "
+        "job at a time). Nothing runs locally unless you pass it."
+    )
+    _report(adapter, why, EXIT_UNAVAILABLE, log_path)
+    return EXIT_UNAVAILABLE
+
+
+def run_preflight(
+    adapter: Adapter, job: Job, env: dict[str, str], log: IO[bytes], log_path: Path, *, check: bool
+) -> int | None:
+    """Ask the target, through the same path as the job, which tools the tests call are missing. Returns an exit code
+    to stop with, or None to go on (always an exit code in `check` mode)."""
+    probe = replace(
+        job,
+        command=probe_command(),
+        limits=Limits(timeout=120, cpus=1, memory="1g", python=job.limits.python, no_deps=True),
+        fetch=(),
+    )
+    seen: list[str] = []
+
+    def keep(line: str) -> None:
+        if len(seen) < 200:
+            seen.append(line)
+
+    rc = stream(
+        adapter.run_argv(probe), env, job.checkout if adapter.local else None, log, adapter.wall_seconds(probe), keep
+    )
+    why = adapter.unavailable(rc, planning=False)
+    if why:
+        return _stop_unavailable(adapter, why, rc, log_path)
+    present, missing = parse_probe(seen)
+    asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
+    if rc != 0 or not (present | missing) >= asked or present & missing:
+        warn(f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified")
+        if check:
+            _report(adapter, "unverified", EXIT_PREREQ, log_path)
+            return EXIT_PREREQ
+        return None
+    absent_required = [t for t in REQUIRED_TOOLS if t in missing]
+    absent_optional = [t for t in OPTIONAL_TOOLS if t in missing]
+    if absent_optional:
+        say(
+            f"preflight: optional tools missing on the target (some tests may skip or fail): "
+            f"{', '.join(absent_optional)}"
+        )
+    if absent_required:
+        warn(
+            f"preflight: required tools missing on the target: {', '.join(absent_required)}. The runner image needs "
+            "them (the OpenSSH client package provides ssh-keygen); that is an owner-side runner change. Nothing ran."
+        )
+        _report(adapter, "missing-tools", EXIT_PREREQ, log_path)
+        return EXIT_PREREQ
+    say("preflight: every required tool is present on the target")
+    if check:
+        _report(adapter, "ok", EXIT_OK, log_path)
+        return EXIT_OK
+    return None
+
+
+def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
+    cfg = load_config(args.config)
+    limits = effective_limits(cfg, args)
+    fetch = check_fetch(args.fetch)
+    if args.local or not cfg.enabled:
+        adapter: Adapter = LocalAdapter()
+    else:
+        adapter = make_adapter(cfg)
+    if args.check:
+        command = probe_command()
+    elif not adapter.local and cfg.pytest.compact and not args.no_compact:
+        command = compact_command(command, cfg.pytest.maxfail)
+    worktree = resolve_worktree(args.worktree)
+    root = checkout_root(cfg)
+    if args.with_uncommitted:
+        if args.commit:
+            refuse("--with-uncommitted runs the worktree as it is: it cannot be combined with --commit")
+        if not adapter.local and not strictly_under(worktree, root.resolve()):
+            refuse("--with-uncommitted needs the worktree itself under the allowed folder; make or move it there")
+        sha = resolve_commit(worktree, "HEAD")
+        checkout = worktree
+    else:
+        sha = resolve_commit(worktree, "HEAD" if args.commit is None else args.commit)
+        checkout = ensure_checkout(worktree, sha, root)
+        if uncommitted_notice(worktree):
+            say(
+                "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
+                "Use --with-uncommitted to send them."
+            )
+    job = Job(checkout=checkout, command=command, limits=limits, fetch=fetch, with_uncommitted=args.with_uncommitted)
+    logs = private_dir(log_dir())
+    stream_out, log_path = open_log(logs, sha)
+    with stream_out:
+        say(f"plan: target={adapter.name} commit={sha[:12]} checkout={checkout}")
+        env = _child_env(adapter.environment(job))
+        plan = adapter.plan_argv(job)
+        if plan is None:
+            say(f"plan: nice {NICE_LEVEL}, one local heavy job at a time, run in {checkout}: {shlex.join(command)}")
+        else:
+            rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS)
+            why = adapter.unavailable(rc, planning=True)
+            if why:
+                return _stop_unavailable(adapter, why, rc, log_path)
+            if rc != 0:
+                _report(adapter, "plan-failed", rc, log_path)
+                return rc
+        if args.plan_only:
+            _report(adapter, "plan-only", 0, log_path)
+            return EXIT_OK
+        if args.check:
+            checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
+            return EXIT_PREREQ if checked is None else checked
+        if not adapter.local and cfg.preflight and not args.no_preflight:
+            stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
+            if stopped is not None:
+                return stopped
+        summary = Summary()
+        if adapter.local:
+            with local_slot(logs) as held:
+                if not held:
+                    warn("another heavy local job is running (one at a time); nothing ran. Wait for it and run again.")
+                    _report(adapter, "busy", EXIT_UNAVAILABLE, log_path)
+                    return EXIT_UNAVAILABLE
+                code = stream(adapter.run_argv(job), env, checkout, stream_out, adapter.wall_seconds(job), summary.feed)
+        else:
+            code = stream(adapter.run_argv(job), env, None, stream_out, adapter.wall_seconds(job), summary.feed)
+    why = adapter.unavailable(code, planning=False)
+    if why:
+        return _stop_unavailable(adapter, why, code, log_path)
+    for line in summary.report():
+        say(line)
+    _report(adapter, "ok" if code == 0 else "command-failed", code, log_path)
+    return code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if "--" not in args and ("-h" in args or "--help" in args):
+            build_parser().parse_args(args)  # prints the help and exits
+        if "--" not in args and "--check" in args:
+            args = [*args, "--"]
+        head, command = split_command(args)
+        parsed = build_parser().parse_args(head)
+        return execute(parsed, check_command(command, probing=parsed.check))
+    except SafoError as err:
+        warn(f"refused: {err}")
+        return EXIT_REFUSED
+    except OSError as err:
+        warn(f"refused: {err.strerror or type(err).__name__}")
+        return EXIT_REFUSED
+    except KeyboardInterrupt:
+        warn("interrupted")
+        return EXIT_INTERRUPTED
+
+
+def run() -> None:  # console-script entry
+    sys.exit(main())
+
+
+if __name__ == "__main__":
+    run()

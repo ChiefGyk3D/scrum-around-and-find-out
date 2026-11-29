@@ -1,0 +1,698 @@
+# SPDX-License-Identifier: Apache-2.0
+"""safo-suite (issue #719): heavy work on a configured target. A fake `ra-remote` on PATH, never the runner."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from safo import heavy
+from safo.errors import ConfigError
+from safo.schema import _safe_load
+
+ROOT = Path(__file__).parent.parent
+FAKE = """#!/bin/sh
+# records one JSON line per call: argv and the RA_ environment; PLAN_RC / RUN_RC pick the exit codes
+python3 - "$@" <<'PY'
+import json, os, sys
+with open(os.environ["FAKE_LOG"], "a") as f:
+    env = {k: v for k, v in os.environ.items() if k.startswith("RA_")}
+    f.write(json.dumps({"argv": sys.argv[1:], "env": env}) + "\\n")
+PY
+if printf '%s\n' "$@" | grep -qx safo-probe; then
+  for t in "$@"; do
+    if [ -n "$PROBE_ONLY_FIRST" ] && [ "$t" != "git" ]; then continue; fi
+    case "$t" in
+      git|bash|sh|python3|gh|node) echo "safo-probe ok $t";;
+      ssh-keygen) if [ -n "$NO_SSHKEYGEN" ]; then echo "safo-probe missing $t"; else echo "safo-probe ok $t"; fi;;
+      curl|jq|rsync|unshare|nft|systemd-analyze|docker) echo "safo-probe missing $t";;
+    esac
+  done
+  exit "${PROBE_RC:-0}"
+fi
+for a in "$@"; do
+  if [ "$a" = "--plan" ]; then echo "PLAN would send"; exit "${PLAN_RC:-0}"; fi
+done
+echo "remote output line"
+exit "${RUN_RC:-0}"
+"""
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+    }
+    done = subprocess.run(  # noqa: S603 - fixed argv in a test helper, no shell
+        ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH, as in every test helper here
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    h = _private_home  # conftest: HOME and Path.home() are an empty temporary directory in every test
+    (h / ".local" / "share" / "safo-dev" / "agents").mkdir(parents=True)
+    monkeypatch.delenv("SAFO_HEAVY_CONFIG", raising=False)
+    return h
+
+
+@pytest.fixture
+def repo(home: Path) -> Path:
+    r = home / "work" / "repo"
+    r.mkdir(parents=True)
+    git(r, "init", "-q", "-b", "main")
+    (r / "a.txt").write_text("one\n")
+    git(r, "add", "a.txt")
+    git(r, "commit", "-q", "-m", "one")
+    return r
+
+
+@pytest.fixture
+def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = bindir / "ra-remote"
+    script.write_text(FAKE)
+    script.chmod(0o755)
+    log = tmp_path / "fake.jsonl"
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.delenv("PLAN_RC", raising=False)
+    monkeypatch.delenv("RUN_RC", raising=False)
+    return log
+
+
+def all_calls(log: Path) -> list[dict[str, Any]]:
+    return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+
+def is_probe(call: dict[str, Any]) -> bool:
+    return "safo-probe" in call["argv"]
+
+
+def calls(log: Path) -> list[dict[str, Any]]:
+    """The plan and run calls; the preflight probe is counted apart (see probes)."""
+    return [c for c in all_calls(log) if not is_probe(c)]
+
+
+def probes(log: Path) -> list[dict[str, Any]]:
+    return [c for c in all_calls(log) if is_probe(c)]
+
+
+def write_config(home: Path, body: str) -> Path:
+    path = home / "heavy.yaml"
+    path.write_text(body)
+    return path
+
+
+CONFIG = """\
+version: 1
+heavy_work:
+  enabled: true
+  target: runner-ra-remote
+  limits: {timeout_seconds: 900, cpus: 4, memory: 16g, python: "3.12", no_deps: true}
+  ra_remote: {host: runner-alias, key: /keys/runner_ed25519, user: ci}
+"""
+
+
+def suite(capsys: pytest.CaptureFixture[str], *args: str, config: Path | None = None) -> tuple[int, str, str]:
+    argv = list(args)
+    if config is not None:
+        argv = ["--config", str(config), *argv]
+    code = heavy.main(argv)
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+def agents(home: Path) -> Path:
+    return home / ".local" / "share" / "safo-dev" / "agents"
+
+
+# -- config ------------------------------------------------------------------------------------------------------
+
+
+def test_the_example_loads_and_its_placeholders_are_refused_when_used(home: Path) -> None:
+    text = (ROOT / "examples" / "heavy.example.yaml").read_text()
+    cfg = heavy.parse_config(_safe_load(text, "example"), "example")
+    assert heavy.load_config(write_config(home, text)) == cfg
+    assert cfg.target == "runner-ra-remote" and cfg.enabled
+    with pytest.raises(ConfigError, match="placeholder"):
+        heavy.make_adapter(cfg)
+
+
+def test_a_missing_config_means_the_documented_defaults(home: Path) -> None:
+    cfg = heavy.load_config(None)
+    assert (cfg.enabled, cfg.target) == (True, "runner-ra-remote")
+    assert (cfg.limits.timeout, cfg.limits.cpus, cfg.limits.memory, cfg.limits.python) == (3600, 8, "32g", "3.13")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "version: 2\nheavy_work: {}\n",
+        "version: 1\nheavy_work: {mystery: 1}\n",
+        "version: 1\nheavy_work: {limits: {timeout_seconds: 1}}\n",
+        "version: 1\nheavy_work: {limits: {timeout_seconds: 99999}}\n",
+        "version: 1\nheavy_work: {limits: {cpus: 0}}\n",
+        "version: 1\nheavy_work: {limits: {memory: 8192m}}\n",
+        "version: 1\nheavy_work: {limits: {python: '2.7'}}\n",
+        "version: 1\nheavy_work: {enabled: 'yes'}\n",
+        "version: 1\nheavy_work: {ra_remote: {host: '-oProxyCommand=x'}}\n",
+        "version: 1\nheavy_work: {ra_remote: {user: 'a b'}}\n",
+        "version: 1\nheavy_work: {ra_remote: {key: 'relative/key'}}\n",
+        "version: 1\nheavy_work: {checkout_root: relative}\n",
+        "a: &x 1\nb: *x\n",
+        "version: 1\nheavy_work: {preflight: 1}\n",
+        "version: 1\nheavy_work: {pytest: {maxfail: 0}}\n",
+        "version: 1\nheavy_work: {pytest: {maxfail: 100001}}\n",
+        "version: 1\nheavy_work: {pytest: {compact: maybe}}\n",
+        "version: 1\nheavy_work: {pytest: {color: yes}}\n",
+    ],
+)
+def test_a_bad_config_is_refused_naming_the_key(home: Path, body: str) -> None:
+    with pytest.raises(ConfigError):
+        heavy.load_config(write_config(home, body))
+
+
+def test_an_unknown_target_type_is_a_clear_error(home: Path) -> None:
+    cfg = heavy.load_config(write_config(home, "version: 1\nheavy_work: {target: pool}\n"))
+    with pytest.raises(ConfigError, match=r"unknown heavy-work target 'pool' \(known: local, runner-ra-remote\)"):
+        heavy.make_adapter(cfg)
+
+
+def test_the_registry_is_the_extension_point(home: Path) -> None:
+    class Pool(heavy.Adapter):
+        name = "pool"
+
+        def plan_argv(self, job: heavy.Job) -> list[str] | None:
+            return None
+
+        def run_argv(self, job: heavy.Job) -> list[str]:
+            return ["true"]
+
+        def environment(self, job: heavy.Job) -> dict[str, str]:
+            return {}
+
+    heavy.ADAPTERS["pool"] = lambda cfg: Pool()
+    try:
+        cfg = heavy.load_config(write_config(home, "version: 1\nheavy_work: {target: pool}\n"))
+        assert heavy.make_adapter(cfg).name == "pool"
+    finally:
+        del heavy.ADAPTERS["pool"]
+
+
+# -- the ra-remote adapter --------------------------------------------------------------------------------------
+
+
+def test_plan_then_run_with_exact_argv_and_separate_arguments(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    hostile = ["pytest", "-k", "a; rm -rf /", "$(touch pwned)", "`x`", "--", "a b"]
+    code, out, _ = suite(capsys, "--no-compact", "--fetch", "out/r.xml", str(repo), "--", *hostile, config=cfg)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = agents(home) / f"suite-{sha[:16]}"
+    assert code == 0, out
+    seen = calls(fake)
+    assert [("--plan" in c["argv"]) for c in seen] == [True, False]
+    plan, real = seen
+    expect = [
+        "--timeout", "900", "--cpus", "4", "--memory", "16g", "--py", "3.12", "--no-deps", "--fetch", "out/r.xml",
+    ]  # fmt: skip
+    assert real["argv"] == [*expect, str(checkout), "--", *hostile]
+    assert plan["argv"] == [*expect, "--plan", str(checkout), "--", *hostile]
+    assert real["env"] == {
+        "RA_RUNNER_HOST": "runner-alias", "RA_RUNNER_KEY": "/keys/runner_ed25519", "RA_RUNNER_USER": "ci",
+    }  # fmt: skip
+    assert not (home / "pwned").exists() and not Path("pwned").exists()
+    assert "PLAN would send" in out and "remote output line" in out
+    assert re.search(r"exit=0 log=\S+\.log", out)
+
+
+def test_the_log_holds_the_output_and_names_the_exit(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RUN_RC", "3")
+    code, out, _ = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
+    assert code == 3
+    found = re.search(r"log=(\S+\.log)", out)
+    assert found is not None
+    log = Path(found.group(1))
+    assert log.parent == home / ".local" / "share" / "safo-dev" / "runner-logs"
+    assert "remote output line" in log.read_text()
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600 and stat.S_IMODE(log.parent.stat().st_mode) == 0o700
+    assert "exit=3" in out
+
+
+def test_the_checkout_is_a_detached_worktree_of_the_exact_commit_and_the_caller_is_untouched(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "dirty.txt").write_text("uncommitted\n")
+    before = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
+    code, out, _ = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = agents(home) / f"suite-{sha[:16]}"
+    assert code == 0
+    assert git(checkout, "rev-parse", "HEAD") == sha and git(checkout, "branch", "--show-current") == ""
+    assert not (checkout / "dirty.txt").exists()
+    after = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
+    assert after == before
+    assert "uncommitted" in out and "not sent" in out
+    # a second run reuses it; a new commit gets a new name
+    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    (repo / "a.txt").write_text("two\n")
+    git(repo, "commit", "-q", "-am", "two")
+    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    assert len(list(agents(home).iterdir())) == 2
+
+
+def test_an_explicit_commit_is_checked_out(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = git(repo, "rev-parse", "HEAD")
+    (repo / "a.txt").write_text("two\n")
+    git(repo, "commit", "-q", "-am", "two")
+    code, _, _ = suite(capsys, "--commit", first, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 0 and (agents(home) / f"suite-{first[:16]}" / "a.txt").read_text() == "one\n"
+
+
+@pytest.mark.parametrize("ref", ["--upload-pack=x", "-h", "nope", "a\x00b", ""])
+def test_a_hostile_or_unknown_commit_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], ref: str
+) -> None:
+    code, _, err = suite(capsys, "--commit", ref, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_a_directory_that_is_not_a_worktree_root_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sub = repo / "sub"
+    sub.mkdir()
+    for target in (sub, home):
+        code, _, err = suite(capsys, str(target), "--", "true", config=write_config(home, CONFIG))
+        assert code == 2 and "refused" in err
+    assert calls(fake) == []
+
+
+def test_with_uncommitted_needs_the_worktree_itself_under_the_allowed_folder(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, err = suite(capsys, "--with-uncommitted", str(repo), "--", "true", config=cfg)
+    assert code == 2 and "allowed folder" in err and calls(fake) == []
+    inside = agents(home) / "mine"
+    git(repo, "worktree", "add", "-q", "--detach", str(inside))
+    (inside / "new.txt").write_text("x\n")
+    code, _, _ = suite(capsys, "--with-uncommitted", str(inside), "--", "true", config=cfg)
+    assert code == 0
+    assert all("--with-uncommitted" in c["argv"] and str(inside) in c["argv"] for c in calls(fake))
+    # the flag is absent when not asked for
+    fake.unlink()
+    assert suite(capsys, str(inside), "--", "true", config=cfg)[0] == 0
+    assert all("--with-uncommitted" not in c["argv"] for c in calls(fake))
+
+
+def test_a_symlink_into_the_allowed_folder_pointing_outside_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    link = agents(home) / "sneaky"
+    link.symlink_to(repo)
+    code, _, err = suite(capsys, "--with-uncommitted", str(link), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "allowed folder" in err and calls(fake) == []
+
+
+def test_a_symlink_where_the_checkout_would_go_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    sha = git(repo, "rev-parse", "HEAD")
+    (agents(home) / f"suite-{sha[:16]}").symlink_to(elsewhere)
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "refused" in err and calls(fake) == [] and list(elsewhere.iterdir()) == []
+
+
+def test_an_existing_checkout_of_another_repo_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sha = git(repo, "rev-parse", "HEAD")
+    other = home / "work" / "other"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "main")
+    (other / "b").write_text("b\n")
+    git(other, "add", "b")
+    git(other, "commit", "-q", "-m", "b")
+    git(other, "worktree", "add", "-q", "--detach", str(agents(home) / f"suite-{sha[:16]}"))
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_plan_only_runs_nothing(home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = suite(capsys, "--plan-only", str(repo), "--", "pytest", config=write_config(home, CONFIG))
+    assert code == 0 and "PLAN would send" in out
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--timeout", "1"],
+        ["--cpus", "99"],
+        ["--memory", "x"],
+        ["--py", "2.7"],
+        ["--fetch", "/abs"],
+        ["--fetch", "../up"],
+    ],
+)
+def test_bad_overrides_are_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], flags: list[str]
+) -> None:
+    code, _, err = suite(capsys, *flags, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_no_command_is_a_usage_error(home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert suite(capsys, str(repo), config=write_config(home, CONFIG))[0] == 2
+    assert suite(capsys, str(repo), "--", config=write_config(home, CONFIG))[0] == 2
+
+
+# -- unavailable target and the one fallback --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "plan_rc,run_rc,word",
+    [("0", "255", "unreachable"), ("0", "75", "busy"), ("2", "0", "refused"), ("255", "0", "unreachable")],
+)
+def test_an_unavailable_target_stops_names_why_and_offers_the_one_local_fallback(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    plan_rc: str,
+    run_rc: str,
+    word: str,
+) -> None:
+    monkeypatch.setenv("PLAN_RC", plan_rc)
+    monkeypatch.setenv("RUN_RC", run_rc)
+    code, out, err = suite(capsys, str(repo), "--", "touch", str(home / "ran"), config=write_config(home, CONFIG))
+    text = out + err
+    assert code == 75 and word in text and "unavailable" in text and "--local" in text
+    assert not (home / "ran").exists()
+    assert text.count("--local") == 1  # exactly one fallback is offered
+    # the real run is not attempted after a refused or unreachable plan
+    if plan_rc != "0":
+        assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+
+
+def test_the_local_flag_runs_niced_never_on_the_target_and_in_the_exact_checkout(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = suite(
+        capsys,
+        "--local",
+        str(repo),
+        "--",
+        sys.executable,
+        "-c",
+        "import os;print('nice', os.nice(0), os.getcwd())",
+        config=write_config(home, CONFIG),
+    )
+    sha = git(repo, "rev-parse", "HEAD")
+    assert code == 0 and calls(fake) == []
+    assert f"nice {min(19, os.nice(0) + 10)} {agents(home) / f'suite-{sha[:16]}'}" in out
+
+
+def test_one_heavy_local_job_at_a_time(home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = home / ".local" / "share" / "safo-dev" / "runner-logs"
+    logs.mkdir(parents=True, mode=0o700)
+    with (logs / "heavy-local.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, out, err = suite(
+            capsys, "--local", str(repo), "--", "touch", str(home / "ran"), config=write_config(home, CONFIG)
+        )
+    assert code == 75 and "another heavy local job" in out + err and not (home / "ran").exists()
+    # the lock is released afterwards, so a second run goes through
+    assert suite(capsys, "--local", str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+
+
+def test_disabled_offload_runs_locally_without_the_target(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, "version: 1\nheavy_work: {enabled: false}\n")
+    code, out, _ = suite(capsys, str(repo), "--", sys.executable, "-c", "print('hello local')", config=cfg)
+    assert code == 0 and "hello local" in out and calls(fake) == []
+
+
+def test_the_local_target_type_needs_no_runner_settings(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, "version: 1\nheavy_work: {target: local}\n")
+    assert suite(capsys, str(repo), "--", "true", config=cfg)[0] == 0 and calls(fake) == []
+
+
+def test_an_unknown_target_stops_the_command(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, "version: 1\nheavy_work: {target: pool}\n")
+    code, _, err = suite(capsys, str(repo), "--", "true", config=cfg)
+    assert code == 2 and "unknown heavy-work target" in err
+
+
+def test_output_from_the_command_cannot_forge_a_workflow_command(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = suite(
+        capsys,
+        "--local",
+        str(repo),
+        "--",
+        sys.executable,
+        "-c",
+        "print('::error::forged')",
+        config=write_config(home, CONFIG),
+    )
+    assert code == 0 and "::error::forged" not in out and "forged" in out
+
+
+# -- guards on the source ---------------------------------------------------------------------------------------
+
+FORBIDDEN = [
+    (re.compile(r"shell\s*=\s*" + "Tr" + "ue"), "a shell string"),
+    (re.compile(r"os\.system|os\.popen"), "a shell string"),
+    (re.compile(r"/etc/ra-remote|allow-private|\.config/ra-remote|\.ssh"), "a ra-remote control file or ssh path"),
+]
+
+
+def forbidden_in(text: str) -> list[str]:
+    return [why for pattern, why in FORBIDDEN if pattern.search(text)]
+
+
+def test_the_module_builds_no_shell_string_and_names_no_control_file() -> None:
+    for name in ("heavy.py", "heavy_report.py"):
+        source = (ROOT / "src" / "safo" / name).read_text()
+        assert len(source) > 2000  # something was collected
+        assert forbidden_in(source) == []
+    # negative cases: the guard bites
+    assert forbidden_in("subprocess.run(x, shell=" + "Tr" + "ue)") == ["a shell string"]
+    assert forbidden_in("open('/etc/ra-remote/deny', 'w')") == ["a ra-remote control file or ssh path"]
+
+
+def test_the_entry_point_is_registered() -> None:
+    meta = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert meta["project"]["scripts"]["safo-suite"] == "safo.heavy:run"
+
+
+# -- preflight, compact pytest arguments and the summary ----------------------------------------------------------
+
+
+def real_argv(log: Path) -> list[str]:
+    argv: list[str] = [c for c in calls(log) if "--plan" not in c["argv"]][-1]["argv"]
+    return argv
+
+
+def test_a_preflight_probe_runs_through_the_same_path_before_the_job(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 0 and "every required tool is present" in out
+    (probe,) = probes(fake)
+    argv = probe["argv"]
+    assert argv[argv.index("--") + 1 : argv.index("--") + 3] == ["sh", "-c"]
+    assert "--no-deps" in argv and argv[argv.index("--timeout") + 1] == "120" and "ssh-keygen" in argv
+    assert probe["env"]["RA_RUNNER_HOST"] == "runner-alias"
+    order = [("probe" if is_probe(c) else ("plan" if "--plan" in c["argv"] else "run")) for c in all_calls(fake)]
+    assert order == ["plan", "probe", "run"]
+
+
+def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
+    assert code == 3 and "ssh-keygen" in err and "OpenSSH client" in err and "owner-side" in err
+    assert "optional tools missing" in out and "curl" in out
+    assert [c for c in all_calls(fake) if not is_probe(c) and "--plan" not in c["argv"]] == []  # no real run
+
+
+def test_check_mode_needs_no_command_and_reports_the_exit(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out, _ = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
+    assert code == 0 and "outcome=ok" in out
+    assert [("--plan" in c["argv"]) for c in probes(fake)] == [True, False]  # the probe's plan, then the probe
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    code, _, err = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
+    assert code == 3 and "ssh-keygen" in err
+
+
+@pytest.mark.parametrize("how", ["flag", "config"])
+def test_the_preflight_can_be_switched_off(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], how: str
+) -> None:
+    body = CONFIG if how == "flag" else CONFIG.replace("  enabled: true\n", "  enabled: true\n  preflight: false\n")
+    args = ["--no-preflight"] if how == "flag" else []
+    assert suite(capsys, *args, str(repo), "--", "true", config=write_config(home, body))[0] == 0
+    assert probes(fake) == []
+
+
+def test_an_unanswered_probe_warns_and_the_job_still_runs(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_RC", "1")
+    monkeypatch.setenv("NO_SSHKEYGEN", "")  # the probe answers with ok lines but exits 1: not trusted
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 0 and "could not be verified" in err
+
+
+def test_a_probe_that_finds_the_runner_unreachable_stops_like_the_job(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_RC", "255")
+    code, out, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 75 and "unreachable" in out + err
+
+
+def test_pytest_gets_compact_arguments_after_its_name_and_the_callers_choices_win(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    assert suite(capsys, str(repo), "--", "python", "-m", "pytest", "tests/", config=cfg)[0] == 0
+    argv = real_argv(fake)
+    assert argv[argv.index("--") + 1 :] == [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "--tb=line",
+        "-rfE",
+        "--maxfail=500",
+        "tests/",
+    ]
+    fake.unlink()
+    assert (
+        suite(capsys, str(repo), "--", "pytest", "-vv", "--tb=short", "--maxfail=3", "-rA", "-k", "x", config=cfg)[0]
+        == 0
+    )
+    argv = real_argv(fake)
+    assert argv[argv.index("--") + 1 :] == ["pytest", "-vv", "--tb=short", "--maxfail=3", "-rA", "-k", "x"]
+    fake.unlink()
+    assert suite(capsys, "--no-compact", str(repo), "--", "pytest", "tests/", config=cfg)[0] == 0
+    assert real_argv(fake)[-2:] == ["pytest", "tests/"]
+    fake.unlink()
+    assert suite(capsys, str(repo), "--", "scripts/gate.sh", "pytest", config=cfg)[0] == 0
+    assert real_argv(fake)[-2:] == ["scripts/gate.sh", "pytest"]
+
+
+def test_the_maxfail_default_comes_from_the_config(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = CONFIG + "  pytest: {maxfail: 40}\n"
+    assert suite(capsys, str(repo), "--", "pytest", config=write_config(home, body))[0] == 0
+    assert "--maxfail=40" in real_argv(fake)
+
+
+def test_the_summary_is_printed_from_the_streamed_output(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    script = (
+        "print('ERROR tests/a.py::t1 - FileNotFoundError: [Errno 2] No such file or directory: \\'ssh-keygen\\'')\n"
+        "print('ERROR tests/a.py::t2 - FileNotFoundError: [Errno 2] No such file or directory: \\'ssh-keygen\\'')\n"
+        "print('FAILED tests/b.py::t3 - AssertionError: assert 1 == 2')\n"
+        "print('2 errors, 1 failed, 7 passed in 3.21s')\n"
+    )
+    code, out, _ = suite(
+        capsys, "--local", str(repo), "--", sys.executable, "-c", script, config=write_config(home, CONFIG)
+    )
+    assert code == 0
+    assert "summary: 2 errors, 1 failed, 7 passed in 3.21s" in out and "failed=1 errored=2" in out
+    assert "2 x FileNotFoundError" in out and "1 x AssertionError" in out
+
+
+def test_a_truncated_probe_is_not_trusted_as_verified(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_ONLY_FIRST", "1")  # exit 0 but only one tool line: the rest were never checked
+    code, _, err = suite(capsys, "--check", str(repo), config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_PREREQ and "could not be verified" in err
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 0 and "could not be verified" in err
+
+
+def test_a_root_through_a_symlink_or_open_to_others_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    link = home / ".local" / "share" / "safo-dev" / "linked"
+    link.symlink_to(real)
+    body = CONFIG.replace("ra_remote:", f"checkout_root: {link / 'agents'}\n  ra_remote:")
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, body))
+    assert code == 2 and "refused" in err and not (real / "agents").exists() and calls(fake) == []
+    open_root = home / ".local" / "share" / "safo-dev" / "open"
+    open_root.mkdir(mode=0o700)
+    open_root.chmod(0o777)
+    body = CONFIG.replace("ra_remote:", f"checkout_root: {open_root}\n  ra_remote:")
+    code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, body))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_an_existing_log_folder_open_to_others_is_closed_to_them(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = home / ".local" / "share" / "safo-dev" / "runner-logs"
+    logs.mkdir(parents=True)
+    logs.chmod(0o755)
+    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    assert stat.S_IMODE(logs.stat().st_mode) == 0o700
+
+
+def test_local_with_uncommitted_runs_a_worktree_anywhere(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "new.txt").write_text("x\n")  # the repo is outside the allowed folder
+    cfg = write_config(home, CONFIG)
+    code, _, err = suite(capsys, "--local", "--with-uncommitted", str(repo), "--", "true", config=cfg)
+    assert code == 0 and "allowed folder" not in err and calls(fake) == []
+    code, _, err = suite(capsys, "--with-uncommitted", str(repo), "--", "true", config=cfg)
+    assert code == 2 and "allowed folder" in err  # the remote path still needs it

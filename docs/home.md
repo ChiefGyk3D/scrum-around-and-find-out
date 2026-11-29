@@ -58,6 +58,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Brief scan](brief-scan.md): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.
 - [safo-remerge](remerge.md): merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, hand anything else to an agent.
 - [Runner-first](runner-first.md): `safo-runner-check`, which keeps heavy work on a public repo for the runner and prints the ra-remote command.
+- [Heavy-work offload](heavy-offload.md): `safo-suite`, run a heavy command for a worktree on a configured target (the runner today, a pool later), optional, with one explicit local fallback.
 - [Shared GitHub API budget and card edits](ratebudget.md): `ghw`, `safo-ratebudget` and `safo-card`: one budget view for every session, one REST call per card edit.
 - [safo-cards](cards.md): sets Kind, Epic and Effort (with Area and Priority defaults) on cards from a table at issue creation, REST only, read back after every write.
 - [Kind for open cards and a reconcile write cap](board-kind.md): `safo kind` writes Kind from rules and an approved map; `reconcile --max-writes` stops cleanly.
