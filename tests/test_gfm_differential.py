@@ -299,3 +299,29 @@ def test_replay_refuses_a_fixture_reached_through_a_symlinked_parent(tmp_path: P
     with pytest.raises(gd.FixtureError):
         gd.load_fixture(tmp_path / "linkdir" / "f.json")
     assert gd.main(["--replay", "--fixture", str(tmp_path / "linkdir" / "f.json")]) != 0
+
+
+def _valid_with(extra: str) -> str:
+    """A fixture that validates today, with one extra member spliced in as raw text (unknown members are ignored)."""
+    base = json.dumps(FIXTURE)
+    assert base.endswith("}")
+    return base[:-1] + ", " + extra + "}"
+
+
+def test_the_spliced_fixture_is_valid_before_the_hostile_member(tmp_path: Path) -> None:
+    path = tmp_path / "ok.json"
+    path.write_text(_valid_with('"extra": 1'), encoding="utf-8")
+    assert gd.load_fixture(path) == gd.validate_fixture({**FIXTURE, "extra": 1})
+
+
+@pytest.mark.parametrize(
+    "member",
+    ['"extra": NaN', f'"corpus_version": {FIXTURE["corpus_version"]}', '"extra": ' + "[" * 100 + "]" * 100],
+    ids=["nonfinite", "duplicate-key", "too-deep"],
+)
+def test_load_fixture_uses_the_strict_bounded_parser(tmp_path: Path, member: str) -> None:
+    path = tmp_path / "strict.json"
+    path.write_text(_valid_with(member), encoding="utf-8")
+    with pytest.raises(gd.FixtureError):
+        gd.load_fixture(path)
+    assert gd.main(["--replay", "--fixture", str(path)]) != 0

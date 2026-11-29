@@ -40,6 +40,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))  # the checkout's own package, not an installed copy
 localdraft = importlib.import_module("safo.localdraft")
+strict_json = importlib.import_module("safo.bounded")
 
 FIXTURE = ROOT / "tests" / "data" / "gfm_differential.json"
 CORPUS_VERSION = 3
@@ -525,7 +526,7 @@ def _read_bounded(path: Path) -> bytes:
 def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
     raw = _read_bounded(path)
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = strict_json.loads(raw, limit=MAX_FIXTURE_BYTES)  # strict: no NaN, no duplicate keys, bounded depth
     except ValueError as problem:
         raise FixtureError(f"cannot read the fixture: {type(problem).__name__}") from None
     return validate_fixture(data)
