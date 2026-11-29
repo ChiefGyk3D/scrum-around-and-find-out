@@ -172,6 +172,8 @@ class SkRig(Rig):
         )
         self.verified_called = 0
         monkeypatch.setattr(geminisign, "_ssh_keygen_verify", self._ok)
+        # the binary is never run here, so its lookup is stubbed too: these tests need no OpenSSH client
+        monkeypatch.setattr(geminisign, "ssh_keygen", lambda: "/nonexistent/ssh-keygen")
 
     def _ok(self, *args: object) -> str:
         self.verified_called += 1
@@ -181,7 +183,6 @@ class SkRig(Rig):
         return geminisign.verify(self.trust(hardware=True), PAYLOAD, fake_sk_armor(self.blob, flags))
 
 
-@pytest.mark.needs_ssh_keygen
 def test_a_hardware_signature_needs_the_touch_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rig = SkRig(tmp_path, monkeypatch)
     who = rig.verify(0x01)
@@ -192,7 +193,6 @@ def test_a_hardware_signature_needs_the_touch_flag(tmp_path: Path, monkeypatch: 
         rig.verify(0x04)  # a PIN check alone is not a touch
 
 
-@pytest.mark.needs_ssh_keygen
 def test_a_pin_is_required_where_the_maintainer_wrote_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rig = SkRig(tmp_path, monkeypatch, "# safo: yubikey-a require-pin")
     with refused("PIN"):

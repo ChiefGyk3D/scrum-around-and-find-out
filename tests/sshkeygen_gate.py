@@ -28,13 +28,18 @@ def simulating_absence() -> bool:
     return os.environ.get(SIMULATE_ENV) == "1"
 
 
-def binary_present() -> bool:
+def resolve() -> str | None:
+    """The first candidate that is an executable file (the lookup `safo.geminisign.ssh_keygen` makes), else None."""
     if simulating_absence():
-        return False
-    return any(os.path.isfile(path) and os.access(path, os.X_OK) for path in CANDIDATES)
+        return None
+    return next((path for path in CANDIDATES if os.path.isfile(path) and os.access(path, os.X_OK)), None)
 
 
-def skip_unmarked_absent(items: Sequence[Any], *, present: bool) -> int:
+def binary_present() -> bool:
+    return resolve() is not None
+
+
+def skip_marked_absent(items: Sequence[Any], *, present: bool) -> int:
     """Add a skip to every item that carries the marker when the binary is absent; return how many were marked."""
     if present:
         return 0

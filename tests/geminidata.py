@@ -20,6 +20,7 @@ from typing import Any
 
 import yaml
 
+import sshkeygen_gate
 import sshkeys
 
 FAKE_KEY = "FAKE-KEY-for-tests-0123456789"
@@ -227,7 +228,8 @@ def hard_timeout(seconds: float) -> Callable[[Callable[..., None]], Callable[...
 
 # -- signing: software keys made by ssh-keygen for the tests ---------------------------------------------------------
 
-SSH_KEYGEN = "/usr/bin/ssh-keygen"
+# the same candidate the production lookup would pick; the marker skips the tests that use it when there is none
+SSH_KEYGEN = sshkeygen_gate.resolve() or sshkeygen_gate.CANDIDATES[0]
 NAMESPACE = "safo-gemini-approval"
 
 

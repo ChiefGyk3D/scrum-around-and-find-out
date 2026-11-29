@@ -7,6 +7,7 @@ stated reason and a count, when the binary is absent. A missing binary is never 
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,7 @@ import sshkeygen_gate
 PRESENT = {present}
 
 def pytest_collection_modifyitems(items):
-    sshkeygen_gate.skip_unmarked_absent(items, present=PRESENT)
+    sshkeygen_gate.skip_marked_absent(items, present=PRESENT)
 """
 GATE_TESTS = """
 import pytest
@@ -116,9 +117,9 @@ def test_the_gate_counts_only_marked_items() -> None:
             self.added.append(mark)
 
     items = [Item(True), Item(False), Item(True)]
-    assert sshkeygen_gate.skip_unmarked_absent(items, present=False) == 2
+    assert sshkeygen_gate.skip_marked_absent(items, present=False) == 2
     assert [len(i.added) for i in items] == [1, 0, 1]
-    assert sshkeygen_gate.skip_unmarked_absent(items, present=True) == 0
+    assert sshkeygen_gate.skip_marked_absent(items, present=True) == 0
 
 
 def test_the_real_suite_with_the_binary_hidden_skips_with_a_counted_line_and_no_errors(
@@ -143,3 +144,23 @@ def test_a_key_is_there(tmp_path):
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rs")
     result.assert_outcomes(passed=2, skipped=1, errors=0, failed=0)
     result.stdout.fnmatch_lines(["*1 test(s) skipped: " + sshkeygen_gate.REASON + "*"])
+
+
+def test_the_resolver_picks_the_candidate_that_exists_and_tests_use_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate and the direct-binary tests share one resolver: a client only in /bin is found, not assumed."""
+    only = sshkeygen_gate.CANDIDATES[1]
+    monkeypatch.delenv(sshkeygen_gate.SIMULATE_ENV, raising=False)
+    monkeypatch.setattr(os.path, "isfile", lambda path: path == only)
+    monkeypatch.setattr(os, "access", lambda path, mode: path == only)
+    assert sshkeygen_gate.resolve() == only and sshkeygen_gate.binary_present()
+    monkeypatch.setattr(os.path, "isfile", lambda path: False)
+    assert sshkeygen_gate.resolve() is None and not sshkeygen_gate.binary_present()  # negative: none found
+    monkeypatch.setenv(sshkeygen_gate.SIMULATE_ENV, "1")
+    monkeypatch.setattr(os.path, "isfile", lambda path: path == only)
+    assert sshkeygen_gate.resolve() is None  # the simulation wins over a real file
+
+
+@pytest.mark.needs_ssh_keygen  # skipped visibly, never passed vacuously, when there is no binary to resolve
+def test_the_direct_binary_constant_is_the_resolved_candidate() -> None:
+    expected = sshkeygen_gate.resolve()
+    assert expected is not None and expected == geminidata.SSH_KEYGEN

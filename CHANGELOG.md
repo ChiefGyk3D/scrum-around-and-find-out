@@ -7,7 +7,8 @@
   and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
   OpenSSH gave 21,749 setup errors before; it now gives skips only. `SAFO_TEST_NO_SSH_KEYGEN=1` rehearses that.
   Docs: `docs/prerequisites.md`. Tests: `tests/test_ssh_keygen_optional.py`.
-
+  Review (PR 724): the tests that run the binary use the same resolved candidate as the gate (not a fixed
+  `/usr/bin`), the gate helper is `skip_marked_absent`, and the hardware-key flag tests run without the client.
 - Fix (#690, epic #652): `safo-cards` item lookups no longer send `fields=id,content_type,content`; the live API
   accepts only numeric field ids there and answered HTTP 400, aborting plan and apply for any card needing a lookup.
   The default listing already returns `content_type` and `content`. The fake now rejects a lookup `fields=` like the

@@ -259,7 +259,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    sshkeygen_gate.skip_unmarked_absent(items, present=sshkeygen_gate.binary_present())
+    sshkeygen_gate.skip_marked_absent(items, present=sshkeygen_gate.binary_present())
 
 
 def pytest_terminal_summary(terminalreporter: Any) -> None:
