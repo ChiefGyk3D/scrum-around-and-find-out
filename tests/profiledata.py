@@ -60,6 +60,7 @@ def doc() -> dict[str, Any]:
         "dont": [claim("Hand it security code nobody has reviewed.")],
     }
     agents["codex"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
+    agents["codex-cyber"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
     agents["copilot"]["profile"] = {"status": "unmeasured"}
     agents["chatgpt"]["profile"] = {
         "status": "unmeasured",

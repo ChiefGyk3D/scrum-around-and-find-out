@@ -108,6 +108,7 @@ from typing import Any, NoReturn
 
 from safo import agentpolicy, gitconfig, output
 from safo.bounded import loads
+from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -121,7 +122,7 @@ EXIT_TIMEOUT = 124  # the code coreutils `timeout` uses
 # The general model for implementer, review and copy: the default Codex lists first in its model cache
 # (`~/.codex/models_cache.json`, priority 1, read 2026-11-24). Pinned here on purpose (design Q6); re-verify monthly.
 GENERAL_MODEL = "gpt-6.1-terra"
-DAYBREAK_MODEL = "gpt-daybreak-blue-latest"
+DAYBREAK_MODEL = CYBER_MODEL
 DAYBREAK_TIER = "daybreak_blue"
 
 DEFAULT_TIMEOUT = 1800
@@ -173,8 +174,25 @@ SPECS: Mapping[str, ClassSpec] = {
     "review": ClassSpec(GENERAL_MODEL, "read-only", "", "worktree", False),
     "copy": ClassSpec(GENERAL_MODEL, "read-only", "", "empty", False),
     "security": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    # Reports about security work are security work (#721): same tier, same sandbox, same empty folder.
+    "security-report": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    "security-handoff": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
+    "security-remediation": ClassSpec(DAYBREAK_MODEL, "read-only", DAYBREAK_TIER, "empty", False),
 }
 NEEDS_WORKTREE = ("implementer", "review")
+
+
+def _check_table(specs: Mapping[str, ClassSpec] | None = None) -> None:
+    """A class in SPECS that disagrees with the one list of security classes cannot be imported. A security row must
+    carry exactly the approved model; any other row must not name the cyber tier, however it is spelled."""
+    for name, spec in (SPECS if specs is None else specs).items():
+        secure = may_use_cyber_tier(name)
+        model_ok = is_cyber_model(spec.model) if secure else not names_cyber_tier(spec.model)
+        if bool(spec.tier) != secure or not model_ok:
+            raise RuntimeError(f"codexrun.SPECS[{name!r}] disagrees with safo.cyber_tier.CYBER_CLASSES")
+
+
+_check_table()
 
 
 def account_home() -> str:
@@ -798,6 +816,24 @@ def child_env(home: str, codex: str, node: str | None, codex_home: str, scratch:
     return env
 
 
+def check_tier(cls: str, argv: Sequence[str]) -> None:
+    """#721: the cyber model and flag are on the command line exactly when the class is security work (or a report
+    about it): never added for another class, never silently dropped from a security class."""
+    flag = "--cyber-access-program"
+    model = argv[argv.index("-m") + 1] if "-m" in argv else ""
+    settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
+    if may_use_cyber_tier(cls):
+        ok = (
+            model == DAYBREAK_MODEL
+            and argv.count(flag) == 1
+            and argv[argv.index(flag) + 1 : argv.index(flag) + 2] == [DAYBREAK_TIER]
+        )
+        if not ok:
+            raise CodexRunError(f"class {cls!r} is security work and must carry the cyber tier; nothing was run")
+    elif flag in argv or names_cyber_tier([model, settings]):
+        raise CodexRunError(f"class {cls!r} is not security work and may not use the cyber tier; nothing was run")
+
+
 def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
     allowed = agentpolicy.codex_sandbox(cls)  # refuses an unknown class (#666)
     spec = SPECS[cls]
@@ -823,6 +859,7 @@ def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
     if spec.network_off:
         argv += ["-c", "sandbox_workspace_write.network_access=false"]
     argv += ["-C", root, "-o", out, "-"]
+    check_tier(cls, argv)
     return argv
 
 
@@ -1130,6 +1167,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     spec = SPECS[cls]
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
+    refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
     del caller_env  # nothing is inherited from the caller: not PATH, not CODEX_HOME
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
