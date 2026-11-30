@@ -75,7 +75,7 @@ def test_the_trusted_read_never_uses_the_path_based_first_read(tmp_path: Path, m
     opened: list[Path] = []
     real_open = safo.trust._open_checked
 
-    def watched_open(p: Path, *a: Any, **k: Any) -> int:
+    def watched_open(p: Path, *a: Any, **k: Any) -> Any:
         opened.append(p)
         return real_open(p, *a, **k)
 
