@@ -1312,12 +1312,18 @@ def test_r5_2_pr_footer_is_exempt() -> None:
 
 
 def test_r5_new_scans_are_linear() -> None:
-    import time
-
-    for text in ("a::" * 6600, "[" * 19000 + "]", "[a]" * 6000, "!" * 19000, ":" * 19000, "a:" * 9900, "é" * 9000):
-        start = time.process_time()
-        localdraft.check_text("comment", text)
-        assert time.process_time() - start < 2.0, text[:6]
+    shapes = (
+        lambda n: "a::" * n,
+        lambda n: "[" * (3 * n) + "]",
+        lambda n: "[a]" * n,
+        lambda n: "!" * (3 * n),
+        lambda n: ":" * (3 * n),
+        lambda n: "a:" * (2 * n),
+        lambda n: "é" * (2 * n),
+    )
+    for build in shapes:
+        ratio = _linear_ratio(build, 400)
+        assert ratio < _LIN_LIMIT, (build(2)[:6], ratio)
 
 
 _IPV6_MIXES = [":", "::", ":a", "1:", "a::", "a:", "1::", ":::a", ":.", "ab:cd::", "f:e::", "a:b:c:d:e:f:1:"]
@@ -1458,13 +1464,44 @@ def test_r6_m1_checkboxes_and_prose_still_pass(text: str) -> None:
     assert not any("markdown " in x for x in _why(text)), ascii(text)
 
 
-def test_r6_m1_scan_is_linear() -> None:
-    import time
+_LIN_LIMIT = 5.2  # exact line counts at 4n over n: linear is about 4.0, quadratic about 16
 
-    for text in ("> " * 9000, "- " * 9000, "[\n" * 9000, ">" * 19000 + "[a]", "1. " * 6000):
-        start = time.process_time()
-        localdraft.check_text("comment", text)
-        assert time.process_time() - start < 2.0, text[:6]
+
+def _linear_ratio(build: Any, n: int) -> float:
+    """Line events at size 4n over size n (deterministic, no clock); see _f4_work."""
+    work: list[int] = []
+    for k in (1, 4):
+        text = build(n * k)
+        _within_deadline(30, lambda t=text: work.append(_f4_work(t)))
+    return work[1] / work[0]
+
+
+def test_r6_m1_scan_is_linear() -> None:
+    shapes = (
+        lambda n: "> " * n,
+        lambda n: "- " * n,
+        lambda n: "[\n" * n,
+        lambda n: ">" * (2 * n) + "[a]",
+        lambda n: "1. " * n,
+    )
+    for build in shapes:
+        ratio = _linear_ratio(build, 1500)
+        assert ratio < _LIN_LIMIT, (build(2)[:6], ratio)
+
+
+def test_r6_m1_linear_guard_bites(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Negative case: a quadratic cost inside check_text must push the same measurement over the limit.
+    real = localdraft.check_text
+
+    def quadratic(kind: str, text: str, *a: Any, **k: Any) -> Any:
+        _f4_quadratic_cost(text)
+        return real(kind, text, *a, **k)
+
+    monkeypatch.setattr(localdraft, "check_text", quadratic)
+    work: list[int] = []
+    for k in (1, 4):
+        work.append(_f4_work("> " * (150 * k), extra=(_f4_quadratic_cost.__code__,)))
+    assert work[1] / work[0] > _LIN_LIMIT, work
 
 
 # round 6, M2: every non-ASCII character reduces or is on the allowlist
@@ -1622,12 +1659,16 @@ def test_r8_allowed_forms_still_pass(text: str) -> None:
 
 
 def test_r8_scan_is_linear() -> None:
-    import time
-
-    for text in ("[" * 20000, "]" * 20000, "[]" * 10000, (_BS + "[" + "]:") * 6600, "[" + "]:" * 10000):
-        start = time.process_time()
-        _within_deadline(6, lambda t=text: localdraft.check_text("comment", t))
-        assert time.process_time() - start < 2.0, text[:6]
+    shapes = (
+        lambda n: "[" * n,
+        lambda n: "]" * n,
+        lambda n: "[]" * (n // 2),
+        lambda n: (_BS + "[" + "]:") * (n // 3),
+        lambda n: "[" + "]:" * (n // 2),
+    )
+    for build in shapes:
+        ratio = _linear_ratio(build, 1500)
+        assert ratio < _LIN_LIMIT, (build(4)[:6], ratio)
 
 
 # Round 11: only an explicit allowlist of pictographs (replaces the round 9 name denylist and range allowance).
