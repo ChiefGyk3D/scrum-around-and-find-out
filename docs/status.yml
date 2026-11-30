@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Source of the README status table. Edit this file, then run: python scripts/gen_readme_status.py --write
 checked: '2026-11-29'
 base: 047cee0
