@@ -23,10 +23,14 @@ import hashlib
 import html.parser
 import importlib
 import json
+import math
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
@@ -36,12 +40,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))  # the checkout's own package, not an installed copy
 localdraft = importlib.import_module("safo.localdraft")
+strict_json = importlib.import_module("safo.bounded")
 
 FIXTURE = ROOT / "tests" / "data" / "gfm_differential.json"
 CORPUS_VERSION = 3
 BATCH = 100
 PAUSE = 1.0  # seconds between requests
 GH_TIMEOUT = 60
+MAX_FIXTURE_BYTES = 8_000_000  # the real fixture is about 956 KB; eight times that is far past any honest refresh
+MIN_OUTSIDE = 200  # a fixture where GitHub linked fewer cases than this proves nothing
 HOSTS = ("a1.example.invalid", "a2.example.test", "a3.example.com")
 
 # every attribute that can carry a URL a browser may fetch or follow
@@ -433,9 +440,112 @@ def report(corpus: dict[str, str], results: dict[str, dict[str, Any]]) -> int:
     return len(bad)
 
 
-def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
-    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+class FixtureError(ValueError):
+    """The fixture is missing, malformed, stale or too thin to prove anything; never a pass."""
+
+
+def _need(ok: bool, message: str) -> None:
+    if not ok:
+        raise FixtureError(message)
+
+
+def validate_fixture(data: object) -> dict[str, Any]:
+    """Check the whole fixture before any case is classified: schema, version, digest, exact ids and texts, renderer
+    metadata, request count and a non-trivial number of cases where GitHub produced an outside link."""
+    if not isinstance(data, dict):
+        raise FixtureError("fixture is not a JSON object")
+    _need(data.get("corpus_version") == CORPUS_VERSION, f"corpus_version is not {CORPUS_VERSION}")
+    cases = data.get("cases")
+    if not isinstance(cases, dict) or not cases:
+        raise FixtureError("cases is missing or empty")
+    for case_id, case in cases.items():
+        _need(isinstance(case, dict) and isinstance(case.get("text"), str), f"case {case_id!r} has no text")
+        links = case.get("links")
+        _need(isinstance(links, list), f"case {case_id!r} has no links list")
+        for link in links:
+            _need(
+                isinstance(link, dict) and all(isinstance(link.get(k), str) for k in ("tag", "attr", "url")),
+                f"case {case_id!r} has a malformed link",
+            )
+    corpus = build_corpus()
+    _need(set(cases) == set(corpus), "case ids differ from the generated corpus")
+    _need({i: c["text"] for i, c in cases.items()} == corpus, "case texts differ from the generated corpus")
+    _need(data.get("corpus_sha256") == corpus_digest(corpus), "corpus_sha256 does not match the generated corpus")
+    date = data.get("date")
+    try:
+        datetime.date.fromisoformat(date if isinstance(date, str) else "")
+    except ValueError:
+        raise FixtureError("date is missing or not YYYY-MM-DD") from None
+    renderer = data.get("renderer")
+    _need(
+        isinstance(renderer, dict) and bool(renderer.get("x-commonmarker-version")),
+        "renderer metadata lacks x-commonmarker-version",
+    )
+    requests = data.get("requests")
+    _need(
+        isinstance(requests, int) and not isinstance(requests, bool) and requests == math.ceil(len(corpus) / BATCH),
+        "request count does not match the corpus size",
+    )
+    outside = sum(1 for c in cases.values() if outside_links(c["links"]))
+    _need(outside >= MIN_OUTSIDE, f"only {outside} cases have an outside link (need {MIN_OUTSIDE})")
     return data
+
+
+def _open_no_symlink(path: Path) -> int:
+    """Open a file by walking its absolute path one component at a time with directory descriptors and O_NOFOLLOW, so
+    a symlink in any component (a parent directory as well as the file) is refused, never followed."""
+    parts = [p for p in os.path.abspath(path).split(os.sep) if p]
+    if not parts:
+        raise OSError("no file name")
+    directory = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+            os.close(directory)
+            directory = nxt
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def _read_bounded(path: Path) -> bytes:
+    """Read a regular file of at most MAX_FIXTURE_BYTES, never following a symlink and never blocking on a FIFO."""
+    try:
+        fd = _open_no_symlink(path)
+    except OSError as problem:
+        raise FixtureError(f"cannot open the fixture: {type(problem).__name__}") from None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        _need(stat.S_ISREG(info.st_mode), "the fixture is not a regular file")
+        _need(info.st_size <= MAX_FIXTURE_BYTES, f"the fixture is larger than {MAX_FIXTURE_BYTES} bytes")
+        data = handle.read(MAX_FIXTURE_BYTES + 1)  # a file that grew after fstat is still cut here
+    _need(len(data) <= MAX_FIXTURE_BYTES, f"the fixture is larger than {MAX_FIXTURE_BYTES} bytes")
+    return data
+
+
+def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
+    raw = _read_bounded(path)
+    try:
+        data = strict_json.loads(raw, limit=MAX_FIXTURE_BYTES)  # strict: no NaN, no duplicate keys, bounded depth
+    except ValueError as problem:
+        raise FixtureError(f"cannot read the fixture: {type(problem).__name__}") from None
+    return validate_fixture(data)
+
+
+def write_fixture(fixture: dict[str, Any], path: Path) -> None:
+    """Write only the repository fixture, never through a symlink or onto a non-regular file, by atomic replace."""
+    _need(os.path.abspath(path) == os.path.abspath(FIXTURE), "write mode only writes the repository fixture")
+    _need(not path.is_symlink(), "the fixture path is a symlink")
+    _need(not path.exists() or path.is_file(), "the fixture path is not a regular file")
+    validate_fixture(fixture)
+    handle, tmp_name = tempfile.mkstemp(prefix=".gfm-differential-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(json.dumps(fixture, indent=1, ensure_ascii=True, sort_keys=True) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -445,28 +555,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fixture", type=Path, default=FIXTURE)
     args = ap.parse_args(argv)
     corpus = build_corpus()
-    if args.replay:
-        fixture = load_fixture(args.fixture)
-        results = fixture["cases"]
-        corpus = {i: c["text"] for i, c in results.items()}
-        return 1 if report(corpus, results) else 0
-    results, meta, requests = run_live(corpus)
-    print(f"requests: {requests}")
-    fails = report(corpus, results)
-    if args.write:
-        fixture = {
-            "corpus_version": CORPUS_VERSION,
-            "corpus_sha256": corpus_digest(corpus),
-            "date": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d"),
-            "renderer": meta,
-            "requests": requests,
-            "cases": {i: {"text": corpus[i], "links": results[i]["links"]} for i in corpus},
-        }
-        args.fixture.write_text(
-            json.dumps(fixture, indent=1, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        print(f"wrote {args.fixture}")
-    return 1 if fails else 0
+    try:
+        if args.replay:
+            results = load_fixture(args.fixture)["cases"]
+            corpus = {i: c["text"] for i, c in results.items()}
+            return 1 if report(corpus, results) else 0
+        if args.write:  # refused before any network call
+            _need(
+                os.path.abspath(args.fixture) == os.path.abspath(FIXTURE),
+                "write mode only writes the repository fixture",
+            )
+        results, meta, requests = run_live(corpus)
+        print(f"requests: {requests}")
+        fails = report(corpus, results)
+        if args.write:
+            write_fixture(
+                {
+                    "corpus_version": CORPUS_VERSION,
+                    "corpus_sha256": corpus_digest(corpus),
+                    "date": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d"),
+                    "renderer": meta,
+                    "requests": requests,
+                    "cases": {i: {"text": corpus[i], "links": results[i]["links"]} for i in corpus},
+                },
+                args.fixture,
+            )
+            print(f"wrote {args.fixture}")
+        return 1 if fails else 0
+    except FixtureError as problem:
+        print(f"gfm_differential: refused: {problem}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

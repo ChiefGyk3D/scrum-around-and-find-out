@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """safo-draft: the local-first path made the easy path (issue #482). A wrapper beside `safo-file` and `safo-card`.
 
-    safo-draft issue   --repo o/r --title T [--epic N] [--facts FILE] [--yes] [PROMPT]
-    safo-draft pr      --repo o/r --title T [--head B] [--base B] [--facts FILE] [--yes] [PROMPT]
-    safo-draft comment --repo o/r --number N [--facts FILE] [--yes] [PROMPT]
+    safo-draft issue   --repo o/r --title T [--epic N] [--facts FILE] [--post-without-review] [PROMPT]
+    safo-draft pr      --repo o/r --title T [--head B] [--base B] [--facts FILE] [--post-without-review] [PROMPT]
+    safo-draft comment --repo o/r --number N [--facts FILE] [--post-without-review] [PROMPT]
     safo-draft digest ci-log [FILE|-]
     safo-draft digest board-drift [FILE|-]
     safo-draft --report
     safo-draft --outcome ID fact-error
 
 `issue`, `pr` and `comment` write a draft with `llm-local` (stdin is /dev/null, since llm-local hangs on an open
-stdin), print it, run the checks in `check_text`, and file it with `gh` only after a yes (`--yes` for non-interactive
-use; the draft is still printed). A draft that fails a check is printed with the reasons and never filed, even with
-`--yes`. `digest` groups and counts in code and sends only the grouped lines to the model for a five-line summary.
+stdin), run the checks in `check_text`, print the draft, and file it with `gh` only after a yes typed at the prompt
+(`--post-without-review` for a trusted script; `--yes` alone does not skip the prompt). A draft that fails a check is
+withheld, its rule codes are printed, and it is never filed, even with `--post-without-review`. `digest` groups and
+counts in code and sends only the grouped lines to the model for a five-line summary.
 
 Every call appends one JSON line (no content) to `$XDG_STATE_HOME/safo/local-share.jsonl` (default
 `~/.local/state/safo/`) with the llm-local call id, the project and, for drafts, the outcome (accepted, rewritten,
@@ -52,7 +53,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from safo import bounded, canary
+from safo import bounded, canary, draftscan
 from safo.ollama import PromptTooLargeError, build_guarded_prompt, configured_loaded_context
 
 if TYPE_CHECKING:  # annotations only: briefscan imports this module on the guard path, which must never load argparse
@@ -1024,6 +1025,15 @@ def _unsafe_output_reasons(
     shell += int("|" in text and bool(_PIPE_TO_SHELL.search(text)))
     if shell:
         reasons.append(f"unsafe-shell count={shell}")
+    for rule, found in (
+        ("unsafe-secret", draftscan.count_secrets(text)),
+        ("unsafe-national-id", draftscan.count_national_ids(text)),
+        ("unsafe-phone", draftscan.count_phones(text)),
+        ("unsafe-address", draftscan.count_addresses(text)),
+        ("unsafe-command", draftscan.count_commands(text)),
+    ):
+        if found:
+            reasons.append(f"{rule} count={found}")
     option_count = int(text.startswith("-")) + len(_OPTION_LINE.findall(text[1:] if text.startswith("-") else text))
     if option_count:
         reasons.append(f"unsafe-option count={option_count}")
@@ -1138,7 +1148,12 @@ def check_draft(
             f"title and body combined: {x}" for x in _bounded_deny_reasons([title, body], deny) if x not in seen
         ]
     seen = {_reason_class(x.removeprefix("title: ")) for x in why}
-    combined = [x for joiner in ("\n", "") for x in _generic_checks(f"{title}{joiner}{body}", allow)]
+    combined = [
+        x
+        for joiner in ("\n", "")
+        for joined in (f"{title}{joiner}{body}",)
+        for x in _unsafe_output_reasons(joined, mention_allow=mention_allow) + _generic_checks(joined, allow)
+    ]
     for x in combined + _deny_reasons([title, body], deny):
         if (cls := _reason_class(x)) not in seen:
             seen.add(cls)
@@ -1382,8 +1397,9 @@ def _read_facts(path: str | None, stdin: TextIO) -> str:
 
 
 def _answer(args: argparse.Namespace, stdin: TextIO, out: TextIO) -> str:
-    """`y` to file, `e` to edit first, anything else declines. `--yes` files without asking."""
-    if args.yes:
+    """`y` to file, `e` to edit first, anything else declines. Only `--post-without-review` files without asking;
+    `--yes` alone never does, so model text is never posted unread by accident."""
+    if args.post_without_review:
         return "y"
     out.write("File this? [y/N/e to edit] ")
     out.flush()
@@ -1486,6 +1502,8 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             why = [_reason_class(x) for x in why if _UNCHECKED in x or _DENY_MARK in x]
         elif any(_DENY_MARK in x for x in why):
             ctx.out.write(f"--- draft {kind} withheld: it matched a private deny entry ---\n")  # never echo the value
+        elif why:  # any other refusal: the draft may hold the private value that matched, so it is never echoed
+            ctx.out.write(f"--- draft {kind} withheld: it failed the checks below ---\n")
         else:
             ctx.out.write(f"--- draft {kind} ---\n{body}\n--- end draft ---\n")
         if why:
@@ -1501,6 +1519,11 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
             ctx.out.write("NOT FILED. The draft failed these checks:\n" + "".join(f"  - {x}\n" for x in why))
             ctx.settle("discarded")
             return EXIT_REFUSED
+        if args.yes and not args.post_without_review:
+            ctx.err.write(
+                "safo-draft: note: --yes no longer skips the confirmation; answer y at the prompt, or use "
+                "--post-without-review in a trusted script\n"
+            )
         answer = _answer(args, ctx.stdin, ctx.out)
         if answer == "e":
             body = _edit(body, ctx)
@@ -1519,7 +1542,11 @@ def _draft(args: argparse.Namespace, ctx: Ctx) -> int:
                 cmd += [flag, value]
     else:
         cmd = ["issue", "comment", str(args.number), "--repo", args.repo]
-    ctx.out.write(_gh(ctx.env, cmd, body) + "\n")
+    filed = _gh(ctx.env, cmd, body)  # raises on a gh failure or timeout: nothing below runs, nothing is marked filed
+    if args.post_without_review:
+        ctx.unreviewed = True
+        ctx.err.write(f"safo-draft: unreviewed post (1 draft, {len(body)} characters); no human confirmation\n")
+    ctx.out.write(filed + "\n")
     ctx.settle("accepted" if body == baseline else "rewritten")  # only after gh succeeded; never changes the exit code
     return EXIT_OK
 
@@ -1573,6 +1600,7 @@ class Ctx:
         self.project = NO_ID
         self.drafted = False
         self.outcome, self.recorded = NO_ID, False
+        self.unreviewed = False
         self.now = dt.datetime.now(dt.UTC)
 
     @property
@@ -1590,6 +1618,8 @@ class Ctx:
         extra: dict[str, object] = {"call_id": self.call_id, "project": self.project}
         if self.drafted:
             extra |= {"outcome": self.outcome, "outcome_recorded": self.recorded}
+        if self.unreviewed:
+            extra["unreviewed"] = True  # a count-only marker: the draft was filed with no human confirmation
         return extra
 
 
@@ -1610,7 +1640,14 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--repo", required=True, help="owner/repo")
         s.add_argument("--facts", help="a fact file (- for stdin)")
         s.add_argument("--model", help=f"override the model (default {DRAFT_MODEL})")
-        s.add_argument("--yes", action="store_true", help="file without asking (the draft is still printed)")
+        s.add_argument(
+            "--yes", action="store_true", help="accepted for old scripts; it no longer skips the confirmation prompt"
+        )
+        s.add_argument(
+            "--post-without-review",
+            action="store_true",
+            help="scripted trusted contexts only: file without asking; logs a counts-only 'unreviewed' event",
+        )
         if name != "comment":
             s.add_argument("--title", required=True)
         if name == "issue":
