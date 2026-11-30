@@ -80,8 +80,8 @@ class _Stop(Exception):
 
 CHAR_HINT = (
     "a character outside A-Za-z0-9 . _ / = : @ , + - and spaces (quotes, `$`, pipes, `;` and redirections are never "
-    "allowed): move that shell into a pinned repository script that the step runs as `bash PATH`, or list the command "
-    "with --gate-command NAME together with --protect-path for its inputs"
+    "allowed, in a run step or in a script it runs): keep the step to plain literal commands, or leave the gate "
+    "to a human merge"
 )
 
 

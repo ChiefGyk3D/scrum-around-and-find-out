@@ -382,8 +382,8 @@ def test_the_shebang_rule(text: str, ok: bool) -> None:
 
 
 @pytest.mark.parametrize("text", ['echo "$RESULTS"', "echo $X", "echo 'a'", "ls | wc"])
-def test_a_character_refusal_says_how_to_fit_the_gate_in_the_grammar(text: str) -> None:
+def test_a_character_refusal_names_what_is_never_allowed(text: str) -> None:
     facts = shipscan.analyze(text, commands=("echo", "ls"))
     assert facts.problem.startswith("line 1 ("), facts
-    assert "quotes, `$`" in facts.problem and "pinned repository script" in facts.problem, facts
-    assert "--gate-command" in facts.problem and "--protect-path" in facts.problem, facts
+    assert "quotes, `$`" in facts.problem and "plain literal commands" in facts.problem, facts
+    assert "--gate-command" not in facts.problem, facts
