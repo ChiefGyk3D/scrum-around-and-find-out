@@ -142,7 +142,10 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                 raise ValueError("hasNextPage")
             cursor = str(block["pageInfo"]["endCursor"] or "")
             for node in nodes:
-                if node["isResolved"]:
+                resolved, outdated = node["isResolved"], node["isOutdated"]
+                if not isinstance(resolved, bool) or not isinstance(outdated, bool):  # "false" is truthy: never guess
+                    raise ValueError("thread flags")
+                if resolved:
                     continue
                 first = node["comments"]["nodes"][0]
                 comment_id, thread_id = first["databaseId"], node["id"]
@@ -158,7 +161,7 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                         str(node.get("line") or "?"),
                         str((first.get("author") or {}).get("login") or "?"),
                         str(first.get("body") or ""),
-                        node["isOutdated"] is True,
+                        outdated,
                     )
                 )
         except ThreadsError:
