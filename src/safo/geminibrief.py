@@ -1374,8 +1374,10 @@ def _shellunits_clears(command: str, tick: Callable[[], None]) -> bool:
 
 def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
     """True only for the soft secret-store class (#751), and only when the words are data: the line is ONE simple
-    command, no tool is invoked, and every command in it is plain data (git, gh, grep, cat and the like, with output
-    only to document files). The words then count only where they are the command word or one of its run-time arguments,
+    command, no tool is invoked, and the path clears a line only when it is one bare command from the short audited
+    read-only set in shellunits.py (READ_ONLY) or one of the three audited git read-only subcommands (GIT_READ_ONLY,
+    with --no-pager), with no output redirect, no input redirect and no pipe or command list; all file output is
+    refused. The words then count only where they are the command word or one of its run-time arguments,
     and here they are not. A shell, an interpreter, a wrapper or the secret tool itself keeps the denial. Hard classes
     never get here: the caller has already ruled them out."""
     try:
