@@ -1,0 +1,97 @@
+<!-- The wiki sidebar source: scripts/gen_wiki.py reads it, and a test fails when a page is in no group. -->
+
+## Start
+
+- [Home](home.md)
+- [Why](why.md)
+- [Roles](roles.md)
+- [Adoption](adoption.md)
+- [Prerequisites](prerequisites.md)
+- [No hidden work](no-hidden-work.md)
+
+## Board
+
+- [The board](board.md)
+- [board.yaml reference](board-yaml.md)
+- [Kind and write controls](board-kind.md)
+- [safo-cards](cards.md)
+- [safo-file](file.md)
+- [agents-status](agents-status.md)
+- [The Action](action.md)
+- [Approval issues](approvals.md)
+- [API budget](ratebudget.md)
+
+## Routing and agents
+
+- [Routing](routing.md)
+- [Usage and outcomes](usage.md)
+- [Personas](personas.md)
+- [Agent profiles](profiles.md)
+- [Spend report](spend-report.md)
+- [safo-pace](pace.md)
+- [safo-codex-run](codex-run.md)
+- [Activity](activity.md)
+- [Plugins](plugins.md)
+- [The orchestrator](orchestrator.md)
+
+## Hooks and guard
+
+- [safo hooks](hooks.md)
+- [safo-rmguard](rmguard.md)
+- [safo-idle-check](idle-check.md)
+- [Idle policy](idle-policy.md)
+- [Guard command capture](guard-capture.md)
+- [Decode guard flow design](decode-guard-flow.md)
+- [Limits](limits.md)
+
+## Local and Gemini
+
+- [Local LLM](local-llm.md)
+- [Local drafts](local-draft.md)
+- [Local evaluation](local-eval.md)
+- [Testing model clients](testing-model-clients.md)
+- [Heavy-work offload](heavy-offload.md)
+- [Gemini](gemini.md)
+- [Gemini keys](gemini-keys.md)
+- [Gemini enrollment](gemini-enrollment.md)
+- [Gemini passkeys](gemini-passkeys.md)
+- [Gemini broker](gemini-broker.md)
+- [Gemini broker threat model](gemini-broker-threat-model.md)
+
+## Ship
+
+- [Handoff](handoff.md)
+- [The review loop](review-loop.md)
+- [safo-ship](ship.md)
+- [safo-threads](threads.md)
+- [safo-protect-threads](protect-threads.md)
+- [safo-remerge](remerge.md)
+- [Protection audit](protection-audit.md)
+- [Branch-protection baseline](branch-protection-baseline.md)
+- [Impacted tests](impacted-tests.md)
+- [Runner-first](runner-first.md)
+- [Shared venv](shared-venv.md)
+- [Digest](digest.md)
+
+## Security
+
+- [SAFO threat model](safo-threat-model.md)
+- [Threat model before build](threat-model.md)
+- [Untrusted model paths](untrusted-model-paths.md)
+- [Model output validation](model-output-validation.md)
+- [Untrusted-data canaries](untrusted-data-canaries.md)
+- [Agent sandbox policy](agent-sandbox-policy.md)
+- [Security findings](security-findings.md)
+- [Privacy check](privacy.md)
+- [Brief scan](brief-scan.md)
+- [Pre-clone check](precheck.md)
+
+## Practice
+
+- [Look before instructing](look-before-instructing.md)
+- [Done means verified](done-means-verified.md)
+- [Access planning](access-planning.md)
+- [Act, then report](act-then-report.md)
+- [Port ledger](port-ledger.md)
+- [Lessons](lessons.md)
+- [Measurements](measurements.md)

@@ -1,0 +1,86 @@
+# Source of the README status table. Edit this file, then run: python scripts/gen_readme_status.py --write
+checked: '2026-11-29'
+base: 047cee0
+rows:
+- piece: Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh`
+  state: Built, merged on `main`
+- piece: '`scripts/impacted-tests.py`: which tests a set of changed files needs for a targeted run, or ALL; CI stays the judge ([`docs/impacted-tests.md`](docs/impacted-tests.md))'
+  state: Built, merged on `main`
+- piece: '`safo-remerge` (merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, abort and name the paths for anything else; never pushes; see [`docs/remerge.md`](docs/remerge.md))'
+  state: 'Built for #588 (#596); merged on `main` and unreleased (after v0.2.0)'
+- piece: GraphQL client (refuses redirects; never replays a mutation whose outcome is unknown), `board.yaml` schema and validator
+  state: Built, merged on `main`
+- piece: '`audit`, `bootstrap`, `reconcile`, `sync`, `status` (including `status --post`, grouped and counted in code)'
+  state: Built, merged on `main`
+- piece: '`validate` and the Action (`action.yml`: a fresh hash-pinned venv, credential masking, a one-hour App installation token on the App credential path, no checkout needed)'
+  state: Built, merged on `main` and released in v0.1.0. Read the trust boundary below before you call it
+- piece: '`agents-status` (the board, Codex, Copilot and the routing-guard counts in one read-only view)'
+  state: Built, merged on `main` and released in v0.1.0
+- piece: '`ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md))'
+  state: 'Built for #674 (#675); merged on `main` and unreleased (after v0.2.0)'
+- piece: '`safo-digest` (run `git` or `gh` only, save the full output to a private file and print a small capped digest in a fixed untrusted-data frame; see [`docs/digest.md`](docs/digest.md))'
+  state: 'Built for #531; merged on `main` and unreleased (after v0.2.0)'
+- piece: '`lead-curve` (a read-only lead-session cost curve and handoff cost; see [`docs/spend-report.md`](docs/spend-report.md))'
+  state: 'Built for #556 (#558); merged on `main` and unreleased (after v0.2.0)'
+- piece: '`safo-activity` entry point (a one-line status segment, a table, JSON, a watch view and quiet event monitors for Codex jobs and plan windows, the local spend ledger, the local model and Copilot code review; local and read only; the network providers are opt in; a Claude Code pane ships in `mods/ai-activity/`; see [`docs/activity.md`](docs/activity.md))'
+  state: 'Built for #402; merged on `main` and unreleased (after v0.2.0)'
+- piece: '`usage` (Codex, Claude Code, Copilot and Ollama meters, local and read-only; the agents file comes only from `--agents`, `$SAFO_AGENTS` or `~/.config/safo/agents.yaml`, never the current directory)'
+  state: Built, merged on `main` and released in v0.1.0
+- piece: '`route` (recommends an agent and a reviewer from the rules and live headroom; dispatches nothing)'
+  state: Built, merged on `main` and released in v0.1.0
+- piece: '`outcome add` and `usage --report` (a validated, private outcomes log in `~/.local/state/safo/`, summarised per agent)'
+  state: Built, merged on `main` and released in v0.1.0
+- piece: '`local run` (one prompt to the local model routing picks; never one that would evict a protected model) and the optional local-model clause on `status --post`'
+  state: Built, merged on `main` and released in v0.1.0
+- piece: '`handoff check` (is the latest review report on a pull request about its current head; read-only, shows and never blocks; the merge step that passes the reviewed head to `safo-wait-ci` is not built, see [`docs/handoff.md`](docs/handoff.md))'
+  state: 'Built for issue #106 (first unit), merged on `main` and released in v0.2.0'
+- piece: '`hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, any hook error fails open with a visible warning; the approval token is a speed bump, not proof of the maintainer''s approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md))'
+  state: Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done
+- piece: '`gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer''s own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md))'
+  state: 'Built for #200 (issues #195 and #196), released in v0.2.0. Tested against a fake server only: no real API call, key or spend has been made, and the maintainer''s real free-tier limits are not yet in a config'
+- piece: 'No hidden work (the guard needs an open `issue:` in every brief; `audit` finds pull requests with no linked issue and cards missing Kind, Epic, Effort or Area; `reconcile` and `sync` list what needs a human; see [`docs/no-hidden-work.md`](docs/no-hidden-work.md)). The pull request check that fails a pull request with no `Refs #n` is a reusable workflow in git-your-ship-together and is not built here'
+  state: 'Built and merged on `main` (#60, issue #54); released in v0.2.0'
+- piece: Threat model before build (`audit` and `reconcile` find issues labeled `ai-surface` with no usable `threat-model:` line; a `threat-model` routing shape; see [`docs/threat-model.md`](docs/threat-model.md)). The check that the Threat Dragon file is well formed and moves with the AI surface is a reusable workflow in git-your-ship-together and is not built here
+  state: 'Built and merged on `main` (#71, issue #70); released in v0.2.0'
+- piece: '[Untrusted model paths](docs/untrusted-model-paths.md): the model-call inventory, including each input, output, privilege, guard and open gap'
+  state: 'Built for #658 (#665); merged on `main` and unreleased (after v0.2.0)'
+- piece: '[Model output validation](docs/model-output-validation.md): one fail-closed validator for structured replies, closed labels and bounded text'
+  state: 'Built for #659; merged on `main` and unreleased (after v0.2.0)'
+- piece: '[Agent sandbox policy](docs/agent-sandbox-policy.md): provider-neutral least-privilege table for reader, reviewer, implementer and lead agents'
+  state: 'Built for #666 (#700); merged on `main` and unreleased (after v0.2.0)'
+- piece: '[Untrusted-data canaries](docs/untrusted-data-canaries.md): data block, per-call canary and counts-only events log for text that reaches a model (`safo-draft` only so far)'
+  state: 'Built for #662; merged on `main` and unreleased (after v0.2.0)'
+- piece: '`protection` (the read-only branch-protection read-back, spec 8.5 R2(a); GET only, exit 2 when it cannot tell)'
+  state: 'Built for #139, released in v0.2.0. Not yet checked against a fully protected live repository: the field names were compared only with this repository''s own (partly protected) `main`, see the pull request'
+- piece: '`doctor` and [Prerequisites](docs/prerequisites.md) (verified minimum versions for the external tools, the plugins and packs SAFO relies on, the accounts and secret names; `safo doctor` is the read-only presence check, issue #197)'
+  state: 'Built for #197 (#201), merged on `main` and released in v0.2.0'
+- piece: The playbook pages in `docs/` and this README
+  state: Merged on `main` and released in v0.1.0
+- piece: The usage meter fix and the outcomes fields (the Claude meter now reads the usage fields Claude Code nests in its transcripts; outcomes records gain `model` and `credits_used`)
+  state: Built, merged on `main` and released in v0.1.2
+- piece: '`safo-draft` (local-first drafts of issues, pull requests and comments, with checks before filing, and local five-line digests of CI logs and board drift; [`docs/local-draft.md`](docs/local-draft.md))'
+  state: Built, merged on `main` and unreleased (after v0.2.0)
+- piece: '`kind` (rule-driven Kind for open board cards from a private REST snapshot and a human-approved map, with `reconcile --max-writes` and `--no-adds`; [`docs/board-kind.md`](docs/board-kind.md))'
+  state: Built, merged on `main` and unreleased (after v0.2.0)
+- piece: '`ratebudget` and `card` (the shared GitHub API budget and single-request card edits as `safo` subcommands, beside the `ghw`, `safo-ratebudget` and `safo-card` scripts; [`docs/ratebudget.md`](docs/ratebudget.md))'
+  state: Built and merged on `main`; the `ghw`, `safo-ratebudget` and `safo-card` scripts are in v0.2.0, the `safo ratebudget` and `safo card` subcommands are unreleased
+- piece: Generated docs and the wiki mirror (`scripts/gen_wiki.py`, published by `.github/workflows/wiki.yml` through GYST's `wiki-publish.yml`)
+  state: 'Built, merged on `main` and live: the wiki is the generated mirror of `docs/`'
+- piece: Personas (`docs/personas.md`, a description of the Department of Internal Arguments roles and how to install them, with no copies kept here) and the examples (the outcomes log, systemd units)
+  state: Built and merged on `main`
+- piece: '[Measurements](docs/measurements.md): what the first month measured, dated and aggregated'
+  state: Written; read it as a soak, not a finding
+- piece: 'Issue #23 roadmap: agent profiles, promotion of lessons into rules, and metrics from the outcomes log'
+  state: 'Profiles are built in stages: the loader, evidence resolution, `profiles verify` and the rendering into `examples/harness/`, and `profiles brief` (see [Agent profiles](docs/profiles.md)); the route surface, promotion that changes selection, and metrics from the outcomes log are not built'
+- piece: '`spend-post` (#538: the weekly spend summary posted to a private issue only; see [`docs/spend-report.md`](docs/spend-report.md))'
+  state: 'Built for #538 (#572), tested against a fake `gh`; merged on `main` and unreleased (after v0.2.0)'
+- piece: '`safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the local Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md))'
+  state: Built and merged on `main`; unreleased (after v0.2.0)
+- piece: '`safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md))'
+  state: 'Built for #431 (#438); merged on `main` and unreleased (after v0.2.0)'
+- piece: '`safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md))'
+  state: Built, merged on `main` and released in v0.2.0
+- piece: '`safo-eval-canary` (compare the local models'' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md))'
+  state: 'Built for #540 (#563); merged on `main` and unreleased (after v0.2.0)'
+- piece: '[Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default)'
+  state: 'First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups'
