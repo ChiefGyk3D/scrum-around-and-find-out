@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from safo.shellproof import special_root_path
+from safo.shellproof import operands_ok
 
 MAX_DEPTH = 6
 MAX_UNITS = 400
@@ -979,8 +979,8 @@ def _read_only(eff: Eff) -> bool:
         return False
     if any(w.value is None for w in eff.args):
         return False
-    if any(special_root_path(w.value) for w in eff.args):
-        return False  # #763: an absolute operand under /proc, /sys or /dev (device, network or process data)
+    if not operands_ok(eff.cmd, [w.value for w in eff.args], [w.raw.startswith("~") for w in eff.args]):
+        return False  # #763: the operand rule shared with safo.shellproof
     for op, target in eff.unit.redirs:
         if op in (">&", "<&") and target.value not in ("1", "2", "-"):
             return False

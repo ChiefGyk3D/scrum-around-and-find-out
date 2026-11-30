@@ -90,6 +90,20 @@ STILL_CLEAR = [
     f"cat {ARG} > /dev/null",
     f"cat {ARG} <<EOF\nthe {TOOL} {CFG} rollout\nEOF",
     f"git --no-pager rev-parse HEAD {ARG}",
+    f"wc -l {ARG} file",
+    f"wc --lines --words {ARG} file",
+    f"head -n 5 {ARG} file",
+    f"head -n5 {ARG} file",
+    f"head -5 {ARG} file",
+    f"head --lines=5 {ARG} file",
+    f"tail -n 5 {ARG} file",
+    f"tail -qn5 {ARG} file",
+    f"cat -n {ARG} file",
+    f"cat --number {ARG} file",
+    f"cat {ARG} a..b ./x",
+    f"du -sh {ARG} docs",
+    f"du -d 1 {ARG} docs",
+    f"ls -la {ARG} docs",
 ]
 
 
@@ -110,3 +124,9 @@ def test_the_parser_reports_the_plain_forms_as_pure() -> None:
 
     assert pure(f"grep -n {ARG} file")
     assert pure(f"cat {ARG}")
+
+
+@pytest.mark.parametrize("word", ["~", "~root/x"])
+@pytest.mark.parametrize("name", ["cat", "head", "tail", "wc", "du", "ls", "stat", "grep -n"])
+def test_forms_already_denied_before_the_operand_rule_stay_denied(name: str, word: str) -> None:
+    assert class_of(f"{name} {ARG} {word}") is not None, (name, word)

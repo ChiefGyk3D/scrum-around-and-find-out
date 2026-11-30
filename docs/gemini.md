@@ -260,11 +260,15 @@ here-document. The path-only command passes because it contains no protected tex
 config words is cleared only when the text proves it harmless. That proof reads the command text and nothing else:
 - It refuses an input redirect (`<`, `<<<`, `<&N`) beside those words, a `grep` with any option outside a short list of
   flags (the host `grep` may be ugrep, whose options run a program or write a file), an unquoted brace, glob or tilde
-  word, a locale-quoted word (`$"..."`), and a file-reading command given an absolute operand under `/proc`, `/sys` or
-  `/dev` (repeated slashes and dot segments are collapsed first).
-- A relative operand, or a path that reaches those places through a symlink, cannot be judged from the text and is not
-  covered. Reading ordinary files is not decided by this guard: the permission system decides, and a rule on sensitive
-  file operands is tracked separately.
+  word, a locale-quoted word (`$"..."`), and, through one shared operand rule used by both clearing paths, an operand
+  of a file-reading command that is an absolute path under `/proc`, `/sys` or `/dev` (repeated slashes and dot segments
+  are collapsed first), that has a `..` segment, that begins with an unquoted tilde, or that is an option word whose
+  value after the first `=` is such a path or has a `..` segment. `wc`, `du`, `head`, `tail` and `cat` are proven only
+  with a short list of flags (and numeric values for `-n`, `-c`, `-d`), so a file-taking option such as
+  `--files0-from`, `-X` or `--pid` keeps the denial.
+- A relative operand without `..`, or a path that reaches those places through a symlink, cannot be judged from the
+  text and is not covered. Reading ordinary files is not decided by this guard: the permission system decides, and a
+  rule on sensitive file operands is tracked separately.
 - The guard cannot see the ambient environment. An assignment or `export` of `UGREP_OPTIONS`, `GREP_OPTIONS` or
   `GREP_COLOR(S)` in the same command line is refused, but a variable that was already set before the command, or a
   `.ugrep` configuration file found by the program, is invisible to it. A deployment must not set those variables

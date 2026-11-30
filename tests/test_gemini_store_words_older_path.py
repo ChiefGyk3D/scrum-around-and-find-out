@@ -119,8 +119,7 @@ def test_grep_family_with_an_expanding_operand_is_denied(name: str, word: str) -
         assert class_of(command) is not None, command
 
 
-# `cat ~/x` is a plain file read that the audited read-only path clears, so it is left out here
-@pytest.mark.parametrize("word", [w for w in EXPANDING if w != "~/x"])
+@pytest.mark.parametrize("word", EXPANDING)
 @pytest.mark.parametrize("name", ["cat", "head", "tail", "wc", "echo", "printf"])
 def test_every_proven_command_refuses_an_expanding_word_beside_a_store_word(name: str, word: str) -> None:
     assert class_of(f"{name} {ARG} {word}") is not None, word

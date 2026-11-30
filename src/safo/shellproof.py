@@ -482,8 +482,8 @@ def _command_ok(cmd: Cmd) -> bool:
     name, args = first.value, cmd.words[1:]
     if any(w.globby for w in cmd.words):
         return False  # #763: a word the shell rewrites at run time is not the text that was read
-    if name in _FILE_READERS and any(special_root_path(w.value) for w in args):
-        return False  # #763: an absolute operand under /proc, /sys or /dev (device, network or process data)
+    if name in _FILE_READERS and not operands_ok(name, [w.value for w in args], [w.globby for w in args]):
+        return False  # #763: one operand rule for both clearing paths
     if name in SAFE_COMMANDS:
         if not _args_ok(name, args):
             return False
@@ -517,6 +517,86 @@ def special_root_path(value: str | None) -> bool:
         return False
     path = posixpath.normpath(re.sub(r"/+", "/", value))
     return any(path == root or path.startswith(root + "/") for root in _SPECIAL_ROOTS)
+
+
+# Options of the file-reading commands, by name: single-letter flags, exact long names, and the options that take a
+# number (`-n 5`, `-n5`, `--lines=5`). Every other option of these commands is not proven: wc --files0-from, du -X and
+# tail --pid take a file or a process (#763).
+_OPTION_SPECS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]] = {
+    "cat": (
+        frozenset("AbeEnstTuv"),
+        frozenset(
+            {"show-all", "number-nonblank", "show-ends", "number", "squeeze-blank", "show-tabs", "show-nonprinting"}
+        ),
+        frozenset(),
+        frozenset(),
+    ),
+    "head": (frozenset("qv"), frozenset({"quiet", "silent", "verbose"}), frozenset("nc"), frozenset({"lines", "bytes"})),
+    "tail": (frozenset("qv"), frozenset({"quiet", "silent", "verbose"}), frozenset("nc"), frozenset({"lines", "bytes"})),
+    "wc": (frozenset("lwcmL"), frozenset({"lines", "words", "bytes", "chars", "max-line-length"}), frozenset(), frozenset()),
+    "du": (
+        frozenset("abchkmsxP"),
+        frozenset({"apparent-size", "bytes", "total", "human-readable", "summarize", "si", "one-file-system"}),
+        frozenset("d"),
+        frozenset({"max-depth"}),
+    ),
+}  # fmt: skip
+
+
+def _options_ok(cmd: str, values: list[str]) -> bool:
+    spec = _OPTION_SPECS.get(cmd)
+    if spec is None:
+        return True
+    short, long_names, short_num, long_num = spec
+    after_dashes = False
+    i = 0
+    while i < len(values):
+        v = values[i]
+        i += 1
+        if after_dashes or v == "-" or not v.startswith("-"):
+            continue
+        if v == "--":
+            after_dashes = True
+        elif v.startswith("--"):
+            name, eq, num = v[2:].partition("=")
+            if eq:
+                if name not in long_num or not num.isdigit():
+                    return False
+            elif name not in long_names:
+                return False
+        else:
+            cluster = v[1:]
+            if cmd in ("head", "tail") and cluster.isdigit():
+                continue  # the legacy `-5`
+            for pos, c in enumerate(cluster):
+                if c in short_num:
+                    rest = cluster[pos + 1 :]
+                    if rest:
+                        if not rest.isdigit():
+                            return False
+                    elif i < len(values) and values[i].isdigit():
+                        i += 1
+                    else:
+                        return False
+                    break
+                if c not in short:
+                    return False
+    return True
+
+
+def operands_ok(cmd: str, values: list[str | None], tildes: list[bool]) -> bool:
+    """The one operand rule of both clearing paths (#763): False when any word is unknown at parse time, begins with an
+    unquoted tilde, has a dot-dot segment (a relative path can climb to the root), or is, or carries after the first
+    `=` of an option word, an absolute path under /proc, /sys or /dev; and, for the file-reading commands listed in
+    `_OPTION_SPECS`, when it holds an option outside the short positive list for that command."""
+    if any(tildes) or any(v is None for v in values):
+        return False
+    texts = [v for v in values if v is not None]
+    for v in texts:
+        for part in (v, v.split("=", 1)[1] if v.startswith("-") and "=" in v else ""):
+            if ".." in part.split("/") or special_root_path(part):
+                return False
+    return _options_ok(cmd, texts)
 
 
 # The host grep may be ugrep: its pager, filter, query, save-config and exec-like options run a program or write a file,
