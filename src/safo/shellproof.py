@@ -15,7 +15,7 @@ two questions, and any form it does not model is a `Doubt`, which the caller tre
   command that can publish it. A `grep` is proven only with a short list of selecting and counting flags (the host grep
   may be ugrep, whose option space runs programs and writes files), and no command with an input redirect (`<`, `<<<`,
   `<&N`) is proven: what the redirect opens cannot be read from the text (#763).
-  Every `gh` option value must be a known literal (no variable or command substitution; an ANSI-C string is data) and a
+  An unquoted brace, glob or tilde word is not proven either: the shell rewrites it. Every `gh` option value must be a known literal (no variable or command substitution; an ANSI-C string is data) and a
   body, comment or title option is not repeated.
 
   LIMITATION (accepted): this proves the command TEXT only. The effective repository and host of a mutating `gh`
@@ -56,6 +56,7 @@ _GH_BODY = frozenset({"-b", "--body"})
 _GH_ONCE = {"-b": "body", "--body": "body", "-c": "comment", "--comment": "comment", "-t": "title", "--title": "title"}
 _GH_POSITIONAL = re.compile(r"[A-Za-z0-9._/-]+")
 
+_GLOBBY = frozenset("{}*?[~")  # unquoted: brace expansion, a glob or a tilde can yield an option-like word (#763)
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BRACED = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _SPECIAL = "@*#?!$-0123456789"
@@ -74,6 +75,7 @@ class Word:
     plain: bool  # made of plain characters only: no quote, escape or expansion
     starts_expanded: bool  # the first thing in the word is an expansion
     expands: bool = False  # a variable or command substitution is in it (an ANSI-C string is data, not this)
+    globby: bool = False  # an unquoted brace, glob or tilde character: the shell may rewrite the word at run time
 
 
 @dataclasses.dataclass
@@ -129,6 +131,7 @@ class _Lexer:
         self.valued = True
         self.starts_expanded = False
         self.expands = False
+        self.globby = False
         self.pending_redir: str | None = None
         self.docs: list[tuple[str, bool, bool]] = []  # delimiter, tabs stripped, expansions apply
         self.i = 0
@@ -150,9 +153,11 @@ class _Lexer:
     def _push_word(self) -> None:
         if not self.started:
             return
-        word = Word("".join(self.buf) if self.valued else None, self.plain, self.starts_expanded, self.expands)
+        word = Word(
+            "".join(self.buf) if self.valued else None, self.plain, self.starts_expanded, self.expands, self.globby
+        )
         self.buf, self.started, self.plain, self.valued, self.starts_expanded = [], False, True, True, False
-        self.expands = False
+        self.expands = self.globby = False
         if self.pending_redir is not None:
             self.cmd.redirs.append((self.pending_redir, word))
             self.pending_redir = None
@@ -437,6 +442,8 @@ class _Lexer:
             elif c in "|&;()<>":
                 self._operator(c)
             else:
+                if c in _GLOBBY:
+                    self.globby = True
                 self._char(c)
                 self.i += 1
         if self.docs:
@@ -470,6 +477,8 @@ def _command_ok(cmd: Cmd) -> bool:
     if not first.plain or first.value is None:
         return False  # a quoted, escaped or expanded command word is never on the list
     name, args = first.value, cmd.words[1:]
+    if any(w.globby for w in cmd.words):
+        return False  # #763: a word the shell rewrites at run time is not the text that was read
     if name in SAFE_COMMANDS:
         if not _args_ok(name, args):
             return False
@@ -509,13 +518,16 @@ def _grep_args_ok(args: list[Word]) -> bool:
     """True only when every word is an operand (a pattern or a path, known at parse time and never an expansion that
     could become an option), a lone `-`, `--`, or an option from the short and long lists above. Anything else, an
     option with a value included, is not proven."""
+    after_dashes = False
     for word in args:
         value = word.value
-        if value is None or word.expands:
+        if value is None or word.expands or word.globby:
             return False  # filled in at run time: it could be an option
+        if after_dashes:
+            continue  # an operand; a brace or glob word was already refused by the caller
         if value == "--":
-            return True  # everything after it is an operand (grep and ugrep both end option parsing here)
-        if value.startswith("--"):
+            after_dashes = True
+        elif value.startswith("--"):
             if value[2:] not in _GREP_LONG:
                 return False
         elif value.startswith("-") and len(value) > 1 and not set(value[1:]) <= _GREP_SHORT:
