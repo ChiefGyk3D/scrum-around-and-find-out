@@ -882,3 +882,65 @@ def _classify(
         if e not in tools and text and conceal.search(text) and has_tool_word(text):
             return BUILT
     return None
+
+
+READ_ONLY = frozenset(
+    {
+        "grep", "egrep", "fgrep", "cat", "head", "tail", "ls", "wc", "diff", "cmp", "uniq", "cut", "file", "stat",
+        "date", "pwd", "basename", "dirname", "realpath", "readlink", "which", "tr", "column", "nl", "tac", "rev",
+        "fold", "seq", "id", "whoami", "uname", "df", "du",
+    }
+)  # fmt: skip
+GIT_READ_ONLY = frozenset(
+    {
+        "log", "show", "diff", "status", "grep", "ls-files", "blame", "rev-parse", "describe", "shortlog", "show-ref",
+        "cat-file", "rev-list",
+    }
+)  # fmt: skip
+
+
+def _read_only(eff: Eff) -> bool:
+    """One command that only reads and prints: an exact bare name on the read-only list, or git with a read-only
+    subcommand and no option that writes a file or runs a program. It has no redirect except to the null device, no
+    wrapper or assignment in front, and no here-document that could feed anything but its own input."""
+    if eff.unit.heredocs or eff.unit.herestrings:
+        return False  # a body is expanded or fed as input: not proven here
+    if eff.wrapped or not eff.cmd or any(op not in ("<", "<&", ">&") for op, _ in eff.unit.redirs):
+        return False
+    first = eff.unit.words[0] if eff.unit.words else None
+    if first is None or first.value != eff.cmd or first.raw != eff.cmd:  # not path-qualified, not spelled with quotes
+        return False
+    if any(w.value is None for w in eff.args):
+        return False
+    for op, target in eff.unit.redirs:
+        if op in (">&", "<&") and target.value not in ("1", "2", "-"):
+            return False
+    if eff.cmd == "git":
+        if not _git_data(eff.args):
+            return False
+        values = [w.value or "" for w in eff.args]
+        if values and values[0] == "-C":
+            values = values[2:]
+        if not values or values[0] not in GIT_READ_ONLY:
+            return False
+        return not any(v.startswith(("--output", "-O", "--open-files", "--ext-diff", "--textconv")) for v in values)
+    return eff.cmd in READ_ONLY
+
+
+def all_data(command: str, tick: Callable[[], None]) -> bool:
+    """True only when the command is read with certainty and EVERY command in it is a plain read-only one (#751): no
+    tool, shell, interpreter, wrapper, runner, writer or unknown program, and no output to a file. Then a protected
+    word in it is quoted text or a name, never the command word or a run-time argument that runs. A commit, a gh
+    command, a write to any file and any other doubt answer False: those stay under the exact allowlist of
+    `safo.shellproof`."""
+    token = _tick.set(tick)
+    try:
+        counter = _Counter()
+        effs: list[Eff] = []
+        for u in parse(command, counter, tick):
+            effective(u, counter, tick, 0, effs)
+        return bool(effs) and all(_read_only(e) for e in _ticked(effs))
+    except Unreadable:
+        return False
+    finally:
+        _tick.reset(token)

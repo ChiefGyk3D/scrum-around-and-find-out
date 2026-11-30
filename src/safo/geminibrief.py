@@ -1246,6 +1246,8 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
             return None
         if found in (SHELL_BUILT, SHELL_TOOL) and _simple_line(command) and _shellunits_clears(command, tick):
             return None  # the old words-anywhere answer only narrows: one simple command, no real invocation of a tool
+        if found == SHELL_STORE and _store_words_are_data(command, tick):
+            return None  # #751: the secret-store words are quoted text, a heredoc body or a name in a data command
         if parsed is not None and parsed.writes_no_file():
             # the names sit only in comments, which no shell runs: relaxed only when what is left is one simple command
             stripped = parsed.without_comments()
@@ -1368,6 +1370,20 @@ def _shellunits_clears(command: str, tick: Callable[[], None]) -> bool:
     except Exception:  # Unreadable, a timeout or any fault in the reader
         return False
     return verdict is None
+
+
+def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
+    """True only for the soft secret-store class (#751), and only when the words are data: the line is ONE simple
+    command, no tool is invoked, and every command in it is plain data (git, gh, grep, cat and the like, with output
+    only to document files). The words then count only where they are the command word or one of its run-time arguments,
+    and here they are not. A shell, an interpreter, a wrapper or the secret tool itself keeps the denial. Hard classes
+    never get here: the caller has already ruled them out."""
+    try:
+        return _simple_line(command) and _shellunits_clears(command, tick) and shellunits.all_data(command, tick)
+    except TimeoutError:
+        raise
+    except Exception:  # any fault in the reader keeps the denial
+        return False
 
 
 def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
