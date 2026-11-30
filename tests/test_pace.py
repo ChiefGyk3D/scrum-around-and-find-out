@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from safo import pace
+from safo import bounded, pace
 
 RESETS = 1_800_000_000.0
 STEP = pace.STEP_DOWN_GAP_SECONDS
@@ -602,3 +602,35 @@ def test_stale_reading_uses_elapsed_now_so_it_is_only_a_lower_bound() -> None:
     now = at(50)
     d, _ = pace.decide(cache(60, now, captured_ago=3 * 3600), now)
     assert d.pace == pytest.approx(60 / 50)
+
+
+# #750 review: a stale reading never relaxes the saved mode; a refusal reason names its real cause
+@pytest.mark.parametrize(
+    ("saved", "used", "shown"),
+    [("hard", 60, "hard"), ("lockdown", 80, "lockdown"), ("lean", 46, "lean"), ("normal", 60, "lean")],
+)
+def test_stale_lower_bound_never_drops_below_the_saved_mode(saved: str, used: float, shown: str) -> None:
+    now = at(50)
+    state = {"mode": saved, "pending_since": None}
+    d, new_state = pace.decide(cache(used, now, captured_ago=3 * 3600), now, state)
+    assert (d.mode, d.reason) == (shown, "stale-lower-bound")
+    assert new_state == state
+
+
+def test_oversized_cache_reports_too_large(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "big.json"
+    path.write_text(" " * (bounded.MAX_BYTES + 10), encoding="utf-8")
+    assert _cli_json(["--cache", str(path), "--no-state"], at(50), capsys)["reason"] == "too-large"
+
+
+def test_read_failure_reports_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "c.json"
+    write_cache(path, 10, at(50))
+
+    def fail(*_a: object, **_k: object) -> int:
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "read", fail)
+    assert _cli_json(["--cache", str(path), "--no-state"], at(50), capsys)["reason"] == "unreadable"

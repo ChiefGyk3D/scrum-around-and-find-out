@@ -41,7 +41,7 @@ from typing import Any
 from safo import bounded, output
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
-from safo.trust import read_trusted_regular_file
+from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
 
 WEEK_SECONDS = 7 * 24 * 3600
 STALE_SECONDS = 30 * 60
@@ -185,6 +185,9 @@ def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> 
         # Within one window used percent only grows, so a stale reading is a lower bound: a high mode it already
         # shows is real, a low one proves nothing. Never relax, and never write the hysteresis state from it.
         if LADDER.index(raw) >= LADDER.index("shift"):
+            saved = state.get("mode")
+            if saved in LADDER and LADDER.index(saved) > LADDER.index(raw):
+                raw = saved  # a stale reading never relaxes the saved mode
             return Decision(raw, STALE_LOWER_BOUND, pace, used, elapsed, age), state
         return _unknown("stale", age), state
     cur = state.get("mode")
@@ -218,10 +221,15 @@ def default_state_path() -> Path:
 
 def read_json_reason(path: Path) -> tuple[object, str | None]:
     """The parsed file and None, or (None, why): `no-cache` when nothing is there, `untrusted-path` when the trust
-    check refuses it (a link, another owner, a writable file or a directory shared with others), `unreadable` for
-    anything else. A directory writable only by the user's own private group is trusted."""
+    check refuses it (a link, another owner, a writable file or a directory shared with others), `too-large` over
+    the size limit, `unreadable` for a read failure or content that does not parse.
+    A directory writable only by the user's own private group is trusted."""
     try:
         return bounded.loads(read_trusted_regular_file(path, bounded.MAX_BYTES, allow_private_group=True)), None
+    except TooLargeError:
+        return None, "too-large"
+    except ReadFailedError:
+        return None, "unreadable"
     except ConfigError:
         return None, ("untrusted-path" if os.path.lexists(path) else "no-cache")
     except (OSError, UnicodeError, ValueError):

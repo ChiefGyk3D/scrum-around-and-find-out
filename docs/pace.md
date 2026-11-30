@@ -26,6 +26,7 @@ own private group with no other member and no other account using it as its prim
 | `ok` | a fresh reading |
 | `untrusted-path` | the trust check refused the cache (a symlink, another owner, a writable file, a directory shared with others) |
 | `no-cache` | no file at the path |
+| `too-large` | the file is over the size limit |
 | `unreadable` | the file could not be read or parsed |
 | `no-weekly-row`, `bad-field`, `used-out-of-range`, `captured-in-future`, `resets-too-far`, `rolled-over` | the file was read but its content is unusable |
 | `stale` | the reading is over 30 minutes old and does not already show `shift` or higher |
@@ -34,7 +35,7 @@ own private group with no other member and no other account using it as its prim
 
 Stale rule: inside one window the used percent only grows, so an old reading is a lower bound. Pace is computed from
 the old used percent over the elapsed share of the week now; if that already gives `shift` or higher, the mode is
-reported with `reason=stale-lower-bound`. A stale low reading never relaxes anything: it stays `unknown` and the saved
+reported with `reason=stale-lower-bound`, and never lower than the saved mode. A stale low reading never relaxes anything: it stays `unknown` and the saved
 hysteresis state is not touched by either case.
 
 ## The arithmetic

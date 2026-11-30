@@ -32,6 +32,14 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 
+class TooLargeError(ConfigError):
+    """The file passes the policy but is larger than the caller's limit."""
+
+
+class ReadFailedError(ConfigError):
+    """The file passes the policy but reading it failed."""
+
+
 def effective_uid() -> int:
     return os.geteuid()
 
@@ -130,9 +138,9 @@ def read_trusted_regular_file(path: Path, limit: int, *, allow_private_group: bo
             if total > limit:
                 break
     except OSError:
-        raise ConfigError("the file cannot be read") from None
+        raise ReadFailedError("the file cannot be read") from None
     finally:
         os.close(fd)
     if total > limit:
-        raise ConfigError(f"the file is larger than {limit} bytes")
+        raise TooLargeError(f"the file is larger than {limit} bytes")
     return b"".join(chunks)
