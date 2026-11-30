@@ -119,6 +119,12 @@ A `run:` text is accepted only when every line is one of these, and the offendin
   literal arguments. No file is derived from such a command, so `--gate-command` is refused (usage error, exit 2) unless at
   least one `--protect-path` is given too: protect the inputs of every listed command.
 
+Supported gate shape: `set -e`, `set -u` and `set -o pipefail` (one safety group per line) are accepted. Anything that
+needs quotes, `$` variables, pipes or redirections (for example `echo "$RESULTS"`) is not: put it in a repository script
+and call it from the step as `bash ci/PATH.sh` (the script is read at the pinned head, compared with the base and held to
+the same grammar, so it must itself stay inside it), or list the command with `--gate-command NAME` plus a
+`--protect-path` for its inputs. A refusal for a character names these two ways out.
+
 A line may use only letters, digits, `.`, `_`, `/`, `=`, `:`, `@`, `,`, `+`, `-` and spaces. So there are no quotes,
 variables, `${{ }}` expressions, pipes, lists (`;`, `&&`, `||`), background jobs, redirections, subshells, command
 substitution, backticks, heredocs, continuations, tabs, globs or `~`. A path has no empty, `.` (except a leading `./`) or

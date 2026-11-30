@@ -78,6 +78,13 @@ class _Stop(Exception):
     pass
 
 
+CHAR_HINT = (
+    "a character outside A-Za-z0-9 . _ / = : @ , + - and spaces (quotes, `$`, pipes, `;` and redirections are never "
+    "allowed): move that shell into a pinned repository script that the step runs as `bash PATH`, or list the command "
+    "with --gate-command NAME together with --protect-path for its inputs"
+)
+
+
 def valid_command_name(name: str) -> bool:
     """A name that `--gate-command` may list: plain characters, no slash, not an option."""
     return COMMAND_NAME.fullmatch(name) is not None and not name.startswith("-") and name not in INTERPRETERS
@@ -122,7 +129,7 @@ def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "") -> RunFac
             continue
         try:
             if LINE_CHARS.fullmatch(line) is None:
-                raise _Stop("a character outside A-Za-z0-9 . _ / = : @ , + - and spaces")
+                raise _Stop(CHAR_HINT)
             cwd = _simple_line([w for w in line.split(" ") if w], cwd, allowed, files, runs)
         except _Stop as why:
             return RunFacts(problem=f"line {number} ({line[:80]}): {why}")
