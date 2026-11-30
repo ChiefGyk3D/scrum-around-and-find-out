@@ -8,6 +8,7 @@ agents.yaml (see `agentsfile.RepoSetting`) is production, and the command refuse
 Gates, in this order; the first that does not hold refuses with its own reason and exit code (`EXIT`):
 
     production   the repo is not marked development (an unlisted repo is production): an owner merge is needed
+    policy-override  the command line or environment tries to choose where the stage policy is read from
     pr-closed    the pull request is not open (closed, or already merged)
     head-moved   the head is not the pinned commit
     draft        a draft is never merged
@@ -67,6 +68,7 @@ EXIT: dict[str, int] = {
     "cannot-tell": 21,
     "merge-failed": 22,
     "readback": 23,
+    "policy-override": 24,
 }
 
 

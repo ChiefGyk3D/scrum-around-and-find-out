@@ -32,14 +32,21 @@ repos:
 - With no agents file at all, every repo is production.
 - `gate` is matched exactly (case and all) against the check run name.
 - `gate_app_id` pins the gate to the app that reports it. Any app that can write checks can post a run called
-  `CI green`; with the pin, only a run whose `app.id` equals it counts. A same-named run from another app does not
+  `CI green`; with the pin, only a run reported by that app id counts. A same-named run from another app does not
   satisfy the gate (`gate-missing`), a run with no app information is treated the same way (fail closed), and a failing
   same-named run from any app still refuses (`gate-failed`). The value must be a positive whole number: text, zero,
   negative numbers, booleans and floats are rejected by the loader. When it is not set, the gate is matched by name and
   head only, and `safo merge` prints one warning line on stderr (not in the `--json` result) that the gate name is not
   app-pinned. Set it for every development repo.
-- The file is read with the same rules as the rest of agents.yaml (`--agents`, `--agents-local`, `$SAFO_AGENTS`; the
-  default is the private `~/.config/safo/agents.yaml`, never the current directory).
+- Where the policy is read from is fixed, because an agent that could choose the file could mark a production repo as
+  development. `safo merge` reads only `~/.config/safo/agents.yaml` and the overlay `agents.local.yaml` beside it, with
+  the home taken from the password database. It loads them with the trusted loader: each file must be a regular file
+  owned by you, not writable by its group or by others, reached without a symbolic link, with no group- or
+  other-writable directory above it. Any failure is an error (exit 2), never a default. A missing `agents.yaml` means
+  production.
+- `--agents`, `--agents-local`, `$SAFO_AGENTS` and `$SAFO_AGENTS_LOCAL` are refused, not ignored (`policy-override`,
+  exit 24), even when empty, and so is a `$HOME` that is not the account's home directory. `$XDG_CONFIG_HOME` is not
+  consulted. These refusals come before anything is read.
 
 ## The gates
 
@@ -64,6 +71,7 @@ printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `he
 | 21 | `cannot-tell` | a read failed or came back in a shape this code does not know |
 | 22 | `merge-failed` | `gh pr merge` refused and the PR is not merged |
 | 23 | `readback` | the merge call was accepted, but the PR does not read back as merged with a merge commit |
+| 24 | `policy-override` | an option, an environment variable or `$HOME` tried to choose where the stage policy is read from |
 
 Exit 2 is the command line's own: a usage or configuration error, no token, or `gh` missing. Anything unreadable
 refuses; nothing is guessed.

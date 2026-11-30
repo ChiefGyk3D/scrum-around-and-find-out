@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -127,14 +128,31 @@ class Clock:
         self.now += seconds
 
 
-def agents_file(tmp: Path, repos: Any) -> Path:
+NOFILE = object()  # the owner's agents file does not exist
+ACCOUNT: dict[str, Path] = {}
+
+
+@pytest.fixture(autouse=True)
+def _account_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The password-database home is the one place `safo merge` reads policy from; the tests point it at a temp dir."""
+    monkeypatch.setattr(merge_mode, "account_home", lambda: ACCOUNT["home"])
+
+
+def write_overlay(directory: Path, repos: Any) -> Path:
+    path = directory / "agents.local.yaml"
+    path.write_text(yaml.safe_dump({"repos": repos}))
+    path.chmod(0o600)
+    return path
+
+
+def write_policy(directory: Path, name: str, repos: Any) -> Path:
     data = agents_dict()
     if repos is not None:
         data["repos"] = repos
-    path = tmp / "agents.yaml"
+    path = directory / name
     path.write_text(yaml.safe_dump(data))
     path.chmod(0o600)
-    lessons = path.parent / "docs" / "lessons.md"
+    lessons = directory / "docs" / "lessons.md"
     lessons.parent.mkdir(exist_ok=True)
     lessons.write_bytes((Path(__file__).parent.parent / "docs" / "lessons.md").read_bytes())
     return path
@@ -143,10 +161,17 @@ def agents_file(tmp: Path, repos: Any) -> Path:
 class Rig:
     def __init__(self, tmp: Path, repos: Any = None) -> None:
         self.tmp = tmp
+        self.home = tmp / "acct"
+        self.config = self.home / ".config" / "safo"
+        self.config.mkdir(parents=True)
+        for d in (self.home, self.home / ".config", self.config):
+            d.chmod(0o700)
+        ACCOUNT["home"] = self.home
         self.repos = {REPO: {"stage": "development"}} if repos is None else repos
+        self.policy = None if self.repos is NOFILE else write_policy(self.config, "agents.yaml", self.repos)
         self.gh = FakeGitHub()
         self.clock = Clock()
-        self.env: dict[str, str] = {"HOME": str(tmp), "PATH": "", "SAFO_TOKEN": TOKEN}
+        self.env: dict[str, str] = {"HOME": str(self.home), "PATH": "", "SAFO_TOKEN": TOKEN}
         self.err = io.StringIO()
 
     def go(self, *extra: str, head: str = HEAD, pr: str = "7", repo: str = REPO) -> tuple[int, str]:
@@ -154,8 +179,7 @@ class Rig:
         ctx = LocalContext(out, self.env, NOW, run=self.gh, which_override=lambda name: "/fake/gh", err=self.err)
         parser = argparse.ArgumentParser()
         merge_mode.add_arguments(parser)
-        agents = agents_file(self.tmp, self.repos)
-        args = parser.parse_args([pr, "--repo", repo, "--head", head, "--agents", str(agents), *extra])
+        args = parser.parse_args([pr, "--repo", repo, "--head", head, *extra])
         code = merge_mode.run_with(ctx, args, sleep=self.clock.sleep, clock=self.clock)
         return code, out.getvalue()
 
@@ -242,15 +266,10 @@ def test_no_repos_section_at_all_refuses(tmp_path: Path) -> None:
     refused(code, out, "production")
 
 
-def test_no_agents_file_means_production(tmp_path: Path) -> None:
-    out = io.StringIO()
-    rig = Rig(tmp_path)
-    ctx = LocalContext(out, rig.env, NOW, run=rig.gh, which_override=lambda name: "/fake/gh")
-    parser = argparse.ArgumentParser()
-    merge_mode.add_arguments(parser)
-    args = parser.parse_args(["7", "--repo", REPO, "--head", HEAD, "--agents", str(tmp_path / "absent.yaml")])
-    code = merge_mode.run_with(ctx, args, sleep=rig.clock.sleep, clock=rig.clock)
-    refused(code, out.getvalue(), "production")
+def test_a_missing_owner_file_means_production(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, NOFILE)
+    code, out = rig.go()
+    refused(code, out, "production")
     assert rig.gh.calls == []
 
 
@@ -582,3 +601,132 @@ def test_no_token_in_any_output_when_pinned(tmp_path: Path) -> None:
     code, out = rig.go()
     assert code != 0 and TOKEN not in out and TOKEN not in rig.err.getvalue()
     assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)
+
+
+# -- the policy comes only from the owner's fixed files (#762 security finding) ---------------------------------------
+
+
+def planted(tmp_path: Path) -> Path:
+    """A file an agent could write anywhere, marking the repo as development."""
+    elsewhere = tmp_path / "agent-writable"
+    elsewhere.mkdir(mode=0o700)
+    return write_policy(elsewhere, "mine.yaml", {REPO: {"stage": "development"}})
+
+
+@pytest.mark.parametrize("flag", ["--agents", "--agents-local"])
+def test_an_agents_option_is_refused_not_ignored(tmp_path: Path, flag: str) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "production"}})
+    code, out = rig.go(flag, str(planted(tmp_path)))
+    refused(code, out, "policy-override")
+    assert "agents" in out and rig.gh.calls == []
+
+
+def test_the_equals_form_and_an_empty_value_are_refused_too(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "production"}})
+    for words in (["--agents=" + str(planted(tmp_path))], ["--agents", ""], ["--agents-local="]):
+        code, out = rig.go(*words)
+        refused(code, out, "policy-override")
+    assert rig.gh.calls == []
+
+
+@pytest.mark.parametrize("name", ["SAFO_AGENTS", "SAFO_AGENTS_LOCAL"])
+@pytest.mark.parametrize("value", ["/some/where.yaml", ""])
+def test_an_agents_environment_variable_is_refused_even_when_empty(tmp_path: Path, name: str, value: str) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "production"}})
+    rig.env[name] = value
+    code, out = rig.go()
+    refused(code, out, "policy-override")
+    assert name in out and rig.gh.calls == []
+
+
+def test_a_refused_override_does_not_depend_on_the_repo_being_production(rig: Rig, tmp_path: Path) -> None:
+    code, out = rig.go("--agents", str(planted(tmp_path)))  # the real file says development; still refused
+    refused(code, out, "policy-override")
+
+
+def test_a_home_that_is_not_the_account_home_is_refused(rig: Rig, tmp_path: Path) -> None:
+    other = tmp_path / "other-home"
+    planted_config = other / ".config" / "safo"
+    planted_config.mkdir(parents=True)
+    write_policy(planted_config, "agents.yaml", {REPO: {"stage": "development"}})
+    rig.env["HOME"] = str(other)
+    code, out = rig.go()
+    refused(code, out, "policy-override")
+    assert "HOME" in out and rig.gh.calls == []
+
+
+def test_a_home_that_reaches_the_account_home_through_a_link_is_the_same_home(rig: Rig, tmp_path: Path) -> None:
+    link = tmp_path / "homelink"
+    link.symlink_to(rig.home)
+    rig.env["HOME"] = str(link)
+    code, out = rig.go()
+    assert code == 0, out
+
+
+def test_an_unset_home_still_reads_the_account_home(rig: Rig) -> None:
+    rig.env.pop("HOME")
+    code, out = rig.go()
+    assert code == 0, out
+
+
+def test_xdg_variables_cannot_move_the_policy(rig: Rig, tmp_path: Path) -> None:
+    rig.env["XDG_CONFIG_HOME"] = str(planted(tmp_path).parent)
+    write_policy(rig.config, "agents.yaml", {REPO: {"stage": "production"}})
+    code, out = rig.go()
+    refused(code, out, "production")
+
+
+def test_a_group_writable_policy_file_is_refused(rig: Rig) -> None:
+    assert rig.policy is not None
+    rig.policy.chmod(0o660)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_a_world_writable_policy_file_is_refused(rig: Rig) -> None:
+    assert rig.policy is not None
+    rig.policy.chmod(0o602)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_a_group_writable_config_directory_is_refused(rig: Rig) -> None:
+    rig.config.chmod(0o770)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_a_policy_file_owned_by_someone_else_is_refused(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("safo.trust.effective_uid", lambda: os.geteuid() + 1)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_a_symlinked_policy_file_is_refused(rig: Rig, tmp_path: Path) -> None:
+    assert rig.policy is not None
+    real = planted(tmp_path)
+    rig.policy.unlink()
+    rig.policy.symlink_to(real)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_the_local_overlay_at_its_fixed_path_is_read(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {})
+    write_overlay(rig.config, {REPO: {"stage": "development"}})
+    code, out = rig.go()
+    assert code == 0, out
+
+
+def test_a_group_writable_local_overlay_is_refused(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {})
+    overlay = write_overlay(rig.config, {REPO: {"stage": "development"}})
+    overlay.chmod(0o660)
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
