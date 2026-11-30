@@ -411,6 +411,9 @@ _ALONE_OP = re.compile(r"(?:\d*|&)(?P<op>>>?\|?|<&|>&|<>|<)")
 _ATTACHED = re.compile(r"(?:\d*|&)(?P<op>>>?\|?|<&|>&|<>|<)(?P<rest>.+)", re.S)
 
 
+_DESCRIPTOR = re.compile(r"\d+-?|-")  # the target of a descriptor copy or close: 2>&1, >&-, 3<&0
+
+
 def _make_unit(words: list[Word], pipe: int, heredocs: list[Heredoc]) -> Unit:
     args: list[Word] = []
     redirs: list[tuple[str, Word]] = []
@@ -434,15 +437,24 @@ def _make_unit(words: list[Word], pipe: int, heredocs: list[Heredoc]) -> Unit:
         if alone:
             if k + 1 >= len(words):
                 raise Unreadable("redirect without a target")
-            redirs.append((alone.group("op"), words[k + 1]))
+            op, target = alone.group("op"), words[k + 1]
+            if op == ">&" and not (target.value is not None and _DESCRIPTOR.fullmatch(target.value)):
+                op = ">"  # `>& word` with a word that is no descriptor writes the file, stdout and stderr both
+            redirs.append((op, target))
             k += 2
             continue
         m = _ATTACHED.fullmatch(raw)
         if m:
             rest = m.group("rest")
             if rest[0] == "&" and m.group("op") in (">", ">>", "<&", ">&"):
-                k += 1  # a descriptor copy such as 2>&1
-                continue
+                if _DESCRIPTOR.fullmatch(rest[1:]) or (m.group("op") == "<&" and rest[1:2].isdigit()):
+                    k += 1  # a descriptor copy such as 2>&1
+                    continue
+                if m.group("op") in (">", ">&"):  # `>&word` writes the file `word` (stdout and stderr both)
+                    tv = None if w.value is None else (w.value[w.value.index("&") + 1 :] if "&" in w.value else None)
+                    redirs.append((">", Word(rest[1:], tv, w.expands, w.subs)))
+                    k += 1
+                    continue
             tv = None
             if w.value is not None:
                 mv = _ATTACHED.fullmatch(w.value)
@@ -886,8 +898,8 @@ def _classify(
 
 READ_ONLY = frozenset(
     {
-        "grep", "egrep", "fgrep", "cat", "head", "tail", "ls", "wc", "diff", "cmp", "uniq", "cut", "file", "stat",
-        "date", "pwd", "basename", "dirname", "realpath", "readlink", "which", "tr", "column", "nl", "tac", "rev",
+        "grep", "egrep", "fgrep", "cat", "head", "tail", "ls", "wc", "diff", "cmp", "cut", "stat",
+        "pwd", "basename", "dirname", "realpath", "readlink", "which", "tr", "column", "nl", "tac", "rev",
         "fold", "seq", "id", "whoami", "uname", "df", "du",
     }
 )  # fmt: skip
@@ -897,6 +909,28 @@ GIT_READ_ONLY = frozenset(
         "cat-file", "rev-list",
     }
 )  # fmt: skip
+
+
+# git accepts any unambiguous prefix of a long option and clusters of short ones, so a deny-list of spellings is no list
+GIT_DANGEROUS_LONG = (
+    "output", "open-files-in-pager", "ext-diff", "textconv", "exec", "upload-pack", "receive-pack", "output-directory",
+)  # fmt: skip
+
+
+def _git_dangerous_option(values: list[str]) -> bool:
+    """True for an option that writes a file or runs a program, in any spelling git accepts: a long option that is a
+    prefix of a dangerous one (`--out`, `--open`, `--ext`), or a short cluster holding `O` (git grep -O runs
+    a pager; a value glued to a short option is caught the same way). Everything after `--` is a path."""
+    for v in values:
+        if v == "--":
+            return False
+        if v.startswith("--"):
+            name = v[2:].split("=", 1)[0]
+            if any(d.startswith(name) for d in GIT_DANGEROUS_LONG):
+                return True  # an empty name too: a bare `--x` prefix cannot be proven to be a different option
+        elif v.startswith("-") and len(v) > 1 and "O" in v:
+            return True  # `-O<pager>` runs a program
+    return False
 
 
 def _read_only(eff: Eff) -> bool:
@@ -923,7 +957,7 @@ def _read_only(eff: Eff) -> bool:
             values = values[2:]
         if not values or values[0] not in GIT_READ_ONLY:
             return False
-        return not any(v.startswith(("--output", "-O", "--open-files", "--ext-diff", "--textconv")) for v in values)
+        return not _git_dangerous_option(values)
     return eff.cmd in READ_ONLY
 
 
