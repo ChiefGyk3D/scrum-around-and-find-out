@@ -190,7 +190,9 @@ def test_a_look_alike_is_flagged_even_in_a_broker_document(text: str) -> None:
 # The plans embed this test's own fixtures, so the full scan skips them; the one class that must never appear there
 # is a real home-directory path. Only placeholder account names may follow /home/ or /Users/.
 PLAN_PLACEHOLDER_HOMES = {"user", "someone"}
-PLAN_HOME_PATH = re.compile(r"/(?:home|Users)/([A-Za-z][A-Za-z0-9._-]*)/")
+PLAN_HOME_PATH = re.compile(
+    r"(?:/(?:home|Users)/|(?<![\w/~])~)([A-Za-z][A-Za-z0-9._-]*)(?=[/\s\"')\]]|$)", re.MULTILINE
+)
 
 
 def plan_home_findings(text: str) -> list[int]:
@@ -212,3 +214,18 @@ def test_the_plans_name_no_real_home_directory() -> None:
 def test_the_plan_home_guard_bites() -> None:
     assert plan_home_findings("cd /home/realname/src\n") == [1]
     assert plan_home_findings("ok /home/user/src and /home/someone/src") == []
+
+
+def test_the_plan_home_guard_catches_every_path_ending() -> None:
+    for text in (
+        "cd /home/realname",
+        "cd /home/realname ",
+        'cd "/home/realname"',
+        "(/Users/realname)",
+        "x /Users/realname\ny",
+        "ls ~realname/src",
+        "ls ~realname",
+    ):
+        assert plan_home_findings(text), text
+    for text in ("cd /home/user", 'cd "/home/someone"', "~/.config and ~user/x", "/home/user/src"):
+        assert plan_home_findings(text) == [], text
