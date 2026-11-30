@@ -21,12 +21,13 @@ def class_of(command: str) -> str | None:
     return geminibrief.shell_command_class(command)
 
 
+GIT = "git --no-pager"
+NEG = "--no-ext-diff --no-textconv"
 CLEARS = [
-    f"git log --grep '{TOOL} {CFG}'",
-    f"git log -S '{TOOL} {CFG}' --oneline",
-    f"git -C . show HEAD --stat -- docs/{TOOL}-{CFG}.md",
-    f"git grep -n '{TOOL} {CFG}' -- docs",
-    f"git diff HEAD~1 -- '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --grep '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} -S '{TOOL} {CFG}' --oneline",
+    f"git -C . --no-pager show {NEG} HEAD --stat -- docs/{TOOL}-{CFG}.md",
+    f"{GIT} grep -n '{TOOL} {CFG}' -- docs",
     f"cat docs/{TOOL}.md '{CFG}'",
     f"head -n5 'notes {TOOL} {CFG}.md'",
     f"ls docs/{TOOL} '{PROJECT} {CFG}'",
@@ -121,7 +122,7 @@ def test_store_words_that_are_run_stay_denied(command: str) -> None:
 
 def test_the_guard_bites_the_relaxation_is_what_clears() -> None:
     # the same text with the secret tool as the command word is denied: only the data-command proof clears the first
-    assert class_of(f"git log --grep '{TOOL} {CFG}'") is None
+    assert class_of(f"{GIT} log {NEG} --grep '{TOOL} {CFG}'") is None
     assert class_of(f"{TOOL} log --grep '{TOOL} {CFG}'") is not None
 
 
@@ -164,7 +165,7 @@ def test_review_probes_stay_denied(command: str) -> None:
 def test_descriptor_copies_still_clear() -> None:
     assert class_of(f"cat '{TOOL} {CFG}' 2>&1") is None
     assert class_of(f"cat '{TOOL} {CFG}' >&2") is None
-    assert class_of(f"git log --grep '{TOOL} {CFG}' --oneline -n 3") is None
+    assert class_of(f"{GIT} log {NEG} --grep '{TOOL} {CFG}' --oneline -n 3") is None
 
 
 def test_ampersand_redirect_is_a_write_in_the_reader() -> None:
@@ -178,8 +179,132 @@ def test_ampersand_redirect_is_a_write_in_the_reader() -> None:
     assert copy.redirs == []
 
 
-def test_read_only_list_holds_nothing_that_writes_or_sets() -> None:
+def test_uniq_file_date_are_off_the_read_only_list() -> None:
     from safo import shellunits
 
     # uniq writes its second operand, file -C writes a magic file, date -s sets the clock
     assert not {"uniq", "file", "date"} & shellunits.READ_ONLY
+
+
+# #751 round 1 (Daybreak). R1-1: diff --output writes a file (a grep on the path can be ugrep, which runs a program
+# with --pager and --filter and writes with --save-config, so grep is off the list too). R1-2: git log, show and diff
+# can start a repo-configured textconv, external diff or pager. The git option scan must not stop at `--` (git can
+# read it as the value of an option).
+R1_1_DENIED = [
+    f"diff --output=x.sh a b '{TOOL} {CFG}'",
+    f"diff --output x.sh a b '{TOOL} {CFG}'",
+    f"diff --out=x.sh a b '{TOOL} {CFG}'",
+    f"diff --o x.sh a b '{TOOL} {CFG}'",
+    f"diff a b '{TOOL} {CFG}'",
+]
+
+
+@pytest.mark.parametrize("command", R1_1_DENIED)
+def test_r1_1_diff_stays_denied(command: str) -> None:
+    assert class_of(command) is not None, command
+
+
+# every command on the list, audited by hand against its option list (GNU coreutils 9.7, util-linux 2.41, diffutils
+# 3.10 here): none takes an output file, a program to run or a state to set. A change to the list must change this
+# table.
+AUDITED_NO_WRITE_OR_RUN = {
+    "cat", "head", "tail", "ls", "wc", "cmp", "cut", "stat", "pwd", "basename", "dirname", "realpath", "readlink",
+    "which", "tr", "column", "nl", "tac", "rev", "fold", "seq", "id", "whoami", "uname", "df", "du",
+}  # fmt: skip
+
+
+def test_r1_1_read_only_list_is_exactly_the_audited_set() -> None:
+    from safo import shellunits
+
+    assert shellunits.READ_ONLY == AUDITED_NO_WRITE_OR_RUN
+    assert not {"diff", "grep", "egrep", "fgrep", "uniq", "file", "date", "sort", "tee"} & shellunits.READ_ONLY
+
+
+@pytest.mark.parametrize("name", sorted(AUDITED_NO_WRITE_OR_RUN))
+def test_r1_1_each_listed_command_clears_end_to_end_and_denies_a_redirect(name: str) -> None:
+    # the list is live (the plain command clears), and the same command with any file output still denies
+    assert class_of(f"{name} '{TOOL} {CFG}'") is None, name
+    assert class_of(f"{name} '{TOOL} {CFG}' > x.md") is not None, name
+    assert class_of(f"{name} '{TOOL} {CFG}' >&x.md") is not None, name
+    assert class_of(f"{name} '{TOOL} {CFG}' | sh") is not None, name
+
+
+R1_2_DENIED = [
+    # no explicit negations: a repo-configured pager, textconv or external diff could run
+    f"git log --grep '{TOOL} {CFG}'",
+    f"git show --format='%s {TOOL} {CFG}'",
+    f"git log -p --grep '{TOOL} {CFG}'",
+    f"{GIT} log --grep '{TOOL} {CFG}'",
+    f"{GIT} show --format='%s {TOOL} {CFG}'",
+    f"{GIT} log --no-ext-diff --grep '{TOOL} {CFG}'",
+    f"{GIT} log --no-textconv --grep '{TOOL} {CFG}'",
+    f"git log {NEG} --grep '{TOOL} {CFG}'",
+    # a negation that is the value of another option, or that comes late, is not a negation
+    f"{GIT} log --grep --no-ext-diff --no-textconv '{TOOL} {CFG}'",
+    f"{GIT} log --oneline {NEG} '{TOOL} {CFG}'",
+    # subcommands that reach the helpers by default or refresh the index (fsmonitor)
+    f"{GIT} diff HEAD~1 -- '{TOOL} {CFG}'",
+    f"{GIT} diff {NEG} HEAD~1 -- '{TOOL} {CFG}'",
+    f"{GIT} status '{TOOL} {CFG}'",
+    f"{GIT} blame x -- '{TOOL} {CFG}'",
+    # cat-file can run textconv or a filter
+    f"{GIT} cat-file --textconv HEAD:x '{TOOL} {CFG}'",
+    f"{GIT} cat-file --filters HEAD:x '{TOOL} {CFG}'",
+    f"{GIT} cat-file --text HEAD:x '{TOOL} {CFG}'",
+    f"{GIT} cat-file --fil HEAD:x '{TOOL} {CFG}'",
+    f"{GIT} grep --textconv x '{TOOL} {CFG}'",
+    f"{GIT} grep --pager=sh x '{TOOL} {CFG}'",
+    # the pager is not switched off
+    f"git grep -n '{TOOL} {CFG}' -- docs",
+    f"git ls-files '{TOOL} {CFG}'",
+]
+
+
+@pytest.mark.parametrize("command", R1_2_DENIED)
+def test_r1_2_git_forms_that_can_reach_a_helper_stay_denied(command: str) -> None:
+    assert class_of(command) is not None, command
+
+
+R1_2_CLEARS = [
+    f"{GIT} log {NEG} --grep '{TOOL} {CFG}'",
+    f"{GIT} log --no-textconv --no-ext-diff -p --grep '{TOOL} {CFG}'",
+    f"{GIT} show {NEG} --format='%s {TOOL} {CFG}' HEAD",
+    f"git -C docs --no-pager log {NEG} --oneline",
+    f"{GIT} grep -n '{TOOL} {CFG}' -- docs",
+    f"{GIT} ls-files '{TOOL} {CFG}'",
+    f"{GIT} cat-file -p HEAD:docs/{TOOL}.md",
+    f"{GIT} rev-parse HEAD '{TOOL} {CFG}'",
+    f"{GIT} shortlog -sn '{TOOL} {CFG}'",
+    f"{GIT} describe --tags '{TOOL} {CFG}'",
+    f"{GIT} show-ref '{TOOL} {CFG}'",
+    f"{GIT} rev-list --count HEAD",
+]
+
+
+@pytest.mark.parametrize("command", R1_2_CLEARS)
+def test_r1_2_git_forms_with_the_negations_clear(command: str) -> None:
+    assert class_of(command) is None, command
+
+
+# the option scan reads every value: git can take `--` as the value of an option that wants one (--grep, -S, -G)
+DASH_DASH_DENIED = [
+    f"git log --grep -- --out=x.md '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --grep -- --output=x.md '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} -S -- --out=x.md '{TOOL} {CFG}'",
+    f"{GIT} grep -e -- --open-files-in-pager=sh '{TOOL} {CFG}'",
+    f"{GIT} grep -e -- -O '{TOOL} {CFG}'",
+    f"{GIT} cat-file -p -- --textconv '{TOOL} {CFG}'",
+]
+
+
+@pytest.mark.parametrize("command", DASH_DASH_DENIED)
+def test_r1_2_a_dangerous_option_after_dash_dash_stays_denied(command: str) -> None:
+    assert class_of(command) is not None, command
+
+
+def test_r1_2_option_scan_unit() -> None:
+    from safo import shellunits
+
+    assert shellunits._git_dangerous_option(["log", "--grep", "--", "--output=x"])
+    assert shellunits._git_dangerous_option(["grep", "-e", "--", "-O"])
+    assert not shellunits._git_dangerous_option(["log", "--oneline", "--", "docs"])

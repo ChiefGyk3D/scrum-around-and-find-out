@@ -896,34 +896,41 @@ def _classify(
     return None
 
 
+# Audited by hand against each command's option list (#751 round 1): none takes an output file, a program to run or a
+# state to set. Left off on purpose: diff (--output writes a file), grep, egrep and fgrep (a grep on the path can be
+# ugrep: --pager, --filter and --save-config run a program or write a file), uniq, file and date.
 READ_ONLY = frozenset(
     {
-        "grep", "egrep", "fgrep", "cat", "head", "tail", "ls", "wc", "diff", "cmp", "cut", "stat",
-        "pwd", "basename", "dirname", "realpath", "readlink", "which", "tr", "column", "nl", "tac", "rev",
-        "fold", "seq", "id", "whoami", "uname", "df", "du",
+        "cat", "head", "tail", "ls", "wc", "cmp", "cut", "stat", "pwd", "basename", "dirname", "realpath", "readlink",
+        "which", "tr", "column", "nl", "tac", "rev", "fold", "seq", "id", "whoami", "uname", "df", "du",
     }
 )  # fmt: skip
+# Left off: diff and status (they reach the external diff, textconv and fsmonitor helpers, or refresh the index) and
+# blame (textconv). log and show need the explicit negations below; everything else needs only --no-pager.
 GIT_READ_ONLY = frozenset(
     {
-        "log", "show", "diff", "status", "grep", "ls-files", "blame", "rev-parse", "describe", "shortlog", "show-ref",
-        "cat-file", "rev-list",
+        "log", "show", "grep", "ls-files", "rev-parse", "describe", "shortlog", "show-ref", "cat-file", "rev-list",
     }
 )  # fmt: skip
+GIT_NEEDS_NEGATIONS = frozenset({"log", "show"})
+GIT_NEGATIONS = frozenset({"--no-ext-diff", "--no-textconv"})
 
 
 # git accepts any unambiguous prefix of a long option and clusters of short ones, so a deny-list of spellings is no list
 GIT_DANGEROUS_LONG = (
-    "output", "open-files-in-pager", "ext-diff", "textconv", "exec", "upload-pack", "receive-pack", "output-directory",
+    "output", "open-files-in-pager", "ext-diff", "textconv", "filters", "exec", "upload-pack", "receive-pack",
+    "output-directory",
 )  # fmt: skip
 
 
 def _git_dangerous_option(values: list[str]) -> bool:
     """True for an option that writes a file or runs a program, in any spelling git accepts: a long option that is a
     prefix of a dangerous one (`--out`, `--open`, `--ext`), or a short cluster holding `O` (git grep -O runs
-    a pager; a value glued to a short option is caught the same way). Everything after `--` is a path."""
+    a pager; a value glued to a short option is caught the same way). Every value is read, `--` included: git can take
+    `--` as the value of an option that wants one, and the next word is then an option again."""
     for v in values:
         if v == "--":
-            return False
+            continue  # not an option itself; the words after it are still scanned
         if v.startswith("--"):
             name = v[2:].split("=", 1)[0]
             if any(d.startswith(name) for d in GIT_DANGEROUS_LONG):
@@ -933,9 +940,36 @@ def _git_dangerous_option(values: list[str]) -> bool:
     return False
 
 
+def _git_read_only(args: list[Word]) -> bool:
+    """git with the pager switched off before the subcommand, a read-only subcommand, no option that writes a file or
+    runs a program, and for log and show the explicit `--no-ext-diff --no-textconv` first after the subcommand, so a
+    repository-configured pager, external diff or textconv cannot start (see `safo.digest`, `safo.gitconfig`)."""
+    pager = False
+    i = 0
+    while i < len(args):
+        v = args[i].value
+        if v == "-C" and i + 1 < len(args):
+            i += 2
+        elif v == "--no-pager":
+            pager = True
+            i += 1
+        else:
+            break
+    rest = args[i:]
+    if not pager or not rest or not _git_data(rest):
+        return False
+    values = [w.value or "" for w in rest]
+    sub = values[0]
+    if sub not in GIT_READ_ONLY:
+        return False
+    if sub in GIT_NEEDS_NEGATIONS and set(values[1:3]) != GIT_NEGATIONS:
+        return False
+    return not _git_dangerous_option(values)
+
+
 def _read_only(eff: Eff) -> bool:
-    """One command that only reads and prints: an exact bare name on the read-only list, or git with a read-only
-    subcommand and no option that writes a file or runs a program. It has no redirect except to the null device, no
+    """One command that only reads and prints: an exact bare name on the read-only list, or git (see
+    `_git_read_only`). It has no redirect except to the null device, no
     wrapper or assignment in front, and no here-document that could feed anything but its own input."""
     if eff.unit.heredocs or eff.unit.herestrings:
         return False  # a body is expanded or fed as input: not proven here
@@ -950,14 +984,7 @@ def _read_only(eff: Eff) -> bool:
         if op in (">&", "<&") and target.value not in ("1", "2", "-"):
             return False
     if eff.cmd == "git":
-        if not _git_data(eff.args):
-            return False
-        values = [w.value or "" for w in eff.args]
-        if values and values[0] == "-C":
-            values = values[2:]
-        if not values or values[0] not in GIT_READ_ONLY:
-            return False
-        return not _git_dangerous_option(values)
+        return _git_read_only(eff.args)
     return eff.cmd in READ_ONLY
 
 
