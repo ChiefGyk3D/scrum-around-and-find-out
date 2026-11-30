@@ -336,7 +336,8 @@ def test_r1_2_option_scan_unit() -> None:
     assert not shellunits._git_dangerous_option(["log", "--oneline", "--", "docs"])
 
 
-# Each git subcommand left on the list was run against a scratch repository whose config set core.fsmonitor, gpg.program,
+# Each git subcommand left on the list was run against a scratch repository whose config set core.fsmonitor,
+# gpg.program,
 # log.showSignature, format.pretty, pretty.<name> and a textconv driver, each to a program that records its call: only
 # these never started one once the line carries the options checked here. grep and ls-files refresh the index and run
 # the fsmonitor hook; describe does with --dirty and --broken; status and diff do; blame uses textconv.
