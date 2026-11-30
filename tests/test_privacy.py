@@ -190,7 +190,7 @@ def test_a_look_alike_is_flagged_even_in_a_broker_document(text: str) -> None:
 # The plans embed this test's own fixtures, so the full scan skips them; the one class that must never appear there
 # is a real home-directory path. Only placeholder account names may follow /home/ or /Users/.
 PLAN_PLACEHOLDER_HOMES = {"user", "someone"}
-PLAN_HOME_PATH = re.compile(r"(?i)/(?:home|Users)/([a-z][a-z0-9._-]*)/")
+PLAN_HOME_PATH = re.compile(r"/(?:home|Users)/([A-Za-z][A-Za-z0-9._-]*)/")
 
 
 def plan_home_findings(text: str) -> list[int]:
