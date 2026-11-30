@@ -961,42 +961,16 @@ def _git_read_only(args: list[Word]) -> bool:
     return not _git_dangerous_option(values)
 
 
-_PLAIN_PATH = re.compile(r"[A-Za-z0-9_./+=,:@%-]+")  # no expansion, glob, brace, tilde, quote, escape or `&`
-_SPECIAL_ROOTS = ("dev", "proc", "sys")  # bash treats /dev/tcp and /dev/udp as sockets; the rest are devices
-
-
-def _plain_input_file(target: Word) -> bool:
-    """True only for an input-redirect target that is a plain literal file path word. Everything else (an expansion,
-    a glob, a tilde, a quoted or escaped spelling, a descriptor word, a path under /dev, /proc or /sys after repeated
-    slashes and dot segments are normalized, a relative path that climbs out of the directory) answers False."""
-    v = target.value
-    if v is None or target.expands or target.raw != v or not _PLAIN_PATH.fullmatch(v):
-        return False
-    if v == "-" or v.isdigit():
-        return False  # a descriptor-like word, not a file name we can prove
-    absolute = v.startswith("/")
-    parts: list[str] = []
-    for seg in v.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            if parts:
-                parts.pop()
-            elif not absolute:
-                return False  # climbs out of the working directory: where it lands is unknown
-            continue
-        parts.append(seg)
-    return bool(parts) and not (absolute and parts[0] in _SPECIAL_ROOTS)
-
-
 def _read_only(eff: Eff) -> bool:
     """One command that only reads and prints: an exact bare name on the read-only list, or git (see
-    `_git_read_only`). Its only redirects are input from a file and
-    descriptor copies (`2>&1`); any output redirect, here-document or here-string answers False here (harmless
-    ones are cleared before this check by the proof-based clearing). No wrapper or assignment in front."""
+    `_git_read_only`). Its only redirects are descriptor copies
+    (`2>&1`); any input or output redirect, here-document or here-string answers False here (harmless ones are
+    cleared before this check by the proof-based clearing). A syntax-only check cannot tell what an input redirect
+    opens (a relative path, a symlink, a device, a named pipe), so none is accepted. No wrapper or
+    assignment in front."""
     if eff.unit.heredocs or eff.unit.herestrings:
         return False  # a body is expanded or fed as input: not proven here
-    if eff.wrapped or not eff.cmd or any(op not in ("<", "<&", ">&") for op, _ in eff.unit.redirs):
+    if eff.wrapped or not eff.cmd or any(op not in ("<&", ">&") for op, _ in eff.unit.redirs):
         return False
     first = eff.unit.words[0] if eff.unit.words else None
     if first is None or first.value != eff.cmd or first.raw != eff.cmd:  # not path-qualified, not spelled with quotes
@@ -1005,8 +979,6 @@ def _read_only(eff: Eff) -> bool:
         return False
     for op, target in eff.unit.redirs:
         if op in (">&", "<&") and target.value not in ("1", "2", "-"):
-            return False
-        if op == "<" and not _plain_input_file(target):
             return False
     if eff.cmd == "git":
         return _git_read_only(eff.args)

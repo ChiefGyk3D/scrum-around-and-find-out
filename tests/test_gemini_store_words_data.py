@@ -159,55 +159,45 @@ def test_r1_2_git_read_only_set_is_exactly_the_audited_set() -> None:
     )
 
 
-# Round 3 (#751): an input redirect clears the line only for a plain literal file path. Bash opens /dev/tcp/... and
-# /dev/udp/... as network connections, and every other special path, descriptor word, tilde or climbing relative path
-# is not proven to be an ordinary file. Each class below was cleared on da8a8cf and is denied now.
+# Round 4 (#751): no input redirect clears the line. A syntax-only guard cannot tell what a path opens: a relative
+# proc, sys or dev target, a plain name that is a symlink, a path through a link and `..`, a named pipe (the open
+# blocks without a writer) and an ordinary file spell the same way.
+# Each class below cleared on 4cbdfc8 and is denied now.
 STORE = f"'{TOOL} {CFG}'"
-R3_REDIRECT_TARGETS = {
+R4_REDIRECT_TARGETS = {
+    "relative-proc": "proc/self/environ",
+    "relative-sys": "sys/kernel/x",
+    "relative-dev": "dev/tcp/127.0.0.1/80",
+    "relative-dev-null": "dev/null",
+    "symlink-style-plain-name": "link",
+    "symlink-style-dotted-name": "./link",
+    "dotdot-through-a-link": "link/../environ",
+    "dotdot-folded-lexically": "a/../link",
+    "named-pipe-path": "fifo",
+    "named-pipe-path-with-dir": "run/ctl.fifo",
+    "ordinary-file": "notes.txt",
+    "ordinary-file-absolute": "/etc/hostname",
     "dev-tcp": "/dev/tcp/127.0.0.1/80",
     "dev-udp": "/dev/udp/127.0.0.1/53",
-    "dev-stdin": "/dev/stdin",
     "dev-fd": "/dev/fd/3",
-    "dev-null": "/dev/null",
-    "dev-tty": "/dev/tty",
     "dev-repeated-slash": "/dev//tcp/127.0.0.1/80",
-    "dev-dot-segment": "/./dev/tcp/127.0.0.1/80",
     "dev-via-dotdot": "/tmp/../dev/tcp/127.0.0.1/80",
-    "dev-dir": "/dev",
     "proc": "/proc/self/environ",
-    "proc-repeated-slash": "/proc//self/environ",
-    "proc-dir": "/proc",
     "sys": "/sys/kernel/x",
     "relative-dotdot": "../a/b",
-    "relative-dotdot-deep": "a/../../b",
     "tilde-home": "~/x",
-    "tilde-user": "~root/x",
     "descriptor-number": "3",
     "descriptor-dash": "-",
 }
 
 
-@pytest.mark.parametrize("target", list(R3_REDIRECT_TARGETS.values()), ids=list(R3_REDIRECT_TARGETS))
-def test_r3_special_input_redirect_targets_are_denied(target: str) -> None:
+@pytest.mark.parametrize("target", list(R4_REDIRECT_TARGETS.values()), ids=list(R4_REDIRECT_TARGETS))
+def test_r4_every_input_redirect_target_is_denied(target: str) -> None:
     assert class_of(f"git --no-pager rev-parse HEAD {STORE} < {target}") is not None, target
 
 
-@pytest.mark.parametrize("target", ["/dev/tcp/127.0.0.1/80", "/dev/udp/127.0.0.1/53", "/dev/fd/3", "/dev/tty"])
-def test_r3_network_and_device_targets_are_denied_for_cat_too(target: str) -> None:
-    assert class_of(f"cat {STORE} < {target}") is not None, target
-
-
-def test_r3_the_guard_bites_an_ordinary_file_still_clears() -> None:
-    assert class_of(f"git --no-pager rev-parse HEAD {STORE} < notes.txt") is None
-    assert class_of(f"git --no-pager rev-parse HEAD {STORE} < /dev/tcp/127.0.0.1/80") is not None
-
-
-def test_r3_plain_input_file_unit() -> None:
-    from safo import shellunits
-
-    def word(text: str) -> shellunits.Word:
-        return shellunits.Word(text, text, False)
-
-    assert shellunits._plain_input_file(word("notes.txt"))
-    assert not shellunits._plain_input_file(word("/dev/tcp/h/1"))
-    assert not shellunits._plain_input_file(shellunits.Word("$X", None, True))
+def test_r4_the_guard_bites_the_same_line_without_the_redirect_clears() -> None:
+    assert class_of(f"git --no-pager rev-parse HEAD {STORE}") is None
+    assert class_of(f"git --no-pager rev-parse HEAD {STORE} 2>&1") is None
+    assert class_of(f"git --no-pager rev-parse HEAD {STORE} < notes.txt") is not None
+    assert class_of(f"git --no-pager rev-parse HEAD {STORE} 2>&1 < notes.txt") is not None

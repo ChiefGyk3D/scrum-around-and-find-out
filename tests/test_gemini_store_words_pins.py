@@ -279,15 +279,17 @@ def test_pin_r1_2_a_dangerous_option_after_dash_dash_stays_denied(command: str) 
     assert class_of(command) is not None, command
 
 
-# Round 3 (#751) pins: input-redirect targets that were already handled the same way before the fix.
+# Round 4 (#751) pins: the input-redirect relaxation was removed, because a syntax-only guard cannot tell what a path
+# opens (symlink, device, named pipe, cwd-relative special root). Targets that cleared in round 3 are denied on purpose:
+# this is the intended trade-off, not a weakened check. The expansion, glob and quoted targets stay denied as before.
 _R3_STORE = f"'{TOOL} {CFG}'"
 
 
 @pytest.mark.parametrize(
     "target", ["/etc/passwd", "a/b.txt", "file.txt", "fifo", "./fifo", "dev/tcp/h/1", "/tmp/../etc/hosts", "a/../b"]
 )
-def test_r3_plain_literal_input_files_still_clear(target: str) -> None:
-    assert geminibrief.shell_command_class(f"git --no-pager rev-parse HEAD {_R3_STORE} < {target}") is None, target
+def test_r3_plain_literal_input_files_are_denied_now(target: str) -> None:
+    assert geminibrief.shell_command_class(f"git --no-pager rev-parse HEAD {_R3_STORE} < {target}") is not None, target
 
 
 @pytest.mark.parametrize(
