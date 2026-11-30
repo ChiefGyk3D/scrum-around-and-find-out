@@ -50,9 +50,13 @@ repos:
 
 ## The gates
 
-Both stages apply the same gates; the first that does not hold refuses with its own reason and exit code. One line is
-printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `head`, `stage`, `gate`, `gate_app_id`, `merge_commit`,
-`detail`, `exit`).
+Before any gate runs, an override (see above) or a production or unlisted repo refuses at once: that happens before the
+command reads a token or touches the network. For a development repo the gates run in this order, and the first that
+does not hold refuses with its own reason and exit code: pull request open, head equals the pin, base is the repo's
+default branch, head is in the same repository, not a draft, no conflict, not behind, the named gate on the pinned head
+(and from the pinned app, if set), GitHub's merge state is exactly `clean`, and no unresolved review thread. One line
+is printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `head`, `stage`, `gate`, `gate_app_id`,
+`merge_commit`, `detail`, `exit`).
 
 | Exit | Reason | What it means |
 | --- | --- | --- |
@@ -63,28 +67,41 @@ printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `he
 | 13 | `gate-missing` | no check run with the gate name on that commit |
 | 14 | `gate-other-sha` | the gate exists, but only on another commit |
 | 15 | `gate-failed` | the gate ran and did not conclude `success` (every run of that name must) |
-| 16 | `pending` | the gate is queued or running, or GitHub has not computed mergeability yet |
+| 16 | `pending` | the gate is queued or running, or GitHub has not computed mergeability yet (`unknown` or no answer) |
 | 17 | `threads` | at least one unresolved review thread (outdated ones count); all pages are read |
 | 18 | `behind` | the branch is behind its base |
-| 19 | `conflicting` | the PR does not merge cleanly |
-| 20 | `draft` | a draft is never merged |
+| 19 | `conflicting` | GitHub reports a conflict (`mergeable` false or state `dirty`) |
+| 20 | `draft` | a draft is never merged (the draft flag or state `draft`) |
 | 21 | `cannot-tell` | a read failed or came back in a shape this code does not know |
 | 22 | `merge-failed` | `gh pr merge` refused and the PR is not merged |
 | 23 | `readback` | the merge call was accepted, but the PR does not read back as merged with a merge commit |
 | 24 | `policy-override` | an option, an environment variable or `$HOME` tried to choose where the stage policy is read from |
+| 25 | `base-branch` | the PR does not target the repository's default branch |
+| 26 | `fork-head` | the head branch is in another repository (a fork), or that repository no longer exists |
+| 27 | `blocked` | GitHub reports the merge state `blocked` (a required review or rule is not met) |
+| 28 | `unstable` | GitHub reports the merge state `unstable` (a check that is not the gate has failed) |
+| 29 | `merge-state` | any other merge state than `clean` (for example `has_hooks`, or one this code does not know) |
+| 30 | `deadline` | the reads did not finish within the hard deadline (`--wait` plus 60 seconds) |
 
 Exit 2 is the command line's own: a usage or configuration error, no token, or `gh` missing. Anything unreadable
 refuses; nothing is guessed.
 
 The merge call is `gh pr merge N -R REPO --squash --match-head-commit SHA`, so GitHub itself refuses if the head moves
-between the check and the merge. The result is then read back: state closed, merged, and a 40-character merge commit.
+between the check and the merge. Only the exact merge state `clean` passes: `blocked` and `unstable` have their own
+refusals, `unknown` or no answer is `pending`, and everything else, including a missing value, is `merge-state` or
+`cannot-tell`. The merge state is judged after the gate, because GitHub reports `blocked` while a required check is
+still running. The result is then read back: state closed, merged, and a 40-character merge commit.
 
 ## `--wait`
 
-`--wait N` (0 to 3600 seconds, default 0) re-reads every 15 seconds while the answer is `pending` or the gate has not
-appeared yet. It stops after N seconds or after N/15 re-reads, whichever is first, and then refuses with the last
-reason. Every other refusal (failed gate, moved head, thread, behind, conflict) is final at once. A read costs about
-three REST requests, plus the review-thread query only once everything else holds; there is no unbounded loop.
+`--wait N` (0 to 3600 seconds, default 0) re-reads every 15 seconds while the answer is `pending` (the gate running, or
+mergeability `unknown`) or the gate has not appeared yet. Nothing else is retried: a `blocked` or `unstable` state is
+final at once. It stops after N seconds or after N/15 re-reads, whichever is first, and then refuses with the last
+reason. Every other refusal (failed gate, moved head, thread, behind, conflict) is final at once. A read is one pull request request, one or more check-run pages, and
+(only once everything else holds) the review-thread pages. There is a hard deadline of N plus 60 seconds for all the
+reads of one command: every `gh` call gets a timeout of at most 60 seconds and at most the time left, no call starts
+after the deadline, and a read that runs into it refuses with `deadline`. The merge call and its read-back are outside
+that deadline and get a 60-second timeout each. There is no unbounded loop.
 
 ## Credential
 
@@ -95,7 +112,8 @@ only through `GH_TOKEN` in the child's environment, never in an argument and nev
 ## What stays with the owner
 
 Production repositories, guard files and policy blocks. When the command refuses for a reason the lead cannot fix
-(`production`, or a guard-file change), the owner-hand script is the fallback, and the refusal says so.
+(`production`, or a guard-file change), the owner merges by hand; the `production` refusal says an owner merge is
+needed.
 
 ## Port note for SHIT
 
