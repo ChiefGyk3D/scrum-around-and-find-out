@@ -37,7 +37,7 @@ def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_privat
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     text = reason(out)
     assert "a fork has no model of its own" in text
-    assert "inherits the lead's" in text
+    assert "runs on the lead's" in text
     assert "set model to sonnet or haiku in the Agent call" in text
     assert "not proof of approval" in text
     assert "is not a known agent" not in text
