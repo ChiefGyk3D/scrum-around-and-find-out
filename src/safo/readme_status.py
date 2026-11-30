@@ -9,6 +9,7 @@ README. `scripts/gen_readme_status.py --check` fails when the README is not what
 
 from __future__ import annotations
 
+import datetime
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,8 +23,10 @@ MAX_ROWS = 200
 MAX_CELL = 2000
 BEGIN = "<!-- status:begin (generated from docs/status.yml by scripts/gen_readme_status.py; do not edit) -->"
 END = "<!-- status:end -->"
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_BASE = re.compile(r"^[0-9a-f]{7,40}$")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_BASE = re.compile(r"[0-9a-f]{7,40}", re.ASCII)
+# C0 and C1 controls, DEL and the Unicode line and paragraph separators: nothing that can end or start a line
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _KEYS = {"checked", "base", "rows"}
 _ROW_KEYS = {"piece", "state"}
 
@@ -35,13 +38,21 @@ class Status:
     rows: tuple[tuple[str, str], ...]
 
 
+def _is_calendar_date(text: str) -> bool:
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _cell(value: object, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{where}: must be a non-empty string")
     if len(value) > MAX_CELL:
         raise ConfigError(f"{where}: longer than {MAX_CELL} characters")
-    if "\n" in value or "\r" in value or "|" in value:
-        raise ConfigError(f"{where}: must be one line with no pipe character")
+    if _CONTROL.search(value) or "|" in value:
+        raise ConfigError(f"{where}: must be one line of printable text with no pipe character")
     if "\N{EM DASH}" in value:
         raise ConfigError(f"{where}: no em dash")
     return value.strip()
@@ -51,9 +62,9 @@ def parse_status(data: object) -> Status:
     if not isinstance(data, dict) or set(data) != _KEYS:
         raise ConfigError(f"status file: must be a mapping with exactly the keys {sorted(_KEYS)}")
     checked, base = data["checked"], data["base"]
-    if not isinstance(checked, str) or not _DATE.match(checked):
-        raise ConfigError("status file: checked must be a quoted YYYY-MM-DD string")
-    if not isinstance(base, str) or not _BASE.match(base):
+    if not isinstance(checked, str) or not _DATE.fullmatch(checked) or not _is_calendar_date(checked):
+        raise ConfigError("status file: checked must be a quoted YYYY-MM-DD calendar date")
+    if not isinstance(base, str) or not _BASE.fullmatch(base):
         raise ConfigError("status file: base must be a quoted lowercase hex commit prefix")
     rows = data["rows"]
     if not isinstance(rows, list) or not rows or len(rows) > MAX_ROWS:
