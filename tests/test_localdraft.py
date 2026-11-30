@@ -9,6 +9,7 @@ import json
 import re
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1338,7 +1339,7 @@ def test_r5_2_pr_footer_is_exempt() -> None:
 
 
 def test_r5_new_scans_are_linear() -> None:
-    shapes = (
+    shapes: tuple[Callable[[int], str], ...] = (
         lambda n: "a::" * n,
         lambda n: "[" * (3 * n) + "]",
         lambda n: "[a]" * n,
@@ -1503,7 +1504,7 @@ def _linear_ratio(build: Any, n: int) -> float:
 
 
 def test_r6_m1_scan_is_linear() -> None:
-    shapes = (
+    shapes: tuple[Callable[[int], str], ...] = (
         lambda n: "> " * n,
         lambda n: "- " * n,
         lambda n: "[\n" * n,
@@ -1685,7 +1686,7 @@ def test_r8_allowed_forms_still_pass(text: str) -> None:
 
 
 def test_r8_scan_is_linear() -> None:
-    shapes = (
+    shapes: tuple[Callable[[int], str], ...] = (
         lambda n: "[" * n,
         lambda n: "]" * n,
         lambda n: "[]" * (n // 2),
