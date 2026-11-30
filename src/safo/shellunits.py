@@ -963,8 +963,9 @@ def _git_read_only(args: list[Word]) -> bool:
 
 def _read_only(eff: Eff) -> bool:
     """One command that only reads and prints: an exact bare name on the read-only list, or git (see
-    `_git_read_only`). It has no redirect except to the null device, no
-    wrapper or assignment in front, and no here-document that could feed anything but its own input."""
+    `_git_read_only`). Its only redirects are input from a file and
+    descriptor copies (`2>&1`); any output redirect, here-document or here-string answers False here (harmless
+    ones are cleared before this check by the proof-based clearing). No wrapper or assignment in front."""
     if eff.unit.heredocs or eff.unit.herestrings:
         return False  # a body is expanded or fed as input: not proven here
     if eff.wrapped or not eff.cmd or any(op not in ("<", "<&", ">&") for op, _ in eff.unit.redirs):
