@@ -22,5 +22,8 @@ tests/test_gemini_preflight.py:generic-api-key:22
 
 # tests/test_lead_merge.py (#762): a synthetic fake token constant, an earlier commit of PR #769 carried it as a literal
 # (it is now built from one repeated word). It is not a credential and matches no token format; the old commit stays
-# in the branch history, so the path-and-rule form is used, as above.
+# in the branch history (at line 28 in the first commits, 29 and 30 after later edits above it), so the path-and-rule
+# form is used, as above, once per line the literal sat on.
 tests/test_lead_merge.py:generic-api-key:28
+tests/test_lead_merge.py:generic-api-key:29
+tests/test_lead_merge.py:generic-api-key:30

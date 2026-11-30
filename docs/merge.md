@@ -92,6 +92,18 @@ refusals, `unknown` or no answer is `pending`, and everything else, including a 
 `cannot-tell`. The merge state is judged after the gate, because GitHub reports `blocked` while a required check is
 still running. The result is then read back: state closed, merged, and a 40-character merge commit.
 
+## What the policy file check does not do
+
+The checks on `agents.yaml` and `agents.local.yaml` (a regular file, owned by you, not writable by group or others, no
+symbolic link, safe directories above it, opened once and read as one stable snapshot: the descriptor's identity, size,
+mode, owner and change times must be the same before and after the read, and the bytes read must match the size) detect
+accidental races and writers that are not you. Nothing more. They cannot tell you from an agent that runs under your
+own user id: both pass every owner and mode check, and either can edit the file. The protection against an agent
+editing the policy is outside this command: the lead's guard files must deny writes to `~/.config/safo/agents.yaml`
+and `~/.config/safo/agents.local.yaml` (the Edit and Write tools and shell redirects), and you review every change to
+those two files. Until that denial is in place, `stage: development` is only as trustworthy as the account it is read
+from.
+
 ## `--wait`
 
 `--wait N` (0 to 3600 seconds, default 0) re-reads every 15 seconds while the answer is `pending` (the gate running, or
