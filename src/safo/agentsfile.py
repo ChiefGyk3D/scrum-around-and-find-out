@@ -33,6 +33,9 @@ METERS = ("five_hour", "weekly", "monthly_percent")
 # can neither be widened nor outlive the migration. Changing them takes a pull request to this file (spec 1.7).
 MIGRATION_COHORT = ("claude-lead", "claude-sonnet", "claude-opus")
 MIGRATION_UNTIL = dt.date(2026, 12, 31)
+STAGES = ("development", "production")  # the per-repo stage marker (#762, #767); an unlisted repo is production
+DEFAULT_GATE = "CI green"  # the check run the lead merge requires, unless a repo names another
+REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 PROMOTION_BOUNDS = {"min_outcomes": (3, 1000), "min_distinct_dates": (1, 30), "window_days": (30, 730)}
 
 
@@ -202,6 +205,16 @@ class Research:
 
 
 @dataclass(frozen=True)
+class RepoSetting:
+    """What agents.yaml says about one repository. `listed` is False for the fail-closed default of an unlisted repo."""
+
+    repo: str
+    stage: str = "production"
+    gate: str = DEFAULT_GATE
+    listed: bool = False
+
+
+@dataclass(frozen=True)
 class Hooks:
     """What the Claude Code hooks (`safo hooks`) enforce. All of it is configuration; nothing here is a secret."""
 
@@ -247,6 +260,13 @@ class AgentsFile:
     profile_migration: tuple[str, ...] = ()  # the cohort members still allowed to have no profile
     evidence_sources: EvidenceSources = field(default_factory=EvidenceSources)
     guard_capture: guardcapture.Config = field(default_factory=guardcapture.Config)
+    repos: tuple[RepoSetting, ...] = ()  # the per-repo stage marker; a repo not listed is production
+
+    def repo_setting(self, repo: str) -> RepoSetting:
+        """The setting of `owner/name` (no case); a repo that is not listed is production with the default gate."""
+        wanted = repo.lower()
+        found = next((s for s in self.repos if s.repo.lower() == wanted), None)
+        return found if found is not None else RepoSetting(repo)
 
     def agent(self, agent_id: str) -> Agent:
         found = next((a for a in self.agents if a.id == agent_id), None)
@@ -536,6 +556,30 @@ def _evidence_sources(r: Reader, value: object) -> EvidenceSources:
     return EvidenceSources(**out)
 
 
+def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
+    """`repos:` maps owner/name to {stage, gate}. A stage is required and must be one of STAGES; nothing is guessed."""
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise r.fail("repos", f"expected a mapping of owner/name, got {type(value).__name__}")
+    out: list[RepoSetting] = []
+    seen: set[str] = set()
+    for name, raw in value.items():
+        if not isinstance(name, str) or not REPO_SLUG.fullmatch(name):
+            raise r.fail("repos", "every key must be owner/name")
+        path = f"repos.{name}"
+        if name.lower() in seen:
+            raise r.fail(path, "the repository is listed twice (names match without regard to case)")
+        seen.add(name.lower())
+        m = r.mapping(raw, path, {"stage", "gate"}, {"stage"})
+        stage = r.choice(m["stage"], f"{path}.stage", STAGES)
+        gate = r.string(m.get("gate", DEFAULT_GATE), f"{path}.gate")
+        if gate != gate.strip() or len(gate) > 100 or not gate.isprintable():
+            raise r.fail(f"{path}.gate", "expected one printable line of at most 100 characters, no edge spaces")
+        out.append(RepoSetting(name, stage, gate, True))
+    return tuple(out)
+
+
 def _guard_capture(r: Reader, value: object) -> guardcapture.Config:
     default = guardcapture.Config()
     m = r.mapping(
@@ -592,6 +636,7 @@ def parse_agents(
             "promotion",
             "evidence_sources",
             "guard_capture",
+            "repos",
         },
         {"version", "agents", "shapes"},
     )
@@ -733,6 +778,7 @@ def parse_agents(
         migrating,
         _evidence_sources(r, top.get("evidence_sources")),
         _guard_capture(r, top.get("guard_capture")),
+        _repos(r, top.get("repos")),
     )
 
 

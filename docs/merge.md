@@ -1,0 +1,87 @@
+# safo merge
+
+`safo merge` is the lead's head-pinned merge for development work (#762). One command merges one pull request, squash,
+and only when every gate holds on the exact commit the caller pinned. A repository the owner has not marked as
+development refuses at once. The command never uses `--admin` or `--auto`, and `--delete-branch` only when you pass it.
+
+```
+safo merge PR --repo OWNER/NAME --head SHA [--wait SECONDS] [--delete-branch] [--json]
+```
+
+`--head` is the full 40-character lower-case commit sha. A short or upper-case sha is a usage error (exit 2).
+
+## The stage setting
+
+The marker is a per-repo setting in `agents.yaml` (shared with the review run and the owner-ask lint of #767):
+
+```yaml
+repos:
+  owner/dev-repo:
+    stage: development        # the lead may merge with `safo merge`
+    gate: CI green            # optional: the check run required on the head; default `CI green`
+  owner/live-repo:
+    stage: production         # explicit; same as not being listed
+```
+
+- `stage` is `development` or `production`, nothing else. The loader and `safo validate` reject any other value, any
+  other key, a repo name that is not `owner/name`, and the same repo listed twice (names match without regard to case).
+- A repository that is not listed is production. Production refuses with `REFUSED production` and exit 10, before the
+  command reads a token or any network. The owner merges production work, and moves a repo to production by saying it
+  is live.
+- With no agents file at all, every repo is production.
+- `gate` is matched exactly (case and all) against the check run name.
+- The file is read with the same rules as the rest of agents.yaml (`--agents`, `--agents-local`, `$SAFO_AGENTS`; the
+  default is the private `~/.config/safo/agents.yaml`, never the current directory).
+
+## The gates
+
+Both stages apply the same gates; the first that does not hold refuses with its own reason and exit code. One line is
+printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `head`, `stage`, `gate`, `merge_commit`,
+`detail`, `exit`).
+
+| Exit | Reason | What it means |
+| --- | --- | --- |
+| 0 | merged | merged, and read back as merged with a merge commit sha |
+| 10 | `production` | the repo is production or not listed: an owner merge is needed |
+| 11 | `pr-closed` | not open (closed, or already merged) |
+| 12 | `head-moved` | the head is not the pinned commit |
+| 13 | `gate-missing` | no check run with the gate name on that commit |
+| 14 | `gate-other-sha` | the gate exists, but only on another commit |
+| 15 | `gate-failed` | the gate ran and did not conclude `success` (every run of that name must) |
+| 16 | `pending` | the gate is queued or running, or GitHub has not computed mergeability yet |
+| 17 | `threads` | at least one unresolved review thread (outdated ones count); all pages are read |
+| 18 | `behind` | the branch is behind its base |
+| 19 | `conflicting` | the PR does not merge cleanly |
+| 20 | `draft` | a draft is never merged |
+| 21 | `cannot-tell` | a read failed or came back in a shape this code does not know |
+| 22 | `merge-failed` | `gh pr merge` refused and the PR is not merged |
+| 23 | `readback` | the merge call was accepted, but the PR does not read back as merged with a merge commit |
+
+Exit 2 is the command line's own: a usage or configuration error, no token, or `gh` missing. Anything unreadable
+refuses; nothing is guessed.
+
+The merge call is `gh pr merge N -R REPO --squash --match-head-commit SHA`, so GitHub itself refuses if the head moves
+between the check and the merge. The result is then read back: state closed, merged, and a 40-character merge commit.
+
+## `--wait`
+
+`--wait N` (0 to 3600 seconds, default 0) re-reads every 15 seconds while the answer is `pending` or the gate has not
+appeared yet. It stops after N seconds or after N/15 re-reads, whichever is first, and then refuses with the last
+reason. Every other refusal (failed gate, moved head, thread, behind, conflict) is final at once. A read costs about
+three REST requests, plus the review-thread query only once everything else holds; there is no unbounded loop.
+
+## Credential
+
+The credential is the one the rest of `safo` uses: `SAFO_TOKEN`, else the caller's `gh auth token`. It goes to `gh`
+only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. Ambient `GH_HOST`,
+`GITHUB_TOKEN` and the like are removed from the child.
+
+## What stays with the owner
+
+Production repositories, guard files and policy blocks. When the command refuses for a reason the lead cannot fix
+(`production`, or a guard-file change), the owner-hand script is the fallback, and the refusal says so.
+
+## Port note for SHIT
+
+Port as configurable settings only: the stage per repo, the gate name, the squash method, the thread rule. The default
+is production (refuse), so nothing changes until an operator opts a repo in.

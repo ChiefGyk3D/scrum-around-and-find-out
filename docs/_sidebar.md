@@ -63,6 +63,7 @@
 - [Handoff](handoff.md)
 - [The review loop](review-loop.md)
 - [safo-ship](ship.md)
+- [safo merge](merge.md)
 - [safo-threads](threads.md)
 - [safo-protect-threads](protect-threads.md)
 - [safo-remerge](remerge.md)

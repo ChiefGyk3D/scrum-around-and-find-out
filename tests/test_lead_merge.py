@@ -1,0 +1,486 @@
+# SPDX-License-Identifier: Apache-2.0
+"""`safo merge`: the lead's head-pinned merge (#762, stage marker #767). A fake `gh` answers; nothing reaches GitHub."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from agentsdata import agents_dict
+from meterdata import NOW
+from safo import leadmerge
+from safo.context import LocalContext
+from safo.errors import ConfigError
+from safo.modes import merge as merge_mode
+
+REPO = "own/dev"
+HEAD = "a" * 40
+OTHER = "b" * 40
+MERGE_COMMIT = "c" * 40
+TOKEN = "ghs_SECRETSECRETSECRET0123456789"  # a fake token the tests prove is never printed
+
+
+def run_item(
+    head: str = HEAD, name: str = "CI green", status: str = "completed", conclusion: str | None = "success"
+) -> dict[str, Any]:
+    return {"name": name, "status": status, "conclusion": conclusion, "head_sha": head}
+
+
+def thread(resolved: bool) -> dict[str, Any]:
+    return {
+        "id": "PRRT_1",
+        "isResolved": resolved,
+        "isOutdated": False,
+        "path": "a.py",
+        "line": 3,
+        "comments": {"nodes": [{"databaseId": 1, "author": {"login": "rev"}, "body": "fix"}]},
+    }
+
+
+class FakeGitHub:
+    """Stands in for `subprocess.run` of `gh`. Every call is recorded; the PR state is a plain dict."""
+
+    def __init__(self) -> None:
+        self.pr: dict[str, Any] = {
+            "state": "open", "merged": False, "draft": False, "head": {"sha": HEAD},
+            "mergeable": True, "mergeable_state": "clean", "merge_commit_sha": None,
+        }  # fmt: skip
+        self.runs: list[list[dict[str, Any]]] = [[run_item()]]  # one list per poll
+        self.thread_pages: list[list[dict[str, Any]]] = [[thread(True)]]
+        self.merge_rc = 0
+        self.merge_commit: str | None = MERGE_COMMIT
+        self.broken: set[str] = set()  # "pulls", "runs", "graphql": that read exits non-zero
+        self.merges_state = True  # a successful merge call really merges
+        self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
+        self.pr_reads = 0
+        self.run_reads = 0
+
+    def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        args = argv[1:]
+        self.calls.append(args)
+        self.envs.append(dict(kw.get("env") or {}))
+        if args[:1] == ["pr"]:
+            if self.merge_rc == 0 and self.merges_state:
+                self.pr.update(state="closed", merged=True, merge_commit_sha=self.merge_commit)
+            return self.done(self.merge_rc, "")
+        path = args[1] if args[:1] == ["api"] and len(args) > 1 else ""
+        kind = "graphql" if path == "graphql" else "runs" if "/check-runs" in path else "pulls"
+        if kind in self.broken:
+            return self.done(1, "")
+        if path == "graphql":
+            cursor = next((a.split("=", 1)[1] for a in args if a.startswith("cursor=")), "")
+            index = int(cursor) if cursor else 0
+            more = index + 1 < len(self.thread_pages)
+            block = {"nodes": self.thread_pages[index], "pageInfo": {"hasNextPage": more, "endCursor": str(index + 1)}}
+            return self.done(0, json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": block}}}}))
+        if "/check-runs" in path:
+            self.run_reads += 1
+            runs = self.runs[min(self.run_reads - 1, len(self.runs) - 1)]
+            return self.done(0, json.dumps({"total_count": len(runs), "check_runs": runs}))
+        if path.startswith(f"repos/{REPO}/pulls/"):
+            self.pr_reads += 1
+            return self.done(0, json.dumps(self.pr))
+        return self.done(1, "")
+
+    @staticmethod
+    def done(code: int, out: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], code, out, "")
+
+    def merge_calls(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:2] == ["pr", "merge"]]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+        self.on_sleep: Callable[[], None] | None = None
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        if self.on_sleep is not None:
+            self.on_sleep()
+        self.now += seconds
+
+
+def agents_file(tmp: Path, repos: Any) -> Path:
+    data = agents_dict()
+    if repos is not None:
+        data["repos"] = repos
+    path = tmp / "agents.yaml"
+    path.write_text(yaml.safe_dump(data))
+    path.chmod(0o600)
+    lessons = path.parent / "docs" / "lessons.md"
+    lessons.parent.mkdir(exist_ok=True)
+    lessons.write_bytes((Path(__file__).parent.parent / "docs" / "lessons.md").read_bytes())
+    return path
+
+
+class Rig:
+    def __init__(self, tmp: Path, repos: Any = None) -> None:
+        self.tmp = tmp
+        self.repos = {REPO: {"stage": "development"}} if repos is None else repos
+        self.gh = FakeGitHub()
+        self.clock = Clock()
+        self.env: dict[str, str] = {"HOME": str(tmp), "PATH": "", "SAFO_TOKEN": TOKEN}
+
+    def go(self, *extra: str, head: str = HEAD, pr: str = "7", repo: str = REPO) -> tuple[int, str]:
+        out = io.StringIO()
+        ctx = LocalContext(out, self.env, NOW, run=self.gh, which_override=lambda name: "/fake/gh")
+        parser = argparse.ArgumentParser()
+        merge_mode.add_arguments(parser)
+        agents = agents_file(self.tmp, self.repos)
+        args = parser.parse_args([pr, "--repo", repo, "--head", head, "--agents", str(agents), *extra])
+        code = merge_mode.run_with(ctx, args, sleep=self.clock.sleep, clock=self.clock)
+        return code, out.getvalue()
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> Rig:
+    return Rig(tmp_path)
+
+
+def refused(code: int, out: str, reason: str) -> None:
+    assert code == leadmerge.EXIT[reason], out
+    assert code != 0
+    assert out.startswith(f"REFUSED {reason}"), out
+    assert len(out.strip().splitlines()) == 1
+
+
+# -- the success path ------------------------------------------------------------------------------------------------
+
+
+def test_success_merges_the_pinned_head_with_squash_and_reads_the_merge_commit_back(rig: Rig) -> None:
+    code, out = rig.go()
+    assert code == 0 and out.startswith("MERGED"), out
+    assert MERGE_COMMIT in out and HEAD[:12] in out
+    (call,) = rig.gh.merge_calls()
+    assert call == ["pr", "merge", "7", "-R", REPO, "--squash", "--match-head-commit", HEAD]
+    flat = " ".join(call)
+    assert "--admin" not in flat and "--auto" not in flat and "--delete-branch" not in flat
+
+
+def test_delete_branch_only_when_the_flag_is_given(rig: Rig) -> None:
+    code, _ = rig.go("--delete-branch")
+    assert code == 0
+    assert rig.gh.merge_calls()[0][-1] == "--delete-branch"
+
+
+def test_json_output_is_one_object_with_the_result(rig: Rig) -> None:
+    code, out = rig.go("--json")
+    data = json.loads(out)
+    assert code == 0 and data["result"] == "merged" and data["merge_commit"] == MERGE_COMMIT
+    assert data["repo"] == REPO and data["pr"] == 7 and data["head"] == HEAD and data["stage"] == "development"
+    assert data["exit"] == 0 and len(out.strip().splitlines()) == 1
+
+
+def test_a_refusal_in_json_names_the_reason(rig: Rig) -> None:
+    rig.gh.pr["draft"] = True
+    code, out = rig.go("--json")
+    data = json.loads(out)
+    assert code == leadmerge.EXIT["draft"] and data["result"] == "refused" and data["reason"] == "draft"
+    assert data["exit"] == code and rig.gh.merge_calls() == []
+
+
+def test_a_gate_with_another_name_is_honored(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "development", "gate": "all-good"}})
+    rig.gh.runs = [[run_item(name="all-good")]]
+    code, out = rig.go()
+    assert code == 0, out
+    rig.gh.runs = [[run_item(name="CI green")]]  # the default name does not satisfy a repo that names another
+    rig.gh.pr.update(state="open", merged=False)
+    code, out = rig.go()
+    refused(code, out, "gate-missing")
+
+
+# -- one test per refusal --------------------------------------------------------------------------------------------
+
+
+def test_production_stage_refuses_and_reads_nothing(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "production"}})
+    code, out = rig.go()
+    refused(code, out, "production")
+    assert "owner merge" in out
+    assert rig.gh.calls == []
+
+
+def test_an_unlisted_repo_is_production_and_refuses(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {"someone/else": {"stage": "development"}})
+    code, out = rig.go()
+    refused(code, out, "production")
+    assert rig.gh.calls == []
+
+
+def test_no_repos_section_at_all_refuses(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {})
+    code, out = rig.go()
+    refused(code, out, "production")
+
+
+def test_no_agents_file_means_production(tmp_path: Path) -> None:
+    out = io.StringIO()
+    rig = Rig(tmp_path)
+    ctx = LocalContext(out, rig.env, NOW, run=rig.gh, which_override=lambda name: "/fake/gh")
+    parser = argparse.ArgumentParser()
+    merge_mode.add_arguments(parser)
+    args = parser.parse_args(["7", "--repo", REPO, "--head", HEAD, "--agents", str(tmp_path / "absent.yaml")])
+    code = merge_mode.run_with(ctx, args, sleep=rig.clock.sleep, clock=rig.clock)
+    refused(code, out.getvalue(), "production")
+    assert rig.gh.calls == []
+
+
+def test_a_closed_pr_is_refused(rig: Rig) -> None:
+    rig.gh.pr.update(state="closed")
+    code, out = rig.go()
+    refused(code, out, "pr-closed")
+    assert rig.gh.merge_calls() == []
+
+
+def test_an_already_merged_pr_is_refused_not_reported_as_a_new_merge(rig: Rig) -> None:
+    rig.gh.pr.update(state="closed", merged=True, merge_commit_sha=MERGE_COMMIT)
+    code, out = rig.go()
+    refused(code, out, "pr-closed")
+
+
+def test_a_moved_head_is_refused_and_named(rig: Rig) -> None:
+    rig.gh.pr["head"] = {"sha": OTHER}
+    code, out = rig.go()
+    refused(code, out, "head-moved")
+    assert OTHER[:12] in out and rig.gh.merge_calls() == []
+
+
+def test_a_missing_gate_is_refused(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(name="lint")]]
+    code, out = rig.go()
+    refused(code, out, "gate-missing")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_gate_that_ran_on_another_sha_is_refused(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(head=OTHER)]]
+    code, out = rig.go()
+    refused(code, out, "gate-other-sha")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_gate_on_another_sha_does_not_hide_behind_a_name_prefix_match(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(name="CI green (x)"), run_item(name="ci green")]]  # exact match only
+    code, out = rig.go()
+    refused(code, out, "gate-missing")
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped", "neutral", "timed_out", "action_required"])
+def test_a_gate_that_did_not_succeed_is_refused(rig: Rig, conclusion: str) -> None:
+    rig.gh.runs = [[run_item(conclusion=conclusion)]]
+    code, out = rig.go()
+    refused(code, out, "gate-failed")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_second_run_of_the_gate_that_failed_blocks_a_first_that_passed(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(), run_item(conclusion="failure")]]
+    code, out = rig.go()
+    refused(code, out, "gate-failed")
+
+
+def test_a_gate_still_running_is_refused_at_once_without_wait(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(status="in_progress", conclusion=None)]]
+    code, out = rig.go()
+    refused(code, out, "pending")
+    assert rig.clock.slept == [] and rig.gh.merge_calls() == []
+
+
+def test_an_unresolved_thread_is_refused_and_counted(rig: Rig) -> None:
+    rig.gh.thread_pages = [[thread(True), thread(False)]]
+    code, out = rig.go()
+    refused(code, out, "threads")
+    assert "1 unresolved" in out and rig.gh.merge_calls() == []
+
+
+def test_threads_on_a_later_page_are_found(rig: Rig) -> None:
+    rig.gh.thread_pages = [[thread(True)], [thread(True)], [thread(False)]]
+    code, out = rig.go()
+    refused(code, out, "threads")
+
+
+def test_a_branch_that_is_behind_is_refused(rig: Rig) -> None:
+    rig.gh.pr.update(mergeable_state="behind")
+    code, out = rig.go()
+    refused(code, out, "behind")
+    assert rig.gh.merge_calls() == []
+
+
+@pytest.mark.parametrize("fields", [{"mergeable": False}, {"mergeable_state": "dirty", "mergeable": False}])
+def test_a_conflicting_pr_is_refused(rig: Rig, fields: dict[str, Any]) -> None:
+    rig.gh.pr.update(fields)
+    code, out = rig.go()
+    refused(code, out, "conflicting")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_draft_is_refused(rig: Rig) -> None:
+    rig.gh.pr.update(draft=True, mergeable_state="draft")
+    code, out = rig.go()
+    refused(code, out, "draft")
+
+
+def test_mergeability_not_yet_computed_is_not_a_pass(rig: Rig) -> None:
+    rig.gh.pr.update(mergeable=None, mergeable_state="unknown")
+    code, out = rig.go()
+    refused(code, out, "pending")
+    assert rig.gh.merge_calls() == []
+
+
+# -- fail closed on anything odd -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [{"head": None}, {"head": {"sha": 5}}, {"state": 3}, {"draft": "no"}, {"merged": None}, {"mergeable_state": None}],
+)
+def test_a_malformed_pr_answer_is_cannot_tell_never_a_merge(rig: Rig, broken: dict[str, Any]) -> None:
+    rig.gh.pr.update(broken)
+    code, out = rig.go()
+    refused(code, out, "cannot-tell")
+    assert rig.gh.merge_calls() == []
+
+
+@pytest.mark.parametrize("which", ["pulls", "runs", "graphql"])
+def test_a_failing_gh_read_is_cannot_tell(rig: Rig, which: str) -> None:
+    rig.gh.broken = {which}
+    code, out = rig.go()
+    refused(code, out, "cannot-tell")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_merge_call_that_fails_and_did_not_merge_exits_non_zero(rig: Rig) -> None:
+    rig.gh.merge_rc = 1
+    code, out = rig.go()
+    refused(code, out, "merge-failed")
+
+
+def test_a_merge_that_is_accepted_but_not_read_back_as_merged_exits_non_zero(rig: Rig) -> None:
+    rig.gh.merges_state = False  # gh exits 0, the PR still reads open
+    code, out = rig.go()
+    refused(code, out, "readback")
+
+
+def test_a_read_back_without_a_merge_commit_is_a_miss(rig: Rig) -> None:
+    rig.gh.merge_commit = None  # merged, but no merge commit sha to report
+    code, out = rig.go()
+    refused(code, out, "readback")
+
+
+# -- bounded --wait --------------------------------------------------------------------------------------------------
+
+
+def test_wait_polls_while_the_gate_is_pending_then_merges(rig: Rig) -> None:
+    pending = [run_item(status="in_progress", conclusion=None)]
+    rig.gh.runs = [pending, pending, [run_item()]]
+    code, out = rig.go("--wait", "300")
+    assert code == 0 and out.startswith("MERGED"), out
+    assert rig.gh.run_reads == 3 and len(rig.clock.slept) == 2
+    assert len(rig.gh.merge_calls()) == 1
+
+
+def test_wait_is_bounded_and_ends_in_a_refusal_never_a_merge(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(status="queued", conclusion=None)]]
+    code, out = rig.go("--wait", "100")
+    refused(code, out, "pending")
+    assert sum(rig.clock.slept) <= 100
+    assert len(rig.clock.slept) <= 100 // leadmerge.INTERVAL
+    assert rig.gh.run_reads <= 100 // leadmerge.INTERVAL + 1
+    assert rig.gh.merge_calls() == []
+
+
+def test_wait_refuses_at_once_on_a_failed_gate(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(conclusion="failure")], [run_item()]]
+    code, out = rig.go("--wait", "300")
+    refused(code, out, "gate-failed")
+    assert rig.clock.slept == [] and rig.gh.run_reads == 1
+
+
+def test_wait_refuses_at_once_when_the_head_moves_while_waiting(rig: Rig) -> None:
+    rig.gh.runs = [[run_item(status="in_progress", conclusion=None)]]
+    rig.clock.on_sleep = lambda: rig.gh.pr.update(head={"sha": OTHER})
+    code, out = rig.go("--wait", "300")
+    refused(code, out, "head-moved")
+    assert rig.gh.merge_calls() == []
+
+
+def test_the_wait_cap_is_validated(rig: Rig) -> None:
+    for bad in ("-1", "x", "99999", "1.5", " 5"):
+        with pytest.raises(SystemExit):
+            rig.go("--wait", bad)
+
+
+# -- usage errors are exit 2, never a merge --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("head", ["abc", "A" * 40, "g" * 40, "a" * 39, "a" * 41, ""])
+def test_the_pin_must_be_a_full_lower_case_sha(rig: Rig, head: str) -> None:
+    with pytest.raises(ConfigError):
+        rig.go(head=head)
+    assert rig.gh.calls == []
+
+
+@pytest.mark.parametrize("repo", ["noslash", "a/b/c", "../x", "o/r --admin", "-o/r"])
+def test_the_repo_must_be_owner_slash_name(rig: Rig, repo: str) -> None:
+    with pytest.raises((ConfigError, SystemExit)):
+        rig.go(repo=repo)
+    assert rig.gh.calls == []
+
+
+@pytest.mark.parametrize("number", ["0", "-3", "x", "1e3", "07x"])
+def test_the_pr_number_must_be_positive(rig: Rig, number: str) -> None:
+    with pytest.raises((ConfigError, SystemExit)):
+        rig.go(pr=number)
+    assert rig.gh.calls == []
+
+
+def test_a_bad_agents_file_is_an_error_not_a_default(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "lead"}})
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+# -- the credential never shows --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scenario", ["merged", "refused", "json", "merge-failed"])
+def test_the_token_is_in_the_child_environment_and_in_no_output(rig: Rig, scenario: str) -> None:
+    if scenario == "refused":
+        rig.gh.pr["draft"] = True
+    if scenario == "merge-failed":
+        rig.gh.merge_rc = 1
+    code, out = rig.go(*(["--json"] if scenario == "json" else []))
+    assert TOKEN not in out and "SECRETSECRET" not in out
+    assert rig.gh.envs and all(env.get("GH_TOKEN") == TOKEN for env in rig.gh.envs)
+    assert all("GH_HOST" not in env and "GITHUB_TOKEN" not in env for env in rig.gh.envs)
+    assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)  # never in argv, where ps could show it
+    assert (code == 0) == (scenario in ("merged", "json"))
+
+
+def test_without_a_token_it_refuses_before_any_call(rig: Rig) -> None:
+    rig.env.pop("SAFO_TOKEN")
+    with pytest.raises(ConfigError):
+        rig.go()
+    assert rig.gh.calls == []
+
+
+def test_the_exit_codes_are_distinct_and_never_zero() -> None:
+    codes = list(leadmerge.EXIT.values())
+    assert len(codes) == len(set(codes)) and 0 not in codes and 2 not in codes and len(codes) >= 12
