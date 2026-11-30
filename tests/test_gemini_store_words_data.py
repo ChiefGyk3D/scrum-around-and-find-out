@@ -22,12 +22,12 @@ def class_of(command: str) -> str | None:
 
 
 GIT = "git --no-pager"
-NEG = "--no-ext-diff --no-textconv"
+NEG = "--no-ext-diff --no-textconv --no-show-signature"
+NEGF = NEG + " --oneline"  # git log and show also need an explicit format: format.pretty and pretty.* are config
 CLEARS = [
-    f"{GIT} log {NEG} --grep '{TOOL} {CFG}'",
-    f"{GIT} log {NEG} -S '{TOOL} {CFG}' --oneline",
-    f"git -C . --no-pager show {NEG} HEAD --stat -- docs/{TOOL}-{CFG}.md",
-    f"{GIT} grep -n '{TOOL} {CFG}' -- docs",
+    f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} -S '{TOOL} {CFG}' --oneline",
+    f"git -C . --no-pager show {NEGF} HEAD --stat -- docs/{TOOL}-{CFG}.md",
     f"cat docs/{TOOL}.md '{CFG}'",
     f"head -n5 'notes {TOOL} {CFG}.md'",
     f"ls docs/{TOOL} '{PROJECT} {CFG}'",
@@ -122,7 +122,7 @@ def test_store_words_that_are_run_stay_denied(command: str) -> None:
 
 def test_the_guard_bites_the_relaxation_is_what_clears() -> None:
     # the same text with the secret tool as the command word is denied: only the data-command proof clears the first
-    assert class_of(f"{GIT} log {NEG} --grep '{TOOL} {CFG}'") is None
+    assert class_of(f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'") is None
     assert class_of(f"{TOOL} log --grep '{TOOL} {CFG}'") is not None
 
 
@@ -165,7 +165,7 @@ def test_review_probes_stay_denied(command: str) -> None:
 def test_descriptor_copies_still_clear() -> None:
     assert class_of(f"cat '{TOOL} {CFG}' 2>&1") is None
     assert class_of(f"cat '{TOOL} {CFG}' >&2") is None
-    assert class_of(f"{GIT} log {NEG} --grep '{TOOL} {CFG}' --oneline -n 3") is None
+    assert class_of(f"{GIT} log {NEGF} --grep '{TOOL} {CFG}' -n 3") is None
 
 
 def test_ampersand_redirect_is_a_write_in_the_reader() -> None:
@@ -242,7 +242,33 @@ R1_2_DENIED = [
     # a negation that is the value of another option, or that comes late, is not a negation
     f"{GIT} log --grep --no-ext-diff --no-textconv '{TOOL} {CFG}'",
     f"{GIT} log --oneline {NEG} '{TOOL} {CFG}'",
+    # signature display runs the configured gpg program (--show-signature, %G placeholders, log.showSignature)
+    f"{GIT} log --no-ext-diff --no-textconv --oneline '{TOOL} {CFG}'",
+    f"{GIT} log --no-ext-diff --no-textconv --show-signature --oneline '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} --show-signature '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} --show-sig '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} --s '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format='%G? {TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format=%GG '{TOOL} {CFG}'",
+    f"{GIT} show {NEG} --pretty='format:%GS {TOOL} {CFG}'",
+    f"{GIT} rev-list --format=%G? HEAD '{TOOL} {CFG}'",
+    f"{GIT} shortlog --format=%GK '{TOOL} {CFG}'",
+    # no explicit format: format.pretty and pretty.<name> are repo config and can hold %G
+    f"{GIT} log {NEG} --grep '{TOOL} {CFG}'",
+    f"{GIT} show {NEG} HEAD '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --pretty=x '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --pretty=medium '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --pretty '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --pre=x '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} --pretty=x '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format '%s' '{TOOL} {CFG}'",
     # subcommands that reach the helpers by default or refresh the index (fsmonitor)
+    f"{GIT} describe --dirty '{TOOL} {CFG}'",
+    f"{GIT} describe --broken '{TOOL} {CFG}'",
+    f"{GIT} describe --tags '{TOOL} {CFG}'",
+    f"{GIT} grep -n x '{TOOL} {CFG}'",
+    f"{GIT} ls-files '{TOOL} {CFG}'",
+    f"{GIT} ls-files -m '{TOOL} {CFG}'",
     f"{GIT} diff HEAD~1 -- '{TOOL} {CFG}'",
     f"{GIT} diff {NEG} HEAD~1 -- '{TOOL} {CFG}'",
     f"{GIT} status '{TOOL} {CFG}'",
@@ -266,16 +292,16 @@ def test_r1_2_git_forms_that_can_reach_a_helper_stay_denied(command: str) -> Non
 
 
 R1_2_CLEARS = [
-    f"{GIT} log {NEG} --grep '{TOOL} {CFG}'",
-    f"{GIT} log --no-textconv --no-ext-diff -p --grep '{TOOL} {CFG}'",
+    f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'",
+    f"{GIT} log --no-textconv --no-show-signature --no-ext-diff --oneline -p --grep '{TOOL} {CFG}'",
     f"{GIT} show {NEG} --format='%s {TOOL} {CFG}' HEAD",
-    f"git -C docs --no-pager log {NEG} --oneline",
-    f"{GIT} grep -n '{TOOL} {CFG}' -- docs",
-    f"{GIT} ls-files '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --pretty='format:%h {TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format=%an '{TOOL} {CFG}'",
+    f"{GIT} rev-list --format=%s HEAD '{TOOL} {CFG}'",
+    f"git -C docs --no-pager log {NEGF}",
     f"{GIT} cat-file -p HEAD:docs/{TOOL}.md",
     f"{GIT} rev-parse HEAD '{TOOL} {CFG}'",
     f"{GIT} shortlog -sn '{TOOL} {CFG}'",
-    f"{GIT} describe --tags '{TOOL} {CFG}'",
     f"{GIT} show-ref '{TOOL} {CFG}'",
     f"{GIT} rev-list --count HEAD",
 ]
@@ -308,3 +334,17 @@ def test_r1_2_option_scan_unit() -> None:
     assert shellunits._git_dangerous_option(["log", "--grep", "--", "--output=x"])
     assert shellunits._git_dangerous_option(["grep", "-e", "--", "-O"])
     assert not shellunits._git_dangerous_option(["log", "--oneline", "--", "docs"])
+
+
+# Each git subcommand left on the list was run against a scratch repository whose config set core.fsmonitor, gpg.program,
+# log.showSignature, format.pretty, pretty.<name> and a textconv driver, each to a program that records its call: only
+# these never started one once the line carries the options checked here. grep and ls-files refresh the index and run
+# the fsmonitor hook; describe does with --dirty and --broken; status and diff do; blame uses textconv.
+AUDITED_GIT = {"log", "show", "rev-parse", "shortlog", "show-ref", "cat-file", "rev-list"}
+
+
+def test_r1_2_git_read_only_set_is_exactly_the_audited_set() -> None:
+    from safo import shellunits
+
+    assert shellunits.GIT_READ_ONLY == AUDITED_GIT
+    assert not {"grep", "ls-files", "describe", "status", "diff", "blame"} & shellunits.GIT_READ_ONLY

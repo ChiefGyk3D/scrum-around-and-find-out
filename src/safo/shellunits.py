@@ -905,21 +905,19 @@ READ_ONLY = frozenset(
         "which", "tr", "column", "nl", "tac", "rev", "fold", "seq", "id", "whoami", "uname", "df", "du",
     }
 )  # fmt: skip
-# Left off: diff and status (they reach the external diff, textconv and fsmonitor helpers, or refresh the index) and
-# blame (textconv). log and show need the explicit negations below; everything else needs only --no-pager.
-GIT_READ_ONLY = frozenset(
-    {
-        "log", "show", "grep", "ls-files", "rev-parse", "describe", "shortlog", "show-ref", "cat-file", "rev-list",
-    }
-)  # fmt: skip
+# Left off, each found to start a repo-configured program on a scratch repository (#751 round 1): grep and ls-files
+# (they refresh the index and run the fsmonitor hook), describe (--dirty and --broken do), status and diff (fsmonitor,
+# external diff, textconv) and blame (textconv). log and show need the explicit options below.
+GIT_READ_ONLY = frozenset({"log", "show", "rev-parse", "shortlog", "show-ref", "cat-file", "rev-list"})
 GIT_NEEDS_NEGATIONS = frozenset({"log", "show"})
-GIT_NEGATIONS = frozenset({"--no-ext-diff", "--no-textconv"})
-
-
+# log and show also read format.pretty, pretty.<name> and log.showSignature from the repository config, and a %G
+# placeholder or a signature display runs the configured gpg program
+GIT_NEGATIONS = frozenset({"--no-ext-diff", "--no-textconv", "--no-show-signature"})
+GIT_FORMAT_NAMES = ("pretty", "format")
 # git accepts any unambiguous prefix of a long option and clusters of short ones, so a deny-list of spellings is no list
 GIT_DANGEROUS_LONG = (
-    "output", "open-files-in-pager", "ext-diff", "textconv", "filters", "exec", "upload-pack", "receive-pack",
-    "output-directory",
+    "output", "open-files-in-pager", "ext-diff", "textconv", "filters", "show-signature", "exec", "upload-pack",
+    "receive-pack", "output-directory",
 )  # fmt: skip
 
 
@@ -929,6 +927,8 @@ def _git_dangerous_option(values: list[str]) -> bool:
     a pager; a value glued to a short option is caught the same way). Every value is read, `--` included: git can take
     `--` as the value of an option that wants one, and the next word is then an option again."""
     for v in values:
+        if "%G" in v:
+            return True  # a signature placeholder in any format runs the configured gpg program
         if v == "--":
             continue  # not an option itself; the words after it are still scanned
         if v.startswith("--"):
@@ -940,9 +940,28 @@ def _git_dangerous_option(values: list[str]) -> bool:
     return False
 
 
+def _git_format_is_explicit(values: list[str]) -> bool:
+    """log and show: a format that does not come from the repository config: `--oneline`, `--format=...` or
+    `--pretty=format:...` / `--pretty=tformat:...`. Any other spelling of a format option (a `--pretty=name` alias, a
+    bare or abbreviated `--pretty`, a spaced `--format x`) is refused, so no config-defined format can apply."""
+    explicit = False
+    for v in values:
+        if v == "--oneline":
+            explicit = True
+        elif v.startswith("--") and v != "--":
+            name = v[2:].partition("=")[0]
+            if name and any(f.startswith(name) for f in GIT_FORMAT_NAMES):
+                if v.startswith("--format=") or v.startswith(("--pretty=format:", "--pretty=tformat:")):
+                    explicit = True
+                else:
+                    return False
+    return explicit
+
+
 def _git_read_only(args: list[Word]) -> bool:
     """git with the pager switched off before the subcommand, a read-only subcommand, no option that writes a file or
-    runs a program, and for log and show the explicit `--no-ext-diff --no-textconv` first after the subcommand, so a
+    runs a program, and for log and show the explicit `--no-ext-diff --no-textconv --no-show-signature` first after the
+    subcommand and an explicit format (`_git_format_is_explicit`), so a
     repository-configured pager, external diff or textconv cannot start (see `safo.digest`, `safo.gitconfig`)."""
     pager = False
     i = 0
@@ -962,7 +981,7 @@ def _git_read_only(args: list[Word]) -> bool:
     sub = values[0]
     if sub not in GIT_READ_ONLY:
         return False
-    if sub in GIT_NEEDS_NEGATIONS and set(values[1:3]) != GIT_NEGATIONS:
+    if sub in GIT_NEEDS_NEGATIONS and (set(values[1:4]) != GIT_NEGATIONS or not _git_format_is_explicit(values[4:])):
         return False
     return not _git_dangerous_option(values)
 
