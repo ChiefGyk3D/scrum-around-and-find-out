@@ -458,7 +458,7 @@ def test_cli_internal_error_with_double_colon_and_newline_is_still_one_json_line
     def boom(*_: object) -> None:
         raise RuntimeError("bad path C::tools::x\nnested ::error:: and more ::::")
 
-    monkeypatch.setattr(pace, "read_json", boom)
+    monkeypatch.setattr(pace, "read_json_reason", boom)
     assert pace.run(["--cache", str(tmp_path / "none"), "--json", "--no-state"], now=1.0) == 0
     out = capsys.readouterr().out
     assert out.count("\n") == 1 and out.endswith("\n")
@@ -474,3 +474,131 @@ def test_runtime_is_under_100_ms(tmp_path: Path) -> None:
     for _ in range(20):
         pace.run(["--cache", str(f), "--no-state"], now=at(43.2))
     assert (time.perf_counter() - start) / 20 < 0.1
+
+
+# #749: a directory writable only by the owner's private group, an honest refusal reason, the stale lower bound
+class _Account:
+    def __init__(self, name: str, uid: int, gid: int) -> None:
+        self.pw_name, self.pw_uid, self.pw_gid = name, uid, gid
+
+
+class _Group:
+    def __init__(self, members: list[str]) -> None:
+        self.gr_mem = members
+
+
+def _shim_accounts(monkeypatch: pytest.MonkeyPatch, members: list[str], others_with_gid: int = 0) -> None:
+    import grp
+    import pwd
+
+    me = _Account("me", os.geteuid(), os.getegid())
+    people = [me, *[_Account(f"x{n}", os.geteuid() + 1 + n, os.getegid()) for n in range(others_with_gid)]]
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: me)
+    monkeypatch.setattr(pwd, "getpwall", lambda: people)
+    monkeypatch.setattr(grp, "getgrgid", lambda gid: _Group(members))
+
+
+def _cli_json(args: list[str], now: float, capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    assert pace.run([*args, "--json"], now=now) == 0
+    return json.loads(capsys.readouterr().out)  # type: ignore[no-any-return]
+
+
+def _group_dir_cache(tmp_path: Path, mode: int, now: float) -> Path:
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    path = folder / "claude-usage.json"
+    write_cache(path, 10, now)
+    folder.chmod(mode)
+    return path
+
+
+def test_private_group_writable_cache_directory_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = at(50)
+    _shim_accounts(monkeypatch, members=["me"])
+    path = _group_dir_cache(tmp_path, 0o775, now)
+    out = _cli_json(["--cache", str(path), "--no-state"], now, capsys)
+    assert (out["mode"], out["reason"]) == ("normal", "ok")
+
+
+@pytest.mark.parametrize(
+    ("members", "others", "dir_mode"),
+    [(["me", "other"], 0, 0o775), ([], 1, 0o775), (["me"], 0, 0o757), (["me"], 0, 0o777)],
+    ids=["shared-group-member", "other-primary-group", "other-writable", "world-writable"],
+)
+def test_other_writers_stay_refused_with_untrusted_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    members: list[str],
+    others: int,
+    dir_mode: int,
+) -> None:
+    now = at(50)
+    _shim_accounts(monkeypatch, members=members, others_with_gid=others)
+    path = _group_dir_cache(tmp_path, dir_mode, now)
+    out = _cli_json(["--cache", str(path), "--no-state"], now, capsys)
+    assert (out["mode"], out["reason"]) == ("unknown", "untrusted-path")
+
+
+def test_group_lookup_error_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import grp
+
+    now = at(50)
+    _shim_accounts(monkeypatch, members=["me"])
+
+    def fail(gid: int) -> _Group:
+        raise KeyError(gid)
+
+    monkeypatch.setattr(grp, "getgrgid", fail)
+    path = _group_dir_cache(tmp_path, 0o775, now)
+    assert _cli_json(["--cache", str(path), "--no-state"], now, capsys)["reason"] == "untrusted-path"
+
+
+def test_group_writable_file_stays_refused_even_in_a_private_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = at(50)
+    _shim_accounts(monkeypatch, members=["me"])
+    path = _group_dir_cache(tmp_path, 0o700, now)
+    path.chmod(0o664)
+    assert _cli_json(["--cache", str(path), "--no-state"], now, capsys)["reason"] == "untrusted-path"
+
+
+def test_symlinked_cache_reports_untrusted_path_and_a_missing_cache_reports_no_cache(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = at(50)
+    real = tmp_path / "real.json"
+    link = tmp_path / "link.json"
+    write_cache(real, 10, now)
+    link.symlink_to(real)
+    assert _cli_json(["--cache", str(link), "--no-state"], now, capsys)["reason"] == "untrusted-path"
+    assert _cli_json(["--cache", str(tmp_path / "none.json"), "--no-state"], now, capsys)["reason"] == "no-cache"
+
+
+@pytest.mark.parametrize(("used", "mode"), [(60, "lean"), (80, "hard"), (46, "shift")])
+def test_stale_high_reading_is_a_lower_bound_and_keeps_its_mode(used: float, mode: str) -> None:
+    now = at(50)
+    d, state = pace.decide(cache(used, now, captured_ago=3 * 3600), now, {"mode": "normal", "pending_since": None})
+    assert (d.mode, d.reason) == (mode, "stale-lower-bound")
+    assert state == {"mode": "normal", "pending_since": None}  # a stale reading never writes the hysteresis state
+    assert "reason=stale-lower-bound" in pace.format_line(d)
+
+
+@pytest.mark.parametrize("used", [0, 20, 44])
+def test_stale_low_reading_never_relaxes_the_mode(used: float) -> None:
+    now = at(50)
+    saved = {"mode": "hard", "pending_since": None}
+    d, state = pace.decide(cache(used, now, captured_ago=3 * 3600), now, saved)
+    assert (d.mode, d.reason) == ("unknown", "stale")
+    assert state == saved
+
+
+def test_stale_reading_uses_elapsed_now_so_it_is_only_a_lower_bound() -> None:
+    now = at(50)
+    d, _ = pace.decide(cache(60, now, captured_ago=3 * 3600), now)
+    assert d.pace == pytest.approx(60 / 50)
