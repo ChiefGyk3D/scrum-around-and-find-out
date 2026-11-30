@@ -379,3 +379,11 @@ def test_the_directory_each_file_is_run_from_is_reported() -> None:
 )
 def test_the_shebang_rule(text: str, ok: bool) -> None:
     assert (shipscan.shebang_problem(text) == "") is ok, text
+
+
+@pytest.mark.parametrize("text", ['echo "$RESULTS"', "echo $X", "echo 'a'", "ls | wc"])
+def test_a_character_refusal_names_what_is_never_allowed(text: str) -> None:
+    facts = shipscan.analyze(text, commands=("echo", "ls"))
+    assert facts.problem.startswith("line 1 ("), facts
+    assert "quotes, `$`" in facts.problem and "plain literal commands" in facts.problem, facts
+    assert "--gate-command" not in facts.problem, facts
