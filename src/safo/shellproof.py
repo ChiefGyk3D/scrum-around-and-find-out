@@ -14,8 +14,9 @@ two questions, and any form it does not model is a `Doubt`, which the caller tre
   text: `cat`, `head` and `tail` read files and their output is shown, which is why none of them may feed another
   command that can publish it. A `grep` is proven only with a short list of selecting and counting flags (the host grep
   may be ugrep, whose option space runs programs and writes files), and no command with an input redirect (`<`, `<<<`,
-  `<&N`) is proven: what the redirect opens cannot be read from the text (#763). Every `gh` option value must be a known literal (no variable or command substitution; an
-  ANSI-C string is data) and a body, comment or title option is not repeated.
+  `<&N`) is proven: what the redirect opens cannot be read from the text (#763).
+  Every `gh` option value must be a known literal (no variable or command substitution; an ANSI-C string is data) and a
+  body, comment or title option is not repeated.
 
   LIMITATION (accepted): this proves the command TEXT only. The effective repository and host of a mutating `gh`
   command come from the environment (GH_REPO, GH_HOST) and repository configuration, which the guard does not inspect.
@@ -486,7 +487,7 @@ def _command_ok(cmd: Cmd) -> bool:
     if name == "grep" and not _grep_args_ok(args):
         return False
     if any(op in _INPUT_OPS for op, _ in cmd.redirs):
-        return False  # #763: what an input redirect opens (a device, a /proc file, a pipe, a symlink) is not readable here
+        return False  # #763: what an input redirect opens (a device, a /proc file, a pipe) is not readable from text
     return redirects_ok(cmd)
 
 
@@ -517,9 +518,8 @@ def _grep_args_ok(args: list[Word]) -> bool:
         if value.startswith("--"):
             if value[2:] not in _GREP_LONG:
                 return False
-        elif value.startswith("-") and len(value) > 1:
-            if not set(value[1:]) <= _GREP_SHORT:
-                return False
+        elif value.startswith("-") and len(value) > 1 and not set(value[1:]) <= _GREP_SHORT:
+            return False
     return True
 
 

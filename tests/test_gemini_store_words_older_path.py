@@ -32,7 +32,15 @@ TARGETS = [
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     "shape",
-    ["cat {a} < {t}", "cat {a} <{t}", "cat < {t} {a}", "grep {a} < {t}", "head {a} 0< {t}", "cat {a} 3< {t}", "wc {a} < {t}"],
+    [
+        "cat {a} < {t}",
+        "cat {a} <{t}",
+        "cat < {t} {a}",
+        "grep {a} < {t}",
+        "head {a} 0< {t}",
+        "cat {a} 3< {t}",
+        "wc {a} < {t}",
+    ],
 )
 def test_store_word_with_input_redirect_is_denied(shape: str, target: str) -> None:
     command = shape.format(a=ARG, t=target)
@@ -84,6 +92,7 @@ def test_the_grep_family_other_than_bare_grep_stays_denied(name: str) -> None:
 def test_the_parser_reports_the_forms_directly() -> None:
     """The guard's own answer, not only the end result: `pure()` is False for each form (a negative case for the pure
     path itself), and True for the plain ones."""
+
     def pure(command: str) -> bool:
         parsed = shellproof.parse(command, lambda: None)
         return parsed is not None and parsed.pure()
