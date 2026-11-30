@@ -15,8 +15,9 @@ two questions, and any form it does not model is a `Doubt`, which the caller tre
   command that can publish it. A `grep` is proven only with a short list of selecting and counting flags (the host grep
   may be ugrep, whose option space runs programs and writes files), and no command with an input redirect (`<`, `<<<`,
   `<&N`) is proven: what the redirect opens cannot be read from the text (#763).
-  An unquoted brace, glob or tilde word is not proven either: the shell rewrites it. Every `gh` option value must be a known literal (no variable or command substitution; an ANSI-C string is data) and a
-  body, comment or title option is not repeated.
+  An unquoted brace, glob or tilde word is not proven either: the shell rewrites it. Every `gh` option value must be
+  a known literal (no variable or command substitution; an ANSI-C string is data) and a body, comment or title option
+  is not repeated.
 
   LIMITATION (accepted): this proves the command TEXT only. The effective repository and host of a mutating `gh`
   command come from the environment (GH_REPO, GH_HOST) and repository configuration, which the guard does not inspect.
