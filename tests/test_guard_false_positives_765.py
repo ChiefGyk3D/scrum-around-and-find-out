@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Guard false positives (#765): the unknown-model message on a fork, `--project safo` as a Gemini anchor, and research
+keywords matched inside longer words. Every carve-out is paired with lines that must still block."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from hooksdata import agents_file, dispatch, read_log, set_mode, set_probe
+from safo import geminibrief
+from safo.agentsfile import DEFAULT_RESEARCH_KEYWORDS
+from safo.gemini import PaidOnlyThroughBroker
+from test_hooks import guard, read_after, reason
+
+FIXTURE = (
+    'llm-local --task issue-draft --project safo "$(cat facts.txt)" < /dev/null  (ask for at most 400 characters)\n'
+)
+
+
+def found(text: str) -> set[str]:
+    return {rule for rule, _ in geminibrief.findings(text, PaidOnlyThroughBroker())}
+
+
+@pytest.fixture
+def agents(tmp_path: Path) -> Path:
+    return agents_file(tmp_path / "agents.yaml")
+
+
+# 1. unknown-model on a fork: still a deny, but the message says what to do
+def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home)
+    set_mode(_private_home, "block")
+    code, out, _ = guard(_private_home, agents, dispatch(model=None, subagent_type="fork"))
+    assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    text = reason(out)
+    assert "a fork has no model of its own" in text
+    assert "inherits the lead's" in text
+    assert "set model to sonnet or haiku in the Agent call" in text
+    assert "not proof of approval" in text
+    assert "is not a known agent" not in text
+    assert read_log(_private_home)[0]["rules"] == ["unknown-model"]
+
+
+# 2. --project safo is a project name, not the tool
+def test_the_issue_fixture_clears() -> None:
+    assert found(FIXTURE) == set()
+
+
+def test_the_project_equals_form_clears() -> None:
+    assert found(FIXTURE.replace("--project safo", "--project=safo")) == set()
+
+
+MUST_BLOCK = [
+    'safo gemini ask "$(cat p)" --model m (ask)\n',
+    'safo gemini ask --model m ; echo "$(cat p)"\n',
+    "gem*ini ask safo $(cat p)\n",
+    'X=ini; safo g${X}emini ask "$(cat p)"\n',
+    'safo ask "$(cat p)" (ask)\n',
+]
+
+
+@pytest.mark.parametrize("line", MUST_BLOCK)
+def test_lines_that_build_a_gemini_command_still_block(line: str) -> None:
+    assert found(line), line
+
+
+@pytest.mark.parametrize("line", MUST_BLOCK)
+@pytest.mark.parametrize("project", ["--project safo", "--project=safo"])
+def test_a_project_option_in_front_is_not_a_bypass(line: str, project: str) -> None:
+    assert found(f"llm-local {project} " + line), line
+
+
+def test_a_safo_after_project_does_not_hide_a_later_safo_command() -> None:
+    assert found('llm-local --project safo ; safo gemini ask "$(cat p)"\n')
+
+
+# 3. research keywords on word boundaries
+def research(home: Path, agents: Path, prompt: str) -> list[str]:
+    payload = dispatch(prompt=prompt + "\nlocal-llm: n/a - no text work here", subagent_type="implementer")
+    return list(read_after(home, agents, payload)["rules"])
+
+
+def test_look_upstream_no_longer_fires_and_look_up_does(_private_home: Path, agents: Path) -> None:
+    assert research(_private_home, agents, "Look upstream and rebase the branch.") == []
+    assert research(_private_home, agents, "Look up the release date.") == ["research-route", "research-ladder"]
+
+
+@pytest.mark.parametrize("phrase", DEFAULT_RESEARCH_KEYWORDS)
+def test_every_phrase_still_fires_in_a_sentence(_private_home: Path, agents: Path, phrase: str) -> None:
+    got = research(_private_home, agents, f"Please {phrase} the site today.")
+    assert got == ["research-route", "research-ladder"], phrase
+
+
+def test_the_phrase_list_is_whole() -> None:
+    assert len(DEFAULT_RESEARCH_KEYWORDS) == 15
+
+
+def test_tool_names_alone_fire_nothing(_private_home: Path, agents: Path) -> None:
+    assert research(_private_home, agents, "Use Hugo and Codex to build the page.") == []
+
+
+@pytest.mark.parametrize("text", ["Look upstream.", "The goalook up", "bookkeeping about", "unsay about"])
+def test_a_phrase_inside_a_longer_word_does_not_fire(_private_home: Path, agents: Path, text: str) -> None:
+    assert research(_private_home, agents, text) == [], text

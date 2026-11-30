@@ -557,10 +557,10 @@ def check_dispatch(
     if unknown and not token:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
-            "unknown-model: the model is not a known agent (a placeholder, a fork or an unrecognised name), "
-            "so it may be one that needs the maintainer's OK; name sonnet or haiku, or add the approval token "
-            "from agents.yaml "
-            f"(hooks.approval_token) only once he has said yes; {APPROVAL_NOTE}"
+            "unknown-model: a fork has no model of its own and inherits the lead's, which the guard cannot see "
+            "(the same refusal applies to a placeholder or an unrecognised model name); set model to sonnet or haiku "
+            "in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not proof of approval: "
+            f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
     if any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)
@@ -595,11 +595,16 @@ def check_dispatch(
     return Verdict(tuple(rules), tuple(reasons), model, local_step, na)
 
 
+def _phrase_in(phrase: str, lowered: str) -> bool:
+    """True when `phrase` is in `lowered`, starting and ending on a word boundary (`look upstream` is not `look up`)."""
+    return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", lowered) is not None
+
+
 def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[tuple[str, str]]:
     """(rule, why) for the research rules. Warn only; unknown types fail open with a visible warning."""
     cfg = hooks.research
     lowered = prompt.lower()
-    if not (cfg.route or cfg.ladder) or not any(k in lowered for k in cfg.intent_keywords):
+    if not (cfg.route or cfg.ladder) or not any(_phrase_in(k, lowered) for k in cfg.intent_keywords):
         return []
     if re.search(r"\s+".join(re.escape(w) for w in cfg.na_marker.split()) + r"[ \t]*\S", lowered):
         return []  # a reason must follow on the same line
