@@ -12,7 +12,9 @@ two questions, and any form it does not model is a `Doubt`, which the caller tre
   body-file, attach, template, recover, fill, web, repository or host selector, and no stdin). Ordinary unquoted
   arguments are relaxed too, not only quoted ones. This is a relaxation of a name check, not a proof that a command is
   text: `cat`, `head` and `tail` read files and their output is shown, which is why none of them may feed another
-  command that can publish it. Every `gh` option value must be a known literal (no variable or command substitution; an
+  command that can publish it. A `grep` is proven only with a short list of selecting and counting flags (the host grep
+  may be ugrep, whose option space runs programs and writes files), and no command with an input redirect (`<`, `<<<`,
+  `<&N`) is proven: what the redirect opens cannot be read from the text (#763). Every `gh` option value must be a known literal (no variable or command substitution; an
   ANSI-C string is data) and a body, comment or title option is not repeated.
 
   LIMITATION (accepted): this proves the command TEXT only. The effective repository and host of a mutating `gh`
@@ -366,7 +368,7 @@ class _Lexer:
                 m = re.compile(r"\d+(?=$|[\s;|&)<>])").match(text, i + 2)
                 if not m:
                     raise Doubt  # `>&2x` is a file named 2x, not a descriptor copy (#751)
-                self.cmd.redirs.append(("dup", None))
+                self.cmd.redirs.append(("dup" if two == ">&" else "<&", None))  # `<&N` reads an inherited descriptor
                 self.i = m.end()
             elif two == ">>":
                 self.pending_redir, self.i = ">>", i + 2
@@ -481,7 +483,44 @@ def _command_ok(cmd: Cmd) -> bool:
             return False
     else:
         return False
+    if name == "grep" and not _grep_args_ok(args):
+        return False
+    if any(op in _INPUT_OPS for op, _ in cmd.redirs):
+        return False  # #763: what an input redirect opens (a device, a /proc file, a pipe, a symlink) is not readable here
     return redirects_ok(cmd)
+
+
+# The host grep may be ugrep: its pager, filter, query, save-config and exec-like options run a program or write a file,
+# and it accepts any unambiguous abbreviation of a long option, so a deny-list of spellings is no list (#763). Only
+# these are proven: single-letter flags that select, count or print, and the exact long names of the same.
+_INPUT_OPS = frozenset({"<", "<<<", "<&"})
+_GREP_SHORT = frozenset("ivwxcnHhFEGlLqsarR")
+_GREP_LONG = frozenset(
+    {
+        "ignore-case", "line-number", "invert-match", "word-regexp", "line-regexp", "count", "files-with-matches",
+        "files-without-match", "quiet", "silent", "no-messages", "with-filename", "no-filename", "fixed-strings",
+        "extended-regexp", "basic-regexp", "text",
+    }
+)  # fmt: skip
+
+
+def _grep_args_ok(args: list[Word]) -> bool:
+    """True only when every word is an operand (a pattern or a path, known at parse time and never an expansion that
+    could become an option), a lone `-`, `--`, or an option from the short and long lists above. Anything else, an
+    option with a value included, is not proven."""
+    for word in args:
+        value = word.value
+        if value is None or word.expands:
+            return False  # filled in at run time: it could be an option
+        if value == "--":
+            return True  # everything after it is an operand (grep and ugrep both end option parsing here)
+        if value.startswith("--"):
+            if value[2:] not in _GREP_LONG:
+                return False
+        elif value.startswith("-") and len(value) > 1:
+            if not set(value[1:]) <= _GREP_SHORT:
+                return False
+    return True
 
 
 def redirects_ok(cmd: Cmd) -> bool:
