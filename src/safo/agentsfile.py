@@ -8,6 +8,7 @@ generated from it by `scripts/gen_routing.py`, and `safo route` reads it with th
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
 from safo.profile import Budget, Profile, check_profiles, parse_profile, template_path_problem
 from safo.schema import Reader, _safe_load
-from safo.trust import read_trusted_regular_file
+from safo.trust import TooLargeError, read_trusted_regular_file
 
 KINDS = ("claude", "codex", "copilot", "chatgpt", "ollama", "rag", "gemini", "human")
 ROLES = ("general", "embedding", "guard")
@@ -831,7 +832,8 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     base_data = _read_yaml(base, trusted=trusted)
     data = base_data
     source = str(base)
-    if local is not None and Path(local).exists():
+    # a trusted overlay that is there in any form (a dangling link too) is read, and refused if it fails the checks
+    if local is not None and (os.path.lexists(local) if trusted else Path(local).exists()):
         over = _read_yaml(Path(local), trusted=trusted)
         if isinstance(over, dict) and ("promotion" in over or _carries_profile(over)):
             raise ConfigError(f"{Path(local).name}: {LOCAL_FORBIDDEN}")
@@ -844,12 +846,20 @@ def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
     try:
         from safo.guardlog import bounded_read
 
-        try:
-            raw = bounded_read(p)
-        except ValueError:
-            raise ConfigError("agents file exceeds maximum size or is not regular") from None
-        if len(raw) > 1_048_576:
-            raise ConfigError("agents file exceeds maximum size")
+        if trusted:
+            # one checked open (no link, regular file, ours, not group- or world-writable, size cap); the bytes parsed
+            # are the bytes of that descriptor, and nothing looks at the path again
+            try:
+                raw = read_trusted_regular_file(p, 1_048_576)
+            except TooLargeError:
+                raise ConfigError("agents file exceeds maximum size") from None
+        else:
+            try:
+                raw = bounded_read(p)
+            except ValueError:
+                raise ConfigError("agents file exceeds maximum size or is not regular") from None
+            if len(raw) > 1_048_576:
+                raise ConfigError("agents file exceeds maximum size")
         text = raw.decode("utf-8")
         # Inspect events before construction so alias and merge refusals have distinct diagnostics.
         for event in yaml.parse(text):
@@ -858,9 +868,6 @@ def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
             if isinstance(event, yaml.events.ScalarEvent) and event.value == "<<":
                 raise ConfigError("agents file: merge keys (<<) are not allowed")
         data = _safe_load(text, "agents file")
-        # a private file is judged on the descriptor that is read, and must be the bytes just parsed
-        if trusted and read_trusted_regular_file(p, 1_048_576) != raw:
-            raise ConfigError("agents file changed while it was being read")
         return data
     except yaml.YAMLError:
         raise ConfigError("agents file: not valid YAML") from None
