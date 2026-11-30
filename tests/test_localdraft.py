@@ -802,13 +802,39 @@ def test_f4_deadline_helper_bites() -> None:
         _within_deadline(1, lambda: time.sleep(5))
 
 
-def test_title_over_cap_is_refused_at_once(env: Env) -> None:
-    import time
-
+def test_title_over_cap_is_refused_at_once(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Deterministic: no clock. The refusal must come before any model call and cost the same number of line
+    # events whatever the title length (a scan of the title would grow with it).
     env.env["SAFO_DRAFT_DENY"] = "Acmecorp"
-    start = time.process_time()
-    code, out, err = env.run(["issue", "--repo", "o/r", "--title", "Acmecorp" * 250_000, "--post-without-review", "x"])
-    assert time.process_time() - start < 0.1
+    calls: list[str] = []
+
+    def refuse(*a: Any, **k: Any) -> Any:
+        calls.append("call_local")
+        raise AssertionError("model call reached")
+
+    monkeypatch.setattr(localdraft, "call_local", refuse)
+    counts: list[int] = []
+    for reps in (250_000, 1_000_000):
+        n = 0
+
+        def local(frame: Any, event: str, arg: Any) -> Any:
+            nonlocal n
+            n += event == "line"
+            return local
+
+        def tracer(frame: Any, event: str, arg: Any) -> Any:
+            return local if frame.f_code.co_filename == localdraft.__file__ else None
+
+        previous = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            argv = ["issue", "--repo", "o/r", "--title", "Acmecorp" * reps, "--post-without-review", "x"]
+            code, out, err = env.run(argv)
+        finally:
+            sys.settrace(previous)
+        counts.append(n)
+        assert code == localdraft.EXIT_ERROR and "title too long" in err and "Acmecorp" not in out + err
+    assert not calls and counts[1] <= counts[0] * 1.2, (calls, counts)
     assert code == localdraft.EXIT_ERROR
     assert "title too long" in err and "Nothing was filed" in err
     assert "Acmecorp" not in out + err
@@ -2023,18 +2049,26 @@ def test_r13_deny_matching_still_works_for_the_repro_inputs() -> None:
     assert any(_DENY in x for x in _why("Fo" + red + "o", deny=["Foo"]))
 
 
-def test_r13_nfkc_expansion_is_refused_before_the_scans() -> None:
-    import time
+def test_r13_nfkc_expansion_is_refused_before_the_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Deterministic: no clock. For an expanding text none of the scans may run; for a short one they do.
+    ran: list[str] = []
+    for name in ("_unsafe_output_reasons", "_generic_checks"):
+        real = getattr(localdraft, name)
 
+        def spy(*a: Any, _real: Any = real, _name: str = name, **k: Any) -> Any:
+            ran.append(_name)
+            return _real(*a, **k)
+
+        monkeypatch.setattr(localdraft, name, spy)
     text = chr(0xFDFA) * 20000
-    start = time.process_time()
     why = _why(text)
-    title = localdraft.check_draft("issue", "T", text + "\n\nPart of epic #1")
-    spent = time.process_time() - start
     assert why == [x for x in why if _LONG in x] and why, why
-    assert spent < 1.0, spent
+    assert not ran, ran  # the title scan of check_draft below legitimately runs the checks on "T"
+    title = localdraft.check_draft("issue", "T", text + "\n\nPart of epic #1")
+    ran.clear()
     assert any(_LONG in x for x in localdraft.check_draft("comment", None, text)), title
     assert not any(_LONG in x for x in _why(chr(0xFDFA) * 100))  # a short expanding text is still checked
+    assert ran, "the scans must still run for a short text"
 
 
 # round 14: a draft that could not be fully checked is withheld, and the deny match still runs on the bounded source
