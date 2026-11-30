@@ -16,7 +16,9 @@ Modes, entered at once and left one level at a time (two readings at least 10 mi
     lockdown enter any window at 100 percent       leave when no window is at 100 percent
 
 In the first 5 percent of the week the mode is capped at `shift` unless used >= 15 percent. A missing, unreadable,
-invalid, stale (over 30 minutes) or rolled-over cache gives `unknown`: the reason is reported, never a guess.
+refused, invalid, stale (over 30 minutes) or rolled-over cache gives `unknown`: the reason is reported, never a guess.
+A stale reading is a lower bound (used only grows within a window): if it already puts the mode at `shift` or higher,
+that mode is reported with the reason `stale-lower-bound`; a stale low reading stays `unknown`.
 The CLI prints one line and always exits 0, so a broken reader can never block a caller.
 """
 
@@ -39,7 +41,7 @@ from typing import Any
 from safo import bounded, output
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
-from safo.trust import read_trusted_regular_file
+from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
 
 WEEK_SECONDS = 7 * 24 * 3600
 STALE_SECONDS = 30 * 60
@@ -92,6 +94,9 @@ class Decision:
     used: float | None = None
     elapsed: float | None = None
     age: float | None = None
+
+
+STALE_LOWER_BOUND = "stale-lower-bound"  # reason: a stale reading whose used percent alone already gives this mode
 
 
 def _num(value: object) -> float | None:
@@ -170,13 +175,21 @@ def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> 
         return _unknown("rolled-over", age), {}  # last week's hysteresis must not carry into the new window
     if resets - now > WEEK_SECONDS:
         return _unknown("resets-too-far", age), state
-    if age > STALE_SECONDS:
-        return _unknown("stale", age), state
+    stale = age > STALE_SECONDS
     age = max(age, 0.0)
     elapsed = min(max(100.0 * (now - (resets - WEEK_SECONDS)) / WEEK_SECONDS, 0.0), 100.0)
     pace = round(used / max(elapsed, ELAPSED_FLOOR_PCT), 9)
     any_full = any(u >= CAP_PCT for u in used_all)
     raw = _raw_mode(pace, used, elapsed, any_full)
+    if stale:
+        # Within one window used percent only grows, so a stale reading is a lower bound: a high mode it already
+        # shows is real, a low one proves nothing. Never relax, and never write the hysteresis state from it.
+        if LADDER.index(raw) >= LADDER.index("shift"):
+            saved = state.get("mode")
+            if saved in LADDER and LADDER.index(saved) > LADDER.index(raw):
+                raw = saved  # a stale reading never relaxes the saved mode
+            return Decision(raw, STALE_LOWER_BOUND, pace, used, elapsed, age), state
+        return _unknown("stale", age), state
     cur = state.get("mode")
     pending = _num(state.get("pending_since"))
     if cur not in LADDER or LADDER.index(raw) >= LADDER.index(cur):
@@ -206,12 +219,26 @@ def default_state_path() -> Path:
     return base / "safo" / "pace-mode.json"
 
 
+def read_json_reason(path: Path) -> tuple[object, str | None]:
+    """The parsed file and None, or (None, why): `no-cache` when nothing is there, `untrusted-path` when the trust
+    check refuses it (a link, another owner, a writable file or a directory shared with others), `too-large` over
+    the size limit, `unreadable` for a read failure or content that does not parse.
+    A directory writable only by the user's own private group is trusted."""
+    try:
+        return bounded.loads(read_trusted_regular_file(path, bounded.MAX_BYTES, allow_private_group=True)), None
+    except TooLargeError:
+        return None, "too-large"
+    except ReadFailedError:
+        return None, "unreadable"
+    except ConfigError:
+        return None, ("untrusted-path" if os.path.lexists(path) else "no-cache")
+    except (OSError, UnicodeError, ValueError):
+        return None, "unreadable"
+
+
 def read_json(path: Path) -> object:
     """The parsed file, or None when it is missing, unreadable or not JSON (the caller reads that as unknown)."""
-    try:
-        return bounded.loads(read_trusted_regular_file(path, bounded.MAX_BYTES))
-    except (ConfigError, OSError, UnicodeError, ValueError):
-        return None
+    return read_json_reason(path)[0]
 
 
 def save_state(path: Path, state: Mapping[str, Any]) -> None:
@@ -267,10 +294,12 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         args = parser.parse_args(argv)
         json_output = args.json
         t = time.time() if now is None else now
-        data = read_json(args.cache or default_cache_path())
+        data, why = read_json_reason(args.cache or default_cache_path())
         state_path = None if args.no_state else (args.state or default_state_path())
         saved = read_json(state_path) if state_path else None
         decision, new_state = decide(data, t, saved if isinstance(saved, Mapping) else None)
+        if why is not None:
+            decision = _unknown(why)  # say why the file was not read, not "no-weekly-row"
         if state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
             save_state(state_path, new_state)
         output.write(sys.stdout, json.dumps(decision.__dict__) if args.json else format_line(decision))

@@ -15,8 +15,28 @@ safo-pace --cache PATH --state PATH
 
 One local file, the usage cache the status line writes (`~/.cache/safo/claude-usage.json`): a list of `windows`, each
 with a label, `used_percent`, `resets_at` and `captured_at`. It never touches the network and never reads anything else.
-A missing, unreadable, invalid, stale (over 30 minutes) or rolled-over cache gives the mode `unknown` with the reason
-printed, never a guess.
+The file is read under the trust rule (the file is yours and not group- or world-writable, every directory above it is
+yours or root's and not writable by others). A directory writable by its group is accepted only when the group is your
+own private group with no other member and no other account using it as its primary group, the same rule as
+`safo local report`. A missing, unreadable, refused, invalid, stale (over 30 minutes) or rolled-over cache gives the mode
+`unknown` with the reason printed, never a guess.
+
+| Reason | Meaning |
+|---|---|
+| `ok` | a fresh reading |
+| `untrusted-path` | the trust check refused the cache (a symlink, another owner, a writable file, a directory shared with others) |
+| `no-cache` | no file at the path |
+| `too-large` | the file is over the size limit |
+| `unreadable` | the file could not be read or parsed |
+| `no-weekly-row`, `bad-field`, `used-out-of-range`, `captured-in-future`, `resets-too-far`, `rolled-over` | the file was read but its content is unusable |
+| `stale` | the reading is over 30 minutes old and does not already show `shift` or higher |
+| `stale-lower-bound` | the reading is over 30 minutes old, but its used percent alone already gives the mode shown |
+| `error` | the reader itself failed |
+
+Stale rule: inside one window the used percent only grows, so an old reading is a lower bound. Pace is computed from
+the old used percent over the elapsed share of the week now; if that already gives `shift` or higher, the mode is
+reported with `reason=stale-lower-bound`, and never lower than the saved mode. A stale low reading never relaxes anything: it stays `unknown` and the saved
+hysteresis state is not touched by either case.
 
 ## The arithmetic
 

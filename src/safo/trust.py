@@ -19,7 +19,9 @@ policy: its files belong to the runner, and the control there is review (section
 
 from __future__ import annotations
 
+import grp
 import os
+import pwd
 import stat
 from pathlib import Path
 
@@ -30,15 +32,47 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 
+class TooLargeError(ConfigError):
+    """The file passes the policy but is larger than the caller's limit."""
+
+
+class ReadFailedError(ConfigError):
+    """The file passes the policy but reading it failed."""
+
+
 def effective_uid() -> int:
     return os.geteuid()
 
 
-def _check_directory(fd: int) -> None:
+def private_group(gid: int) -> bool:
+    """True only when nobody but this user is in the group: no other listed member and no other account whose primary
+    group it is. Any lookup error is "not private". The same rule as `safo local report` (modes/local_report.py)."""
+    try:
+        me = pwd.getpwuid(effective_uid()).pw_name
+        if any(member != me for member in grp.getgrgid(gid).gr_mem):
+            return False
+        return all(entry.pw_uid == effective_uid() for entry in pwd.getpwall() if entry.pw_gid == gid)
+    except (KeyError, OSError, ValueError):
+        return False
+
+
+def _private_group_dir(info: os.stat_result, allowed: bool) -> bool:
+    """Opt-in: a group write is fine when the directory is this user's, the group is their own and nobody shares it."""
+    return (
+        allowed
+        and not info.st_mode & stat.S_IWOTH
+        and info.st_uid == effective_uid()
+        and info.st_gid == os.getegid()
+        and private_group(info.st_gid)
+    )
+
+
+def _check_directory(fd: int, allow_private_group: bool = False) -> None:
     info = os.fstat(fd)
     if info.st_uid not in (effective_uid(), 0):
         raise ConfigError("a directory above the file is not owned by this user or root")
-    if info.st_mode & GROUP_OR_OTHER_WRITE and not (info.st_mode & stat.S_ISVTX and info.st_uid == 0):
+    sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+    if info.st_mode & GROUP_OR_OTHER_WRITE and not sticky_root and not _private_group_dir(info, allow_private_group):
         raise ConfigError("a directory above the file is writable by its group or by others")
 
 
@@ -52,18 +86,18 @@ def _check_file(fd: int) -> None:
         raise ConfigError("the file is writable by its group or by others")
 
 
-def _open_checked(path: Path) -> int:
+def _open_checked(path: Path, allow_private_group: bool = False) -> int:
     """A descriptor for the file, opened through checked directories; the caller closes it."""
     parts = Path(os.path.abspath(path)).parts
     dir_fd: int | None = None
     try:
         dir_fd = os.open(parts[0], _DIR_FLAGS)
-        _check_directory(dir_fd)
+        _check_directory(dir_fd, allow_private_group)
         for part in parts[1:-1]:
             nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = nxt
-            _check_directory(dir_fd)
+            _check_directory(dir_fd, allow_private_group)
         file_fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=dir_fd)
     except OSError:
         raise ConfigError(
@@ -85,9 +119,13 @@ def trusted_regular_file(path: Path) -> None:
     os.close(_open_checked(path))
 
 
-def read_trusted_regular_file(path: Path, limit: int) -> bytes:
-    """The bytes of a file that passes the policy, judged on the descriptor that is read; at most `limit` bytes."""
-    fd = _open_checked(path)
+def read_trusted_regular_file(path: Path, limit: int, *, allow_private_group: bool = False) -> bytes:
+    """The bytes of a file that passes the policy, judged on the descriptor that is read; at most `limit` bytes.
+
+    `allow_private_group` lets a directory above the file be group-writable when it is this user's, its group is the
+    user's own and nobody else is in it (a home with a private group, `~/.cache` mode 0775). Other-writable
+    directories, a shared group and a group-writable file stay refused."""
+    fd = _open_checked(path, allow_private_group)
     try:
         chunks: list[bytes] = []
         total = 0
@@ -100,9 +138,9 @@ def read_trusted_regular_file(path: Path, limit: int) -> bytes:
             if total > limit:
                 break
     except OSError:
-        raise ConfigError("the file cannot be read") from None
+        raise ReadFailedError("the file cannot be read") from None
     finally:
         os.close(fd)
     if total > limit:
-        raise ConfigError(f"the file is larger than {limit} bytes")
+        raise TooLargeError(f"the file is larger than {limit} bytes")
     return b"".join(chunks)
