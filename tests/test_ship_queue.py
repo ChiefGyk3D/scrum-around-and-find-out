@@ -1078,6 +1078,12 @@ def test_an_unchanged_script_the_gate_runs_is_fine(rig: Rig) -> None:  # noqa: F
     assert code == 0, out
 
 
+def test_the_safety_set_line_of_a_gate_is_fine(rig: Rig) -> None:  # noqa: F811
+    # the line Reach-Around's tests/test_container_smoke.sh has at line 6 (#746)
+    code, out, _calls = merges_through(rig, gate("set -euo pipefail", "bash ci/gate.sh"))
+    assert code == 0, out
+
+
 def test_every_script_of_every_line_is_compared(rig: Rig) -> None:  # noqa: F811
     changed = {f"ci/b.sh@{HEAD}": "two", "ci/b.sh@main": "one"}
     code, out, _calls = stops_on(rig, gate("bash ci/a.sh", "cd ci", "bash b.sh"), local_by_path=changed)
@@ -1096,7 +1102,10 @@ def test_every_script_of_every_line_is_compared(rig: Rig) -> None:  # noqa: F811
         "make test",
         "bash -c ci/g.sh",
         "python -m ci.gate",
-        "set -e",
+        "set +e",
+        "set -e; evil",
+        "set -e && evil",
+        "set -o xtrace",
     ],
 )
 def test_a_line_outside_the_grammar_needs_a_human_and_is_named(rig: Rig, line: str) -> None:  # noqa: F811
