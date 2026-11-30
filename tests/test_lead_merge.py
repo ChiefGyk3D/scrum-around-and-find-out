@@ -110,6 +110,7 @@ class Clock:
 
     def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
+        assert len(self.slept) < 1000, "the wait loop is not bounded"
         if self.on_sleep is not None:
             self.on_sleep()
         self.now += seconds
