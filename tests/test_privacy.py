@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -184,3 +185,30 @@ def test_a_broker_name_in_an_unrelated_document_is_still_flagged(text: str) -> N
 )
 def test_a_look_alike_is_flagged_even_in_a_broker_document(text: str) -> None:
     assert hostname_hits(text, "docs/gemini-broker.md")
+
+
+# The plans embed this test's own fixtures, so the full scan skips them; the one class that must never appear there
+# is a real home-directory path. Only placeholder account names may follow /home/ or /Users/.
+PLAN_PLACEHOLDER_HOMES = {"user", "someone"}
+PLAN_HOME_PATH = re.compile(r"(?i)/(?:home|Users)/([a-z][a-z0-9._-]*)/")
+
+
+def plan_home_findings(text: str) -> list[int]:
+    return [
+        text.count("\n", 0, m.start()) + 1
+        for m in PLAN_HOME_PATH.finditer(text)
+        if m.group(1) not in PLAN_PLACEHOLDER_HOMES
+    ]
+
+
+def test_the_plans_name_no_real_home_directory() -> None:
+    plans = sorted((ROOT / "docs/superpowers/plans").glob("*.md"))
+    assert plans, "the plans directory must be collected"
+    for plan in plans:
+        hits = plan_home_findings(plan.read_text(encoding="utf-8"))
+        assert not hits, f"{plan.relative_to(ROOT)}: home-directory path on lines {hits}"
+
+
+def test_the_plan_home_guard_bites() -> None:
+    assert plan_home_findings("cd /home/realname/src\n") == [1]
+    assert plan_home_findings("ok /home/user/src and /home/someone/src") == []
