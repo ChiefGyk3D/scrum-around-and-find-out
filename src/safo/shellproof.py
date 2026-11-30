@@ -30,6 +30,7 @@ is not a shell grammar, so nothing here tries to prove a command dangerous.
 from __future__ import annotations
 
 import dataclasses
+import posixpath
 import re
 from collections.abc import Callable
 
@@ -76,7 +77,7 @@ class Word:
     plain: bool  # made of plain characters only: no quote, escape or expansion
     starts_expanded: bool  # the first thing in the word is an expansion
     expands: bool = False  # a variable or command substitution is in it (an ANSI-C string is data, not this)
-    globby: bool = False  # an unquoted brace, glob or tilde character: the shell may rewrite the word at run time
+    globby: bool = False  # an unquoted brace, glob or tilde character or a locale quote: not fixed at parse time
 
 
 @dataclasses.dataclass
@@ -217,8 +218,9 @@ class _Lexer:
             self._expansion()
             self.i = m.end()
         elif nxt == "'" and not inside_quotes:
-            self._ansi()
+            self._ansi()  # data with no value (Word.value is None): grep refuses it, the existing pins clear it
         elif nxt == '"' and not inside_quotes:
+            self.globby = True  # #763: `$"..."` is looked up in a message catalog at run time
             self.i += 1
             self._double()
         else:
@@ -480,6 +482,8 @@ def _command_ok(cmd: Cmd) -> bool:
     name, args = first.value, cmd.words[1:]
     if any(w.globby for w in cmd.words):
         return False  # #763: a word the shell rewrites at run time is not the text that was read
+    if name in _FILE_READERS and any(special_root_path(w.value) for w in args):
+        return False  # #763: an absolute operand under /proc, /sys or /dev (device, network or process data)
     if name in SAFE_COMMANDS:
         if not _args_ok(name, args):
             return False
@@ -499,6 +503,19 @@ def _command_ok(cmd: Cmd) -> bool:
     if any(op in _INPUT_OPS for op, _ in cmd.redirs):
         return False  # #763: what an input redirect opens (a device, a /proc file, a pipe) is not readable from text
     return redirects_ok(cmd)
+
+
+_FILE_READERS = frozenset({"cat", "grep", "head", "tail", "wc"})
+_SPECIAL_ROOTS = ("/proc", "/sys", "/dev")
+
+
+def special_root_path(value: str | None) -> bool:
+    """True when the text is an absolute path that, with repeated slashes and dot segments collapsed, is `/proc`, `/sys`
+    or `/dev` or lies under one. A symlink or a relative path cannot be judged from the text and is not covered (#763)."""
+    if value is None or not value.startswith("/"):
+        return False
+    path = posixpath.normpath(re.sub(r"/+", "/", value))
+    return any(path == root or path.startswith(root + "/") for root in _SPECIAL_ROOTS)
 
 
 # The host grep may be ugrep: its pager, filter, query, save-config and exec-like options run a program or write a file,

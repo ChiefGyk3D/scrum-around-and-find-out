@@ -256,6 +256,20 @@ or Write tool, then pass only its path and plain options to the consuming tool. 
 --title update --body-file PATH`, or the equivalent `-F PATH`; use editing tools instead of an interpreter
 here-document. The path-only command passes because it contains no protected text, not because the guard is relaxed.
 
+**Limits of the clearing of secret-store words (#763, hardening).** A command that names the secret-store project or
+config words is cleared only when the text proves it harmless. That proof reads the command text and nothing else:
+- It refuses an input redirect (`<`, `<<<`, `<&N`) beside those words, a `grep` with any option outside a short list of
+  flags (the host `grep` may be ugrep, whose options run a program or write a file), an unquoted brace, glob or tilde
+  word, a locale-quoted word (`$"..."`), and a file-reading command given an absolute operand under `/proc`, `/sys` or
+  `/dev` (repeated slashes and dot segments are collapsed first).
+- A relative operand, or a path that reaches those places through a symlink, cannot be judged from the text and is not
+  covered. Reading ordinary files is not decided by this guard: the permission system decides, and a rule on sensitive
+  file operands is tracked separately.
+- The guard cannot see the ambient environment. An assignment or `export` of `UGREP_OPTIONS`, `GREP_OPTIONS` or
+  `GREP_COLOR(S)` in the same command line is refused, but a variable that was already set before the command, or a
+  `.ugrep` configuration file found by the program, is invisible to it. A deployment must not set those variables
+  (they are unset on the maintainer's host, which has GNU grep) and must not keep program configuration files for grep.
+
 ## What is not built or not verified
 
 - Image generation is paid-only, and the free tier refuses a model listed under `image_models` in `gemini.yaml`; image
