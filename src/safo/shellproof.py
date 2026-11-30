@@ -522,23 +522,25 @@ def special_root_path(value: str | None) -> bool:
 # Options of the file-reading commands, by name: single-letter flags, exact long names, and the options that take a
 # number (`-n 5`, `-n5`, `--lines=5`). Every other option of these commands is not proven: wc --files0-from, du -X and
 # tail --pid take a file or a process (#763).
-_OPTION_SPECS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]] = {
+_F = frozenset
+_Set = frozenset[str]
+_OPTION_SPECS: dict[str, tuple[_Set, _Set, _Set, _Set]] = {
     "cat": (
-        frozenset("AbeEnstTuv"),
-        frozenset(
+        _F("AbeEnstTuv"),
+        _F(
             {"show-all", "number-nonblank", "show-ends", "number", "squeeze-blank", "show-tabs", "show-nonprinting"}
         ),
-        frozenset(),
-        frozenset(),
+        _F(),
+        _F(),
     ),
-    "head": (frozenset("qv"), frozenset({"quiet", "silent", "verbose"}), frozenset("nc"), frozenset({"lines", "bytes"})),
-    "tail": (frozenset("qv"), frozenset({"quiet", "silent", "verbose"}), frozenset("nc"), frozenset({"lines", "bytes"})),
-    "wc": (frozenset("lwcmL"), frozenset({"lines", "words", "bytes", "chars", "max-line-length"}), frozenset(), frozenset()),
+    "head": (_F("qv"), _F({"quiet", "silent", "verbose"}), _F("nc"), _F({"lines", "bytes"})),
+    "tail": (_F("qv"), _F({"quiet", "silent", "verbose"}), _F("nc"), _F({"lines", "bytes"})),
+    "wc": (_F("lwcmL"), _F({"lines", "words", "bytes", "chars", "max-line-length"}), _F(), _F()),
     "du": (
-        frozenset("abchkmsxP"),
-        frozenset({"apparent-size", "bytes", "total", "human-readable", "summarize", "si", "one-file-system"}),
-        frozenset("d"),
-        frozenset({"max-depth"}),
+        _F("abchkmsxP"),
+        _F({"apparent-size", "bytes", "total", "human-readable", "summarize", "si", "one-file-system"}),
+        _F("d"),
+        _F({"max-depth"}),
     ),
 }  # fmt: skip
 
