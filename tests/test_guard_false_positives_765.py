@@ -94,8 +94,31 @@ def test_every_phrase_still_fires_in_a_sentence(_private_home: Path, agents: Pat
     assert got == ["research-route", "research-ladder"], phrase
 
 
-def test_the_phrase_list_is_whole() -> None:
-    assert len(DEFAULT_RESEARCH_KEYWORDS) == 15
+ORIGINAL = (
+    "find what", "says about", "say about", "vendor page", "vendor's", "check against", "verify the claim",
+    "verify what", "verify against", "verify that the vendor", "advisory", "press release", "official doc", "look up",
+    "web search",
+)  # fmt: skip
+DERIVATIVES = ("find whatever", "verify whatever", "official document", "official documentation", "web searching")
+
+
+def test_the_phrase_list_keeps_the_original_fifteen_and_the_derivatives() -> None:
+    assert set(ORIGINAL) | set(DERIVATIVES) <= set(DEFAULT_RESEARCH_KEYWORDS)
+    assert len(ORIGINAL) == 15
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Please find whatever the vendor wrote.",
+        "Please verify whatever they claim.",
+        "Read the official documents.",
+        "Read the official documentation.",
+        "Do a web searching pass.",
+    ],
+)
+def test_a_longer_word_the_old_substring_caught_still_fires(_private_home: Path, agents: Path, text: str) -> None:
+    assert research(_private_home, agents, text) == ["research-route", "research-ladder"], text
 
 
 def test_tool_names_alone_fire_nothing(_private_home: Path, agents: Path) -> None:

@@ -144,6 +144,12 @@ DEFAULT_RESEARCH_KEYWORDS = (
     "official doc",
     "look up",
     "web search",
+    # longer real words the plain substring match used to catch (#765); each is now a phrase of its own
+    "find whatever",
+    "verify whatever",
+    "official document",
+    "official documentation",
+    "web searching",
 )
 # Agent types that carry WebSearch and WebFetch (or reach a host that does). implementer, reviewer, adversarial-reviewer
 # and transcriber do not. Compared without case.
