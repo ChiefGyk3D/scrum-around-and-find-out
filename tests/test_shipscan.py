@@ -49,6 +49,145 @@ def test_the_accepted_forms(text: str, expected: tuple[str, ...]) -> None:
     assert accepted(text) == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "set -e",
+        "set -u",
+        "set -eu",
+        "set -ue",
+        "set -euo pipefail",
+        "set -eo pipefail",
+        "set -uo pipefail",
+        "set -o pipefail",
+        "set -o errexit",
+        "set -o nounset",
+        "set -eo errexit",
+        "set  -e",  # extra spaces are separators, as for every other line
+        "set -euo pipefail\r",  # a CRLF line end is stripped, as for every other line
+    ],
+)
+def test_the_set_builtin_accepts_only_the_safety_options(text: str) -> None:
+    assert accepted(text) == ()
+    assert accepted(text, ("set",)) == ()  # a listed `set` still gets the builtin rule
+
+
+def test_the_reach_around_smoke_script_line_6_is_accepted() -> None:
+    # tests/test_container_smoke.sh line 6 in ChiefGyk3D/Reach-Around, read on 2026-11-30 (issue #746)
+    assert accepted("set -euo pipefail") == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # turning safety off, or any other option that changes what the shell does
+        "set +e",
+        "set +u",
+        "set +eu",
+        "set +o pipefail",
+        "set +o errexit",
+        "set -x",
+        "set -v",
+        "set -f",
+        "set -a",
+        "set -n",
+        "set -h",
+        "set -m",
+        "set -E",
+        "set -C",
+        "set -P",
+        "set -T",
+        "set -B",
+        "set -H",
+        "set -ex",
+        "set -eux",
+        "set -exu pipefail",
+        "set -eu -x",
+        "set -e -u",  # a list of option groups is refused; only one group is allowed
+        "set -o pipefail -o errexit",
+        "set -e -o pipefail",
+        # the no-argument form prints the environment, and the bare option form prints the option status
+        "set",
+        "set -o",
+        "set -eo",
+        # option names other than the three safety names
+        "set -o posix",
+        "set -o xtrace",
+        "set -o noclobber",
+        "set -o allexport",
+        "set -eo xtrace",
+        "set -o errexit pipefail",
+        "set -O nullglob",
+        "set -eou pipefail",  # `o` must be the last letter of the cluster
+        "set -oeu pipefail",
+        "set -oe",  # an `o` that is not the last letter is refused even with no name after it
+        "set -ou",
+        "set -oeu",
+        # `--`, positional arguments, and other spellings of a flag
+        "set --",
+        "set -- -e",
+        "set -e --",
+        "set -e a",
+        "set -e pipefail",
+        "set -e ./x.sh",
+        "set -o pipefail x.sh",
+        "set -e=1",
+        "set -o=pipefail",
+        "set -euo pipefail=1",
+        # expansion, redirection and quoting in the arguments
+        "set -e $X",
+        "set -o $X",
+        "set -e ${X}",
+        "set -o 'pipefail'",
+        'set -o "pipefail"',
+        "set -e $(x)",
+        "set -e > out",
+        "set -e 2>&1",
+        "set -e < in",
+        "set -e <<EOF",
+        "set -e ~",
+        "set -e *",
+    ],
+)
+def test_the_set_builtin_refuses_everything_else(text: str) -> None:
+    facts = shipscan.analyze(text)
+    assert facts.problem.startswith("line 1 ("), (text, facts)
+    assert facts.files == ()
+    listed = shipscan.analyze(text, commands=["set"])
+    assert listed.problem.startswith("line 1 ("), (text, listed)
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        # a `set` line never lets a second command ride along on the same line
+        ("set -e; evil", "line 1 (set -e; evil)"),
+        ("set -e && evil", "line 1 (set -e && evil)"),
+        ("set -e || evil", "line 1 (set -e || evil)"),
+        ("set -e | evil", "line 1 (set -e | evil)"),
+        ("set -e & evil", "line 1 (set -e & evil)"),
+        ("set -euo pipefail;evil", "line 1 (set -euo pipefail;evil)"),
+        ("set -e (evil)", "line 1 (set -e (evil))"),
+        ("set -e\tevil", "line 1 (set -e\tevil)"),
+        # a later line is judged on its own, so a set line before a refused line does not excuse it
+        ("set -e\neval x", "line 2 (eval x)"),
+        ("set -o pipefail\nset +e\nbash ci/a.sh", "line 2 (set +e)"),
+        ("bash ci/a.sh\nset -e\nset -o xtrace", "line 3 (set -o xtrace)"),
+        ("set -e\nset", "line 2 (set)"),
+        ("set -e\nset -e; evil", "line 2 (set -e; evil)"),
+    ],
+)
+def test_set_cannot_smuggle_a_command(text: str, line: str) -> None:
+    facts = shipscan.analyze(text)
+    assert facts.problem.startswith(line), (text, facts)
+
+
+def test_a_set_line_followed_by_a_run_line_still_reports_the_run_file() -> None:
+    assert accepted("set -euo pipefail\nbash ci/gate.sh") == ("ci/gate.sh",)
+    assert accepted("set -e\n./ci/gate.sh\nset -u") == ("ci/gate.sh",)
+    assert shipscan.analyze("set -e\ncd ci\nbash a.sh").runs == (("ci/a.sh", "ci"),)
+
+
 def test_a_listed_command_is_accepted_without_deriving_a_file() -> None:
     assert accepted("make test", ("make",)) == ()
     assert accepted("make", ("make",)) == ()
@@ -151,7 +290,6 @@ def test_a_listed_command_is_accepted_without_deriving_a_file() -> None:
         "pytest",
         "pip install x",
         "echo hi",
-        "set -e",
         "export A=b",
         "true",
         "xargs bash",

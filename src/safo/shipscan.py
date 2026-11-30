@@ -9,6 +9,11 @@ caller turns into NEEDS-HUMAN, naming the first offending line:
 
 - blank, or a comment line (the first non-blank character is `#`);
 - `cd DIR`: DIR a repo-relative literal path; it sets the directory of the lines after it (within this text only);
+- `set GROUP`: the shell builtin with one safety group and nothing else: `-` then letters from e and u (`-e`, `-u`,
+  `-euo`), or the same letters ending in `o` followed by one option name, pipefail, errexit or nounset (`-o pipefail`,
+  `-euo pipefail`). No `+` form, no other letter, no list of groups, no positional argument, no bare `set` (it prints
+  the environment), no expansion. It only turns safety on, so a `set` line cannot run anything, and each line is judged
+  alone;
 - `INTERPRETER [OPTION ...] SCRIPT [ARG ...]`: INTERPRETER is one of bash, sh, python, python3, node, ruby, perl, pwsh;
   each OPTION is a flag from that interpreter's short list of flags that take no value; SCRIPT is one repo-relative
   literal path; each ARG is a plain literal;
@@ -51,6 +56,8 @@ INTERPRETERS: dict[str, frozenset[str]] = {
     "pwsh": frozenset({"-NoProfile", "-NonInteractive", "-NoLogo"}),
 }
 LINE_CHARS = re.compile(r"[A-Za-z0-9._/=:@, +-]*")
+SET_GROUP = re.compile(r"-(?=[eou])[eu]*o?")
+SET_OPTION_NAMES = frozenset({"pipefail", "errexit", "nounset"})
 PLAIN_ARG = re.compile(r"[A-Za-z0-9._/=:@,+-]+")
 PATH = re.compile(r"[A-Za-z0-9._/-]+")
 OPTION = re.compile(r"-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -130,6 +137,9 @@ def _simple_line(
         if len(rest) != 1:
             raise _Stop("`cd` takes exactly one literal directory")
         return _literal_path(rest[0], cwd)
+    if command == "set":
+        _set_builtin(rest)
+        return cwd
     if command in INTERPRETERS:
         flags = INTERPRETERS[command]
         index = 0
@@ -154,6 +164,17 @@ def _simple_line(
         _plain_args(rest)
         return cwd
     raise _Stop(f"the command `{command[:40]}` is not an interpreter, a repository path or a listed command")
+
+
+def _set_builtin(args: list[str]) -> None:
+    """`set` with exactly one safety group (see the module docstring), else _Stop."""
+    if not args or SET_GROUP.fullmatch(args[0]) is None:
+        raise _Stop("`set` takes one of the safety options -e, -u or -o pipefail, -o errexit, -o nounset")
+    if args[0].endswith("o"):
+        if len(args) != 2 or args[1] not in SET_OPTION_NAMES:
+            raise _Stop("`set -o` takes one of the names pipefail, errexit or nounset")
+    elif len(args) != 1:
+        raise _Stop("`set` takes one safety group and no other argument")
 
 
 def _plain_args(args: list[str]) -> None:
