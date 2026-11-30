@@ -25,9 +25,9 @@ GIT = "git --no-pager"
 NEG = "--no-ext-diff --no-textconv --no-show-signature"
 NEGF = NEG + " --oneline"  # git log and show also need an explicit format: format.pretty and pretty.* are config
 CLEARS = [
-    f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'",
-    f"{GIT} log {NEGF} -S '{TOOL} {CFG}' --oneline",
-    f"git -C . --no-pager show {NEGF} HEAD --stat -- docs/{TOOL}-{CFG}.md",
+    f"{GIT} rev-parse HEAD '{TOOL} {CFG}'",
+    f"{GIT} show-ref --heads '{TOOL} {CFG}'",
+    f"git -C . --no-pager cat-file -p HEAD:docs/{TOOL}-{CFG}.md",
     f"cat docs/{TOOL}.md '{CFG}'",
     f"head -n5 'notes {TOOL} {CFG}.md'",
     f"ls docs/{TOOL} '{PROJECT} {CFG}'",
@@ -122,7 +122,7 @@ def test_store_words_that_are_run_stay_denied(command: str) -> None:
 
 def test_the_guard_bites_the_relaxation_is_what_clears() -> None:
     # the same text with the secret tool as the command word is denied: only the data-command proof clears the first
-    assert class_of(f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'") is None
+    assert class_of(f"{GIT} rev-parse HEAD '{TOOL} {CFG}'") is None
     assert class_of(f"{TOOL} log --grep '{TOOL} {CFG}'") is not None
 
 
@@ -165,7 +165,7 @@ def test_review_probes_stay_denied(command: str) -> None:
 def test_descriptor_copies_still_clear() -> None:
     assert class_of(f"cat '{TOOL} {CFG}' 2>&1") is None
     assert class_of(f"cat '{TOOL} {CFG}' >&2") is None
-    assert class_of(f"{GIT} log {NEGF} --grep '{TOOL} {CFG}' -n 3") is None
+    assert class_of(f"{GIT} rev-parse --short HEAD '{TOOL} {CFG}'") is None
 
 
 def test_ampersand_redirect_is_a_write_in_the_reader() -> None:
@@ -276,6 +276,22 @@ R1_2_DENIED = [
     # cat-file can run textconv or a filter
     f"{GIT} cat-file --textconv HEAD:x '{TOOL} {CFG}'",
     f"{GIT} cat-file --filters HEAD:x '{TOOL} {CFG}'",
+    # log, show, rev-list and shortlog take formats and signature display from repo config (alias names, format.pretty,
+    # %G placeholders), so none of them is on the list, whatever options the line carries
+    f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format=x '{TOOL} {CFG}'",
+    f"{GIT} log {NEG} --format=oneline '{TOOL} {CFG}'",
+    f"{GIT} show {NEGF} HEAD '{TOOL} {CFG}'",
+    f"{GIT} show {NEG} --format=x HEAD '{TOOL} {CFG}'",
+    f"{GIT} rev-list --pretty=x HEAD '{TOOL} {CFG}'",
+    f"{GIT} rev-list --format=x HEAD '{TOOL} {CFG}'",
+    f"{GIT} rev-list --count HEAD '{TOOL} {CFG}'",
+    f"{GIT} shortlog --format=x '{TOOL} {CFG}'",
+    f"{GIT} shortlog -sn '{TOOL} {CFG}'",
+    # the pager is not switched off
+    f"git rev-parse HEAD '{TOOL} {CFG}'",
+    f"git show-ref '{TOOL} {CFG}'",
+    f"git cat-file -p HEAD:x '{TOOL} {CFG}'",
     f"{GIT} cat-file --text HEAD:x '{TOOL} {CFG}'",
     f"{GIT} cat-file --fil HEAD:x '{TOOL} {CFG}'",
     f"{GIT} grep --textconv x '{TOOL} {CFG}'",
@@ -292,18 +308,11 @@ def test_r1_2_git_forms_that_can_reach_a_helper_stay_denied(command: str) -> Non
 
 
 R1_2_CLEARS = [
-    f"{GIT} log {NEGF} --grep '{TOOL} {CFG}'",
-    f"{GIT} log --no-textconv --no-show-signature --no-ext-diff --oneline -p --grep '{TOOL} {CFG}'",
-    f"{GIT} show {NEG} --format='%s {TOOL} {CFG}' HEAD",
-    f"{GIT} log {NEG} --pretty='format:%h {TOOL} {CFG}'",
-    f"{GIT} log {NEG} --format=%an '{TOOL} {CFG}'",
-    f"{GIT} rev-list --format=%s HEAD '{TOOL} {CFG}'",
-    f"git -C docs --no-pager log {NEGF}",
     f"{GIT} cat-file -p HEAD:docs/{TOOL}.md",
+    f"{GIT} cat-file -t HEAD '{TOOL} {CFG}'",
     f"{GIT} rev-parse HEAD '{TOOL} {CFG}'",
-    f"{GIT} shortlog -sn '{TOOL} {CFG}'",
+    f"git -C docs --no-pager rev-parse --show-toplevel '{TOOL} {CFG}'",
     f"{GIT} show-ref '{TOOL} {CFG}'",
-    f"{GIT} rev-list --count HEAD",
 ]
 
 
@@ -341,11 +350,13 @@ def test_r1_2_option_scan_unit() -> None:
 # log.showSignature, format.pretty, pretty.<name> and a textconv driver, each to a program that records its call: only
 # these never started one once the line carries the options checked here. grep and ls-files refresh the index and run
 # the fsmonitor hook; describe does with --dirty and --broken; status and diff do; blame uses textconv.
-AUDITED_GIT = {"log", "show", "rev-parse", "shortlog", "show-ref", "cat-file", "rev-list"}
+AUDITED_GIT = {"rev-parse", "show-ref", "cat-file"}
 
 
 def test_r1_2_git_read_only_set_is_exactly_the_audited_set() -> None:
     from safo import shellunits
 
     assert shellunits.GIT_READ_ONLY == AUDITED_GIT
-    assert not {"grep", "ls-files", "describe", "status", "diff", "blame"} & shellunits.GIT_READ_ONLY
+    assert not {"log", "show", "rev-list", "shortlog", "grep", "ls-files", "describe", "status", "diff", "blame"} & (
+        shellunits.GIT_READ_ONLY
+    )
