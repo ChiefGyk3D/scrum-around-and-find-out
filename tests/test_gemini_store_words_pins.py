@@ -277,3 +277,22 @@ DASH_DASH_DENIED = [
 @pytest.mark.parametrize("command", DASH_DASH_DENIED)
 def test_pin_r1_2_a_dangerous_option_after_dash_dash_stays_denied(command: str) -> None:
     assert class_of(command) is not None, command
+
+
+# Round 3 (#751) pins: input-redirect targets that were already handled the same way before the fix.
+_R3_STORE = f"'{TOOL} {CFG}'"
+
+
+@pytest.mark.parametrize(
+    "target", ["/etc/passwd", "a/b.txt", "file.txt", "fifo", "./fifo", "dev/tcp/h/1", "/tmp/../etc/hosts", "a/../b"]
+)
+def test_r3_plain_literal_input_files_still_clear(target: str) -> None:
+    assert geminibrief.shell_command_class(f"git --no-pager rev-parse HEAD {_R3_STORE} < {target}") is None, target
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["$HOME/x", "${HOME}/x", "*.txt", "f?", "f[a]", "$(echo x)", "`echo x`", "&1", "'/dev/tcp/h/1'", '"/dev/tcp/h/1"'],
+)
+def test_r3_expansion_glob_and_quoted_input_targets_stay_denied(target: str) -> None:
+    assert geminibrief.shell_command_class(f"git --no-pager rev-parse HEAD {_R3_STORE} < {target}") is not None, target
