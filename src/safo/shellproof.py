@@ -511,7 +511,8 @@ _SPECIAL_ROOTS = ("/proc", "/sys", "/dev")
 
 def special_root_path(value: str | None) -> bool:
     """True when the text is an absolute path that, with repeated slashes and dot segments collapsed, is `/proc`,
-    `/sys` or `/dev` or lies under one. A symlink or a relative path cannot be judged from the text and is not covered (#763)."""
+    `/sys` or `/dev` or lies under one. A symlink or a relative path cannot be judged from the text and is not
+    covered (#763)."""
     if value is None or not value.startswith("/"):
         return False
     path = posixpath.normpath(re.sub(r"/+", "/", value))
