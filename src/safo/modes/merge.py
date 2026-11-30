@@ -83,6 +83,11 @@ def run_with(
     if not leadmerge.SHA.fullmatch(args.head):
         raise ConfigError("--head must be the full 40-character lower-case commit sha")
     setting = setting_for(ctx, args, args.repo)
+    if setting.stage == "development" and setting.gate_app_id is None:
+        ctx.warn(
+            f"warning: the gate `{setting.gate}` is not pinned to an app: any app that can write checks could post it "
+            "(set gate_app_id for this repo in agents.yaml; see docs/merge.md)"
+        )
     if setting.stage == "development":  # production never reads a token, a gh, or the network
         gh_path = ctx.which("gh")
         if gh_path is None:
@@ -104,6 +109,7 @@ def run_with(
                     "head": args.head,
                     "stage": setting.stage,
                     "gate": setting.gate,
+                    "gate_app_id": setting.gate_app_id,
                     "merge_commit": outcome.merge_commit,
                     "detail": outcome.detail,
                     "exit": outcome.code,

@@ -28,10 +28,21 @@ MERGE_COMMIT = "c" * 40
 TOKEN = "ghs_SECRETSECRETSECRET0123456789"  # a fake token the tests prove is never printed
 
 
+ACTIONS_APP = 15368
+NO_APP = object()  # the check run carries no `app` object at all
+
+
 def run_item(
-    head: str = HEAD, name: str = "CI green", status: str = "completed", conclusion: str | None = "success"
+    head: str = HEAD,
+    name: str = "CI green",
+    status: str = "completed",
+    conclusion: str | None = "success",
+    app: Any = ACTIONS_APP,
 ) -> dict[str, Any]:
-    return {"name": name, "status": status, "conclusion": conclusion, "head_sha": head}
+    item: dict[str, Any] = {"name": name, "status": status, "conclusion": conclusion, "head_sha": head}
+    if app is not NO_APP:
+        item["app"] = None if app is None else {"id": app}
+    return item
 
 
 def thread(resolved: bool) -> dict[str, Any]:
@@ -136,10 +147,11 @@ class Rig:
         self.gh = FakeGitHub()
         self.clock = Clock()
         self.env: dict[str, str] = {"HOME": str(tmp), "PATH": "", "SAFO_TOKEN": TOKEN}
+        self.err = io.StringIO()
 
     def go(self, *extra: str, head: str = HEAD, pr: str = "7", repo: str = REPO) -> tuple[int, str]:
         out = io.StringIO()
-        ctx = LocalContext(out, self.env, NOW, run=self.gh, which_override=lambda name: "/fake/gh")
+        ctx = LocalContext(out, self.env, NOW, run=self.gh, which_override=lambda name: "/fake/gh", err=self.err)
         parser = argparse.ArgumentParser()
         merge_mode.add_arguments(parser)
         agents = agents_file(self.tmp, self.repos)
@@ -485,3 +497,88 @@ def test_without_a_token_it_refuses_before_any_call(rig: Rig) -> None:
 def test_the_exit_codes_are_distinct_and_never_zero() -> None:
     codes = list(leadmerge.EXIT.values())
     assert len(codes) == len(set(codes)) and 0 not in codes and 2 not in codes and len(codes) >= 12
+
+
+# -- the gate pinned to an app (gate_app_id) -------------------------------------------------------------------------
+
+PINNED = {REPO: {"stage": "development", "gate_app_id": ACTIONS_APP}}
+
+
+def test_a_gate_from_the_pinned_app_passes(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    code, out = rig.go()
+    assert code == 0, out
+    assert rig.err.getvalue() == ""  # pinned: no warning
+
+
+def test_a_same_named_run_from_another_app_does_not_count(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(app=99)]]
+    code, out = rig.go()
+    refused(code, out, "gate-missing")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_spoofed_success_beside_the_real_pending_run_does_not_merge(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(app=99), run_item(status="in_progress", conclusion=None)]]
+    code, out = rig.go()
+    refused(code, out, "pending")
+
+
+@pytest.mark.parametrize("app", [NO_APP, None])
+def test_a_run_with_no_app_information_is_refused_when_pinned(tmp_path: Path, app: Any) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(app=app)]]
+    code, out = rig.go()
+    refused(code, out, "gate-missing")
+
+
+def test_a_failing_same_named_run_from_any_app_still_refuses(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(), run_item(app=99, conclusion="failure")]]
+    code, out = rig.go()
+    refused(code, out, "gate-failed")
+
+
+def test_the_app_filter_does_not_hide_a_run_that_is_only_on_another_sha(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(head=OTHER)]]
+    code, out = rig.go()
+    refused(code, out, "gate-other-sha")
+
+
+def test_a_malformed_app_object_is_cannot_tell(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(app="15368")]]  # the id has to be an integer, not text
+    code, out = rig.go()
+    refused(code, out, "cannot-tell")
+
+
+def test_unpinned_warns_once_on_stderr_and_not_in_the_result(rig: Rig) -> None:
+    code, out = rig.go("--json")
+    assert code == 0
+    warning = rig.err.getvalue()
+    assert warning.count("\n") == 1 and "not pinned to an app" in warning and "gate_app_id" in warning
+    assert "pinned to an app" not in out and set(json.loads(out)) >= {"result", "reason"}
+    assert TOKEN not in warning
+
+
+def test_the_warning_is_also_given_when_the_merge_is_refused(rig: Rig) -> None:
+    rig.gh.pr["draft"] = True
+    rig.go()
+    assert "not pinned to an app" in rig.err.getvalue()
+
+
+def test_production_gives_no_gate_warning(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, {REPO: {"stage": "production"}})
+    rig.go()
+    assert rig.err.getvalue() == ""
+
+
+def test_no_token_in_any_output_when_pinned(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, PINNED)
+    rig.gh.runs = [[run_item(app=99)]]
+    code, out = rig.go()
+    assert code != 0 and TOKEN not in out and TOKEN not in rig.err.getvalue()
+    assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)

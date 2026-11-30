@@ -130,7 +130,7 @@ def _run(
         env = {**env, "SAFO_GH_USER": args.gh_user}
     if isinstance(mode, LocalMode):
         try:
-            return mode.run(LocalContext(out, env, clock, dry_run=args.dry_run, stdin=stdin), args)
+            return mode.run(LocalContext(out, env, clock, dry_run=args.dry_run, stdin=stdin, err=err), args)
         except SafoError as error:
             return fail(error, env, err)
     try:

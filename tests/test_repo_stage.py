@@ -51,8 +51,25 @@ def test_a_listed_repo_carries_its_stage_and_gate_and_matches_without_regard_to_
         {"not-a-slug": {"stage": "development"}},
         {"o/r": {"stage": "development"}, "O/R": {"stage": "production"}},  # the same repo twice
         ["o/r"],
+        {"o/r": {"stage": "development", "gate_app_id": "15368"}},
+        {"o/r": {"stage": "development", "gate_app_id": 0}},
+        {"o/r": {"stage": "development", "gate_app_id": -5}},
+        {"o/r": {"stage": "development", "gate_app_id": True}},
+        {"o/r": {"stage": "development", "gate_app_id": 1.5}},
+        {"o/r": {"stage": "development", "gate_app_id": 15368.0}},
+        {"o/r": {"stage": "development", "gate_app_id": None}},
+        {"o/r": {"stage": "development", "gate_app_id": [15368]}},
     ],
 )
 def test_the_loader_rejects_what_it_does_not_know(repos: Any) -> None:
     with pytest.raises(ConfigError):
         parse_agents(doc(repos))
+
+
+def test_gate_app_id_is_read_and_defaults_to_unset() -> None:
+    agents = parse_agents(
+        doc({"o/pinned": {"stage": "development", "gate_app_id": 15368}, "o/open": {"stage": "development"}})
+    )
+    assert agents.repo_setting("o/pinned").gate_app_id == 15368
+    assert agents.repo_setting("o/open").gate_app_id is None
+    assert agents.repo_setting("o/unlisted").gate_app_id is None

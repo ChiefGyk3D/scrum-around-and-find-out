@@ -15,7 +15,9 @@ Gates, in this order; the first that does not hold refuses with its own reason a
     behind       the branch is behind its base
     gate-*       the repo's named check run (default `CI green`), matched exactly, on the pinned commit, concluded
                  success: `gate-missing` (no such run), `gate-other-sha` (it exists only on another commit),
-                 `gate-failed` (a run that is not a success)
+                 `gate-failed` (a run that is not a success). With
+                 `gate_app_id` set, only a run from that GitHub App can satisfy the gate; one from another app is
+                 `gate-missing`, but a failing same-named run from any app still refuses
     pending      the gate is queued or running, or GitHub has not computed mergeability yet
     threads      an unresolved review thread (outdated ones count)
     cannot-tell  any read that failed or came back in a shape this code does not know
@@ -135,6 +137,7 @@ class CheckRun:
     status: str
     conclusion: str
     head: str
+    app_id: int | None = None  # the GitHub App that reported the run; None when GitHub named none
 
 
 def read_runs(gh: Gh, repo: str, sha: str) -> list[CheckRun]:
@@ -152,7 +155,13 @@ def read_runs(gh: Gh, repo: str, sha: str) -> list[CheckRun]:
                 raise Unreadable("a check run is missing a field or has one of the wrong kind")
             if conclusion is not None and not isinstance(conclusion, str):
                 raise Unreadable("a check run has a conclusion of the wrong kind")
-            runs.append(CheckRun(name, status, conclusion or "", head))
+            app = item.get("app")
+            if app is not None and not isinstance(app, dict):
+                raise Unreadable("a check run has an app of the wrong kind")
+            app_id = None if app is None else app.get("id")
+            if app_id is not None and (isinstance(app_id, bool) or not isinstance(app_id, int)):
+                raise Unreadable("a check run has an app id of the wrong kind")
+            runs.append(CheckRun(name, status, conclusion or "", head, app_id))
         if len(items) < RUN_PAGE:
             return runs
     raise Unreadable(f"more than {RUN_PAGE * MAX_RUN_PAGES} check runs: not read in full")
@@ -178,13 +187,27 @@ def judge_pr(pr: PullRequest, head: str) -> Outcome | None:
     return None
 
 
-def judge_gate(runs: list[CheckRun], gate: str, head: str) -> Outcome | None:
+def judge_gate(runs: list[CheckRun], gate: str, head: str, app_id: int | None = None) -> Outcome | None:
     named = [r for r in runs if r.name == gate]  # exact, case-sensitive
     here = [r for r in named if r.head == head]
     if not here:
         if named:
             return refuse("gate-other-sha", f"`{gate}` exists, but only on another commit than {head[:12]}")
         return refuse("gate-missing", f"no `{gate}` check run on {head[:12]}")
+    if app_id is not None:
+        # A failing same-named run from any app still refuses; only a run from the pinned app can satisfy the gate.
+        foreign = sorted(
+            {
+                r.conclusion or "none"
+                for r in here
+                if r.app_id != app_id and r.status == "completed" and r.conclusion != "success"
+            }
+        )
+        if foreign:
+            return refuse("gate-failed", f"`{gate}` concluded {', '.join(foreign)} on {head[:12]} (from another app)")
+        here = [r for r in here if r.app_id == app_id]
+        if not here:
+            return refuse("gate-missing", f"no `{gate}` check run from app {app_id} on {head[:12]}")
     if any(r.status != "completed" for r in here):
         return refuse("pending", f"`{gate}` has not finished on {head[:12]}")
     bad = sorted({r.conclusion or "none" for r in here if r.conclusion != "success"})
@@ -197,7 +220,9 @@ def evaluate(gh: Gh, setting: RepoSetting, number: int, head: str) -> Outcome | 
     """Every read gate, cheapest first; the threads query only once everything else holds. None means merge."""
     try:
         pr = read_pr(gh, setting.repo, number)
-        verdict = judge_pr(pr, head) or judge_gate(read_runs(gh, setting.repo, head), setting.gate, head)
+        verdict = judge_pr(pr, head) or judge_gate(
+            read_runs(gh, setting.repo, head), setting.gate, head, setting.gate_app_id
+        )
         if verdict is not None:
             return verdict
         open_threads = fetch_threads(gh, setting.repo, number)

@@ -19,6 +19,7 @@ repos:
   owner/dev-repo:
     stage: development        # the lead may merge with `safo merge`
     gate: CI green            # optional: the check run required on the head; default `CI green`
+    gate_app_id: 15368        # optional: the GitHub App that must report the gate (15368 is GitHub Actions)
   owner/live-repo:
     stage: production         # explicit; same as not being listed
 ```
@@ -30,13 +31,20 @@ repos:
   is live.
 - With no agents file at all, every repo is production.
 - `gate` is matched exactly (case and all) against the check run name.
+- `gate_app_id` pins the gate to the app that reports it. Any app that can write checks can post a run called
+  `CI green`; with the pin, only a run whose `app.id` equals it counts. A same-named run from another app does not
+  satisfy the gate (`gate-missing`), a run with no app information is treated the same way (fail closed), and a failing
+  same-named run from any app still refuses (`gate-failed`). The value must be a positive whole number: text, zero,
+  negative numbers, booleans and floats are rejected by the loader. When it is not set, the gate is matched by name and
+  head only, and `safo merge` prints one warning line on stderr (not in the `--json` result) that the gate name is not
+  app-pinned. Set it for every development repo.
 - The file is read with the same rules as the rest of agents.yaml (`--agents`, `--agents-local`, `$SAFO_AGENTS`; the
   default is the private `~/.config/safo/agents.yaml`, never the current directory).
 
 ## The gates
 
 Both stages apply the same gates; the first that does not hold refuses with its own reason and exit code. One line is
-printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `head`, `stage`, `gate`, `merge_commit`,
+printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, `head`, `stage`, `gate`, `gate_app_id`, `merge_commit`,
 `detail`, `exit`).
 
 | Exit | Reason | What it means |
