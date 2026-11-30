@@ -271,7 +271,7 @@ def test_the_real_docs_generate_and_every_internal_link_resolves(tmp_path: Path)
     shutil.copytree(ROOT / "examples", repo / "examples")
     got = run(repo, repo / "wiki-out")
     assert "Home.md" in got and "_Sidebar.md" in got
-    assert len(got) >= len(list((ROOT / "docs").glob("*.md"))) + 1
+    assert len(got) >= len([p for p in (ROOT / "docs").glob("*.md") if p.name != "_sidebar.md"]) + 1
     names = {n.removesuffix(".md") for n in got}
     checked = 0
     for filename, text in got.items():

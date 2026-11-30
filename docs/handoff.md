@@ -126,8 +126,9 @@ It proves staleness, not authorship: every agent comments through the maintainer
 that account would read as fresh. See [Limits](limits.md). It shows and does not block: no hook calls it, nothing is
 invalidated automatically, and the maintainer still decides.
 
-Planned, not built: the merge step runs this check and passes the reviewed head to `safo wait-ci --sha`, so a push after
-the review makes the watcher stop. That waits for `safo wait-ci` (GYST pull request 224, not merged yet).
+Planned, not built: the merge step runs this check and passes the reviewed head to `safo-wait-ci` as its sha argument,
+so a push after the review makes the watcher stop. `safo-wait-ci` exists (see [safo-ship](ship.md#safo-wait-ci)); it is
+a separate entry point, not a `safo` subcommand, and no merge step passes it the reviewed head yet.
 
 ## Before you say "CI is not running"
 

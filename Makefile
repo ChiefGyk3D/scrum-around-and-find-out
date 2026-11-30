@@ -41,6 +41,7 @@ test:
 generated:
 	$(PY) scripts/gen_routing.py --check
 	$(PY) scripts/gen_profiles.py --check
+	$(PY) scripts/gen_readme_status.py --check
 	$(BIN)safo profiles verify --agents agents.yaml
 
 # an agent worktree staged as an embedded repository (#86)

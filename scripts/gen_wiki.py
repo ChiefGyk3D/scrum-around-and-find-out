@@ -554,12 +554,50 @@ def _reading_order(home: str, names: set[str]) -> list[str]:
     return found
 
 
+SIDEBAR_SOURCE = "_sidebar.md"
+_SIDEBAR_GROUP = re.compile(r"^## (\S(?:.*\S)?)$")
+_SIDEBAR_ITEM = re.compile(r"^- \[([^\]\\]+)\]\(([A-Za-z0-9][A-Za-z0-9._-]*\.md)\)$")
+
+
+def _grouped_sidebar(source: str, pages: dict[str, str]) -> str:
+    """The wiki sidebar from docs/_sidebar.md: `## Group` headings, `- [label](page.md)` items, nothing else but blank
+    lines and one-line HTML comments. A page the source does not list goes in a last group, so none is lost."""
+    groups: list[tuple[str, list[tuple[str, str]]]] = []
+    seen: set[str] = set()
+    for number, line in enumerate(source.splitlines(), 1):
+        where = f"docs/{SIDEBAR_SOURCE}:{number}"
+        if not line.strip() or (line.startswith("<!--") and line.endswith("-->")):
+            continue
+        if (group := _SIDEBAR_GROUP.match(line)) is not None:
+            groups.append((group[1], []))
+        elif (item := _SIDEBAR_ITEM.match(line)) is not None:
+            if not groups:
+                raise WikiError(f"{where}: an item before the first '## Group' heading")
+            target = item[2]
+            if target == SIDEBAR_SOURCE or target not in pages:
+                raise WikiError(f"{where}: {target} is not a docs page")
+            if target in seen:
+                raise WikiError(f"{where}: {target} is listed twice")
+            seen.add(target)
+            groups[-1][1].append((item[1], pages[target]))
+        else:
+            raise WikiError(f"{where}: only '## Group' headings and '- [label](page.md)' items are allowed")
+    rest = sorted(n for f, n in pages.items() if f not in seen)
+    if rest:
+        groups.append(("More", [(n, n) for n in rest]))
+    return "\n".join(
+        f"**{_escape_label(title)}**\n\n" + "".join(f"- [{_escape_label(label)}]({name})\n" for label, name in items)
+        for title, items in groups
+    )
+
+
 def render(docs: Path, root: Path, commit: str | None, repo_url: str = REPO_URL) -> dict[str, str]:
     """Return {wiki filename: text} for every page and the sidebar."""
     if commit is not None and not _SHA.match(commit):
         raise WikiError(f"--commit must be the full 40 hex character commit id, not {commit!r}")
     short = commit[:7].lower() if commit else "an unknown commit"
     texts = _read_docs(docs)
+    sidebar_source = texts.pop(SIDEBAR_SOURCE, None)  # the sidebar's source is read like a page but is not one
     check_doia_tag(texts, read_doia_tag(), require_page=root.resolve() == ROOT)
     pages: dict[str, str] = {}
     for filename in texts:
@@ -583,6 +621,9 @@ def render(docs: Path, root: Path, commit: str | None, repo_url: str = REPO_URL)
         notice = f"> Generated from docs/{filename} at {short}. Edit the repository file, not the wiki.\n\n"
         result[f"{name}.md"] = notice + body
         titles[name] = _title(text, name)
+    if sidebar_source is not None:
+        result["_Sidebar.md"] = _grouped_sidebar(sidebar_source, pages)
+        return result
     ordered = ["Home", *[n for n in _reading_order(result["Home.md"], set(pages.values())) if n != "Home"]]
     ordered += sorted(n for n in pages.values() if n not in ordered)
     result["_Sidebar.md"] = "".join(f"- [{_escape_label(titles[n])}]({n})\n" for n in ordered)

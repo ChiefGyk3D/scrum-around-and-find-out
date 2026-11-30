@@ -12,7 +12,7 @@ WIKI = "https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/"
 
 
 def pages() -> list[str]:
-    return sorted(p.name for p in DOCS.glob("*.md") if p.name != "home.md")
+    return sorted(p.name for p in DOCS.glob("*.md") if p.name not in ("home.md", "_sidebar.md"))
 
 
 def wiki_name(filename: str) -> str:
