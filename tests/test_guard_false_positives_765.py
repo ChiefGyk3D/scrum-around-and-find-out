@@ -105,3 +105,13 @@ def test_tool_names_alone_fire_nothing(_private_home: Path, agents: Path) -> Non
 @pytest.mark.parametrize("text", ["Look upstream.", "The goalook up", "bookkeeping about", "unsay about"])
 def test_a_phrase_inside_a_longer_word_does_not_fire(_private_home: Path, agents: Path, text: str) -> None:
     assert research(_private_home, agents, text) == [], text
+
+
+def plural(phrase: str) -> str:
+    return phrase[:-1] + "ies" if phrase.endswith("y") else phrase + ("es" if phrase.endswith(("ch", "sh")) else "s")
+
+
+@pytest.mark.parametrize("phrase", DEFAULT_RESEARCH_KEYWORDS)
+def test_the_plural_of_every_phrase_still_fires(_private_home: Path, agents: Path, phrase: str) -> None:
+    got = research(_private_home, agents, f"Please read the {plural(phrase)} today.")
+    assert got == ["research-route", "research-ladder"], plural(phrase)
