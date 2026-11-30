@@ -27,7 +27,9 @@ REPO = "own/dev"
 HEAD = "a" * 40
 OTHER = "b" * 40
 MERGE_COMMIT = "c" * 40
-TOKEN = "ghs_SECRETSECRETSECRET0123456789"  # a fake token the tests prove is never printed
+# A synthetic stand-in for a credential, built from one repeated word (low entropy, not any real token format); the
+# tests prove it never appears in any output or argument.
+TOKEN = "-".join(["leakcheck"] * 4)
 
 
 ACTIONS_APP = 15368
@@ -515,7 +517,7 @@ def test_the_token_is_in_the_child_environment_and_in_no_output(rig: Rig, scenar
     if scenario == "merge-failed":
         rig.gh.merge_rc = 1
     code, out = rig.go(*(["--json"] if scenario == "json" else []))
-    assert TOKEN not in out and "SECRETSECRET" not in out
+    assert TOKEN not in out and "leakcheck" not in out
     assert rig.gh.envs and all(env.get("GH_TOKEN") == TOKEN for env in rig.gh.envs)
     assert all("GH_HOST" not in env and "GITHUB_TOKEN" not in env for env in rig.gh.envs)
     assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)  # never in argv, where ps could show it

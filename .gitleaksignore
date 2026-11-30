@@ -19,3 +19,8 @@ tests/test_broker_client.py:generic-api-key:228
 # tests/test_gemini_preflight.py (enrollment preflight, feat/263-enrollment-prep): a base64 public-key blob built
 # from bytes 0..31 in a fake runner. Can go when that branch is squash-merged.
 tests/test_gemini_preflight.py:generic-api-key:22
+
+# tests/test_lead_merge.py (#762): a synthetic fake token constant, an earlier commit of PR #769 carried it as a literal
+# (it is now built from one repeated word). It is not a credential and matches no token format; the old commit stays
+# in the branch history, so the path-and-rule form is used, as above.
+tests/test_lead_merge.py:generic-api-key:28
