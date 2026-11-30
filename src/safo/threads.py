@@ -94,8 +94,14 @@ class Gh:
     env: Mapping[str, str]
     run: Run = subprocess.run
     cwd: str | None = None
+    timeout_for: Callable[[], float] | None = None  # seconds left to a caller's deadline; None means CALL_TIMEOUT
 
     def call(self, *args: str) -> tuple[int, str]:
+        timeout = float(CALL_TIMEOUT)
+        if self.timeout_for is not None:
+            timeout = min(timeout, self.timeout_for())
+            if timeout <= 0:
+                return 124, ""  # the deadline has passed: no call is started
         try:
             done = self.run(
                 [self.gh, *args],
@@ -103,7 +109,7 @@ class Gh:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=CALL_TIMEOUT,
+                timeout=timeout,
                 env=dict(self.env),
                 cwd=self.cwd,
             )

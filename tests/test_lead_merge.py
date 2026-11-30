@@ -21,6 +21,7 @@ from safo import leadmerge
 from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.modes import merge as merge_mode
+from safo.threads import CALL_TIMEOUT
 
 REPO = "own/dev"
 HEAD = "a" * 40
@@ -62,7 +63,9 @@ class FakeGitHub:
 
     def __init__(self) -> None:
         self.pr: dict[str, Any] = {
-            "state": "open", "merged": False, "draft": False, "head": {"sha": HEAD},
+            "state": "open", "merged": False, "draft": False,
+            "head": {"sha": HEAD, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}},
             "mergeable": True, "mergeable_state": "clean", "merge_commit_sha": None,
         }  # fmt: skip
         self.runs: list[list[dict[str, Any]]] = [[run_item()]]  # one list per poll
@@ -74,11 +77,21 @@ class FakeGitHub:
         self.calls: list[list[str]] = []
         self.envs: list[dict[str, str]] = []
         self.pr_reads = 0
+        self.tick: Callable[[float], None] | None = None  # advances the fake clock
+        self.cost = 0.0  # how long every call takes, for the deadline tests
+        self.timeouts: list[float | None] = []
         self.run_reads = 0
 
     def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         args = argv[1:]
         self.calls.append(args)
+        timeout = kw.get("timeout")
+        self.timeouts.append(timeout)
+        if self.tick is not None and self.cost:
+            if timeout is not None and self.cost > timeout:
+                self.tick(timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            self.tick(self.cost)
         self.envs.append(dict(kw.get("env") or {}))
         if args[:1] == ["pr"]:
             if self.merge_rc == 0 and self.merges_state:
@@ -119,6 +132,9 @@ class Clock:
 
     def __call__(self) -> float:
         return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
     def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
@@ -730,3 +746,182 @@ def test_a_group_writable_local_overlay_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         rig.go()
     assert rig.gh.calls == []
+
+
+# -- base branch, forks, merge states (R1-G1-02, R1-G1-03) ----------------------------------------------------------
+
+
+def test_a_pr_into_a_non_default_branch_is_refused(rig: Rig) -> None:
+    rig.gh.pr["base"] = {"ref": "release", "repo": {"full_name": REPO, "default_branch": "main"}}
+    code, out = rig.go()
+    refused(code, out, "base-branch")
+    assert "release" in out and "main" in out and rig.gh.merge_calls() == []
+
+
+def test_a_pr_into_the_default_branch_when_that_is_not_main_merges(rig: Rig) -> None:
+    rig.gh.pr["base"] = {"ref": "trunk", "repo": {"full_name": REPO, "default_branch": "trunk"}}
+    code, out = rig.go()
+    assert code == 0, out
+
+
+def test_a_branch_name_that_only_looks_like_the_default_is_refused(rig: Rig) -> None:
+    rig.gh.pr["base"] = {"ref": "Main", "repo": {"full_name": REPO, "default_branch": "main"}}
+    code, out = rig.go()
+    refused(code, out, "base-branch")
+
+
+@pytest.mark.parametrize(
+    "head",
+    [{"sha": HEAD, "repo": {"full_name": "fork/dev"}}, {"sha": HEAD, "repo": None}, {"sha": HEAD}],
+)
+def test_a_fork_head_or_a_deleted_head_repo_is_refused(rig: Rig, head: dict[str, Any]) -> None:
+    rig.gh.pr["head"] = head
+    code, out = rig.go()
+    refused(code, out, "fork-head")
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_head_repo_that_differs_only_in_case_is_the_same_repo(rig: Rig) -> None:
+    rig.gh.pr["head"] = {"sha": HEAD, "repo": {"full_name": REPO.upper()}}
+    code, out = rig.go()
+    assert code == 0, out
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        {"ref": "main"},
+        {"ref": "main", "repo": None},
+        {"ref": "main", "repo": {"full_name": REPO}},
+        {"ref": 5, "repo": {"full_name": REPO, "default_branch": "main"}},
+        {"ref": "main", "repo": {"full_name": "other/repo", "default_branch": "main"}},
+        {"ref": "main", "repo": {"full_name": REPO, "default_branch": ""}},
+    ],
+)
+def test_a_missing_or_foreign_base_answer_is_cannot_tell(rig: Rig, base: dict[str, Any]) -> None:
+    rig.gh.pr["base"] = base
+    code, out = rig.go()
+    refused(code, out, "cannot-tell")
+    assert rig.gh.merge_calls() == []
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("blocked", "blocked"),
+        ("unstable", "unstable"),
+        ("has_hooks", "merge-state"),
+        ("something_new", "merge-state"),
+        ("", "merge-state"),
+        ("CLEAN", "merge-state"),
+        ("clean ", "merge-state"),
+        ("draft", "draft"),
+        ("dirty", "conflicting"),
+        ("behind", "behind"),
+        ("unknown", "pending"),
+    ],
+)
+def test_only_the_exact_state_clean_merges(rig: Rig, state: str, reason: str) -> None:
+    rig.gh.pr["mergeable_state"] = state
+    code, out = rig.go()
+    refused(code, out, reason)
+    assert rig.gh.merge_calls() == []
+
+
+def test_a_hostile_merge_state_is_never_echoed(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "x\nMERGED o/r#1 head=aaaa"
+    code, out = rig.go()
+    refused(code, out, "merge-state")
+    assert "MERGED" not in out
+
+
+def test_blocked_while_the_gate_is_still_running_is_pending_not_blocked(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"  # GitHub says this while a required check has not finished
+    rig.gh.runs = [[run_item(status="in_progress", conclusion=None)], [run_item()]]
+    code, out = rig.go("--wait", "60")
+    refused(code, out, "blocked")  # once the gate is done and the state is still blocked, it is blocked
+    rig.gh.runs = [[run_item(status="in_progress", conclusion=None)]]
+    rig.gh.run_reads = 0
+    code, out = rig.go()
+    refused(code, out, "pending")
+
+
+def test_unknown_mergeability_is_retried_under_wait_and_then_merges(rig: Rig) -> None:
+    rig.gh.pr.update(mergeable=None, mergeable_state="unknown")
+    rig.clock.on_sleep = lambda: rig.gh.pr.update(mergeable=True, mergeable_state="clean")
+    code, out = rig.go("--wait", "60")
+    assert code == 0, out
+    assert len(rig.clock.slept) == 1
+
+
+def test_blocked_is_not_retried_under_wait(rig: Rig) -> None:
+    rig.gh.pr["mergeable_state"] = "blocked"
+    code, out = rig.go("--wait", "60")
+    refused(code, out, "blocked")
+    assert rig.clock.slept == []
+
+
+# -- the hard deadline (R1-B1-05) ------------------------------------------------------------------------------------
+
+
+def test_every_call_gets_a_timeout_no_longer_than_the_time_left(rig: Rig) -> None:
+    rig.gh.tick = rig.clock.advance
+    rig.gh.cost = 10
+    code, out = rig.go("--wait", "30")
+    assert code == 0, out
+    reads = rig.gh.timeouts[:-2]  # the evaluation phase: PR, check runs, threads
+    assert all(t is not None and t <= CALL_TIMEOUT for t in rig.gh.timeouts)
+    assert reads[0] == min(CALL_TIMEOUT, 30 + leadmerge.EVAL_GRACE)
+
+
+def test_slow_reads_overrun_the_deadline_into_a_refusal_not_a_long_hang(rig: Rig) -> None:
+    rig.gh.tick = rig.clock.advance
+    rig.gh.cost = 40  # each call is slow; together they run into the hard deadline
+    code, out = rig.go("--wait", "30")
+    refused(code, out, "deadline")
+    hard = 30 + leadmerge.EVAL_GRACE
+    assert rig.clock.now <= hard, (rig.clock.now, hard)
+    assert rig.gh.merge_calls() == []
+    assert rig.gh.timeouts and all(t is not None and t > 0 for t in rig.gh.timeouts)
+
+
+def test_no_call_is_started_once_the_deadline_has_passed(rig: Rig) -> None:
+    rig.gh.tick = rig.clock.advance
+    rig.gh.cost = 100
+    code, out = rig.go("--wait", "0")
+    refused(code, out, "deadline")  # one call used the whole 60 s grace
+    assert len(rig.gh.calls) == 1 and rig.gh.timeouts == [CALL_TIMEOUT]
+
+
+def test_the_merge_call_and_the_read_back_get_their_own_full_timeout(rig: Rig) -> None:
+    rig.gh.tick = rig.clock.advance
+    rig.gh.cost = 5
+    code, _ = rig.go("--wait", "0")
+    assert code == 0
+    assert rig.gh.timeouts[-2:] == [CALL_TIMEOUT, CALL_TIMEOUT]
+
+
+# -- the hooks command list grants no allowance (R1-T1-07) -----------------------------------------------------------
+
+
+def test_merge_in_the_command_list_is_not_a_guard_line_and_allows_nothing() -> None:
+    from safo.modes import hooks
+
+    assert "merge" in hooks.TOP_LEVEL_COMMANDS
+    assert hooks.guard_words(["merge", "7", "--repo", REPO, "--head", HEAD]) is None  # argparse's, not the guard's
+    assert hooks.hooks_tail(["merge", "7"]) is None
+    assert hooks.hook_event(["merge", "7"]) is None
+
+
+def test_a_lost_option_value_before_merge_is_argparse_s_and_before_a_made_up_word_is_still_the_guard() -> None:
+    from safo.modes import hooks
+
+    assert hooks.corrupted_guard_words(["--board", "hooks", "merge", "7"]) is None
+    assert hooks.corrupted_guard_words(["--board", "hooks", "bogus", "7"]) == ["?", "7"]  # the guard still bites
+
+
+def test_the_command_list_has_no_gh_or_merge_allowance_words() -> None:
+    from safo.modes import hooks
+
+    assert not any(" " in c or c.startswith("gh") for c in hooks.TOP_LEVEL_COMMANDS)
+    assert tuple(sorted(hooks.TOP_LEVEL_COMMANDS)) == hooks.TOP_LEVEL_COMMANDS
