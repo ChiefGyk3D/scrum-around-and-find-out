@@ -51,12 +51,50 @@ def test_mismatch_and_override(mode: str) -> None:
     assert not paceroute.route_findings(prompt + "\nroute-override: justified reason", True, mode, True, "implementer")
 
 
-def test_unlisted_and_hostile_type() -> None:
-    assert not paceroute.route_findings("class: implementer-specified", True, "normal", False, "unknown-type")
-    hostile = "evil\n<markup>"
-    text = paceroute.route_findings("class: security", True, "normal", False, hostile)[0][1]
-    assert "unlisted" in text
+@pytest.mark.parametrize("mode", ["normal", "hard"])
+def test_unlisted_type_denied_and_override(mode: str) -> None:
+    hostile = "invented-agent"
+    prompt = "class: design-judgment"
+    text = paceroute.route_findings(prompt, True, mode, False, hostile)[0][1]
+    assert text.startswith("pace-route:")
+    assert "unlisted" in text and "not in the routing table" in text
+    assert ", ".join(sorted(paceroute.ALLOWED_CLASSES_BY_TYPE)) in text
     assert hostile not in text
+    assert not paceroute.route_findings(prompt + "\nroute-override: justified reason", True, mode, True, hostile)
+
+
+@pytest.mark.parametrize("hostile", ["implement\u0435r", "evil\n<markup>", "<agent>"])
+def test_hook_rejects_unsafe_type(monkeypatch: pytest.MonkeyPatch, hostile: str) -> None:
+    seen = []
+    original = paceroute.route_findings
+
+    def capture(
+        prompt: str, claude_dispatch: bool, mode: str, approved: bool = False, subagent_type: str | None = None
+    ) -> list[tuple[str, str]]:
+        seen.append(subagent_type)
+        return original(prompt, claude_dispatch, mode, approved, subagent_type)
+
+    monkeypatch.setattr(paceroute, "route_findings", capture)
+    verdict = hooks.check_dispatch(
+        routing_selftest.DOC,
+        {"prompt": "class: design-judgment", "model": "sonnet", "subagent_type": hostile},
+        False,
+        pace_mode_override="normal",
+    )
+    assert seen == ["unlisted"]
+    assert "pace-route" in verdict.rules
+    assert hostile not in " ".join(verdict.reasons)
+
+
+def test_fork_known_model_classes() -> None:
+    for cls, denied in [("security", True), ("design-judgment", False)]:
+        verdict = hooks.check_dispatch(
+            routing_selftest.DOC,
+            {"prompt": f"class: {cls}", "model": "sonnet", "subagent_type": "fork"},
+            False,
+            pace_mode_override="normal",
+        )
+        assert ("may not declare class security" in " ".join(verdict.reasons)) is denied
 
 
 def test_non_string_type_is_the_agent_default_general_purpose(monkeypatch: pytest.MonkeyPatch) -> None:

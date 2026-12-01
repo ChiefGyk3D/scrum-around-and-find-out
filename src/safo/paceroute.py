@@ -21,9 +21,8 @@ MISSING_TEXT = (
 )
 
 
-# Declared subagent types constrain plausible classes; unknown types use general-purpose.
+# Declared subagent types constrain plausible classes; unlisted types require an override.
 _NON_SECURITY = frozenset(pace._ROUTES)
-_ALL_CLASSES = _NON_SECURITY | CYBER_CLASSES
 _DESIGN = frozenset({"design-judgment", "text-local"})
 _IMPLEMENTATION = frozenset({"implementer-specified", "mechanical"})
 ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
@@ -44,8 +43,9 @@ ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
     "general-purpose": _NON_SECURITY,
     "statusline-setup": _NON_SECURITY,
-    # Forks are already restricted by the model rule.
-    "fork": _ALL_CLASSES,
+    # A fork inherits the lead's capabilities, so it is no more privileged than general-purpose.
+    # Its model is covered separately when missing or unknown.
+    "fork": _NON_SECURITY,
 }
 
 
@@ -88,10 +88,21 @@ def route_findings(
     """Check a Claude dispatch without including unvalidated prompt content in findings."""
     if not claude_dispatch:
         return []
+    override = approved and parse_override(prompt) is not None
+    if subagent_type is not None and subagent_type not in ALLOWED_CLASSES_BY_TYPE and not override:
+        return [
+            (
+                PACE_ROUTE,
+                "pace-route: subagent type unlisted is not in the routing table; known types: "
+                + ", ".join(sorted(ALLOWED_CLASSES_BY_TYPE))
+                + "; an approved override needs the owner's approval token plus a reason; "
+                + APPROVAL_NOTE
+                + ".",
+            )
+        ]
     cls = parse_class(prompt)
     if cls is None:
         return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
-    override = approved and parse_override(prompt) is not None
     allowed = ALLOWED_CLASSES_BY_TYPE.get(subagent_type or "", ALLOWED_CLASSES_BY_TYPE["general-purpose"])
     if subagent_type is not None and cls not in allowed and not override:  # no type given: no cross-check
         label = subagent_type if subagent_type in ALLOWED_CLASSES_BY_TYPE else "unlisted"

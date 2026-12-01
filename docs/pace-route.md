@@ -43,7 +43,7 @@ The CI smoke command and `safo doctor` run the same check; any failure makes the
 
 ## Class cross-check
 
-The guard checks the declared class against the normalized subagent type in every mode. A mismatch requires the owner's approval token and a valid override reason. Unlisted or missing types use the general-purpose allowance; unlisted type text is never echoed in the finding. The existing class and mode log fields record the routing outcome without a new type field.
+The guard checks the declared class against the normalized subagent type in every mode. A mismatch requires the owner's approval token and a valid override reason. Unlisted types are denied unless an approved override supplies the owner’s approval token and a reason; their text is never echoed in the finding. A missing or non-text type defaults to general-purpose. The hook strips whitespace and accepts only ASCII letters, digits, dash, underscore, colon and dot before lowercasing; other strings become `unlisted`. The existing class and mode log fields record the routing outcome without a new type field.
 
 | Subagent type | Allowed classes |
 | --- | --- |
@@ -54,6 +54,6 @@ The guard checks the declared class against the normalized subagent type in ever
 | analyst, assessor, planner, researcher, Explore, Plan, web-fetch, claude-code-guide | design-judgment, text-local |
 | cloud-engineer, devops-engineer | implementer-specified, design-judgment, mechanical |
 | general-purpose, statusline-setup | all non-security classes |
-| fork | all classes; the model rule separately restricts forks |
+| fork | the same non-security classes as general-purpose; forks inherit the lead’s capabilities |
 
-A dishonest class that fits the type cannot be detected mechanically. The routing log provides the audit trail.
+The class cross-check applies to forks with explicit known models too; the separate model rule covers forks whose model is missing or unknown. A dishonest class that fits the type cannot be detected mechanically. The routing log provides the audit trail.

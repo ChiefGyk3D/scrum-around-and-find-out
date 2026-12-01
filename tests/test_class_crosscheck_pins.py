@@ -20,6 +20,6 @@ def test_allowed_classes() -> None:
         ),
         **dict.fromkeys(("cloud-engineer", "devops-engineer"), implementation | {"design-judgment"}),
         **dict.fromkeys(("general-purpose", "statusline-setup"), non_security),
-        "fork": non_security | CYBER_CLASSES,
+        "fork": non_security,
     }
     assert expected == paceroute.ALLOWED_CLASSES_BY_TYPE
