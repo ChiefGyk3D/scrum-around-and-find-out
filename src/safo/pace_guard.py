@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -32,7 +33,11 @@ def task_class(prompt: str) -> str | None:
 
 def append_decision(mode: str, task: str | None, warned: bool) -> None:
     base = os.environ.get("XDG_STATE_HOME", "")
-    state = Path(base) if base and Path(base).is_absolute() else Path(os.environ.get("HOME", str(Path.home()))) / ".local" / "state"
+    state = (
+        Path(base)
+        if base and Path(base).is_absolute()
+        else Path(os.environ.get("HOME", str(Path.home()))) / ".local" / "state"
+    )
     directory = state / "safo"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / "pace-guard.jsonl"
@@ -51,7 +56,7 @@ def append_decision(mode: str, task: str | None, warned: bool) -> None:
 
 
 def main() -> int:
-    try:
+    with contextlib.suppress(Exception):
         event = json.load(sys.stdin)
         if not isinstance(event, dict) or event.get("tool_name") != "Agent":
             return 0
@@ -70,8 +75,6 @@ def main() -> int:
             result = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": warning}}
             print(warning, file=sys.stderr)
             print(json.dumps(result))
-    except Exception:
-        pass
     return 0
 
 
