@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
 """Routing health reports failures and preserves the session and doctor contracts."""
 
 import argparse
 import io
+import json
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,6 +13,8 @@ import pytest
 from safo import hooks, pace, prereqs, routing_health
 from safo.context import LocalContext
 from safo.modes import doctor
+
+pytestmark = pytest.mark.real_pace
 
 
 def test_status_formats() -> None:
@@ -76,6 +81,20 @@ def test_doctor_routing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     )
     monkeypatch.setattr(prereqs, "TOOLS", ())
     monkeypatch.setattr(prereqs, "check_extras", lambda home: [])
+    # A fresh normal-pace cache of its own, outside the private HOME (the HOME must stay empty, see test_hermetic_home).
+    cache = tmp_path / "cache"
+    (cache / "safo").mkdir(parents=True, mode=0o700)
+    now = time.time()
+    entry = cache / "safo" / "claude-usage.json"
+    entry.write_text(
+        json.dumps(
+            {"windows": [{"label": "weekly", "used_percent": 10, "resets_at": now + 6 * 86400, "captured_at": now}]}
+        )
+    )
+    entry.chmod(0o600)
+    cache.chmod(0o700)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     output = io.StringIO()
     ctx = Mock(spec=LocalContext, env={}, say=lambda line: print(line, file=output))
     assert doctor.run(ctx, argparse.Namespace()) == 0

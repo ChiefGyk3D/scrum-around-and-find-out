@@ -1,27 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests never read the real pace: a private normal-pace cache sits in the private HOME, XDG variables untouched."""
+"""Pace isolation leaves HOME and XDG untouched and can be disabled."""
 
 import os
-import subprocess
-import sys
-import time
 from pathlib import Path
 
-from safo import pace
+import pytest
+
+from safo import hooks, pace
 
 
-def test_pace_cache_is_private_and_in_the_private_home(_private_home: Path) -> None:
-    cache = pace.default_cache_path()
-    assert cache == _private_home / ".cache" / "safo" / "claude-usage.json"
-    assert "XDG_CACHE_HOME" not in os.environ and "XDG_STATE_HOME" not in os.environ
-    data, reason = pace.read_json_reason(cache)
-    assert reason is None
-    assert pace.decide(data, time.time())[0].mode == "normal"
-
-
-def test_a_subprocess_sees_the_same_private_home(_private_home: Path) -> None:
-    output = subprocess.check_output(
-        [sys.executable, "-c", "import os; print(os.environ['HOME'])"],
-        text=True,
+def test_isolated_pace_leaves_home_empty(_private_home: Path) -> None:
+    assert not any(_private_home.iterdir())
+    assert not any(
+        name in os.environ for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
     )
-    assert output.strip() == str(_private_home)
+    assert hooks._pace_mode() == "normal"
+    assert pace.current_decision() == pace.Decision("normal", "ok")
+
+
+@pytest.mark.real_pace
+def test_real_pace_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pace, "current_decision", lambda **kwargs: pace.Decision("lean", "ok"))
+    assert hooks._pace_mode() == "lean"

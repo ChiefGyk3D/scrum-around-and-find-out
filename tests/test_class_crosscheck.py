@@ -69,10 +69,15 @@ def test_hook_rejects_unsafe_type(monkeypatch: pytest.MonkeyPatch, hostile: str)
     original = paceroute.route_findings
 
     def capture(
-        prompt: str, claude_dispatch: bool, mode: str, approved: bool = False, subagent_type: str | None = None
+        prompt: str,
+        claude_dispatch: bool,
+        mode: str,
+        approved: bool = False,
+        subagent_type: str | None = None,
+        extra_types: frozenset[str] = frozenset(),
     ) -> list[tuple[str, str]]:
         seen.append(subagent_type)
-        return original(prompt, claude_dispatch, mode, approved, subagent_type)
+        return original(prompt, claude_dispatch, mode, approved, subagent_type, extra_types)
 
     monkeypatch.setattr(paceroute, "route_findings", capture)
     verdict = hooks.check_dispatch(
@@ -103,10 +108,15 @@ def test_non_string_type_is_the_agent_default_general_purpose(monkeypatch: pytes
     original = paceroute.route_findings
 
     def capture(
-        prompt: str, claude_dispatch: bool, mode: str, approved: bool = False, subagent_type: str | None = None
+        prompt: str,
+        claude_dispatch: bool,
+        mode: str,
+        approved: bool = False,
+        subagent_type: str | None = None,
+        extra_types: frozenset[str] = frozenset(),
     ) -> list[tuple[str, str]]:
         seen.append(subagent_type)
-        return original(prompt, claude_dispatch, mode, approved, subagent_type)
+        return original(prompt, claude_dispatch, mode, approved, subagent_type, extra_types)
 
     monkeypatch.setattr(paceroute, "route_findings", capture)
     hooks.check_dispatch(

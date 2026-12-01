@@ -630,7 +630,8 @@ def check_dispatch(
             subagent_type = "unlisted"
         else:
             subagent_type = subagent_type.lower()
-        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type):
+        operator_types = frozenset(kind.lower() for kind in hooks.research.search_types)
+        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type, operator_types):
             rules.append(rule)
             reasons.append(why)
         pace_class = paceroute.parse_class(prompt)

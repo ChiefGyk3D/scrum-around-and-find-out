@@ -63,11 +63,12 @@ Checked 2026-11-29 against `main` at 047cee0.
 | `spend-post` (#538: the weekly spend summary posted to a private issue only; see [`docs/spend-report.md`](docs/spend-report.md)) | Built for #538 (#572), tested against a fake `gh`; merged on `main` and unreleased (after v0.2.0) |
 | `safo-pace` (the weekly pace routing mode, `normal` to `lockdown` or `unknown`, from the local Claude usage cache; one line, always exit 0, no network; see [`docs/pace.md`](docs/pace.md)) | Built and merged on `main`; unreleased (after v0.2.0) |
 | `safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md)) | Built for #431 (#438); merged on `main` and unreleased (after v0.2.0) |
-| `merge` (the lead's head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md)) | Built for #762 and #767 (stage marker); in review, not yet merged on `main` |
+| `merge` (the lead's head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md)) | Built for #762 and #767 (stage marker); merged on `main` (PR 769) and unreleased (after v0.2.0) |
 | `safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md)) | Built, merged on `main` and released in v0.2.0 |
 | `safo-eval-canary` (compare the local models' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md)) | Built for #540 (#563); merged on `main` and unreleased (after v0.2.0) |
 | [Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default) | First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups |
-| `routing-selftest` (offline routing guard check in CI and doctor) | Built |
+| `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
+| `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
 
 <!-- status:end -->
 
@@ -214,6 +215,7 @@ replaced are gone.
 - [Digest](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Digest)
 - [Impacted tests](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Impacted-tests)
 - [Pace](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace): `safo-pace`, the weekly pace routing mode
+- [Pace routing guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace-route): dispatch routing and guard checks based on weekly pace
 - [Remerge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Remerge): `safo-remerge`, merge `origin/main` into a branch and keep both sides of list conflicts
 - [Port ledger](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Port-ledger)
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)

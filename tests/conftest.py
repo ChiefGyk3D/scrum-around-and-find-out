@@ -8,10 +8,8 @@ purpose: the fake GraphQL server in tests/fakegh answers on 127.0.0.1.
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import socket
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -153,24 +151,14 @@ def _private_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture(autouse=True)
-def _isolated_pace(_private_home: Path, request: pytest.FixtureRequest) -> None:
-    """Give subprocesses a fresh, private normal-pace cache unless a test opts out."""
+def _isolated_pace(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep in-process routing at normal pace unless a test opts out."""
     if request.node.get_closest_marker("real_pace"):
         return
-    # The cache lives at the default place under the private HOME (HOME/.cache/safo). The XDG variables stay unset:
-    # they also decide where the guard keeps its own probe state and log (see _private_home), and moving them would
-    # hide the state the real-process guard tests write.
-    cache = _private_home / ".cache"
-    cache.mkdir(mode=0o700)
-    (cache / "safo").mkdir(mode=0o700)
-    now = time.time()
-    path = cache / "safo" / "claude-usage.json"
-    path.write_text(
-        json.dumps(
-            {"windows": [{"label": "weekly", "used_percent": 10, "resets_at": now + 6 * 86400, "captured_at": now}]}
-        )
-    )
-    path.chmod(0o600)
+    from safo import hooks, pace
+
+    monkeypatch.setattr(hooks, "_pace_mode", lambda: "normal")
+    monkeypatch.setattr(pace, "current_decision", lambda **kwargs: pace.Decision("normal", "ok"))
 
 
 @pytest.fixture(autouse=True)

@@ -60,6 +60,7 @@ def test_failure_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "pace-route: the routing check failed, so the brief is blocked" in verdict.reasons
 
 
+@pytest.mark.real_pace
 def test_pace_mode_exception(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(pace, "default_cache_path", lambda: tmp_path / "missing")
     monkeypatch.setattr(pace, "read_json_reason", lambda path: (_ for _ in ()).throw(OSError()))

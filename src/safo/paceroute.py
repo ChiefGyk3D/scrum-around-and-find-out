@@ -43,6 +43,14 @@ ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
     "general-purpose": _NON_SECURITY,
     "statusline-setup": _NON_SECURITY,
+    # Real agent types of this harness that the table must know, or the unlisted-type rule would flag them.
+    "claude": _NON_SECURITY,
+    "codex:codex-rescue": _IMPLEMENTATION | frozenset({"second-review", "text-local"}),
+    "ollama:ollama-rescue": _IMPLEMENTATION | frozenset({"second-review", "text-local"}),
+    "impeccable:impeccable-asset-producer": _IMPLEMENTATION | frozenset({"design-judgment", "public-copy"}),
+    "impeccable:impeccable-documenter": _IMPLEMENTATION | frozenset({"design-judgment", "public-copy"}),
+    "impeccable:impeccable-finish-reviewer": frozenset({"second-review", "design-judgment"}),
+    "impeccable:impeccable-manual-edit-applier": _IMPLEMENTATION,
     # A fork inherits the lead's capabilities, so it is no more privileged than general-purpose.
     # Its model is covered separately when missing or unknown.
     "fork": _NON_SECURITY,
@@ -83,13 +91,22 @@ override_reason = parse_override
 
 
 def route_findings(
-    prompt: str, claude_dispatch: bool, mode: str, approved: bool = False, subagent_type: str | None = None
+    prompt: str,
+    claude_dispatch: bool,
+    mode: str,
+    approved: bool = False,
+    subagent_type: str | None = None,
+    extra_types: frozenset[str] = frozenset(),
 ) -> list[tuple[str, str]]:
-    """Check a Claude dispatch without including unvalidated prompt content in findings."""
+    """Check a Claude dispatch without including unvalidated prompt content in findings.
+
+    `extra_types` are subagent types the operator named in agents.yaml (the research search types): known, and held to
+    the general-purpose class set."""
     if not claude_dispatch:
         return []
     override = approved and parse_override(prompt) is not None
-    if subagent_type is not None and subagent_type not in ALLOWED_CLASSES_BY_TYPE and not override:
+    known = subagent_type is None or subagent_type in ALLOWED_CLASSES_BY_TYPE or subagent_type in extra_types
+    if not known and not override:
         return [
             (
                 PACE_ROUTE,

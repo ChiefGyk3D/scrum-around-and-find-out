@@ -24,7 +24,6 @@ The CLI prints one line and always exits 0, so a broken reader can never block a
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -312,6 +311,8 @@ def current_decision(*, read_only: bool = False) -> Decision | None:
 
 
 def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
+    import argparse
+
     parser = argparse.ArgumentParser(prog="safo-pace", description="Print the weekly pace routing mode on one line.")
     parser.add_argument("--json", action="store_true", help="print the decision as one JSON object")
     parser.add_argument(

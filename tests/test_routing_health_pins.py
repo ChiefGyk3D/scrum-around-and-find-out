@@ -1,8 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 """Already-passing session and guard behavior pinned alongside routing health."""
 
 import pytest
 
 from safo import hooks, pace, routing_health
+
+pytestmark = pytest.mark.real_pace
 
 
 def test_session_retains_local_and_runner_prefix(monkeypatch: pytest.MonkeyPatch) -> None:

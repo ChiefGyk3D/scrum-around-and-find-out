@@ -80,13 +80,14 @@ rows:
 - piece: '`safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md))'
   state: 'Built for #431 (#438); merged on `main` and unreleased (after v0.2.0)'
 - piece: '`merge` (the lead''s head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md))'
-  state: 'Built for #762 and #767 (stage marker); in review, not yet merged on `main`'
+  state: 'Built for #762 and #767 (stage marker); merged on `main` (PR 769) and unreleased (after v0.2.0)'
 - piece: '`safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md))'
   state: Built, merged on `main` and released in v0.2.0
 - piece: '`safo-eval-canary` (compare the local models'' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md))'
   state: 'Built for #540 (#563); merged on `main` and unreleased (after v0.2.0)'
 - piece: '[Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default)'
   state: 'First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups'
-
-- piece: '`routing-selftest` (offline routing guard check in CI and doctor)'
-  state: Built
+- piece: '`pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md))'
+  state: 'Built for #774; in review, not yet merged on `main`'
+- piece: '`routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md))'
+  state: 'Built for #774; in review, not yet merged on `main`'
