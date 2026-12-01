@@ -8,6 +8,7 @@ generated from it by `scripts/gen_routing.py`, and `safo route` reads it with th
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
 from safo.profile import Budget, Profile, check_profiles, parse_profile, template_path_problem
 from safo.schema import Reader, _safe_load
-from safo.trust import read_trusted_regular_file
+from safo.trust import TooLargeError, read_trusted_regular_file
 
 KINDS = ("claude", "codex", "copilot", "chatgpt", "ollama", "rag", "gemini", "human")
 ROLES = ("general", "embedding", "guard")
@@ -33,6 +34,9 @@ METERS = ("five_hour", "weekly", "monthly_percent")
 # can neither be widened nor outlive the migration. Changing them takes a pull request to this file (spec 1.7).
 MIGRATION_COHORT = ("claude-lead", "claude-sonnet", "claude-opus")
 MIGRATION_UNTIL = dt.date(2026, 12, 31)
+STAGES = ("development", "production")  # the per-repo stage marker (#762, #767); an unlisted repo is production
+DEFAULT_GATE = "CI green"  # the check run the lead merge requires, unless a repo names another
+REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 PROMOTION_BOUNDS = {"min_outcomes": (3, 1000), "min_distinct_dates": (1, 30), "window_days": (30, 730)}
 
 
@@ -208,6 +212,17 @@ class Research:
 
 
 @dataclass(frozen=True)
+class RepoSetting:
+    """What agents.yaml says about one repository. `listed` is False for the fail-closed default of an unlisted repo."""
+
+    repo: str
+    stage: str = "production"
+    gate: str = DEFAULT_GATE
+    listed: bool = False
+    gate_app_id: int | None = None  # when set, the gate check run must come from this GitHub App
+
+
+@dataclass(frozen=True)
 class Hooks:
     """What the Claude Code hooks (`safo hooks`) enforce. All of it is configuration; nothing here is a secret."""
 
@@ -253,6 +268,13 @@ class AgentsFile:
     profile_migration: tuple[str, ...] = ()  # the cohort members still allowed to have no profile
     evidence_sources: EvidenceSources = field(default_factory=EvidenceSources)
     guard_capture: guardcapture.Config = field(default_factory=guardcapture.Config)
+    repos: tuple[RepoSetting, ...] = ()  # the per-repo stage marker; a repo not listed is production
+
+    def repo_setting(self, repo: str) -> RepoSetting:
+        """The setting of `owner/name` (no case); a repo that is not listed is production with the default gate."""
+        wanted = repo.lower()
+        found = next((s for s in self.repos if s.repo.lower() == wanted), None)
+        return found if found is not None else RepoSetting(repo)
 
     def agent(self, agent_id: str) -> Agent:
         found = next((a for a in self.agents if a.id == agent_id), None)
@@ -542,6 +564,33 @@ def _evidence_sources(r: Reader, value: object) -> EvidenceSources:
     return EvidenceSources(**out)
 
 
+def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
+    """`repos:` maps owner/name to {stage, gate}. A stage is required and must be one of STAGES; nothing is guessed."""
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise r.fail("repos", f"expected a mapping of owner/name, got {type(value).__name__}")
+    out: list[RepoSetting] = []
+    seen: set[str] = set()
+    for name, raw in value.items():
+        if not isinstance(name, str) or not REPO_SLUG.fullmatch(name):
+            raise r.fail("repos", "every key must be owner/name")
+        path = f"repos.{name}"
+        if name.lower() in seen:
+            raise r.fail(path, "the repository is listed twice (names match without regard to case)")
+        seen.add(name.lower())
+        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id"}, {"stage"})
+        stage = r.choice(m["stage"], f"{path}.stage", STAGES)
+        gate = r.string(m.get("gate", DEFAULT_GATE), f"{path}.gate")
+        if gate != gate.strip() or len(gate) > 100 or not gate.isprintable():
+            raise r.fail(f"{path}.gate", "expected one printable line of at most 100 characters, no edge spaces")
+        app_id = None
+        if "gate_app_id" in m:
+            app_id = r.integer(m["gate_app_id"], f"{path}.gate_app_id", minimum=1)
+        out.append(RepoSetting(name, stage, gate, True, app_id))
+    return tuple(out)
+
+
 def _guard_capture(r: Reader, value: object) -> guardcapture.Config:
     default = guardcapture.Config()
     m = r.mapping(
@@ -598,6 +647,7 @@ def parse_agents(
             "promotion",
             "evidence_sources",
             "guard_capture",
+            "repos",
         },
         {"version", "agents", "shapes"},
     )
@@ -739,6 +789,7 @@ def parse_agents(
         migrating,
         _evidence_sources(r, top.get("evidence_sources")),
         _guard_capture(r, top.get("guard_capture")),
+        _repos(r, top.get("repos")),
     )
 
 
@@ -787,8 +838,9 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     base_data = _read_yaml(base, trusted=trusted)
     data = base_data
     source = str(base)
-    if local is not None and Path(local).exists():
-        over = _read_yaml(Path(local), trusted=trusted)
+    # a trusted overlay that is there in any form (a dangling link too) is read, and refused if it fails the checks
+    if local is not None and (os.path.lexists(local) if trusted else Path(local).exists()):
+        over = _read_yaml(Path(local), trusted=trusted, local=True)
         if isinstance(over, dict) and ("promotion" in over or _carries_profile(over)):
             raise ConfigError(f"{Path(local).name}: {LOCAL_FORBIDDEN}")
         data = merge(base_data, over)
@@ -796,16 +848,27 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     return parse_agents(data, source, base_dir=base.parent), base_data
 
 
-def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
+def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False) -> Any:
     try:
         from safo.guardlog import bounded_read
 
-        try:
-            raw = bounded_read(p)
-        except ValueError:
-            raise ConfigError("agents file exceeds maximum size or is not regular") from None
-        if len(raw) > 1_048_576:
-            raise ConfigError("agents file exceeds maximum size")
+        if trusted:
+            # one checked open (no link, regular file, ours, not group- or world-writable, size cap); the bytes parsed
+            # are the bytes of that descriptor, and nothing looks at the path again
+            try:
+                raw = read_trusted_regular_file(p, 1_048_576)
+            except TooLargeError:
+                raise ConfigError("agents file exceeds maximum size") from None
+            except ConfigError as exc:
+                label = "agents local file" if local else "agents file"
+                raise ConfigError(f"{label}: {exc}") from exc
+        else:
+            try:
+                raw = bounded_read(p)
+            except ValueError:
+                raise ConfigError("agents file exceeds maximum size or is not regular") from None
+            if len(raw) > 1_048_576:
+                raise ConfigError("agents file exceeds maximum size")
         text = raw.decode("utf-8")
         # Inspect events before construction so alias and merge refusals have distinct diagnostics.
         for event in yaml.parse(text):
@@ -814,9 +877,6 @@ def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
             if isinstance(event, yaml.events.ScalarEvent) and event.value == "<<":
                 raise ConfigError("agents file: merge keys (<<) are not allowed")
         data = _safe_load(text, "agents file")
-        # a private file is judged on the descriptor that is read, and must be the bytes just parsed
-        if trusted and read_trusted_regular_file(p, 1_048_576) != raw:
-            raise ConfigError("agents file changed while it was being read")
         return data
     except yaml.YAMLError:
         raise ConfigError("agents file: not valid YAML") from None

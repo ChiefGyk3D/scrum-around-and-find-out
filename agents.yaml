@@ -449,6 +449,15 @@ hooks:
     # lead_phrases: [not found, no statement found, ask * in writing, ...]   # plain text, no case; * is a few words
     # search_tools: [WebSearch, WebFetch, "mcp__cloudflare-docs__*"]         # a trailing * is a prefix match
 
+# Stage marker per repository (#762, #767, docs/merge.md). `stage: development` lets the lead merge that repo with
+# `safo merge`; production, or a repo that is not listed here, refuses and the owner merges. `gate` names the check run
+# that must have succeeded on the pinned head (default `CI green`). Nothing is listed in the shipped file: a person
+# lists their own repos in their private agents.yaml or agents.local.yaml.
+# repos:
+#   owner/name:
+#     stage: development
+#     gate: CI green
+
 rules_of_thumb:
   - "Routing order 1: text-in/text-out work (summaries, triage, classification, first drafts, log and CI digests) goes to the local LLM first, and a Claude model checks anything that will be applied."
   - "Routing order 2: mechanical code from a complete spec goes to Haiku. Copilot reviews pull requests and nothing else."

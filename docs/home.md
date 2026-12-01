@@ -16,6 +16,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Digest](digest.md): `safo-digest`, run an allow-listed command, save the full output privately and print a small capped digest.
 - [Impacted tests](impacted-tests.md): `scripts/impacted-tests.py`, which changed files map to which tests for a targeted run, and when it says run the full suite. CI stays the judge.
 - [safo-ship](ship.md): the tested merge watcher: pins the head, waits for `CI green` and every required check, checks review threads, merges that commit; `--queue` takes several PRs one at a time with head-lag retry, update-branch and named stops (exit codes 8 and 9).
+- [safo merge](merge.md): the lead's head-pinned merge for development repos: a per-repo `stage` in agents.yaml (unlisted is production and refuses), then the pin, the named gate on that commit, review threads and mergeability, squash with `--match-head-commit`, read back; `--wait` is bounded.
 - [safo-threads](threads.md): list the open review threads of a pull request and reply to and resolve them from a strict dispositions file.
 - [safo-protect-threads](protect-threads.md): turns on required conversation resolution on a default branch with one GraphQL field, dry run first, read back after.
 - [No hidden work](no-hidden-work.md): the hard rule: an issue and a board card before any work starts, and how it is enforced.
