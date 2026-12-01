@@ -130,6 +130,7 @@ RULE_IDS = (
     "lead-waits",
     "research-route",
     "research-ladder",
+    "pace-route",
     "research-lead",
     "gemini-paid",
     "gemini-material",

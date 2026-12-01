@@ -56,7 +56,7 @@ def route_findings(prompt: str, claude_dispatch: bool, mode: str) -> list[tuple[
         return []
     cls = parse_class(prompt)
     if cls is None:
-        return [(PACE_ROUTE, MISSING_TEXT)] if mode in pace.MODES and mode != "normal" else []
+        return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
     letter = pace.route(cls, mode)
     if letter == "C" or parse_override(prompt) is not None:
         return []

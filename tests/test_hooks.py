@@ -50,6 +50,11 @@ from safo.ollama import Probe
 from safo.ollama import probe as ollama_probe
 
 
+@pytest.fixture(autouse=True)
+def _normal_pace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(safo_hooks, "_pace_mode", lambda: "normal")
+
+
 @pytest.fixture
 def agents(tmp_path: Path) -> Path:
     return agents_file(tmp_path / "agents.yaml")

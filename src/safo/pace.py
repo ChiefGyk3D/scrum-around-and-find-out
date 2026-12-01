@@ -281,6 +281,23 @@ def _json_safe_text(error: BaseException) -> str:
     return re.sub(r":(?=:)", ": ", str(error))
 
 
+def read_decision(
+    cache: Path | None = None, state: Path | None = None, *, no_state: bool = False, now: float | None = None
+) -> Decision:
+    """Read the usage cache and persist the same hysteresis state used by the CLI."""
+    data, why = read_json_reason(cache or default_cache_path())
+    state_path = None if no_state else (state or default_state_path())
+    saved = read_json(state_path) if state_path else None
+    decision, new_state = decide(
+        data, time.time() if now is None else now, saved if isinstance(saved, Mapping) else None
+    )
+    if why is not None:
+        decision = _unknown(why)
+    if state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
+        save_state(state_path, new_state)
+    return decision
+
+
 def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     parser = argparse.ArgumentParser(prog="safo-pace", description="Print the weekly pace routing mode on one line.")
     parser.add_argument("--json", action="store_true", help="print the decision as one JSON object")
@@ -293,15 +310,7 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         json_output = args.json
-        t = time.time() if now is None else now
-        data, why = read_json_reason(args.cache or default_cache_path())
-        state_path = None if args.no_state else (args.state or default_state_path())
-        saved = read_json(state_path) if state_path else None
-        decision, new_state = decide(data, t, saved if isinstance(saved, Mapping) else None)
-        if why is not None:
-            decision = _unknown(why)  # say why the file was not read, not "no-weekly-row"
-        if state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
-            save_state(state_path, new_state)
+        decision = read_decision(args.cache, args.state, no_state=args.no_state, now=now)
         output.write(sys.stdout, json.dumps(decision.__dict__) if args.json else format_line(decision))
     except SystemExit:
         raise

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import tracking
+from safo import pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.errors import ConfigError
@@ -89,6 +89,7 @@ RULES = (
     RESEARCH_LADDER,
     GEMINI_PAID,
     GEMINI_MATERIAL,
+    paceroute.PACE_ROUTE,
 )
 # These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
 # is blocked and not noted (#200, #195).
@@ -494,6 +495,10 @@ class Verdict:
     model: str
     local_step: bool
     na: bool
+    pace_class: str | None = None
+    pace_mode: str | None = None
+    pace_route: str | None = None
+    pace_override: str | None = None
 
 
 FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
@@ -511,6 +516,18 @@ def known_agents(doc: AgentsFile, model: str) -> list[Agent]:
     family = FULL_MODEL_ID.fullmatch(lowered)
     wanted = {lowered, family.group(1)} if family else {lowered}
     return [a for a in doc.agents if a.model and (a.model.lower() in wanted or a.id.lower() in wanted)]
+
+
+def _pace_mode() -> str:
+    try:
+        return pace.read_decision().mode
+    except Exception:
+        return "unknown"
+
+
+def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:
+    agents = known_agents(doc, model) if model else []
+    return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
 def needs_approval(doc: AgentsFile, model: str) -> bool:
@@ -582,6 +599,24 @@ def check_dispatch(
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
         rules.append(rule)
         reasons.append(why)
+    pace_class = None
+    pace_mode = None
+    pace_route = None
+    pace_override = None
+    try:
+        pace_mode = _pace_mode()
+        claude = _claude_dispatch(doc, raw, tool_input)
+        for rule, why in paceroute.route_findings(prompt, claude, pace_mode):
+            rules.append(rule)
+            reasons.append(why)
+        pace_class = paceroute.parse_class(prompt)
+        if pace_class is not None:
+            pace_route = pace.route(pace_class, pace_mode)
+            if claude and pace_route != "C":
+                pace_override = paceroute.parse_override(prompt)
+    except Exception:
+        rules.append(paceroute.PACE_ROUTE)
+        reasons.append("pace-route: the routing check failed, so the brief is blocked")
     try:
         gemini_findings = findings(prompt, approval_check, terms, deadline)
     except Exception:  # a check that cannot finish blocks: it never allows
@@ -592,7 +627,9 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
-    return Verdict(tuple(rules), tuple(reasons), model, local_step, na)
+    return Verdict(
+        tuple(rules), tuple(reasons), model, local_step, na, pace_class, pace_mode, pace_route, pace_override
+    )
 
 
 def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[tuple[str, str]]:
