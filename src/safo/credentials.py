@@ -123,7 +123,9 @@ def find_executable(
     return None
 
 
-def from_gh(env: Mapping[str, str], user: str = "", repo: Path | str | None = None) -> Credentials | None:
+def from_gh(
+    env: Mapping[str, str], user: str = "", repo: Path | str | None = None, *, executable: str | None = None
+) -> Credentials | None:
     """The caller's stored github.com login from `gh auth token` (the active account, or `--user`). None when gh is
     absent or not logged in, and always None under GitHub Actions, where the credential is the App or token input.
 
@@ -135,7 +137,7 @@ def from_gh(env: Mapping[str, str], user: str = "", repo: Path | str | None = No
         raise ConfigError("gh-user is not a GitHub login")
     if env.get("GITHUB_ACTIONS") == "true":
         return None
-    gh = find_gh(env, repo)  # an empty PATH finds nothing: tests and the Action never reach a real gh
+    gh = executable if executable is not None else find_gh(env, repo)
     if gh is None:
         return None
     child = {k: v for k, v in env.items() if k not in AMBIENT_GH_VARIABLES}
