@@ -557,9 +557,10 @@ def check_dispatch(
     if unknown and not token:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
-            "unknown-model: a fork has no model of its own and runs on the lead's, which the guard cannot see "
-            "(the same refusal applies to a placeholder or an unrecognised model name); set model to sonnet or haiku "
-            "in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not proof of approval: "
+            "unknown-model: the model is not a known agent. A model-less fork runs on the lead's model, which the "
+            "guard cannot see; a placeholder or an unrecognised model name is refused the same way. Set model to "
+            "sonnet or haiku in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not "
+            "proof of approval: "
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
     if any(a.approval_required for a in agents) and not token:

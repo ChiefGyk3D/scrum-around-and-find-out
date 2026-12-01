@@ -37,12 +37,23 @@ def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_privat
     code, out, _ = guard(_private_home, agents, dispatch(model=None, subagent_type="fork"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     text = reason(out)
-    assert "a fork has no model of its own" in text
-    assert "runs on the lead's" in text
-    assert "set model to sonnet or haiku in the Agent call" in text
+    assert "the model is not a known agent" in text
+    assert "A model-less fork runs on the lead's model, which the guard cannot see" in text
+    assert "a placeholder or an unrecognised model name is refused the same way" in text
+    assert "Set model to sonnet or haiku in the Agent call" in text
     assert "not proof of approval" in text
-    assert "is not a known agent" not in text
     assert read_log(_private_home)[0]["rules"] == ["unknown-model"]
+
+
+def test_an_unrecognised_explicit_model_gets_the_same_reason(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home)
+    set_mode(_private_home, "block")
+    _, fork_out, _ = guard(_private_home, agents, dispatch(model=None, subagent_type="fork"))
+    code, out, _ = guard(_private_home, agents, dispatch(model="gpt-5"))
+    assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert reason(out) == reason(fork_out)
+    assert "gpt-5" not in reason(out)
+    assert read_log(_private_home)[-1]["rules"] == ["unknown-model"]
 
 
 # 2. Brace-expansion construction of command words is a separate pre-existing hole tracked elsewhere.
