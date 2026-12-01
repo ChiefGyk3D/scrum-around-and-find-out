@@ -369,13 +369,6 @@ def _core(token: str) -> str:
     return token.strip("()${};|&,:'\"`?!.").lower()
 
 
-def _is_project_name(values: list[str], segments: list[int], i: int) -> bool:
-    """True for a safo token that is the value of `--project` in the same command segment: a name, not the tool.
-
-    `--project=safo` is one token that is not a safo word, so it never anchors and needs no case here."""
-    return i > 0 and values[i - 1] == "--project" and segments[i - 1] == segments[i]
-
-
 def _is_safo(token: str) -> bool:
     base = _core(token).rsplit("/", 1)[-1]
     return base == "safo" or base.startswith("safo.")
@@ -576,11 +569,7 @@ def _scan_line(
             values.append(word)
             segments.append(segment)
     risky = any(_core(v) in RISKY_ACTIONS for v in values)
-    anchored = {
-        segments[i]
-        for i, v in enumerate(values)
-        if (_is_safo(v) and not _is_project_name(values, segments, i)) or _core(v) == "gemini"
-    }
+    anchored = {segments[i] for i, v in enumerate(values) if _is_safo(v) or _core(v) == "gemini"}
     wild_near = any(
         any(c in v for c in SHELL_WILD) and not MARKDOWN_WORD.match(v) and segments[i] in anchored
         for i, v in enumerate(values)

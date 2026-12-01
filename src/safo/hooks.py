@@ -597,8 +597,22 @@ def check_dispatch(
 
 def _phrase_in(phrase: str, lowered: str) -> bool:
     """True when `phrase` (or its plural) is in `lowered`, on word boundaries (`look upstream` is not `look up`)."""
-    stem, plural = (phrase[:-1], "(?:y|ies)") if phrase.endswith("y") else (phrase, "(?:e?s)?")
-    return re.search(r"(?<!\w)" + re.escape(stem) + plural + r"(?!\w)", lowered) is not None
+    phrase = phrase.strip()
+    if not phrase:
+        return False
+
+    def plural(word: str) -> str:
+        if word.endswith("y"):
+            return word[:-1] + "ies"
+        return word + ("es" if word.endswith(("ch", "sh")) else "s")
+
+    words = phrase.rsplit(maxsplit=1)
+    last_plural = plural(words[-1])
+    if len(words) == 2:
+        last_plural = words[0] + " " + last_plural
+    alternatives = {phrase, plural(phrase), last_plural}
+    pattern = "|".join(re.escape(item) for item in alternatives)
+    return re.search(r"(?<!\w)(?:" + pattern + r")(?!\w)", lowered) is not None
 
 
 def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[tuple[str, str]]:

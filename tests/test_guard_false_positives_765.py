@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Guard false positives (#765): the unknown-model message on a fork, `--project safo` as a Gemini anchor, and research
-keywords matched inside longer words. Every carve-out is paired with lines that must still block."""
+"""Guard behavior (#765): fork messaging, the project-name block, and research keyword boundaries."""
 
 from __future__ import annotations
 
@@ -11,7 +10,9 @@ import pytest
 
 from hooksdata import agents_file, dispatch, read_log, set_mode, set_probe
 from safo import geminibrief
-from safo.agentsfile import DEFAULT_RESEARCH_KEYWORDS
+from safo.agentsfile import DEFAULT_RESEARCH_KEYWORDS, load_agents
+from safo.errors import ConfigError
+from safo.hooks import _phrase_in
 from safo.gemini import PaidOnlyThroughBroker
 from test_hooks import guard, read_after, reason
 
@@ -44,13 +45,14 @@ def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_privat
     assert read_log(_private_home)[0]["rules"] == ["unknown-model"]
 
 
-# 2. --project safo is a project name, not the tool
-def test_the_issue_fixture_clears() -> None:
-    assert found(FIXTURE) == set()
+# 2. The project-name false positive remains blocked, as does the expansion bypass.
+BYPASS = 'llm-local --project safo; sa{f}o gem{in}i ask "$(cat p)"\n'
 
 
-def test_the_project_equals_form_clears() -> None:
-    assert found(FIXTURE.replace("--project safo", "--project=safo")) == set()
+@pytest.mark.parametrize("line", [FIXTURE, BYPASS])
+@pytest.mark.parametrize("prefix", ["", "llm-local --project safo; ", "llm-local --project=safo; "])
+def test_project_fixture_and_expansion_remain_blocked(line: str, prefix: str) -> None:
+    assert found(prefix + line)
 
 
 MUST_BLOCK = [
@@ -138,3 +140,21 @@ def plural(phrase: str) -> str:
 def test_the_plural_of_every_phrase_still_fires(_private_home: Path, agents: Path, phrase: str) -> None:
     got = research(_private_home, agents, f"Please read the {plural(phrase)} today.")
     assert got == ["research-route", "research-ladder"], plural(phrase)
+
+
+@pytest.mark.parametrize("phrase", ["", "   ", "\t"])
+def test_empty_keyword_is_ignored_and_rejected(tmp_path: Path, phrase: str) -> None:
+    assert not _phrase_in(phrase, "look up anything")
+    path = agents_file(tmp_path / "bad.yaml", research={"intent_keywords": [phrase]})
+    with pytest.raises(ConfigError, match="intent_keywords.*non-empty"):
+        load_agents(path)
+
+
+def test_unintended_e_suffix_does_not_fire(_private_home: Path, agents: Path) -> None:
+    assert research(_private_home, agents, "Look upe the release date.") == []
+
+
+def test_last_word_plural_and_phrase_punctuation() -> None:
+    assert _phrase_in("press release", "press releases")
+    assert _phrase_in("a+b", "a+bs")
+    assert not _phrase_in("a+b", "aaab")
