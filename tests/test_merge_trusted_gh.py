@@ -3,6 +3,7 @@
 
 import os
 import stat
+import struct
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,10 +12,21 @@ import pytest
 from safo import credentials, trust
 
 
+def elf_fixture(bits: int = 64, endian: str = "<", types: tuple[int, ...] = (1,)) -> bytes:
+    is64 = bits == 64
+    ident = trust.ELF_MAGIC + bytes((2 if is64 else 1, 1 if endian == "<" else 2, 1)) + bytes(9)
+    header_format = endian + ("HHIQQQIHHHHHH" if is64 else "HHIIIIIHHHHHH")
+    header_size, entry_size = (64, 56) if is64 else (52, 32)
+    header = struct.pack(
+        header_format, 2, 62 if is64 else 3, 1, 0, header_size, 0, 0, header_size, entry_size, len(types), 0, 0, 0
+    )
+    return ident + header + b"".join(struct.pack(endian + "I", kind) + bytes(entry_size - 4) for kind in types)
+
+
 def executable(directory: Path, mode: int = 0o755) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "gh"
-    path.write_bytes(trust.ELF_MAGIC + b"fixture")
+    path.write_bytes(elf_fixture())
     path.chmod(mode)
     return path
 
@@ -147,7 +159,7 @@ def test_privileged_executable_refused(tmp_path: Path, monkeypatch: pytest.Monke
 def test_opened_inode_must_match_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     candidate = executable(tmp_path / "system")
     substitute = tmp_path / "substitute"
-    substitute.write_bytes(trust.ELF_MAGIC + b"fixture")
+    substitute.write_bytes(elf_fixture())
     root_chain(monkeypatch)
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
     original_open = os.open
@@ -158,4 +170,38 @@ def test_opened_inode_must_match_walk(tmp_path: Path, monkeypatch: pytest.Monkey
         return original_open(path, flags)
 
     monkeypatch.setattr(trust.os, "open", swapped_open)
+    assert trust.trusted_executable("gh") is None
+
+
+@pytest.mark.parametrize(
+    "content,accepted",
+    [
+        (elf_fixture(), True),
+        (elf_fixture(types=(1, 3)), False),
+        (elf_fixture(types=(1, 2)), False),
+        (elf_fixture(bits=32), True),
+        (elf_fixture(bits=32, endian=">", types=(1, 3)), False),
+        (elf_fixture()[:4] + b"\x03" + elf_fixture()[5:], False),
+        (elf_fixture()[:5] + b"\x03" + elf_fixture()[6:], False),
+        (elf_fixture()[:56] + struct.pack("<H", 0) + elf_fixture()[58:], False),
+        (elf_fixture()[:56] + struct.pack("<H", 129) + elf_fixture()[58:], False),
+        (elf_fixture()[:54] + struct.pack("<H", 8) + elf_fixture()[56:], False),
+        (elf_fixture()[:32] + struct.pack("<Q", 4096) + elf_fixture()[40:], False),
+        (elf_fixture()[:40], False),
+        (trust.ELF_MAGIC, False),
+    ],
+)
+def test_static_elf_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, accepted: bool) -> None:
+    candidate = executable(tmp_path / "system")
+    candidate.write_bytes(content)
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert (trust.trusted_executable("gh") == str(candidate)) is accepted
+
+
+def test_elf_read_error_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    monkeypatch.setattr(trust.os, "pread", lambda *args: (_ for _ in ()).throw(OSError("read failed")))
     assert trust.trusted_executable("gh") is None

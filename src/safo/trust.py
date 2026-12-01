@@ -23,6 +23,7 @@ import grp
 import os
 import pwd
 import stat
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,16 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 ELF_MAGIC = bytes([0x7F]) + b"ELF"
+# Program header type for a dynamic loader.
+PT_INTERP = 3
+# Program header type for dynamic linking metadata.
+PT_DYNAMIC = 2
+# Bound the number of program headers parsed.
+MAX_PROGRAM_HEADERS = 128
+# Bound the size of each program header.
+MAX_PROGRAM_HEADER_SIZE = 256
+# Bound the region containing program headers.
+MAX_ELF_HEADER_REGION = 1024 * 1024
 SYSTEM_EXECUTABLE_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
 
@@ -145,6 +156,36 @@ def _owner_uid(info: os.stat_result) -> int:
     return info.st_uid
 
 
+def _static_elf(fd: int, size: int) -> bool:
+    """Check the ELF program headers using only the already-open descriptor."""
+    try:
+        ident = os.pread(fd, 16, 0)
+        if len(ident) != 16 or ident[4] not in (1, 2) or ident[5] not in (1, 2):
+            return False
+        is64 = ident[4] == 2
+        endian = "<" if ident[5] == 1 else ">"
+        header_format = endian + ("HHIQQQIHHHHHH" if is64 else "HHIIIIIHHHHHH")
+        header_size = struct.calcsize(header_format)
+        header = os.pread(fd, header_size, 16)
+        if len(header) != header_size:
+            return False
+        fields = struct.unpack(header_format, header)
+        offset, entry_size, count = fields[4], fields[8], fields[9]
+        minimum = 56 if is64 else 32
+        end = offset + entry_size * count
+        if not (1 <= count <= MAX_PROGRAM_HEADERS and minimum <= entry_size <= MAX_PROGRAM_HEADER_SIZE):
+            return False
+        if end > size or end > MAX_ELF_HEADER_REGION:
+            return False
+        for index in range(count):
+            entry = os.pread(fd, entry_size, offset + index * entry_size)
+            if len(entry) != entry_size or struct.unpack_from(endian + "I", entry)[0] in (PT_INTERP, PT_DYNAMIC):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def _strict_executable_chain(path: Path) -> bool:
     """Require a root-owned executable and root-owned, non-writable directory chain."""
     parts = path.parts
@@ -166,7 +207,11 @@ def _strict_executable_chain(path: Path) -> bool:
     fd = os.open(current, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         opened = os.fstat(fd)
-        return (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino) and os.read(fd, 4) == ELF_MAGIC
+        return (
+            (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino)
+            and os.read(fd, 4) == ELF_MAGIC
+            and _static_elf(fd, opened.st_size)
+        )
     finally:
         os.close(fd)
 
