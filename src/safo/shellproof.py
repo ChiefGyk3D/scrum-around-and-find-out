@@ -363,9 +363,9 @@ class _Lexer:
             elif two in ("<(", ">(", "<>", ">|"):
                 raise Doubt
             elif two in ("<&", ">&"):
-                m = re.compile(r"\d+").match(text, i + 2)
+                m = re.compile(r"\d+(?=$|[\s;|&)<>])").match(text, i + 2)
                 if not m:
-                    raise Doubt
+                    raise Doubt  # `>&2x` is a file named 2x, not a descriptor copy (#751)
                 self.cmd.redirs.append(("dup", None))
                 self.i = m.end()
             elif two == ">>":

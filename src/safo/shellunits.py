@@ -411,6 +411,9 @@ _ALONE_OP = re.compile(r"(?:\d*|&)(?P<op>>>?\|?|<&|>&|<>|<)")
 _ATTACHED = re.compile(r"(?:\d*|&)(?P<op>>>?\|?|<&|>&|<>|<)(?P<rest>.+)", re.S)
 
 
+_DESCRIPTOR = re.compile(r"\d+-?|-")  # the target of a descriptor copy or close: 2>&1, >&-, 3<&0
+
+
 def _make_unit(words: list[Word], pipe: int, heredocs: list[Heredoc]) -> Unit:
     args: list[Word] = []
     redirs: list[tuple[str, Word]] = []
@@ -434,15 +437,24 @@ def _make_unit(words: list[Word], pipe: int, heredocs: list[Heredoc]) -> Unit:
         if alone:
             if k + 1 >= len(words):
                 raise Unreadable("redirect without a target")
-            redirs.append((alone.group("op"), words[k + 1]))
+            op, target = alone.group("op"), words[k + 1]
+            if op == ">&" and not (target.value is not None and _DESCRIPTOR.fullmatch(target.value)):
+                op = ">"  # `>& word` with a word that is no descriptor writes the file, stdout and stderr both
+            redirs.append((op, target))
             k += 2
             continue
         m = _ATTACHED.fullmatch(raw)
         if m:
             rest = m.group("rest")
             if rest[0] == "&" and m.group("op") in (">", ">>", "<&", ">&"):
-                k += 1  # a descriptor copy such as 2>&1
-                continue
+                if _DESCRIPTOR.fullmatch(rest[1:]) or (m.group("op") == "<&" and rest[1:2].isdigit()):
+                    k += 1  # a descriptor copy such as 2>&1
+                    continue
+                if m.group("op") in (">", ">&"):  # `>&word` writes the file `word` (stdout and stderr both)
+                    tv = None if w.value is None else (w.value[w.value.index("&") + 1 :] if "&" in w.value else None)
+                    redirs.append((">", Word(rest[1:], tv, w.expands, w.subs)))
+                    k += 1
+                    continue
             tv = None
             if w.value is not None:
                 mv = _ATTACHED.fullmatch(w.value)
@@ -882,3 +894,111 @@ def _classify(
         if e not in tools and text and conceal.search(text) and has_tool_word(text):
             return BUILT
     return None
+
+
+# Audited by hand against each command's option list (#751 round 1): none takes an output file, a program to run or a
+# state to set. Left off on purpose: diff (--output writes a file), grep, egrep and fgrep (a grep on the path can be
+# ugrep: --pager, --filter and --save-config run a program or write a file), uniq, file and date.
+READ_ONLY = frozenset(
+    {
+        "cat", "head", "tail", "ls", "wc", "cmp", "cut", "stat", "pwd", "basename", "dirname", "realpath", "readlink",
+        "which", "tr", "column", "nl", "tac", "rev", "fold", "seq", "id", "whoami", "uname", "df", "du",
+    }
+)  # fmt: skip
+# Kept: the three whose whole option space was read against git's documented options and probed on a scratch repository
+# whose config pointed the fsmonitor, gpg, textconv and format settings at recording programs (#751 round 1). None
+# takes a pretty or format name, shows signatures or applies a textconv or filter without the options refused below,
+# or refreshes the index. Left off, each found or able to start a repo-configured program: log, show, rev-list and
+# shortlog (format and pretty aliases, format.pretty, %G and signature display run gpg; log and show also run textconv
+# and the external diff), grep and ls-files (they refresh the index and run the fsmonitor hook), describe (--dirty and
+# --broken do), status and diff (fsmonitor, external diff, textconv) and blame (textconv).
+GIT_READ_ONLY = frozenset({"rev-parse", "show-ref", "cat-file"})
+# git accepts any unambiguous prefix of a long option and clusters of short ones, so a deny-list of spellings is no list
+GIT_DANGEROUS_LONG = (
+    "output", "open-files-in-pager", "ext-diff", "textconv", "filters", "show-signature", "exec", "upload-pack",
+    "receive-pack", "output-directory",
+)  # fmt: skip
+
+
+def _git_dangerous_option(values: list[str]) -> bool:
+    """True for an option that writes a file or runs a program, in any spelling git accepts: a long option that is a
+    prefix of a dangerous one (`--out`, `--open`, `--ext`), or a short cluster holding `O` (git grep -O runs
+    a pager; a value glued to a short option is caught the same way). Every value is read, `--` included: git can take
+    `--` as the value of an option that wants one, and the next word is then an option again."""
+    for v in values:
+        if v == "--":
+            continue  # not an option itself; the words after it are still scanned
+        if v.startswith("--"):
+            name = v[2:].split("=", 1)[0]
+            if any(d.startswith(name) for d in GIT_DANGEROUS_LONG):
+                return True  # an empty name too: a bare `--x` prefix cannot be proven to be a different option
+        elif v.startswith("-") and len(v) > 1 and "O" in v:
+            return True  # `-O<pager>` runs a program
+    return False
+
+
+def _git_read_only(args: list[Word]) -> bool:
+    """git with the pager switched off before the subcommand, a subcommand on `GIT_READ_ONLY` and no option that
+    writes a file or runs a program (see `safo.digest`, `safo.gitconfig` for the trust boundary)."""
+    pager = False
+    i = 0
+    while i < len(args):
+        v = args[i].value
+        if v == "-C" and i + 1 < len(args):
+            i += 2
+        elif v == "--no-pager":
+            pager = True
+            i += 1
+        else:
+            break
+    rest = args[i:]
+    if not pager or not rest or not _git_data(rest):
+        return False
+    values = [w.value or "" for w in rest]
+    sub = values[0]
+    if sub not in GIT_READ_ONLY:
+        return False
+    return not _git_dangerous_option(values)
+
+
+def _read_only(eff: Eff) -> bool:
+    """One command that only reads and prints: an exact bare name on the read-only list, or git (see
+    `_git_read_only`). Its only redirects are descriptor copies
+    (`2>&1`); any input or output redirect, here-document or here-string answers False here (harmless ones are
+    cleared before this check by the proof-based clearing). A syntax-only check cannot tell what an input redirect
+    opens (a relative path, a symlink, a device, a named pipe), so none is accepted. No wrapper or
+    assignment in front."""
+    if eff.unit.heredocs or eff.unit.herestrings:
+        return False  # a body is expanded or fed as input: not proven here
+    if eff.wrapped or not eff.cmd or any(op not in ("<&", ">&") for op, _ in eff.unit.redirs):
+        return False
+    first = eff.unit.words[0] if eff.unit.words else None
+    if first is None or first.value != eff.cmd or first.raw != eff.cmd:  # not path-qualified, not spelled with quotes
+        return False
+    if any(w.value is None for w in eff.args):
+        return False
+    for op, target in eff.unit.redirs:
+        if op in (">&", "<&") and target.value not in ("1", "2", "-"):
+            return False
+    if eff.cmd == "git":
+        return _git_read_only(eff.args)
+    return eff.cmd in READ_ONLY
+
+
+def all_data(command: str, tick: Callable[[], None]) -> bool:
+    """True only when the command is read with certainty and EVERY command in it is a plain read-only one (#751): no
+    tool, shell, interpreter, wrapper, runner, writer or unknown program, and no output to a file. Then a protected
+    word in it is quoted text or a name, never the command word or a run-time argument that runs. A commit, a gh
+    command, a write to any file and any other doubt answer False: those stay under the exact allowlist of
+    `safo.shellproof`."""
+    token = _tick.set(tick)
+    try:
+        counter = _Counter()
+        effs: list[Eff] = []
+        for u in parse(command, counter, tick):
+            effective(u, counter, tick, 0, effs)
+        return bool(effs) and all(_read_only(e) for e in _ticked(effs))
+    except Unreadable:
+        return False
+    finally:
+        _tick.reset(token)
