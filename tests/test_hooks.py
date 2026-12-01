@@ -1086,6 +1086,7 @@ def test_every_decision_is_logged_without_any_prompt_text(_private_home: Path, a
         "rules": [],
         "health": "healthy",
         "diagnostic": "",
+        "pace_mode": "normal",  # #774: the pace mode the decision saw, logged on every row (no prompt text)
     }
     assert second["decision"] == "warn" and second["model"] == "opus"
     assert second["rules"] == ["approval", "no-local-step"]
