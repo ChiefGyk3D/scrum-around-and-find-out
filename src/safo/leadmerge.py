@@ -15,7 +15,7 @@ Gates, in this order; the first that does not hold refuses with its own reason a
     conflicting  GitHub says the PR does not merge cleanly
     behind       the branch is behind its base
     gate-*       the repo's named check run (default `CI green`), matched exactly, on the pinned commit, concluded
-                 success: `gate-missing` (no such run), `gate-other-sha` (it exists only on another commit),
+                 success: `gate-missing` (no such run on the pinned commit),
                  `gate-failed` (a run that is not a success). With
                  `gate_app_id` set, only a run from that GitHub App can satisfy the gate; one from another app is
                  `gate-missing`, but a failing same-named run from any app still refuses
@@ -59,7 +59,6 @@ EXIT: dict[str, int] = {
     "pr-closed": 11,
     "head-moved": 12,
     "gate-missing": 13,
-    "gate-other-sha": 14,
     "gate-failed": 15,
     "pending": 16,
     "threads": 17,
@@ -258,8 +257,6 @@ def judge_gate(runs: list[CheckRun], gate: str, head: str, app_id: int | None = 
     named = [r for r in runs if r.name == gate]  # exact, case-sensitive
     here = [r for r in named if r.head == head]
     if not here:
-        if named:
-            return refuse("gate-other-sha", f"`{gate}` exists, but only on another commit than {head[:12]}")
         return refuse("gate-missing", f"no `{gate}` check run on {head[:12]}")
     if app_id is not None:
         # A failing same-named run from any app still refuses; only a run from the pinned app can satisfy the gate.
@@ -350,6 +347,15 @@ def merge(
         return refuse("production", f"{setting.repo} is {where}; an owner merge is needed")
     try:
         verdict = settle(gh, setting, number, head, wait, clock, sleep)
+        if verdict is None:
+            verdict = evaluate(gh, setting, number, head)
+            if (
+                verdict is not None
+                and verdict.reason == "cannot-tell"
+                and gh.timeout_for is not None
+                and gh.timeout_for() <= 0
+            ):
+                verdict = refuse("deadline", f"the reads did not finish within {wait + EVAL_GRACE} seconds")
     finally:
         gh.timeout_for = None  # the merge call and its read-back each get a full timeout of their own
     if verdict is not None:

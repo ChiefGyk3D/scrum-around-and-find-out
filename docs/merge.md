@@ -65,7 +65,6 @@ is printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, 
 | 11 | `pr-closed` | not open (closed, or already merged) |
 | 12 | `head-moved` | the head is not the pinned commit |
 | 13 | `gate-missing` | no check run with the gate name on that commit |
-| 14 | `gate-other-sha` | the gate exists, but only on another commit |
 | 15 | `gate-failed` | the gate ran and did not conclude `success` (every run of that name must) |
 | 16 | `pending` | the gate is queued or running, or GitHub has not computed mergeability yet (`unknown` or no answer) |
 | 17 | `threads` | at least one unresolved review thread (outdated ones count); all pages are read |
@@ -85,6 +84,8 @@ is printed, or one JSON object with `--json` (`result`, `reason`, `repo`, `pr`, 
 
 Exit 2 is the command line's own: a usage or configuration error, no token, or `gh` missing. Anything unreadable
 refuses; nothing is guessed.
+
+All mutable gates are read again immediately before the merge call. This narrows the race window; repository branch protection requiring checks and conversation resolution closes it server-side. Without that protection, a residual window remains. The check-runs endpoint is scoped to the pinned commit, so a gate only on another commit is reported as `gate-missing`.
 
 The merge call is `gh pr merge N -R REPO --squash --match-head-commit SHA`, so GitHub itself refuses if the head moves
 between the check and the merge. Only the exact merge state `clean` passes: `blocked` and `unstable` have their own
@@ -118,8 +119,7 @@ that deadline and get a 60-second timeout each. There is no unbounded loop.
 ## Credential
 
 The credential is the one the rest of `safo` uses: `SAFO_TOKEN`, else the caller's `gh auth token`. It goes to `gh`
-only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. Ambient `GH_HOST`,
-`GITHUB_TOKEN` and the like are removed from the child.
+only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. The child receives only `PATH`, the account database home, `LANG`, `LC_*`, `TMPDIR` when present, and `GH_TOKEN`.
 
 ## What stays with the owner
 

@@ -27,3 +27,14 @@ tests/test_gemini_preflight.py:generic-api-key:22
 tests/test_lead_merge.py:generic-api-key:28
 tests/test_lead_merge.py:generic-api-key:29
 tests/test_lead_merge.py:generic-api-key:30
+
+# Commit-bound history findings for the synthetic test constant above.
+af49d1a7426c603eaf887057495e7cc58cafc4d0:tests/test_lead_merge.py:generic-api-key:28
+b262506da3d86c4c253d8779e25664e1b0c1719f:tests/test_lead_merge.py:generic-api-key:28
+813b945334eef21061aa7cdd8d2ed7b2e99432a5:tests/test_lead_merge.py:generic-api-key:28
+f97c055a381c154802a72a64b324ad6624e35666:tests/test_lead_merge.py:generic-api-key:28
+dc1868e352b0ff43dc0ffe7d31f6da28c2f3f28b:tests/test_lead_merge.py:generic-api-key:29
+971c0ccdf47cc47d0072393ee5353c77196837cf:tests/test_lead_merge.py:generic-api-key:29
+ad12ada125e0ac749ca8d3965217055391d5e5b1:tests/test_lead_merge.py:generic-api-key:29
+1dbe91fa2e21a83f2ae2cc76d951607b9a41d335:tests/test_lead_merge.py:generic-api-key:30
+2e944c21500c933a7e51761792e35c2424e18b56:tests/test_lead_merge.py:generic-api-key:30

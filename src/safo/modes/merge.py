@@ -56,13 +56,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def gh_environment(ctx: LocalContext) -> dict[str, str]:
-    """The child's environment: the caller's, minus every ambient token or host, plus the one credential safo uses."""
+    """Build a minimal child environment with the account home and the selected credential."""
     creds = credentials.from_env(ctx.env) or credentials.from_gh(ctx.env, ctx.env.get("SAFO_GH_USER", "").strip())
     if creds is None:
         raise credentials.NoTokenError("no token: set SAFO_TOKEN, or log in with `gh auth login`")
-    env = {k: v for k, v in ctx.env.items() if k not in credentials.AMBIENT_GH_VARIABLES}
+    env = {k: v for k, v in ctx.env.items() if k in {"PATH", "LANG", "TMPDIR"} or k.startswith("LC_")}
+    env["HOME"] = str(account_home())
     env["GH_TOKEN"] = creds.token
-    env["GH_PROMPT_DISABLED"] = "1"
     return env
 
 

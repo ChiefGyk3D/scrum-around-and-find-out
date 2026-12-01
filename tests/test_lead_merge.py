@@ -318,10 +318,10 @@ def test_a_missing_gate_is_refused(rig: Rig) -> None:
     assert rig.gh.merge_calls() == []
 
 
-def test_a_gate_that_ran_on_another_sha_is_refused(rig: Rig) -> None:
+def test_unexpected_run_on_another_sha_is_not_a_gate(rig: Rig) -> None:
     rig.gh.runs = [[run_item(head=OTHER)]]
     code, out = rig.go()
-    refused(code, out, "gate-other-sha")
+    refused(code, out, "gate-missing")
     assert rig.gh.merge_calls() == []
 
 
@@ -441,7 +441,7 @@ def test_wait_polls_while_the_gate_is_pending_then_merges(rig: Rig) -> None:
     rig.gh.runs = [pending, pending, [run_item()]]
     code, out = rig.go("--wait", "300")
     assert code == 0 and out.startswith("MERGED"), out
-    assert rig.gh.run_reads == 3 and len(rig.clock.slept) == 2
+    assert rig.gh.run_reads == 4 and len(rig.clock.slept) == 2
     assert len(rig.gh.merge_calls()) == 1
 
 
@@ -524,6 +524,78 @@ def test_the_token_is_in_the_child_environment_and_in_no_output(rig: Rig, scenar
     assert (code == 0) == (scenario in ("merged", "json"))
 
 
+def test_child_environment_is_an_exact_allowlist(rig: Rig) -> None:
+    rig.env.update(
+        {
+            "LANG": "C",
+            "LC_ALL": "C",
+            "TMPDIR": "/tmp",
+            "SAFO_TOKEN_KIND": "test",
+            "SAFO_BOARD": "board",
+            "SAFO_EXTRA": "extra",
+            "GITHUB_TOKEN": "ambient",
+            "GH_HOST": "ambient",
+            "GH_EXTRA": "ambient",
+            "UNRELATED": "ambient",
+        }
+    )
+    rig.env.update({"SAFO_AGENTS": "ambient", "SAFO_AGENTS_LOCAL": "ambient"})
+    ctx = LocalContext(io.StringIO(), rig.env, NOW, run=rig.gh, which_override=lambda name: "/fake/gh", err=rig.err)
+    env = merge_mode.gh_environment(ctx)
+    assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN"}
+    rig.env.pop("SAFO_AGENTS")
+    rig.env.pop("SAFO_AGENTS_LOCAL")
+    code, out = rig.go()
+    assert code == 0, out
+    for env in rig.gh.envs:
+        assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN"}
+        assert env["HOME"] == str(rig.home)
+        assert env["GH_TOKEN"] == TOKEN
+    assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("check", "gate-failed"),
+        ("thread", "threads"),
+        ("behind", "behind"),
+        ("conflict", "conflicting"),
+        ("head", "head-moved"),
+    ],
+)
+def test_final_read_refuses_changed_gates(rig: Rig, change: str, reason: str) -> None:
+    original = rig.gh.__class__.__call__
+
+    def changing(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if rig.gh.pr_reads == 1 and argv[1:2] == ["api"] and "/pulls/" in argv[2]:
+            if change == "check":
+                rig.gh.runs = [[run_item()], [run_item(conclusion="failure")]]
+            elif change == "thread":
+                rig.gh.thread_pages = [[thread(False)]]
+            elif change == "behind":
+                rig.gh.pr["mergeable_state"] = "behind"
+            elif change == "conflict":
+                rig.gh.pr["mergeable_state"] = "dirty"
+            else:
+                rig.gh.pr["head"]["sha"] = OTHER
+        return original(rig.gh, argv, **kw)
+
+    # Special methods are resolved on the class; route the rig's runner through a proxy.
+    class Proxy:
+        def __call__(self, argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            return changing(argv, **kw)
+
+    out = io.StringIO()
+    ctx = LocalContext(out, rig.env, NOW, run=Proxy(), which_override=lambda name: "/fake/gh", err=rig.err)
+    parser = argparse.ArgumentParser()
+    merge_mode.add_arguments(parser)
+    args = parser.parse_args(["7", "--repo", REPO, "--head", HEAD])
+    code = merge_mode.run_with(ctx, args, sleep=rig.clock.sleep, clock=rig.clock)
+    refused(code, out.getvalue(), reason)
+    assert rig.gh.merge_calls() == []
+
+
 def test_without_a_token_it_refuses_before_any_call(rig: Rig) -> None:
     rig.env.pop("SAFO_TOKEN")
     with pytest.raises(ConfigError):
@@ -582,7 +654,7 @@ def test_the_app_filter_does_not_hide_a_run_that_is_only_on_another_sha(tmp_path
     rig = Rig(tmp_path, PINNED)
     rig.gh.runs = [[run_item(head=OTHER)]]
     code, out = rig.go()
-    refused(code, out, "gate-other-sha")
+    refused(code, out, "gate-missing")
 
 
 def test_a_malformed_app_object_is_cannot_tell(tmp_path: Path) -> None:
