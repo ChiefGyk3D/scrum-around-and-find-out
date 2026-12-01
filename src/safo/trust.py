@@ -31,6 +31,7 @@ from safo.errors import ConfigError
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
+ELF_MAGIC = bytes([0x7F]) + b"ELF"
 SYSTEM_EXECUTABLE_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
 
@@ -154,12 +155,20 @@ def _strict_executable_chain(path: Path) -> bool:
             return False
         current /= part
     info = os.lstat(current)
-    return bool(
+    if not (
         stat.S_ISREG(info.st_mode)
         and _owner_uid(info) == 0
         and not info.st_mode & GROUP_OR_OTHER_WRITE
+        and not info.st_mode & (stat.S_ISUID | stat.S_ISGID)
         and info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    )
+    ):
+        return False
+    fd = os.open(current, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        return (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino) and os.read(fd, 4) == ELF_MAGIC
+    finally:
+        os.close(fd)
 
 
 def trusted_executable(name: str) -> str | None:

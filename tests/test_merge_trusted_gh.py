@@ -14,7 +14,7 @@ from safo import credentials, trust
 def executable(directory: Path, mode: int = 0o755) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "gh"
-    path.write_text("#!/bin/sh\nexit 0\n")
+    path.write_bytes(trust.ELF_MAGIC + b"fixture")
     path.chmod(mode)
     return path
 
@@ -118,3 +118,44 @@ def test_explicit_gh_never_searches_path(tmp_path: Path) -> None:
     gh = executable(tmp_path / "system")
     with patch.object(credentials, "find_gh", side_effect=AssertionError("PATH searched")):
         assert credentials.from_gh({"PATH": "/hostile"}, executable=str(gh)) is None
+
+
+@pytest.mark.parametrize("content", [b"#!/bin/sh\nexit 0\n", b"", b"ELF"])
+def test_non_elf_executable_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes) -> None:
+    candidate = executable(tmp_path / "system")
+    candidate.write_bytes(content)
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") is None
+
+
+def test_elf_executable_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") == str(candidate)
+
+
+@pytest.mark.parametrize("mode", [0o4755, 0o2755])
+def test_privileged_executable_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int) -> None:
+    candidate = executable(tmp_path / "system", mode)
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") is None
+
+
+def test_opened_inode_must_match_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    substitute = tmp_path / "substitute"
+    substitute.write_bytes(trust.ELF_MAGIC + b"fixture")
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    original_open = os.open
+
+    def swapped_open(path: str | Path, flags: int) -> int:
+        if Path(path) == candidate:
+            return original_open(substitute, flags)
+        return original_open(path, flags)
+
+    monkeypatch.setattr(trust.os, "open", swapped_open)
+    assert trust.trusted_executable("gh") is None
