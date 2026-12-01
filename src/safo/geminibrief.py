@@ -915,6 +915,8 @@ def _expansion_at_command(text: str) -> bool:
 
 
 _GEMINI_OPTION = re.compile(r"--paid|--approval|--cap(?![\w-])|--max-usd|--job(?![\w-])")
+# The brace rule's signal: exact option tokens only, so `--paidly` beside a brace list is not a risk.
+_EXACT_OPTION = re.compile(r"(?<![\w-])--(?:paid|approval|cap|max-usd|job)(?![\w-])")
 _RISK_OPTION = re.compile(
     r"(?<![\w-])--paid(?![\w-])|(?<![\w-])--approval(?![\w-])|(?<![\w-])--cap(?![\w-])|(?<![\w-])approve(?![\w-])"
 )  # exact tokens: --cap-add is not one, and approve is a word of its own
@@ -1000,7 +1002,7 @@ def _risk_line(norm: str, low: str) -> bool:
     anywhere after the first word counts when the line carries an unambiguous flag; a line longer than LINE_CAP is
     judged by the same marks without being read further."""
     code = _strip_comment(norm)
-    if "{" in code and _brace_list(code) and _GEMINI_OPTION.search(_strip(code).lower()):
+    if "{" in code and _brace_list(code) and _EXACT_OPTION.search(_strip(code).lower()):
         return True
     if _GEMINI_WORD.search(_strip(code).lower()) and _brace_word_risk(code.lower()):
         return True
