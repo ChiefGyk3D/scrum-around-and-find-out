@@ -12,8 +12,12 @@ two questions, and any form it does not model is a `Doubt`, which the caller tre
   body-file, attach, template, recover, fill, web, repository or host selector, and no stdin). Ordinary unquoted
   arguments are relaxed too, not only quoted ones. This is a relaxation of a name check, not a proof that a command is
   text: `cat`, `head` and `tail` read files and their output is shown, which is why none of them may feed another
-  command that can publish it. Every `gh` option value must be a known literal (no variable or command substitution; an
-  ANSI-C string is data) and a body, comment or title option is not repeated.
+  command that can publish it. A `grep` is proven only with a short list of selecting and counting flags (the host grep
+  may be ugrep, whose option space runs programs and writes files), and no command with an input redirect (`<`, `<<<`,
+  `<&N`) is proven: what the redirect opens cannot be read from the text (#763).
+  An unquoted brace, glob or tilde word is not proven either: the shell rewrites it. Every `gh` option value must be
+  a known literal (no variable or command substitution; an ANSI-C string is data) and a body, comment or title option
+  is not repeated.
 
   LIMITATION (accepted): this proves the command TEXT only. The effective repository and host of a mutating `gh`
   command come from the environment (GH_REPO, GH_HOST) and repository configuration, which the guard does not inspect.
@@ -26,6 +30,7 @@ is not a shell grammar, so nothing here tries to prove a command dangerous.
 from __future__ import annotations
 
 import dataclasses
+import posixpath
 import re
 from collections.abc import Callable
 
@@ -53,6 +58,7 @@ _GH_BODY = frozenset({"-b", "--body"})
 _GH_ONCE = {"-b": "body", "--body": "body", "-c": "comment", "--comment": "comment", "-t": "title", "--title": "title"}
 _GH_POSITIONAL = re.compile(r"[A-Za-z0-9._/-]+")
 
+_GLOBBY = frozenset("{}*?[~")  # unquoted: brace expansion, a glob or a tilde can yield an option-like word (#763)
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BRACED = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _SPECIAL = "@*#?!$-0123456789"
@@ -71,6 +77,7 @@ class Word:
     plain: bool  # made of plain characters only: no quote, escape or expansion
     starts_expanded: bool  # the first thing in the word is an expansion
     expands: bool = False  # a variable or command substitution is in it (an ANSI-C string is data, not this)
+    globby: bool = False  # an unquoted brace, glob or tilde character or a locale quote: not fixed at parse time
 
 
 @dataclasses.dataclass
@@ -126,6 +133,7 @@ class _Lexer:
         self.valued = True
         self.starts_expanded = False
         self.expands = False
+        self.globby = False
         self.pending_redir: str | None = None
         self.docs: list[tuple[str, bool, bool]] = []  # delimiter, tabs stripped, expansions apply
         self.i = 0
@@ -147,9 +155,11 @@ class _Lexer:
     def _push_word(self) -> None:
         if not self.started:
             return
-        word = Word("".join(self.buf) if self.valued else None, self.plain, self.starts_expanded, self.expands)
+        word = Word(
+            "".join(self.buf) if self.valued else None, self.plain, self.starts_expanded, self.expands, self.globby
+        )
         self.buf, self.started, self.plain, self.valued, self.starts_expanded = [], False, True, True, False
-        self.expands = False
+        self.expands = self.globby = False
         if self.pending_redir is not None:
             self.cmd.redirs.append((self.pending_redir, word))
             self.pending_redir = None
@@ -208,8 +218,9 @@ class _Lexer:
             self._expansion()
             self.i = m.end()
         elif nxt == "'" and not inside_quotes:
-            self._ansi()
+            self._ansi()  # data with no value (Word.value is None): grep refuses it, the existing pins clear it
         elif nxt == '"' and not inside_quotes:
+            self.globby = True  # #763: `$"..."` is looked up in a message catalog at run time
             self.i += 1
             self._double()
         else:
@@ -366,7 +377,7 @@ class _Lexer:
                 m = re.compile(r"\d+(?=$|[\s;|&)<>])").match(text, i + 2)
                 if not m:
                     raise Doubt  # `>&2x` is a file named 2x, not a descriptor copy (#751)
-                self.cmd.redirs.append(("dup", None))
+                self.cmd.redirs.append(("dup" if two == ">&" else "<&", None))  # `<&N` reads an inherited descriptor
                 self.i = m.end()
             elif two == ">>":
                 self.pending_redir, self.i = ">>", i + 2
@@ -434,6 +445,8 @@ class _Lexer:
             elif c in "|&;()<>":
                 self._operator(c)
             else:
+                if c in _GLOBBY:
+                    self.globby = True
                 self._char(c)
                 self.i += 1
         if self.docs:
@@ -467,6 +480,10 @@ def _command_ok(cmd: Cmd) -> bool:
     if not first.plain or first.value is None:
         return False  # a quoted, escaped or expanded command word is never on the list
     name, args = first.value, cmd.words[1:]
+    if any(w.globby for w in cmd.words):
+        return False  # #763: a word the shell rewrites at run time is not the text that was read
+    if name in _FILE_READERS and not operands_ok(name, [w.value for w in args], [w.globby for w in args]):
+        return False  # #763: one operand rule for both clearing paths
     if name in SAFE_COMMANDS:
         if not _args_ok(name, args):
             return False
@@ -481,7 +498,142 @@ def _command_ok(cmd: Cmd) -> bool:
             return False
     else:
         return False
+    if name == "grep" and not _grep_args_ok(args):
+        return False
+    if any(op in _INPUT_OPS for op, _ in cmd.redirs):
+        return False  # #763: what an input redirect opens (a device, a /proc file, a pipe) is not readable from text
     return redirects_ok(cmd)
+
+
+_FILE_READERS = frozenset({"cat", "grep", "head", "tail", "wc"})
+_SPECIAL_ROOTS = ("/proc", "/sys", "/dev")
+
+
+def special_root_path(value: str | None) -> bool:
+    """True when the text is an absolute path that, with repeated slashes and dot segments collapsed, is `/proc`,
+    `/sys` or `/dev` or lies under one. A symlink or a relative path cannot be judged from the text and is not
+    covered (#763)."""
+    if value is None or not value.startswith("/"):
+        return False
+    path = posixpath.normpath(re.sub(r"/+", "/", value))
+    return any(path == root or path.startswith(root + "/") for root in _SPECIAL_ROOTS)
+
+
+# Options of the file-reading commands, by name: single-letter flags, exact long names, and the options that take a
+# number (`-n 5`, `-n5`, `--lines=5`). Every other option of these commands is not proven: wc --files0-from, du -X and
+# tail --pid take a file or a process (#763).
+_F = frozenset
+_Set = frozenset[str]
+_OPTION_SPECS: dict[str, tuple[_Set, _Set, _Set, _Set]] = {
+    "cat": (
+        _F("AbeEnstTuv"),
+        _F(
+            {"show-all", "number-nonblank", "show-ends", "number", "squeeze-blank", "show-tabs", "show-nonprinting"}
+        ),
+        _F(),
+        _F(),
+    ),
+    "head": (_F("qv"), _F({"quiet", "silent", "verbose"}), _F("nc"), _F({"lines", "bytes"})),
+    "tail": (_F("qv"), _F({"quiet", "silent", "verbose"}), _F("nc"), _F({"lines", "bytes"})),
+    "wc": (_F("lwcmL"), _F({"lines", "words", "bytes", "chars", "max-line-length"}), _F(), _F()),
+    "du": (
+        _F("abchkmsxP"),
+        _F({"apparent-size", "bytes", "total", "human-readable", "summarize", "si", "one-file-system"}),
+        _F("d"),
+        _F({"max-depth"}),
+    ),
+}  # fmt: skip
+
+
+def _options_ok(cmd: str, values: list[str]) -> bool:
+    spec = _OPTION_SPECS.get(cmd)
+    if spec is None:
+        return True
+    short, long_names, short_num, long_num = spec
+    after_dashes = False
+    i = 0
+    while i < len(values):
+        v = values[i]
+        i += 1
+        if after_dashes or v == "-" or not v.startswith("-"):
+            continue
+        if v == "--":
+            after_dashes = True
+        elif v.startswith("--"):
+            name, eq, num = v[2:].partition("=")
+            if eq:
+                if name not in long_num or not num.isdigit():
+                    return False
+            elif name not in long_names:
+                return False
+        else:
+            cluster = v[1:]
+            if cmd in ("head", "tail") and cluster.isdigit():
+                continue  # the legacy `-5`
+            for pos, c in enumerate(cluster):
+                if c in short_num:
+                    rest = cluster[pos + 1 :]
+                    if rest:
+                        if not rest.isdigit():
+                            return False
+                    elif i < len(values) and values[i].isdigit():
+                        i += 1
+                    else:
+                        return False
+                    break
+                if c not in short:
+                    return False
+    return True
+
+
+def operands_ok(cmd: str, values: list[str | None], tildes: list[bool]) -> bool:
+    """The one operand rule of both clearing paths (#763): False when any word is unknown at parse time, begins with an
+    unquoted tilde, has a dot-dot segment (a relative path can climb to the root), or is, or carries after the first
+    `=` of an option word, an absolute path under /proc, /sys or /dev; and, for the file-reading commands listed in
+    `_OPTION_SPECS`, when it holds an option outside the short positive list for that command."""
+    if any(tildes) or any(v is None for v in values):
+        return False
+    texts = [v for v in values if v is not None]
+    for v in texts:
+        for part in (v, v.split("=", 1)[1] if v.startswith("-") and "=" in v else ""):
+            if ".." in part.split("/") or special_root_path(part):
+                return False
+    return _options_ok(cmd, texts)
+
+
+# The host grep may be ugrep: its pager, filter, query, save-config and exec-like options run a program or write a file,
+# and it accepts any unambiguous abbreviation of a long option, so a deny-list of spellings is no list (#763). Only
+# these are proven: single-letter flags that select, count or print, and the exact long names of the same.
+_INPUT_OPS = frozenset({"<", "<<<", "<&"})
+_GREP_SHORT = frozenset("ivwxcnHhFEGlLqsarR")
+_GREP_LONG = frozenset(
+    {
+        "ignore-case", "line-number", "invert-match", "word-regexp", "line-regexp", "count", "files-with-matches",
+        "files-without-match", "quiet", "silent", "no-messages", "with-filename", "no-filename", "fixed-strings",
+        "extended-regexp", "basic-regexp", "text",
+    }
+)  # fmt: skip
+
+
+def _grep_args_ok(args: list[Word]) -> bool:
+    """True only when every word is an operand (a pattern or a path, known at parse time and never an expansion that
+    could become an option), a lone `-`, `--`, or an option from the short and long lists above. Anything else, an
+    option with a value included, is not proven."""
+    after_dashes = False
+    for word in args:
+        value = word.value
+        if value is None or word.expands or word.globby:
+            return False  # filled in at run time: it could be an option
+        if after_dashes:
+            continue  # an operand; a brace or glob word was already refused by the caller
+        if value == "--":
+            after_dashes = True
+        elif value.startswith("--"):
+            if value[2:] not in _GREP_LONG:
+                return False
+        elif value.startswith("-") and len(value) > 1 and not set(value[1:]) <= _GREP_SHORT:
+            return False
+    return True
 
 
 def redirects_ok(cmd: Cmd) -> bool:
