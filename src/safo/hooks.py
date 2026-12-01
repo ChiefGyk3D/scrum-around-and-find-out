@@ -552,6 +552,7 @@ def check_dispatch(
     approval_check: ApprovalCheck | None = None,
     terms: TermsSource = (),
     deadline: float | None = None,
+    pace_mode_override: str | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -613,7 +614,7 @@ def check_dispatch(
     pace_override = None
     pace_route_error = False
     try:
-        pace_mode = _pace_mode()
+        pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
         claude = _claude_dispatch(doc, raw, tool_input)
         for rule, why in paceroute.route_findings(prompt, claude, pace_mode):
             rules.append(rule)

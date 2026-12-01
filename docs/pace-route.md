@@ -34,3 +34,9 @@ When routing data exists, hooks status shows the current pace decision, or `UNKN
 ## Routing health
 
 Session start reports the pace routing mode and the installed guard's required rules. A `ROUTING FAIL` line means the pace is unknown or stale, or a required rule is missing; investigate the reported cause before relying on routing. `safo doctor` checks the same health without writing the pace state and fails when the cache is missing or the check cannot run.
+
+## Self-test
+
+`safo routing-selftest` checks dispatch decisions through the real guard, the pinned route table,
+unknown-mode handling and the guard's rule policy. It runs without user state or network access.
+The CI smoke command and `safo doctor` run the same check; any failure makes them fail.

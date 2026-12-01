@@ -85,3 +85,6 @@ rows:
   state: 'Built for #540 (#563); merged on `main` and unreleased (after v0.2.0)'
 - piece: '[Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default)'
   state: 'First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups'
+
+- piece: '`routing-selftest` (offline routing guard check in CI and doctor)'
+  state: Built
