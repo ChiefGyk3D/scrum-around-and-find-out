@@ -946,6 +946,7 @@ TOP_LEVEL_COMMANDS = (
     "kind",
     "lead-curve",
     "local",
+    "merge",
     "outcome",
     "profiles",
     "protection",
