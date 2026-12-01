@@ -119,3 +119,20 @@ def test_an_oversized_trusted_file_is_refused_from_the_descriptor(tmp_path: Path
 def test_the_untrusted_checkout_path_is_unchanged() -> None:
     root = Path(__file__).parent.parent / "agents.yaml"
     assert agentsfile.load_agents_merged(root, None, trusted=False).agents
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+def test_trusted_read_error_names_the_file_kind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlay: bool) -> None:
+    base = tmp_path / "base.yaml"
+    local = tmp_path / "local.yaml"
+    local.touch()
+
+    def read(path: Path, limit: int) -> bytes:
+        if overlay and path == base:
+            return yaml.safe_dump(agents_dict()).encode()
+        raise ConfigError("original diagnostic")
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", read)
+    prefix = "agents local file" if overlay else "agents file"
+    with pytest.raises(ConfigError, match=f"^{prefix}: original diagnostic$"):
+        load_agents_merged(base, local if overlay else None)

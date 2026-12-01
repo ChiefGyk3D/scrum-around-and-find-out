@@ -840,7 +840,7 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     source = str(base)
     # a trusted overlay that is there in any form (a dangling link too) is read, and refused if it fails the checks
     if local is not None and (os.path.lexists(local) if trusted else Path(local).exists()):
-        over = _read_yaml(Path(local), trusted=trusted)
+        over = _read_yaml(Path(local), trusted=trusted, local=True)
         if isinstance(over, dict) and ("promotion" in over or _carries_profile(over)):
             raise ConfigError(f"{Path(local).name}: {LOCAL_FORBIDDEN}")
         data = merge(base_data, over)
@@ -848,7 +848,7 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     return parse_agents(data, source, base_dir=base.parent), base_data
 
 
-def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
+def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False) -> Any:
     try:
         from safo.guardlog import bounded_read
 
@@ -859,6 +859,9 @@ def _read_yaml(p: Path, *, trusted: bool = False) -> Any:
                 raw = read_trusted_regular_file(p, 1_048_576)
             except TooLargeError:
                 raise ConfigError("agents file exceeds maximum size") from None
+            except ConfigError as exc:
+                label = "agents local file" if local else "agents file"
+                raise ConfigError(f"{label}: {exc}") from exc
         else:
             try:
                 raw = bounded_read(p)

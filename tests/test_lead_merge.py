@@ -17,7 +17,7 @@ import yaml
 
 from agentsdata import agents_dict
 from meterdata import NOW
-from safo import leadmerge
+from safo import credentials, leadmerge, trust
 from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.modes import merge as merge_mode
@@ -154,7 +154,7 @@ ACCOUNT: dict[str, Path] = {}
 def _account_home(monkeypatch: pytest.MonkeyPatch) -> None:
     """The password-database home is the one place `safo merge` reads policy from; the tests point it at a temp dir."""
     monkeypatch.setattr(merge_mode, "account_home", lambda: ACCOUNT["home"])
-    monkeypatch.setattr(merge_mode.trust, "trusted_executable", lambda name: "/fake/gh")
+    monkeypatch.setattr(trust, "trusted_executable", lambda name: "/fake/gh")
 
 
 def write_overlay(directory: Path, repos: Any) -> Path:
@@ -545,7 +545,7 @@ def test_child_environment_is_an_exact_allowlist(rig: Rig) -> None:
     ctx = LocalContext(io.StringIO(), rig.env, NOW, run=rig.gh, which_override=lambda name: "/fake/gh", err=rig.err)
     env = merge_mode.gh_environment(ctx, "/fake/gh")
     assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GH_PROMPT_DISABLED"}
-    assert env["PATH"] == os.pathsep.join(merge_mode.trust.SYSTEM_EXECUTABLE_DIRS)
+    assert env["PATH"] == os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)
     assert env["GH_PROMPT_DISABLED"] == "1"
     rig.env.pop("SAFO_AGENTS")
     rig.env.pop("SAFO_AGENTS_LOCAL")
@@ -1009,14 +1009,14 @@ def test_the_command_list_has_no_gh_or_merge_allowance_words() -> None:
 def test_missing_system_gh_refuses_before_reading_credentials(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import cli
 
-    monkeypatch.setattr(merge_mode.trust, "trusted_executable", lambda name: None)
-    monkeypatch.setattr(merge_mode.credentials, "from_env", lambda env: pytest.fail("credential read"))
-    monkeypatch.setattr(merge_mode.credentials, "from_gh", lambda *args, **kwargs: pytest.fail("credential read"))
+    monkeypatch.setattr(trust, "trusted_executable", lambda name: None)
+    monkeypatch.setattr(credentials, "from_env", lambda env: pytest.fail("credential read"))
+    monkeypatch.setattr(credentials, "from_gh", lambda *args, **kwargs: pytest.fail("credential read"))
     err = io.StringIO()
     code = cli.main(["merge", "7", "--repo", REPO, "--head", HEAD], env=rig.env, err=err)
     assert code == 2
     assert "install gh in a system directory" in err.getvalue()
-    assert os.pathsep.join(merge_mode.trust.SYSTEM_EXECUTABLE_DIRS) in err.getvalue()
+    assert os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS) in err.getvalue()
 
 
 def test_merge_token_lookup_uses_selected_executable(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1025,11 +1025,11 @@ def test_merge_token_lookup_uses_selected_executable(rig: Rig, monkeypatch: pyte
 
     def lookup(env: Any, user: str, *, executable: str) -> Any:
         seen.update(env=env, executable=executable)
-        return merge_mode.credentials.Credentials(TOKEN, "gh")
+        return credentials.Credentials(TOKEN, "gh")
 
-    monkeypatch.setattr(merge_mode.credentials, "from_gh", lookup)
+    monkeypatch.setattr(credentials, "from_gh", lookup)
     code, out = rig.go()
     assert code == 0, out
     assert seen["executable"] == "/fake/gh"
-    assert seen["env"]["PATH"] == os.pathsep.join(merge_mode.trust.SYSTEM_EXECUTABLE_DIRS)
-    assert all(env["PATH"] == os.pathsep.join(merge_mode.trust.SYSTEM_EXECUTABLE_DIRS) for env in rig.gh.envs)
+    assert seen["env"]["PATH"] == os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)
+    assert all(env["PATH"] == os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS) for env in rig.gh.envs)

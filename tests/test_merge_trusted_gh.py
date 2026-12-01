@@ -44,7 +44,7 @@ def root_chain(monkeypatch: pytest.MonkeyPatch) -> None:
             return os.stat_result(values)
         return info
 
-    monkeypatch.setattr(trust.os, "lstat", safe_ancestors)
+    monkeypatch.setattr(os, "lstat", safe_ancestors)
 
 
 def test_user_owned_executable_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,7 +113,7 @@ def test_resolved_path_component_symlink_refused(tmp_path: Path, monkeypatch: py
             return os.stat_result(values)
         return info
 
-    monkeypatch.setattr(trust.os, "lstat", replaced_component)
+    monkeypatch.setattr(os, "lstat", replaced_component)
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
     assert trust.trusted_executable("gh") is None
 
@@ -122,7 +122,7 @@ def test_does_not_use_os_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     candidate = executable(tmp_path / "system")
     root_chain(monkeypatch)
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
-    monkeypatch.setattr(trust.os, "access", lambda *args: pytest.fail("os.access called"))
+    monkeypatch.setattr(os, "access", lambda *args: pytest.fail("os.access called"))
     assert trust.trusted_executable("gh") == str(candidate)
 
 
@@ -169,7 +169,7 @@ def test_opened_inode_must_match_walk(tmp_path: Path, monkeypatch: pytest.Monkey
             return original_open(substitute, flags)
         return original_open(path, flags)
 
-    monkeypatch.setattr(trust.os, "open", swapped_open)
+    monkeypatch.setattr(os, "open", swapped_open)
     assert trust.trusted_executable("gh") is None
 
 
@@ -203,5 +203,5 @@ def test_elf_read_error_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     candidate = executable(tmp_path / "system")
     root_chain(monkeypatch)
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
-    monkeypatch.setattr(trust.os, "pread", lambda *args: (_ for _ in ()).throw(OSError("read failed")))
+    monkeypatch.setattr(os, "pread", lambda *args: (_ for _ in ()).throw(OSError("read failed")))
     assert trust.trusted_executable("gh") is None
