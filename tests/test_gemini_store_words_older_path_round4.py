@@ -102,3 +102,19 @@ def test_both_paths_share_one_operand_rule() -> None:
 @pytest.mark.parametrize("word", ["--hide=/proc/x", "--ignore=/dev/null", "--hide=../x"])
 def test_an_option_attached_special_or_dot_dot_value_is_denied_for_ls(word: str) -> None:
     assert class_of(f"ls {word} {ARG}") is not None, word
+
+
+@pytest.mark.parametrize("word", ["~", "~root/x"])
+@pytest.mark.parametrize("name", ["cat", "head", "tail", "wc", "grep -n"])
+def test_a_bare_or_user_tilde_operand_beside_a_store_word_is_denied(name: str, word: str) -> None:
+    """The old code cleared these for the commands of the proof path; the read-only commands (du, ls, stat) already
+    denied them and are pinned in the pins file."""
+    assert class_of(f"{name} {ARG} {word}") is not None, (name, word)
+
+
+@pytest.mark.parametrize("name", ["cat", "head", "tail", "wc", "grep -n"])
+@pytest.mark.parametrize("word", ["$'x'", "$'\\x41'"])
+def test_an_ansi_c_word_beside_a_store_word_is_denied_for_the_file_commands(name: str, word: str) -> None:
+    """ANSI-C words keep their value unknown; these commands are cleared only for operands known at parse time."""
+    assert class_of(f"{name} {word} {ARG}") is not None, (name, word)
+    assert class_of(f"{name} {ARG} {word}") is not None, (name, word)

@@ -127,6 +127,38 @@ def test_the_parser_reports_the_plain_forms_as_pure() -> None:
 
 
 @pytest.mark.parametrize("word", ["~", "~root/x"])
-@pytest.mark.parametrize("name", ["cat", "head", "tail", "wc", "du", "ls", "stat", "grep -n"])
+@pytest.mark.parametrize("name", ["du", "ls", "stat"])
 def test_forms_already_denied_before_the_operand_rule_stay_denied(name: str, word: str) -> None:
+    assert class_of(f"{name} {ARG} {word}") is not None, (name, word)
+
+
+ANSI_STILL_CLEAR = [
+    f"echo {ARG} $'x'",
+    f"echo $'x' {ARG}",
+    f"echo $'\\x41' | grep -c {ARG}",
+    f"printf '%s' $'x' {ARG}",
+    f"printf {ARG} $'x'",
+    "gh issue comment 5 --body $'note " + PROJECT + "'",
+    "gh issue create --title $'t " + PROJECT + "' --body 'b'",
+    "gh issue create --title 't' --body $'b " + PROJECT + "'",
+]
+
+
+@pytest.mark.parametrize("command", ANSI_STILL_CLEAR)
+def test_ansi_c_words_stay_accepted_in_echo_printf_arguments_and_gh_body_and_title(command: str) -> None:
+    assert class_of(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [f"printf $'{PROJECT}'", f"gh issue comment 5 --body 'ok' --label $'{PROJECT}'"],
+)
+def test_ansi_c_words_stay_denied_as_a_printf_format_or_another_gh_option(command: str) -> None:
+    assert class_of(command) is not None, command
+
+
+@pytest.mark.parametrize("name", ["du", "ls", "stat", "git --no-pager rev-parse"])
+@pytest.mark.parametrize("word", ["$'x'", "$'\\x41'"])
+def test_an_ansi_c_word_stays_denied_for_the_read_only_commands(name: str, word: str) -> None:
+    assert class_of(f"{name} {word} {ARG}") is not None, (name, word)
     assert class_of(f"{name} {ARG} {word}") is not None, (name, word)

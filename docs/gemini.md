@@ -266,6 +266,10 @@ config words is cleared only when the text proves it harmless. That proof reads 
   value after the first `=` is such a path or has a `..` segment. `wc`, `du`, `head`, `tail` and `cat` are proven only
   with a short list of flags (and numeric values for `-n`, `-c`, `-d`), so a file-taking option such as
   `--files0-from`, `-X` or `--pid` keeps the denial.
+- An ANSI-C word (dollar then single quote) has no value known at parse time. Beside those words it stays accepted only
+  as an `echo` argument, as a `printf` argument after a quoted format word, and as a literal `gh` `--body` or `--title`
+  value; it is denied for `cat`, `head`, `tail`, `wc`, `du`, `ls`, `stat`, `git` and `grep`, as a `printf` format and as
+  the value of another `gh` option.
 - A relative operand without `..`, or a path that reaches those places through a symlink, cannot be judged from the
   text and is not covered. Reading ordinary files is not decided by this guard: the permission system decides, and a
   rule on sensitive file operands is tracked separately.
