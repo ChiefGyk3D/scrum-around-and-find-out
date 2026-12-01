@@ -967,10 +967,10 @@ def _risk_line(norm: str, low: str) -> bool:
     judged by the same marks without being read further."""
     if len(norm) > LINE_CAP:
         return ("$" in norm or "`" in norm) and bool(_RISK_OPTION.search(low) or "{" in norm)
-    if not _expands(norm):
-        return False
     word = bool(_RISK_OPTION.search(low))
     brace = _has_brace_word(norm)
+    if not brace and not _expands(norm):
+        return False
     if (word or brace) and _expansion_at_command(norm):
         return True
     if (_RISK_FLAG.search(low) or brace) and _expansion_past_first_word(norm):

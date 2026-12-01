@@ -3,7 +3,12 @@
 
 import pytest
 
-from safo.geminibrief import _expansion_at_command, findings
+from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, _expansion_at_command, findings
+
+
+@pytest.mark.parametrize("line", ["$BIN --paid", '"$BIN" --paid'])
+def test_dollar_command_with_paid_option(line: str) -> None:
+    assert {rule for rule, _ in findings(line + "\n", None, ())} == {GEMINI_MATERIAL, GEMINI_PAID}
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,12 @@ def test_partly_quoted_command() -> None:
     assert GEMINI_PAID in rules('"sa"{f,}o --paid\n')
 
 
+@pytest.mark.parametrize("line", ["sa{f,}o --paid", '"sa"{f,}o --paid'])
+def test_brace_command_with_paid_option(line: str) -> None:
+    assert rules(line + "\n") == rules("$BIN --paid\n")
+    assert GEMINI_PAID in rules(line + "\n")
+
+
 def test_large_command_word_is_linear_and_deep_word_fails_closed() -> None:
     def work(size: int) -> None:
         assert _expansion_at_command("x{" + ",".join("abcdefghij" for _ in range(size)) + "} --paid")
