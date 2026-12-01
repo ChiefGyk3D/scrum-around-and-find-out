@@ -557,10 +557,11 @@ def check_dispatch(
     if unknown and not token:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
-            "unknown-model: the model is not a known agent (a placeholder, a fork or an unrecognised name), "
-            "so it may be one that needs the maintainer's OK; name sonnet or haiku, or add the approval token "
-            "from agents.yaml "
-            f"(hooks.approval_token) only once he has said yes; {APPROVAL_NOTE}"
+            "unknown-model: the model is not a known agent. A model-less fork runs on the lead's model, which the "
+            "guard cannot see; a placeholder or an unrecognised model name is refused the same way. Set model to "
+            "sonnet or haiku in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not "
+            "proof of approval: "
+            f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
     if any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)
@@ -595,11 +596,31 @@ def check_dispatch(
     return Verdict(tuple(rules), tuple(reasons), model, local_step, na)
 
 
+def _phrase_in(phrase: str, lowered: str) -> bool:
+    """True when `phrase` (or its plural) is in `lowered`, on word boundaries (`look upstream` is not `look up`)."""
+    phrase = phrase.strip()
+    if not phrase:
+        return False
+
+    def plural(word: str) -> str:
+        if word.endswith("y"):
+            return word[:-1] + "ies"
+        return word + ("es" if word.endswith(("ch", "sh")) else "s")
+
+    words = phrase.rsplit(maxsplit=1)
+    last_plural = plural(words[-1])
+    if len(words) == 2:
+        last_plural = words[0] + " " + last_plural
+    alternatives = {phrase, plural(phrase), last_plural}
+    pattern = "|".join(re.escape(item) for item in alternatives)
+    return re.search(r"(?<!\w)(?:" + pattern + r")(?!\w)", lowered) is not None
+
+
 def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[tuple[str, str]]:
     """(rule, why) for the research rules. Warn only; unknown types fail open with a visible warning."""
     cfg = hooks.research
     lowered = prompt.lower()
-    if not (cfg.route or cfg.ladder) or not any(k in lowered for k in cfg.intent_keywords):
+    if not (cfg.route or cfg.ladder) or not any(_phrase_in(k, lowered) for k in cfg.intent_keywords):
         return []
     if re.search(r"\s+".join(re.escape(w) for w in cfg.na_marker.split()) + r"[ \t]*\S", lowered):
         return []  # a reason must follow on the same line

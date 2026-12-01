@@ -144,6 +144,12 @@ DEFAULT_RESEARCH_KEYWORDS = (
     "official doc",
     "look up",
     "web search",
+    # longer real words the plain substring match used to catch (#765); each is now a phrase of its own
+    "find whatever",
+    "verify whatever",
+    "official document",
+    "official documentation",
+    "web searching",
 )
 # Agent types that carry WebSearch and WebFetch (or reach a host that does). implementer, reviewer, adversarial-reviewer
 # and transcriber do not. Compared without case.
@@ -457,8 +463,8 @@ def _research(r: Reader, value: object) -> Research:
             raise r.fail(f"hooks.research.{key}", "expected true or false")
         flags[key] = flag
     keywords = _strings(r, m.get("intent_keywords", list(default.intent_keywords)), "hooks.research.intent_keywords")
-    if not keywords:
-        raise r.fail("hooks.research.intent_keywords", "needs at least one keyword")
+    if not keywords or any(not keyword.strip() for keyword in keywords):
+        raise r.fail("hooks.research.intent_keywords", "needs at least one non-empty keyword and no empty keywords")
     types = _strings(r, m.get("search_types", list(default.search_types)), "hooks.research.search_types")
     na = r.string(m.get("na_marker", default.na_marker), "hooks.research.na_marker")
     phrases = _strings(r, m.get("lead_phrases", list(default.lead_phrases)), "hooks.research.lead_phrases")
