@@ -530,7 +530,8 @@ def test_child_environment_is_an_exact_allowlist(rig: Rig) -> None:
             "LANG": "C",
             "LC_ALL": "C",
             "TMPDIR": "/tmp",
-            "SAFO_TOKEN_KIND": "test",
+            "SAFO_TOKEN_KIND": "token",
+            "SAFO_TOKEN": TOKEN,
             "SAFO_BOARD": "board",
             "SAFO_EXTRA": "extra",
             "GITHUB_TOKEN": "ambient",
@@ -542,15 +543,17 @@ def test_child_environment_is_an_exact_allowlist(rig: Rig) -> None:
     rig.env.update({"SAFO_AGENTS": "ambient", "SAFO_AGENTS_LOCAL": "ambient"})
     ctx = LocalContext(io.StringIO(), rig.env, NOW, run=rig.gh, which_override=lambda name: "/fake/gh", err=rig.err)
     env = merge_mode.gh_environment(ctx)
-    assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN"}
+    assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GH_PROMPT_DISABLED"}
+    assert env["GH_PROMPT_DISABLED"] == "1"
     rig.env.pop("SAFO_AGENTS")
     rig.env.pop("SAFO_AGENTS_LOCAL")
     code, out = rig.go()
     assert code == 0, out
     for env in rig.gh.envs:
-        assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN"}
+        assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GH_PROMPT_DISABLED"}
         assert env["HOME"] == str(rig.home)
         assert env["GH_TOKEN"] == TOKEN
+        assert env["GH_PROMPT_DISABLED"] == "1"
     assert all(TOKEN not in " ".join(call) for call in rig.gh.calls)
 
 

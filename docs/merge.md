@@ -119,7 +119,7 @@ that deadline and get a 60-second timeout each. There is no unbounded loop.
 ## Credential
 
 The credential is the one the rest of `safo` uses: `SAFO_TOKEN`, else the caller's `gh auth token`. It goes to `gh`
-only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. The child receives only `PATH`, the account database home, `LANG`, `LC_*`, `TMPDIR` when present, and `GH_TOKEN`.
+only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. The child receives only `PATH`, the account database home, `LANG`, `LC_*`, `TMPDIR` when present, `GH_TOKEN`, and `GH_PROMPT_DISABLED=1` to disable interactive prompts.
 
 ## What stays with the owner
 

@@ -63,6 +63,7 @@ def gh_environment(ctx: LocalContext) -> dict[str, str]:
     env = {k: v for k, v in ctx.env.items() if k in {"PATH", "LANG", "TMPDIR"} or k.startswith("LC_")}
     env["HOME"] = str(account_home())
     env["GH_TOKEN"] = creds.token
+    env["GH_PROMPT_DISABLED"] = "1"
     return env
 
 
