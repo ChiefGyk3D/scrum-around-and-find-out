@@ -17,7 +17,7 @@ CLASS_LINE = re.compile(r"^[ \t]*class:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE |
 OVERRIDE_LINE = re.compile(r"^[ \t]*route-override:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 MISSING_TEXT = (
     "pace-route: a Claude agent dispatch needs a line of its own class: <task class>; valid classes: "
-    + ", ".join(sorted([*pace._ROUTES, "security"]))
+    + ", ".join(sorted(set(pace._ROUTES) | CYBER_CLASSES))
 )
 
 
@@ -141,8 +141,9 @@ def route_findings(
         "D": "~/.local/bin/ai-run bash SCRIPT (the Daybreak path)",
     }
     command = commands[letter]
-    if letter == "X" and cls == "second-review":
-        command = "safo-codex-run --class review --prompt-file FILE --worktree DIR"
+    if letter == "X":
+        codex_class = {"public-copy": "copy", "second-review": "review"}.get(cls, "implementer")
+        command = f"safo-codex-run --class {codex_class} --prompt-file FILE --worktree DIR"
     safe_mode = mode if mode in pace.MODES else "unknown"
     text = (
         f"pace-route: class {cls} in mode {safe_mode} uses route {letter}: {command}; "

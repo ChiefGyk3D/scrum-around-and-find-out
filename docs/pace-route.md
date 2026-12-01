@@ -33,7 +33,7 @@ When routing data exists, hooks status shows the current pace decision, or `UNKN
 
 ## Routing health
 
-Session start reports the pace routing mode and the installed guard's required rules. A `ROUTING FAIL` line means the pace is unknown or stale, or a required rule is missing; investigate the reported cause before relying on routing. `safo doctor` checks the same health without writing the pace state and fails when the cache is missing or the check cannot run.
+Session start reports the pace routing mode and the installed guard's required rules. A `ROUTING FAIL` line means the pace is unknown or stale, a required rule is missing, or the installed guard cannot be probed; investigate the reported cause before relying on routing. The check reads the configured Claude hook and asks each recognized direct guard for its rule manifest; legacy guards must be reinstalled. `safo doctor` checks the same health without writing the pace state and fails when the cache is missing or the check cannot run.
 
 ## Self-test
 

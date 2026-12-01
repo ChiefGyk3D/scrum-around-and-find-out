@@ -72,3 +72,5 @@ The command always exits 0. A reader that fails must never block the caller, so 
 `mode=unknown pace=- used=- elapsed=- age=- reason=error` (or a JSON object with an `error` field with `--json`).
 
 Code: `src/safo/pace.py`. Tests: `tests/test_pace.py`.
+
+State updates use a bounded exclusive lock. If the lock is unavailable, the reader returns a decision without writing state.

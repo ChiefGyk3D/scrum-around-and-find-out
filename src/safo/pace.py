@@ -24,6 +24,7 @@ The CLI prints one line and always exits 0, so a broken reader can never block a
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -45,6 +46,7 @@ from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
 WEEK_SECONDS = 7 * 24 * 3600
 STALE_SECONDS = 30 * 60
 FUTURE_SKEW_SECONDS = 5 * 60
+LOCK_WAIT_SECONDS = 0.25
 STEP_DOWN_GAP_SECONDS = 10 * 60
 ELAPSED_FLOOR_PCT = 5.0
 EARLY_WEEK_USED_PCT = 15.0
@@ -206,15 +208,19 @@ def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> 
     return Decision(mode, "ok", pace, used, elapsed, age), new_state
 
 
-def default_cache_path() -> Path:
-    given = os.environ.get("XDG_CACHE_HOME", "")
-    base = Path(given) if given and Path(given).is_absolute() else Path.home() / ".cache"
+def default_cache_path(env: Mapping[str, str] | None = None) -> Path:
+    values = os.environ if env is None else env
+    given = values.get("XDG_CACHE_HOME", "")
+    home = Path(values.get("HOME", str(Path.home())))
+    base = Path(given) if given and Path(given).is_absolute() else home / ".cache"
     return base / "safo" / "claude-usage.json"
 
 
-def default_state_path() -> Path:
-    given = os.environ.get("XDG_STATE_HOME", "")
-    base = Path(given) if given and Path(given).is_absolute() else Path.home() / ".local" / "state"
+def default_state_path(env: Mapping[str, str] | None = None) -> Path:
+    values = os.environ if env is None else env
+    given = values.get("XDG_STATE_HOME", "")
+    home = Path(values.get("HOME", str(Path.home())))
+    base = Path(given) if given and Path(given).is_absolute() else home / ".local" / "state"
     return base / "safo" / "pace-mode.json"
 
 
@@ -289,17 +295,46 @@ def read_decision(
     persist: bool = True,
 ) -> Decision:
     """Read the usage cache and persist the same hysteresis state used by the CLI."""
-    data, why = read_json_reason(cache or default_cache_path())
     state_path = None if no_state else (state or default_state_path())
-    saved = read_json(state_path) if state_path else None
-    decision, new_state = decide(
-        data, time.time() if now is None else now, saved if isinstance(saved, Mapping) else None
-    )
-    if why is not None:
-        decision = _unknown(why)
-    if persist and state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
-        save_state(state_path, new_state)
-    return decision
+
+    def evaluate(write: bool) -> Decision:
+        data, why = read_json_reason(cache or default_cache_path())
+        saved = read_json(state_path) if state_path else None
+        decision, new_state = decide(
+            data, time.time() if now is None else now, saved if isinstance(saved, Mapping) else None
+        )
+        if why is not None:
+            decision = _unknown(why)
+        updated = _num(saved.get("updated")) if isinstance(saved, Mapping) else None
+        new_updated = _num(new_state.get("updated"))
+        if updated is not None and new_updated is not None and new_updated < updated:
+            write = False
+        if write and state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
+            with suppress(OSError):
+                save_state(state_path, new_state)
+        return decision
+
+    if not persist or state_path is None:
+        return evaluate(False)
+    fd = None
+    try:
+        state_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd = os.open(str(state_path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return evaluate(False)
+                time.sleep(0.01)
+        return evaluate(True)
+    except OSError:
+        return evaluate(False)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def current_decision(*, read_only: bool = False) -> Decision | None:

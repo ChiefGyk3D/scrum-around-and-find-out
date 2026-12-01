@@ -59,6 +59,7 @@ def test_session_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_current_and_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(routing_health, "installed_rules", lambda: (True, ""))
     decision = pace.Decision("lean", "ok", age=0)
     monkeypatch.setattr(pace, "read_decision", lambda **kwargs: decision)
     assert pace.current_decision() == decision
@@ -74,6 +75,7 @@ def test_current_and_hook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_doctor_routing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(routing_health, "installed_rules", lambda: (True, ""))
     monkeypatch.setattr(
         prereqs,
         "check_python",
@@ -101,3 +103,38 @@ def test_doctor_routing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "missing"))
     assert doctor.run(ctx, argparse.Namespace()) != 0
     assert "FAIL: routing: ROUTING FAIL: pace UNKNOWN (pace cache missing); routing as hot" in output.getvalue()
+
+
+def test_installed_guard_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard = tmp_path / "safo-guard"
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": str(guard)}]}]
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(routing_health, "settings_path", lambda: settings)
+    guard.write_text('#!/bin/sh\nprintf "no-issue\\n"\n')
+    guard.chmod(0o700)
+    assert not routing_health.installed_rules()[0]
+    guard.write_text('#!/bin/sh\nprintf "pace-route\\nno-local-step\\nunknown-model\\nno-issue\\n"\n')
+    assert routing_health.installed_rules()[0]
+
+
+def test_no_installed_guard_is_not_a_stale_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Nothing installed means nothing can be stale: a fresh home passes; an installed but invalid guard still fails."""
+    settings = tmp_path / "settings.json"
+    monkeypatch.setattr(routing_health, "settings_path", lambda: settings)
+    assert routing_health.installed_rules() == (True, "")
+    settings.write_text("{}")
+    assert routing_health.installed_rules() == (True, "")
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "other"}]}]}}))
+    assert routing_health.installed_rules() == (True, "")
+    settings.write_text("not json")
+    ok, message = routing_health.installed_rules()
+    assert not ok and message.startswith("ROUTING FAIL")

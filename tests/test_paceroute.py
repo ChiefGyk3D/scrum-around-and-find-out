@@ -65,3 +65,24 @@ def test_findings_do_not_echo_brief_or_invalid_mode() -> None:
                 assert secret not in text
                 assert text.startswith("pace-route:")
     assert not paceroute.route_findings("class: design-judgment", True, "hard")
+
+
+def test_missing_lists_every_accepted_class() -> None:
+    from safo.cyber_tier import CYBER_CLASSES
+
+    message = paceroute.MISSING_TEXT
+    for name in set(pace._ROUTES) | CYBER_CLASSES:
+        assert name in message
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("public-copy", "copy"),
+        ("implementer-specified", "implementer"),
+        ("mechanical", "implementer"),
+        ("second-review", "review"),
+    ],
+)
+def test_codex_policy_for_each_x_route(name: str, expected: str) -> None:
+    assert f"--class {expected} " in paceroute.route_findings(f"class: {name}", True, "lockdown")[0][1]

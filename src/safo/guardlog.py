@@ -452,7 +452,7 @@ def guard_lines(env: Mapping[str, str]) -> list[str]:
         lines.append(f"  last flagged: {counts.last_flagged}")
     if any("pace_mode" in row or row.get("diagnostic") == "pace_route_error" for row in rows):
         try:
-            decision = pace.read_decision()
+            decision = pace.read_decision(pace.default_cache_path(env), pace.default_state_path(env), persist=False)
         except Exception:
             decision = pace.Decision("unknown", "error")
         if decision.mode == "unknown":
