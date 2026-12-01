@@ -151,6 +151,17 @@ def _private_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture(autouse=True)
+def _isolated_pace(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep in-process routing at normal pace unless a test opts out."""
+    if request.node.get_closest_marker("real_pace"):
+        return
+    from safo import hooks, pace
+
+    monkeypatch.setattr(hooks, "_pace_mode", lambda: "normal")
+    monkeypatch.setattr(pace, "current_decision", lambda **kwargs: pace.Decision("normal", "ok"))
+
+
+@pytest.fixture(autouse=True)
 def hard_exits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """The guard ends its own process with os._exit; in a test that would end pytest. Every in-process test gets a
     recorder instead (the codes it was asked to exit with). The real-process tests run tests/guard_child.py, which
@@ -254,6 +265,7 @@ def strict_only(_private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "real_pace: use a test-specific pace cache setup")
     if sshkeygen_gate.simulating_absence():
         sshkeygen_gate.install_absence_simulation()
 

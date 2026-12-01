@@ -93,3 +93,5 @@ Names only. Nothing here is a value, and `safo doctor` never reads a secret.
 
 A config used by the Action should hold only what that job needs, because every secret in it is exported to the job. The
 trust boundary around the App key is in the README.
+
+`safo doctor` also checks routing health, including the pace cache and required guard rules. A missing or stale pace cache fails this read-only check; see [routing health](pace-route.md#routing-health).

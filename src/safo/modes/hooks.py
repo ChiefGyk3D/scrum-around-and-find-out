@@ -954,6 +954,7 @@ TOP_LEVEL_COMMANDS = (
     "ready",
     "reconcile",
     "route",
+    "routing-selftest",
     "spend",
     "spend-post",
     "status",
