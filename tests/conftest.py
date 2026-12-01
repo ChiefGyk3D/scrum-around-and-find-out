@@ -153,16 +153,16 @@ def _private_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture(autouse=True)
-def _isolated_pace(_private_home: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolated_pace(_private_home: Path, request: pytest.FixtureRequest) -> None:
     """Give subprocesses a fresh, private normal-pace cache unless a test opts out."""
     if request.node.get_closest_marker("real_pace"):
         return
-    cache = _private_home / "pace-cache"
-    state = _private_home / "pace-state"
+    # The cache lives at the default place under the private HOME (HOME/.cache/safo). The XDG variables stay unset:
+    # they also decide where the guard keeps its own probe state and log (see _private_home), and moving them would
+    # hide the state the real-process guard tests write.
+    cache = _private_home / ".cache"
     cache.mkdir(mode=0o700)
-    state.mkdir(mode=0o700)
     (cache / "safo").mkdir(mode=0o700)
-    (state / "safo").mkdir(mode=0o700)
     now = time.time()
     path = cache / "safo" / "claude-usage.json"
     path.write_text(
@@ -171,8 +171,6 @@ def _isolated_pace(_private_home: Path, request: pytest.FixtureRequest, monkeypa
         )
     )
     path.chmod(0o600)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
-    monkeypatch.setenv("XDG_STATE_HOME", str(state))
 
 
 @pytest.fixture(autouse=True)

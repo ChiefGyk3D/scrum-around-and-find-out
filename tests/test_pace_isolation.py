@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The real guard and its parent test share an isolated pace cache."""
+"""Tests never read the real pace: a private normal-pace cache sits in the private HOME, XDG variables untouched."""
 
-import json
 import os
 import subprocess
 import sys
@@ -11,20 +10,18 @@ from pathlib import Path
 from safo import pace
 
 
-def test_pace_cache_is_private_and_inherited(_private_home: Path) -> None:
+def test_pace_cache_is_private_and_in_the_private_home(_private_home: Path) -> None:
     cache = pace.default_cache_path()
-    assert cache.is_relative_to(Path(os.environ["XDG_CACHE_HOME"]))
-    assert cache.is_relative_to(_private_home)
-    assert Path(os.environ["XDG_STATE_HOME"]).is_relative_to(_private_home)
+    assert cache == _private_home / ".cache" / "safo" / "claude-usage.json"
+    assert "XDG_CACHE_HOME" not in os.environ and "XDG_STATE_HOME" not in os.environ
     data, reason = pace.read_json_reason(cache)
     assert reason is None
     assert pace.decide(data, time.time())[0].mode == "normal"
+
+
+def test_a_subprocess_sees_the_same_private_home(_private_home: Path) -> None:
     output = subprocess.check_output(
-        [
-            sys.executable,
-            "-c",
-            "import json, os; print(json.dumps([os.environ['XDG_CACHE_HOME'], os.environ['XDG_STATE_HOME']]))",
-        ],
+        [sys.executable, "-c", "import os; print(os.environ['HOME'])"],
         text=True,
     )
-    assert json.loads(output) == [os.environ["XDG_CACHE_HOME"], os.environ["XDG_STATE_HOME"]]
+    assert output.strip() == str(_private_home)
