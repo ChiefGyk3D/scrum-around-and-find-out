@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "ChiefGyk3D" }]
-dependencies = ["PyYAML==6.0.3"]
+dependencies = ["PyYAML==6.0.4"]
 
 [project.optional-dependencies]
 passkeys = ["cryptography==50.0.2"]  # Tier 2 passkey approvals only; hash-locked in requirements-passkey.txt
