@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from safo import hooks, pace, routing_health
+from safo import hooks, pace, prereqs, routing_health
 from safo.context import LocalContext
 from safo.modes import doctor
 
@@ -70,12 +70,12 @@ def test_current_and_hook(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_doctor_routing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
-        doctor.prereqs,
+        prereqs,
         "check_python",
-        lambda: doctor.prereqs.Result("python", "present", True),
+        lambda: prereqs.Result("python", "present", True),
     )
-    monkeypatch.setattr(doctor.prereqs, "TOOLS", ())
-    monkeypatch.setattr(doctor.prereqs, "check_extras", lambda home: [])
+    monkeypatch.setattr(prereqs, "TOOLS", ())
+    monkeypatch.setattr(prereqs, "check_extras", lambda home: [])
     output = io.StringIO()
     ctx = Mock(spec=LocalContext, env={}, say=lambda line: print(line, file=output))
     assert doctor.run(ctx, argparse.Namespace()) == 0

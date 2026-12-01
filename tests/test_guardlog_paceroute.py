@@ -3,11 +3,14 @@
 
 import datetime as dt
 import json
+from pathlib import Path
+
+import pytest
 
 from safo import guardlog, hooks, pace
 
 
-def test_schema_and_writer():
+def test_schema_and_writer() -> None:
     old = hooks.log_record("2026-11-30T12:00:00", "allow", "warn", None, True)
     assert guardlog.valid_record(old)
     verdict = hooks.Verdict((), (), "", False, False, "security-review", "hard", "D", "a valid override reason")
@@ -19,7 +22,7 @@ def test_schema_and_writer():
     assert "class" not in hooks.log_record(old["ts"], "allow", "warn", hooks.Verdict((), (), "", False, False), True)
 
 
-def test_status(tmp_path, monkeypatch):
+def test_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(guardlog, "state_dir", lambda env: tmp_path)
     monkeypatch.setattr(pace, "read_decision", lambda: pace.Decision("hard", "ok", 1.4, 70, 50))
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
@@ -38,7 +41,7 @@ def test_status(tmp_path, monkeypatch):
     assert "  pace: UNKNOWN (no-cache), routing hot" in guardlog.guard_lines({})
 
 
-def test_legacy_status_has_no_pace_lines(tmp_path, monkeypatch):
+def test_legacy_status_has_no_pace_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(guardlog, "state_dir", lambda env: tmp_path)
     row = hooks.log_record("2026-11-30T12:00:00", "allow", "warn", None, True)
     (tmp_path / guardlog.LOG_NAME).write_text(json.dumps(row) + "\n")
@@ -46,7 +49,7 @@ def test_legacy_status_has_no_pace_lines(tmp_path, monkeypatch):
     assert not any("pace" in line for line in lines)
 
 
-def test_routing_error_is_logged_and_counted(tmp_path, monkeypatch):
+def test_routing_error_is_logged_and_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(guardlog, "state_dir", lambda env: tmp_path)
     monkeypatch.setattr(pace, "read_decision", lambda: pace.Decision("unknown", "error"))
     verdict = hooks.Verdict(("pace-route",), (), "", False, False, pace_route_error=True)

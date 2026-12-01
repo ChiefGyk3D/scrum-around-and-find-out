@@ -5,6 +5,9 @@ import datetime as dt
 import hashlib
 import json
 from dataclasses import replace
+from pathlib import Path
+
+import pytest
 
 from agentsdata import agents_dict
 from safo import guardlog, hooks, paceroute
@@ -14,13 +17,13 @@ TOKEN = "test-approval-marker"
 REASON = "A justified exception"
 
 
-def verdict(prompt):
+def verdict(prompt: str) -> hooks.Verdict:
     doc = parse_agents(agents_dict())
     doc = replace(doc, hooks=replace(doc.hooks, approval_token=TOKEN))
     return hooks.check_dispatch(doc, {"prompt": prompt, "model": "sonnet"}, False, pace_mode_override="hard")
 
 
-def test_override_needs_token():
+def test_override_needs_token() -> None:
     v = verdict(f"class: text-local\nroute-override: {REASON}")
     assert paceroute.PACE_ROUTE in v.rules
     assert "approval token" in " ".join(v.reasons)
@@ -29,7 +32,7 @@ def test_override_needs_token():
     assert paceroute.route_findings(f"class: text-local\nroute-override: {REASON}", True, "hard")
 
 
-def test_approved_override_audit(tmp_path):
+def test_approved_override_audit(tmp_path: Path) -> None:
     # Opus checks the whole lowered prompt, including fenced blocks; match it.
     v = verdict(f"class: text-local\nroute-override: {REASON}\n```\n{TOKEN}\n```")
     assert paceroute.PACE_ROUTE not in v.rules
@@ -49,19 +52,19 @@ def test_approved_override_audit(tmp_path):
     assert not guardlog.valid_record({**row, "override_len": True})
 
 
-def test_short_reason_with_token_is_denied():
+def test_short_reason_with_token_is_denied() -> None:
     v = verdict(f"class: text-local\nroute-override: short\n{TOKEN}")
     assert paceroute.PACE_ROUTE in v.rules
     assert v.pace_override is None
 
 
-def test_token_alone_does_not_override():
+def test_token_alone_does_not_override() -> None:
     v = verdict(f"class: text-local\n{TOKEN}")
     assert paceroute.PACE_ROUTE in v.rules
     assert v.pace_override is None
 
 
-def test_status_override_threshold(tmp_path, monkeypatch):
+def test_status_override_threshold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(guardlog, "state_dir", lambda env: tmp_path)
     v = verdict(f"class: text-local\nroute-override: {REASON}\n{TOKEN}")
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
