@@ -2,6 +2,7 @@
 """The merge credential is only given to a trusted system executable."""
 
 import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,52 +19,99 @@ def executable(directory: Path, mode: int = 0o755) -> Path:
     return path
 
 
+def root_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "_owner_uid", lambda info: 0, raising=False)
+    # The sandbox's /tmp may be writable; simulate safe ancestors outside the fixture.
+    original = os.lstat
+
+    def safe_ancestors(path: str | Path) -> os.stat_result:
+        info = original(path)
+        if str(path) == "/tmp":
+            values = list(info)
+            values[0] = stat.S_IFDIR | 0o755
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(trust.os, "lstat", safe_ancestors)
+
+
+def test_user_owned_executable_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") is None
+
+
 def test_ignores_caller_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     attacker = executable(tmp_path / "attacker")
     good = executable(tmp_path / "system")
+    root_chain(monkeypatch)
     monkeypatch.setenv("PATH", str(attacker.parent))
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(good.parent),))
     assert trust.trusted_executable("gh") == str(good)
 
 
-@pytest.mark.parametrize("mode", [0o775, 0o757])
-def test_writable_file_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int) -> None:
-    bad = executable(tmp_path / "bad", mode)
-    good = executable(tmp_path / "good")
-    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(bad.parent), str(good.parent)))
-    assert trust.trusted_executable("gh") == str(good)
-
-
-def test_writable_directory_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bad = executable(tmp_path / "bad")
-    bad.parent.chmod(0o775)
-    good = executable(tmp_path / "good")
-    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(bad.parent), str(good.parent)))
-    assert trust.trusted_executable("gh") == str(good)
-
-
-def test_foreign_owner_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bad = executable(tmp_path / "bad")
-    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(bad.parent),))
-    judge = trust._judge
-
-    def foreign_owner(info: os.stat_result, *, allow_root: bool = False) -> None:
-        values = list(info)
-        values[4] = 123456789
-        judge(os.stat_result(values), allow_root=allow_root)
-
-    monkeypatch.setattr(trust, "_judge", foreign_owner)
+@pytest.mark.parametrize("part", ["file", "parent", "ancestor"])
+def test_non_root_at_each_depth_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    candidate = executable(tmp_path / "ancestor" / "parent")
+    root_chain(monkeypatch)
+    target = {"file": candidate, "parent": candidate.parent, "ancestor": candidate.parent.parent}[part]
+    target_ino = target.lstat().st_ino
+    monkeypatch.setattr(trust, "_owner_uid", lambda info: 12345 if info.st_ino == target_ino else 0, raising=False)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
     assert trust.trusted_executable("gh") is None
 
 
-def test_symlink_to_writable_directory_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    target = executable(tmp_path / "writable")
-    target.parent.chmod(0o777)
+@pytest.mark.parametrize(
+    "part,mode", [("file", 0o775), ("file", 0o757), ("parent", 0o775), ("parent", 0o757), ("parent", 0o1777)]
+)
+def test_writable_components_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, part: str, mode: int) -> None:
+    candidate = executable(tmp_path / "system")
+    (candidate if part == "file" else candidate.parent).chmod(mode)
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") is None
+
+
+@pytest.mark.parametrize("mode,owner", [(0o1777, 0), (0o755, 12345)])
+def test_symlink_into_unsafe_directory_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, owner: int
+) -> None:
+    target = executable(tmp_path / "unsafe")
+    target.parent.chmod(mode)
     system = tmp_path / "system"
     system.mkdir()
     (system / "gh").symlink_to(target)
+    root_chain(monkeypatch)
+    unsafe_ino = target.parent.lstat().st_ino
+    monkeypatch.setattr(trust, "_owner_uid", lambda info: owner if info.st_ino == unsafe_ino else 0, raising=False)
     monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(system),))
     assert trust.trusted_executable("gh") is None
+
+
+def test_resolved_path_component_symlink_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    root_chain(monkeypatch)
+    original = os.lstat
+
+    def replaced_component(path: str | Path) -> os.stat_result:
+        info = original(path)
+        if Path(path) == candidate.parent:
+            values = list(info)
+            values[0] = stat.S_IFLNK | 0o777
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(trust.os, "lstat", replaced_component)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    assert trust.trusted_executable("gh") is None
+
+
+def test_does_not_use_os_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    candidate = executable(tmp_path / "system")
+    root_chain(monkeypatch)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(candidate.parent),))
+    monkeypatch.setattr(trust.os, "access", lambda *args: pytest.fail("os.access called"))
+    assert trust.trusted_executable("gh") == str(candidate)
 
 
 def test_explicit_gh_never_searches_path(tmp_path: Path) -> None:

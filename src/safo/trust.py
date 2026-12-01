@@ -139,18 +139,39 @@ def _open_checked(
     return file_fd, info
 
 
+def _owner_uid(info: os.stat_result) -> int:
+    """Return the owner of a path component."""
+    return info.st_uid
+
+
+def _strict_executable_chain(path: Path) -> bool:
+    """Require a root-owned executable and root-owned, non-writable directory chain."""
+    parts = path.parts
+    current = Path(parts[0])
+    for part in parts[1:]:
+        info = os.lstat(current)
+        if not stat.S_ISDIR(info.st_mode) or _owner_uid(info) != 0 or info.st_mode & GROUP_OR_OTHER_WRITE:
+            return False
+        current /= part
+    info = os.lstat(current)
+    return bool(
+        stat.S_ISREG(info.st_mode)
+        and _owner_uid(info) == 0
+        and not info.st_mode & GROUP_OR_OTHER_WRITE
+        and info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    )
+
+
 def trusted_executable(name: str) -> str | None:
-    """Find an executable in the fixed system directories, checking its resolved path and directory chain."""
+    """Find an executable in fixed system directories with a root-controlled resolved path."""
     if not name or os.path.basename(name) != name or name in (".", ".."):
         return None
     for directory in SYSTEM_EXECUTABLE_DIRS:
         try:
             path = Path(directory, name).resolve(strict=True)
-            fd, info = _open_checked(path, allow_root=True)
-            os.close(fd)
-            if info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) and os.access(path, os.X_OK):
+            if _strict_executable_chain(path):
                 return str(path)
-        except (OSError, ConfigError, RuntimeError):
+        except (OSError, RuntimeError):
             continue
     return None
 
