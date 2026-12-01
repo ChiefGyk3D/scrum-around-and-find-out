@@ -64,7 +64,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if words == ["--rules"]:
         from safo.hooks import RULES
 
-        print("\n".join(RULES))
+        rules_ctx = LocalContext(sys.stdout, os.environ, dt.datetime.now(dt.UTC))
+        for rule in RULES:
+            rules_ctx.say(rule)
         return 0
     hooks.arm_process_clock()  # the budget counts from the start of the process
     ctx = LocalContext(sys.stdout, os.environ, dt.datetime.now(dt.UTC))

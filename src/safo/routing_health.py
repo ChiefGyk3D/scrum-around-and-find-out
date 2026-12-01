@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read-only health check for the installed pace routing guard."""
 
-import json
 import math
 import os
 import shlex
@@ -9,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from safo import hooks, pace
+from safo import bounded, hooks, pace
 
 REQUIRED_RULES = ("pace-route", "no-local-step", "unknown-model", "no-issue")
 _REASONS = frozenset(
@@ -67,7 +66,7 @@ def installed_rules() -> tuple[bool, str]:
     """Probe every recognized installed guard without executing a shell."""
     try:
         try:
-            settings = json.loads(settings_path().read_text(encoding="utf-8"))
+            settings = bounded.read_json(settings_path())
         except FileNotFoundError:
             return True, ""  # no Claude settings at all: no guard is installed, so none can be stale
         groups = settings.get("hooks", {}).get("PreToolUse")
