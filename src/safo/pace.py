@@ -83,7 +83,7 @@ def route(task_class: str, mode: object) -> str:
     row = _ROUTES.get(task_class)
     if row is None:
         raise ValueError(f"unknown task class: {task_class!r}")
-    return row[LADDER.index(mode)] if mode in LADDER else row[0]  # unknown routes like normal (design section 6)
+    return row[LADDER.index(mode)] if mode in LADDER else row[LADDER.index("lean")]  # unknown routes like lean
 
 
 @dataclass(frozen=True)

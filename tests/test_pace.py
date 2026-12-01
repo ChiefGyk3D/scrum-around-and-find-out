@@ -279,10 +279,10 @@ def test_security_review_never_reads_the_mode_1000_random_inputs() -> None:
     assert pace.route("security-review", Tripwire()) == "D"
 
 
-def test_other_classes_follow_the_table_and_unknown_routes_as_normal() -> None:
+def test_other_classes_follow_the_table_and_unknown_routes_as_lean() -> None:
     assert pace.route("implementer-specified", "normal") == "C"
     assert pace.route("implementer-specified", "shift") == "X"
-    assert pace.route("implementer-specified", "unknown") == "C"
+    assert pace.route("implementer-specified", "unknown") == "X"
     assert pace.route("design-judgment", "lockdown") == "C"
     assert pace.route("mechanical", "hard") == "L"
     with pytest.raises(ValueError, match="unknown task class"):

@@ -64,7 +64,7 @@ The engines are `L` the local model, `X` the Codex general model, `D` the Codex 
 script. For example, specified implementer work and second reviews go to `C` in `normal` and to `X` from `shift` up;
 mechanical work moves to the local model in `hard` and to Codex in `lockdown`; design judgment stays on `C`; a merge
 or CI wait is always a script. Security review is decided before the mode is looked at: it goes to the security tier in
-every mode, and no pace can move it. An `unknown` mode routes like `normal`.
+every mode, and no pace can move it. An `unknown` mode routes like `lean`.
 
 ## Exit codes and failure
 
