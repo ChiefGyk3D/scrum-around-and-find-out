@@ -8,8 +8,10 @@ purpose: the fake GraphQL server in tests/fakegh answers on 127.0.0.1.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import socket
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -151,6 +153,29 @@ def _private_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture(autouse=True)
+def _isolated_pace(_private_home: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give subprocesses a fresh, private normal-pace cache unless a test opts out."""
+    if request.node.get_closest_marker("real_pace"):
+        return
+    cache = _private_home / "pace-cache"
+    state = _private_home / "pace-state"
+    cache.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    (cache / "safo").mkdir(mode=0o700)
+    (state / "safo").mkdir(mode=0o700)
+    now = time.time()
+    path = cache / "safo" / "claude-usage.json"
+    path.write_text(
+        json.dumps(
+            {"windows": [{"label": "weekly", "used_percent": 10, "resets_at": now + 6 * 86400, "captured_at": now}]}
+        )
+    )
+    path.chmod(0o600)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+
+
+@pytest.fixture(autouse=True)
 def hard_exits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """The guard ends its own process with os._exit; in a test that would end pytest. Every in-process test gets a
     recorder instead (the codes it was asked to exit with). The real-process tests run tests/guard_child.py, which
@@ -254,6 +279,7 @@ def strict_only(_private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "real_pace: use a test-specific pace cache setup")
     if sshkeygen_gate.simulating_absence():
         sshkeygen_gate.install_absence_simulation()
 
