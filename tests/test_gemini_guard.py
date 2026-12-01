@@ -658,7 +658,7 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         # the cross-line reader: run only on a brief the prefilter already passed, and acts only with safo and gemini
         "_ASSIGNED", "_PRINTF_NAME", "_LOOP_NAME", "_READ_NAME", "_REFERENCE", "_ANSI_ESCAPE", "_FUNCTION",
         "_RISK_TOKEN", "_PAID_TOKEN", "_GEMINI_WORD", "_SHELL_C", "_ASSIGNMENT_WORD", "_DOLLAR", "_BACKTICK_CMD",
-        "_COMMAND_START", "_GEMINI_OPTION", "_RISK_OPTION", "_RISK_FLAG",
+        "_COMMAND_START", "_GEMINI_OPTION", "_EXACT_OPTION", "_RISK_OPTION", "_RISK_FLAG",
         "RECORD_ID",
         # the Bash command check (#209) is its own scan of a shell command, not a brief detector
         "_SHELL_KEY", "_SHELL_PROJECT", "_SHELL_CONFIG", "_SECRET_TOOL", "_NETWORK_TOOL",

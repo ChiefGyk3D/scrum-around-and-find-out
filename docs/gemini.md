@@ -307,4 +307,6 @@ A brace list in command position is treated as a built command, including after
 command prefixes and shell operators. Fully quoted brace words and brace lists
 used only as arguments do not trigger this command-position check. Partly
 quoted words containing a brace are treated conservatively as expansions.
-A brace-built command beside a Gemini-risk option is blocked like a dollar-built command. Wrapper options and assignments are considered when locating the command; unreadable and oversized lines are handled conservatively. A brace-built command alone is not a Gemini-risk signal.
+A brace list anywhere on a line with a Gemini-risk option is blocked, including inside a quoted shell command or after a wrapper. A brace list alone is not a Gemini-risk signal. Shell backslash-newline continuations are folded before analysis; an even run of backslashes does not continue the line. Unreadable and oversized lines are handled conservatively.
+
+`LINE_CAP` bounds how much of a line is analyzed in depth; the initial scans still take linear time in the event size. Callers must bound event size externally.
