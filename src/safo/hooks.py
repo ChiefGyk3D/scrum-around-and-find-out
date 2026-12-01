@@ -273,7 +273,14 @@ def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str =
             "and reason."
         )
     extra = runner_message(runner)
-    return f"{local} {extra}" if extra else local
+    from safo import routing_health
+
+    prefix = f"{local} {extra}" if extra else local
+    try:
+        _, routing = routing_health.current_routing_status()
+    except Exception:
+        routing = "ROUTING FAIL: the routing check itself failed to run"
+    return f"{prefix} {routing}"
 
 
 def session_output(message: str) -> str:
@@ -521,10 +528,8 @@ def known_agents(doc: AgentsFile, model: str) -> list[Agent]:
 
 
 def _pace_mode() -> str:
-    try:
-        return pace.read_decision().mode
-    except Exception:
-        return "unknown"
+    decision = pace.current_decision()
+    return decision.mode if decision is not None else "unknown"
 
 
 def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:

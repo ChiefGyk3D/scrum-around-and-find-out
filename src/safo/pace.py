@@ -282,7 +282,12 @@ def _json_safe_text(error: BaseException) -> str:
 
 
 def read_decision(
-    cache: Path | None = None, state: Path | None = None, *, no_state: bool = False, now: float | None = None
+    cache: Path | None = None,
+    state: Path | None = None,
+    *,
+    no_state: bool = False,
+    now: float | None = None,
+    persist: bool = True,
 ) -> Decision:
     """Read the usage cache and persist the same hysteresis state used by the CLI."""
     data, why = read_json_reason(cache or default_cache_path())
@@ -293,9 +298,17 @@ def read_decision(
     )
     if why is not None:
         decision = _unknown(why)
-    if state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
+    if persist and state_path is not None and new_state != (saved if isinstance(saved, Mapping) else {}):
         save_state(state_path, new_state)
     return decision
+
+
+def current_decision(*, read_only: bool = False) -> Decision | None:
+    """Read the guard decision, optionally without changing hysteresis state."""
+    try:
+        return read_decision(persist=False) if read_only else read_decision()
+    except Exception:
+        return None
 
 
 def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:

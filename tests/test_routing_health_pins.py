@@ -1,0 +1,15 @@
+"""Already-passing session and guard behavior pinned alongside routing health."""
+
+from safo import hooks, pace, routing_health
+
+
+def test_session_retains_local_and_runner_prefix(monkeypatch):
+    monkeypatch.setattr(routing_health, "current_routing_status", lambda: (True, "Routing: PASS mode=normal"))
+    message = hooks.session_message(None, {}, hooks.RUNNER_OK)
+    assert message.startswith("Local LLM: not checked (agents.yaml could not be read)")
+    assert "Runner: reachable. Routing: PASS mode=normal" in message
+
+
+def test_guard_still_uses_current_decision(monkeypatch):
+    monkeypatch.setattr(pace, "read_decision", lambda: pace.Decision("hard", "ok"))
+    assert hooks._pace_mode() == "hard"

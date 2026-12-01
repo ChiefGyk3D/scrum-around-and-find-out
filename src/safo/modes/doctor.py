@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from safo import prereqs
+from safo import prereqs, routing_health
 from safo.context import LocalContext
 from safo.errors import EXIT_DRIFT, EXIT_OK
 from safo.modes import LocalMode, register_local
@@ -38,9 +38,17 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     results += prereqs.check_extras(home)
     for r in results:
         ctx.say(describe(r))
+    try:
+        routing_ok, routing_line = routing_health.current_routing_status()
+    except Exception:
+        routing_ok, routing_line = False, "ROUTING FAIL: the routing check itself failed to run"
+    ctx.say(routing_line)
+    if not routing_ok:
+        ctx.say(f"FAIL: routing: {routing_line}")
     failing = [r.name for r in results if r.failing]
     if failing:
         ctx.say(f"FAIL: required and not satisfied: {', '.join(failing)}. See docs/prerequisites.md")
+    if failing or not routing_ok:
         return EXIT_DRIFT
     ctx.say("OK: every required prerequisite is present")
     return EXIT_OK

@@ -30,3 +30,7 @@ The dispatch guard applies this rule to Claude agents and unknown or model-less 
 Routing rows carry optional `class` (a validated task or security class), `pace_mode` (the pace decision at dispatch), `route` (L, X, D, C or S), and `override` (true when a valid override suppressed a routing finding). The existing `mode` key remains the guard's warn/block mode. A missing or invalid class is omitted; override reasons are never logged. Old rows remain valid. A routing check exception is recorded as the `pace_route_error` diagnostic.
 
 When routing data exists, hooks status shows the current pace decision, or `UNKNOWN` and its reason when routing is hot. It counts pace-route denials, overrides and warnings over retained history, and shows sorted `class:route=count` pairs for the last seven days (UTC). A separate count reports routing check errors. Denials and warnings count rows carrying the pace-route finding, including rows with other findings.
+
+## Routing health
+
+Session start reports the pace routing mode and the installed guard's required rules. A `ROUTING FAIL` line means the pace is unknown or stale, or a required rule is missing; investigate the reported cause before relying on routing. `safo doctor` checks the same health without writing the pace state and fails when the cache is missing or the check cannot run.
