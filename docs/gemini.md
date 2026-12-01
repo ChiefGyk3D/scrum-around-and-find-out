@@ -302,3 +302,8 @@ config words is cleared only when the text proves it harmless. That proof reads 
    `safo gemini paid-dryrun` (no call, no charge).
 4. The agent entry, the shape and the board option are in `agents.yaml` and the board files. A live `agents.yaml` and a
    live project need the same additions by hand; `safo audit` reports the missing Agent option.
+
+A brace list in command position is treated as a built command, including after
+command prefixes and shell operators. Fully quoted brace words and brace lists
+used only as arguments do not trigger this command-position check. Partly
+quoted words containing a brace are treated conservatively as expansions.

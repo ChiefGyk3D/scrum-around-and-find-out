@@ -873,6 +873,9 @@ def _expansion_at_command(text: str) -> bool:
             continue  # NAME=value before the command word: the value is judged as an assignment, not as the command
         if at_start and _DOLLAR.search(t.value):
             return True
+        # Match the existing conservative treatment of partly quoted brace words.
+        if at_start and "{" in t.value and not (t.quoted and not t.mixed) and (t.mixed or _brace_list(t.value)):
+            return True
         at_start = at_start and t.value in _PREFIX_WORDS
     return False
 
