@@ -34,6 +34,7 @@ from typing import Any
 from safo import pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
+from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsSource, findings
 from safo.guardlog import (
@@ -499,6 +500,7 @@ class Verdict:
     pace_mode: str | None = None
     pace_route: str | None = None
     pace_override: str | None = None
+    pace_route_error: bool = False
 
 
 FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
@@ -604,6 +606,7 @@ def check_dispatch(
     pace_mode = None
     pace_route = None
     pace_override = None
+    pace_route_error = False
     try:
         pace_mode = _pace_mode()
         claude = _claude_dispatch(doc, raw, tool_input)
@@ -616,6 +619,7 @@ def check_dispatch(
             if claude and pace_route != "C":
                 pace_override = paceroute.parse_override(prompt)
     except Exception:
+        pace_route_error = True
         rules.append(paceroute.PACE_ROUTE)
         reasons.append("pace-route: the routing check failed, so the brief is blocked")
     try:
@@ -629,7 +633,16 @@ def check_dispatch(
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
     return Verdict(
-        tuple(rules), tuple(reasons), model, local_step, na, pace_class, pace_mode, pace_route, pace_override
+        tuple(rules),
+        tuple(reasons),
+        model,
+        local_step,
+        na,
+        pace_class,
+        pace_mode,
+        pace_route,
+        pace_override,
+        pace_route_error,
     )
 
 
@@ -742,6 +755,17 @@ def log_record(
         "health": health,
         "diagnostic": diagnostic,
     }
+    if verdict:
+        if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
+            record["class"] = verdict.pace_class
+        if verdict.pace_mode in pace.MODES:
+            record["pace_mode"] = verdict.pace_mode
+        if verdict.pace_route in ("L", "X", "D", "C", "S"):
+            record["route"] = verdict.pace_route
+        if verdict.pace_override is not None:
+            record["override"] = True
+        if verdict.pace_route_error:
+            record["diagnostic"] = "pace_route_error"
     if check_ms is not None:
         record["check_ms"] = check_ms
     return record

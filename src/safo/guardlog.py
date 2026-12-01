@@ -22,7 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from safo import pace
 from safo.bounded import MAX_BYTES, loads, read_bounded
+from safo.cyber_tier import may_use_cyber_tier
 
 MODES = ("warn", "block")
 DEFAULT_MODE = "warn"
@@ -150,6 +152,7 @@ DIAGNOSTICS = (
     "unexpected",
     "repo-changed",
     "repo-unbound",
+    "pace_route_error",  # the pace routing check raised
     "gemini-deny",  # a model-service rule hit (#364): a denial, not a failure
 )
 CHECK_MS_CAP = 600_000  # a recorded check duration above this is not a measurement
@@ -280,7 +283,18 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    if not isinstance(row, dict) or set(row) not in (keys, {*keys, "check_ms"}):
+    optional = {"check_ms", "class", "pace_mode", "route", "override"}
+    if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "class" in row and (
+        not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))
+    ):
+        return False
+    if "pace_mode" in row and row["pace_mode"] not in pace.MODES:
+        return False
+    if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
+        return False
+    if "override" in row and type(row["override"]) is not bool:
         return False
     if "check_ms" in row and not (
         type(row["check_ms"]) is int
@@ -408,6 +422,9 @@ def guard_lines(env: Mapping[str, str]) -> list[str]:
     lines.append(
         f"  {counts.total} dispatches since {counts.since}: " + ", ".join(f"{k} {v}" for k, v in counts.decisions)
     )
+    route_errors = sum(r.get("diagnostic") == "pace_route_error" for r in rows)
+    if route_errors:
+        lines.append(f"  pace routing check errors: {route_errors}")
     if counts.service_denials:
         lines.append(f"  model-service denials: {counts.service_denials}")
     if counts.parse_failures:
@@ -426,4 +443,33 @@ def guard_lines(env: Mapping[str, str]) -> list[str]:
         lines.append("  rules flagged: " + ", ".join(f"{k} {v}" for k, v in counts.rules))
     if counts.last_flagged:
         lines.append(f"  last flagged: {counts.last_flagged}")
+    if any("pace_mode" in row or row.get("diagnostic") == "pace_route_error" for row in rows):
+        try:
+            decision = pace.read_decision()
+        except Exception:
+            decision = pace.Decision("unknown", "error")
+        if decision.mode == "unknown":
+            lines.append(f"  pace: UNKNOWN ({decision.reason}), routing hot")
+        else:
+
+            def fmt(value: float | None, spec: str) -> str:
+                return "-" if value is None else format(value, spec)
+
+            lines.append(
+                f"  pace: mode={decision.mode} pace={fmt(decision.pace, '.2f')}x "
+                f"used={fmt(decision.used, '.0f')} elapsed={fmt(decision.elapsed, '.1f')}"
+            )
+        denied = sum(r["decision"] == "deny" and "pace-route" in r["rules"] for r in rows)
+        warned = sum(r["decision"] == "warn" and "pace-route" in r["rules"] for r in rows)
+        overrides = sum(r.get("override") is True for r in rows)
+        lines.append(f"  pace-route: {denied} denied, {overrides} overrides, {warned} warned")
+        now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+        pairs = Counter(
+            (r["class"], r["route"])
+            for r in rows
+            if "class" in r and "route" in r and now - dt.timedelta(days=7) <= dt.datetime.fromisoformat(r["ts"]) <= now
+        )
+        lines.append(
+            "  pace-route last 7 days: " + ", ".join(f"{c}:{route}={n}" for (c, route), n in sorted(pairs.items()))
+        )
     return lines

@@ -2,7 +2,7 @@
 
 A Claude agent brief declares its task on a line of its own, for example `class: text-local`. Keys are case-insensitive and may be indented; class names are case-insensitive. The first class marker outside a triple-backtick fenced block wins, including when its value is invalid. An absent or unknown class is reported in shift, lean, hard, lockdown and unknown modes, but not normal mode.
 
-A deliberate exception uses its own line, `route-override: <reason>`. The reason must contain at least 12 characters, including at least eight letters or digits. Markers inside triple-backtick fences do not count. The dispatch guard carries a valid override reason in its verdict when it suppresses a non-Claude route; the current log writer does not yet record it.
+A deliberate exception uses its own line, `route-override: <reason>`. The reason must contain at least 12 characters, including at least eight letters or digits. Markers inside triple-backtick fences do not count. The dispatch guard carries a valid override reason in its verdict when it suppresses a non-Claude route; the log records only that the override was used, never its reason.
 
 | Class | normal | shift | lean | hard | lockdown | unknown |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -24,3 +24,9 @@ Security classes are those accepted by `safo.cyber_tier.may_use_cyber_tier`. Unk
 - D: `~/.local/bin/ai-run bash SCRIPT` (the Daybreak path).
 
 The dispatch guard applies this rule to Claude agents and unknown or model-less dispatches. Known non-Claude agents are not routed by it. In block mode a finding denies dispatch; in warn mode it warns. If the pace reader fails, the mode is unknown, which uses the lean routes and requires a class line. If the routing check itself fails, the guard adds a finding.
+
+## Log and status
+
+Routing rows carry optional `class` (a validated task or security class), `pace_mode` (the pace decision at dispatch), `route` (L, X, D, C or S), and `override` (true when a valid override suppressed a routing finding). The existing `mode` key remains the guard's warn/block mode. A missing or invalid class is omitted; override reasons are never logged. Old rows remain valid. A routing check exception is recorded as the `pace_route_error` diagnostic.
+
+When routing data exists, hooks status shows the current pace decision, or `UNKNOWN` and its reason when routing is hot. It counts pace-route denials, overrides and warnings over retained history, and shows sorted `class:route=count` pairs for the last seven days (UTC). A separate count reports routing check errors. Denials and warnings count rows carrying the pace-route finding, including rows with other findings.
