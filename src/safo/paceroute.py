@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pure checks for routing Claude dispatches according to the current pace."""
+
+from __future__ import annotations
+
+import re
+
+from safo import pace
+from safo.cyber_tier import may_use_cyber_tier
+
+PACE_ROUTE = "pace-route"
+CLASS_LINE = re.compile(r"^[ \t]*class:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
+OVERRIDE_LINE = re.compile(r"^[ \t]*route-override:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
+MISSING_TEXT = (
+    "pace-route: a Claude agent dispatch needs a line of its own class: <task class>; valid classes: "
+    + ", ".join(sorted([*pace._ROUTES, "security"]))
+)
+
+
+def _outside_fences(prompt: str) -> str:
+    lines = []
+    fenced = False
+    for line in prompt.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            lines.append("")
+        else:
+            lines.append("" if fenced else line)
+    return "\n".join(lines)
+
+
+def parse_class(prompt: str) -> str | None:
+    """Return the first class marker's validated value; an invalid first marker wins too."""
+    match = CLASS_LINE.search(_outside_fences(prompt))
+    if not match:
+        return None
+    cls = match.group(1).strip().lower()
+    return cls if cls in pace._ROUTES or may_use_cyber_tier(cls) else None
+
+
+def parse_override(prompt: str) -> str | None:
+    """Return the first sufficiently substantial override outside fenced blocks."""
+    match = OVERRIDE_LINE.search(_outside_fences(prompt))
+    if not match:
+        return None
+    reason = match.group(1).strip()
+    return reason if len(reason) >= 12 and sum(char.isalnum() for char in reason) >= 8 else None
+
+
+override_reason = parse_override
+
+
+def route_findings(prompt: str, claude_dispatch: bool, mode: str) -> list[tuple[str, str]]:
+    """Check a Claude dispatch without including unvalidated prompt content in findings."""
+    if not claude_dispatch:
+        return []
+    cls = parse_class(prompt)
+    if cls is None:
+        return [(PACE_ROUTE, MISSING_TEXT)] if mode in pace.MODES and mode != "normal" else []
+    letter = pace.route(cls, mode)
+    if letter == "C" or parse_override(prompt) is not None:
+        return []
+    commands = {
+        "X": "safo-codex-run --class implementer --prompt-file FILE --worktree DIR",
+        "L": 'llm-local --task LABEL "PROMPT" < /dev/null',
+        "S": "run it yourself as a background command, no agent",
+        "D": "~/.local/bin/ai-run bash SCRIPT (the Daybreak path)",
+    }
+    command = commands[letter]
+    if letter == "X" and cls == "second-review":
+        command = "safo-codex-run --class review --prompt-file FILE --worktree DIR"
+    safe_mode = mode if mode in pace.MODES else "unknown"
+    text = (
+        f"pace-route: class {cls} in mode {safe_mode} uses route {letter}: {command}; "
+        "or add a line of its own route-override: <reason> with a real reason."
+    )
+    return [(PACE_ROUTE, text)]
