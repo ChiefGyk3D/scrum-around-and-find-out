@@ -18,3 +18,8 @@ def test_dollar_command_with_paid_option(line: str) -> None:
 def test_literal_or_argument_braces_remain_unflagged(line: str) -> None:
     assert not _expansion_at_command(line)
     assert list(findings(line + "\n", None, ())) == []
+
+
+@pytest.mark.parametrize("line", ["env FOO=bar $BIN --paid", "exec $BIN --paid", "command -p $BIN --paid"])
+def test_wrapped_dollar_with_paid_option(line: str) -> None:
+    assert GEMINI_PAID in {rule for rule, _ in findings(line + "\n", None, ())}

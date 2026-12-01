@@ -861,13 +861,25 @@ def _expansion_at_command(text: str) -> bool:
     text = _strip_comment(text)
     tokens = _lex(text)
     if tokens is None:
-        return _expands(text)
+        # Unbalanced quotes are unreadable. Retry without quote delimiters so the
+        # same command-position scan can conservatively inspect brace lists.
+        return _expands(text) or _expansion_at_command(text.replace("'", "").replace('"', ""))
     if _backtick_command(text):
         return True
     at_start = True
+    wrapper = ""
+    operand = False
     for t in tokens:
         if t.op:
             at_start = _breaks(t.value)
+            wrapper = ""
+            operand = False
+            continue
+        if at_start and operand:
+            operand = False
+            continue
+        if at_start and wrapper and t.value.startswith("-"):
+            operand = wrapper == "env" and t.value in {"-u", "--unset", "-C", "--chdir"}
             continue
         if at_start and _ASSIGNMENT_WORD.match(t.value):
             continue  # NAME=value before the command word: the value is judged as an assignment, not as the command
@@ -877,6 +889,7 @@ def _expansion_at_command(text: str) -> bool:
         if at_start and "{" in t.value and not (t.quoted and not t.mixed) and (t.mixed or _brace_list(t.value)):
             return True
         at_start = at_start and t.value in _PREFIX_WORDS
+        wrapper = t.value if at_start else ""
     return False
 
 
@@ -966,12 +979,15 @@ def _risk_line(norm: str, low: str) -> bool:
     anywhere after the first word counts when the line carries an unambiguous flag; a line longer than LINE_CAP is
     judged by the same marks without being read further."""
     if len(norm) > LINE_CAP:
-        return ("$" in norm or "`" in norm) and bool(_RISK_OPTION.search(low) or "{" in norm)
+        return bool(
+            (("$" in norm or "`" in norm) and (_RISK_OPTION.search(low) or "{" in norm))
+            or ((_RISK_OPTION.search(low) or _brace_word_risk(low)) and _expansion_at_command(norm))
+        )
     word = bool(_RISK_OPTION.search(low))
     brace = _has_brace_word(norm)
     if not brace and not _expands(norm):
         return False
-    if (word or brace) and _expansion_at_command(norm):
+    if (word or (brace and (_expands(norm) or _brace_word_risk(low)))) and _expansion_at_command(norm):
         return True
     if (_RISK_FLAG.search(low) or brace) and _expansion_past_first_word(norm):
         return True

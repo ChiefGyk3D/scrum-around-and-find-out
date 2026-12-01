@@ -307,4 +307,4 @@ A brace list in command position is treated as a built command, including after
 command prefixes and shell operators. Fully quoted brace words and brace lists
 used only as arguments do not trigger this command-position check. Partly
 quoted words containing a brace are treated conservatively as expansions.
-A brace-built command beside a Gemini-risk option is blocked like a dollar-built command.
+A brace-built command beside a Gemini-risk option is blocked like a dollar-built command. Wrapper options and assignments are considered when locating the command; unreadable and oversized lines are handled conservatively. A brace-built command alone is not a Gemini-risk signal.

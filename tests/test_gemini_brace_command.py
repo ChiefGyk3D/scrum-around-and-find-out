@@ -37,3 +37,26 @@ def test_large_command_word_is_linear_and_deep_word_fails_closed() -> None:
 
     assert _grows_linearly(work)
     assert _expansion_at_command("x" + "{" * 65 + "a" + "}" * 65 + " --paid")
+
+
+@pytest.mark.parametrize("prefix", ["env -u FOO ", "command -p ", "env FOO=bar ", "exec "])
+def test_wrapped_brace_command(prefix: str) -> None:
+    assert _expansion_at_command(prefix + "sa{f,}o --paid")
+    assert GEMINI_PAID in rules(prefix + "sa{f,}o --paid\n")
+
+
+def test_unreadable_brace_command() -> None:
+    assert _expansion_at_command('sa{f,}o --paid "')
+    assert GEMINI_PAID in rules('sa{f,}o --paid "\n')
+
+
+def test_oversized_brace_command_is_linear() -> None:
+    def work(size: int) -> None:
+        assert GEMINI_PAID in rules("sa{f,}o --paid " + "x" * (4001 * size) + "\n")
+
+    assert _grows_linearly(work)
+
+
+@pytest.mark.parametrize("tail", ["foo", "", "--ordinary"])
+def test_brace_without_risk_matches_dollar(tail: str) -> None:
+    assert rules("{a,b} " + tail + "\n") == rules("$BIN " + tail + "\n") == []
