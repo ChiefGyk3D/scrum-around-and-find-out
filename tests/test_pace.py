@@ -279,10 +279,10 @@ def test_security_review_never_reads_the_mode_1000_random_inputs() -> None:
     assert pace.route("security-review", Tripwire()) == "D"
 
 
-def test_other_classes_follow_the_table_and_unknown_routes_as_normal() -> None:
+def test_other_classes_follow_the_table_and_unknown_routes_as_lean() -> None:
     assert pace.route("implementer-specified", "normal") == "C"
     assert pace.route("implementer-specified", "shift") == "X"
-    assert pace.route("implementer-specified", "unknown") == "C"
+    assert pace.route("implementer-specified", "unknown") == "X"
     assert pace.route("design-judgment", "lockdown") == "C"
     assert pace.route("mechanical", "hard") == "L"
     with pytest.raises(ValueError, match="unknown task class"):
@@ -634,3 +634,77 @@ def test_read_failure_reports_unreadable(
 
     monkeypatch.setattr(os, "read", fail)
     assert _cli_json(["--cache", str(path), "--no-state"], at(50), capsys)["reason"] == "unreadable"
+
+
+def test_lock_timeout_does_not_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+    import os
+
+    state = tmp_path / "state.json"
+    lock = tmp_path / "state.json.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    monkeypatch.setattr(pace, "LOCK_WAIT_SECONDS", 0.01)
+    try:
+        assert pace.read_decision(tmp_path / "missing", state).mode == "unknown"
+        assert not state.exists()
+    finally:
+        os.close(fd)
+
+
+def test_older_decision_cannot_overwrite_newer_state(tmp_path: Path) -> None:
+    import json
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"mode": "hard", "pending_since": 2000, "updated": 2000}))
+    state.chmod(0o600)
+    cache = tmp_path / "cache.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "windows": [
+                    {
+                        "label": "weekly",
+                        "used_percent": 10,
+                        "resets_at": 1000 + pace.WEEK_SECONDS / 2,
+                        "captured_at": 1000,
+                    }
+                ]
+            }
+        )
+    )
+    cache.chmod(0o600)
+    pace.read_decision(cache, state, now=1000)
+    assert json.loads(state.read_text())["updated"] == 2000
+    assert json.loads(state.read_text())["pending_since"] == 2000
+
+
+def test_concurrent_decisions_serialize_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    state = tmp_path / "state.json"
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+    original = pace.save_state
+
+    def delayed_save(path: Path, value: object) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(2)
+        original(path, value)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pace, "save_state", delayed_save)
+    monkeypatch.setattr(pace, "LOCK_WAIT_SECONDS", 2.0)
+    monkeypatch.setattr(pace, "decide", lambda data, now, saved: (pace.Decision("normal", "ok"), {"updated": now}))
+    first = threading.Thread(target=pace.read_decision, kwargs={"state": state, "now": 1})
+    second = threading.Thread(target=pace.read_decision, kwargs={"state": state, "now": 2})
+    first.start()
+    assert entered.wait(2)
+    second.start()
+    release.set()
+    first.join(3)
+    second.join(3)
+    assert not first.is_alive() and not second.is_alive()
+    assert pace.read_json(state) == {"updated": 2}

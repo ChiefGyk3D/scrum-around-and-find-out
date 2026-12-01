@@ -31,9 +31,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import tracking
+from safo import pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
+from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsSource, findings
 from safo.guardlog import (
@@ -89,6 +90,7 @@ RULES = (
     RESEARCH_LADDER,
     GEMINI_PAID,
     GEMINI_MATERIAL,
+    paceroute.PACE_ROUTE,
 )
 # These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
 # is blocked and not noted (#200, #195).
@@ -271,7 +273,14 @@ def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str =
             "and reason."
         )
     extra = runner_message(runner)
-    return f"{local} {extra}" if extra else local
+    from safo import routing_health
+
+    prefix = f"{local} {extra}" if extra else local
+    try:
+        _, routing = routing_health.current_routing_status()
+    except Exception:
+        routing = "ROUTING FAIL: the routing check itself failed to run"
+    return f"{prefix} {routing}"
 
 
 def session_output(message: str) -> str:
@@ -494,13 +503,25 @@ class Verdict:
     model: str
     local_step: bool
     na: bool
+    pace_class: str | None = None
+    pace_mode: str | None = None
+    pace_route: str | None = None
+    pace_override: str | None = None
+    pace_route_error: bool = False
+
+    @property
+    def override_digest(self) -> str | None:
+        if self.pace_override is None:
+            return None
+        return hashlib.sha256(self.pace_override.strip().lower().encode("utf-8")).hexdigest()[:12]
+
+    @property
+    def override_len(self) -> int | None:
+        return len(self.pace_override) if self.pace_override is not None else None
 
 
 FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
-APPROVAL_NOTE = (
-    "the token is a speed bump against accidents, not proof of approval: text a prompt injected into the session can "
-    "write it too"
-)
+APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
 def known_agents(doc: AgentsFile, model: str) -> list[Agent]:
@@ -511,6 +532,16 @@ def known_agents(doc: AgentsFile, model: str) -> list[Agent]:
     family = FULL_MODEL_ID.fullmatch(lowered)
     wanted = {lowered, family.group(1)} if family else {lowered}
     return [a for a in doc.agents if a.model and (a.model.lower() in wanted or a.id.lower() in wanted)]
+
+
+def _pace_mode() -> str:
+    decision = pace.current_decision()
+    return decision.mode if decision is not None else "unknown"
+
+
+def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:
+    agents = known_agents(doc, model) if model else []
+    return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
 def needs_approval(doc: AgentsFile, model: str) -> bool:
@@ -528,6 +559,7 @@ def check_dispatch(
     approval_check: ApprovalCheck | None = None,
     terms: TermsSource = (),
     deadline: float | None = None,
+    pace_mode_override: str | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -583,6 +615,42 @@ def check_dispatch(
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
         rules.append(rule)
         reasons.append(why)
+    pace_class = None
+    pace_mode = None
+    pace_route = None
+    pace_override = None
+    pace_route_error = False
+    try:
+        pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
+        claude = _claude_dispatch(doc, raw, tool_input)
+        raw_type = tool_input.get("subagent_type")
+        # A missing or non-text type is the Agent tool's default, general-purpose: the hook always cross-checks.
+        subagent_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "general-purpose"
+        if not subagent_type.isascii() or any(not (char.isalnum() or char in "-_:.") for char in subagent_type):
+            subagent_type = "unlisted"
+        else:
+            subagent_type = subagent_type.lower()
+        operator_types = frozenset(kind.lower() for kind in hooks.research.search_types)
+        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type, operator_types):
+            rules.append(rule)
+            reasons.append(why)
+        pace_class = paceroute.parse_class(prompt)
+        if pace_class is not None:
+            pace_route = pace.route(pace_class, pace_mode)
+            if claude and token:
+                allowed = paceroute.ALLOWED_CLASSES_BY_TYPE.get(
+                    subagent_type or "", paceroute.ALLOWED_CLASSES_BY_TYPE["general-purpose"]
+                )
+                if (
+                    pace_route != "C"
+                    or subagent_type not in paceroute.ALLOWED_CLASSES_BY_TYPE
+                    or pace_class not in allowed
+                ):
+                    pace_override = paceroute.parse_override(prompt)
+    except Exception:
+        pace_route_error = True
+        rules.append(paceroute.PACE_ROUTE)
+        reasons.append("pace-route: the routing check failed, so the brief is blocked")
     try:
         gemini_findings = findings(prompt, approval_check, terms, deadline)
     except Exception:  # a check that cannot finish blocks: it never allows
@@ -593,7 +661,18 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
-    return Verdict(tuple(rules), tuple(reasons), model, local_step, na)
+    return Verdict(
+        tuple(rules),
+        tuple(reasons),
+        model,
+        local_step,
+        na,
+        pace_class,
+        pace_mode,
+        pace_route,
+        pace_override,
+        pace_route_error,
+    )
 
 
 def _phrase_in(phrase: str, lowered: str) -> bool:
@@ -705,6 +784,19 @@ def log_record(
         "health": health,
         "diagnostic": diagnostic,
     }
+    if verdict:
+        if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
+            record["class"] = verdict.pace_class
+        if verdict.pace_mode in pace.MODES:
+            record["pace_mode"] = verdict.pace_mode
+        if verdict.pace_route in ("L", "X", "D", "C", "S"):
+            record["route"] = verdict.pace_route
+        if verdict.pace_override is not None:
+            record["override"] = True
+            record["override_digest"] = verdict.override_digest
+            record["override_len"] = verdict.override_len
+        if verdict.pace_route_error:
+            record["diagnostic"] = "pace_route_error"
     if check_ms is not None:
         record["check_ms"] = check_ms
     return record
