@@ -323,7 +323,7 @@ def test_the_library_is_an_optional_extra_pinned_and_hash_locked() -> None:
     import tomllib
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert project["dependencies"] == ["PyYAML==6.0.3"]  # a plain install and the Action never carry it
+    assert project["dependencies"] == ["PyYAML==6.0.4"]  # a plain install and the Action never carry it
     pinned = [r for r in project["optional-dependencies"]["passkeys"] if r.startswith("cryptography==")]
     assert len(pinned) == 1
     assert pinned[0] in (ROOT / "requirements-passkey.in").read_text().splitlines()
