@@ -103,8 +103,37 @@ def test_a_change_after_the_read_has_begun_is_refused(
     assert fired == [name]
 
 
-def test_an_unchanged_file_is_read_whole(tmp_path: Path) -> None:
-    assert trust.read_trusted_regular_file(make(tmp_path), 1_048_576) == BODY
+def test_an_unchanged_file_is_read_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = make(tmp_path)
+    real_check = trust._check_file
+    real_fstat = os.fstat
+    real_read = os.read
+    file_fd: list[int] = []
+    events: list[str] = []
+
+    def watched_check(fd: int) -> os.stat_result:
+        file_fd.append(fd)
+        return real_check(fd)
+
+    def watched_fstat(fd: int) -> os.stat_result:
+        if file_fd and fd == file_fd[0]:
+            events.append("fstat")
+        return real_fstat(fd)
+
+    def watched_read(fd: int, n: int) -> bytes:
+        if file_fd and fd == file_fd[0]:
+            events.append("read")
+        return real_read(fd, n)
+
+    monkeypatch.setattr(trust, "_check_file", watched_check)
+    monkeypatch.setattr(os, "fstat", watched_fstat)
+    monkeypatch.setattr(os, "read", watched_read)
+    assert trust.read_trusted_regular_file(f, 1_048_576) == BODY
+    assert len(file_fd) == 1
+    assert events[0] == "fstat"
+    assert "read" in events
+    assert events[-1] == "fstat"
+    assert events.count("fstat") >= 2
 
 
 def test_a_file_over_the_cap_is_refused_before_it_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
