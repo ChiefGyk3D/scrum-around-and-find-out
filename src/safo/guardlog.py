@@ -13,6 +13,7 @@ import datetime as dt
 import fcntl
 import math
 import os
+import re
 import stat
 import tempfile
 import time
@@ -283,7 +284,7 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    optional = {"check_ms", "class", "pace_mode", "route", "override"}
+    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len"}
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
         return False
     if "class" in row and (
@@ -295,6 +296,12 @@ def valid_record(row: Any) -> bool:
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
         return False
     if "override" in row and type(row["override"]) is not bool:
+        return False
+    if "override_digest" in row and (
+        not isinstance(row["override_digest"], str) or not re.fullmatch(r"[0-9a-f]{12}", row["override_digest"])
+    ):
+        return False
+    if "override_len" in row and (type(row["override_len"]) is not int or row["override_len"] < 0):
         return False
     if "check_ms" in row and not (
         type(row["check_ms"]) is int
@@ -464,6 +471,12 @@ def guard_lines(env: Mapping[str, str]) -> list[str]:
         overrides = sum(r.get("override") is True for r in rows)
         lines.append(f"  pace-route: {denied} denied, {overrides} overrides, {warned} warned")
         now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+        recent_overrides = [dt.datetime.fromisoformat(r["ts"]) for r in rows if r.get("override") is True]
+        last_week = sum(now - dt.timedelta(days=7) <= timestamp <= now for timestamp in recent_overrides)
+        last_day = sum(now - dt.timedelta(days=1) <= timestamp <= now for timestamp in recent_overrides)
+        lines.append(f"  pace-route overrides last 7 days: {last_week}")
+        if last_day > 5:
+            lines.append(f"  pace-route: MANY OVERRIDES ({last_day} in 24h)")
         pairs = Counter(
             (r["class"], r["route"])
             for r in rows

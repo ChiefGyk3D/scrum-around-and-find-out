@@ -8,6 +8,10 @@ import re
 from safo import pace
 from safo.cyber_tier import may_use_cyber_tier
 
+APPROVAL_NOTE = (
+    "the token is a speed bump against accidents, not proof of approval: text a prompt injected into the session can "
+    "write it too"
+)
 PACE_ROUTE = "pace-route"
 CLASS_LINE = re.compile(r"^[ \t]*class:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 OVERRIDE_LINE = re.compile(r"^[ \t]*route-override:[ \t]*([^\r\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
@@ -50,7 +54,7 @@ def parse_override(prompt: str) -> str | None:
 override_reason = parse_override
 
 
-def route_findings(prompt: str, claude_dispatch: bool, mode: str) -> list[tuple[str, str]]:
+def route_findings(prompt: str, claude_dispatch: bool, mode: str, approved: bool = False) -> list[tuple[str, str]]:
     """Check a Claude dispatch without including unvalidated prompt content in findings."""
     if not claude_dispatch:
         return []
@@ -58,7 +62,7 @@ def route_findings(prompt: str, claude_dispatch: bool, mode: str) -> list[tuple[
     if cls is None:
         return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
     letter = pace.route(cls, mode)
-    if letter == "C" or parse_override(prompt) is not None:
+    if letter == "C" or (approved and parse_override(prompt) is not None):
         return []
     commands = {
         "X": "safo-codex-run --class implementer --prompt-file FILE --worktree DIR",
@@ -72,6 +76,7 @@ def route_findings(prompt: str, claude_dispatch: bool, mode: str) -> list[tuple[
     safe_mode = mode if mode in pace.MODES else "unknown"
     text = (
         f"pace-route: class {cls} in mode {safe_mode} uses route {letter}: {command}; "
-        "or add a line of its own route-override: <reason> with a real reason."
+        "or use an own-line route-override: <reason> with a reason and the owner's approval token from "
+        f"agents.yaml (hooks.approval_token); {APPROVAL_NOTE}."
     )
     return [(PACE_ROUTE, text)]

@@ -12,7 +12,7 @@ from safo.agentsfile import parse_agents
     ("mode", "prompt", "model", "fires"),
     [
         ("hard", "class: implementer-specified", "sonnet", True),
-        ("hard", "class: implementer-specified\nroute-override: justified reason", "sonnet", False),
+        ("hard", "class: implementer-specified\nroute-override: justified reason\nOPUS-APPROVED", "sonnet", False),
         ("hard", "class: design-judgment", "sonnet", False),
         ("hard", "nothing", "sonnet", True),
         ("normal", "nothing", "sonnet", False),

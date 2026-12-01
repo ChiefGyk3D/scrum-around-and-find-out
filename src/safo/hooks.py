@@ -509,12 +509,19 @@ class Verdict:
     pace_override: str | None = None
     pace_route_error: bool = False
 
+    @property
+    def override_digest(self) -> str | None:
+        if self.pace_override is None:
+            return None
+        return hashlib.sha256(self.pace_override.strip().lower().encode("utf-8")).hexdigest()[:12]
+
+    @property
+    def override_len(self) -> int | None:
+        return len(self.pace_override) if self.pace_override is not None else None
+
 
 FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
-APPROVAL_NOTE = (
-    "the token is a speed bump against accidents, not proof of approval: text a prompt injected into the session can "
-    "write it too"
-)
+APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
 def known_agents(doc: AgentsFile, model: str) -> list[Agent]:
@@ -616,13 +623,13 @@ def check_dispatch(
     try:
         pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
         claude = _claude_dispatch(doc, raw, tool_input)
-        for rule, why in paceroute.route_findings(prompt, claude, pace_mode):
+        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token):
             rules.append(rule)
             reasons.append(why)
         pace_class = paceroute.parse_class(prompt)
         if pace_class is not None:
             pace_route = pace.route(pace_class, pace_mode)
-            if claude and pace_route != "C":
+            if claude and pace_route != "C" and token:
                 pace_override = paceroute.parse_override(prompt)
     except Exception:
         pace_route_error = True
@@ -770,6 +777,8 @@ def log_record(
             record["route"] = verdict.pace_route
         if verdict.pace_override is not None:
             record["override"] = True
+            record["override_digest"] = verdict.override_digest
+            record["override_len"] = verdict.override_len
         if verdict.pace_route_error:
             record["diagnostic"] = "pace_route_error"
     if check_ms is not None:

@@ -34,7 +34,7 @@ def test_commands(cls: str, command: str) -> None:
 def test_override_and_fences() -> None:
     prompt = "class: text-local\nroute-override: justified reason"
     assert paceroute.override_reason(prompt) == "justified reason"
-    assert not paceroute.route_findings(prompt, True, "hard")
+    assert not paceroute.route_findings(prompt, True, "hard", approved=True)
     for reason in ("12345678901", "1234567!!!!!"):
         assert paceroute.route_findings(f"class: text-local\nroute-override: {reason}", True, "hard")
     assert paceroute.parse_class("```\nclass: text-local\n```") is None

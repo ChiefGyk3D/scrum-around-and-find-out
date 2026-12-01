@@ -5,7 +5,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from safo import hooks, pace, paceroute, routing_health
-from safo.agentsfile import Agent, AgentsFile
+from safo.agentsfile import Agent, AgentsFile, Hooks
+
+TEST_TOKEN = "routing-test-approval"  # noqa: S105
 
 
 @dataclass(frozen=True)
@@ -31,7 +33,7 @@ CASES = (
     Case(
         "override",
         "hard",
-        "class: implementer-specified\nroute-override: justified reason",
+        f"class: implementer-specified\nroute-override: justified reason\n{TEST_TOKEN}",
         "sonnet",
         "allow",
         (),
@@ -39,9 +41,18 @@ CASES = (
         override="justified reason",
     ),
     Case(
+        "override-needs-token",
+        "hard",
+        "class: implementer-specified\nroute-override: justified reason",
+        "sonnet",
+        "deny",
+        ("pace-route",),
+        "X",
+    ),
+    Case(
         "short-override",
         "hard",
-        "class: implementer-specified\nroute-override: short",
+        f"class: implementer-specified\nroute-override: short\n{TEST_TOKEN}",
         "sonnet",
         "deny",
         ("pace-route",),
@@ -67,6 +78,7 @@ DOC = AgentsFile(
     (),
     (),
     (),
+    hooks=Hooks(approval_token=TEST_TOKEN),
 )
 
 
