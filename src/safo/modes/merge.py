@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from safo import credentials, leadmerge
+from safo import credentials, leadmerge, trust
 from safo.agentsfile import RepoSetting, load_agents_merged
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -55,12 +55,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="one JSON object instead of the one-line result")
 
 
-def gh_environment(ctx: LocalContext) -> dict[str, str]:
+def gh_environment(ctx: LocalContext, gh_path: str) -> dict[str, str]:
     """Build a minimal child environment with the account home and the selected credential."""
-    creds = credentials.from_env(ctx.env) or credentials.from_gh(ctx.env, ctx.env.get("SAFO_GH_USER", "").strip())
+    creds = credentials.from_env(ctx.env) or credentials.from_gh(
+        {**ctx.env, "PATH": os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)},
+        ctx.env.get("SAFO_GH_USER", "").strip(),
+        executable=gh_path,
+    )
     if creds is None:
         raise credentials.NoTokenError("no token: set SAFO_TOKEN, or log in with `gh auth login`")
-    env = {k: v for k, v in ctx.env.items() if k in {"PATH", "LANG", "TMPDIR"} or k.startswith("LC_")}
+    env = {k: v for k, v in ctx.env.items() if k in {"LANG", "TMPDIR"} or k.startswith("LC_")}
+    env["PATH"] = os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)
     env["HOME"] = str(account_home())
     env["GH_TOKEN"] = creds.token
     env["GH_PROMPT_DISABLED"] = "1"
@@ -151,10 +156,13 @@ def run_with(
             "(set gate_app_id for this repo in agents.yaml; see docs/merge.md)"
         )
     if setting.stage == "development":  # production never reads a token, a gh, or the network
-        gh_path = ctx.which("gh")
+        gh_path = trust.trusted_executable("gh")
         if gh_path is None:
-            raise ConfigError("gh must be on PATH")
-        gh = Gh(gh_path, gh_environment(ctx), ctx.run)
+            raise ConfigError(
+                f"gh not found in trusted system directories: {os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)}; "
+                "install gh in a system directory"
+            )
+        gh = Gh(gh_path, gh_environment(ctx, gh_path), ctx.run)
     else:
         gh = Gh("", {}, ctx.run)
     outcome = leadmerge.merge(

@@ -118,6 +118,8 @@ that deadline and get a 60-second timeout each. There is no unbounded loop.
 
 ## Credential
 
+Before reading a credential, merge resolves `gh` only in `/usr/local/bin`, `/usr/bin`, then `/bin`. The resolved executable and its directory chain must pass ownership and write-permission checks; symlinks are checked at their real destination. Install `gh` in a system directory. Two copies are fine: the system copy can be root-owned. The child PATH is fixed to those directories, regardless of the caller’s PATH.
+
 The credential is the one the rest of `safo` uses: `SAFO_TOKEN`, else the caller's `gh auth token`. It goes to `gh`
 only through `GH_TOKEN` in the child's environment, never in an argument and never in a message. The child receives only `PATH`, the account database home, `LANG`, `LC_*`, `TMPDIR` when present, `GH_TOKEN`, and `GH_PROMPT_DISABLED=1` to disable interactive prompts.
 

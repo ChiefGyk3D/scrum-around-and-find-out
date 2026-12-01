@@ -31,6 +31,7 @@ from safo.errors import ConfigError
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
+SYSTEM_EXECUTABLE_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
 
 class TooLargeError(ConfigError):
@@ -77,18 +78,18 @@ def _check_directory(fd: int, allow_private_group: bool = False) -> None:
         raise ConfigError("a directory above the file is writable by its group or by others")
 
 
-def _check_file(fd: int) -> os.stat_result:
+def _check_file(fd: int, *, allow_root: bool = False) -> os.stat_result:
     """Judge the open file and return the metadata that was judged: the 'before' of the read's snapshot."""
     info = os.fstat(fd)
-    _judge(info)
+    _judge(info, allow_root=allow_root)
     return info
 
 
-def _judge(info: os.stat_result) -> None:
+def _judge(info: os.stat_result, *, allow_root: bool = False) -> None:
     """The file policy, judged on one set of descriptor metadata."""
     if not stat.S_ISREG(info.st_mode):
         raise ConfigError("the file is not a regular file")
-    if info.st_uid != effective_uid():
+    if info.st_uid != effective_uid() and not (allow_root and info.st_uid == 0):
         raise ConfigError("the file is not owned by this user")
     if info.st_mode & GROUP_OR_OTHER_WRITE:
         raise ConfigError("the file is writable by its group or by others")
@@ -107,7 +108,9 @@ def _snapshot(info: Any) -> tuple[int, ...]:
     )
 
 
-def _open_checked(path: Path, allow_private_group: bool = False) -> tuple[int, os.stat_result]:
+def _open_checked(
+    path: Path, allow_private_group: bool = False, *, allow_root: bool = False
+) -> tuple[int, os.stat_result]:
     """A descriptor for the file, opened through checked directories, and the metadata it was judged on; the caller
     closes the descriptor."""
     parts = Path(os.path.abspath(path)).parts
@@ -129,11 +132,27 @@ def _open_checked(path: Path, allow_private_group: bool = False) -> tuple[int, o
         if dir_fd is not None:
             os.close(dir_fd)
     try:
-        info = _check_file(file_fd)
+        info = _check_file(file_fd, allow_root=True) if allow_root else _check_file(file_fd)
     except BaseException:
         os.close(file_fd)
         raise
     return file_fd, info
+
+
+def trusted_executable(name: str) -> str | None:
+    """Find an executable in the fixed system directories, checking its resolved path and directory chain."""
+    if not name or os.path.basename(name) != name or name in (".", ".."):
+        return None
+    for directory in SYSTEM_EXECUTABLE_DIRS:
+        try:
+            path = Path(directory, name).resolve(strict=True)
+            fd, info = _open_checked(path, allow_root=True)
+            os.close(fd)
+            if info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) and os.access(path, os.X_OK):
+                return str(path)
+        except (OSError, ConfigError, RuntimeError):
+            continue
+    return None
 
 
 def trusted_regular_file(path: Path) -> None:
