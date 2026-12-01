@@ -623,14 +623,23 @@ def check_dispatch(
     try:
         pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
         claude = _claude_dispatch(doc, raw, tool_input)
-        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token):
+        raw_type = tool_input.get("subagent_type")
+        # A missing or non-text type is the Agent tool's default, general-purpose: the hook always cross-checks.
+        subagent_type = (
+            raw_type.strip().lower() if isinstance(raw_type, str) and raw_type.strip() else "general-purpose"
+        )
+        for rule, why in paceroute.route_findings(prompt, claude, pace_mode, token, subagent_type):
             rules.append(rule)
             reasons.append(why)
         pace_class = paceroute.parse_class(prompt)
         if pace_class is not None:
             pace_route = pace.route(pace_class, pace_mode)
-            if claude and pace_route != "C" and token:
-                pace_override = paceroute.parse_override(prompt)
+            if claude and token:
+                allowed = paceroute.ALLOWED_CLASSES_BY_TYPE.get(
+                    subagent_type or "", paceroute.ALLOWED_CLASSES_BY_TYPE["general-purpose"]
+                )
+                if pace_route != "C" or pace_class not in allowed:
+                    pace_override = paceroute.parse_override(prompt)
     except Exception:
         pace_route_error = True
         rules.append(paceroute.PACE_ROUTE)

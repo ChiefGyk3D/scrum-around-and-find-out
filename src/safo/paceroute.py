@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 
 from safo import pace
-from safo.cyber_tier import may_use_cyber_tier
+from safo.cyber_tier import CYBER_CLASSES, may_use_cyber_tier
 
 APPROVAL_NOTE = (
     "the token is a speed bump against accidents, not proof of approval: text a prompt injected into the session can "
@@ -19,6 +19,34 @@ MISSING_TEXT = (
     "pace-route: a Claude agent dispatch needs a line of its own class: <task class>; valid classes: "
     + ", ".join(sorted([*pace._ROUTES, "security"]))
 )
+
+
+# Declared subagent types constrain plausible classes; unknown types use general-purpose.
+_NON_SECURITY = frozenset(pace._ROUTES)
+_ALL_CLASSES = _NON_SECURITY | CYBER_CLASSES
+_DESIGN = frozenset({"design-judgment", "text-local"})
+_IMPLEMENTATION = frozenset({"implementer-specified", "mechanical"})
+ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
+    "implementer": _IMPLEMENTATION,
+    "transcriber": _IMPLEMENTATION,
+    "generalist": _IMPLEMENTATION | frozenset({"text-local", "public-copy"}),
+    "reviewer": frozenset({"second-review"}),
+    "adversarial-reviewer": frozenset({"second-review"}) | CYBER_CLASSES,
+    "analyst": _DESIGN,
+    "assessor": _DESIGN,
+    "planner": _DESIGN,
+    "researcher": _DESIGN,
+    "explore": _DESIGN,
+    "plan": _DESIGN,
+    "web-fetch": _DESIGN,
+    "claude-code-guide": _DESIGN,
+    "cloud-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
+    "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
+    "general-purpose": _NON_SECURITY,
+    "statusline-setup": _NON_SECURITY,
+    # Forks are already restricted by the model rule.
+    "fork": _ALL_CLASSES,
+}
 
 
 def _outside_fences(prompt: str) -> str:
@@ -54,15 +82,29 @@ def parse_override(prompt: str) -> str | None:
 override_reason = parse_override
 
 
-def route_findings(prompt: str, claude_dispatch: bool, mode: str, approved: bool = False) -> list[tuple[str, str]]:
+def route_findings(
+    prompt: str, claude_dispatch: bool, mode: str, approved: bool = False, subagent_type: str | None = None
+) -> list[tuple[str, str]]:
     """Check a Claude dispatch without including unvalidated prompt content in findings."""
     if not claude_dispatch:
         return []
     cls = parse_class(prompt)
     if cls is None:
         return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
+    override = approved and parse_override(prompt) is not None
+    allowed = ALLOWED_CLASSES_BY_TYPE.get(subagent_type or "", ALLOWED_CLASSES_BY_TYPE["general-purpose"])
+    if subagent_type is not None and cls not in allowed and not override:  # no type given: no cross-check
+        label = subagent_type if subagent_type in ALLOWED_CLASSES_BY_TYPE else "unlisted"
+        return [
+            (
+                PACE_ROUTE,
+                f"pace-route: subagent type {label} may not declare class {cls}; allowed classes: "
+                f"{', '.join(sorted(allowed))}; override needs the owner's approval token plus a reason; "
+                f"{APPROVAL_NOTE}.",
+            )
+        ]
     letter = pace.route(cls, mode)
-    if letter == "C" or (approved and parse_override(prompt) is not None):
+    if letter == "C" or override:
         return []
     commands = {
         "X": "safo-codex-run --class implementer --prompt-file FILE --worktree DIR",

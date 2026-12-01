@@ -21,6 +21,7 @@ class Case:
     expected_route_letter: str | None = None
     reason: str = ""
     override: str | None = None
+    subagent_type: str | None = None
 
 
 CASES = (
@@ -61,6 +62,27 @@ CASES = (
     Case("missing-hard", "hard", "nothing", "sonnet", "deny", ("pace-route",)),
     Case("missing-normal", "normal", "nothing", "sonnet", "allow", ()),
     Case("unknown", "unknown", "class: implementer-specified", "sonnet", "deny", ("pace-route",), "X"),
+    Case(
+        "type-mismatch",
+        "normal",
+        "class: design-judgment",
+        "sonnet",
+        "deny",
+        ("pace-route",),
+        "C",
+        subagent_type="implementer",
+    ),
+    Case("type-reviewer", "normal", "class: second-review", "sonnet", "allow", (), "C", subagent_type="reviewer"),
+    Case(
+        "type-unlisted",
+        "normal",
+        "class: implementer-specified",
+        "sonnet",
+        "allow",
+        (),
+        "C",
+        subagent_type="unlisted-example",
+    ),
     Case("codex", "hard", "class: implementer-specified", "codex", "allow", (), "X"),
 )
 
@@ -84,7 +106,10 @@ DOC = AgentsFile(
 
 def check_case(case: Case) -> list[str]:
     verdict = hooks.check_dispatch(
-        DOC, {"prompt": case.brief_text, "model": case.model}, False, pace_mode_override=case.mode
+        DOC,
+        {"prompt": case.brief_text, "model": case.model, "subagent_type": case.subagent_type},
+        False,
+        pace_mode_override=case.mode,
     )
     errors = []
     if hooks.decide(verdict, "block") != case.expected_decision:

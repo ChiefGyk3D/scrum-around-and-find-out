@@ -40,3 +40,20 @@ Session start reports the pace routing mode and the installed guard's required r
 `safo routing-selftest` checks dispatch decisions through the real guard, the pinned route table,
 unknown-mode handling and the guard's rule policy. It runs without user state or network access.
 The CI smoke command and `safo doctor` run the same check; any failure makes them fail.
+
+## Class cross-check
+
+The guard checks the declared class against the normalized subagent type in every mode. A mismatch requires the owner's approval token and a valid override reason. Unlisted or missing types use the general-purpose allowance; unlisted type text is never echoed in the finding. The existing class and mode log fields record the routing outcome without a new type field.
+
+| Subagent type | Allowed classes |
+| --- | --- |
+| implementer, transcriber | implementer-specified, mechanical |
+| generalist | implementer-specified, mechanical, text-local, public-copy |
+| reviewer | second-review |
+| adversarial-reviewer | second-review and all security classes |
+| analyst, assessor, planner, researcher, Explore, Plan, web-fetch, claude-code-guide | design-judgment, text-local |
+| cloud-engineer, devops-engineer | implementer-specified, design-judgment, mechanical |
+| general-purpose, statusline-setup | all non-security classes |
+| fork | all classes; the model rule separately restricts forks |
+
+A dishonest class that fits the type cannot be detected mechanically. The routing log provides the audit trail.
