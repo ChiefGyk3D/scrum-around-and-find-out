@@ -52,6 +52,12 @@ class LocalContext:
     stdin: TextIO | None = None  # what a hook reads its event from; None means the process's own standard input
     repo_lookup: Callable[[str], str | None] | None = None  # working directory -> owner/name; None means origin's URL
     issue_lookup: Resolver | None = None  # how the dispatch guard checks a brief's issue; None means `gh issue view`
+    err: TextIO | None = None  # where a warning goes (the command line wires its stderr); None drops warnings
+
+    def warn(self, line: str) -> None:
+        """One warning line, escaped, on the error stream when there is one. Never part of a command's result."""
+        if self.err is not None:
+            output.write(self.err, line)
 
     @property
     def which(self) -> Callable[[str], str | None]:

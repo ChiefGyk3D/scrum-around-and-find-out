@@ -94,8 +94,14 @@ class Gh:
     env: Mapping[str, str]
     run: Run = subprocess.run
     cwd: str | None = None
+    timeout_for: Callable[[], float] | None = None  # seconds left to a caller's deadline; None means CALL_TIMEOUT
 
     def call(self, *args: str) -> tuple[int, str]:
+        timeout = float(CALL_TIMEOUT)
+        if self.timeout_for is not None:
+            timeout = min(timeout, self.timeout_for())
+            if timeout <= 0:
+                return 124, ""  # the deadline has passed: no call is started
         try:
             done = self.run(
                 [self.gh, *args],
@@ -103,7 +109,7 @@ class Gh:
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=CALL_TIMEOUT,
+                timeout=timeout,
                 env=dict(self.env),
                 cwd=self.cwd,
             )
@@ -142,7 +148,10 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                 raise ValueError("hasNextPage")
             cursor = str(block["pageInfo"]["endCursor"] or "")
             for node in nodes:
-                if node["isResolved"]:
+                resolved, outdated = node["isResolved"], node["isOutdated"]
+                if not isinstance(resolved, bool) or not isinstance(outdated, bool):  # "false" is truthy: never guess
+                    raise ValueError("thread flags")
+                if resolved:
                     continue
                 first = node["comments"]["nodes"][0]
                 comment_id, thread_id = first["databaseId"], node["id"]
@@ -158,7 +167,7 @@ def fetch_threads(gh: Gh, repo: str, number: int) -> list[Thread]:
                         str(node.get("line") or "?"),
                         str((first.get("author") or {}).get("login") or "?"),
                         str(first.get("body") or ""),
-                        node["isOutdated"] is True,
+                        outdated,
                     )
                 )
         except ThreadsError:

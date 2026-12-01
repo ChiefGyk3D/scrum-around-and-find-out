@@ -79,6 +79,8 @@ rows:
   state: Built and merged on `main`; unreleased (after v0.2.0)
 - piece: '`safo-codex-run` (one safe Codex command per task class from a prompt file, with the worktree and repository checks in [`docs/codex-run.md`](docs/codex-run.md))'
   state: 'Built for #431 (#438); merged on `main` and unreleased (after v0.2.0)'
+- piece: '`merge` (the lead''s head-pinned squash merge for repos marked `stage: development` in agents.yaml; an unlisted repo is production and refuses; gates: pinned head, named check run on that commit, review threads, mergeability; one exit code per refusal; see [`docs/merge.md`](docs/merge.md))'
+  state: 'Built for #762 and #767 (stage marker); in review, not yet merged on `main`'
 - piece: '`safo-wait-ci` (read-only wait for CI on a pull request or a pinned head commit; a separate entry point, not a `safo` subcommand; see [`docs/ship.md`](docs/ship.md))'
   state: Built, merged on `main` and released in v0.2.0
 - piece: '`safo-eval-canary` (compare the local models'' pass rates with a stored baseline and alert on a drop; see [`docs/local-eval.md`](docs/local-eval.md))'
