@@ -235,7 +235,23 @@ def findings(
 
 
 def _join(text: str) -> str:
-    return text.replace("\\\r\n", "").replace("\\\n", "")
+    pieces: list[str] = []
+    start = 0
+    i = 0
+    while i < len(text):
+        if text[i] != "\\":
+            i += 1
+            continue
+        run = i
+        while i < len(text) and text[i] == "\\":
+            i += 1
+        end = i + 2 if text[i : i + 2] == "\r\n" else i + 1 if text[i : i + 1] == "\n" else i
+        if end != i and (i - run) % 2:
+            pieces.append(text[start : i - 1])
+            start = end
+            i = end
+    pieces.append(text[start:])
+    return "".join(pieces)
 
 
 def _strip(text: str) -> str:
@@ -863,7 +879,12 @@ def _expansion_at_command(text: str) -> bool:
     if tokens is None:
         # Unbalanced quotes are unreadable. Retry without quote delimiters so the
         # same command-position scan can conservatively inspect brace lists.
-        return _expands(text) or _expansion_at_command(text.replace("'", "").replace('"', ""))
+        repaired = text.replace("'", "").replace('"', "")
+        tokens = _lex(repaired)
+        if tokens is None:
+            return _expands(text) or _brace_list(text)
+        if _expands(text):
+            return True
     if _backtick_command(text):
         return True
     at_start = True
@@ -978,6 +999,11 @@ def _risk_line(norm: str, low: str) -> bool:
     Nothing is enumerated or built: a brace expansion on the line may spell a token, so it counts as one; an expansion
     anywhere after the first word counts when the line carries an unambiguous flag; a line longer than LINE_CAP is
     judged by the same marks without being read further."""
+    code = _strip_comment(norm)
+    if "{" in code and _brace_list(code) and _GEMINI_OPTION.search(_strip(code).lower()):
+        return True
+    if _GEMINI_WORD.search(_strip(code).lower()) and _brace_word_risk(code.lower()):
+        return True
     if len(norm) > LINE_CAP:
         return bool(
             (("$" in norm or "`" in norm) and (_RISK_OPTION.search(low) or "{" in norm))
