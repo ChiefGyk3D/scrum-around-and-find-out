@@ -1625,6 +1625,20 @@ def test_the_write_cap_stops_cleanly_exit_0_and_a_rerun_continues(fake: FakeGitH
     assert code == 0 and fake.mutations == [] and "nothing to do: the board is current" in text
 
 
+def test_cap_prioritizes_closed_cards_owed_done_dates(fake: FakeGitHub, client: Client) -> None:
+    _, project = build_world(fake)
+    for n in range(1, 6):
+        content = fake.add_content("acme/widgets", "Issue", n, state="CLOSED", closed_at="2026-10-01T00:00:00Z")
+        fake.add_item(project, content, Status="Done", Area="Core", Done_on="2026-10-01")
+    for n in range(6, 9):
+        content = fake.add_content("acme/widgets", "Issue", n, state="CLOSED", closed_at="2026-10-02T00:00:00Z")
+        fake.add_item(project, content, Status="Done", Area="Core", Priority="P2 later")
+    code, text = capped(fake, client, 3)
+    assert code == 0
+    assert len(fake.mutations_named("SetDate")) == 3 and len(fake.mutations) == 3
+    assert "5 cards still owed writes" in text
+
+
 def test_a_cap_larger_than_the_work_is_not_reported_as_hit(fake: FakeGitHub, client: Client) -> None:
     build_world(fake)
     fake.add_content("acme/widgets", "Issue", 1)
@@ -1685,6 +1699,26 @@ def test_closed_only_writes_status_and_done_date_of_closed_cards_and_nothing_els
     assert len(snap) == 2 and fake.mutations_named("AddItem") == []
     assert len(fake.mutations) == 2  # the status and the date, no more
     assert "LEFT ALONE 1 open cards on the board (--closed-only)" in text
+
+
+def test_closed_only_skips_open_work_and_human_queries(fake: FakeGitHub, client: Client) -> None:
+    _, project = build_world(fake)
+    content = fake.add_content("acme/widgets", "Issue", 1, state="CLOSED", closed_at="2026-10-03T00:00:00Z")
+    fake.add_item(project, content, Status="Done", Area="Core", Priority="P2 later")
+    ctx, out = make_context(fake, load_test_board(), client)
+    assert run(ctx, argparse.Namespace(closed_only=True)) == 0, out.getvalue()
+    assert len(fake.mutations_named("SetDate")) == 1
+    for operation in (
+        "RepoOpenIssues",
+        "RepoOpenPulls",
+        "RepoClosedIssues",
+        "RepoClosedPulls",
+        "RepoPullRefs",
+        "PullRefs",
+        "TrackedItems",
+        "RepoThreatIssues",
+    ):
+        assert fake.requests.count(operation) == 0, (operation, fake.requests)
 
 
 def test_closed_only_is_a_flag_of_the_command() -> None:
