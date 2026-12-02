@@ -1929,6 +1929,17 @@ BAD_SETUP = [
 ]
 
 
+@pytest.mark.parametrize("pad", [(" ", ""), ("", " "), ("", "\t"), ("  ", "  ")])
+def test_an_attested_line_matches_the_raw_line_not_a_stripped_one(pad: tuple[str, str]) -> None:
+    from safo import shipscan
+
+    line = "sudo apt-get update -qq"
+    assert shipscan.analyze(line, setup_lines=[line]).problem == ""
+    assert shipscan.analyze(line + "\r", setup_lines=[line]).problem == ""
+    padded = pad[0] + line + pad[1]
+    assert shipscan.analyze(padded, setup_lines=[line]).problem, repr(padded)
+
+
 def test_an_invalid_attested_line_is_a_problem_not_an_empty_success() -> None:
     from safo import shipscan
 

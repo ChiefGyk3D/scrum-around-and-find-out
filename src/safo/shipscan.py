@@ -164,10 +164,10 @@ def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "", setup_lin
     files: set[str] = set()
     runs: set[tuple[str, str]] = set()
     for number, raw in enumerate(text.split("\n"), 1):
+        if raw.rstrip("\r") in attested:  # the parsed YAML text is already dedented: compare it raw, never stripped
+            continue
         line = raw.rstrip("\r").strip(" ")
         if not line or line.startswith("#"):
-            continue
-        if line in attested:
             continue
         try:
             if LINE_CHARS.fullmatch(line) is None:
