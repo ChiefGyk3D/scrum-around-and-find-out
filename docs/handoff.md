@@ -27,7 +27,8 @@ carries: a `ROLE:` line, then `HEAD: <sha>   BASE: <sha>`) with the pull request
 
 The one-line result names the role that wrote the report and its `VERDICT:` line when it has a recognized one, for
 example `FRESH adversarial-reviewer report VERDICT FINDINGS names the current head 1a2b3c4 (draft)`. It says the report
-names the head. It never says the work was approved: `FINDINGS` at the current head is still FRESH. A suffix shows a
+names the head. It never says the work was approved: `FINDINGS` at the current head is still FRESH. An optional `TIER: sealed-scan`, `TIER: direct-read` or `TIER: none` line after `HEAD:` is printed as `tier` beside the verdict.
+It is an attestation by the report author, not proof of the review method. A suffix shows a
 pull request that is a draft, closed or merged.
 
 What it reads, and how strictly:
@@ -40,7 +41,7 @@ What it reads, and how strictly:
   whose role cannot be read is not skipped: if it is the newest, the answer is unknown.
 - The newest report counts, read as of its current (edited) body. A comment is dated by the later of its creation and
   its last edit, so an old comment edited after a newer one now reads as the newest. Two reports with the same date
-  that differ in role, head or verdict, or one comment holding two different heads, are unknown.
+  that differ in role, head, verdict or tier, or one comment holding two different heads, are unknown.
 - **The report is read from the HTML GitHub rendered (`bodyHTML`), never from the raw Markdown**, and only from the text
   of a top-level `<p>` (lines separated by `<br>` or a newline). The check does not parse Markdown, so it cannot
   disagree with GitHub about what is code. What a person sees as a fenced or indented code block, a `<pre>` block, a
@@ -48,7 +49,8 @@ What it reads, and how strictly:
   template, an HTML comment, an element with `hidden`, or anything inside an element it does not recognize is not a
   report. Inside a paragraph, text under a plain inline element (`a`, `strong`, `em`, `b`, `i`, `del`, `s`) is read; text
   under any other element (`code`, `span`, an unknown tag) is dropped. A header needs its `ROLE:` and `HEAD:` lines in the
-  same paragraph, one after the other.
+  same paragraph, one after the other. The optional tier must be in that paragraph within 12 lines after `HEAD:`.
+  An absent or unknown tier, or different tier values in one report, is left out; it does not enforce a review method.
 - A comment whose HTML is over 200,000 characters, nested over 50 elements deep, or not well formed (a mismatched or
   unclosed tag) cannot be read. If it mentions `ROLE` and its author is trusted, the whole answer is unknown; a comment
   that does not mention `ROLE`, or comes from anyone else, is ignored. The HTML is never copied into the output.
@@ -94,7 +96,7 @@ What it reads, and how strictly:
   reads).
 - Nothing from a comment reaches the output except the validated SHAs, a role from the fixed list and a verdict from
   the fixed list (`SHIP`, `SHIP WITH CHANGES`, `DO NOT SHIP`, `FINDINGS`, `APPROVE`, `NOT ATTACKED`; anything else is
-  left out), and everything printed is escaped. An internal error prints only its class name.
+  left out), and a tier from the fixed list (`sealed-scan`, `direct-read`, `none`). Everything printed is escaped. An internal error prints only its class name.
 - The client refuses any answer from GitHub over 32 MiB at the one place a body is read, for a query and for a
   mutation alike (an oversized mutation answer is an unknown outcome, never a success), and it does not ask for or
   decode a compressed answer. A response is framed by exactly one of: a single `Content-Length` of ASCII digits, or a
