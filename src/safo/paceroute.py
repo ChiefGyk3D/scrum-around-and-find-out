@@ -22,8 +22,9 @@ MISSING_TEXT = (
 
 
 # Declared subagent types constrain plausible classes; unlisted types require an override.
-_NON_SECURITY = frozenset(pace._ROUTES)
+_NON_SECURITY = frozenset(pace._ROUTES) - {"web-read"}
 _DESIGN = frozenset({"design-judgment", "text-local"})
+_WEB = _DESIGN | {"web-read"}
 _IMPLEMENTATION = frozenset({"implementer-specified", "mechanical"})
 ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "implementer": _IMPLEMENTATION,
@@ -34,11 +35,11 @@ ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "analyst": _DESIGN,
     "assessor": _DESIGN,
     "planner": _DESIGN,
-    "researcher": _DESIGN,
+    "researcher": _WEB,
     "explore": _DESIGN,
     "plan": _DESIGN,
-    "web-fetch": _DESIGN,
-    "claude-code-guide": _DESIGN,
+    "web-fetch": _WEB,
+    "claude-code-guide": _WEB,
     "cloud-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
     "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
     "general-purpose": _NON_SECURITY,
@@ -123,11 +124,12 @@ def route_findings(
     allowed = ALLOWED_CLASSES_BY_TYPE.get(subagent_type or "", ALLOWED_CLASSES_BY_TYPE["general-purpose"])
     if subagent_type is not None and cls not in allowed and not override:  # no type given: no cross-check
         label = subagent_type if subagent_type in ALLOWED_CLASSES_BY_TYPE else "unlisted"
+        hint = "for reading a web page use class: web-read; " if "web-read" in allowed else ""
         return [
             (
                 PACE_ROUTE,
                 f"pace-route: subagent type {label} may not declare class {cls}; allowed classes: "
-                f"{', '.join(sorted(allowed))}; override needs the owner's approval token plus a reason; "
+                f"{', '.join(sorted(allowed))}; {hint}override needs the owner's approval token plus a reason; "
                 f"{APPROVAL_NOTE}.",
             )
         ]
