@@ -11,8 +11,8 @@ Create an epic first if no existing epic fits, then create the task issue and re
 ```
 
 ```sh
-safo-cards plan cards.json
-safo-cards apply cards.json
+safo-cards plan cards.json --board board.yaml
+safo-cards apply cards.json --board board.yaml
 safo --board board.yaml audit
 ```
 
@@ -50,24 +50,25 @@ safo-codex-run --class implementer --prompt-file prompt.txt --worktree /path/to/
 
 The wrapper checks ownership, repository configuration and a clean worktree before starting. It refuses unsafe configuration or a dirty implementer tree with exit 2, rather than allowing repository-controlled Git settings to run unchecked. Exit 60 means the result was missing or incomplete; exit 0 still requires reading the result and checking the work. See [Codex run](codex-run.md) for the residual configuration race and other exits.
 
-For a suitable text-only task, the local route uses `llm-local --task LABEL "PROMPT" < /dev/null`. Its output is a draft to check against sources, not a verdict. If the local service is not seen, tell the owner before troubleshooting or using a workaround; exit 75 means the queue is busy and can be retried. The local wrapper is external to this repository, so its live behavior here is unverified. See [Local LLM](local-llm.md).
+For a suitable text-only task, use the local route described in [Local LLM](local-llm.md). Its output is a draft to check against sources, not a verdict. If the local service is not seen, tell the owner before troubleshooting or using a workaround; exit 75 means the queue is busy and can be retried. The local wrapper is external to this repository, so its live behavior here is unverified.
 
 ## 5. Review and fix
 
-A fresh reviewer checks specification compliance and quality separately. Fix blocking findings and request a scoped re-review. The documented loop caps fix rounds at five and uses a fresh implementer from round four. CI does not replace review. For security-sensitive code, an ordinary review and an adversarial review are both required. Security and adversarial work uses the approved cyber tier with the cyber program flag; no general model fallback is allowed. A filtered or incomplete review is not a pass. `safo-codex-run --class security-review --prompt-file prompt.txt --worktree /path/to/worktree` selects the security class and its tier; check the result and verdict. See [Review loop](review-loop.md) and [Routing](routing.md).
+A fresh reviewer checks specification compliance and quality separately. Fix blocking findings and request a scoped re-review. The documented loop caps fix rounds at five and uses a fresh implementer from round four. CI does not replace review. For security-sensitive code, an ordinary review and an adversarial review are both required. Security and adversarial work uses the approved cyber tier with the cyber program flag; no general model fallback is allowed. A filtered or incomplete review is not a pass. The runner classes `security`, `security-report`, `security-handoff`, and `security-remediation` use the cyber tier and an empty temporary folder; they take no `--worktree`, so put the material in the prompt file. Adversarial review uses the cyber-tier path described in [Codex run](codex-run.md); check the result and verdict. See [Review loop](review-loop.md) and [Routing](routing.md).
 
 ## 6. Check CI and merge the reviewed head
 
 Open a pull request linking the issue, for example with `Closes #123`, and record its full head SHA. The checked-in watcher can observe CI before a merge:
 
 ```sh
-safo-wait-ci owner/repo 456
-safo-ship --queue 456 --repo owner/repo --pin 456=<40-hex-head>
+HEAD_SHA="$(gh pr view 456 --repo owner/repo --json headRefOid --jq .headRefOid)"
+safo-wait-ci owner/repo "$HEAD_SHA"
+safo-ship --queue 456 --repo owner/repo --pin "456=$HEAD_SHA"
 ```
 
-Replace the placeholder SHA with the reviewed commit. `safo-wait-ci` is read-only. `safo-ship` checks the pinned head, `CI green` and other required checks, workflow provenance, protection and review threads before merging, then reads back the result. The pin prevents a different head being silently merged. A moved head gives `HEAD-MOVED` (exit 4); failed CI gives `CI-FAILED` (1); unresolved threads give `THREADS` (3); insufficient protection gives `PROTECTED` (9); workflow changes or other protected gate inputs can require a human with `NEEDS-HUMAN` (10). A successful read-back reports `MERGED`. Do not treat a pending check or a refusal as a merge. See [Ship](ship.md) for deadlines and race limits.
+Confirm that the retrieved SHA is the reviewed commit before shipping. `safo-wait-ci` is read-only. `safo-ship` checks the pinned head, `CI green` and other required checks, workflow provenance, protection and review threads before merging, then reads back the result. The pin prevents a different head being silently merged. A moved head gives `HEAD-MOVED` (exit 4); failed CI gives `CI-FAILED` (1); unresolved threads give `THREADS` (3); insufficient protection gives `PROTECTED` (9); workflow changes or other protected gate inputs can require a human with `NEEDS-HUMAN` (10). A successful read-back reports `MERGED`. Do not treat a pending check or a refusal as a merge. See [Ship](ship.md) for deadlines and race limits.
 
-For an explicitly configured development repository, `safo merge 456 --repo owner/repo --head <40-hex-head>` is another head-pinned path. It refuses an unlisted or production repository with `production` (exit 10), and has its own gates and exit codes; see [safo merge](merge.md). The applicable owner and repository policy still decides who may merge.
+For an explicitly configured development repository, `safo merge 456 --repo owner/repo --head "$HEAD_SHA"` is another head-pinned path. It refuses an unlisted or production repository with `production` (exit 10), and has its own gates and exit codes; see [safo merge](merge.md). The applicable owner and repository policy still decides who may merge.
 
 ## 7. Close the loop and clean up
 
