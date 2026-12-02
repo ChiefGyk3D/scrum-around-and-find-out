@@ -1619,6 +1619,16 @@ def test_r4_real_reason_ticks_over_the_whole_reason() -> None:
 # Round 4, test gaps: content-freeness for EVERY verdict kind, and a cache that never changes a verdict.
 
 SENTINEL = "sentinel-arg-xyz"
+
+
+def test_long_sleep_message_explains_short_wait_comment_and_sleep() -> None:
+    message = leadwait.message((leadwait.LONG_SLEEP,))
+    assert "run_in_background" in message
+    assert "# lead-wait: ok - waiting for DNS cache to expire" in message
+    assert leadwait.marker_reason("sleep 20 # lead-wait: ok - waiting for DNS cache to expire")
+    assert "Dropping the sleep changes what the check proves" in message
+
+
 KIND_COMMANDS = {
     "gh-run-watch": f"gh run watch 1 {SENTINEL}",
     "gh-pr-checks-watch": f"gh pr checks 1 -w {SENTINEL}",

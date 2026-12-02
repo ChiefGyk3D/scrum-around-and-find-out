@@ -1209,6 +1209,7 @@ def message(kinds: tuple[str, ...]) -> str:
         f"lead never waits: this foreground Bash call is {names}. The lead session is the project manager, so the "
         "wait goes elsewhere: rerun it with run_in_background and read the result when it exits, or dispatch a "
         "read-only Sonnet monitor agent (brief template: docs/orchestrator.md). A wait that is genuinely short and "
-        f"has no one to delegate to may carry the comment `# {MARKER} <reason>`; a real reason is required "
-        f"(at least {MIN_REASON_CHARS} characters, {MIN_REASON_ALNUM} of them letters or digits)"
+        f"has no one to delegate to may carry the comment `# {MARKER} waiting for DNS cache to expire`; a real "
+        f"reason is required (at least {MIN_REASON_CHARS} characters, {MIN_REASON_ALNUM} of them letters or digits). "
+        "Dropping the sleep changes what the check proves."
     )
