@@ -132,16 +132,19 @@ fields:
   - name: Kind
     type: single_select
     options:
-      - {name: "Feature", color: BLUE, description: ""}
       - {name: "Bug", color: RED, description: ""}
-      - {name: "Decision", color: PURPLE, description: ""}
-      - {name: "Lesson", color: GREEN, description: ""}
-      - {name: "Chore", color: GRAY, description: ""}
-      - {name: "Docs", color: YELLOW, description: ""}
-      - {name: "Release", color: ORANGE, description: ""}
       - {name: "Epic", color: PINK, description: ""}
+      - {name: "Spike", color: YELLOW, description: ""}
+      - {name: "Story", color: BLUE, description: ""}
+      - {name: "Task", color: GRAY, description: ""}
   - {name: Epic, type: text}
-  - {name: Effort, type: number}
+  - name: Effort
+    type: single_select
+    options:
+      - {name: "S", color: GREEN, description: ""}
+      - {name: "M", color: YELLOW, description: ""}
+      - {name: "L", color: ORANGE, description: ""}
+      - {name: "XL", color: RED, description: ""}
   - {name: Sprint, type: iteration, start: 2026-10-20, duration_days: 14, count: 8, title_prefix: "S"}
   - {name: Done on, type: date}
 views:
