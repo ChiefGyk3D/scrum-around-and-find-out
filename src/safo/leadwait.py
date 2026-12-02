@@ -1205,11 +1205,14 @@ def message(kinds: tuple[str, ...]) -> str:
         "not to wait",
     }
     names = ", ".join(what[k] for k in kinds)
+    # The sleep advice only applies when the denial is about a sleep; a `gh run watch` has no sleep to drop.
+    has_sleep = LONG_SLEEP in kinds or SLEEP_LOOP in kinds
+    sleep_note = " Dropping the sleep changes what the check proves." if has_sleep else ""
     rewrite = (
         " For a long sleep, run the check without the sleep via run_in_background, or poll with a bound: "
         "`timeout 120 bash -c 'until <condition>; do sleep 5; done'` in run_in_background "
         "(replace <condition> with the check)."
-        if LONG_SLEEP in kinds
+        if has_sleep
         else ""
     )
     return (
@@ -1219,6 +1222,5 @@ def message(kinds: tuple[str, ...]) -> str:
         f"has no one to delegate to may carry the comment `# {MARKER} <reason>` (for example "
         f"`# {MARKER} waiting for DNS cache to expire`); a real reason is required "
         f"(at least {MIN_REASON_CHARS} characters, "
-        f"{MIN_REASON_ALNUM} of them letters or digits). "
-        f"Dropping the sleep changes what the check proves.{rewrite}"
+        f"{MIN_REASON_ALNUM} of them letters or digits).{sleep_note}{rewrite}"
     )

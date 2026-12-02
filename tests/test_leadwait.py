@@ -1631,6 +1631,8 @@ def test_long_sleep_message_explains_short_wait_comment_and_sleep() -> None:
     assert leadwait.marker_reason("sleep 20 # lead-wait: ok - waiting for DNS cache to expire")
     assert "Dropping the sleep changes what the check proves" in message
     assert SENTINEL not in message
+    # A denial with no sleep in it must not talk about dropping a sleep.
+    assert "Dropping the sleep" not in leadwait.message((leadwait.GH_RUN_WATCH,))
 
 
 KIND_COMMANDS = {
