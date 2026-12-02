@@ -103,6 +103,7 @@ PINNED_ROUTES = {
     "second-review": ("C", "X", "X", "X", "X"),
     "mechanical": ("C", "C", "C", "L", "X"),
     "design-judgment": ("C", "C", "C", "C", "C"),
+    "web-read": ("C", "C", "C", "C", "C"),
     "merge-ci-wait": ("S", "S", "S", "S", "S"),
 }
 DOC = AgentsFile(

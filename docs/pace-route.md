@@ -12,6 +12,7 @@ An exception requires a prompt marker on its own line, `route-override: <reason>
 | second-review | C | X | X | X | X | X |
 | mechanical | C | C | C | L | X | C |
 | design-judgment | C | C | C | C | C | C |
+| web-read | C | C | C | C | C | C |
 | merge-ci-wait | S | S | S | S | S | S |
 | security classes | D | D | D | D | D | D |
 
@@ -51,9 +52,10 @@ The guard checks the declared class against the normalized subagent type in ever
 | generalist | implementer-specified, mechanical, text-local, public-copy |
 | reviewer | second-review |
 | adversarial-reviewer | second-review and all security classes |
-| analyst, assessor, planner, researcher, Explore, Plan, web-fetch, claude-code-guide | design-judgment, text-local |
+| analyst, assessor, planner, Explore, Plan | design-judgment, text-local |
+| researcher, web-fetch, claude-code-guide | design-judgment, text-local, web-read |
 | cloud-engineer, devops-engineer | implementer-specified, design-judgment, mechanical |
-| general-purpose, statusline-setup | all non-security classes |
+| general-purpose, statusline-setup | all non-security classes except web-read |
 | fork | the same non-security classes as general-purpose; forks inherit the lead’s capabilities |
 
 The class cross-check applies to forks with explicit known models too; the separate model rule covers forks whose model is missing or unknown. A dishonest class that fits the type cannot be detected mechanically. The routing log provides the audit trail.
