@@ -478,7 +478,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         say(ctx, f"LEFT ALONE {out.left_alone} open cards on the board (--closed-only)")
     if out.capped:
         say(ctx, f"stopped at the write cap ({limit}), re-run to continue (reconcile is idempotent)")
-        say(ctx, f"{out.cards_owed} cards still owed writes")
+        say(ctx, f"{out.cards_owed} card{'s' if out.cards_owed != 1 else ''} still owed writes")
     for name in unreachable:
         say(ctx, f"UNREACHABLE {name}: the token cannot read it (is the App installed on it?)")
     for line in plan.anomalies:

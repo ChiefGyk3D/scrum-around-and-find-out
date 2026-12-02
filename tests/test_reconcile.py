@@ -1639,6 +1639,17 @@ def test_cap_prioritizes_closed_cards_owed_done_dates(fake: FakeGitHub, client: 
     assert "5 cards still owed writes" in text
 
 
+def test_cap_reports_one_card_still_owed_writes(fake: FakeGitHub, client: Client) -> None:
+    _, project = build_world(fake)
+    for n in (1, 2):
+        content = fake.add_content("acme/widgets", "Issue", n, state="CLOSED", closed_at="2026-10-02T00:00:00Z")
+        fake.add_item(project, content, Status="Done", Area="Core", Priority="P2 later")
+    code, text = capped(fake, client, 1)
+    assert code == 0
+    assert "1 card still owed writes" in text
+    assert "1 cards" not in text
+
+
 def test_a_cap_larger_than_the_work_is_not_reported_as_hit(fake: FakeGitHub, client: Client) -> None:
     build_world(fake)
     fake.add_content("acme/widgets", "Issue", 1)
