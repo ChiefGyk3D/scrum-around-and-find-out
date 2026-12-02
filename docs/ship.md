@@ -54,6 +54,7 @@ it does not touch a root-level path.
 
 A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
 the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
+Edited and minimized report comments never count. A report must be posted at or after the pinned commit's first check suite appeared, a proxy for the push. If there is no check suite, the gate returns `NEEDS-HUMAN`.
 An override timestamp more than five minutes in the future is refused.
 
 The configuration below is also available in [the example](../examples/review-tiers.example.yaml):
@@ -73,6 +74,8 @@ override:
 
 The `order` list under `tiers` lists recognized tiers, and the `accepted_for_root` list under `tiers` selects the tiers accepted for root-level changes;
 its values must appear in the `order` list under `tiers`. The `repos` and `paths` lists under `root_level` list whole repositories and paths, respectively.
+Repository entries must use `owner/name`, with letters, digits, underscores, periods, or hyphens in each part.
+Path entries must be relative, with nonempty segments containing only letters, digits, underscores, periods, `@`, `+`, or hyphens. A trailing slash is allowed; `.` and `..` segments, a leading slash or `./`, and backslashes are not allowed.
 The `prefix` key under `override` selects the first word of an override, and the `owner_logins` key under `override` lists the only logins whose overrides
 count. The optional `sealed_models` list restricts the report's model. For now the report reader does not return the
 `MODEL` header, so enabling it refuses every report-based merge; a matching owner override still takes precedence. Model

@@ -35,6 +35,13 @@ def load_config(path):
             value = data[section][key]
             if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
                 raise ConfigError(f"invalid review-tier {section}.{key}")
+    for repo in data["root_level"]["repos"]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise ConfigError("invalid review-tier root_level.repos")
+    for path in data["root_level"]["paths"]:
+        parts = path.removesuffix("/").split("/")
+        if any(part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", part) for part in parts):
+            raise ConfigError("invalid review-tier root_level.paths")
     if not isinstance(data["override"]["prefix"], str) or not re.fullmatch(
         r"[A-Za-z][A-Za-z0-9_-]*", data["override"]["prefix"]
     ):
@@ -49,7 +56,20 @@ def load_config(path):
     return data
 
 
-def decide(entries, pin, config, comments, repo, number, *, models=(), commit_oids=(), now=None):
+def decide(
+    entries,
+    pin,
+    config,
+    comments,
+    repo,
+    number,
+    *,
+    models=(),
+    commit_oids=(),
+    now=None,
+    report_time=None,
+    head_time=None,
+):
     """Return an allow decision and a fixed, safe reason; comments contain login and visible text."""
     now = now if now is not None else datetime.now(UTC)
     prefix = re.escape(config["override"]["prefix"])
@@ -86,6 +106,11 @@ def decide(entries, pin, config, comments, repo, number, *, models=(), commit_oi
         return False, "review-tier report head does not match"
     if len(head) < 40 and (not commit_oids or {oid for oid in commit_oids if oid.startswith(head)} != {pin}):
         return False, "review-tier short head is not uniquely resolved"
+    try:
+        if parse_utc(report_time) < parse_utc(head_time):
+            raise ValueError("report predates head")
+    except (TypeError, ValueError, OverflowError):
+        return False, "review-tier report predates the pinned head"
     if role not in ("reviewer", "adversarial-reviewer") or verdict not in ACCEPTED_VERDICTS:
         return False, "review-tier report verdict is not a pass"
     if tier not in config["tiers"]["order"] or tier not in config["tiers"]["accepted_for_root"]:
@@ -111,7 +136,16 @@ class ReviewTierError(Exception):
     """The review inputs could not be read safely."""
 
 
-def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tuple[str, str]]]:
+def parse_utc(value):
+    if not isinstance(value, str):
+        raise ValueError("invalid timestamp")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.utcoffset() is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError("timestamp must be UTC")
+    return parsed.astimezone(UTC)
+
+
+def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tuple[str, str]], str | None]:
     try:
         owner, name = repo.split("/", 1)
         code, stdout, _ = run_gh(
@@ -136,7 +170,8 @@ def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tupl
         nodes = [json.loads(line) for line in bounded_lines(stdout)]
         if any(not isinstance(node, dict) for node in nodes):
             raise ValueError("invalid node")
-        report = newest_report(nodes, ("reviewer", "adversarial-reviewer"))
+        visible = [node for node in nodes if node["lastEditedAt"] is None and node["isMinimized"] is False]
+        report = newest_report(visible, ("reviewer", "adversarial-reviewer"))
         comments = []
         for node in nodes:
             author = node.get("author")
@@ -146,7 +181,7 @@ def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tupl
             if node["isMinimized"] or node["lastEditedAt"] is not None:
                 continue
             comments.append((login, "\n".join(report_lines(node["bodyHTML"]))))
-        return (report[1] if report else []), comments
+        return (report[1] if report else []), comments, (report[0] if report else None)
     except Exception as error:
         raise ReviewTierError("cannot read review reports") from error
 
@@ -171,3 +206,37 @@ def fetch_commit_oids(run_gh, repo: str, number: int) -> list[str]:
         return lines
     except Exception as error:
         raise ReviewTierError("cannot read pull request commits") from error
+
+
+HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) { ... on Commit { checkSuites(first: 50) { nodes { createdAt } } } }
+  }
+}"""
+
+
+def fetch_head_time(run_gh, repo: str, pin: str) -> str:
+    try:
+        owner, name = repo.split("/", 1)
+        code, stdout, _ = run_gh(
+            [
+                "api",
+                "graphql",
+                "-f",
+                f"query={HEAD_TIME_QUERY}",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"name={name}",
+                "-f",
+                f"oid={pin}",
+                "--jq",
+                ".data.repository.object.checkSuites.nodes[].createdAt",
+            ]
+        )
+        if code:
+            raise ValueError("gh failed")
+        times = [parse_utc(line) for line in bounded_lines(stdout)]
+        return min(times).isoformat()
+    except Exception as error:
+        raise ReviewTierError("cannot read head time") from error

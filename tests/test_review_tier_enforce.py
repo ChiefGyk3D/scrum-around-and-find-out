@@ -17,7 +17,16 @@ CONFIG = {
 
 def test_decision_refuses_bad_reports():
     for head, tier in [(PIN, "direct-read"), (PIN, None), (PIN, "unknown"), ("b" * 40, "sealed-scan")]:
-        assert not decide([("reviewer", head, "SHIP", tier)], PIN, CONFIG, [], "acme/widgets", 1)[0]
+        assert not decide(
+            [("reviewer", head, "SHIP", tier)],
+            PIN,
+            CONFIG,
+            [],
+            "acme/widgets",
+            1,
+            report_time="2026-12-02T12:00:00Z",
+            head_time="2026-12-02T12:00:00Z",
+        )[0]
     assert not decide(
         [("reviewer", PIN, "SHIP", "sealed-scan"), ("reviewer", PIN, "SHIP", "direct-read")],
         PIN,
@@ -26,21 +35,57 @@ def test_decision_refuses_bad_reports():
         "acme/widgets",
         1,
     )[0]
-    assert decide([("reviewer", PIN, "SHIP", "sealed-scan")], PIN, CONFIG, [], "acme/widgets", 1)[0]
+    assert decide(
+        [("reviewer", PIN, "SHIP", "sealed-scan")],
+        PIN,
+        CONFIG,
+        [],
+        "acme/widgets",
+        1,
+        report_time="2026-12-02T12:00:00Z",
+        head_time="2026-12-02T12:00:00Z",
+    )[0]
 
 
 @pytest.mark.parametrize("verdict", ["DO NOT SHIP", "FINDINGS", "SHIP WITH CHANGES", "NOT ATTACKED", None])
 def test_decision_refuses_nonpassing_verdict(verdict):
-    assert not decide([("reviewer", PIN, verdict, "sealed-scan")], PIN, CONFIG, [], "acme/widgets", 1)[0]
+    assert not decide(
+        [("reviewer", PIN, verdict, "sealed-scan")],
+        PIN,
+        CONFIG,
+        [],
+        "acme/widgets",
+        1,
+        report_time="2026-12-02T12:00:00Z",
+        head_time="2026-12-02T12:00:00Z",
+    )[0]
 
 
 @pytest.mark.parametrize("verdict", ["SHIP", "APPROVE"])
 def test_decision_accepts_passing_verdict(verdict):
-    assert decide([("reviewer", PIN, verdict, "sealed-scan")], PIN, CONFIG, [], "acme/widgets", 1)[0]
+    assert decide(
+        [("reviewer", PIN, verdict, "sealed-scan")],
+        PIN,
+        CONFIG,
+        [],
+        "acme/widgets",
+        1,
+        report_time="2026-12-02T12:00:00Z",
+        head_time="2026-12-02T12:00:00Z",
+    )[0]
 
 
 def test_decision_refuses_unknown_role():
-    assert not decide([(None, PIN, "SHIP", "sealed-scan")], PIN, CONFIG, [], "acme/widgets", 1)[0]
+    assert not decide(
+        [(None, PIN, "SHIP", "sealed-scan")],
+        PIN,
+        CONFIG,
+        [],
+        "acme/widgets",
+        1,
+        report_time="2026-12-02T12:00:00Z",
+        head_time="2026-12-02T12:00:00Z",
+    )[0]
 
 
 def test_overrides_are_bound_to_owner_pr_and_full_head():
@@ -82,7 +127,7 @@ def test_fetch_inputs_reads_nodes_and_requests_pagination():
 
     calls = []
     item = node()
-    entries, comments = fetch_inputs(lambda argv: calls.append(argv) or (0, json.dumps(item), ""), "o/r", 5)
+    entries, comments, _ = fetch_inputs(lambda argv: calls.append(argv) or (0, json.dumps(item), ""), "o/r", 5)
     assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
     assert comments[0][0] == "owner"
     assert "--paginate" in calls[0] and "number=5" in calls[0]
@@ -105,7 +150,7 @@ def test_fetch_inputs_override_visibility(kind):
         item["bodyHTML"] = f"<!-- {line} -->"
     elif kind == "fenced":
         item["bodyHTML"] = f"<pre><code>{line}</code></pre>"
-    _, comments = fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
+    _, comments, _ = fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
     assert decide([], PIN, CONFIG, comments, "acme/widgets", 1)[0] == (kind == "visible")
 
 
@@ -185,6 +230,12 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
     def call(self, *args):
         if args[:2] == ("api", f"repos/{REPO}/pulls/5/commits"):
             return (0, HEAD, "")
+        if (
+            args[:2] == ("api", "graphql")
+            and "--paginate" not in args
+            and any(isinstance(arg, str) and arg.startswith("oid=") for arg in args)
+        ):
+            return (0, "2026-12-02T12:00:00Z", "")
         if args[:2] == ("api", "graphql") and "--paginate" in args:
             reads.append(args)
             return response
@@ -222,7 +273,10 @@ def test_short_head_resolution_through_watcher(monkeypatch):
     watcher.review_tiers = CONFIG
     watcher.review_tiers_name = "tiers.yaml"
     watcher.gh = object()
-    monkeypatch.setattr(ship, "fetch_inputs", lambda *args: ([("reviewer", PIN[:7], "SHIP", "sealed-scan")], []))
+    monkeypatch.setattr(
+        ship, "fetch_inputs", lambda *args: ([("reviewer", PIN[:7], "SHIP", "sealed-scan")], [], "2026-12-02T12:00:00Z")
+    )
+    monkeypatch.setattr(ship, "fetch_head_time", lambda *args: "2026-12-02T12:00:00Z")
     monkeypatch.setattr(ship, "fetch_commit_oids", lambda *args: [PIN])
     assert watcher._review_tier_stop("acme/widgets", 1, PIN, []) is None
     monkeypatch.setattr(ship, "fetch_commit_oids", lambda *args: [PIN, PIN[:7] + "b" * 33])
@@ -300,3 +354,98 @@ def test_commit_fetch_error():
 
     with pytest.raises(ReviewTierError):
         fetch_commit_oids(lambda _: (1, "", "failure"), "o/r", 1)
+
+
+def test_edited_report_is_excluded_and_later_unedited_report_counts():
+    import json
+
+    from safo.review_tiers import fetch_inputs
+
+    edited = node()
+    edited["lastEditedAt"] = "2026-12-02T13:00:00Z"
+    entries, _, report_time = fetch_inputs(lambda _: (0, json.dumps(edited), ""), "o/r", 1)
+    assert entries == [] and report_time is None
+    assert not decide(entries, PIN, CONFIG, [], "o/r", 1)[0]
+    later = node(login="another")
+    later["createdAt"] = "2026-12-02T14:00:00Z"
+    entries, _, report_time = fetch_inputs(lambda _: (0, "\n".join(map(json.dumps, [edited, later])), ""), "o/r", 1)
+    assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
+    assert report_time == "2026-12-02T14:00:00Z"
+
+
+@pytest.mark.parametrize(
+    ("report_time", "allowed"),
+    [
+        ("2026-12-02T11:59:59Z", False),
+        ("2026-12-02T12:00:00Z", True),
+        ("2026-12-02T12:00:01Z", True),
+        ("bad", False),
+        (None, False),
+    ],
+)
+def test_report_must_not_predate_head(report_time, allowed):
+    result = decide(
+        [("reviewer", PIN, "SHIP", "sealed-scan")],
+        PIN,
+        CONFIG,
+        [],
+        "o/r",
+        1,
+        report_time=report_time,
+        head_time="2026-12-02T12:00:00Z",
+    )
+    assert result[0] == allowed
+    if not allowed:
+        assert result[1] == "review-tier report predates the pinned head"
+
+
+@pytest.mark.parametrize("value", ["/", ".", "./critical", "critical/../safe", "a//b", "/critical", "a\\b"])
+def test_invalid_root_paths(tmp_path, value):
+    import json
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({**CONFIG, "root_level": {"repos": [], "paths": [value]}}))
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+@pytest.mark.parametrize("value", ["a", "/a", "a/b/c", "a b/c"])
+def test_invalid_root_repos(tmp_path, value):
+    import json
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({**CONFIG, "root_level": {"repos": [value], "paths": []}}))
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_head_time_fetch_and_fail_closed():
+    from safo.review_tiers import ReviewTierError, fetch_head_time
+
+    calls = []
+    assert (
+        fetch_head_time(
+            lambda args: calls.append(args) or (0, "2026-12-02T13:00:00Z\n2026-12-02T12:00:00Z\n", ""), "o/r", PIN
+        )
+        == "2026-12-02T12:00:00+00:00"
+    )
+    assert "oid=" + PIN in calls[0]
+    for response in [(0, "", ""), (0, "bad", ""), (1, "", "error"), (0, "x\n" * 5001, "")]:
+        with pytest.raises(ReviewTierError):
+            fetch_head_time(lambda _, result=response: result, "o/r", PIN)
+
+
+@pytest.mark.parametrize("response", [(0, "", ""), (1, "", "error")])
+def test_head_time_failure_stops_watcher(monkeypatch, response):
+    from safo import ship
+
+    watcher = ship.Watcher.__new__(ship.Watcher)
+    watcher.review_tiers = CONFIG
+    watcher.review_tiers_name = "tiers.yaml"
+    watcher.gh = type("Gh", (), {"gh_call": lambda self, *args: response})()
+    monkeypatch.setattr(
+        ship, "fetch_inputs", lambda *args: ([("reviewer", PIN, "SHIP", "sealed-scan")], [], "2026-12-02T12:00:00Z")
+    )
+    result = watcher._review_tier_stop("acme/widgets", 1, PIN, [])
+    assert result.word == "NEEDS-HUMAN"
+    assert result.detail == "review-tier: cannot read the review reports"

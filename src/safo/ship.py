@@ -54,7 +54,7 @@ import yaml
 
 from safo import bounded, output, shipscan
 from safo.credentials import find_executable, find_gh
-from safo.review_tiers import ReviewTierError, decide, fetch_commit_oids, fetch_inputs, load_config
+from safo.review_tiers import ReviewTierError, decide, fetch_commit_oids, fetch_head_time, fetch_inputs, load_config
 from safo.schema import ConfigError
 
 EXIT_MERGED = 0
@@ -744,11 +744,22 @@ class Watcher:
         ):
             return None
         try:
-            entries, comments = fetch_inputs(lambda argv: self.gh.gh_call(*argv), repo, number)
+            entries, comments, report_time = fetch_inputs(lambda argv: self.gh.gh_call(*argv), repo, number)
+            head_time = fetch_head_time(lambda argv: self.gh.gh_call(*argv), repo, pin)
             commit_oids = fetch_commit_oids(lambda argv: self.gh.gh_call(*argv), repo, number)
         except ReviewTierError:
             return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "review-tier: cannot read the review reports")
-        allowed, reason = decide(entries, pin, config, comments, repo, number, commit_oids=commit_oids)
+        allowed, reason = decide(
+            entries,
+            pin,
+            config,
+            comments,
+            repo,
+            number,
+            commit_oids=commit_oids,
+            report_time=report_time,
+            head_time=head_time,
+        )
         return None if allowed else Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", reason)
 
     def workflow_stop(self, repo: str, pin: str, base: str, number: int) -> Result | None:
