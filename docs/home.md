@@ -13,6 +13,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Spend report](spend-report.md): `safo spend`, the weekly weighted token-spend report and stored baseline every token-savings change is measured by.
 - [Port ledger](port-ledger.md): one row per SAFO item with its port decision for the portable edition: ported, port as configurable, deferred (with its blocking issue), proposed, or not ported and why.
 - [safo-pace](pace.md): `safo-pace`, the weekly pace routing mode, its thresholds and what each mode does to routing.
+- [Pace guard](pace-guard.md): advisory dispatch warnings based on weekly pace.
 - [Pace routing guard](pace-route.md): how weekly pace affects dispatch routing and guard checks.
 - [Digest](digest.md): `safo-digest`, run an allow-listed command, save the full output privately and print a small capped digest.
 - [Impacted tests](impacted-tests.md): `scripts/impacted-tests.py`, which changed files map to which tests for a targeted run, and when it says run the full suite. CI stays the judge.
