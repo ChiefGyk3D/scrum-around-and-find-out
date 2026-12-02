@@ -235,7 +235,20 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
             and "--paginate" not in args
             and any(isinstance(arg, str) and arg.startswith("oid=") for arg in args)
         ):
-            return (0, "2026-12-02T12:00:00Z", "")
+            return (
+                0,
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "object": {"checkSuites": {"nodes": [{"createdAt": "2026-12-02T12:00:00Z"}]}},
+                                "pullRequest": {"timelineItems": {"nodes": []}},
+                            }
+                        }
+                    }
+                ),
+                "",
+            )
         if args[:2] == ("api", "graphql") and "--paginate" in args:
             reads.append(args)
             return response
@@ -356,21 +369,30 @@ def test_commit_fetch_error():
         fetch_commit_oids(lambda _: (1, "", "failure"), "o/r", 1)
 
 
-def test_edited_report_is_excluded_and_later_unedited_report_counts():
+@pytest.mark.parametrize("kind", ["edited", "minimized"])
+def test_tainted_newer_report_refused(kind):
     import json
 
-    from safo.review_tiers import fetch_inputs
+    from safo.review_tiers import ReviewTierError, fetch_inputs
 
-    edited = node()
-    edited["lastEditedAt"] = "2026-12-02T13:00:00Z"
-    entries, _, report_time = fetch_inputs(lambda _: (0, json.dumps(edited), ""), "o/r", 1)
-    assert entries == [] and report_time is None
-    assert not decide(entries, PIN, CONFIG, [], "o/r", 1)[0]
-    later = node(login="another")
-    later["createdAt"] = "2026-12-02T14:00:00Z"
-    entries, _, report_time = fetch_inputs(lambda _: (0, "\n".join(map(json.dumps, [edited, later])), ""), "o/r", 1)
-    assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
-    assert report_time == "2026-12-02T14:00:00Z"
+    newer = node()
+    newer["createdAt"] = "2026-12-02T13:00:00Z"
+    newer["bodyHTML"] = newer["bodyHTML"].replace("SHIP", "FINDINGS")
+    if kind == "edited":
+        newer["lastEditedAt"] = "2026-12-02T14:00:00Z"
+    else:
+        newer["isMinimized"] = True
+    with pytest.raises(ReviewTierError):
+        fetch_inputs(lambda _: (0, "\n".join(map(json.dumps, [node(), newer])), ""), "o/r", 1)
+    for association in ("OWNER", "NONE"):
+        comment = node()
+        comment["lastEditedAt"] = "2026-12-02T13:00:00Z"
+        comment["authorAssociation"] = association
+        if association == "OWNER":
+            comment["bodyHTML"] = "<p>ordinary comment</p>"
+        payload = "\n".join(map(json.dumps, [node(), comment]))
+        entries, _, _ = fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
+        assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
 
 
 @pytest.mark.parametrize(
@@ -420,19 +442,90 @@ def test_invalid_root_repos(tmp_path, value):
 
 
 def test_head_time_fetch_and_fail_closed():
+    import json
+
     from safo.review_tiers import ReviewTierError, fetch_head_time
 
-    calls = []
-    assert (
-        fetch_head_time(
-            lambda args: calls.append(args) or (0, "2026-12-02T13:00:00Z\n2026-12-02T12:00:00Z\n", ""), "o/r", PIN
+    def response(suites, events):
+        return json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "object": {"checkSuites": {"nodes": [{"createdAt": t} for t in suites]}},
+                        "pullRequest": {"timelineItems": {"nodes": events}},
+                    }
+                }
+            }
         )
-        == "2026-12-02T12:00:00+00:00"
-    )
-    assert "oid=" + PIN in calls[0]
-    for response in [(0, "", ""), (0, "bad", ""), (1, "", "error"), (0, "x\n" * 5001, "")]:
+
+    calls = []
+    suite = "2026-12-02T12:00:00Z"
+    event = {"createdAt": "2026-12-02T13:00:00Z", "afterCommit": {"oid": PIN}}
+
+    def fetch(events):
+        return fetch_head_time(lambda args: calls.append(args) or (0, response([suite], events), ""), "o/r", 1, PIN)
+
+    assert fetch([]) == "2026-12-02T12:00:00+00:00"
+    assert fetch([{**event, "afterCommit": {"oid": "b" * 40}}]) == "2026-12-02T12:00:00+00:00"
+    head_time = fetch([event])
+    assert not decide(
+        [("reviewer", PIN, "SHIP", "sealed-scan")], PIN, CONFIG, [], "o/r", 1, report_time=suite, head_time=head_time
+    )[0]
+    assert "number=1" in calls[0] and "oid=" + PIN in calls[0]
+    for answer in [(0, response([], []), ""), (0, "bad", ""), (1, "", "error"), (0, "x\n" * 5001, "")]:
         with pytest.raises(ReviewTierError):
-            fetch_head_time(lambda _, result=response: result, "o/r", PIN)
+            fetch_head_time(lambda _, result=answer: result, "o/r", 1, PIN)
+
+
+def test_review_tiers_symlink_is_usage_error(tmp_path, capsys):
+    from safo import ship
+
+    target = tmp_path / "actual.json"
+    target.write_text("{}")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    with pytest.raises(SystemExit) as exc:
+        ship.main(["1", "--review-tiers", str(link)])
+    assert exc.value.code == 2
+    assert "--review-tiers must not be a symlink" in capsys.readouterr().err
+
+
+def test_review_tiers_parent_symlink_resolves_name(tmp_path, monkeypatch):
+    import json
+
+    from safo import ship
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "tiers.json").write_text(json.dumps(CONFIG))
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    seen = {}
+    watcher_class = ship.Watcher
+    original_resolve = ship.Path.resolve
+    monkeypatch.setattr(
+        ship.Path,
+        "resolve",
+        lambda self: self.with_name("resolved.json") if self == link / "tiers.json" else original_resolve(self),
+    )
+
+    class Captured(Exception):
+        pass
+
+    def capture(*args, **kwargs):
+        seen.update(kwargs)
+        raise Captured
+
+    monkeypatch.setattr(ship, "find_gh", lambda *args: "gh")
+    monkeypatch.setattr(ship, "find_executable", lambda *args: "git")
+    monkeypatch.setattr(ship, "Watcher", capture)
+    with pytest.raises(Captured):
+        ship.main(["1", "--review-tiers", str(link / "tiers.json")])
+    assert seen["review_tiers_name"] == "resolved.json"
+    watcher = watcher_class.__new__(watcher_class)
+    watcher.review_tiers = CONFIG
+    watcher.review_tiers_name = seen["review_tiers_name"]
+    assert watcher._review_tier_stop("other/repo", 1, PIN, ["sub/resolved.json"]).word == "NEEDS-HUMAN"
 
 
 @pytest.mark.parametrize("response", [(0, "", ""), (1, "", "error")])

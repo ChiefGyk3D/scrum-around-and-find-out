@@ -48,13 +48,14 @@ refused with `NEEDS-HUMAN` (exit 10) and a message containing `review-tier` unle
 the pinned head with an accepted `TIER` and a verdict of `SHIP` or `APPROVE`, or an owner override matches. Root-level paths match whole path parts, like
 `--protect-path`. Without the flag, this rule changes nothing and prints nothing.
 
+The configuration path must not be a symlink. Parent directory symlinks are resolved when checking the file name.
 The configuration file must be operator-owned and live outside the repository it governs. The flag path is never read
 from a pull request branch. A pull request that changes any file with the configuration file name is refused, even if
 it does not touch a root-level path.
 
 A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
 the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
-Edited and minimized report comments never count. A report must be posted at or after the pinned commit's first check suite appeared, a proxy for the push. If there is no check suite, the gate returns `NEEDS-HUMAN`.
+Any edited or minimized trusted comment containing `ROLE` makes the gate return `NEEDS-HUMAN`. A report must be posted at or after the later of the pinned commit's first check suite and its latest matching force-push event among the last 100 such events. If there is no check suite, the gate returns `NEEDS-HUMAN`. A normal push of an already existing commit is not detected.
 An override timestamp more than five minutes in the future is refused.
 
 The configuration below is also available in [the example](../examples/review-tiers.example.yaml):

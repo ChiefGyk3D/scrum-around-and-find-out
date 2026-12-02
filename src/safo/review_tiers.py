@@ -5,7 +5,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from safo.modes.handoff import Entry, newest_report, report_lines
+from safo.modes.handoff import TRUSTED, Entry, newest_report, report_lines
 from safo.schema import ConfigError, _safe_load
 
 ACCEPTED_VERDICTS = frozenset({"SHIP", "APPROVE"})
@@ -170,6 +170,13 @@ def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tupl
         nodes = [json.loads(line) for line in bounded_lines(stdout)]
         if any(not isinstance(node, dict) for node in nodes):
             raise ValueError("invalid node")
+        if any(
+            node["authorAssociation"] in TRUSTED
+            and "ROLE" in node["bodyHTML"]
+            and (node["lastEditedAt"] is not None or node["isMinimized"])
+            for node in nodes
+        ):
+            raise ValueError("tainted report")
         visible = [node for node in nodes if node["lastEditedAt"] is None and node["isMinimized"] is False]
         report = newest_report(visible, ("reviewer", "adversarial-reviewer"))
         comments = []
@@ -208,14 +215,19 @@ def fetch_commit_oids(run_gh, repo: str, number: int) -> list[str]:
         raise ReviewTierError("cannot read pull request commits") from error
 
 
-HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $oid: GitObjectID!) {
+HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $number: Int!, $oid: GitObjectID!) {
   repository(owner: $owner, name: $name) {
     object(oid: $oid) { ... on Commit { checkSuites(first: 50) { nodes { createdAt } } } }
+    pullRequest(number: $number) {
+      timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
+      }
+    }
   }
 }"""
 
 
-def fetch_head_time(run_gh, repo: str, pin: str) -> str:
+def fetch_head_time(run_gh, repo: str, number: int, pin: str) -> str:
     try:
         owner, name = repo.split("/", 1)
         code, stdout, _ = run_gh(
@@ -228,15 +240,22 @@ def fetch_head_time(run_gh, repo: str, pin: str) -> str:
                 f"owner={owner}",
                 "-F",
                 f"name={name}",
+                "-F",
+                f"number={number}",
                 "-f",
                 f"oid={pin}",
-                "--jq",
-                ".data.repository.object.checkSuites.nodes[].createdAt",
             ]
         )
         if code:
             raise ValueError("gh failed")
-        times = [parse_utc(line) for line in bounded_lines(stdout)]
-        return min(times).isoformat()
+        bounded_lines(stdout)
+        repository = json.loads(stdout)["data"]["repository"]
+        suites = repository["object"]["checkSuites"]["nodes"]
+        events = repository["pullRequest"]["timelineItems"]["nodes"]
+        if not isinstance(suites, list) or not isinstance(events, list) or len(suites) > 50 or len(events) > 100:
+            raise ValueError("invalid head timeline")
+        earliest = min(parse_utc(node["createdAt"]) for node in suites)
+        pushes = [parse_utc(node["createdAt"]) for node in events if node["afterCommit"]["oid"] == pin]
+        return max([earliest, *pushes]).isoformat()
     except Exception as error:
         raise ReviewTierError("cannot read head time") from error

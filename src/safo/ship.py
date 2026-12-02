@@ -745,7 +745,7 @@ class Watcher:
             return None
         try:
             entries, comments, report_time = fetch_inputs(lambda argv: self.gh.gh_call(*argv), repo, number)
-            head_time = fetch_head_time(lambda argv: self.gh.gh_call(*argv), repo, pin)
+            head_time = fetch_head_time(lambda argv: self.gh.gh_call(*argv), repo, number, pin)
             commit_oids = fetch_commit_oids(lambda argv: self.gh.gh_call(*argv), repo, number)
         except ReviewTierError:
             return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "review-tier: cannot read the review reports")
@@ -1776,6 +1776,8 @@ def main(
     validate(args, parser)
     review_tiers = None
     if args.review_tiers:
+        if Path(args.review_tiers).is_symlink():
+            parser.error("--review-tiers must not be a symlink")
         try:
             review_tiers = load_config(args.review_tiers)
         except ConfigError as error:
@@ -1792,7 +1794,7 @@ def main(
         gh,
         out,
         review_tiers=review_tiers,
-        review_tiers_name=Path(args.review_tiers).name if args.review_tiers else "",
+        review_tiers_name=Path(args.review_tiers).resolve().name if args.review_tiers else "",
         total_deadline=total_deadline,
         gate_app=args.gate_app_id,
         gate_workflow=args.gate_workflow,
