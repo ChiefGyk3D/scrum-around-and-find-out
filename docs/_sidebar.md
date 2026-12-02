@@ -4,6 +4,7 @@
 
 - [Home](home.md)
 - [Why](why.md)
+- [Journey](journey.md)
 - [Roles](roles.md)
 - [Adoption](adoption.md)
 - [Prerequisites](prerequisites.md)

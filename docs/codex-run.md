@@ -1,5 +1,15 @@
 # safo-codex-run: repository checks
 
+Put the complete brief in a prompt file, then pass its path and the target worktree:
+
+```sh
+safo-codex-run --class implementer --prompt-file prompt.txt --worktree /path/to/worktree
+```
+
+The wrapper reads the file; the filename itself is not the prompt. Read the result and verify the work after the run.
+
+For adversarial review, use `safo-codex-run --class security --prompt-file prompt.txt`. The `security`, `security-report`, `security-handoff`, and `security-remediation` classes use the approved cyber tier in an empty temporary folder and do not accept `--worktree`; put the material in the prompt file.
+
 Before codex starts, the wrapper checks the worktree it is pointed at.
 
 What is checked and closed:

@@ -5,6 +5,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 
 ## Read in this order
 
+- [Journey](journey.md): a worked path from an issue to a merge.
 - [Why](why.md): the problem, and the idea that the board is the one place work is visible.
 - [Roles](roles.md) and [Routing](routing.md): who does what, and which agent a task goes to (routing is generated from `agents.yaml`).
 - [Personas](personas.md): the four roles (implementer, reviewer, adversarial reviewer, transcriber) and six packs defined in the Department of Internal Arguments, how SAFO relates to them, and how to install and update them.

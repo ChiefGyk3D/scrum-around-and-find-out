@@ -11,3 +11,7 @@ To measure false warnings, review the warned dispatches during a defined period 
 To turn it off, remove or disable only the `safo-pace-guard` command entry from the PreToolUse hook configuration. The existing guard remains separate. Removing the entry stops new rows; retain or delete the log according to your retention practice.
 
 The hook reads pace without updating hysteresis. Explicit non-Claude/Codex model targets are skipped. Hook input is size-limited and strictly parsed; malformed input and symlinked state directories are silently allowed without a log write.
+
+## Worked decision
+
+For example, `safo-pace --no-state` can report `mode=lean pace=1.04x used=52 elapsed=50.1 age=120`. An Agent brief with `task-class: implementer` then gets the advisory `Claude pace is 1.04x, mode lean; implementer should go to Codex via safo-codex-run.` The pace guard allows the call and adds that warning as context; the separate main guard can still deny it. This is an illustrative result, not a live reading.

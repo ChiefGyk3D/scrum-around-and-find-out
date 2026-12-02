@@ -207,6 +207,7 @@ The wiki is a generated mirror of `docs/` (edit the files, not the wiki): `scrip
 replaced are gone.
 
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
+- [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
 - [Roles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roles)
 - [Routing](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing)
