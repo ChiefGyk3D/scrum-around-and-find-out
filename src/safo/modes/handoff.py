@@ -250,8 +250,12 @@ def report_entries(lines: list[str]) -> list[Entry]:
         tiers = {after[len("TIER:") :].strip() for after in tier_block if after.startswith("TIER:")}
         tier = tiers.pop() if len(tiers) == 1 else None
         entries.append(
-            (role, head.lower() if head else None, verdict_text if verdict_text in VERDICTS else None,
-             tier if tier in TIERS else None)
+            (
+                role,
+                head.lower() if head else None,
+                verdict_text if verdict_text in VERDICTS else None,
+                tier if tier in TIERS else None,
+            )
         )
     return entries
 
