@@ -46,6 +46,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote, urlsplit
 
@@ -53,7 +54,7 @@ import yaml
 
 from safo import bounded, output, shipscan
 from safo.credentials import find_executable, find_gh
-from safo.review_tiers import ReviewTierError, decide, fetch_inputs, load_config
+from safo.review_tiers import ReviewTierError, decide, fetch_commit_oids, fetch_inputs, load_config
 from safo.schema import ConfigError
 
 EXIT_MERGED = 0
@@ -548,8 +549,10 @@ class Watcher:
         gate_setup_lines: Sequence[str] = (),
         accept_base_race: bool = False,
         review_tiers: Mapping | None = None,
+        review_tiers_name: str = "",
     ):
         self.review_tiers = review_tiers
+        self.review_tiers_name = review_tiers_name
         self.accept_base_race = accept_base_race
         self.race_accepted = False
         self.race_noticed = False
@@ -730,6 +733,10 @@ class Watcher:
         config = self.review_tiers
         if config is None:
             return None
+        if self.review_tiers_name and any(Path(f).name == self.review_tiers_name for f in files):
+            return Result(
+                EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "review-tier: the pull request changes the review-tier configuration"
+            )
         roots = config["root_level"]
         paths = [path.rstrip("/") for path in roots["paths"]]
         if repo.casefold() not in {item.casefold() for item in roots["repos"]} and not any(
@@ -738,9 +745,10 @@ class Watcher:
             return None
         try:
             entries, comments = fetch_inputs(lambda argv: self.gh.gh_call(*argv), repo, number)
+            commit_oids = fetch_commit_oids(lambda argv: self.gh.gh_call(*argv), repo, number)
         except ReviewTierError:
             return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "review-tier: cannot read the review reports")
-        allowed, reason = decide(entries, pin, config, comments, repo, number)
+        allowed, reason = decide(entries, pin, config, comments, repo, number, commit_oids=commit_oids)
         return None if allowed else Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", reason)
 
     def workflow_stop(self, repo: str, pin: str, base: str, number: int) -> Result | None:
@@ -1773,6 +1781,7 @@ def main(
         gh,
         out,
         review_tiers=review_tiers,
+        review_tiers_name=Path(args.review_tiers).name if args.review_tiers else "",
         total_deadline=total_deadline,
         gate_app=args.gate_app_id,
         gate_workflow=args.gate_workflow,

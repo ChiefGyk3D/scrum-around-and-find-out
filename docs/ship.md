@@ -45,8 +45,16 @@ lines.
 
 Pass `--review-tiers PATH` to apply the configuration in PATH. A pull request touching a root-level repository or path is
 refused with `NEEDS-HUMAN` (exit 10) and a message containing `review-tier` unless the newest trusted review report names
-the pinned head with an accepted `TIER`, or an owner override matches. Root-level paths match whole path parts, like
+the pinned head with an accepted `TIER` and a verdict of `SHIP` or `APPROVE`, or an owner override matches. Root-level paths match whole path parts, like
 `--protect-path`. Without the flag, this rule changes nothing and prints nothing.
+
+The configuration file must be operator-owned and live outside the repository it governs. The flag path is never read
+from a pull request branch. A pull request that changes any file with the configuration file name is refused, even if
+it does not touch a root-level path.
+
+A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
+the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
+An override timestamp more than five minutes in the future is refused.
 
 The configuration below is also available in [the example](../examples/review-tiers.example.yaml):
 
@@ -78,7 +86,7 @@ OVERRIDE review-tier <owner/repo>#<N> head=<40-hex> "<quote>" at=<UTC ISO>
 
 The prefix and `review-tier` identify the rule; the repository and pull request number identify the change; the full head
 binds the decision to one commit; the quote records the owner's words; and the UTC timestamp records when they were
-quoted. A general go-ahead has no head, so it cannot match. Only a comment from a login in the `owner_logins` list under `override` counts.
+quoted. A general go-ahead has no head, so it cannot match. Only rendered visible text in an unedited, unminimized comment from a login in the `owner_logins` list under `override` counts.
 
 Comment read failures and unreadable reports fail closed. A bad configuration is a usage error before any merge call.
 Minimized comments are ignored by the report reader. A `TIER` line is an attestation by the report author, not proof of
