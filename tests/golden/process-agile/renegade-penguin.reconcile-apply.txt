@@ -1,5 +1,15 @@
 exit=1
 --- stdout ---
+UPDATED Renegade-Penguin/Hammunition#3: Status = Done; Done date filled; Area = Engine; Priority = P2 later
+UPDATED Renegade-Penguin/Hammunition#4: Done date filled; Area = Engine; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-hill#13: Status = Done; Done date filled; Area = Hill; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-hill#14: Done date filled; Area = Hill; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-tray#23: Status = Done; Done date filled; Area = Tray; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-tray#24: Done date filled; Area = Tray; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-bunker#33: Status = Done; Done date filled; Area = Bunker; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-bunker#34: Done date filled; Area = Bunker; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-gps-tether#43: Status = Done; Done date filled; Area = GPS tether; Priority = P2 later
+UPDATED Renegade-Penguin/hammunition-gps-tether#44: Done date filled; Area = GPS tether; Priority = P2 later
 UPDATED Renegade-Penguin/Hammunition#1: Area = Engine; Priority = P2 later
 ADDED Renegade-Penguin/Hammunition#2: Status = Backlog; Area = Engine; Priority = P2 later
 UPDATED Renegade-Penguin/Hammunition#5: Area = Engine; Priority = P2 later
@@ -25,16 +35,6 @@ ADDED Renegade-Penguin/hammunition-gps-tether#42: Status = Backlog; Area = GPS t
 UPDATED Renegade-Penguin/hammunition-gps-tether#45: Area = GPS tether; Priority = P2 later
 UPDATED Renegade-Penguin/hammunition-gps-tether#46: Area = GPS tether; Priority = P2 later
 ADDED Renegade-Penguin/hammunition-gps-tether#47: Status = In progress; Area = GPS tether; Priority = P2 later
-UPDATED Renegade-Penguin/Hammunition#3: Status = Done; Done date filled; Area = Engine; Priority = P2 later
-UPDATED Renegade-Penguin/Hammunition#4: Done date filled; Area = Engine; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-hill#13: Status = Done; Done date filled; Area = Hill; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-hill#14: Done date filled; Area = Hill; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-tray#23: Status = Done; Done date filled; Area = Tray; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-tray#24: Done date filled; Area = Tray; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-bunker#33: Status = Done; Done date filled; Area = Bunker; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-bunker#34: Done date filled; Area = Bunker; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-gps-tether#43: Status = Done; Done date filled; Area = GPS tether; Priority = P2 later
-UPDATED Renegade-Penguin/hammunition-gps-tether#44: Done date filled; Area = GPS tether; Priority = P2 later
 items.totalCount after verified adds: 36
 HUMAN MISSING Kind on Renegade-Penguin/Hammunition#1
 HUMAN MISSING Epic on Renegade-Penguin/Hammunition#1

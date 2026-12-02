@@ -1,5 +1,50 @@
 exit=1
 --- stdout ---
+dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0092", "optionId": "OPT_0011", "projectId": "PVT_0002"}
+dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0092", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0092", "optionId": "OPT_0013", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0092", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/Hammunition#3: Status = Done; Done date filled; Area = Engine; Priority = P2 later
+dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0094", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0094", "optionId": "OPT_0013", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0094", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/Hammunition#4: Done date filled; Area = Engine; Priority = P2 later
+dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0104", "optionId": "OPT_0011", "projectId": "PVT_0002"}
+dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0104", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0104", "optionId": "OPT_0022", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0104", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-hill#13: Status = Done; Done date filled; Area = Hill; Priority = P2 later
+dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0106", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0106", "optionId": "OPT_0022", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0106", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-hill#14: Done date filled; Area = Hill; Priority = P2 later
+dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0116", "optionId": "OPT_0011", "projectId": "PVT_0002"}
+dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0116", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0116", "optionId": "OPT_0021", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0116", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-tray#23: Status = Done; Done date filled; Area = Tray; Priority = P2 later
+dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0118", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0118", "optionId": "OPT_0021", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0118", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-tray#24: Done date filled; Area = Tray; Priority = P2 later
+dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0128", "optionId": "OPT_0011", "projectId": "PVT_0002"}
+dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0128", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0128", "optionId": "OPT_0023", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0128", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-bunker#33: Status = Done; Done date filled; Area = Bunker; Priority = P2 later
+dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0130", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0130", "optionId": "OPT_0023", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0130", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-bunker#34: Done date filled; Area = Bunker; Priority = P2 later
+dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0140", "optionId": "OPT_0011", "projectId": "PVT_0002"}
+dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0140", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0140", "optionId": "OPT_0024", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0140", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-gps-tether#43: Status = Done; Done date filled; Area = GPS tether; Priority = P2 later
+dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0142", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0142", "optionId": "OPT_0024", "projectId": "PVT_0002"}
+dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0142", "optionId": "OPT_0040", "projectId": "PVT_0002"}
+WOULD UPDATE Renegade-Penguin/hammunition-gps-tether#44: Done date filled; Area = GPS tether; Priority = P2 later
 dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0089", "optionId": "OPT_0013", "projectId": "PVT_0002"}
 dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0089", "optionId": "OPT_0040", "projectId": "PVT_0002"}
 WOULD UPDATE Renegade-Penguin/Hammunition#1: Area = Engine; Priority = P2 later
@@ -95,51 +140,6 @@ dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "DRY_RUN", "option
 dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "DRY_RUN", "optionId": "OPT_0024", "projectId": "PVT_0002"}
 dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "DRY_RUN", "optionId": "OPT_0040", "projectId": "PVT_0002"}
 WOULD ADD Renegade-Penguin/hammunition-gps-tether#47: Status = In progress; Area = GPS tether; Priority = P2 later
-dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0092", "optionId": "OPT_0011", "projectId": "PVT_0002"}
-dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0092", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0092", "optionId": "OPT_0013", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0092", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/Hammunition#3: Status = Done; Done date filled; Area = Engine; Priority = P2 later
-dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0094", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0094", "optionId": "OPT_0013", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0094", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/Hammunition#4: Done date filled; Area = Engine; Priority = P2 later
-dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0104", "optionId": "OPT_0011", "projectId": "PVT_0002"}
-dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0104", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0104", "optionId": "OPT_0022", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0104", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-hill#13: Status = Done; Done date filled; Area = Hill; Priority = P2 later
-dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0106", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0106", "optionId": "OPT_0022", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0106", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-hill#14: Done date filled; Area = Hill; Priority = P2 later
-dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0116", "optionId": "OPT_0011", "projectId": "PVT_0002"}
-dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0116", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0116", "optionId": "OPT_0021", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0116", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-tray#23: Status = Done; Done date filled; Area = Tray; Priority = P2 later
-dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0118", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0118", "optionId": "OPT_0021", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0118", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-tray#24: Done date filled; Area = Tray; Priority = P2 later
-dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0128", "optionId": "OPT_0011", "projectId": "PVT_0002"}
-dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0128", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0128", "optionId": "OPT_0023", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0128", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-bunker#33: Status = Done; Done date filled; Area = Bunker; Priority = P2 later
-dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0130", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0130", "optionId": "OPT_0023", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0130", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-bunker#34: Done date filled; Area = Bunker; Priority = P2 later
-dry run: would SetSelect {"fieldId": "PVTSSF_0006", "itemId": "PVTI_0140", "optionId": "OPT_0011", "projectId": "PVT_0002"}
-dry run: would SetDate {"date": "2026-10-20", "fieldId": "PVTF_0084", "itemId": "PVTI_0140", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0140", "optionId": "OPT_0024", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0140", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-gps-tether#43: Status = Done; Done date filled; Area = GPS tether; Priority = P2 later
-dry run: would SetDate {"date": "2026-10-22", "fieldId": "PVTF_0084", "itemId": "PVTI_0142", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0012", "itemId": "PVTI_0142", "optionId": "OPT_0024", "projectId": "PVT_0002"}
-dry run: would SetSelect {"fieldId": "PVTSSF_0037", "itemId": "PVTI_0142", "optionId": "OPT_0040", "projectId": "PVT_0002"}
-WOULD UPDATE Renegade-Penguin/hammunition-gps-tether#44: Done date filled; Area = GPS tether; Priority = P2 later
 HUMAN MISSING Kind on Renegade-Penguin/Hammunition#1
 HUMAN MISSING Epic on Renegade-Penguin/Hammunition#1
 HUMAN MISSING Effort on Renegade-Penguin/Hammunition#1

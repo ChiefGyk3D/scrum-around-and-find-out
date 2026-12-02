@@ -98,6 +98,7 @@ class Outcome:
     verified: list[tuple[str, str]] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)  # item ids the run actually read: listed, or looked up by content
     capped: bool = False  # the run stopped because --max-writes was spent
+    cards_owed: int = 0
     not_added: list[str] = field(default_factory=list)  # cards left off the board because of --no-adds
     left_alone: int = 0  # open cards on the board that --closed-only did not touch
 
@@ -273,6 +274,22 @@ def apply_plan(
     by_content.update(discover_items(ctx.client, ctx.board, live, [cid for cid in contents if cid not in by_content]))
     out.seen = {i.id for i in by_content.values()}
     pending = list(contents.values())
+    refused = frozenset(mismatched_fields(ctx.board, live))
+    roles = {ctx.board.rules.status_field, ctx.board.rules.done_date_field, ctx.board.rules.area_field}
+
+    def writes_for(content: Content, item: ItemState) -> list[Write]:
+        writes = desired_writes(ctx.board, repos[content.repo.lower()], content, item, "reconcile", ctx.today, refused)
+        if closed_only:
+            writes = [w for w in writes if w.field in {ctx.board.rules.status_field, ctx.board.rules.done_date_field}]
+        return writes
+
+    def priority(content: Content) -> bool:
+        item = by_content.get(content.id)
+        return not (
+            item is not None and not content.is_open and any(w.field in roles for w in writes_for(content, item))
+        )
+
+    pending.sort(key=priority)
     applier = Applier(ctx.client, live)
 
     def applied(added: bool, label: str, did: list[str], *, stopped: bool = False) -> None:
@@ -317,6 +334,12 @@ def apply_plan(
             if did or added:
                 applied(added, label, did, stopped=True)
             out.capped = True
+            out.cards_owed = 1 + sum(
+                1
+                for c in pending[index + 1 :]
+                if ((candidate := by_content.get(c.id)) is None and not (no_adds or closed_only))
+                or (candidate is not None and not (closed_only and c.is_open) and bool(writes_for(c, candidate)))
+            )
             break
         except (UnknownOutcomeError, ApiError, AuthError) as err:
             if did or added:
@@ -402,7 +425,8 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             f"reports {live.items_total}: contradictory reads, cannot tell; no mutations sent",
         )
         return EXIT_UNKNOWN
-    work, unreachable = collect_work(ctx.client, ctx.board, ctx.today)
+    closed_only = bool(getattr(args, "closed_only", False))
+    work, unreachable = ({}, []) if closed_only else collect_work(ctx.client, ctx.board, ctx.today)
     _refuse_future(ctx.today, [c for rows in work.values() for c in rows] + [i.content for i in items if i.content])
     plan = build_plan(ctx.board, items, work, unreachable, ctx.today)
     if any(i.content is None and i.content_type != "DraftIssue" for i in items):
@@ -424,7 +448,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             plan.anomalies.append(
                 f"{labels[content_id]} is on the board {n} times; safo repairs one card and leaves the rest"
             )
-    human = needs_a_human(ctx, live, items, plan)
+    human = [] if closed_only else needs_a_human(ctx, live, items, plan)
     limit: int | None = getattr(args, "max_writes", None)
     out = apply_plan(
         ctx,
@@ -434,7 +458,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         items,
         WriteBudget(limit),
         bool(getattr(args, "no_adds", False)),
-        bool(getattr(args, "closed_only", False)),
+        closed_only,
     )
     problem = verify_adds(ctx, live, out)
     # The listing lags behind items.totalCount, and a lookup by content id covers only the work this run knows about.
@@ -454,6 +478,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         say(ctx, f"LEFT ALONE {out.left_alone} open cards on the board (--closed-only)")
     if out.capped:
         say(ctx, f"stopped at the write cap ({limit}), re-run to continue (reconcile is idempotent)")
+        say(ctx, f"{out.cards_owed} card{'s' if out.cards_owed != 1 else ''} still owed writes")
     for name in unreachable:
         say(ctx, f"UNREACHABLE {name}: the token cannot read it (is the App installed on it?)")
     for line in plan.anomalies:
