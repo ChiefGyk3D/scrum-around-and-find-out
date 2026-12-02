@@ -31,7 +31,6 @@ class Meters:
     def headroom(self) -> dict[str, float | None]:
         """Percent used per meter name, None where it is unknown. These are the names thresholds use."""
         return {
-            "five_hour": self.codex.five_hour_percent,
             "weekly": self.codex.weekly_percent,
             "monthly_percent": self.copilot.monthly_percent,
         }

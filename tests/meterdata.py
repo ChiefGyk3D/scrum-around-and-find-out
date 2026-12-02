@@ -32,6 +32,7 @@ def token_count(five: float, week: float, *, tokens: int = 1000, resets_in_hours
     reset = int((NOW + dt.timedelta(hours=resets_in_hours)).timestamp())
     return {
         "type": "event_msg",
+        "timestamp": NOW.isoformat(),
         "payload": {
             "type": "token_count",
             "info": {
@@ -44,8 +45,8 @@ def token_count(five: float, week: float, *, tokens: int = 1000, resets_in_hours
             },
             "rate_limits": {
                 "plan_type": "plus",
-                "primary": {"used_percent": five, "resets_at": reset},
-                "secondary": {"used_percent": week, "resets_at": reset + 86400},
+                "primary": {"window_minutes": 300, "used_percent": five, "resets_at": reset},
+                "secondary": {"window_minutes": 10080, "used_percent": week, "resets_at": reset + 86400},
             },
         },
     }
