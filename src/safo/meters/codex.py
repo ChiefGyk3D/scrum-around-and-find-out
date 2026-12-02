@@ -9,11 +9,13 @@ Sessions are written while we read them, so a half-written last line is skipped,
 from __future__ import annotations
 
 import datetime as dt
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo.bounded import count, json_lines, number
+from safo.bounded import count, loads, number
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class CodexUsage:
     weekly_resets_at: int | None
     sessions: tuple[CodexSessionUsage, ...]
     unreadable_files: int = 0
+    weekly_reason: str | None = None
 
     @property
     def input_tokens(self) -> int:
@@ -62,42 +65,84 @@ def _window(raw: Any, now: float) -> tuple[float | None, int | None]:
 
 
 def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexUsage:
-    """Sessions touched since `since` and the newest plan windows any session reported."""
+    """Read bounded tails of owned regular session files; quota comes from the newest file."""
     root = home / ".codex" / "sessions"
-    if not root.is_dir():
-        return CodexUsage(False, None, None, None, None, None, ())
-    cutoff, clock = since.timestamp(), now.timestamp()
+    try:
+        paths = sorted(root.glob("*/*/*/*.jsonl"), key=lambda p: p.lstat().st_mtime)
+    except OSError:
+        paths = []
+    if not paths:
+        return CodexUsage(False, None, None, None, None, None, (), weekly_reason="no session files")
     sessions: list[CodexSessionUsage] = []
-    plan: str | None = None
-    primary: Any = None
-    secondary: Any = None
     unreadable = 0
-    for path in sorted(root.glob("*/*/*/*.jsonl"), key=lambda p: p.stat().st_mtime):
-        mtime = path.stat().st_mtime
-        if mtime < cutoff:
-            continue
+    plan = None
+    week = reset = None
+    reason: str | None = "no weekly reading"
+    for path in paths:
+        newest = path == paths[-1]
         try:
-            rows = json_lines(path)
-        except (OSError, ValueError):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise OSError("untrusted file")
+                os.lseek(fd, max(0, info.st_size - 1_048_576), os.SEEK_SET)
+                raw = os.read(fd, 1_048_576)
+            finally:
+                os.close(fd)
+            if info.st_size > 1_048_576:
+                raw = raw.partition(b"\n")[2]
+        except OSError:
             unreadable += 1
+            if newest:
+                reason = "session unreadable or untrusted"
             continue
         cwd, totals = "?", {}
-        for _, row in rows:
-            if row is None:
+        for line in raw.splitlines():
+            try:
+                row = loads(line)
+            except (ValueError, UnicodeError):
                 continue
-            payload = row.get("payload") if isinstance(row, dict) else None
-            if not isinstance(payload, dict):
+            if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
                 continue
+            payload = row["payload"]
             if row.get("type") == "session_meta":
                 cwd = str(payload.get("cwd", "?"))
-            if payload.get("type") == "token_count":
-                limits = payload.get("rate_limits")
-                if isinstance(limits, dict):
-                    plan = str(limits.get("plan_type", plan or "?"))
-                    primary, secondary = limits.get("primary"), limits.get("secondary")
-                info = payload.get("info")
-                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
-                    totals = info["total_token_usage"]
+            if payload.get("type") != "token_count":
+                continue
+            data = payload.get("info")
+            if isinstance(data, dict) and isinstance(data.get("total_token_usage"), dict):
+                totals = data["total_token_usage"]
+            limits = payload.get("rate_limits")
+            if newest and isinstance(limits, dict):
+                plan = limits.get("plan_type") if isinstance(limits.get("plan_type"), str) else None
+                week = reset = None
+                reason = "no weekly window"
+                windows = [limits.get("primary"), limits.get("secondary")]
+                for window in windows:
+                    if not isinstance(window, dict) or window.get("window_minutes") != 10080:
+                        continue
+                    percent, resets = _number(window.get("used_percent")), _number(window.get("resets_at"))
+                    try:
+                        timestamp = dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00"))
+                        age = now.timestamp() - timestamp.timestamp() if timestamp.tzinfo else -1
+                    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                        age = -1
+                    if age < 0 or age > 1800:
+                        reason = "stale or invalid timestamp"
+                    elif (
+                        percent is None
+                        or percent > 100
+                        or resets is None
+                        or not resets.is_integer()
+                        or not now.timestamp() < resets <= 253402300799
+                    ):
+                        reason = "invalid weekly reading"
+                    else:
+                        week, reset, reason = percent, int(resets), None
+                    break
+        if info.st_mtime < since.timestamp():
+            continue
         try:
             totals = {k: count(v) for k, v in totals.items()}
         except ValueError:
@@ -107,13 +152,11 @@ def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexU
             CodexSessionUsage(
                 path.stem,
                 Path(cwd).name or cwd,
-                mtime,
+                info.st_mtime,
                 int(totals.get("input_tokens", 0) or 0),
                 int(totals.get("cached_input_tokens", 0) or 0),
                 int(totals.get("output_tokens", 0) or 0),
                 int(totals.get("total_tokens", 0) or 0),
             )
         )
-    five, five_reset = _window(primary, clock)
-    week, week_reset = _window(secondary, clock)
-    return CodexUsage(True, plan, five, five_reset, week, week_reset, tuple(sessions), unreadable)
+    return CodexUsage(True, plan, None, None, week, reset, tuple(sessions), unreadable, reason)
