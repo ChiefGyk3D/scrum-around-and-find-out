@@ -44,7 +44,12 @@ def test_usage_json_is_one_document_with_every_meter(_private_home: Path, tmp_pa
     codex_session(_private_home, "a", [token_count(56, 14)])
     code, out, _ = cli("usage", "--json", "--no-local", home=_private_home)
     data = json.loads(out)
-    assert code == 0 and data["codex"]["five_hour_percent"] == 56.0 and data["copilot"]["available"] is False
+    assert (
+        code == 0
+        and data["codex"]["five_hour_percent"] is None
+        and data["codex"]["weekly_percent"] == 14.0
+        and data["copilot"]["available"] is False
+    )
     assert set(data) >= {"codex", "claude", "copilot", "ollama", "generated", "month"}
 
 

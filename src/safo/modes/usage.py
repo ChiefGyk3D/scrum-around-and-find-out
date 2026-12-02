@@ -29,7 +29,7 @@ def _pct(value: float | None) -> str:
 
 def codex_lines(c: CodexUsage) -> list[str]:
     if not c.found:
-        return [f"Codex: weekly unknown ({c.weekly_reason or 'no session files'})"]
+        return ["Codex: no session files found"]
     lines = [
         f"Codex ({c.plan or '?'} plan): weekly {_pct(c.weekly_percent)}"
         + (

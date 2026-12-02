@@ -27,7 +27,7 @@ from safo.trust import TooLargeError, read_trusted_regular_file
 
 KINDS = ("claude", "codex", "copilot", "chatgpt", "ollama", "rag", "gemini", "human")
 ROLES = ("general", "embedding", "guard")
-METERS = ("weekly", "monthly_percent")
+METERS = ("five_hour", "weekly", "monthly_percent")
 
 # The agents that may go without a profile while profiles are rolled out, and the day that stops. Both live here, in
 # code, and not in agents.yaml: the file's `profile_migration` list can only shrink to a subset of this cohort, so it

@@ -55,3 +55,36 @@ def test_missing_garbage_and_symlink(tmp_path: Path) -> None:
     path.unlink()
     path.symlink_to("/dev/null")
     assert read(tmp_path).weekly_reason
+
+
+def test_last_token_count_without_limits_invalidates_prior_reading(tmp_path: Path) -> None:
+    path = session(tmp_path, {"window_minutes": 10080, "used_percent": 20, "resets_at": 1800000000})
+    with path.open("a") as f:
+        f.write(json.dumps({"payload": {"type": "token_count"}}) + "\n")
+    usage = read(tmp_path)
+    assert usage.weekly_percent is None and usage.weekly_resets_at is None
+    assert "invalid" in usage.weekly_reason
+
+
+def test_symlinked_directory_is_ignored(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    session(outside, {"window_minutes": 10080, "used_percent": 20, "resets_at": 1800000000})
+    root = tmp_path / ".codex/sessions"
+    root.mkdir(parents=True)
+    (root / "2026").symlink_to(outside / ".codex/sessions/2026", target_is_directory=True)
+    assert not read(tmp_path).found
+
+
+def test_old_non_newest_file_is_not_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    newest = session(tmp_path, {"window_minutes": 10080, "used_percent": 20, "resets_at": 1800000000})
+    old = newest.with_name("old.jsonl")
+    old.write_text("{}\n")
+    os.utime(old, (1, 1))
+    real_open = os.open
+
+    def checked_open(path: object, *args: object, **kwargs: object) -> int:
+        assert str(path) != old.name
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    assert read(tmp_path).weekly_percent == 20

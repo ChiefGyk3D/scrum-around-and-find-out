@@ -64,13 +64,76 @@ def _window(raw: Any, now: float) -> tuple[float | None, int | None]:
     return percent, int(resets) if resets is not None else None
 
 
+def _open_dir(parent: int, name: str) -> int:
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
+        raise OSError("untrusted directory")
+    return fd
+
+
+def _session_files(home: Path) -> list[tuple[tuple[str, ...], float]]:
+    paths: list[tuple[tuple[str, ...], float]] = []
+    try:
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+
+            def walk(parent: int, parts: tuple[str, ...], depth: int) -> None:
+                if depth == 0:
+                    for entry in os.scandir(parent):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            if (
+                                entry.name.endswith(".jsonl")
+                                and stat.S_ISREG(info.st_mode)
+                                and info.st_uid == os.getuid()
+                            ):
+                                paths.append(((*parts, entry.name), info.st_mtime))
+                        except OSError:
+                            continue
+                    return
+                for entry in os.scandir(parent):
+                    try:
+                        child = _open_dir(parent, entry.name)
+                    except OSError:
+                        continue
+                    try:
+                        walk(child, (*parts, entry.name), depth - 1)
+                    finally:
+                        os.close(child)
+
+            codex = _open_dir(fd, ".codex")
+            try:
+                root = _open_dir(codex, "sessions")
+                try:
+                    walk(root, (), 3)
+                finally:
+                    os.close(root)
+            finally:
+                os.close(codex)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return sorted(paths, key=lambda item: item[1])
+
+
+def _open_session(home: Path, parts: tuple[str, ...]) -> int:
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in (".codex", "sessions", *parts[:-1]):
+            child = _open_dir(fd, part)
+            os.close(fd)
+            fd = child
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexUsage:
     """Read bounded tails of owned regular session files; quota comes from the newest file."""
-    root = home / ".codex" / "sessions"
-    try:
-        paths = sorted(root.glob("*/*/*/*.jsonl"), key=lambda p: p.lstat().st_mtime)
-    except OSError:
-        paths = []
+    paths = _session_files(home)
     if not paths:
         return CodexUsage(False, None, None, None, None, None, (), weekly_reason="no session files")
     sessions: list[CodexSessionUsage] = []
@@ -78,10 +141,12 @@ def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexU
     plan = None
     week = reset = None
     reason: str | None = "no weekly reading"
-    for path in paths:
-        newest = path == paths[-1]
+    for parts, mtime in paths:
+        newest = parts == paths[-1][0]
+        if not newest and mtime < since.timestamp():
+            continue
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = _open_session(home, parts)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -114,6 +179,10 @@ def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexU
             if isinstance(data, dict) and isinstance(data.get("total_token_usage"), dict):
                 totals = data["total_token_usage"]
             limits = payload.get("rate_limits")
+            if newest and not isinstance(limits, dict):
+                plan = None
+                week = reset = None
+                reason = "invalid rate limits"
             if newest and isinstance(limits, dict):
                 plan = limits.get("plan_type") if isinstance(limits.get("plan_type"), str) else None
                 week = reset = None
@@ -150,7 +219,7 @@ def read_codex_usage(home: Path, since: dt.datetime, now: dt.datetime) -> CodexU
             continue
         sessions.append(
             CodexSessionUsage(
-                path.stem,
+                Path(parts[-1]).stem,
                 Path(cwd).name or cwd,
                 info.st_mtime,
                 int(totals.get("input_tokens", 0) or 0),
