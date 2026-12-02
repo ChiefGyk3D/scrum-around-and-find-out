@@ -55,7 +55,7 @@ lines.
 | 7 | error: gh or git missing or failing, push or open failed, protection unreadable, or a malformed answer |
 | 8 | conflict with the base branch (`--queue` only; an agent must resolve it) |
 | 9 | PROTECTED: branch protection does not require conversation resolution (plain and `--queue`), or (`--queue`) refused the merge |
-| 10 | NEEDS-HUMAN: the pull request changes a workflow file, so it is never merged automatically (plain and `--queue`) |
+| 10 | NEEDS-HUMAN: a human must merge it: the pull request changes a workflow or gate file, or a gate `run:` line is outside the grammar (plain and `--queue`). Never 0: nothing was merged, so a caller must not read it as success (#790) |
 
 Protection is read from the base branch with `gh api -i`; only an HTTP 404 status line means "none listed" (text in stderr
 is never used to decide that) and `CI green` is still required, any other failure to
@@ -118,6 +118,16 @@ A `run:` text is accepted only when every line is one of these, and the offendin
 - an exact command name listed with `--gate-command NAME` (repeatable, for example `make` or `pytest`), then plain
   literal arguments. No file is derived from such a command, so `--gate-command` is refused (usage error, exit 2) unless at
   least one `--protect-path` is given too: protect the inputs of every listed command.
+
+- a whole line that you attest with `--gate-setup-line LINE` (repeatable), for a setup step such as
+  `sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6`. An attested line is allowlisted
+  package-manager text that reads no repository file: parts joined by ` && `, each `[sudo] apt-get|apt update|install`,
+  then only the flags `-y`, `-q`, `-qq`, `--yes`, `--quiet`, `--no-install-recommends`, then (install only, at least one;
+  none for update) plain package names (`[a-z0-9][a-z0-9+.-]*`, not ending in `.deb` or a script suffix). Any other word,
+  `-o`, `-c`, a path, `=` or `:` is refused (usage error, exit 2 on the command line; a problem, so NEEDS-HUMAN exit 10,
+  from the analyze function in the shipscan module; `ValueError` from `Watcher`). The line must equal the workflow line exactly (no prefix match).
+  It is chosen over skipping non-gate steps because a skipped step would let any command through unseen; every other
+  line is still judged by the grammar, and the gate command itself is not loosened.
 
 Gate shape: a step made of the line forms above passes; `set` lines are among them (`set -euo pipefail`, one safety
 group per line). Quotes, `$` variables, pipes and redirections (for example `echo "$RESULTS"`) are refused everywhere,
