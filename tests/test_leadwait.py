@@ -1624,9 +1624,12 @@ SENTINEL = "sentinel-arg-xyz"
 def test_long_sleep_message_explains_short_wait_comment_and_sleep() -> None:
     message = leadwait.message((leadwait.LONG_SLEEP,))
     assert "run_in_background" in message
+    assert "timeout 120 bash -c 'until <condition>; do sleep 5; done'" in message
+    assert "replace <condition> with the check" in message
     assert "# lead-wait: ok - waiting for DNS cache to expire" in message
     assert leadwait.marker_reason("sleep 20 # lead-wait: ok - waiting for DNS cache to expire")
     assert "Dropping the sleep changes what the check proves" in message
+    assert SENTINEL not in message
 
 
 KIND_COMMANDS = {

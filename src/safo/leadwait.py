@@ -1205,11 +1205,18 @@ def message(kinds: tuple[str, ...]) -> str:
         "not to wait",
     }
     names = ", ".join(what[k] for k in kinds)
+    rewrite = (
+        " For a long sleep, run the check without the sleep via run_in_background, or poll with a bound: "
+        "`timeout 120 bash -c 'until <condition>; do sleep 5; done'` in run_in_background "
+        "(replace <condition> with the check)."
+        if LONG_SLEEP in kinds
+        else ""
+    )
     return (
         f"lead never waits: this foreground Bash call is {names}. The lead session is the project manager, so the "
         "wait goes elsewhere: rerun it with run_in_background and read the result when it exits, or dispatch a "
         "read-only Sonnet monitor agent (brief template: docs/orchestrator.md). A wait that is genuinely short and "
         f"has no one to delegate to may carry the comment `# {MARKER} waiting for DNS cache to expire`; a real "
         f"reason is required (at least {MIN_REASON_CHARS} characters, {MIN_REASON_ALNUM} of them letters or digits). "
-        "Dropping the sleep changes what the check proves."
+        f"Dropping the sleep changes what the check proves.{rewrite}"
     )
