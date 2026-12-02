@@ -53,6 +53,8 @@ import yaml
 
 from safo import bounded, output, shipscan
 from safo.credentials import find_executable, find_gh
+from safo.review_tiers import ReviewTierError, decide, fetch_inputs, load_config
+from safo.schema import ConfigError
 
 EXIT_MERGED = 0
 EXIT_CI_FAILED = 1
@@ -545,7 +547,9 @@ class Watcher:
         gate_commands: Sequence[str] = (),
         gate_setup_lines: Sequence[str] = (),
         accept_base_race: bool = False,
+        review_tiers: Mapping | None = None,
     ):
+        self.review_tiers = review_tiers
         self.accept_base_race = accept_base_race
         self.race_accepted = False
         self.race_noticed = False
@@ -722,7 +726,24 @@ class Watcher:
             return Result(EXIT_CI_FAILED, "CI-FAILED", f"the gate changed after it was verified: {why}")
         return None
 
-    def workflow_stop(self, repo: str, pin: str, base: str) -> Result | None:
+    def _review_tier_stop(self, repo: str, number: int, pin: str, files: list[str]) -> Result | None:
+        config = self.review_tiers
+        if config is None:
+            return None
+        roots = config["root_level"]
+        paths = [path.rstrip("/") for path in roots["paths"]]
+        if repo.casefold() not in {item.casefold() for item in roots["repos"]} and not any(
+            f == path or f.startswith(path + "/") for f in files for path in paths
+        ):
+            return None
+        try:
+            entries, comments = fetch_inputs(lambda argv: self.gh.gh_call(*argv), repo, number)
+        except ReviewTierError:
+            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "review-tier: cannot read the review reports")
+        allowed, reason = decide(entries, pin, config, comments, repo, number)
+        return None if allowed else Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", reason)
+
+    def workflow_stop(self, repo: str, pin: str, base: str, number: int) -> Result | None:
         """NEEDS-HUMAN when the pull request touches anything under `.github/`, the gate's file or a protected path (or
         the list is too long to prove it does not), or when the gate file differs between `base` and `pin`: a change
         to the gate or to what it runs can make its own CI green, so it is never merged automatically."""
@@ -758,6 +779,9 @@ class Watcher:
                 "NEEDS-HUMAN",
                 f"{COMPARE_CAP} or more changed files: cannot prove no workflow changed",
             )
+        stop = self._review_tier_stop(repo, number, pin, files)
+        if stop is not None:
+            return stop
         return self.gate_refs(repo, gate, base, pin)
 
     def status_of(self, out: str) -> tuple[int, str]:
@@ -1428,7 +1452,7 @@ class Watcher:
         if ended is not None:
             return ended
         base = self.last_base
-        stop = self.base_moved(repo, number, pin, base) or self.workflow_stop(repo, pin, base)
+        stop = self.base_moved(repo, number, pin, base) or self.workflow_stop(repo, pin, base, number)
         if stop is not None:
             return stop
         open_threads = self.threads(repo, number)
@@ -1636,6 +1660,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="repeatable: a file or directory whose change always needs a human (exit 10), as is anything in .github/",
     )
+    p.add_argument("--review-tiers", metavar="PATH", help="review-tier configuration file")
     p.add_argument("--delete-branch", action="store_true")
     p.add_argument(
         "--queue",
@@ -1730,6 +1755,12 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     validate(args, parser)
+    review_tiers = None
+    if args.review_tiers:
+        try:
+            review_tiers = load_config(args.review_tiers)
+        except ConfigError as error:
+            parser.error(str(error))
     workdir = resolve_workdir(args.workdir)  # the trust root: no gh or git from inside it is ever chosen
     gh_path, git_path = find_gh(env, workdir), find_executable("git", env, workdir)
     if gh_path is None or git_path is None:
@@ -1741,6 +1772,7 @@ def main(
     watcher = Watcher(
         gh,
         out,
+        review_tiers=review_tiers,
         total_deadline=total_deadline,
         gate_app=args.gate_app_id,
         gate_workflow=args.gate_workflow,

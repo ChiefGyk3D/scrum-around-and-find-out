@@ -1,0 +1,10 @@
+tiers:
+  order: [none, direct-read, sealed-scan] # Recognized tiers in order.
+  accepted_for_root: [sealed-scan] # Tiers accepted for root-level changes.
+root_level:
+  repos: [acme/widgets] # Repositories where every change is root-level.
+  paths: [critical/] # Paths treated as root-level, matched by whole parts.
+override:
+  prefix: OVERRIDE # First word of an owner override line.
+  owner_logins: [example-owner] # Logins whose override lines count.
+# sealed_models: [example-model] # Optional model allowlist; report-based merges fail closed for now.
