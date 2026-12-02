@@ -44,7 +44,9 @@ def test_primary_weekly(tmp_path: Path) -> None:
 def test_bad_readings(tmp_path: Path, window: object, age: int, reason: str) -> None:
     session(tmp_path, window, age=age)
     usage = read(tmp_path)
-    assert usage.weekly_percent is None and reason in usage.weekly_reason
+    assert usage.weekly_percent is None
+    assert usage.weekly_reason is not None
+    assert reason in usage.weekly_reason
 
 
 def test_missing_garbage_and_symlink(tmp_path: Path) -> None:
@@ -63,6 +65,7 @@ def test_last_token_count_without_limits_invalidates_prior_reading(tmp_path: Pat
         f.write(json.dumps({"payload": {"type": "token_count"}}) + "\n")
     usage = read(tmp_path)
     assert usage.weekly_percent is None and usage.weekly_resets_at is None
+    assert usage.weekly_reason is not None
     assert "invalid" in usage.weekly_reason
 
 
@@ -82,9 +85,15 @@ def test_old_non_newest_file_is_not_opened(tmp_path: Path, monkeypatch: pytest.M
     os.utime(old, (1, 1))
     real_open = os.open
 
-    def checked_open(path: object, *args: object, **kwargs: object) -> int:
+    def checked_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
         assert str(path) != old.name
-        return real_open(path, *args, **kwargs)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", checked_open)
     assert read(tmp_path).weekly_percent == 20
