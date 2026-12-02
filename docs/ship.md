@@ -125,7 +125,7 @@ A `run:` text is accepted only when every line is one of these, and the offendin
   then only the flags `-y`, `-q`, `-qq`, `--yes`, `--quiet`, `--no-install-recommends`, then (install only, at least one;
   none for update) plain package names (`[a-z0-9][a-z0-9+.-]*`, not ending in `.deb` or a script suffix). Any other word,
   `-o`, `-c`, a path, `=` or `:` is refused (usage error, exit 2 on the command line; a problem, so NEEDS-HUMAN exit 10,
-  from `shipscan.analyze`; `ValueError` from `Watcher`). The line must equal the workflow line exactly (no prefix match).
+  from the analyze function in the shipscan module; `ValueError` from `Watcher`). The line must equal the workflow line exactly (no prefix match).
   It is chosen over skipping non-gate steps because a skipped step would let any command through unseen; every other
   line is still judged by the grammar, and the gate command itself is not loosened.
 
