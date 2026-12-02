@@ -228,6 +228,8 @@ def test_codex_has_the_security_report_classes() -> None:
 @pytest.mark.parametrize("cls", CODEX_SECURITY)
 def test_codex_security_classes_carry_the_cyber_tier(cls: str) -> None:
     argv = codexrun.build_argv("/bin/codex", cls, "/r", "/o")
+    assert "--ephemeral" in argv
+    assert argv[argv.index("-s") + 1] == "read-only"
     assert argv[argv.index("-m") + 1] == codexrun.DAYBREAK_MODEL
     assert argv[argv.index("--cyber-access-program") + 1] == codexrun.DAYBREAK_TIER
 
