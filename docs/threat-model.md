@@ -1,5 +1,39 @@
 # Threat model before build
 
+
+## SAFO architecture and trust boundaries
+
+SAFO reads GitHub issues and board data, routes work through agents and local models, and can write board changes.
+Hooks and configuration guide dispatch in the same user account as the agents. The Action runs in a CI job with its own
+credentials. External content and model replies are untrusted inputs; prompts leave the user's machine for the model
+server. Upstream releases, private configuration sync and public wiki publishing also cross boundaries.
+
+```text
+ GitHub content --> SAFO and agents --> GitHub API writes
+   untrusted         user account       API boundary
+                         |
+                         v
+                   Local model server
+                   separate host boundary
+ Upstream releases --> CI Action and installation
+ Private config --> private sync     Public docs --> wiki
+```
+
+This is a simplified overview. See the [SAFO threat model](safo-threat-model.md) for the full boundaries and risks.
+
+## When a change needs a model update
+
+Review the model whenever a change affects assets, actors, trust boundaries, flows, controls or residual risks. Update the
+model when its description no longer fits, or explain in the pull request why no update is needed. Two past changes show
+why review matters:
+
+- `D2: shared model output validator, wired into the evaluation and headline paths (#659) (#677)` (`42dab94`) changed
+  validation of model replies. Review the reply boundary and the mitigation and verification for the affected paths.
+- `D3: reader and actor separation checked per path (#660) (#676)` (`58a20ae`) changed checks on the separation between
+  reading model output and making decisions. Review the data flow and the limits of that control.
+
+Whether those changes resulted in model edits at the time is unverified.
+
 **The rule.** Work on an AI-facing part of a system starts with a threat model, or a stated reason none applies. The issue
 carries a line of its own saying which. That is the same shape as [no hidden work](no-hidden-work.md): a record made before the
 work, found by `safo audit` when it is missing.

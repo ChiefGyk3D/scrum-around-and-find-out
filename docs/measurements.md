@@ -65,15 +65,23 @@ loaded at the time: one in the 12B class and one in the 4B class. The endpoint a
 The probe is `GET /api/tags` and `GET /api/ps` only, so reading it never loads anything. What the local model is good
 and bad at is in [Local LLM](local-llm.md).
 
-## What is not measured yet
+## What was not measured on 2026-10-11
 
-- **Cost against rework, per agent and model.** The outcomes log is where it would come from, and the real log is
-  empty. PR #27 added the `model` and `credits_used` fields to it, so the data can now be recorded, but none has been.
-  Until it has entries, "which agent is cheapest for a shape" is a routing opinion, not a measurement.
+- **Cost against rework, per agent and model.** The outcomes log was where it would come from, and the real log was
+  empty at the time. PR #27 added the `model` and `credits_used` fields to it, so the data could be recorded, but none had been by that date.
+  Without entries, "which agent is cheapest for a shape" is a routing opinion, not a measurement.
 - **Whether the guard changes anything.** See the soak caveat above.
 - **Copilot premium requests.** Unknown without a token that can read billing.
-- **The items still to come from issue #23:** profiles, promotion of a rule from a lesson into the routing file, and
-  metrics computed from the outcomes log. They are specified and in review (PR #29), not built.
+- **As of 2026-10-11, the items still to come from issue #23:** profiles, promotion of a rule from a lesson into the routing file, and
+  metrics computed from the outcomes log. They were specified and in review (PR #29), not yet built at that date.
+
+## Current collection capabilities
+
+The observations above describe 2026-10-11, not the current state of the tools or of any private log. The code now
+includes profiles and promotion checks (`src/safo/modes/profiles.py`) and outcomes reporting
+(`src/safo/modes/usage.py`). See [Usage, routing and outcomes](usage.md) for recording outcomes and running
+`safo usage --report`, [Spend report](spend-report.md) for collection examples, and [Local LLM evaluation](local-eval.md)
+for model evaluation commands. Current private log contents and whether they support a cost comparison are unverified.
 
 ## Where the review evidence is
 
