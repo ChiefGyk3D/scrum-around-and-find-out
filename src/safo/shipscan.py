@@ -62,6 +62,11 @@ PLAIN_ARG = re.compile(r"[A-Za-z0-9._/=:@,+-]+")
 PATH = re.compile(r"[A-Za-z0-9._/-]+")
 OPTION = re.compile(r"-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*")
 COMMAND_NAME = re.compile(r"[A-Za-z0-9._+-]+")
+SETUP_MANAGERS = frozenset({"apt-get", "apt"})
+SETUP_SUBCOMMANDS = frozenset({"update", "install"})
+SETUP_FLAGS = frozenset({"-y", "-q", "-qq", "--yes", "--quiet", "--no-install-recommends"})
+SETUP_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
+SETUP_BAD_SUFFIX = (".deb", ".sh", ".bash", ".py", ".js", ".mjs", ".rb", ".pl", ".ps1")
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,35 @@ CHAR_HINT = (
 def valid_command_name(name: str) -> bool:
     """A name that `--gate-command` may list: plain characters, no slash, not an option."""
     return COMMAND_NAME.fullmatch(name) is not None and not name.startswith("-") and name not in INTERPRETERS
+
+
+def setup_line_problem(line: str) -> str:
+    """ "" when `line` may be attested with `--gate-setup-line`, else why not. An ALLOWLIST: one or more parts joined by
+    ` && `, each part `[sudo] apt-get|apt update|install [FLAG ...] [PACKAGE ...]`; FLAG is one of -y, -q, -qq, --yes,
+    --quiet, --no-install-recommends; PACKAGE (install only, at least one) matches [a-z0-9][a-z0-9+.-]* and does not
+    end in .deb or a script suffix. Everything else is refused (any other word, option, `-o`, `-c`, path, `=`, `:`,
+    quote, `$`, `;`, `|`, newline), so an attested line is package-manager text that reads no repository file."""
+    if not line or line != line.strip() or "\n" in line:
+        return "a plain single line"
+    for part in line.split(" && "):
+        words = part.split(" ")
+        if words and words[0] == "sudo":
+            words = words[1:]
+        if len(words) < 2 or words[0] not in SETUP_MANAGERS or words[1] not in SETUP_SUBCOMMANDS:
+            return "not `[sudo] apt-get|apt update|install ...`"
+        rest = words[2:]
+        flags = [w for w in rest if w.startswith("-")]
+        names = [w for w in rest if not w.startswith("-")]
+        if any(f not in SETUP_FLAGS for f in flags):
+            return "an apt flag outside -y, -q, -qq, --yes, --quiet, --no-install-recommends"
+        if words[1] == "update" and names:
+            return "`update` takes no package"
+        if words[1] == "install" and not names:
+            return "`install` needs at least one package"
+        for name in names:
+            if SETUP_PACKAGE.fullmatch(name) is None or name.endswith(SETUP_BAD_SUFFIX):
+                return f"a package name that is not a plain package ({name[:40]})"
+    return ""
 
 
 def _literal_path(word: str, cwd: str) -> str:
@@ -117,13 +151,21 @@ def shebang_problem(text: str) -> str:
     return ""
 
 
-def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "") -> RunFacts:
+def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "", setup_lines: Iterable[str] = ()) -> RunFacts:
     """The files a `run:` text executes, if every line is in the grammar; else the first offending line as `problem`.
-    `cwd` is the directory the text runs from (the repository root for a `run:` step)."""
+    `cwd` is the directory the text runs from (the repository root for a `run:` step). A line equal to one of
+    `setup_lines` (checked by `setup_line_problem`; an invalid one is a problem)
+    is skipped whole; every other line is judged as before."""
     allowed = frozenset(commands)
+    attested = frozenset(setup_lines)  # whole lines the operator vouches for; matched exactly, never as a prefix
+    for vouched in attested:
+        if why := setup_line_problem(vouched):
+            return RunFacts(problem=f"invalid setup line ({vouched[:80]}): {why}")
     files: set[str] = set()
     runs: set[tuple[str, str]] = set()
     for number, raw in enumerate(text.split("\n"), 1):
+        if raw.rstrip("\r") in attested:  # the parsed YAML text is already dedented: compare it raw, never stripped
+            continue
         line = raw.rstrip("\r").strip(" ")
         if not line or line.startswith("#"):
             continue
