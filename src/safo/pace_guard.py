@@ -12,7 +12,7 @@ import stat
 import sys
 from pathlib import Path
 
-from safo import pace
+from safo import output, pace
 
 _CLASSES = frozenset({"implementer", "copy", "review", "security-review", "design-judgment"})
 _SHIFTABLE = frozenset({"implementer", "copy", "review"})
@@ -73,8 +73,8 @@ def main() -> int:
             multiplier = f"{decision.pace:.2f}x" if decision.pace is not None else "unknown"
             warning = f"Claude pace is {multiplier}, mode {mode}; {task} should go to Codex via safo-codex-run."
             result = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": warning}}
-            print(warning, file=sys.stderr)
-            print(json.dumps(result))
+            output.write(sys.stderr, warning)
+            output.write(sys.stdout, json.dumps(result))
     return 0
 
 
