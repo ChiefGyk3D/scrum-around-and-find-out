@@ -8,16 +8,17 @@ from safo.cyber_tier import CYBER_CLASSES
 def test_allowed_classes() -> None:
     implementation = frozenset({"implementer-specified", "mechanical"})
     design = frozenset({"design-judgment", "text-local"})
-    non_security = frozenset(pace._ROUTES)
+    non_security = frozenset(pace._ROUTES) - {"web-read"}
     expected = {
         **dict.fromkeys(("implementer", "transcriber"), implementation),
         "generalist": implementation | {"text-local", "public-copy"},
         "reviewer": frozenset({"second-review"}),
         "adversarial-reviewer": frozenset({"second-review"}) | CYBER_CLASSES,
         **dict.fromkeys(
-            ("analyst", "assessor", "planner", "researcher", "explore", "plan", "web-fetch", "claude-code-guide"),
+            ("analyst", "assessor", "planner", "explore", "plan"),
             design,
         ),
+        **dict.fromkeys(("researcher", "web-fetch", "claude-code-guide"), design | {"web-read"}),
         **dict.fromkeys(("cloud-engineer", "devops-engineer"), implementation | {"design-judgment"}),
         **dict.fromkeys(("general-purpose", "statusline-setup"), non_security),
         "fork": non_security,
