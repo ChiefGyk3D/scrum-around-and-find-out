@@ -9,3 +9,5 @@ Each successfully processed Agent decision appends one JSON line to `~/.local/st
 To measure false warnings, review the warned dispatches during a defined period against their original briefs, record the count judged incorrect, and divide it by all dispatch decisions in that period. The log alone cannot identify false warnings because it intentionally omits brief text. Compare the resulting percentage with the issue's under-5% target after a live week; missing rows and independent guard denials are not captured by this hook.
 
 To turn it off, remove or disable only the `safo-pace-guard` command entry from the PreToolUse hook configuration. The existing guard remains separate. Removing the entry stops new rows; retain or delete the log according to your retention practice.
+
+The hook reads pace without updating hysteresis. Explicit non-Claude/Codex model targets are skipped. Hook input is size-limited and strictly parsed; malformed input and symlinked state directories are silently allowed without a log write.

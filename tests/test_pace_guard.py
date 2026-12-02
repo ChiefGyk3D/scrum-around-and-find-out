@@ -15,7 +15,7 @@ def invoke(
 ) -> tuple[str, str]:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
-    monkeypatch.setattr(pace, "current_decision", lambda: pace.Decision(mode, "ok", 1.25))
+    monkeypatch.setattr(pace, "current_decision", lambda **kwargs: pace.Decision(mode, "ok", 1.25))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"tool_name": "Agent", "tool_input": {"prompt": prompt}})))
     assert pace_guard.main() == 0
     captured = capsys.readouterr()
@@ -50,7 +50,7 @@ def test_protected_classes_never_warn_for_arbitrary_input(
 def test_error_is_silent(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO('{"tool_name":"Agent","tool_input":{"prompt":"task-class: copy"}}'))
 
-    def fail() -> None:
+    def fail(**kwargs: object) -> None:
         raise RuntimeError("secret")
 
     monkeypatch.setattr(pace, "current_decision", fail)
@@ -69,3 +69,58 @@ def test_normal_is_silent_and_log_private(
     assert row["mode"] == "normal" and row["class"] == "copy" and row["warned"] is False
     assert "private brief" not in raw
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_decision_is_read_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[dict[str, object]] = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+
+    def decision(**kw: object) -> pace.Decision:
+        calls.append(kw)
+        return pace.Decision("normal", "ok", 1)
+
+    monkeypatch.setattr(pace, "current_decision", decision)
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"tool_name":"Agent","tool_input":{"prompt":"task-class: copy"}}'))
+    assert pace_guard.main() == 0
+    assert calls == [{"read_only": True}]
+
+
+@pytest.mark.parametrize("which", ["base", "safo"])
+def test_symlinked_state_directory_is_not_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, which: str) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    base = tmp_path / "state"
+    if which == "base":
+        base.symlink_to(target, target_is_directory=True)
+    else:
+        base.mkdir()
+        (base / "safo").symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(base))
+    with pytest.raises(OSError):
+        pace_guard.append_decision("normal", "copy", False)
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"tool_name":"Agent","tool_name":"Agent"}',
+        '{"tool_name":"Agent","tool_input":{"prompt":"task-class: copy","x":NaN}}',
+        '{"tool_name":"Agent","tool_input":{"prompt":"task-class: copy","x":"' + "x" * 1_048_576 + '"}}',
+    ],
+)
+def test_bad_input_is_silent(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+    monkeypatch.setattr(pace, "current_decision", lambda **kw: pytest.fail("must not read pace"))
+    assert pace_guard.main() == 0
+
+
+@pytest.mark.parametrize("field,value", [("model", "gemini-2.5-pro"), ("subagent_type", "gpt-6-sol")])
+def test_other_model_is_not_warned(monkeypatch: pytest.MonkeyPatch, field: str, value: str) -> None:
+    event = {"tool_name": "Agent", "tool_input": {"prompt": "task-class: copy", field: value}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(pace, "current_decision", lambda **kw: pytest.fail("must not read pace"))
+    assert pace_guard.main() == 0

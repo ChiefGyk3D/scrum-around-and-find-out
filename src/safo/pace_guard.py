@@ -12,7 +12,7 @@ import stat
 import sys
 from pathlib import Path
 
-from safo import output, pace
+from safo import bounded, output, pace
 
 _CLASSES = frozenset({"implementer", "copy", "review", "security-review", "design-judgment"})
 _SHIFTABLE = frozenset({"implementer", "copy", "review"})
@@ -38,32 +38,59 @@ def append_decision(mode: str, task: str | None, warned: bool) -> None:
         if base and Path(base).is_absolute()
         else Path(os.environ.get("HOME", str(Path.home()))) / ".local" / "state"
     )
-    directory = state / "safo"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / "pace-guard.jsonl"
     row = {"ts": dt.datetime.now(dt.UTC).isoformat(), "mode": mode, "class": task, "warned": warned}
     data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise OSError("invalid log file")
-        os.fchmod(fd, 0o600)
-        if os.write(fd, data) != len(data):
-            raise OSError("short log write")
+        components = (*state.parts[1:], "safo")
+        for index, component in enumerate(components):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(component, 0o700, dir_fd=fd)
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if index >= len(components) - 2 and os.fstat(fd).st_uid != os.getuid():
+                raise OSError("invalid state directory owner")
+        log = os.open(
+            "pace-guard.jsonl",
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=fd,
+        )
+        try:
+            info = os.fstat(log)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise OSError("invalid log file")
+            os.fchmod(log, 0o600)
+            if os.write(log, data) != len(data):
+                raise OSError("short log write")
+        finally:
+            os.close(log)
     finally:
         os.close(fd)
 
 
 def main() -> int:
     with contextlib.suppress(Exception):
-        event = json.load(sys.stdin)
+        event = bounded.loads(sys.stdin.read(bounded.MAX_BYTES + 1).encode("utf-8"))
         if not isinstance(event, dict) or event.get("tool_name") != "Agent":
             return 0
         tool_input = event.get("tool_input")
         prompt = tool_input.get("prompt") if isinstance(tool_input, dict) else None
         task = task_class(prompt) if isinstance(prompt, str) else None
-        decision = pace.current_decision()
+        if isinstance(tool_input, dict):
+            model = tool_input.get("model")
+            if (
+                isinstance(model, str)
+                and model
+                and not model.lower().startswith(("claude", "codex", "opus", "sonnet", "haiku", "inherit"))
+            ):
+                return 0
+            agent = tool_input.get("subagent_type")
+            if isinstance(agent, str) and agent.lower().startswith(("gemini", "gpt-", "ollama")):
+                return 0
+        decision = pace.current_decision(read_only=True)
         if decision is None:
             return 0
         mode = decision.mode if decision.mode in pace.MODES else "unknown"
