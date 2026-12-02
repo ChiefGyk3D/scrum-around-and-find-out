@@ -550,6 +550,9 @@ class Watcher:
         self.race_accepted = False
         self.race_noticed = False
         self.gate_commands = tuple(gate_commands)
+        for vouched in gate_setup_lines:
+            if why := shipscan.setup_line_problem(vouched):
+                raise ValueError(f"invalid setup line ({vouched[:80]}): {why}")
         self.gate_setup_lines = tuple(gate_setup_lines)
         self.protect_paths = tuple(protect_paths)
         self.best_effort_threads = best_effort_threads
@@ -1607,8 +1610,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="LINE",
         help="repeatable: one whole `run:` line of the gate workflow (for example `sudo apt-get update -qq && sudo "
-        "apt-get install -y -qq pkg`) that you vouch runs no repository file. It is matched exactly; commands joined "
-        "by ` && `, plain characters only, no cd, set, interpreter, path or script name. Every other line is still "
+        "apt-get install -y -qq pkg`): allowlisted package-manager text that reads no repository file. "
+        "Matched exactly; "
+        "only `[sudo] apt-get|apt update|install`, flags -y -q -qq --yes --quiet --no-install-recommends, plain "
+        "package names, parts joined by ` && `. Every other line is still "
         "judged by the strict grammar, and the workflow file is still compared between base and head",
     )
     p.add_argument(

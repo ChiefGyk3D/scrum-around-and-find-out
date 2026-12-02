@@ -119,12 +119,15 @@ A `run:` text is accepted only when every line is one of these, and the offendin
   literal arguments. No file is derived from such a command, so `--gate-command` is refused (usage error, exit 2) unless at
   least one `--protect-path` is given too: protect the inputs of every listed command.
 
-- a whole line that you attest with `--gate-setup-line LINE` (repeatable): for a setup step such as
-  `sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6`. The line must equal the workflow line exactly
-  (no prefix match), use only plain characters with ` && ` between commands, and contain no `cd`, `set`, interpreter,
-  path or script name, so it runs no repository file; the flag is refused (usage error, exit 2) otherwise. It is chosen
-  over skipping non-gate steps because a skipped step would let any command through unseen; here you name each exact
-  line, every other line is still judged by the grammar, and the gate command itself is not loosened.
+- a whole line that you attest with `--gate-setup-line LINE` (repeatable), for a setup step such as
+  `sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6`. An attested line is allowlisted
+  package-manager text that reads no repository file: parts joined by ` && `, each `[sudo] apt-get|apt update|install`,
+  then only the flags `-y`, `-q`, `-qq`, `--yes`, `--quiet`, `--no-install-recommends`, then (install only, at least one;
+  none for update) plain package names (`[a-z0-9][a-z0-9+.-]*`, not ending in `.deb` or a script suffix). Any other word,
+  `-o`, `-c`, a path, `=` or `:` is refused (usage error, exit 2 on the command line; a problem, so NEEDS-HUMAN exit 10,
+  from `shipscan.analyze`; `ValueError` from `Watcher`). The line must equal the workflow line exactly (no prefix match).
+  It is chosen over skipping non-gate steps because a skipped step would let any command through unseen; every other
+  line is still judged by the grammar, and the gate command itself is not loosened.
 
 Gate shape: a step made of the line forms above passes; `set` lines are among them (`set -euo pipefail`, one safety
 group per line). Quotes, `$` variables, pipes and redirections (for example `echo "$RESULTS"`) are refused everywhere,

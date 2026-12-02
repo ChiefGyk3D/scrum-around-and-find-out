@@ -1892,6 +1892,54 @@ def test_a_setup_line_matches_exactly_and_never_loosens_other_lines(rig: Rig, ot
     assert code == ship.EXIT_NEEDS_HUMAN and "not in the allowed grammar" in out and merges(calls) == []
 
 
+BAD_SETUP = [
+    "sudo scripts/setup",
+    "sudo env scripts/x",
+    "sudo -E scripts/x",
+    "sudo bash x",
+    "env bash x",
+    "sudo nice python x",
+    "sudo sh -c x",
+    "sudo xargs sh",
+    "make",
+    "npm ci",
+    "pip install .",
+    "pip install -e .",
+    "sudo apt-get install -y tools/x.deb",
+    "sudo apt-get install -y x.deb",
+    "sudo apt-get install -y -o APT::Update::Pre-Invoke::=x pkg",
+    "sudo apt-get install -y -o=Dpkg::Pre-Invoke=foo pkg",
+    "sudo apt-get install -y -c=conf pkg",
+    "sudo apt-get install -y --option foo pkg",
+    "sudo apt-get install -y --config-file conf pkg",
+    "sudo apt-get install -y pkg=1.0",
+    "sudo apt-get update && make",
+    "sudo bash x.SH",
+    "sudo timeout 5 bash x",
+    "sudo env python3 x",
+    "sudo nohup sh x",
+    "sudo xargs bash",
+    "uv run x",
+    "npx foo",
+    "sudo apt-get install -y pkg.PY",
+    "sudo apt-get install -y pkg.py",
+    "sudo apt-get install -y tools/pkg",
+    "sudo apt-get install -y -pkg",
+    "sudo apt-get install -y pkg:amd64",
+]
+
+
+def test_an_invalid_attested_line_is_a_problem_not_an_empty_success() -> None:
+    from safo import shipscan
+
+    facts = shipscan.analyze("make\npytest -q", commands=["pytest"], setup_lines=["make"])
+    assert facts.problem and facts.files == () and facts.runs == ()
+    for line in ("pip install .", "sudo scripts/setup"):
+        assert shipscan.analyze(line, setup_lines=[line]).problem
+    ok = "apt-get install -y --no-install-recommends pkg"
+    assert shipscan.setup_line_problem(ok) == ""
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -1910,9 +1958,45 @@ def test_a_setup_line_matches_exactly_and_never_loosens_other_lines(rig: Rig, ot
         "make && python3 x.py",
         "make && a/b.sh",
         "a\nb",
+        *BAD_SETUP,
     ],
 )
 def test_a_setup_line_must_be_plain_and_run_no_repository_file(rig: Rig, line: str) -> None:  # noqa: F811
     with pytest.raises(SystemExit) as stop:
         rig.go("5", "--repo", REPO, "--gate-setup-line", line)
     assert stop.value.code == 2
+
+
+@pytest.mark.parametrize("line", BAD_SETUP)
+def test_a_library_caller_is_checked_too(line: str) -> None:
+    from safo import shipscan
+
+    nothing: Any = None
+    assert shipscan.setup_line_problem(line)
+    facts = shipscan.analyze(line, setup_lines=[line])
+    assert facts.problem and "setup line" in facts.problem
+    with pytest.raises(ValueError):
+        ship.Watcher(
+            nothing,
+            nothing,
+            gate_setup_lines=[line],
+            timeout=1,
+            interval=1,
+            max_polls=1,
+            method="squash",
+            delete_branch=False,
+        )
+
+
+def test_the_tray_line_and_plain_apt_lines_pass_the_validator() -> None:
+    from safo import shipscan
+
+    tray = (
+        "sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6 desktop-file-utils "
+        "python3-yaml python3-pytest"
+    )
+    for ok in (tray, SETUP, "apt update", "apt install --yes --quiet g++ libx11-6", "sudo apt-get install -q -y a"):
+        assert shipscan.setup_line_problem(ok) == "", ok
+    assert shipscan.analyze(tray, setup_lines=[tray]).problem == ""
+    for bad in ("apt-get update curl", "apt-get install", "apt-get upgrade", "sudo sudo apt-get update"):
+        assert shipscan.setup_line_problem(bad), bad
