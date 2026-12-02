@@ -1205,10 +1205,22 @@ def message(kinds: tuple[str, ...]) -> str:
         "not to wait",
     }
     names = ", ".join(what[k] for k in kinds)
+    # The sleep advice only applies when the denial is about a sleep; a `gh run watch` has no sleep to drop.
+    has_sleep = LONG_SLEEP in kinds or SLEEP_LOOP in kinds
+    sleep_note = " Dropping the sleep changes what the check proves." if has_sleep else ""
+    rewrite = (
+        " For a long sleep, run the check without the sleep via run_in_background, or poll with a bound: "
+        "`timeout 120 bash -c 'until <condition>; do sleep 5; done'` in run_in_background "
+        "(replace <condition> with the check)."
+        if has_sleep
+        else ""
+    )
     return (
         f"lead never waits: this foreground Bash call is {names}. The lead session is the project manager, so the "
         "wait goes elsewhere: rerun it with run_in_background and read the result when it exits, or dispatch a "
         "read-only Sonnet monitor agent (brief template: docs/orchestrator.md). A wait that is genuinely short and "
-        f"has no one to delegate to may carry the comment `# {MARKER} <reason>`; a real reason is required "
-        f"(at least {MIN_REASON_CHARS} characters, {MIN_REASON_ALNUM} of them letters or digits)"
+        f"has no one to delegate to may carry the comment `# {MARKER} <reason>` (for example "
+        f"`# {MARKER} waiting for DNS cache to expire`); a real reason is required "
+        f"(at least {MIN_REASON_CHARS} characters, "
+        f"{MIN_REASON_ALNUM} of them letters or digits).{sleep_note}{rewrite}"
     )
