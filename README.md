@@ -215,6 +215,7 @@ replaced are gone.
 - [Digest](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Digest)
 - [Impacted tests](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Impacted-tests)
 - [Pace](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace): `safo-pace`, the weekly pace routing mode
+- [Pace guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace-guard): advisory dispatch warnings
 - [Pace routing guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace-route): dispatch routing and guard checks based on weekly pace
 - [Remerge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Remerge): `safo-remerge`, merge `origin/main` into a branch and keep both sides of list conflicts
 - [Port ledger](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Port-ledger)
