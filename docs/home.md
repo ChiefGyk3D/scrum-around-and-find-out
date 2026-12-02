@@ -75,7 +75,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [agents-status](agents-status.md): one read-only view of what every agent is doing.
 - [activity](activity.md): what Codex, the plan windows, the spend ledger, the local model and Copilot review are doing, read only.
 - [Lessons](lessons.md): what went wrong, the evidence, and the rule the code enforces now.
-- [Measurements](measurements.md): what the first month measured, dated and aggregated, and what is not measured yet.
+- [Measurements](measurements.md): dated, aggregated first-month measurements and current collection capabilities.
 - [Adoption](adoption.md): create an App, write a `board.yaml`, run it.
 - [Privacy check](privacy.md): what the public files are scanned for, and how to add your own private terms safely.
 

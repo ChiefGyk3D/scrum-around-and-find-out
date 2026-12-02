@@ -1,5 +1,42 @@
 # SAFO threat model
 
+
+## How SAFO is put together
+
+SAFO is a command-line tool and a GitHub Action. It reads board and issue data, helps route work to agents and local
+models, and can write board changes to GitHub. Hooks and local configuration guide agent dispatch. The model below
+summarizes the trust boundaries; the full register describes the limits of each control.
+
+```text
+ Contributors --> GitHub issues and board --> SAFO and agents --> GitHub writes
+                   untrusted content          user account          API boundary
+                                                   |
+                              prompts and replies  v
+                                             Local model server
+                                             separate host boundary
+
+ Upstream releases --> installation and CI Action --> credentials in CI job
+ Private config sync --> private remote       Public docs --> wiki
+```
+
+The user account is shared by agents and hooks, so the guard is not an independent security boundary. GitHub content and
+model replies can be untrusted; prompts cross to the model server. CI credentials, upstream releases, private sync and
+public publishing each have their own boundary. This overview is a simplified map, not a complete flow diagram.
+
+## When to update the model
+
+Update the model when a change adds or alters an asset, actor, trust boundary, data flow, control or residual risk. Review
+the relevant risks and the Threat Dragon file; if a change does not affect them, explain why in the pull request.
+
+- **Model output validation:** `D2: shared model output validator, wired into the evaluation and headline paths (#659) (#677)`
+  (commit `42dab94`) changed how model replies are checked. Revisit the model-output trust boundary and the relevant
+  mitigations and verification, because a new validation control changes the path from a reply to its use.
+- **Reader and actor separation:** `D3: reader and actor separation checked per path (#660) (#676)` (commit `58a20ae`)
+  changed checks on how model-reading and decision-making paths are separated. Revisit the affected data flows and
+  mitigations, including what the check does and does not establish.
+
+These examples identify changes that warrant review; whether a particular model edit was made at the time is unverified.
+
 > **Status: a draft model for the maintainer and a cyber-tier review (issue #228), not an audit and not a verdict.** It
 > was drawn from the repository's code, tests and docs. Each statement under a risk is marked **V** (verified: the code, a test or a
 > document was read for this model) or **I** (inferred or not verified). It states guarantees and non-guarantees; it
