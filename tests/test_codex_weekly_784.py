@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import datetime as dt
 import json
 import os
@@ -88,7 +89,7 @@ def test_old_non_newest_file_is_not_opened(tmp_path: Path, monkeypatch: pytest.M
     def checked_open(
         path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
