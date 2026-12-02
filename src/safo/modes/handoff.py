@@ -43,12 +43,13 @@ TRUSTED = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 ROLES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber", "lead")  # the DoIA report roles
 DEFAULT_ROLES = ("reviewer", "adversarial-reviewer")
 VERDICTS = frozenset({"SHIP", "SHIP WITH CHANGES", "DO NOT SHIP", "FINDINGS", "APPROVE", "NOT ATTACKED"})
+TIERS = frozenset({"sealed-scan", "direct-read", "none"})
 STATES = frozenset({"OPEN", "CLOSED", "MERGED"})
 MAX_COMMENT_PAGES = 10  # 100 comments a page: a longer thread is unknown, never half read
 MAX_COMMIT_PAGES = 3  # GitHub lists at most 250 commits of a pull request
 MAX_HTML = 200_000  # characters of one comment's rendered HTML that are read; more is unknown
 MAX_DEPTH = 50  # elements open at once in that HTML; deeper is unknown
-VERDICT_WINDOW = 12  # lines after the HEAD line searched for a VERDICT line
+VERDICT_WINDOW = 12  # lines after the HEAD line searched for VERDICT and TIER lines
 # Void elements have no end tag. Inline elements keep a paragraph's text readable; text inside any other element
 # (code, span, an unknown tag) is dropped, so an unrecognized wrapper never makes a report.
 VOID = frozenset({"br", "hr", "img", "input", "meta", "link", "wbr", "source", "area", "base", "col", "embed", "track"})
@@ -103,7 +104,7 @@ SAME_PUSH_SECOND = (
 )
 SAME_SECOND = "the report and the push have the same timestamp; their order cannot be told"
 
-Entry = tuple[str | None, str | None, str | None]  # (role, head, verdict); None when unusable (the verdict: absent)
+Entry = tuple[str | None, str | None, str | None, str | None]  # (role, head, verdict, tier)
 
 
 class Unknown(Exception):
@@ -245,7 +246,13 @@ def report_entries(lines: list[str]) -> list[Entry]:
             block.append(after)
         said = {after[len("VERDICT:") :].strip() for after in block if after.startswith("VERDICT:")}
         verdict_text = said.pop() if len(said) == 1 else None
-        entries.append((role, head.lower() if head else None, verdict_text if verdict_text in VERDICTS else None))
+        tier_block = block[: block.index("")] if "" in block else block
+        tiers = {after[len("TIER:") :].strip() for after in tier_block if after.startswith("TIER:")}
+        tier = tiers.pop() if len(tiers) == 1 else None
+        entries.append(
+            (role, head.lower() if head else None, verdict_text if verdict_text in VERDICTS else None,
+             tier if tier in TIERS else None)
+        )
     return entries
 
 
@@ -438,8 +445,8 @@ def verdict(client: Client, variables: Mapping[str, Any], roles: tuple[str, ...]
         raise _bad(f"no review report ({', '.join(roles)}) from an owner, member or collaborator has a HEAD line")
     when, entries = newest
     if len(set(entries)) != 1:
-        raise _bad("the newest report names more than one role, HEAD or verdict, so it is ambiguous")
-    role, reported, said = entries[0]
+        raise _bad("the newest report names more than one role, HEAD, verdict or tier, so it is ambiguous")
+    role, reported, said, tier = entries[0]
     if role is None or reported is None:
         raise _bad("the newest report's ROLE or HEAD is unreadable (a HEAD must be 7 to 40 hex characters)")
     full = resolve(client, variables, reported)
@@ -452,6 +459,7 @@ def verdict(client: Client, variables: Mapping[str, Any], roles: tuple[str, ...]
     if changed:
         raise _bad(CHANGED)
     label = f"{role} report" + (f" VERDICT {said}" if said else "")
+    label += f" tier {tier}" if tier else ""
     if timeline is None:
         return STALE, f"{label} names {full[:7]}, the pull request head is {head[:7]}{flags}"
     since, rebased, _ = timeline
