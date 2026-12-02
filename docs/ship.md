@@ -55,7 +55,7 @@ lines.
 | 7 | error: gh or git missing or failing, push or open failed, protection unreadable, or a malformed answer |
 | 8 | conflict with the base branch (`--queue` only; an agent must resolve it) |
 | 9 | PROTECTED: branch protection does not require conversation resolution (plain and `--queue`), or (`--queue`) refused the merge |
-| 10 | NEEDS-HUMAN: the pull request changes a workflow file, so it is never merged automatically (plain and `--queue`) |
+| 10 | NEEDS-HUMAN: a human must merge it: the pull request changes a workflow or gate file, or a gate `run:` line is outside the grammar (plain and `--queue`). Never 0: nothing was merged, so a caller must not read it as success (#790) |
 
 Protection is read from the base branch with `gh api -i`; only an HTTP 404 status line means "none listed" (text in stderr
 is never used to decide that) and `CI green` is still required, any other failure to
@@ -118,6 +118,13 @@ A `run:` text is accepted only when every line is one of these, and the offendin
 - an exact command name listed with `--gate-command NAME` (repeatable, for example `make` or `pytest`), then plain
   literal arguments. No file is derived from such a command, so `--gate-command` is refused (usage error, exit 2) unless at
   least one `--protect-path` is given too: protect the inputs of every listed command.
+
+- a whole line that you attest with `--gate-setup-line LINE` (repeatable): for a setup step such as
+  `sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6`. The line must equal the workflow line exactly
+  (no prefix match), use only plain characters with ` && ` between commands, and contain no `cd`, `set`, interpreter,
+  path or script name, so it runs no repository file; the flag is refused (usage error, exit 2) otherwise. It is chosen
+  over skipping non-gate steps because a skipped step would let any command through unseen; here you name each exact
+  line, every other line is still judged by the grammar, and the gate command itself is not loosened.
 
 Gate shape: a step made of the line forms above passes; `set` lines are among them (`set -euo pipefail`, one safety
 group per line). Quotes, `$` variables, pipes and redirections (for example `echo "$RESULTS"`) are refused everywhere,

@@ -29,7 +29,8 @@ Exit codes (several pull requests: the highest code wins):
     3 unresolved review threads        6 merge refused, or the read-back did not say MERGED
     7 an error: gh missing or failing, push or open failed, unreadable protection
     8 conflict (queue mode only)       9 branch protection refused the merge (queue mode only)
-   10 NEEDS-HUMAN: the pull request changes a workflow file (never merged automatically)
+   10 NEEDS-HUMAN: a human must merge it (a changed workflow or gate file, a gate line outside the grammar);
+      never 0: nothing was merged
     (argparse's 2 is a usage error)
 """
 
@@ -542,12 +543,14 @@ class Watcher:
         protect_paths: Sequence[str] = (),
         best_effort_threads: bool = False,
         gate_commands: Sequence[str] = (),
+        gate_setup_lines: Sequence[str] = (),
         accept_base_race: bool = False,
     ):
         self.accept_base_race = accept_base_race
         self.race_accepted = False
         self.race_noticed = False
         self.gate_commands = tuple(gate_commands)
+        self.gate_setup_lines = tuple(gate_setup_lines)
         self.protect_paths = tuple(protect_paths)
         self.best_effort_threads = best_effort_threads
         self.trees: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
@@ -904,7 +907,9 @@ class Watcher:
                     return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", f"{where}: {problem}")
                 units = [(run_text, "") for run_text in runs]
             for run_text, run_cwd in units:
-                facts = shipscan.analyze(run_text, commands=self.gate_commands, cwd=run_cwd)
+                facts = shipscan.analyze(
+                    run_text, commands=self.gate_commands, cwd=run_cwd, setup_lines=self.gate_setup_lines
+                )
                 if facts.problem:
                     return Result(
                         EXIT_NEEDS_HUMAN,
@@ -1597,6 +1602,16 @@ def build_parser() -> argparse.ArgumentParser:
         "followed to any file, so protect its inputs with --protect-path",
     )
     p.add_argument(
+        "--gate-setup-line",
+        action="append",
+        default=[],
+        metavar="LINE",
+        help="repeatable: one whole `run:` line of the gate workflow (for example `sudo apt-get update -qq && sudo "
+        "apt-get install -y -qq pkg`) that you vouch runs no repository file. It is matched exactly; commands joined "
+        "by ` && `, plain characters only, no cd, set, interpreter, path or script name. Every other line is still "
+        "judged by the strict grammar, and the workflow file is still compared between base and head",
+    )
+    p.add_argument(
         "--accept-base-race",
         action="store_true",
         help="merge even when branch protection does not require strict (up to date) status checks: a push to the base "
@@ -1655,6 +1670,9 @@ def validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     for name in args.gate_command:
         if not shipscan.valid_command_name(name):
             parser.error("--gate-command is one plain command name (no path, no option, no interpreter)")
+    for line in args.gate_setup_line:
+        if (why := shipscan.setup_line_problem(line)) or len(line) > 300:
+            parser.error(f"--gate-setup-line is {why or 'at most 300 characters'}")
     for path in args.protect_path:
         parts = path.rstrip("/").split("/")
         if not path or path.startswith("/") or "\\" in path or ".." in parts or "" in parts or len(path) > 300:
@@ -1724,6 +1742,7 @@ def main(
         protect_paths=args.protect_path,
         best_effort_threads=args.best_effort_threads,
         gate_commands=args.gate_command,
+        gate_setup_lines=args.gate_setup_line,
         accept_base_race=args.accept_base_race,
         timeout=args.timeout,
         interval=args.interval,

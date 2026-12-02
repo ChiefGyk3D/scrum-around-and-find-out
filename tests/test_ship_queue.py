@@ -1859,3 +1859,60 @@ def test_the_fake_refuses_to_make_an_impossible_tree_unless_asked(rig: Rig) -> N
     rig.state["tree_by_ref"] = {"main": [good(mode=100644)], HEAD: [good(mode=100644)]}
     with pytest.raises(AssertionError):
         rig.go(*args(False))
+
+
+SETUP = "sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt6 libxcb-cursor0"
+
+
+def test_a_setup_line_is_refused_without_the_flag_and_exits_non_zero(rig: Rig) -> None:  # noqa: F811
+    """#790: NEEDS-HUMAN is exit 10, never 0, so a lead cannot read it as a merge."""
+    code, out, calls = stops_on(rig, gate(SETUP, "bash ci/gate.sh"))
+    assert code == ship.EXIT_NEEDS_HUMAN == 10 and code != 0 and "not in the allowed grammar" in out
+    assert merges(calls) == []
+
+
+def test_an_attested_setup_line_is_skipped_but_the_gate_lines_still_count(rig: Rig) -> None:  # noqa: F811
+    code, out, _calls = merges_through(rig, gate(SETUP, "bash ci/gate.sh"), "--gate-setup-line", SETUP)
+    assert code == 0, out
+    changed = {"ci/gate.sh@main": "one", f"ci/gate.sh@{HEAD}": "two"}
+    code, out, calls = stops_on(rig, gate(SETUP, "bash ci/gate.sh"), local_by_path=changed)
+    assert code == ship.EXIT_NEEDS_HUMAN
+    rig.state["views"] = [sv("CLEAN")]
+    rig.state["gate_text"] = gate(SETUP, "bash ci/gate.sh")
+    rig.state["local_by_path"] = changed
+    code, out, calls = rig.go(*args(False, "--gate-setup-line", SETUP))
+    assert code == ship.EXIT_NEEDS_HUMAN and "ci/gate.sh" in out and "differs" in out and merges(calls) == []
+
+
+@pytest.mark.parametrize("other", [SETUP + " evil", "sudo apt-get update -qq", "bash ci/g.sh && " + SETUP])
+def test_a_setup_line_matches_exactly_and_never_loosens_other_lines(rig: Rig, other: str) -> None:  # noqa: F811
+    rig.state["views"] = [sv("CLEAN")]
+    rig.state["gate_text"] = gate(other)
+    code, out, calls = rig.go(*args(False, "--gate-setup-line", SETUP))
+    assert code == ship.EXIT_NEEDS_HUMAN and "not in the allowed grammar" in out and merges(calls) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "a; b",
+        "a | b",
+        "a $X",
+        "a `b`",
+        "a > f",
+        "a & b",
+        "cd x && make",
+        "set -e && make",
+        "make && bash ci/g.sh",
+        "sudo apt-get update && ./ci/x",
+        "./ci/x && make",
+        "make && python3 x.py",
+        "make && a/b.sh",
+        "a\nb",
+    ],
+)
+def test_a_setup_line_must_be_plain_and_run_no_repository_file(rig: Rig, line: str) -> None:  # noqa: F811
+    with pytest.raises(SystemExit) as stop:
+        rig.go("5", "--repo", REPO, "--gate-setup-line", line)
+    assert stop.value.code == 2

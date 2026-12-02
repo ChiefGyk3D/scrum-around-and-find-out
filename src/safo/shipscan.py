@@ -62,6 +62,8 @@ PLAIN_ARG = re.compile(r"[A-Za-z0-9._/=:@,+-]+")
 PATH = re.compile(r"[A-Za-z0-9._/-]+")
 OPTION = re.compile(r"-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*")
 COMMAND_NAME = re.compile(r"[A-Za-z0-9._+-]+")
+SETUP_CHARS = re.compile(r"[A-Za-z0-9._/=:@,+ -]+(?: && [A-Za-z0-9._/=:@,+ -]+)*")
+SCRIPT_WORD = re.compile(r".*\.(?:sh|bash|py|js|mjs|rb|pl|ps1)")
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,22 @@ CHAR_HINT = (
 def valid_command_name(name: str) -> bool:
     """A name that `--gate-command` may list: plain characters, no slash, not an option."""
     return COMMAND_NAME.fullmatch(name) is not None and not name.startswith("-") and name not in INTERPRETERS
+
+
+def setup_line_problem(line: str) -> str:
+    """ "" when `line` may be attested with `--gate-setup-line`, else why not. One plain line made of commands joined by
+    ` && `, with the plain characters only (no quote, `$`, backtick, `;`, `|`, `&` alone, redirection or newline). No
+    command of it may be `cd`, `set`, an interpreter or a path (a word with a slash in command position), and no word
+    of it may name a script file: a setup line runs no repository file, so nothing is left to compare."""
+    if SETUP_CHARS.fullmatch(line) is None or line != line.strip():
+        return "a plain single line of commands joined by ` && `, with no other special character"
+    for part in line.split(" && "):
+        words = part.split()
+        if not words or words[0] in ("cd", "set") or words[0] in INTERPRETERS or "/" in words[0]:
+            return "a `cd`, `set`, interpreter or path command (a setup line must run no repository file)"
+        if any(SCRIPT_WORD.fullmatch(w) or w.startswith(("./", "../")) for w in words):
+            return "a word that names a script file (a setup line must run no repository file)"
+    return ""
 
 
 def _literal_path(word: str, cwd: str) -> str:
@@ -117,15 +135,19 @@ def shebang_problem(text: str) -> str:
     return ""
 
 
-def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "") -> RunFacts:
+def analyze(text: str, *, commands: Iterable[str] = (), cwd: str = "", setup_lines: Iterable[str] = ()) -> RunFacts:
     """The files a `run:` text executes, if every line is in the grammar; else the first offending line as `problem`.
-    `cwd` is the directory the text runs from (the repository root for a `run:` step)."""
+    `cwd` is the directory the text runs from (the repository root for a `run:` step). A line equal to one of
+    `setup_lines` (see `setup_line_problem`) is skipped whole; every other line is judged as before."""
     allowed = frozenset(commands)
+    attested = frozenset(setup_lines)  # whole lines the operator vouches for; matched exactly, never as a prefix
     files: set[str] = set()
     runs: set[tuple[str, str]] = set()
     for number, raw in enumerate(text.split("\n"), 1):
         line = raw.rstrip("\r").strip(" ")
         if not line or line.startswith("#"):
+            continue
+        if line in attested:
             continue
         try:
             if LINE_CHARS.fullmatch(line) is None:
