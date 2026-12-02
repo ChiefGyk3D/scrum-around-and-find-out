@@ -28,7 +28,7 @@ Its only network requests are the two it cannot avoid, both made with your own l
 
 | Agent | Source | Gives |
 |---|---|---|
-| Codex | `~/.codex/sessions/**/*.jsonl`, the `token_count` rows | `plan_type`, the 5-hour window (`primary`) and the weekly one (`secondary`) as percent used with `resets_at`, and per-session token totals |
+| Codex | `~/.codex/sessions/**/*.jsonl`, the `token_count` rows | `plan_type`, the weekly window identified by `window_minutes` in the newest session, its percent used and reset time, and per-session token totals. The reading is unknown with a reason if it is over 30 minutes old or cannot be read |
 | Claude Code | `~/.claude/projects/**/*.jsonl`, subagent transcripts included | Messages and tokens per model family (Opus, Sonnet, Haiku, and "other" for any other model), de-duplicated by message id; only the four token counters are read, so new fields in the usage object are ignored |
 | Copilot | `gh agent-task list`; optionally the billing endpoint | Sessions this month; exact premium requests only if the token may read billing |
 | Ollama | `GET /api/tags`, `GET /api/ps` | Reachable or not, installed models, loaded models |
@@ -107,7 +107,7 @@ baseline: read-only, counts only. Weights, inputs, the baseline file and bounds 
 
 `safo route <shape>` applies the rules in `agents.yaml` (see [Routing](routing.md), generated from it) to the live headroom:
 
-- An agent over a threshold is skipped and the reason printed (Codex above 80% of its 5-hour window goes to Claude Sonnet;
+- An agent over a threshold is skipped and the reason printed (Codex above its configured weekly threshold goes to Claude Sonnet;
   Copilot above 70% of its month goes to Claude Haiku).
 - A reviewer is chosen who is not the author and is not short of headroom.
 - Unknown headroom never blocks; it is printed.

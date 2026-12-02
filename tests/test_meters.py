@@ -33,7 +33,7 @@ def test_codex_windows_plan_and_session_tokens(_private_home: Path) -> None:
     )
     usage = read_codex_usage(_private_home, SINCE, NOW)
     assert usage.found and usage.plan == "plus"
-    assert (usage.five_hour_percent, usage.weekly_percent) == (56.0, 14.0)
+    assert (usage.five_hour_percent, usage.weekly_percent) == (None, 14.0)
     assert usage.sessions[0].cwd == "widgets" and usage.sessions[0].input_tokens == 27_000
     assert usage.input_tokens == 27_000
 
@@ -44,7 +44,7 @@ def test_the_newest_session_wins_and_old_sessions_are_outside_the_window(_privat
     codex_session(_private_home, "new", [token_count(33, 7)], age_hours=1)
     usage = read_codex_usage(_private_home, SINCE, NOW)
     assert [s.name for s in usage.sessions] == ["mid", "new"]
-    assert usage.five_hour_percent == 33.0
+    assert usage.five_hour_percent is None and usage.weekly_percent == 7.0
 
 
 def test_a_half_written_last_line_is_skipped_not_an_error(_private_home: Path) -> None:
@@ -52,13 +52,13 @@ def test_a_half_written_last_line_is_skipped_not_an_error(_private_home: Path) -
         _private_home, "live", [token_count(40, 8)], raw_tail='{"type": "event_msg", "payload": {"type": "tok'
     )
     usage = read_codex_usage(_private_home, SINCE, NOW)
-    assert usage.five_hour_percent == 40.0 and usage.unreadable_files == 0
+    assert usage.weekly_percent == 8.0 and usage.unreadable_files == 0
 
 
 def test_a_window_that_has_already_reset_is_unknown_not_stale(_private_home: Path) -> None:
     codex_session(_private_home, "old", [token_count(95, 40, resets_in_hours=-2)])
     usage = read_codex_usage(_private_home, SINCE, NOW)
-    assert usage.five_hour_percent is None and usage.five_hour_resets_at is not None
+    assert usage.five_hour_percent is None and usage.five_hour_resets_at is None
     assert usage.weekly_percent == 40.0, "the weekly window resets a day later and is still live"
 
 
@@ -253,7 +253,7 @@ def test_codex_nan_literal_is_a_skipped_line_not_a_counted_value(_private_home: 
 def test_codex_window_edges(_private_home: Path) -> None:
     codex_session(_private_home, "a", [token_count(100, 101)])
     usage = read_codex_usage(_private_home, SINCE, NOW)
-    assert usage.five_hour_percent == 100.0 and usage.weekly_percent is None, "over 100% is not a reading"
+    assert usage.five_hour_percent is None and usage.weekly_percent is None, "over 100% is not a reading"
     assert read_codex_usage(_private_home, NOW, NOW).sessions == (), "a file older than the window is left out"
 
 
