@@ -115,7 +115,7 @@ def test_a_brief_without_a_reference_says_how_to_file_one() -> None:
     resolve, seen = resolver()
     verdict = tracking.check("Just do the thing.", resolve)
     assert verdict is not None and verdict[0] == "no-issue" and seen == []
-    assert "gh issue create" in verdict[1] and "issue: OWNER/REPO#N" in verdict[1] and "board" in verdict[1]
+    assert "safo-file issue" in verdict[1] and "safo-cards" in verdict[1] and "issue: OWNER/REPO#N" in verdict[1]
 
 
 @pytest.mark.parametrize(

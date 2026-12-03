@@ -29,6 +29,7 @@ from safo.bounded import loads
 from safo.guardlog import trusted_dir
 
 LINE = re.compile(r"^[ \t]*issue:[ \t]*(\S+)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+NEAR_ISSUE_LINE = re.compile(r"^[ \t]*(?:(?:[-*]|[0-9]+\.)[ \t]*)?issue:", re.IGNORECASE | re.MULTILINE)
 GITHUB_REF = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,8})")
 JIRA_KEY = re.compile(r"([A-Z][A-Z0-9]{1,9})-([1-9][0-9]{0,8})")
 LOOKUP_TIMEOUT_SECONDS = 5
@@ -37,8 +38,8 @@ ISSUE_URL = re.compile(r"https://[^/\s]+/[^/\s]+/[^/\s]+/(issues|pull)/[0-9]+")
 State = Literal["open", "closed", "missing", "pull_request", "error"]
 
 HOW_TO_FILE = (
-    "file the work first: `gh issue create --repo OWNER/REPO --title ... --body ...`, put it on the board "
-    "(`gh project item-add NUMBER --owner OWNER --url ISSUE_URL`), then give the brief a line of its own, "
+    "file the work first with `safo-file issue`, put it on the board with `safo-cards`, "
+    "then give the brief a line of its own, "
     "`issue: OWNER/REPO#N`"
 )
 
@@ -341,11 +342,15 @@ def check(text: str, resolve: Resolver, accepted: Collection[str] | None = None)
     ref = parse(text)
     if ref is None:
         invalid = has_issue_line(text)
+        near_miss = not invalid and NEAR_ISSUE_LINE.search(text) is not None
         return (
             "no-issue",
             (
                 "the brief's `issue:` line is not owner/repo#N or KEY-N; "
                 if invalid
+                else "the brief has an `issue:` line but it must hold only owner/repo#N or KEY-N "
+                "on a line of its own (no bullet, no trailing text); "
+                if near_miss
                 else "the brief names no tracking item; "
             )
             + HOW_TO_FILE,
