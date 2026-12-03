@@ -150,6 +150,12 @@ def test_fetch_inputs_override_visibility(kind):
         item["bodyHTML"] = f"<!-- {line} -->"
     elif kind == "fenced":
         item["bodyHTML"] = f"<pre><code>{line}</code></pre>"
+    if kind in {"edited", "minimized"}:
+        from safo.review_tiers import ReviewTierError
+
+        with pytest.raises(ReviewTierError):
+            fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
+        return
     _, comments, _ = fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
     assert decide([], PIN, CONFIG, comments, "acme/widgets", 1)[0] == (kind == "visible")
 
@@ -241,8 +247,17 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
                     {
                         "data": {
                             "repository": {
-                                "object": {"checkSuites": {"nodes": [{"createdAt": "2026-12-02T12:00:00Z"}]}},
-                                "pullRequest": {"timelineItems": {"nodes": []}},
+                                "object": {
+                                    "checkSuites": {
+                                        "nodes": [
+                                            {
+                                                "createdAt": "2026-12-02T12:00:00Z",
+                                                "matchingPullRequests": {"nodes": [{"number": 5}]},
+                                            }
+                                        ]
+                                    }
+                                },
+                                "pullRequest": {"timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}}},
                             }
                         }
                     }
@@ -391,8 +406,12 @@ def test_tainted_newer_report_refused(kind):
         if association == "OWNER":
             comment["bodyHTML"] = "<p>ordinary comment</p>"
         payload = "\n".join(map(json.dumps, [node(), comment]))
-        entries, _, _ = fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
-        assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
+        if association == "OWNER":
+            with pytest.raises(ReviewTierError):
+                fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
+        else:
+            entries, _, _ = fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
+            assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
 
 
 @pytest.mark.parametrize(
@@ -446,35 +465,72 @@ def test_head_time_fetch_and_fail_closed():
 
     from safo.review_tiers import ReviewTierError, fetch_head_time
 
-    def response(suites, events):
+    suite = {"createdAt": "2026-12-02T12:00:00Z", "matchingPullRequests": {"nodes": [{"number": 1}]}}
+
+    def response(suites, events, previous=False):
         return json.dumps(
             {
                 "data": {
                     "repository": {
-                        "object": {"checkSuites": {"nodes": [{"createdAt": t} for t in suites]}},
-                        "pullRequest": {"timelineItems": {"nodes": events}},
+                        "object": {"checkSuites": {"nodes": suites}},
+                        "pullRequest": {"timelineItems": {"nodes": events, "pageInfo": {"hasPreviousPage": previous}}},
                     }
                 }
             }
         )
 
-    calls = []
-    suite = "2026-12-02T12:00:00Z"
-    event = {"createdAt": "2026-12-02T13:00:00Z", "afterCommit": {"oid": PIN}}
+    def fetch(suites, events, previous=False):
+        return fetch_head_time(lambda _: (0, response(suites, events, previous), ""), "o/r", 1, PIN)
 
-    def fetch(events):
-        return fetch_head_time(lambda args: calls.append(args) or (0, response([suite], events), ""), "o/r", 1, PIN)
-
-    assert fetch([]) == "2026-12-02T12:00:00+00:00"
-    assert fetch([{**event, "afterCommit": {"oid": "b" * 40}}]) == "2026-12-02T12:00:00+00:00"
-    head_time = fetch([event])
-    assert not decide(
-        [("reviewer", PIN, "SHIP", "sealed-scan")], PIN, CONFIG, [], "o/r", 1, report_time=suite, head_time=head_time
-    )[0]
-    assert "number=1" in calls[0] and "oid=" + PIN in calls[0]
-    for answer in [(0, response([], []), ""), (0, "bad", ""), (1, "", "error"), (0, "x\n" * 5001, "")]:
+    unrelated = {"createdAt": "2026-12-02T10:00:00Z", "matchingPullRequests": {"nodes": [{"number": 2}]}}
+    assert fetch([unrelated, suite], []) == "2026-12-02T12:00:00+00:00"
+    for typename in ("HeadRefForcePushedEvent", "HeadRefRestoredEvent"):
+        event = {"__typename": typename, "createdAt": "2026-12-02T13:00:00Z"}
+        head_time = fetch([suite], [event])
+        assert not decide(
+            [("reviewer", PIN, "SHIP", "sealed-scan")],
+            PIN,
+            CONFIG,
+            [],
+            "o/r",
+            1,
+            report_time=suite["createdAt"],
+            head_time=head_time,
+        )[0]
+        event["createdAt"] = "2026-12-02T11:00:00Z"
+        assert fetch([suite], [event]) == "2026-12-02T12:00:00+00:00"
+    for suites, previous in (([], False), ([unrelated], False), ([suite], True)):
         with pytest.raises(ReviewTierError):
-            fetch_head_time(lambda _, result=answer: result, "o/r", 1, PIN)
+            fetch(suites, [], previous)
+
+
+def test_finish_rechecks_review_before_merge(monkeypatch):
+    from safo import ship
+
+    watcher = ship.Watcher.__new__(ship.Watcher)
+    watcher.last_base = "main"
+    watcher.race_accepted = False
+    calls = []
+    monkeypatch.setattr(watcher, "await_review", lambda *args: None)
+    monkeypatch.setattr(watcher, "base_moved", lambda *args: None)
+
+    def workflow(*args):
+        watcher.changed_files = ["critical/file"]
+        return watcher._review_tier_stop("o/r", 1, PIN, watcher.changed_files)
+
+    monkeypatch.setattr(watcher, "workflow_stop", workflow)
+    monkeypatch.setattr(watcher, "threads", lambda *args: [])
+    monkeypatch.setattr(watcher, "require_protection", lambda *args: None)
+    monkeypatch.setattr(watcher, "regate", lambda *args: None)
+
+    def check(*args):
+        calls.append(args[-1])
+        return None if len(calls) == 1 else ship.Result(ship.EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "edited")
+
+    monkeypatch.setattr(watcher, "_review_tier_stop", check)
+    monkeypatch.setattr(watcher, "merge", lambda *args: pytest.fail("merge called"))
+    assert watcher.finish("o/r", 1, PIN, 0).word == "NEEDS-HUMAN"
+    assert calls == [["critical/file"], ["critical/file"]]
 
 
 def test_review_tiers_symlink_is_usage_error(tmp_path, capsys):

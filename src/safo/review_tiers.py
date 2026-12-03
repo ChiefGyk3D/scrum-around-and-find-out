@@ -171,9 +171,7 @@ def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tupl
         if any(not isinstance(node, dict) for node in nodes):
             raise ValueError("invalid node")
         if any(
-            node["authorAssociation"] in TRUSTED
-            and "ROLE" in node["bodyHTML"]
-            and (node["lastEditedAt"] is not None or node["isMinimized"])
+            node["authorAssociation"] in TRUSTED and (node["lastEditedAt"] is not None or node["isMinimized"])
             for node in nodes
         ):
             raise ValueError("tainted report")
@@ -217,10 +215,13 @@ def fetch_commit_oids(run_gh, repo: str, number: int) -> list[str]:
 
 HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $number: Int!, $oid: GitObjectID!) {
   repository(owner: $owner, name: $name) {
-    object(oid: $oid) { ... on Commit { checkSuites(first: 50) { nodes { createdAt } } } }
+    object(oid: $oid) { ... on Commit {
+      checkSuites(first: 50) { nodes { createdAt matchingPullRequests(first: 20) { nodes { number } } } }
+    } }
     pullRequest(number: $number) {
-      timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
-        nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
+      timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]) {
+        nodes { __typename ... on HeadRefForcePushedEvent { createdAt } ... on HeadRefRestoredEvent { createdAt } }
+        pageInfo { hasPreviousPage }
       }
     }
   }
@@ -251,11 +252,18 @@ def fetch_head_time(run_gh, repo: str, number: int, pin: str) -> str:
         bounded_lines(stdout)
         repository = json.loads(stdout)["data"]["repository"]
         suites = repository["object"]["checkSuites"]["nodes"]
-        events = repository["pullRequest"]["timelineItems"]["nodes"]
+        timeline = repository["pullRequest"]["timelineItems"]
+        events = timeline["nodes"]
+        if timeline["pageInfo"]["hasPreviousPage"] is not False:
+            raise ValueError("incomplete head timeline")
         if not isinstance(suites, list) or not isinstance(events, list) or len(suites) > 50 or len(events) > 100:
             raise ValueError("invalid head timeline")
-        earliest = min(parse_utc(node["createdAt"]) for node in suites)
-        pushes = [parse_utc(node["createdAt"]) for node in events if node["afterCommit"]["oid"] == pin]
+        earliest = min(
+            parse_utc(node["createdAt"])
+            for node in suites
+            if any(pr["number"] == number for pr in node["matchingPullRequests"]["nodes"])
+        )
+        pushes = [parse_utc(node["createdAt"]) for node in events]
         return max([earliest, *pushes]).isoformat()
     except Exception as error:
         raise ReviewTierError("cannot read head time") from error

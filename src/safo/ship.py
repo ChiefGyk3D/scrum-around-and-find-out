@@ -776,7 +776,7 @@ class Watcher:
         )
         if code != 0:
             raise ShipError(EXIT_ERROR, f"cannot list the changed files: {err.strip()[:200]}")
-        files = [line for line in out.splitlines() if line.strip()]
+        files = self.changed_files = [line for line in out.splitlines() if line.strip()]
         protect = [p.rstrip("/") for p in self.protect_paths]
         hit = next(
             (
@@ -1484,6 +1484,9 @@ class Watcher:
             )
         # as close to the merge as possible, and every time: nothing is remembered from an earlier pull request
         stop = self.require_protection(repo, base) or self.regate(repo, pin) or self.base_moved(repo, number, pin, base)
+        if stop is not None:
+            return stop
+        stop = self._review_tier_stop(repo, number, pin, self.changed_files)
         if stop is not None:
             return stop
         result = self.merge(repo, number, pin)

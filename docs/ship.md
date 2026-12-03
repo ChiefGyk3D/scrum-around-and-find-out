@@ -55,7 +55,12 @@ it does not touch a root-level path.
 
 A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
 the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
-Any edited or minimized trusted comment containing `ROLE` makes the gate return `NEEDS-HUMAN`. A report must be posted at or after the later of the pinned commit's first check suite and its latest matching force-push event among the last 100 such events. If there is no check suite, the gate returns `NEEDS-HUMAN`. A normal push of an already existing commit is not detected.
+Any edited or minimized trusted comment makes the gate return `NEEDS-HUMAN`, regardless of its content. An edited trusted
+comment needs an owner override outside this gate or a clean thread; a deleted comment cannot be detected. A report must be posted at or
+after the later of the first check suite associated with this pull request and the latest force-push or head restoration
+event. If no matching suite exists or the event history exceeds the last 100 events, the gate returns `NEEDS-HUMAN`.
+The review tier is checked again immediately before the merge call, although a small window remains between that check
+and the merge call.
 An override timestamp more than five minutes in the future is refused.
 
 The configuration below is also available in [the example](../examples/review-tiers.example.yaml):
@@ -93,7 +98,7 @@ binds the decision to one commit; the quote records the owner's words; and the U
 quoted. A general go-ahead has no head, so it cannot match. Only rendered visible text in an unedited, unminimized comment from a login in the `owner_logins` list under `override` counts.
 
 Comment read failures and unreadable reports fail closed. A bad configuration is a usage error before any merge call.
-Minimized comments are ignored by the report reader. A `TIER` line is an attestation by the report author, not proof of
+Minimized untrusted comments are ignored by the report reader. A `TIER` line is an attestation by the report author, not proof of
 how the review was done. Every agent comments as the maintainer, so a forged `TIER` or `OVERRIDE` line is possible.
 
 ## Exit codes (several pull requests: the highest wins)
