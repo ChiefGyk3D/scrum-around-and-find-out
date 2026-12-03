@@ -56,9 +56,11 @@ it does not touch a root-level path.
 A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
 the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
 Any edited or minimized trusted comment makes the gate return `NEEDS-HUMAN`, regardless of its content. An edited trusted
-comment needs an owner override outside this gate or a clean thread; a deleted comment cannot be detected. A report must be posted at or
-after the later of the first check suite associated with this pull request and the latest force-push or head restoration
-event. If no matching suite exists or the event history exceeds the last 100 events, the gate returns `NEEDS-HUMAN`.
+comment needs an owner override outside this gate or a clean thread; a deleted comment cannot be detected. A report must be posted at or after the first pull request workflow run for the pinned commit on this pull request,
+after any force-push or head restoration. The gate allows 60 seconds of timing difference between an event and a run,
+and uses the later time. A repository without a pull request-triggered workflow returns `NEEDS-HUMAN`, as does a missing
+matching run, more than 100 matching commit runs, or an event history exceeding the last 100 events. Workflow run times
+are a proxy for when the commit became the head, and may not precisely record that moment.
 The review tier is checked again immediately before the merge call, although a small window remains between that check
 and the merge call.
 An override timestamp more than five minutes in the future is refused.

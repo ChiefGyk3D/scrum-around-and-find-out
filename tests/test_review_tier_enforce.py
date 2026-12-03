@@ -195,6 +195,7 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
     import json
 
     from safo import ship
+    from safo.review_tiers import COMMENTS_QUERY, HEAD_TIME_QUERY
 
     config = {**CONFIG, "root_level": {"repos": [REPO], "paths": []}}
     if kind == "non_root":
@@ -236,10 +237,12 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
     def call(self, *args):
         if args[:2] == ("api", f"repos/{REPO}/pulls/5/commits"):
             return (0, HEAD, "")
+        if len(args) > 1 and args[0] == "api" and args[1].startswith(f"repos/{REPO}/actions/runs?"):
+            return (0, "1\n2026-12-02T12:00:00Z", "")
         if (
             args[:2] == ("api", "graphql")
-            and "--paginate" not in args
-            and any(isinstance(arg, str) and arg.startswith("oid=") for arg in args)
+            and any(isinstance(arg, str) and arg.startswith("number=") for arg in args)
+            and f"query={HEAD_TIME_QUERY}" in args
         ):
             return (
                 0,
@@ -247,24 +250,18 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
                     {
                         "data": {
                             "repository": {
-                                "object": {
-                                    "checkSuites": {
-                                        "nodes": [
-                                            {
-                                                "createdAt": "2026-12-02T12:00:00Z",
-                                                "matchingPullRequests": {"nodes": [{"number": 5}]},
-                                            }
-                                        ]
-                                    }
-                                },
-                                "pullRequest": {"timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}}},
+                                "pullRequest": {"timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}}}
                             }
                         }
                     }
                 ),
                 "",
             )
-        if args[:2] == ("api", "graphql") and "--paginate" in args:
+        if (
+            args[:2] == ("api", "graphql")
+            and f"query={COMMENTS_QUERY}" in args
+            and any(isinstance(arg, str) and arg.startswith("number=") for arg in args)
+        ):
             reads.append(args)
             return response
         return original(self, *args)
@@ -465,43 +462,52 @@ def test_head_time_fetch_and_fail_closed():
 
     from safo.review_tiers import ReviewTierError, fetch_head_time
 
-    suite = {"createdAt": "2026-12-02T12:00:00Z", "matchingPullRequests": {"nodes": [{"number": 1}]}}
+    def fetch(runs, events=(), previous=False, total=None):
+        def gh(args):
+            if args[1] == "graphql":
+                timeline = {"nodes": list(events), "pageInfo": {"hasPreviousPage": previous}}
+                return 0, json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": timeline}}}}), ""
+            assert args[1].startswith("repos/o/r/actions/runs?")
+            assert "index(1)" in args[-1]
+            return 0, "\n".join([str(len(runs) if total is None else total), *runs]), ""
 
-    def response(suites, events, previous=False):
-        return json.dumps(
-            {
-                "data": {
-                    "repository": {
-                        "object": {"checkSuites": {"nodes": suites}},
-                        "pullRequest": {"timelineItems": {"nodes": events, "pageInfo": {"hasPreviousPage": previous}}},
-                    }
-                }
-            }
+        return fetch_head_time(gh, "o/r", 1, PIN)
+
+    run = "2026-12-02T12:00:00Z"
+    head_time = fetch([run])
+    assert head_time == "2026-12-02T12:00:00+00:00"
+    for report, expected in (("2026-12-02T11:00:00Z", False), ("2026-12-02T12:30:00Z", True)):
+        assert (
+            decide(
+                [("reviewer", PIN, "SHIP", "sealed-scan")],
+                PIN,
+                CONFIG,
+                [],
+                "o/r",
+                1,
+                report_time=report,
+                head_time=head_time,
+            )[0]
+            is expected
         )
-
-    def fetch(suites, events, previous=False):
-        return fetch_head_time(lambda _: (0, response(suites, events, previous), ""), "o/r", 1, PIN)
-
-    unrelated = {"createdAt": "2026-12-02T10:00:00Z", "matchingPullRequests": {"nodes": [{"number": 2}]}}
-    assert fetch([unrelated, suite], []) == "2026-12-02T12:00:00+00:00"
     for typename in ("HeadRefForcePushedEvent", "HeadRefRestoredEvent"):
         event = {"__typename": typename, "createdAt": "2026-12-02T13:00:00Z"}
-        head_time = fetch([suite], [event])
-        assert not decide(
-            [("reviewer", PIN, "SHIP", "sealed-scan")],
-            PIN,
-            CONFIG,
-            [],
-            "o/r",
-            1,
-            report_time=suite["createdAt"],
-            head_time=head_time,
-        )[0]
-        event["createdAt"] = "2026-12-02T11:00:00Z"
-        assert fetch([suite], [event]) == "2026-12-02T12:00:00+00:00"
-    for suites, previous in (([], False), ([unrelated], False), ([suite], True)):
         with pytest.raises(ReviewTierError):
-            fetch(suites, [], previous)
+            fetch([run], [event])
+        assert fetch(["2026-12-02T13:00:20Z"], [event]) == "2026-12-02T13:00:20+00:00"
+        assert fetch(["2026-12-02T13:05:00Z"], [event]) == "2026-12-02T13:05:00+00:00"
+        assert fetch(["2026-12-02T12:59:30Z"], [event]) == "2026-12-02T13:00:00+00:00"
+    # An unrelated PR is filtered out by jq, leaving a count but no timestamps.
+    for runs, previous, total in (
+        ([], False, 1),
+        ([], False, 0),
+        ([run], False, 101),
+        ([run], True, 1),
+        (["bad"], False, 1),
+        ([run], False, "bad"),
+    ):
+        with pytest.raises(ReviewTierError):
+            fetch(runs, previous=previous, total=total)
 
 
 def test_finish_rechecks_review_before_merge(monkeypatch):

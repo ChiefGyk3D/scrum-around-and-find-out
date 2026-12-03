@@ -213,11 +213,8 @@ def fetch_commit_oids(run_gh, repo: str, number: int) -> list[str]:
         raise ReviewTierError("cannot read pull request commits") from error
 
 
-HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $number: Int!, $oid: GitObjectID!) {
+HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    object(oid: $oid) { ... on Commit {
-      checkSuites(first: 50) { nodes { createdAt matchingPullRequests(first: 20) { nodes { number } } } }
-    } }
     pullRequest(number: $number) {
       timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_RESTORED_EVENT]) {
         nodes { __typename ... on HeadRefForcePushedEvent { createdAt } ... on HeadRefRestoredEvent { createdAt } }
@@ -243,27 +240,36 @@ def fetch_head_time(run_gh, repo: str, number: int, pin: str) -> str:
                 f"name={name}",
                 "-F",
                 f"number={number}",
-                "-f",
-                f"oid={pin}",
             ]
         )
         if code:
             raise ValueError("gh failed")
         bounded_lines(stdout)
         repository = json.loads(stdout)["data"]["repository"]
-        suites = repository["object"]["checkSuites"]["nodes"]
         timeline = repository["pullRequest"]["timelineItems"]
         events = timeline["nodes"]
         if timeline["pageInfo"]["hasPreviousPage"] is not False:
             raise ValueError("incomplete head timeline")
-        if not isinstance(suites, list) or not isinstance(events, list) or len(suites) > 50 or len(events) > 100:
+        if not isinstance(events, list) or len(events) > 100:
             raise ValueError("invalid head timeline")
-        earliest = min(
-            parse_utc(node["createdAt"])
-            for node in suites
-            if any(pr["number"] == number for pr in node["matchingPullRequests"]["nodes"])
-        )
         pushes = [parse_utc(node["createdAt"]) for node in events]
-        return max([earliest, *pushes]).isoformat()
+        latest = max(pushes, default=None)
+        code, stdout, _ = run_gh(
+            [
+                "api",
+                f"repos/{repo}/actions/runs?head_sha={pin}&event=pull_request&per_page=100",
+                "--jq",
+                "(.total_count | tostring), (.workflow_runs[] | "
+                f"select([.pull_requests[]?.number] | index({number})) | .created_at)",
+            ]
+        )
+        if code:
+            raise ValueError("gh failed")
+        lines = bounded_lines(stdout)
+        if not lines or not re.fullmatch(r"[0-9]+", lines[0]) or int(lines[0]) > 100:
+            raise ValueError("incomplete workflow runs")
+        runs = [parse_utc(line) for line in lines[1:]]
+        earliest = min(run for run in runs if latest is None or run >= latest - timedelta(seconds=60))
+        return max(earliest, latest).isoformat() if latest is not None else earliest.isoformat()
     except Exception as error:
         raise ReviewTierError("cannot read head time") from error
