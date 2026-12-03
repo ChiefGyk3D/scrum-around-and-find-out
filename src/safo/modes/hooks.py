@@ -1179,7 +1179,7 @@ GEMINI_CHECK_FAILED = "rule gemini-paid: the Gemini check failed, so the brief i
 
 SHELL_DENIAL = (
     "rule gemini-material: this shell command names {}, so it is denied; call Gemini only through the wrapper; "
-    "see docs/gemini.md"
+    "for issue or PR text, use --body-file or a single-quoted body; see docs/gemini.md"
 )
 
 

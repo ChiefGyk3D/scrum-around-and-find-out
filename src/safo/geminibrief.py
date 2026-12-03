@@ -1275,7 +1275,8 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
     word built from escapes, or a project or config name by itself, anywhere in the command. It is relaxed only on a
     positive proof from `safo.shellproof`: the protected words sit in comments, or the whole command is made of
     allowlisted text commands and they sit in quoted arguments, paths or here-document bodies. The vendor host, the SDK,
-    the key variable and the broker module are never relaxed. A form the proof does not model keeps the denial."""
+    the broker module are never relaxed. The key variable has one narrow exception: literal text in one `gh issue` or
+    `gh pr` request (#816). A form the proof does not model keeps the denial."""
 
     def tick() -> None:
         if deadline is not None and time.monotonic() > deadline:
@@ -1286,6 +1287,8 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
     try:
         tick()
         found = _classify(command, tick, soft=True)
+        if found == SHELL_KEY and _gh_key_text(command, tick):
+            return None
         if found is None or _classify(command, tick, soft=False) is not None:
             return found
         parsed = shellproof.parse(command, tick)  # None: a form the proof does not model, so it proves nothing
@@ -1303,6 +1306,59 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
         return found
     except TimeoutError:
         return SHELL_UNVERIFIED
+
+
+
+def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
+    """Prove that every key-name occurrence is literal text in one gh request."""
+    # Accept a deliberately small shell grammar. In particular, no joined words,
+    # assignments, escapes, expansions, comments, or shell operators are modeled.
+    heredoc = re.fullmatch(r"([^\n]+?)\s+<<(['\"])([A-Za-z0-9_]+)\2\n(.*)\n\3\n?", command, re.DOTALL)
+    line = heredoc.group(1) if heredoc else command
+    body = heredoc.group(4) if heredoc else None
+    token = re.compile(r"[A-Za-z0-9_./:=+-]+|'[^'\n]*'|\"[^\"$`\\\n]*\"")
+    words = []
+    offset = 0
+    while offset < len(line):
+        tick()
+        offset += len(line[offset:]) - len(line[offset:].lstrip(" \t"))
+        if offset == len(line):
+            break
+        match = token.match(line, offset)
+        if match is None:
+            return False
+        words.append(match.group())
+        offset = match.end()
+        if offset < len(line) and line[offset] not in " \t":
+            return False
+    if len(words) < 3 or words[:2] not in (["gh", "issue"], ["gh", "pr"]) or words[2] not in ("create", "comment", "edit"):
+        return False
+    masked = list(words)
+    body_file = False
+    i = 3
+    while i < len(words):
+        word = words[i]
+        if word in ("--title", "--body", "-t", "-b"):
+            i += 1
+            if i == len(words) or len(words[i]) < 2 or words[i][0] not in "'\"" or words[i][-1] != words[i][0]:
+                return False
+            # Mask only the exact ASCII spelling, leaving look-alikes to the
+            # existing normalization and hard-class checks.
+            masked[i] = re.sub(r"(?i)gemini_api_key", "TEXT", words[i])
+        elif word == "--body-file":
+            i += 1
+            if i == len(words) or words[i] != "-" or body_file:
+                return False
+            body_file = True
+        elif word.startswith(("'", '\"')):
+            return False
+        i += 1
+    if bool(heredoc) != body_file:
+        return False
+    if body is not None:
+        body = re.sub(r"(?i)gemini_api_key", "TEXT", body)
+    remaining = " ".join(masked) + ("\n" + body if body is not None else "")
+    return _classify(remaining, tick, soft=True) is None
 
 
 _NOT_SIMPLE_CHARS = frozenset(";&|()`")
