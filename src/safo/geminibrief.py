@@ -1335,10 +1335,16 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
         return False
     masked = list(words)
     body_file = False
+    number = False
+    seen = set()
     i = 3
     while i < len(words):
         word = words[i]
         if word in ("--title", "--body", "-t", "-b"):
+            option = {"-t": "--title", "-b": "--body"}.get(word, word)
+            if option in seen:
+                return False
+            seen.add(option)
             i += 1
             if i == len(words) or len(words[i]) < 2 or words[i][0] not in "'\"" or words[i][-1] != words[i][0]:
                 return False
@@ -1350,7 +1356,16 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
             if i == len(words) or words[i] != "-" or body_file:
                 return False
             body_file = True
-        elif word.startswith(("'", '\"')):
+        elif word in ("--repo", "-R"):
+            if "--repo" in seen:
+                return False
+            seen.add("--repo")
+            i += 1
+            if i == len(words) or re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", words[i]) is None:
+                return False
+        elif words[2] in ("comment", "edit") and not number and re.fullmatch(r"[0-9]+", word):
+            number = True
+        else:
             return False
         i += 1
     if bool(heredoc) != body_file:
