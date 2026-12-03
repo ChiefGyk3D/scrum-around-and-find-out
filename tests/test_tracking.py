@@ -115,7 +115,7 @@ def test_a_brief_without_a_reference_says_how_to_file_one() -> None:
     resolve, seen = resolver()
     verdict = tracking.check("Just do the thing.", resolve)
     assert verdict is not None and verdict[0] == "no-issue" and seen == []
-    assert "gh issue create" in verdict[1] and "issue: OWNER/REPO#N" in verdict[1] and "board" in verdict[1]
+    assert "safo-file issue" in verdict[1] and "safo-cards" in verdict[1] and "issue: OWNER/REPO#N" in verdict[1]
 
 
 @pytest.mark.parametrize(
@@ -438,7 +438,7 @@ def test_block_mode_denies_a_dispatch_with_no_item_and_says_how_to_file(_private
     out, log = run_guard(_private_home, agents, dispatch(tracked=False))
     reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "no hidden work" in reason and "gh issue create" in reason
+    assert "no hidden work" in reason and "safo-file issue" in reason
     assert log[-1]["rules"] == ["no-issue"] and "Summarise" not in json.dumps(log)
 
 
