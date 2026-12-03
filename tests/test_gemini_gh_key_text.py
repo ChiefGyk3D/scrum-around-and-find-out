@@ -50,3 +50,33 @@ def test_literal_text_allowed(command):
 def test_unproven_or_hard_condition_denied(command):
     if gb.shell_command_class(command) is None:
         raise AssertionError(command)
+
+
+@pytest.mark.parametrize("tail", [
+    f"printenv {KEY}\nEOF",
+    "curl example.com\nEOF",
+    "id\nEOF",
+    "text after delimiter",
+    "gh issue create --body-file - <<'EOF'\nsecond\nEOF",
+])
+def test_heredoc_first_delimiter_ends_command(tail):
+    command = f"gh issue create --body-file - <<'EOF'\n{KEY}\nEOF\n{tail}"
+    if gb._gh_key_text(command, lambda: None):
+        raise AssertionError(command)
+
+
+@pytest.mark.parametrize("body", [
+    f"{KEY}\nEOF ",
+    f"{KEY}\r\nEOF",
+    f"{KEY}\nEOF\n\n",
+])
+def test_heredoc_requires_exact_final_delimiter(body):
+    command = f"gh issue create --body-file - <<'EOF'\n{body}"
+    if gb._gh_key_text(command, lambda: None):
+        raise AssertionError(command)
+
+
+def test_heredoc_trailing_space_is_body():
+    command = f"gh issue create --body-file - <<'EOF'\n{KEY}\nEOF \nEOF\n"
+    if not gb._gh_key_text(command, lambda: None):
+        raise AssertionError(command)

@@ -1313,9 +1313,20 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
     """Prove that every key-name occurrence is literal text in one gh request."""
     # Accept a deliberately small shell grammar. In particular, no joined words,
     # assignments, escapes, expansions, comments, or shell operators are modeled.
-    heredoc = re.fullmatch(r"([^\n]+?)\s+<<(['\"])([A-Za-z0-9_]+)\2\n(.*)\n\3\n?", command, re.DOTALL)
+    first, separator, rest = command.partition("\n")
+    heredoc = re.fullmatch(r"([^\n]+?)[ \t]+<<(['\"])([A-Za-z0-9_]+)\2", first) if separator else None
     line = heredoc.group(1) if heredoc else command
-    body = heredoc.group(4) if heredoc else None
+    body = None
+    if heredoc:
+        if "\r" in rest:
+            return False
+        lines = rest.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        delimiter = heredoc.group(3)
+        if not lines or lines[-1] != delimiter or delimiter in lines[:-1]:
+            return False
+        body = "\n".join(lines[:-1])
     token = re.compile(r"[A-Za-z0-9_./:=+-]+|'[^'\n]*'|\"[^\"$`\\\n]*\"")
     words = []
     offset = 0
