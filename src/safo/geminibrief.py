@@ -1342,7 +1342,8 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
         offset = match.end()
         if offset < len(line) and line[offset] not in " \t":
             return False
-    if len(words) < 3 or words[:2] not in (["gh", "issue"], ["gh", "pr"]) or words[2] not in ("create", "comment", "edit"):
+    shape = words[:2] in (["gh", "issue"], ["gh", "pr"])
+    if len(words) < 3 or not shape or words[2] not in ("create", "comment", "edit"):
         return False
     masked = list(words)
     body_file = False
