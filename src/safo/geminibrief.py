@@ -1325,6 +1325,8 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
         delimiter = heredoc.group(3)
         if not lines or lines[-1] != delimiter or delimiter in lines[:-1]:
             return False
+        if _SHELL_KEY.search(delimiter.lower()):
+            return False  # the delimiter is shell syntax, not request text
         body = "\n".join(lines[:-1])
     token = re.compile(r"[A-Za-z0-9_./:=+-]+|'[^'\n]*'|\"[^\"$`\\\n]*\"")
     words = []

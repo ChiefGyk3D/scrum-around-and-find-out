@@ -112,6 +112,12 @@ def test_heredoc_requires_exact_final_delimiter(body: str) -> None:
         raise AssertionError(command)
 
 
+def test_heredoc_delimiter_may_not_name_the_key() -> None:
+    command = f"gh issue create --body-file - <<'{KEY}'\ntext\n{KEY}\n"
+    if gb._gh_key_text(command, lambda: None):
+        raise AssertionError(command)
+
+
 def test_heredoc_trailing_space_is_body() -> None:
     command = f"gh issue create --body-file - <<'EOF'\n{KEY}\nEOF \nEOF\n"
     if not gb._gh_key_text(command, lambda: None):
