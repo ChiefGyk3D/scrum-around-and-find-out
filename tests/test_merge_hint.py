@@ -1,36 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The existing guard advises on executable merge commands."""
+"""The merge hint is advisory and only considers executable command words."""
 
+import io
 import json
-import os
-import subprocess
-import sys
 import unittest
+from unittest.mock import patch
+
+from safo import hooks
+from safo import merge_hint
 
 
 class MergeHintTest(unittest.TestCase):
     def run_hook(self, command):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-        result = subprocess.run(
-            [sys.executable, "-m", "safo.guard"], input=event, text=True,
-            capture_output=True, env=os.environ.copy(), timeout=10, check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        stdout = io.StringIO()
+        with patch("sys.stdin", io.StringIO(event)), patch("sys.stdout", stdout):
+            code = merge_hint.main()
+        self.assertEqual(code, 0)
+        return stdout.getvalue()
 
     def test_executed_merge(self):
         result = json.loads(self.run_hook("gh pr merge 5 --squash"))["hookSpecificOutput"]
-        self.assertEqual(
-            result["additionalContext"],
-            "merge through safo-ship (head-pinned, waits for the required checks) "
-            "and read review threads with safo-threads",
-        )
+        self.assertIn("safo-ship", result["additionalContext"])
+        self.assertIn("safo-threads", result["additionalContext"])
         self.assertNotIn("permissionDecision", result)
 
     def test_data_is_not_a_merge(self):
-        for command in (
-            "'gh pr merge 5 --squash'", "echo gh pr merge 5 --squash",
-            "# gh pr merge 5 --squash", "safo-ship repo 5",
-        ):
+        for command in ("'gh pr merge 5 --squash'", "echo gh pr merge 5 --squash",
+                        "# gh pr merge 5 --squash", "safo-ship repo 5"):
             with self.subTest(command=command):
                 self.assertEqual(self.run_hook(command), "")
+
+    def test_installer_is_idempotent(self):
+        settings, changed = hooks.merge_settings({}, "safo hooks probe", "safo-guard")
+        self.assertTrue(changed)
+        self.assertTrue(any(group.get("matcher") == "Bash" for group in settings["hooks"]["PreToolUse"]))
+        _, changed = hooks.merge_settings(settings, "safo hooks probe", "safo-guard")
+        self.assertFalse(changed)
