@@ -7,9 +7,9 @@ from safo import geminibrief as gb
 
 KEY = "GEMINI" + "_API_" + "KEY"
 HOST = "generativelanguage" + ".googleapis.com"
-KELVIN_KEY = KEY.replace("K", "K")
-DOTTED_I_KEY = KEY.replace("I", "İ", 1)
-FULLWIDTH_E_KEY = KEY.replace("E", "Ｅ", 1)
+KELVIN_KEY = KEY.replace("K", chr(0x212A))
+DOTTED_I_KEY = KEY.replace("I", chr(0x130), 1)
+FULLWIDTH_E_KEY = KEY.replace("E", chr(0xFF25), 1)
 
 
 @pytest.mark.parametrize(
