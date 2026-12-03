@@ -1886,22 +1886,6 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
-    given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
-    try:
-        settings = read_settings(given.resolve())
-        groups = settings.get("hooks", {}).get("PreToolUse", [])
-        installed = any(
-            group.get("matcher") == "Bash" and any(
-                entry.get("type") == "command" and (
-                    "safo-merge-hint" in entry.get("command", "")
-                    or entry.get("command") == "python3 -m safo.merge_hint"
-                )
-                for entry in group.get("hooks", []) if isinstance(entry, dict)
-            ) for group in groups if isinstance(group, dict)
-        )
-        ctx.say(f"  merge hint: {'installed' if installed else 'absent'}")
-    except (ConfigError, OSError, AttributeError, TypeError):
-        ctx.say("  merge hint: unknown (settings unreadable)")
     # No session supplied: report unknown; never pick another session's cached state.
     if not args.session:
         ctx.say("  local LLM probe: unknown (supply --session and matching --agents)")

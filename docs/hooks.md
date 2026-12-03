@@ -879,5 +879,3 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
   between the final identity check and the rename.
-
-The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
