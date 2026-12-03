@@ -6,6 +6,24 @@ from safo import geminibrief as gb
 
 KEY = "GEMINI" + "_API_" + "KEY"
 HOST = "generativelanguage" + ".googleapis.com"
+KELVIN_KEY = KEY.replace("K", "\u212a")
+DOTTED_I_KEY = KEY.replace("I", "\u0130", 1)
+
+
+@pytest.mark.parametrize("body, allowed", [
+    (KELVIN_KEY, False),
+    (DOTTED_I_KEY, False),
+    (f"{KEY} {KELVIN_KEY}", False),
+    (f"{DOTTED_I_KEY} {KEY}", False),
+    (KEY, True),
+    (KEY.lower(), True),
+])
+@pytest.mark.parametrize("heredoc", [False, True])
+def test_ascii_only_key_masking(body, allowed, heredoc):
+    command = (f"gh issue create --body-file - <<'EOF'\n{body}\nEOF" if heredoc
+               else f"gh issue create --body '{body}'")
+    if gb._gh_key_text(command, lambda: None) != allowed:
+        raise AssertionError(command)
 
 
 @pytest.mark.parametrize("command", [

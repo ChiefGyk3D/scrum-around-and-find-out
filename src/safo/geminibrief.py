@@ -1361,7 +1361,7 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
                 return False
             # Mask only the exact ASCII spelling, leaving look-alikes to the
             # existing normalization and hard-class checks.
-            masked[i] = re.sub(r"(?i)gemini_api_key", "TEXT", words[i])
+            masked[i] = re.sub(r"gemini_api_key", "TEXT", words[i], flags=re.IGNORECASE | re.ASCII)
         elif word == "--body-file":
             i += 1
             if i == len(words) or words[i] != "-" or body_file:
@@ -1382,7 +1382,7 @@ def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
     if bool(heredoc) != body_file:
         return False
     if body is not None:
-        body = re.sub(r"(?i)gemini_api_key", "TEXT", body)
+        body = re.sub(r"gemini_api_key", "TEXT", body, flags=re.IGNORECASE | re.ASCII)
     remaining = " ".join(masked) + ("\n" + body if body is not None else "")
     return _classify(remaining, tick, soft=True) is None
 
