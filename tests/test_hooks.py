@@ -95,7 +95,8 @@ def test_install_adds_the_session_probe_and_the_agent_guard_to_a_new_settings_fi
         }
     ]
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 10}]}
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 10}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
     assert "Start with warn" in out and not (_private_home / ".config" / "safo" / "mode").exists()
 
@@ -131,7 +132,8 @@ def test_install_keeps_every_existing_hook_and_setting(_private_home: Path) -> N
         "safo hooks probe",
     ]
     assert data["hooks"]["PreToolUse"][2]["hooks"][0]["command"] == "safo-guard"
-    assert len(data["hooks"]["PreToolUse"]) == 3
+    assert data["hooks"]["PreToolUse"][3]["hooks"][0]["command"] == "safo-merge-hint"
+    assert len(data["hooks"]["PreToolUse"]) == 4
 
 
 def test_install_twice_changes_nothing_the_second_time(_private_home: Path) -> None:
@@ -141,7 +143,7 @@ def test_install_twice_changes_nothing_the_second_time(_private_home: Path) -> N
     code, out, _ = hooks("install", "--settings", str(settings), home=_private_home)
     assert code == 0 and "already installed" in out and settings.read_bytes() == first
     data = json.loads(first)
-    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
 
 
 def test_install_with_another_agents_path_rewrites_its_own_command_and_adds_no_second_copy(
@@ -151,7 +153,7 @@ def test_install_with_another_agents_path_rewrites_its_own_command_and_adds_no_s
     hooks("install", "--settings", str(settings), home=_private_home)
     assert hooks("install", "--settings", str(settings), "--agents", str(agents), home=_private_home)[0] == 0
     data = json.loads(settings.read_text())
-    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
     assert data["hooks"]["SessionStart"][0]["hooks"][0]["command"] == f"safo hooks probe --agents {agents.resolve()}"
     assert data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == f"safo-guard --agents {agents.resolve()}"
 
@@ -1237,7 +1239,7 @@ def test_false_hook_ownership_is_preserved(command: str) -> None:
     existing = {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
     data, _ = merge_settings({"hooks": {"PreToolUse": [existing]}}, "safo hooks probe", "safo hooks guard")
     assert existing in data["hooks"]["PreToolUse"]
-    assert data["hooks"]["PreToolUse"][-1]["matcher"] == "Agent|Task|Bash"
+    assert [g["matcher"] for g in data["hooks"]["PreToolUse"][-2:]] == ["Agent|Task|Bash", "Bash"]
 
 
 @pytest.mark.parametrize("matcher,kind", [("Bash", "command"), ("Agent|Task", "prompt"), ("Agent", "command")])
@@ -1260,7 +1262,8 @@ def test_owned_duplicates_are_collapsed_and_all_required_fields_normalized() -> 
     }
     data, _ = merge_settings({"hooks": {"PreToolUse": [group, group]}}, "safo hooks probe", "safo hooks guard")
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 10}]}
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 10}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
 
 
@@ -1657,7 +1660,7 @@ def test_cooperating_installers_are_serialized(tmp_path: Path) -> None:
         worker.join(10)
         assert worker.exitcode == 0
     data = json.loads(path.read_text())
-    assert len(data["hooks"]["SessionStart"]) == len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
     assert len(list(tmp_path.glob(".settings.json.backup-*"))) == 1
 
 
@@ -2237,7 +2240,10 @@ def test_install_leaves_the_guarded_wrapper_form_alone() -> None:
     settings = _guarded_settings()
     before = copy.deepcopy(settings)
     merged, changed = merge_settings(settings, "safo hooks probe", "safo-guard")
-    assert changed is False
+    assert changed is True
+    before["hooks"]["PreToolUse"].append(
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]}
+    )
     assert merged == before
 
 
@@ -2292,7 +2298,10 @@ def test_guarded_duplicates_keep_the_first_entry_deterministically() -> None:
     merged, changed = merge_settings(settings, "safo hooks probe", "safo-guard")
 
     assert changed is True
-    assert merged["hooks"]["PreToolUse"] == [{"hooks": [{**first, "marker": "first"}], "matcher": "Agent|Task|Bash"}]
+    assert merged["hooks"]["PreToolUse"] == [
+        {"hooks": [{**first, "marker": "first"}], "matcher": "Agent|Task|Bash"},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
+    ]
 
 
 @pytest.mark.parametrize(

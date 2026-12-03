@@ -3,11 +3,12 @@
 
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from safo import hooks
-from safo import merge_hint
+from safo import cli, hooks, merge_hint
 
 
 class MergeHintTest(unittest.TestCase):
@@ -37,3 +38,24 @@ class MergeHintTest(unittest.TestCase):
         self.assertTrue(any(group.get("matcher") == "Bash" for group in settings["hooks"]["PreToolUse"]))
         _, changed = hooks.merge_settings(settings, "safo hooks probe", "safo-guard")
         self.assertFalse(changed)
+
+    def test_malformed_input_fails_open(self):
+        for payload in ("{", "[]", "null", "{}"):
+            with self.subTest(payload=payload), patch("sys.stdin", io.StringIO(payload)):
+                stdout = io.StringIO()
+                with patch("sys.stdout", stdout):
+                    self.assertEqual(merge_hint.main(), 0)
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_status_lists_the_installed_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory) / "settings.json"
+            data, _ = hooks.merge_settings({}, "safo hooks probe", "safo-guard")
+            settings.write_text(json.dumps(data))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            code = cli.main(
+                ["hooks", "status", "--settings", str(settings)],
+                out=stdout, err=stderr, env={"HOME": directory},
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("merge hint: installed", stdout.getvalue())

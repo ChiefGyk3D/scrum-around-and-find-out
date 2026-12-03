@@ -207,7 +207,7 @@ def cli_main(argv: list[str]) -> tuple[int, str]:
 def test_install_writes_the_direct_guard_line(_private_home: Path) -> None:
     code, _ = cli_main(["hooks", "install"])
     assert code == 0
-    assert guard_commands(settings_of(_private_home)) == ["safo-guard"]
+    assert guard_commands(settings_of(_private_home)) == ["safo-guard", "safo-merge-hint"]
     assert settings_of(_private_home)["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "safo hooks probe"
 
 
@@ -216,7 +216,9 @@ def test_install_with_agents_python_launcher_and_idempotence(_private_home: Path
     args = ["hooks", "install", "--agents", str(agents), "--command", "python3 -m safo"]
     assert cli_main(args)[0] == 0
     first = (_private_home / ".claude" / "settings.json").read_bytes()
-    assert guard_commands(settings_of(_private_home)) == [f"python3 -m safo.guard --agents {agents.resolve()}"]
+    assert guard_commands(settings_of(_private_home)) == [
+        f"python3 -m safo.guard --agents {agents.resolve()}", "python3 -m safo.merge_hint"
+    ]
     code, out = cli_main(args)
     assert code == 0 and "nothing changed" in out
     assert (_private_home / ".claude" / "settings.json").read_bytes() == first
@@ -229,7 +231,7 @@ def test_install_with_an_absolute_launcher_uses_the_script_beside_it(_private_ho
         (bindir / name).write_text("#!/bin/sh\n")
         (bindir / name).chmod(0o755)
     assert cli_main(["hooks", "install", "--command", str(bindir / "safo")])[0] == 0
-    assert guard_commands(settings_of(_private_home)) == [str(bindir / "safo-guard")]
+    assert guard_commands(settings_of(_private_home)) == [str(bindir / "safo-guard"), str(bindir / "safo-merge-hint")]
     (bindir / "safo-guard").unlink()
     (_private_home / ".claude" / "settings.json").unlink()
     assert cli_main(["hooks", "install", "--command", str(bindir / "safo")])[0] != 0
@@ -258,7 +260,7 @@ def test_install_migrates_a_legacy_line_with_an_agents_path(_private_home: Path,
     agents = agents_file(tmp_path / "a.yaml")
     legacy_settings(_private_home, f"safo hooks guard --agents {agents.resolve()}", others=False)
     assert cli_main(["hooks", "install", "--agents", str(agents)])[0] == 0
-    assert guard_commands(settings_of(_private_home)) == [f"safo-guard --agents {agents.resolve()}"]
+    assert guard_commands(settings_of(_private_home)) == [f"safo-guard --agents {agents.resolve()}", "safo-merge-hint"]
 
 
 def test_install_refuses_to_swap_a_different_launcher_silently(_private_home: Path) -> None:

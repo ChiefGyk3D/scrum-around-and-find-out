@@ -315,7 +315,7 @@ def test_the_install_matcher_covers_bash_and_an_older_install_is_migrated(_priva
     settings.write_text(json.dumps(old))
     assert hooks("install", "--settings", str(settings), home=_private_home)[0] == 0
     groups = json.loads(settings.read_text())["hooks"]["PreToolUse"]
-    assert [g["matcher"] for g in groups] == ["Agent|Task|Bash"]
+    assert [g["matcher"] for g in groups] == ["Agent|Task|Bash", "Bash"]
     assert len(groups[0]["hooks"]) == 1
 
 
