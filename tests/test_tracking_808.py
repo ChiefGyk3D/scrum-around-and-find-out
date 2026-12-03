@@ -14,6 +14,8 @@ class TrackingReasonTests(unittest.TestCase):
             "Issue: acme/widgets#12 (private note)",
             "* issue:",
             "  1. issue: acme/widgets#12 extra",
+            "+ issue: acme/widgets#12",
+            "1) issue: acme/widgets#12",
         ):
             with self.subTest(line=line):
                 verdict = tracking.check(line, lambda ref: "open")

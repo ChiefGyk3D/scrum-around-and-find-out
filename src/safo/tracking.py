@@ -29,7 +29,7 @@ from safo.bounded import loads
 from safo.guardlog import trusted_dir
 
 LINE = re.compile(r"^[ \t]*issue:[ \t]*(\S+)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
-NEAR_ISSUE_LINE = re.compile(r"^[ \t]*(?:(?:[-*]|[0-9]+\.)[ \t]*)?issue:", re.IGNORECASE | re.MULTILINE)
+NEAR_ISSUE_LINE = re.compile(r"^[ \t]*(?:(?:[-*+]|[0-9]+[.)])[ \t]*)?issue:", re.IGNORECASE | re.MULTILINE)
 GITHUB_REF = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,8})")
 JIRA_KEY = re.compile(r"([A-Z][A-Z0-9]{1,9})-([1-9][0-9]{0,8})")
 LOOKUP_TIMEOUT_SECONDS = 5
