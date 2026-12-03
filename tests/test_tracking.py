@@ -438,7 +438,7 @@ def test_block_mode_denies_a_dispatch_with_no_item_and_says_how_to_file(_private
     out, log = run_guard(_private_home, agents, dispatch(tracked=False))
     reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "no hidden work" in reason and "gh issue create" in reason
+    assert "no hidden work" in reason and "safo-file issue" in reason
     assert log[-1]["rules"] == ["no-issue"] and "Summarise" not in json.dumps(log)
 
 
