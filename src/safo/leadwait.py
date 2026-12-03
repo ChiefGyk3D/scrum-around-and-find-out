@@ -40,6 +40,7 @@ CACHE_MAX_CHARS = 8192  # only inputs this small are cached
 CACHE_ENTRIES = 16
 MAX_DEPTH = 3  # substitutions, backticks, ${...}, `bash -c` bodies and `eval` are scanned this deep, then UNSCANNABLE
 
+GH_PR_MERGE = "gh-pr-merge"  # advisory only; excluded from wait verdicts
 GH_RUN_WATCH = "gh-run-watch"
 GH_PR_CHECKS_WATCH = "gh-pr-checks-watch"
 SLEEP_LOOP = "sleep-loop"
@@ -951,6 +952,8 @@ class _Scan:
                 self.found.add(SLEEP_LOOP)
         elif name == "watch":
             self.found.add(WATCH)
+        elif name == "gh" and args[:2] == ["pr", "merge"]:
+            self.found.add(GH_PR_MERGE)
         elif name == "gh" and args[:2] == ["run", "watch"]:
             self.found.add(GH_RUN_WATCH)
         elif name == "gh" and args[:2] == ["pr", "checks"] and any(_WATCH_FLAG.fullmatch(a) for a in args[2:]):
@@ -1184,7 +1187,7 @@ def may_wait(command: str, deadline: float | None = None) -> bool:
     ):
         return False
     scan = _scan(command, deadline)
-    return bool(scan.found or scan.sleeps)
+    return bool((scan.found - {GH_PR_MERGE}) or scan.sleeps)
 
 
 def message(kinds: tuple[str, ...]) -> str:
