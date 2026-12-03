@@ -1308,7 +1308,6 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
         return SHELL_UNVERIFIED
 
 
-
 def _gh_key_text(command: str, tick: Callable[[], None]) -> bool:
     """Prove that every key-name occurrence is literal text in one gh request."""
     # Accept a deliberately small shell grammar. In particular, no joined words,
