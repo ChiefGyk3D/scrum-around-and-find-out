@@ -228,7 +228,7 @@ def test_install_with_agents_python_launcher_and_idempotence(_private_home: Path
 def test_install_with_an_absolute_launcher_uses_the_script_beside_it(_private_home: Path, tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("safo", "safo-guard"):
+    for name in ("safo", "safo-guard", "safo-merge-hint"):
         (bindir / name).write_text("#!/bin/sh\n")
         (bindir / name).chmod(0o755)
     assert cli_main(["hooks", "install", "--command", str(bindir / "safo")])[0] == 0

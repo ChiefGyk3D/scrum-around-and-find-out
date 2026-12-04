@@ -881,4 +881,7 @@ other lock users (mode, probe state) keep their 0.5 s wait.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
   between the final identity check and the rename.
 
+The installer merges three entries: the session probe, the Agent/Task/Bash guard, and the Bash merge hint.
+
 The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
+`safo hooks status` reports `merge hint: installed` or `merge hint: absent`.

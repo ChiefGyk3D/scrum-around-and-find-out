@@ -77,6 +77,7 @@ from safo.hooks import (
     guard_output,
     is_safo_path,
     log_record,
+    merge_hint_signature,
     merge_settings,
     notice_unclaimed,
     probe_all,
@@ -1802,14 +1803,16 @@ def hook_command(args: argparse.Namespace, subcommand: str) -> str:
             command = "python3 -m safo.guard"
         else:
             command = str(Path(launcher[0]).with_name("safo-guard"))
-            try:
-                regular = stat.S_ISREG(os.stat(command).st_mode)
-            except OSError:
-                regular = False
-            if not regular or not os.access(command, os.X_OK):
-                raise ConfigError(
-                    "--command: no safo-guard executable beside that safo; reinstall safo so the console script exists"
-                )
+            for sibling in (command, str(Path(launcher[0]).with_name("safo-merge-hint"))):
+                try:
+                    regular = stat.S_ISREG(os.stat(sibling).st_mode)
+                except OSError:
+                    regular = False
+                if not regular or not os.access(sibling, os.X_OK):
+                    name = Path(sibling).name
+                    raise ConfigError(
+                        f"--command: no {name} executable beside that safo; reinstall safo so the console script exists"
+                    )
     else:
         command = f"{args.command} hooks {subcommand}"
     for flag, value in (("--agents", args.agents), ("--agents-local", args.agents_local)):
@@ -1894,10 +1897,8 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
             group.get("matcher") == "Bash"
             and any(
                 entry.get("type") == "command"
-                and (
-                    "safo-merge-hint" in entry.get("command", "")
-                    or entry.get("command") == "python3 -m safo.merge_hint"
-                )
+                and isinstance(entry.get("command"), str)
+                and merge_hint_signature(entry["command"]) is not None
                 for entry in group.get("hooks", [])
                 if isinstance(entry, dict)
             )

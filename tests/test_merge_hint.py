@@ -65,3 +65,57 @@ class MergeHintTest(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertIn("merge hint: installed", stdout.getvalue())
+
+    def test_status_recognizes_only_hint_commands(self) -> None:
+        commands = {
+            "echo safo-merge-hint": "absent",
+            "/tmp/safo-merge-hint-disabled": "absent",
+            "safo-merge-hint": "installed",
+            "/opt/bin/safo-merge-hint": "installed",
+            "python3 -m safo.merge_hint": "installed",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory) / "settings.json"
+            for command, expected in commands.items():
+                with self.subTest(command=command):
+                    data = {
+                        "hooks": {
+                            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]
+                        }
+                    }
+                    settings.write_text(json.dumps(data))
+                    stdout = io.StringIO()
+                    code = cli.main(
+                        ["hooks", "status", "--settings", str(settings)],
+                        out=stdout,
+                        err=io.StringIO(),
+                        env={"HOME": directory},
+                    )
+                    self.assertEqual(code, 0)
+                    self.assertIn(f"merge hint: {expected}", stdout.getvalue())
+
+    def test_absolute_launcher_requires_executable_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bindir = Path(directory) / "bin"
+            bindir.mkdir()
+            for name in ("safo", "safo-guard"):
+                executable = bindir / name
+                executable.write_text("#!/bin/sh\n")
+                executable.chmod(0o755)
+            hint = bindir / "safo-merge-hint"
+            settings = Path(directory) / "settings.json"
+            args = ["hooks", "install", "--command", str(bindir / "safo"), "--settings", str(settings)]
+            for state in ("missing", "non-executable", "present"):
+                with self.subTest(state=state):
+                    if state != "missing":
+                        hint.write_text("#!/bin/sh\n")
+                        hint.chmod(0o644 if state == "non-executable" else 0o755)
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    code = cli.main(args, out=stdout, err=stderr, env={"HOME": directory})
+                    if state == "present":
+                        self.assertEqual(code, 0)
+                        self.assertIn(str(hint), settings.read_text())
+                    else:
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("--command: no safo-merge-hint executable beside that safo", stderr.getvalue())
+                        self.assertFalse(settings.exists())

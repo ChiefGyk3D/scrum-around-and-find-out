@@ -929,6 +929,16 @@ def command_signature(command: str, subcommand: str) -> tuple[str, ...] | None:
     return None
 
 
+def merge_hint_signature(command: str) -> tuple[str, ...] | None:
+    """Recognize exact merge hint launchers while retaining their identity for installation."""
+    if command in ("safo-merge-hint", "python3 -m safo.merge_hint"):
+        return (command,)
+    path = Path(command)
+    if path.is_absolute() and path.name == "safo-merge-hint" and COMMAND.fullmatch(command):
+        return (command,)
+    return None
+
+
 def guard_direct_signature(command: str) -> tuple[str, ...] | None:
     """The launcher of a command in the guard's own form (`safo-guard`, `python3 -m safo.guard`, or the absolute path
     of a safo-guard script) named by the safo launcher it corresponds to, so it compares with a legacy line's. A
@@ -1094,7 +1104,7 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
             "Bash",
             hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
             "merge-hint",
-            signature=lambda text: (text,) if text == hint_command else None,
+            signature=merge_hint_signature,
         )
         or changed
     )
