@@ -1,14 +1,15 @@
 # safo hooks
 
-`safo hooks` turns the routing rules in `agents.yaml` into two Claude Code hooks, so they are enforced and not
+`safo hooks` turns the routing rules in `agents.yaml` into Claude Code hooks, so they are enforced and not
 remembered. The guard is a speed bump and an audit trail, not a security boundary: whoever writes a brief can type the
 approval token, and that includes a model that a prompt injection has talked into it.
 
 | Command | Claude Code event | What it does |
 |---|---|---|
-| `safo hooks install [--settings PATH] [--mode warn\|block] [--command safo]` | none | Merges the two hooks into a `settings.json` (default `~/.claude/settings.json`). Keeps every other hook and setting, is a no-op when run again, keeps a private backup before it replaces the file, and refuses to overwrite a file that changed while it worked (bytes, or the file itself: device, inode, size and modification time are checked again just before the replace, so a rename-over with identical bytes is caught too, with `settings changed while installing`). `--dry-run` writes nothing. |
+| `safo hooks install [--settings PATH] [--mode warn\|block] [--command safo]` | none | Merges the hooks into a `settings.json` (default `~/.claude/settings.json`). Keeps every other hook and setting, is a no-op when run again, keeps a private backup before it replaces the file, and refuses to overwrite a file that changed while it worked (bytes, or the file itself: device, inode, size and modification time are checked again just before the replace, so a rename-over with identical bytes is caught too, with `settings changed while installing`). `--dry-run` writes nothing. |
 | `safo hooks probe` | SessionStart | Asks each Ollama endpoint in `agents.yaml` which models are loaded (two bounded GETs, never a generate), saves the answer and tells the session whether the local LLM is reachable. |
 | `safo-guard` (or `python3 -m safo.guard`) | PreToolUse, matcher `Agent\|Task\|Bash` | The guard's own entry point, the command `install` writes (see [The guard's own entry point](#the-guards-own-entry-point)). Checks each subagent brief against four rules (below), and each Bash call of the lead against the lead-never-waits rule (the fifth). Two more rules cover Gemini (the sixth and seventh, which deny in every mode). A rerun of `install` moves an older `Agent\|Task` matcher to this one. |
+| `safo-merge-hint` | PreToolUse (Bash) | Advises using `safo-ship` and `safo-threads` for direct `gh pr merge` commands; always allows the command. |
 | `safo hooks mode warn\|block` | none | `warn` reports a broken rule and allows the dispatch (the default); `block` denies it. |
 | `safo hooks status [--session ID --agents PATH] [--settings PATH]` | none | Which form of the guard hook is installed (`new`, `legacy`, `mixed`, `absent`, `ineffective`, `unknown`), the mode, the retained counts, the health of the hooks and of the last probe. |
 
@@ -879,3 +880,8 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
   between the final identity check and the rename.
+
+The installer merges three entries: the session probe, the Agent/Task/Bash guard, and the Bash merge hint.
+
+The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
+`safo hooks status` reports `merge hint: installed` or `merge hint: absent`.

@@ -96,7 +96,9 @@ def _install_over(command: str) -> tuple[dict[str, Any], bool]:
 
 
 def _guard_command(merged: dict[str, Any]) -> str:
-    [group] = merged["hooks"]["PreToolUse"]
+    [group, hint] = merged["hooks"]["PreToolUse"]
+    if hint != {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]}:
+        raise AssertionError("unexpected merge hint entry")
     [entry] = group["hooks"]
     assert isinstance(entry["command"], str)
     return entry["command"]

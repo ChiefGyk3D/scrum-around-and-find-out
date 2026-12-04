@@ -929,6 +929,16 @@ def command_signature(command: str, subcommand: str) -> tuple[str, ...] | None:
     return None
 
 
+def merge_hint_signature(command: str) -> tuple[str, ...] | None:
+    """Recognize exact merge hint launchers while retaining their identity for installation."""
+    if command in ("safo-merge-hint", "python3 -m safo.merge_hint"):
+        return (command,)
+    path = Path(command)
+    if path.is_absolute() and path.name == "safo-merge-hint" and COMMAND.fullmatch(command):
+        return (command,)
+    return None
+
+
 def guard_direct_signature(command: str) -> tuple[str, ...] | None:
     """The launcher of a command in the guard's own form (`safo-guard`, `python3 -m safo.guard`, or the absolute path
     of a safo-guard script) named by the safo launcher it corresponds to, so it compares with a legacy line's. A
@@ -1078,6 +1088,23 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
             "guard",
             LEGACY_GUARD_MATCHERS,
             guard_signature,  # a legacy `hooks guard` line is ours too: it is replaced by the direct form
+        )
+        or changed
+    )
+    launcher = probe_command.split(" hooks probe", 1)[0]
+    hint_command = (
+        "python3 -m safo.merge_hint"
+        if launcher == "python3 -m safo"
+        else str(Path(launcher).with_name("safo-merge-hint"))
+    )
+    changed = (
+        _ensure(
+            hooks,
+            "PreToolUse",
+            "Bash",
+            hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
+            "merge-hint",
+            signature=merge_hint_signature,
         )
         or changed
     )
