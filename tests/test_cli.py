@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,29 @@ def test_missing_default_board_suggests_existing_home_board(tmp_path: Path, monk
     code, _, err = run_cli("audit", env={"HOME": str(home)})
     assert code == 2
     assert f"to use it: --board {board}" in err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read files without permissions")
+def test_unreadable_default_board_suggests_existing_home_board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    default_board = tmp_path / "board.yaml"
+    default_board.write_text("placeholder")
+    default_board.chmod(0o000)
+    home_board = tmp_path / "home" / ".config" / "safo" / "board.yaml"
+    home_board.parent.mkdir(parents=True)
+    home_board.write_text("placeholder")
+    code, _, err = run_cli("audit", env={"HOME": str(tmp_path / "home")})
+    assert code == 2
+    assert "looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml" in err
+    assert f"to use it: --board {home_board}" in err
+
+
+def test_default_board_directory_explains_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "board.yaml").mkdir()
+    code, _, err = run_cli("audit", env={"HOME": str(tmp_path / "home")})
+    assert code == 2
+    assert "looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml" in err
 
 
 def test_missing_explicit_board_message_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

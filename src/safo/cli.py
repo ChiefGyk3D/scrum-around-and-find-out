@@ -48,7 +48,11 @@ def resolve_board(path: str | None, env: Mapping[str, str]) -> Board:
     try:
         return load_board("board.yaml")
     except ConfigError as exc:
-        if Path("board.yaml").is_file():
+        try:
+            Path("board.yaml").read_bytes()
+        except OSError:
+            pass
+        else:
             raise
         message = f"{exc}; looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml"
         home = env.get("HOME")
