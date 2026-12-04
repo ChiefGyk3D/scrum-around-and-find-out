@@ -132,6 +132,9 @@ Planned, not built: the merge step runs this check and passes the reviewed head 
 so a push after the review makes the watcher stop. `safo-wait-ci` exists (see [safo-ship](ship.md#safo-wait-ci)); it is
 a separate entry point, not a `safo` subcommand, and no merge step passes it the reviewed head yet.
 
+The optional [review-tier merge rule](ship.md#review-tiers) checks the newest trusted report against the pinned head for
+root-level changes. Its `TIER` line is the report author's attestation, not proof of how the review was done.
+
 ## Before you say "CI is not running"
 
 A pull request with a merge conflict gets no pull-request runs at all, because there is no merge ref to build. "No checks
