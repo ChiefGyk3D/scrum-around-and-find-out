@@ -1891,13 +1891,18 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         settings = read_settings(given.resolve())
         groups = settings.get("hooks", {}).get("PreToolUse", [])
         installed = any(
-            group.get("matcher") == "Bash" and any(
-                entry.get("type") == "command" and (
+            group.get("matcher") == "Bash"
+            and any(
+                entry.get("type") == "command"
+                and (
                     "safo-merge-hint" in entry.get("command", "")
                     or entry.get("command") == "python3 -m safo.merge_hint"
                 )
-                for entry in group.get("hooks", []) if isinstance(entry, dict)
-            ) for group in groups if isinstance(group, dict)
+                for entry in group.get("hooks", [])
+                if isinstance(entry, dict)
+            )
+            for group in groups
+            if isinstance(group, dict)
         )
         ctx.say(f"  merge hint: {'installed' if installed else 'absent'}")
     except (ConfigError, OSError, AttributeError, TypeError):

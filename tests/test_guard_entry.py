@@ -217,7 +217,8 @@ def test_install_with_agents_python_launcher_and_idempotence(_private_home: Path
     assert cli_main(args)[0] == 0
     first = (_private_home / ".claude" / "settings.json").read_bytes()
     assert guard_commands(settings_of(_private_home)) == [
-        f"python3 -m safo.guard --agents {agents.resolve()}", "python3 -m safo.merge_hint"
+        f"python3 -m safo.guard --agents {agents.resolve()}",
+        "python3 -m safo.merge_hint",
     ]
     code, out = cli_main(args)
     assert code == 0 and "nothing changed" in out

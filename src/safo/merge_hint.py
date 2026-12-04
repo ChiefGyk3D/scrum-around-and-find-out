@@ -22,9 +22,10 @@ def main() -> int:
                 "Merge through safo-ship (head-pinned, waits for required checks) and read review "
                 "threads with safo-threads; see docs/hooks.md."
             )
-            output.write(sys.stdout, json.dumps({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "additionalContext": message
-            }}))
+            output.write(
+                sys.stdout,
+                json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": message}}),
+            )
     return 0
 
 

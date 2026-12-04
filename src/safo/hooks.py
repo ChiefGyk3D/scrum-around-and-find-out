@@ -1087,12 +1087,15 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
         if launcher == "python3 -m safo"
         else str(Path(launcher).with_name("safo-merge-hint"))
     )
-    changed = _ensure(
-        hooks,
-        "PreToolUse",
-        "Bash",
-        hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
-        "merge-hint",
-        signature=lambda text: (text,) if text == hint_command else None,
-    ) or changed
+    changed = (
+        _ensure(
+            hooks,
+            "PreToolUse",
+            "Bash",
+            hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
+            "merge-hint",
+            signature=lambda text: (text,) if text == hint_command else None,
+        )
+        or changed
+    )
     return settings, changed
