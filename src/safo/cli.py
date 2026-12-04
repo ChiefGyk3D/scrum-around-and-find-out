@@ -9,6 +9,7 @@ import datetime as dt
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, TextIO
 
 from safo import __version__, compat, credentials, guardlog, output, wrapper
@@ -44,7 +45,18 @@ def resolve_board(path: str | None, env: Mapping[str, str]) -> Board:
         return load_board(chosen)
     if env.get("SAFO_PROJECT_URL"):
         return compat.board_from_env(env)
-    return load_board("board.yaml")
+    try:
+        return load_board("board.yaml")
+    except ConfigError as exc:
+        if Path("board.yaml").is_file():
+            raise
+        message = f"{exc}; looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml"
+        home = env.get("HOME")
+        if home:
+            config_board = Path(home) / ".config" / "safo" / "board.yaml"
+            if config_board.is_file():
+                message += f"; to use it: --board {config_board}"
+        raise ConfigError(message) from exc
 
 
 class HookSafeParser(argparse.ArgumentParser):

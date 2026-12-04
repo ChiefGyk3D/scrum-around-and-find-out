@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from cliutil import BOARD, run_cli
@@ -25,6 +27,57 @@ def test_every_registered_mode_is_in_the_help(capsys: pytest.CaptureFixture[str]
 def test_a_bad_board_is_exit_2_with_the_key_named() -> None:
     code, _, err = run_cli("--board", str(DATA / "missing.yaml"), "audit")
     assert code == 2 and err.startswith("error: ") and "cannot read the board file" in err
+
+
+def test_missing_default_board_explains_lookup_without_home_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    code, _, err = run_cli("audit", env={"HOME": str(home)})
+    assert code == 2
+    assert "board.yaml: cannot read the board file (No such file or directory)" in err
+    assert "looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml" in err
+    assert "--board <" not in err and str(home) not in err
+
+
+def test_missing_default_board_suggests_existing_home_board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    board = home / ".config" / "safo" / "board.yaml"
+    board.parent.mkdir(parents=True)
+    board.write_text("placeholder")
+    code, _, err = run_cli("audit", env={"HOME": str(home)})
+    assert code == 2
+    assert f"to use it: --board {board}" in err
+
+
+def test_missing_explicit_board_message_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    board = tmp_path / "missing.yaml"
+    code, _, err = run_cli("--board", str(board), "audit", env={"HOME": str(tmp_path / "home")})
+    assert code == 2
+    assert err == f"error: {board}: cannot read the board file (No such file or directory)\n"
+
+
+def test_readable_default_board_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "board.yaml").write_text((DATA / "board.yaml").read_text())
+    code, _, err = run_cli("audit", env={"HOME": str(tmp_path / "home")})
+    assert code == 2 and "set SAFO_TOKEN" in err
+
+
+def test_invalid_default_board_keeps_validation_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "board.yaml").write_text((DATA / "board.yaml").read_text().replace("version: 1", "version: 2"))
+    home = tmp_path / "home"
+    board = home / ".config" / "safo" / "board.yaml"
+    board.parent.mkdir(parents=True)
+    board.write_text("placeholder")
+    code, _, err = run_cli("audit", env={"HOME": str(home)})
+    assert code == 2
+    assert err == "error: board.yaml: version: only version 1 is supported\n"
+    assert "looked for" not in err and "--board" not in err
 
 
 def test_under_github_actions_the_error_is_an_annotation() -> None:

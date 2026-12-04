@@ -1,5 +1,7 @@
 # board.yaml reference
 
+SAFO resolves the board in order from `--board`, `$SAFO_BOARD`, `$SAFO_PROJECT_URL`, then `./board.yaml`. If the default board cannot be loaded and a board file exists at `$HOME/.config/safo/board.yaml`, the error suggests passing that path with `--board`.
+
 `board.yaml` describes one GitHub Project (v2) and the repositories whose issues and pull requests belong on it.
 `safo` validates it before it makes any request, and every error names the offending key, for example
 `board.yaml: fields[0].options[2].color: 'TEAL' is not one of GRAY, BLUE, GREEN, YELLOW, ORANGE, RED, PINK, PURPLE`.
