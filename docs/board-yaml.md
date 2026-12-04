@@ -1,5 +1,7 @@
 # board.yaml reference
 
+SAFO resolves the board in order from `--board`, `$SAFO_BOARD`, `$SAFO_PROJECT_URL`, then `./board.yaml`. If `./board.yaml` is missing or cannot be read, the error shows this lookup order and suggests passing `$HOME/.config/safo/board.yaml` with `--board` if that file exists. A readable but invalid `board.yaml` keeps its own validation error.
+
 `board.yaml` describes one GitHub Project (v2) and the repositories whose issues and pull requests belong on it.
 `safo` validates it before it makes any request, and every error names the offending key, for example
 `board.yaml: fields[0].options[2].color: 'TEAL' is not one of GRAY, BLUE, GREEN, YELLOW, ORANGE, RED, PINK, PURPLE`.
