@@ -176,6 +176,8 @@ def _safo_executable(tmp_path: Path) -> Path:
     exe.chmod(0o755)
     exe.with_name("safo-guard").write_text("#!/bin/sh\n")
     exe.with_name("safo-guard").chmod(0o755)
+    exe.with_name("safo-merge-hint").write_text("#!/bin/sh\n")
+    exe.with_name("safo-merge-hint").chmod(0o755)
     return exe
 
 
@@ -198,6 +200,7 @@ def test_install_accepts_the_absolute_path_of_a_safo_executable(_private_home: P
     pipx.parent.mkdir()
     pipx.symlink_to(exe)
     pipx.with_name("safo-guard").symlink_to(exe.with_name("safo-guard"))
+    pipx.with_name("safo-merge-hint").symlink_to(exe.with_name("safo-merge-hint"))
     other = _private_home / "pipx.json"
     assert hooks("install", "--settings", str(other), "--command", str(pipx), home=_private_home)[0] == 0
 
