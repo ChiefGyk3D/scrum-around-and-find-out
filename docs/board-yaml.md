@@ -93,6 +93,16 @@ filter is set in a second call. An existing view with another layout is refused;
 | `gate_admin_exempt_repos` | none | With `gate_require_admin_enforced` on: `owner/name` list, each entry listed in `repositories`, where administrators may bypass, accepted |
 | `gate_check_app_id` | `15368` | The app (GitHub App id, an integer from 1 to 2147483647, GraphQL's `Int`) the gate check must be pinned to; `15368` is GitHub Actions. A required check with no source restriction, or tied to another app, can be satisfied by an app other than your CI and is reported by the [branch gate](no-hidden-work.md#the-branch-gate). Set it to your CI app's id if it is not GitHub Actions. A pin proves the app, not the workflow (every workflow can post as the Actions app), so a pinned check passes with a `NOTE` every time |
 
+The tracking keys `effort_exempt_closed` (default `false`) and `effort_exempt_kinds` (default empty list, at most 20 non-empty option names) skip only the Effort check. Closed issues and closed or merged pull requests qualify when the first key is true; Kind option names match exactly. Drafts and cards without content do not qualify as closed.
+
+```yaml
+rules:
+  tracking:
+    effort_field: Size
+    effort_exempt_closed: true
+    effort_exempt_kinds: [Epic]
+```
+
 Every status name must be an option of the status field; `safo` checks that against `fields` when it loads the file and
 against the live project before it changes anything.
 
