@@ -25,6 +25,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -621,20 +622,50 @@ def decide(
             )
         )
         result = collect(adapter, statuses, Path(denied) if denied else None)
-        owner_answered = owner_message_answered(payload)
-        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_answered)
-        kind = "block" if blocked else ("warn" if answer else "allow")
-        return (
-            answer,
-            kind,
-            {
-                "running": result.workers,
-                "ready": len(result.items),
-                "floor": as_int(cfg.get("cap"), 6),
-                "skipped_untrusted": 0,
-                "degraded": [],
-            },
-        )
+        notes: list[str] = []
+        if result.unreadable:
+            notes.append(f"ready: {result.unreadable} cards could not be read")
+        if result.truncated:
+            notes.append("ready: the card read stopped at its time budget")
+        workers: int | None = result.workers
+        if not ready_file:
+            busy: list[str] = []
+            window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
+            sources = (
+                ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
+                ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
+            )
+            failures = 0
+            for name, source in sources:
+                try:
+                    busy.extend(source())
+                except Degraded as err:
+                    notes.append(str(err))
+                    failures += 1
+                except Exception:
+                    notes.append(f"{name}: unexpected failure reading the running workers")
+                    failures += 1
+            workers = None if failures else len(busy)
+        fields = {
+            "running": workers,
+            "ready": len(result.items),
+            "floor": as_int(cfg.get("cap"), 6),
+            "skipped_untrusted": 0,
+            "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
+        }
+        if workers is None:
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text), "degraded", fields
+        result = replace(result, workers=workers)
+        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_message_answered(payload))
+        if answer:
+            key = "reason" if "reason" in answer else "systemMessage"
+            answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in notes)
+            return answer, "block" if blocked else "warn", fields
+        if notes:
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text), "degraded", fields
+        return {}, "allow", fields
     return decide_queue(payload, env, runner, now, cfg)
 
 

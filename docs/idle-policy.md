@@ -58,3 +58,5 @@ inside the Stop hook's `hooks` array is:
 
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
+
+A card that cannot be read no longer disables the check; it is counted in a degraded note. The card read has a 20 second budget, and the worker count comes from the subagent registry and the process table.
