@@ -55,6 +55,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         from safo.cli import resolve_board  # deferred: the command line imports the modes
 
         project = resolve_board(board_path, ctx.env).project
+        if project.number is None:
+            raise ConfigError(
+                "project.number is not set; run `safo bootstrap` to create the project, "
+                "then write its number in board.yaml"
+            )
         owner_kind = "users" if project.owner_type == "user" else "orgs"
         project_path = f"{owner_kind}/{project.owner}/projectsV2/{project.number}"
         if project_path != board.project:

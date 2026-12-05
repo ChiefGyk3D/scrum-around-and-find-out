@@ -97,6 +97,48 @@ def test_card_refuses_mismatched_project_before_changes_or_transport(
     assert map_path.read_bytes() == before
 
 
+@pytest.mark.parametrize("dry", [True, False])
+def test_card_refuses_board_without_project_number_before_changes_or_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    board_file = card_board(tmp_path, 13)
+    board_file.write_text(board_file.read_text().replace("  number: 13\n", ""))
+    home = tmp_path / "home"
+    map_path = boardmap.map_path({"HOME": str(home)})
+    boardmap.save(boardmap.default_map(), map_path)
+    before = map_path.read_bytes()
+    calls: list[tuple[object, ...]] = []
+
+    def transport(*args: object) -> boardmap.Reply:
+        calls.append(args)
+        return boardmap.Reply(True, b"{}")
+
+    monkeypatch.setattr(boardmap, "gh_transport", lambda *a, **k: transport)
+    options = ("--dry-run",) if dry else ()
+    code, out, err = cli(
+        "--board",
+        str(board_file),
+        "card",
+        "--item-id",
+        "99",
+        "--option",
+        "Kind:Task=12345678",
+        *options,
+        "example/repo#1",
+        "Kind=Task",
+        home=home,
+    )
+    assert code == ConfigError.exit_code
+    assert (
+        "project.number is not set; run `safo bootstrap` to create the project, then write its number in board.yaml"
+        in err
+    )
+    assert "PATCH" not in out
+    assert calls == []
+    assert map_path.read_bytes() == before
+
+
 def test_card_matching_board_and_no_board_preserve_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     board_file = card_board(tmp_path, 3)
