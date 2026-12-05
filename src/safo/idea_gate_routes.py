@@ -87,6 +87,12 @@ class RouteClass:
 @dataclass(frozen=True)
 class RouteTable:
     classes: tuple[RouteClass, ...]
+    product_terms: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def product_terms_for(self, repo: str) -> frozenset[str]:
+        return frozenset(
+            _norm(term) for name, terms in self.product_terms if name.lower() == repo.lower() for term in terms
+        )
 
     def get(self, name: str) -> RouteClass | None:
         return next((c for c in self.classes if c.name == name), None)
@@ -172,13 +178,13 @@ def _bad(why: str) -> SafoError:
     return SafoError(f"the routes file: {why}")
 
 
-def _terms(value: object, key: str, name: str, *, path: bool) -> tuple[str, ...]:
+def _terms(value: object, key: str, name: str, *, path: bool, kind: str = "class") -> tuple[str, ...]:
     if not (isinstance(value, list) and len(value) <= MAX_TERMS):
-        raise _bad(f"class {name}: {key} must be a list of at most {MAX_TERMS} strings")
+        raise _bad(f"{kind} {name}: {key} must be a list of at most {MAX_TERMS} strings")
     seen: dict[str, None] = {}
     for item in value:
         if not isinstance(item, str):
-            raise _bad(f"class {name}: {key} must be a list of strings")
+            raise _bad(f"{kind} {name}: {key} must be a list of strings")
         term = " ".join(item.lower().split())
         if path:
             term = term.strip("/")
@@ -188,15 +194,15 @@ def _terms(value: object, key: str, name: str, *, path: bool) -> tuple[str, ...]
             ok = bool(KEYWORD.fullmatch(term)) and not term.endswith(" ")
             long = len(_words(_norm(term))) > MAX_WORDS
         if ok and long:
-            raise _bad(f"class {name}: {key} entries have at most {MAX_WORDS} words or path segments")
+            raise _bad(f"{kind} {name}: {key} entries have at most {MAX_WORDS} words or path segments")
         if not ok:
-            raise _bad(f"class {name}: {key} has an entry that is empty or uses characters that are not allowed")
+            raise _bad(f"{kind} {name}: {key} has an entry that is empty or uses characters that are not allowed")
         seen[term] = None
     return tuple(seen)
 
 
 def _merge(table: dict[str, object]) -> RouteTable:
-    unknown = set(table) - {"classes"}
+    unknown = set(table) - {"classes", "repos"}
     if unknown:
         raise _bad(f"unknown key {sorted(unknown)[0]!r}")
     given = table.get("classes", {})
@@ -229,7 +235,21 @@ def _merge(table: dict[str, object]) -> RouteTable:
             keywords if keywords is not None else (base.keywords if base else ()),
             paths if paths is not None else (base.paths if base else ()),
         )
-    return RouteTable(tuple(merged.values()))
+    repos = table.get("repos", {})
+    if not isinstance(repos, dict) or len(repos) > 32:
+        raise _bad("repos must be a table of at most 32 repos")
+    vocabulary = []
+    for name, spec in repos.items():
+        if not is_repo(name):
+            raise _bad(f"repo {name}: expected owner/name")
+        if not isinstance(spec, dict):
+            raise _bad(f"repo {name} must be a table")
+        extra = set(spec) - {"product_terms"}
+        if extra:
+            raise _bad(f"unknown key {sorted(extra)[0]!r} in repo {name}")
+        terms = _terms(spec.get("product_terms", []), "product_terms", name, path=False, kind="repo")
+        vocabulary.append((name, terms))
+    return RouteTable(tuple(merged.values()), tuple(vocabulary))
 
 
 def load_table(home: str) -> RouteTable:
