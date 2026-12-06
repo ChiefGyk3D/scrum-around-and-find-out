@@ -283,6 +283,7 @@ def test_pr_with_a_running_agent_is_not_ready(env: Env) -> None:
 def test_pr_number_match_is_not_a_substring(env: Env) -> None:
     env.prs["o/r"] = [pr(5, mergeable="CONFLICTING")]
     make_subagent(env.projects, "a", "see issue #57 and pull/500")
+    make_proc(env.proc, 100, 1, "codex exec a")
     _, out = env.run()
     assert out is not None and "o/r#5" in msg(out)
 
@@ -296,13 +297,13 @@ def test_exempt_pr_is_skipped(env: Env, tmp_path: Path) -> None:
     assert out is None
 
 
-def test_gh_failure_is_loud_but_other_sources_still_decide(env: Env) -> None:
+def test_gh_failure_warns_and_reports_ready_queue(env: Env) -> None:
     env.queue.write_text(TABLE)
     env.prs["o/r"] = subprocess.TimeoutExpired("gh", 10)
     _, out = env.run(SAFO_IDLE_MODE="block")
-    assert out is not None and out["decision"] == "block"
-    assert "DEGRADED" in msg(out) and "o/r" in msg(out)
-    assert env.rows()[-1]["degraded"]
+    assert out is not None and "decision" not in out
+    assert "DEGRADED" in msg(out) and "o/r" in msg(out) and "line 4" in msg(out)
+    assert env.rows()[-1]["decision"] == "degraded"
 
 
 def test_gh_failure_alone_allows_with_a_notice(env: Env) -> None:
@@ -410,6 +411,7 @@ def test_a_negated_ready_state_is_not_ready() -> None:
 def test_branch_match_respects_token_boundaries(env: Env) -> None:
     env.prs["o/r"] = [pr(8, mergeable="CONFLICTING", headRefName="feat/x-8")]
     make_subagent(env.projects, "a", "work on branch feat/x-80")
+    make_proc(env.proc, 100, 1, "codex exec a")
     _, out = env.run()
     assert out is not None and "o/r#8" in msg(out)
 

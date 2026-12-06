@@ -79,4 +79,4 @@ F9/F12 (#848): A timed-out persistence worker is cancelled before its final rena
 
 F10 (#848): Retain the validated owner-controlled, non-group- or world-writable directory descriptor for state and log operations; detect a substitution at validation and degrade.
 
-F11 (#848): Any incomplete board, worker, queue, repository or PR snapshot produces a degraded warning without applying block policy, even when another source found ready work. Unknown note kinds also fail open.
+F11 (#848): Any source read failure, timeout or truncation produces a degraded warning and never a block, even when another source found ready work. Unknown note kinds also fail open.

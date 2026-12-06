@@ -1086,6 +1086,8 @@ def decide_queue(
         scan = QueueScan(None, (), ("queue: the sources could not be read",))
     if result is None or incomplete_notes(scan.notes):  # incomplete snapshots cannot support a policy decision
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
+        if scan.refs:
+            text += f"; {len(scan.refs)} ready; {output.line(scan.refs[0])}"
         fields: dict[str, Any] = {
             "running": scan.workers,
             "ready": len(scan.refs),
