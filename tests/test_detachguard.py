@@ -123,15 +123,23 @@ def test_denial_survives_log_failure(
 
 
 def test_parse_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert invoke(monkeypatch, tmp_path, capsys, "pytest '&") == ""
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest '&"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse-conservative"
 
 
 def test_large_fails_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     start = time.monotonic()
-    assert invoke(monkeypatch, tmp_path, capsys, "pytest & " + "x" * 1_000_000) == ""
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest & " + "x" * 65520))["hookSpecificOutput"][
+            "permissionDecision"
+        ]
+        == "deny"
+    )
     assert time.monotonic() - start < 2
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse-conservative"
 
 
 def test_entrypoint() -> None:
@@ -145,8 +153,10 @@ def test_depth_cap_fails_open(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     command = "echo " + "$(echo " * (detachguard.MAX_DEPTH + 1) + "pytest &" + ")" * (detachguard.MAX_DEPTH + 1)
-    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, command))["hookSpecificOutput"]["permissionDecision"] == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse-conservative"
 
 
 def test_custom_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -203,9 +213,12 @@ def test_scanner_exception_after_background_warns(
         raise RuntimeError("private details")
 
     monkeypatch.setattr(detachguard, "substitution", fail)
-    assert invoke(monkeypatch, tmp_path, capsys, "pytest & $(x)") == ""
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest & $(x)"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
     rows = guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")
-    assert rows[0]["diagnostic"] == "unexpected"
+    assert rows[0]["diagnostic"] == "detached-parse-conservative"
     assert "private details" not in json.dumps(rows)
 
 
@@ -327,8 +340,10 @@ def test_utf8_byte_cap_fails_open(
 ) -> None:
     command = "pytest & " + "😀" * (detachguard.MAX_COMMAND // 4)
     assert len(command) < detachguard.MAX_COMMAND
-    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, command))["hookSpecificOutput"]["permissionDecision"] == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse-conservative"
 
 
 @pytest.mark.parametrize(
@@ -388,4 +403,32 @@ def test_work_budget_fails_open_promptly(
     start = time.monotonic()
     assert invoke(monkeypatch, tmp_path, capsys, command) == ""
     assert time.monotonic() - start < 2
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+
+
+@pytest.mark.parametrize("body", [")", '"', "`", "$("])
+def test_substitution_heredoc_detached(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], body: str
+) -> None:
+    command = f"echo $(cat <<EOF\n{body}\nEOF\n) ; pytest &"
+    assert detachguard.check(command)
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, command))["hookSpecificOutput"]["permissionDecision"] == "deny"
+    )
+
+
+@pytest.mark.parametrize("command", ["echo 'pytest", "echo '&"])
+def test_parse_failure_one_marker_allows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+
+
+def test_conservative_failure_denies_even_if_log_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(detachguard, "record", lambda *args: (_ for _ in ()).throw(OSError()))
+    result = json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest '&"))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "could not be parsed" in result["hookSpecificOutput"]["permissionDecisionReason"]

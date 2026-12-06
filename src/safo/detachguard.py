@@ -7,6 +7,7 @@ import contextlib
 import datetime as dt
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -79,8 +80,54 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
     begin = i
     quote = ""
     parens = 0
+    pending: list[tuple[str, bool]] = []
     while i < len(command):
         c = command[i]
+        if not quote and command.startswith("<<<", i):
+            i += 3
+            continue
+        if not quote and command.startswith("<<", i):
+            i += 2
+            strip = i < len(command) and command[i] == "-"
+            i += int(strip)
+            while i < len(command) and command[i] in " \t":
+                i += 1
+            delim: list[str] = []
+            q = ""
+            while i < len(command) and (q or command[i] not in " \t\r\n;|&<>()"):
+                x = command[i]
+                if x in "'\"":
+                    if not q:
+                        q = x
+                    elif q == x:
+                        q = ""
+                    else:
+                        delim.append(x)
+                elif x == "\\" and q != "'":
+                    i += 1
+                    if i >= len(command):
+                        raise ValueError("heredoc")
+                    delim.append(command[i])
+                else:
+                    delim.append(x)
+                i += 1
+            if q or not delim:
+                raise ValueError("heredoc")
+            pending.append(("".join(delim), strip))
+            continue
+        if not quote and c == "\n" and pending:
+            i += 1
+            for delimiter, strip in pending:
+                while True:
+                    end = command.find("\n", i)
+                    line = command[i:] if end < 0 else command[i:end]
+                    i = len(command) if end < 0 else end + 1
+                    if (line.lstrip("\t") if strip else line) == delimiter:
+                        break
+                    if end < 0:
+                        raise ValueError("heredoc")
+            pending.clear()
+            continue
         if c == "\\" and quote != "'":
             i += 2
             continue
@@ -352,6 +399,12 @@ def record(denied: bool, diagnostic: str = "detached-parse") -> None:
     hooks.append_log(folder / guardlog.LOG_NAME, row)
 
 
+def conservative(command: str, long_jobs: frozenset[str]) -> bool:
+    """Use raw text only when scanning cannot decide."""
+    detach = re.search(r"(?<!\w)(?:nohup|setsid|disown|coproc)(?!\w)|(?<![&><|])&(?![&>])", command)
+    return bool(detach and any(re.search(r"(?<!\w)" + re.escape(job) + r"(?!\w)", command) for job in long_jobs))
+
+
 def main() -> int:
     try:
         event = bounded.loads(sys.stdin.read(bounded.MAX_BYTES + 1))
@@ -369,16 +422,14 @@ def main() -> int:
             with contextlib.suppress(Exception):
                 record(False, "detached-config")
             long_jobs = LONG_JOBS
+        parse_failed = False
         try:
             denied = check(command, long_jobs)
-        except ScanBudgetError:
+        except Exception:
+            parse_failed = True
+            denied = conservative(command, long_jobs)
             with contextlib.suppress(Exception):
-                record(False, "input-oversize")
-            return 0
-        except DetachedScanError:
-            with contextlib.suppress(Exception):
-                record(False, "unexpected")
-            return 0
+                record(False, "detached-parse-conservative" if denied else "detached-parse")
         if denied:
             output.write(
                 sys.stdout,
@@ -387,13 +438,15 @@ def main() -> int:
                         "hookSpecificOutput": {
                             "hookEventName": "PreToolUse",
                             "permissionDecision": "deny",
-                            "permissionDecisionReason": MESSAGE,
+                            "permissionDecisionReason": MESSAGE
+                            + ("\nThe command could not be parsed." if parse_failed else ""),
                         }
                     }
                 ),
             )
-            with contextlib.suppress(Exception):
-                record(True)
+            if not parse_failed:
+                with contextlib.suppress(Exception):
+                    record(True)
     except Exception:
         with contextlib.suppress(Exception):
             record(False)
