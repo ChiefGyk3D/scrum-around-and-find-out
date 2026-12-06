@@ -32,7 +32,7 @@ log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
 
 State lives in `idle-policy.json` beside the idle log (`SAFO_IDLE_LOG`). A missing state directory is created owner-only;
 an existing one is never chmodded, and one that is a symlink or belongs to another user is not used (the hook then only
-warns). Updates run under a lock file (`idle-policy.lock`, tried for 2 seconds) and replace the state file atomically,
+warns). Updates run under a lock file (`idle-policy.lock`, tried for at most 0.5 seconds, shortened by the time remaining before the output reserve) and replace the state file atomically,
 so two Stop events cannot lose each other's block count; an event that cannot take the lock only warns. The owner-message
 check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
 when the newest row is malformed, repeats a key or is not an object, or when no owner or assistant row is in the window.

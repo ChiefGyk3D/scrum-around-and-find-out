@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 
-from safo import boardmap, idlecheck, ready
+from safo import boardmap, cards, idlecheck, ready
 from safo.errors import ConfigError
 
 HOSTILE = "hostile-secret\x1b[31m"
@@ -127,16 +127,17 @@ def test_workers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def test_budget_note(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     now = [0.0]
+    instance = adapter(["good", "good"], clock=lambda: now[0])
     setup_board(monkeypatch, ["good", "good"], clock=lambda: now[0])
-    instance = ready.ProjectBoardAdapter()
-    fields = instance.board.fields.copy()
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *a: instance)
+    board_fields = instance.board.fields.copy()
     instance.board.fields.clear()
 
     def discover(*args: Any) -> None:
-        instance.board.fields.update(fields)
+        instance.board.fields.update(board_fields)
         now[0] = 6.0
 
-    monkeypatch.setattr(ready.cards, "learn_fields", discover)
+    monkeypatch.setattr(cards, "learn_fields", discover)
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log")}
     answer, _, fields = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
     assert "ready: the card read stopped at its time budget" in str(answer)
@@ -190,7 +191,8 @@ def test_registry_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tm
     assert idlecheck.main_with(io.StringIO("{}"), out, env) == 0
     note = "workers: the worker count could not be read in time"
     assert note in out.getvalue()
-    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+    assert not (tmp_path / "log").exists()
+    assert "DEGRADED: log unavailable" in out.getvalue()
 
 
 def test_config_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -207,7 +209,8 @@ def test_config_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tmp_
     idlecheck.main_with(io.StringIO("{}"), out, env)
     note = "config: the configuration could not be read in time"
     assert note in out.getvalue()
-    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+    assert not (tmp_path / "log").exists()
+    assert "DEGRADED: log unavailable" in out.getvalue()
 
 
 def test_queue_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -224,7 +227,8 @@ def test_queue_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tmp_p
     idlecheck.main_with(io.StringIO("{}"), out, env)
     note = "workers: the worker count could not be read in time"
     assert note in out.getvalue()
-    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+    assert not (tmp_path / "log").exists()
+    assert "DEGRADED: log unavailable" in out.getvalue()
 
 
 def test_policy_deadline_reserves_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

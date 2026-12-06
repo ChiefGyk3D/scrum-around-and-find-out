@@ -95,11 +95,32 @@ def private_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
+def safe_open(path: Path, flags: int, mode: int = 0o600) -> int:
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
+        raise OSError("unsafe file")
+    return fd
+
+
+def read_state(path: Path) -> bytes:
+    fd = safe_open(path, os.O_RDONLY)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(INPUT_CAP + 1)
+        if len(data) > INPUT_CAP:
+            raise OSError("state too large")
+        return data
+    finally:
+        os.close(fd)
+
+
 def locked(directory: Path, wait: float = LOCK_WAIT) -> int | None:
     """An exclusive lock on `idle-policy.lock` in `directory`, tried for LOCK_WAIT seconds; the open descriptor (closing
     it releases the lock), or None when it could not be taken. Never waits without a bound."""
     try:
-        fd = os.open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = safe_open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT)
     except OSError:
         return None
     until = time.monotonic() + max(0.0, wait)
@@ -117,7 +138,8 @@ def locked(directory: Path, wait: float = LOCK_WAIT) -> int | None:
 def write_private(path: Path, data: Any) -> None:
     """Replace `path` atomically with a 0o600 file, so a reader never sees half a document."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = safe_open(tmp, os.O_WRONLY | os.O_CREAT)
+    os.ftruncate(fd, 0)
     try:
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh)
@@ -165,9 +187,13 @@ def apply_policy(
     try:
         path = directory / "idle-policy.json"
         state: dict[str, Any] = {}
-        with contextlib.suppress(OSError, ValueError, TypeError):
-            loaded = loads(path.read_bytes())
+        try:
+            loaded = loads(read_state(path))
             state = loaded if isinstance(loaded, dict) else {}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
         blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
         same = state.get("last_hash") == result.state_hash
         gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
@@ -183,17 +209,19 @@ def apply_policy(
         try:
             write_private(path, saved)
         except OSError:
-            blocked = False  # a block that cannot be remembered would repeat, so it is only a warning
+            return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
     finally:
         os.close(guard)
     return ({"decision": "block", "reason": line} if blocked else {"systemMessage": line}), blocked
 
 
-def degraded_notice(env: Mapping[str, str], now: float, text: str) -> dict[str, str]:
+def degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
+    if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+        return {"systemMessage": text}
     path = log_path(env).parent / "idle-degraded.json"
     last = 0.0
     with contextlib.suppress(OSError, ValueError, TypeError):
-        data = loads(path.read_bytes())
+        data = loads(read_state(path))
         last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
     if last > 0 and now - last < 3600:
         return {}
@@ -657,13 +685,17 @@ def log_path(env: Mapping[str, str]) -> Path:
     return Path(env.get("SAFO_IDLE_LOG") or Path(env.get("HOME", "")) / DEFAULT_LOG)
 
 
-def log_row(env: Mapping[str, str], row: dict[str, Any]) -> bool:
+def log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
+    if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+        return False
     path = log_path(env)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > LOG_CAP:
+        fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        if os.fstat(fd).st_size > LOG_CAP:
+            os.close(fd)
             path.replace(path.with_suffix(".log.1"))
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         with os.fdopen(fd, "a") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
     except OSError:
@@ -708,14 +740,14 @@ def decide(
     except TimeoutError:
         note = "config: the configuration could not be read in time"
         return (
-            degraded_notice(env, now, f"idle-check DEGRADED: {note}"),
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline),
             "degraded",
             {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
         )
     except Exception:
         note = "config: idle-check.json unreadable"
         return (
-            degraded_notice(env, now, f"idle-check DEGRADED: {note}"),
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline),
             "degraded",
             {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
         )
@@ -782,7 +814,7 @@ def decide(
         }
         if workers is None or result.unreadable or result.truncated:
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
-            return degraded_notice(env, now, text), "degraded", fields
+            return degraded_notice(env, now, text, deadline), "degraded", fields
         result = replace(result, workers=workers)
         answer, blocked = apply_policy(
             result, cfg, log_path(env).parent, now, owner_message_answered(payload), deadline
@@ -793,7 +825,7 @@ def decide(
             return answer, "block" if blocked else "warn", fields
         if notes:
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
-            return degraded_notice(env, now, text), "degraded", fields
+            return degraded_notice(env, now, text, deadline), "degraded", fields
         return {}, "allow", fields
     return decide_queue(payload, env, runner, now, cfg, deadline)
 
@@ -831,7 +863,7 @@ def decide_queue(
         }
         fields["degraded"] = [n.split(":")[0] for n in scan.notes]
         fields["degraded_notes"] = list(scan.notes)
-        notice = degraded_notice(env, now, text)
+        notice = degraded_notice(env, now, text, deadline)
         return notice, "degraded", fields
     answer, blocked = apply_policy(
         result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, owner_message_answered(payload), deadline
@@ -846,7 +878,7 @@ def decide_queue(
         return answer, "block" if blocked else "warn", fields
     if scan.notes:
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
-        return degraded_notice(env, now, text), "degraded", fields
+        return degraded_notice(env, now, text, deadline), "degraded", fields
     return {}, "allow", fields
 
 
@@ -962,17 +994,23 @@ def main_with(
         row["session"] = str(payload.get("session_id", ""))[:64]
         if payload.get("stop_hook_active") is True:
             row["decision"] = "active"
-            log_row(env, row)
+            if not log_row(env, row, deadline):
+                stdout.write(json.dumps({"systemMessage": "idle-check DEGRADED: log unavailable"}) + "\n")
+                stdout.flush()
             return 0
         out, decision, fields = decide(payload, env, runner, now, deadline)
         row.update(fields)
     except Exception as err:  # fail open, loudly: a fixed notice with the exception class only
-        out = degraded_notice(env, now, f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked")
+        out = degraded_notice(
+            env, now, f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked", deadline
+        )
         decision = "degraded"
         row["degraded"] = ["input" if isinstance(err, (ValueError, Degraded)) else "unexpected"]
     row["decision"] = decision
-    if not log_row(env, row) and out.get("systemMessage"):
-        out["systemMessage"] += " (idle-check log not writable)"
+    if not log_row(env, row, deadline):
+        if "decision" in out:
+            out = {"systemMessage": out.get("reason", "idle-check")}
+        out["systemMessage"] = out.get("systemMessage", "idle-check") + " | DEGRADED: log unavailable"
     if out:
         stdout.write(json.dumps(out) + "\n")
         stdout.flush()
