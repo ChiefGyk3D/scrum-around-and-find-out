@@ -1450,6 +1450,7 @@ def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(shutil, "which", lambda name, path: "/usr/bin/systemd-run")
     assert go(world, "copy") == 0
     original = launches[-1]
+    assert all("cpu_slice" not in row for row in world.ledger_all()[-2:])
     world.configure(runner={"cpu_slice": "example.slice"})
     assert go(world, "copy") == 0
     scoped = launches[-1]

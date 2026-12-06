@@ -1024,11 +1024,10 @@ def ledger_row(
     before codex starts; no row, no run) and `finished`. A `started` row with no `finished` row is a run that did not
     end cleanly or could not be recorded."""
     spec = SPECS[cls]
-    return {
+    row: dict[str, object] = {
         "run": run,
         "status": status,
         "confined": confined,
-        "cpu_slice": cpu_slice,
         "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "class": cls,
         "model": spec.model,
@@ -1040,6 +1039,9 @@ def ledger_row(
         "prompt_bytes": len(prompt.data),
         "prompt_sha256": prompt.sha256,
     }
+    if cpu_slice is not None:
+        row["cpu_slice"] = cpu_slice
+    return row
 
 
 def append_row(fd: int, row: Mapping[str, object]) -> None:
