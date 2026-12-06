@@ -69,7 +69,7 @@ independent trusted monotonic store; do not claim this design prevents it.
 
 ## Guard and configuration
 
-`hooks.approval_method` is exactly `token` (the default) or `key`. Token mode keeps the existing token behavior and does not create challenges. Key mode requires a signed challenge and the token grants no exception, including for unknown models. A valid key approval is consumed only at the final allow; the decision log records the method and signer label. Verification failures refuse gated work. Set `hooks.approval_key_file` to an absolute signing key path or pass `--key PATH` to the approval command; the guard does not read the key file.
+`hooks.approval_method` may explicitly select `token` or `key`. When omitted, an enrolled, unrevoked hardware key selects `key`; otherwise it selects `token`. An unreadable configured roster fails closed. Token mode keeps the existing token behavior and does not create challenges. Key mode requires a signed challenge and the token grants no exception, including for unknown models. A valid key approval is consumed only at the final allow; the decision log records the method and signer label. Verification failures refuse gated work. Set `hooks.approval_key_file` to an absolute signing key path or pass `--key PATH` to the approval command; the guard does not read the key file.
 
 ## Refusals
 

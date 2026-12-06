@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Model approval (#913): choose key approval by default when an unrevoked hardware key is enrolled.
+
 - Fix (#913): keep the guard's command list in sync and restore the approval policy roadmap.
 
 - Docs (#913): recommend key-only approval after enrollment and testing, and state the remaining trust and replay risks.

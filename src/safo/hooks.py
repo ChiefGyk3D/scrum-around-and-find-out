@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import keyapproval, pace, paceroute, tracking
+from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier
@@ -552,6 +552,29 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     return any(a.approval_required for a in known_agents(doc, model))
 
 
+MODEL_SIGNERS = Path("/etc/safo/model-allowed-signers")
+MODEL_REVOKED = Path("/etc/safo/model-revoked-signers")
+
+
+def enrolled_key_count() -> int | None:
+    """Count enrolled hardware keys, or return None when configured trust cannot be read."""
+    if not os.path.lexists(MODEL_SIGNERS):
+        return 0
+    try:
+        roster = geminisign.load_roster(
+            geminisign.Trust(MODEL_SIGNERS, MODEL_REVOKED),
+            enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        )
+        return sum(key.hardware and not roster.is_revoked(key) for key in roster.keys)
+    except (OSError, ValueError, gemini.RefusedError):
+        return None
+
+
+def effective_method(hooks: Hooks, roster_state: int | None) -> str:
+    """Resolve an explicit method or select the enrollment-sensitive default."""
+    return hooks.approval_method or ("key" if roster_state is None or roster_state > 0 else "token")
+
+
 def _consume_key_approval(model: str, brief_digest: str) -> str | None:
     """Verify and consume an available approval, failing closed on errors."""
     try:
@@ -594,6 +617,7 @@ def check_dispatch(
     unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
+    method = effective_method(hooks, enrolled_key_count())
     lowered = prompt.lower()
     local_step = any(marker in lowered for marker in hooks.local_step_markers)
     # The marker's own words may be separated by any whitespace; a reason (a non-blank character) must follow it.
@@ -601,7 +625,7 @@ def check_dispatch(
     rules: list[str] = []
     reasons: list[str] = []
     # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = hooks.approval_method == "token" and hooks.approval_token.lower() in lowered
+    token = method == "token" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
         reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
@@ -678,23 +702,21 @@ def check_dispatch(
         reasons.append(f"{rule}: {why}")
     if any(a.approval_required for a in agents):
         brief_digest = keyapproval.digest(raw.lower(), prompt)
-        signer = (
-            _consume_key_approval(raw.lower(), brief_digest) if not rules and hooks.approval_method == "key" else None
-        )
+        signer = _consume_key_approval(raw.lower(), brief_digest) if not rules and method == "key" else None
         if signer:
             approval_method = "key"
             approval_signer = signer if isinstance(signer, str) else None
-        elif not rules and hooks.approval_method == "token" and token:
+        elif not rules and method == "token" and token:
             approval_method = "token"
-        elif not token or hooks.approval_method == "key":
+        elif not token or method == "key":
             rules.insert(0, APPROVAL)
             message = (
                 f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
                 f"(hooks.approval_token) to the brief only once he has said yes; {APPROVAL_NOTE}"
             )
-            if hooks.approval_method == "key":
+            if method == "key":
                 message = f"model {model} needs the maintainer's recorded OK."
-            if hooks.approval_method == "key" and len(rules) == 1:
+            if method == "key" and len(rules) == 1:
                 try:
                     base = os.environ.get("XDG_STATE_HOME", "")
                     if not base or not Path(base).is_absolute():

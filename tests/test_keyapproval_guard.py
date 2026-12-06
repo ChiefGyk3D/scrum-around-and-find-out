@@ -101,7 +101,7 @@ def test_scalar_approval_method_default() -> None:
     from safo.agentsfile import _hooks
     from safo.schema import Reader
 
-    assert _hooks(Reader("test"), {}).approval_method == "token"
+    assert _hooks(Reader("test"), {}).approval_method is None
 
 
 def test_key_mode_token_cannot_allow_unknown_model() -> None:
@@ -109,3 +109,14 @@ def test_key_mode_token_cannot_allow_unknown_model() -> None:
     doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     verdict = hooks.check_dispatch(doc, {"model": "invented", "prompt": "OPUS-APPROVED"}, False)
     assert hooks.UNKNOWN_MODEL in verdict.rules
+
+
+def test_effective_method_enrollment_and_explicit_override() -> None:
+    from safo.agentsfile import _hooks
+    from safo.schema import Reader
+
+    default = _hooks(Reader("test"), {})
+    explicit = _hooks(Reader("test"), {"approval_method": "token"})
+    assert hooks.effective_method(default, 1) == "key"
+    assert hooks.effective_method(default, 0) == "token"
+    assert hooks.effective_method(explicit, 1) == "token"

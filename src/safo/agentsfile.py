@@ -228,7 +228,7 @@ class Hooks:
 
     # a brief for an approval_required model must contain this marker, which is typed by hand and is not a credential
     approval_token: str = "OPUS-APPROVED"  # noqa: S105
-    approval_method: str = "token"
+    approval_method: str | None = None
     approval_key_file: str = ""
     max_state_age_seconds: int = 300  # how long a probe is trusted; past it the guard re-probes lazily, bounded
     local_step_markers: tuple[str, ...] = ("safo local run", "llm-local")  # any one names the brief's local step
@@ -437,8 +437,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
     token = r.string(m.get("approval_token", default.approval_token), "hooks.approval_token")
     if len(token) < 8 or token != token.strip() or any(c.isspace() for c in token):
         raise r.fail("hooks.approval_token", "expected at least 8 characters with no whitespace")
-    method = r.string(m.get("approval_method", default.approval_method), "hooks.approval_method")
-    if method not in ("key", "token"):
+    method = r.string(m["approval_method"], "hooks.approval_method") if "approval_method" in m else None
+    if method not in (None, "key", "token"):
         raise r.fail("hooks.approval_method", "expected key or token")
     key_file = m.get("approval_key_file", default.approval_key_file)
     if type(key_file) is not str or (key_file and (not key_file.startswith("/") or "\x00" in key_file)):
