@@ -397,7 +397,7 @@ def file_issue(args: argparse.Namespace, deps: Deps, out: TextIO, err: TextIO, n
             except SafoError:
                 output.write(err, f"safo-file: the issue was created ({url}) but its visibility could not be checked")
                 return EXIT_ERROR
-            if exposed and (first_public or public_outcome == "refused"):
+            if exposed and public_outcome == "refused":
                 output.write(err, f"safo-file: EXPOSED: {args.repo} became public while this issue was filed: {url}")
                 with contextlib.suppress(SafoError):  # the error line is out; the record is best effort
                     exposure = routed_record(
