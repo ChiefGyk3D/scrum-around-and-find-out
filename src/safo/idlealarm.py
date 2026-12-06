@@ -20,7 +20,7 @@ from typing import Any
 
 from safo import boardmap
 from safo.context import LocalContext
-from safo.credentials import find_gh
+from safo.credentials import find_executable, find_gh
 from safo.modes import LocalMode, register_local
 from safo.ready import LocalFileAdapter, ProjectBoardAdapter, Result, collect
 
@@ -137,13 +137,17 @@ def newest(path: Path) -> int:
 
 
 def notify(text: str, env: Mapping[str, str]) -> None:
-    import shutil
-
-    program = shutil.which("notify-send", path=env.get("PATH", ""))
+    child_env = {
+        key: env[key]
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+        if key in env
+    }
+    child_env["PATH"] = "/usr/bin:/bin"
+    program = find_executable("notify-send", {**env, "PATH": child_env["PATH"]}, home_ok=True)
     if program:
-        subprocess.run(  # noqa: S603 - executable resolved from the configured PATH; arguments are fixed or counts
-            [program, "SAFO idle alarm", text],
-            env=dict(env),
+        subprocess.run(  # noqa: S603 - executable resolved from fixed system paths
+            [program, "--", "SAFO idle alarm", text],
+            env=child_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,

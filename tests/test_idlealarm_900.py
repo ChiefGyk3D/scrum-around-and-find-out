@@ -198,3 +198,50 @@ def test_board_failure_exit_zero_silent(tmp_path, monkeypatch):
     out = io.StringIO()
     assert _run(["idlealarm", "check"], env={"HOME": str(tmp_path)}, out=out) == 0
     assert out.getvalue() == ""
+
+
+def test_untrusted_path_notifier_never_runs(tmp_path, monkeypatch):
+    marker = tmp_path / "marker"
+    fake = tmp_path / "notify-send"
+    fake.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    fake.chmod(0o755)
+    calls = []
+    real_find = idlealarm.find_executable
+
+    def find(name, env, **kwargs):
+        found = real_find(name, env, **kwargs)
+        calls.append(found)
+        return found
+
+    monkeypatch.setattr(idlealarm, "find_executable", find)
+    idlealarm.notify("alarm", {"PATH": f"{tmp_path}:/usr/bin:/bin"})
+    assert calls and calls[0] != str(fake)
+    assert not marker.exists()
+
+
+def test_notification_arguments_and_environment(monkeypatch):
+    calls = []
+    monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: "/usr/bin/notify-send")
+    monkeypatch.setattr(idlealarm.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    idlealarm.notify("--leading text", {"SECRET_VALUE": "secret", "DISPLAY": ":1", "PATH": "/hostile"})
+    args, kwargs = calls[0]
+    assert args[0] == ["/usr/bin/notify-send", "--", "SAFO idle alarm", "--leading text"]
+    assert kwargs["env"] == {"DISPLAY": ":1", "PATH": "/usr/bin:/bin"}
+
+
+def test_missing_notifier_is_silent_and_logs(tmp_path, monkeypatch, capsys):
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: None)
+    calls = []
+    monkeypatch.setattr(idlealarm.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    assert idlealarm.check(env, 2000) == "alarm"
+    assert calls == []
+    assert "1 ready cards" in (state / "idlealarm.log").read_text()
+    assert capsys.readouterr() == ("", "")
