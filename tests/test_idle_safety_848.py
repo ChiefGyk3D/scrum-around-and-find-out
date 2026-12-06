@@ -95,3 +95,118 @@ def test_regular_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert idlecheck.main_with(io.StringIO("{}"), out, env, cast(idlecheck.Runner, None)) == 0
     assert json.loads(out.getvalue())["decision"] == "block"
     assert (tmp_path / "idle-policy.json").is_file() and (tmp_path / "log").is_file()
+
+
+def test_swapped_state_entry_is_not_published(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "state"
+    path.write_text("original")
+
+    def swap(directory_fd: int, name: str) -> None:
+        os.unlink(name, dir_fd=directory_fd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+        os.write(fd, b"swapped")
+        os.close(fd)
+
+    monkeypatch.setattr(idlecheck, "before_publish", swap)
+    with pytest.raises(OSError):
+        idlecheck.write_private(path, {"safe": True})
+    assert path.read_text() == "original"
+
+
+def test_swapped_log_entry_is_not_rotated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "idle.log"
+    path.write_text("original")
+    monkeypatch.setattr(idlecheck, "LOG_CAP", 1)
+
+    def swap(directory_fd: int, name: str) -> None:
+        os.unlink(name, dir_fd=directory_fd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+        os.write(fd, b"swapped")
+        os.close(fd)
+
+    monkeypatch.setattr(idlecheck, "before_publish", swap)
+    assert not idlecheck.log_row({"SAFO_IDLE_LOG": str(path)}, {})
+    assert not path.with_suffix(".log.1").exists()
+
+
+def test_oversized_lock_and_existing_temp(tmp_path: Path) -> None:
+    (tmp_path / "idle-policy.lock").write_bytes(b"x" * 65537)
+    assert idlecheck.locked(tmp_path) is None
+    temp = tmp_path / f"state.{os.getpid()}.tmp"
+    temp.write_bytes(b"x" * (idlecheck.INPUT_CAP + 1))
+    with pytest.raises(OSError):
+        idlecheck.write_private(tmp_path / "state", {})
+    assert temp.stat().st_size == idlecheck.INPUT_CAP + 1
+
+
+def test_blocked_pr_runner_uses_daemon_workers() -> None:
+    event = threading.Event()
+    entered = threading.Event()
+
+    def runner(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        event.wait()
+
+    try:
+        started = time.monotonic()
+        _, notes = idlecheck.fetch_prs(["a/b"], runner, ".", started + 0.2)
+        assert entered.is_set() and notes
+        assert time.monotonic() - started < 1
+    finally:
+        event.set()
+
+
+def test_full_pipe_output_is_bounded() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(write_fd, False)
+        with pytest.raises(BlockingIOError):
+            while True:
+                os.write(write_fd, b"x" * 4096)
+        with os.fdopen(write_fd, "w") as stream:
+            started = time.monotonic()
+            idlecheck.bounded_output(stream, "notice\n", started + 0.2)
+            assert time.monotonic() - started < 1
+        write_fd = -1
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+
+def test_hook_process_exits_with_blocked_runner(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    script = """import io, threading, time
+from safo import idlecheck
+idlecheck.fetch_prs(['a/b'], lambda *a, **k: threading.Event().wait(), '.', time.monotonic() + 0.2)
+"""
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=3, check=False)
+    assert result.returncode == 0
+    assert time.monotonic() - started < 2
+
+
+def test_hook_process_exits_with_full_output_pipe(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(write_fd, False)
+        with pytest.raises(BlockingIOError):
+            while True:
+                os.write(write_fd, b"x" * 4096)
+        script = """import io, sys, time
+from safo import idlecheck
+idlecheck.main_with(io.StringIO('{\"stop_hook_active\":true}'), sys.stdout, {'SAFO_IDLE_LOG':'/nonexistent/dir/log'}, deadline=time.monotonic()+0.2)
+"""
+        started = time.monotonic()
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=write_fd, stderr=subprocess.PIPE)
+        _, stderr = child.communicate(timeout=3)
+        assert child.returncode == 0, stderr
+        assert time.monotonic() - started < 2
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)

@@ -66,3 +66,5 @@ An unreadable card or a truncated card read makes the readiness result incomplet
 
 Worker detection matches flattened command lines, which can misidentify arguments.
 A body line such as `Blocked by:` excludes a card from ready work.
+
+PR scans use daemon workers and share the remaining read deadline; real `gh` children run in their own process groups and are killed on timeout. The hook writes output through a nonblocking descriptor with the remaining deadline and exits without waiting for abandoned workers. State and log rotation check the open file against the directory entry immediately before a descriptor-relative rename. The lock file is capped at 64 KiB; a state temporary file is exclusively created and capped at 1 MiB. A failed check degrades to a warning.

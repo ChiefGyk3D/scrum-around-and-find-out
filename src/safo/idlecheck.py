@@ -18,6 +18,7 @@ import json
 import os
 import re
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -25,7 +26,6 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -95,10 +95,16 @@ def private_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
-def safe_open(path: Path, flags: int, mode: int = 0o600) -> int:
-    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+def safe_open(
+    path: Path | str, flags: int, mode: int = 0o600, *, max_size: int | None = None, dir_fd: int | None = None
+) -> int:
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or (max_size is not None and info.st_size > max_size)
+    ):
         os.close(fd)
         raise OSError("unsafe file")
     return fd
@@ -120,7 +126,7 @@ def locked(directory: Path, wait: float = LOCK_WAIT) -> int | None:
     """An exclusive lock on `idle-policy.lock` in `directory`, tried for LOCK_WAIT seconds; the open descriptor (closing
     it releases the lock), or None when it could not be taken. Never waits without a bound."""
     try:
-        fd = safe_open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT)
+        fd = safe_open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT, max_size=65536)
     except OSError:
         return None
     until = time.monotonic() + max(0.0, wait)
@@ -135,19 +141,40 @@ def locked(directory: Path, wait: float = LOCK_WAIT) -> int | None:
             time.sleep(min(0.01, max(0.0, until - time.monotonic())))
 
 
+def before_publish(directory_fd: int, name: str) -> None:
+    """Test seam immediately before checking the entry to publish."""
+
+
+def publish_checked(directory_fd: int, source: str, target: str, fd: int) -> None:
+    before_publish(directory_fd, source)
+    entry = os.stat(source, dir_fd=directory_fd, follow_symlinks=False)
+    opened = os.fstat(fd)
+    if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+        raise OSError("file changed before publication")
+    os.replace(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+
+
 def write_private(path: Path, data: Any) -> None:
-    """Replace `path` atomically with a 0o600 file, so a reader never sees half a document."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fd = safe_open(tmp, os.O_WRONLY | os.O_CREAT)
-    os.ftruncate(fd, 0)
+    """Publish a checked, newly created private state entry."""
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    name = f"{path.name}.{os.getpid()}.tmp"
+    fd = -1
+    created = False
     try:
-        with os.fdopen(fd, "w") as fh:
+        fd = safe_open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, max_size=INPUT_CAP, dir_fd=directory_fd)
+        created = True
+        os.ftruncate(fd, 0)
+        with os.fdopen(os.dup(fd), "w") as fh:
             json.dump(data, fh)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        publish_checked(directory_fd, name, path.name, fd)
+        created = False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=directory_fd)
+        os.close(directory_fd)
 
 
 def apply_policy(
@@ -570,16 +597,28 @@ def pr_reasons(pr: dict[str, Any], unreviewed: bool = False) -> list[str]:
     return reasons
 
 
-def fetch_one(repo: str, runner: Runner, cwd: str, began: float) -> list[dict[str, Any]] | None:
-    """The open PRs of one repo, or None when gh failed, timed out, or the total time was spent."""
-    left = GH_TOTAL - (time.monotonic() - began)
+def fetch_one(repo: str, runner: Runner, cwd: str, deadline: float) -> list[dict[str, Any]] | None:
+    left = min(GH_TIMEOUT, deadline - time.monotonic())
     if left <= 0:
         return None
     argv = ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json", PR_FIELDS]
     try:
-        done = runner(argv, capture_output=True, text=True, timeout=min(GH_TIMEOUT, left), cwd=cwd, check=False)
-        data = loads(done.stdout, CACHE_CAP) if done.returncode == 0 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
+        if runner is subprocess.run:
+            child = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd, start_new_session=True
+            )
+            try:
+                stdout, _ = child.communicate(timeout=left)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.communicate()
+                return None
+            data = loads(stdout, CACHE_CAP) if child.returncode == 0 else None
+        else:
+            done = runner(argv, capture_output=True, text=True, timeout=left, cwd=cwd, check=False)
+            data = loads(done.stdout, CACHE_CAP) if done.returncode == 0 else None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return None
     return (
         [p for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
@@ -588,11 +627,28 @@ def fetch_one(repo: str, runner: Runner, cwd: str, began: float) -> list[dict[st
     )
 
 
-def fetch_prs(repos: list[str], runner: Runner, cwd: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Open PRs of every repo, a few gh calls at a time, bounded by GH_TOTAL. One note names the repos that failed."""
-    began = time.monotonic()
-    with ThreadPoolExecutor(max_workers=GH_WORKERS) as pool:
-        results = list(pool.map(lambda r: fetch_one(r, runner, cwd, began), repos))
+def fetch_prs(
+    repos: list[str], runner: Runner, cwd: str, deadline: float | None = None
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Fetch using daemon workers, all sharing the same deadline."""
+    until = min(time.monotonic() + GH_TOTAL, deadline if deadline is not None else float("inf"))
+    results: list[list[dict[str, Any]] | None] = [None] * len(repos)
+    next_index = iter(range(len(repos)))
+    lock = threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                index = next(next_index, None)
+            if index is None or time.monotonic() >= until:
+                return
+            results[index] = fetch_one(repos[index], runner, cwd, until)
+
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(min(GH_WORKERS, len(repos)))]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(max(0.0, until - time.monotonic()))
     prs = [(repo, p) for repo, got in zip(repos, results, strict=True) for p in got or []]
     failed = [repo for repo, got in zip(repos, results, strict=True) if got is None]
     if not failed:
@@ -697,8 +753,12 @@ def log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None 
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         if os.fstat(fd).st_size > LOG_CAP:
-            os.close(fd)
-            path.replace(path.with_suffix(".log.1"))
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd)
+            finally:
+                os.close(directory_fd)
+                os.close(fd)
             fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         with os.fdopen(fd, "a") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
@@ -947,7 +1007,8 @@ def scan_queue_sources(
         prs = read_before_deadline(lambda: cached_prs(env, repos, ttl, now), read_deadline) if ttl else None
         if prs is None:
             prs, pr_notes = read_before_deadline(
-                lambda: fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/")), read_deadline
+                lambda: fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/"), read_deadline),
+                read_deadline,
             )
             notes += pr_notes
             if ttl and not pr_notes:
@@ -969,6 +1030,28 @@ def scan_queue_sources(
     ready.extend(found)
     unknown = any(n.startswith(("agents:", "processes:", "workers:")) for n in notes)
     return QueueScan(None if unknown else len(busy), tuple(ready), tuple(notes), skipped)
+
+
+def bounded_output(stream: TextIO, text: str, deadline: float) -> None:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        stream.write(text)
+        stream.flush()
+        return
+    try:
+        os.set_blocking(fd, False)
+        data = text.encode("utf-8")
+        while data:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [fd], [], left)[1]:
+                return
+            try:
+                data = data[os.write(fd, data) :]
+            except BlockingIOError:
+                continue
+    except (OSError, ValueError):
+        return
 
 
 def main_with(
@@ -999,8 +1082,9 @@ def main_with(
         if payload.get("stop_hook_active") is True:
             row["decision"] = "active"
             if not log_row(env, row, deadline):
-                stdout.write(json.dumps({"systemMessage": "idle-check DEGRADED: log unavailable"}) + "\n")
-                stdout.flush()
+                bounded_output(
+                    stdout, json.dumps({"systemMessage": "idle-check DEGRADED: log unavailable"}) + "\n", deadline
+                )
             return 0
         out, decision, fields = decide(payload, env, runner, now, deadline)
         row.update(fields)
@@ -1016,8 +1100,7 @@ def main_with(
             out = {"systemMessage": out.get("reason", "idle-check")}
         out["systemMessage"] = out.get("systemMessage", "idle-check") + " | DEGRADED: log unavailable"
     if out:
-        stdout.write(json.dumps(out) + "\n")
-        stdout.flush()
+        bounded_output(stdout, json.dumps(out) + "\n", deadline)
     return 0
 
 
@@ -1069,7 +1152,8 @@ def run() -> None:
         sys.exit(stats(os.environ, sys.stdout))
     deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
     event = read_event(sys.stdin, min(INPUT_WAIT, max(0.0, deadline - time.monotonic())))
-    sys.exit(main_with(event, sys.stdout, os.environ, deadline=deadline))
+    code = main_with(event, sys.stdout, os.environ, deadline=deadline)
+    os._exit(code)
 
 
 if __name__ == "__main__":
