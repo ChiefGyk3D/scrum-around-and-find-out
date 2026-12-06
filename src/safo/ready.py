@@ -93,9 +93,11 @@ class ProjectBoardAdapter:
         self,
         board: boardmap.BoardMap,
         transport: boardmap.Transport,
-        budget_seconds: float = 20.0,
+        budget_seconds: float = 6.0,
         clock: Callable[[], float] = time.monotonic,
     ):
+        if not 0 < budget_seconds <= 8.0:
+            raise ConfigError("ready read budget must be positive and at most 8 seconds")
         self.budget_seconds = budget_seconds
         self.clock = clock
         self.board = board
@@ -112,7 +114,7 @@ class ProjectBoardAdapter:
         truncated = False
         start = self.clock()
         for ident, item_id in sorted(self.board.items.items()):
-            if self.clock() - start > self.budget_seconds:
+            if self.clock() - start >= self.budget_seconds:
                 truncated = True
                 break
             try:

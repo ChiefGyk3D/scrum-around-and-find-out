@@ -57,7 +57,7 @@ def test_random_oracle():
 
 
 def test_budget():
-    ticks = iter([0, 0, 21])
+    ticks = iter([0, 0, 6])
     result = ready.collect(adapter(["good", "good"], lambda: next(ticks)), {"Next"})
     assert len(result.items) == 1 and result.truncated
 
@@ -103,7 +103,7 @@ def test_workers(monkeypatch, tmp_path):
 
 
 def test_budget_note(monkeypatch, tmp_path):
-    ticks = iter([0, 0, 21])
+    ticks = iter([0, 0, 6])
     setup_board(monkeypatch, ["good", "good"], clock=lambda: next(ticks))
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log")}
     answer, _, fields = idlecheck.decide({}, env, None, 10000)
@@ -134,3 +134,27 @@ def test_map_insertion_order_does_not_change_items():
     second = adapter(["good", "bad", "good"])
     second.board.items = dict(reversed(list(second.board.items.items())))
     assert ready.collect(first, {"Next"}).items == ready.collect(second, {"Next"}).items
+
+
+def test_reject_oversized_budget():
+    instance = adapter([])
+    with pytest.raises(ready.ConfigError):
+        ready.ProjectBoardAdapter(instance.board, instance.transport, budget_seconds=20)
+
+
+def test_registry_deadline_in_stdout_and_log(monkeypatch, tmp_path):
+    setup_board(monkeypatch, ["good"])
+    now = [0.0]
+    monkeypatch.setattr(idlecheck.time, "monotonic", lambda: now[0])
+
+    def slow(*args):
+        now[0] = 8.0
+        return []
+
+    monkeypatch.setattr(idlecheck, "count_subagents", slow)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log")}
+    out = io.StringIO()
+    assert idlecheck.main_with(io.StringIO("{}"), out, env) == 0
+    note = "workers: the worker count could not be read in time"
+    assert note in out.getvalue()
+    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]

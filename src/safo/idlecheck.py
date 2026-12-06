@@ -21,6 +21,7 @@ import select
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -33,6 +34,7 @@ from safo import output
 from safo.bounded import loads
 from safo.ready import QueueScan, QueueSourceAdapter, Result
 
+IDLE_READ_DEADLINE_SECONDS = 8.0
 DEFAULT_FLOOR = 6
 DEFAULT_WINDOW = 300.0
 GH_TIMEOUT = 10.0
@@ -600,10 +602,36 @@ def log_row(env: Mapping[str, str], row: dict[str, Any]) -> bool:
     return True
 
 
+def read_before_deadline(source: Callable[[], Any], deadline: float) -> Any:
+    """Bound even a single stalled read; abandoned readers cannot hold the hook open."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    completed = threading.Event()
+    values: list[Any] = []
+
+    def read() -> None:
+        try:
+            values.append((True, source()))
+        except Exception as err:
+            values.append((False, err))
+        finally:
+            completed.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    if not completed.wait(left) or time.monotonic() >= deadline:
+        raise TimeoutError
+    ok, value = values[0]
+    if not ok:
+        raise value
+    return value
+
+
 def decide(
     payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """(output, decision, row fields). Every source failure is reported in the notes, never raised."""
+    deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
     cfg = load_config(env)
     if env.get("SAFO_READY_FILE") or "SAFO_IDLE_QUEUE" not in env:
         from safo import boardmap
@@ -613,16 +641,23 @@ def decide(
         statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
         denied = env.get("SAFO_OWNER_BLOCKED_FILE")
         ready_file = env.get("SAFO_READY_FILE")
-        adapter = (
-            LocalFileAdapter(Path(ready_file))
-            if ready_file
-            else ProjectBoardAdapter(
-                boardmap.load(boardmap.map_path(env)),
-                boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+
+        def read_ready() -> Result:
+            adapter = (
+                LocalFileAdapter(Path(ready_file))
+                if ready_file
+                else ProjectBoardAdapter(
+                    boardmap.load(boardmap.map_path(env)),
+                    boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+                )
             )
-        )
-        result = collect(adapter, statuses, Path(denied) if denied else None)
+            return collect(adapter, statuses, Path(denied) if denied else None)
+
         notes: list[str] = []
+        try:
+            result = read_before_deadline(read_ready, deadline)
+        except TimeoutError:
+            result = Result((), 0, "", truncated=True)
         if result.unreadable:
             notes.append(f"ready: {result.unreadable} cards could not be read")
         if result.truncated:
@@ -638,7 +673,10 @@ def decide(
             failures = 0
             for name, source in sources:
                 try:
-                    busy.extend(source())
+                    busy.extend(read_before_deadline(source, deadline))
+                except TimeoutError:
+                    notes.append("workers: the worker count could not be read in time")
+                    failures += 1
                 except Degraded as err:
                     notes.append(str(err))
                     failures += 1
@@ -652,6 +690,7 @@ def decide(
             "floor": as_int(cfg.get("cap"), 6),
             "skipped_untrusted": 0,
             "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
+            "degraded_notes": notes,
         }
         if workers is None:
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
