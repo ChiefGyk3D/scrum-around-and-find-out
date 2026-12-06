@@ -400,12 +400,16 @@ def reconcile_workers(
             except ProcessLookupError:
                 continue
             except PermissionError:
-                pass
+                notes.append("observation: worker liveness could not be checked")
+                continue
             except OSError:
                 notes.append("observation: worker liveness could not be checked")
                 continue
             key = ("pid", str(pid))
-            confident[key] = str(confident.get(key, "")) + "\n" + agent
+            if key not in confident:
+                notes.append("observation: a registry worker could not be reconciled")
+                continue
+            confident[key] += "\n" + agent
         elif ident and any(re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p) for p in processes):
             # The matching process is already counted; retain the agent text for PR matching.
             key = next(k for k, p in confident.items() if re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p))

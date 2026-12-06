@@ -33,7 +33,7 @@ def test_dead() -> None:
 
 def test_permission() -> None:
     workers, notes = reconcile_workers([WorkerText("agent", 12)], [], denied)
-    assert len(workers) == 1 and not notes
+    assert not workers and notes
 
 
 def test_ambiguous() -> None:
@@ -43,7 +43,7 @@ def test_ambiguous() -> None:
 
 def test_registry() -> None:
     workers, notes = reconcile_workers([WorkerText("agent", 12)], [], alive)
-    assert len(workers) == 1 and not notes
+    assert not workers and notes
 
 
 def test_process() -> None:
@@ -54,7 +54,7 @@ def test_process() -> None:
 @pytest.mark.parametrize(
     ("agents", "expected"),
     [
-        ([WorkerText("a", 12), WorkerText("b", 13)], True),
+        ([WorkerText("a", 12), WorkerText("b", 13)], False),
         ([WorkerText("a", 12), WorkerText("b", registry_id="xyz")], False),
     ],
 )

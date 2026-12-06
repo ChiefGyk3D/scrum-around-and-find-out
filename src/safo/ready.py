@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import re
@@ -88,7 +89,10 @@ class LocalFileAdapter:
 
 
 class ProjectBoardAdapter:
-    """Read only mapped cards with bounded REST calls; never list project items."""
+    """Read mapped cards with bounded REST calls. The hook uses one read per process.
+
+    A blocked read retains at most one daemon thread per adapter; later reads fail open.
+    """
 
     def __init__(
         self,
@@ -103,10 +107,13 @@ class ProjectBoardAdapter:
         self.clock = clock
         self.board = board
         self.transport = transport
+        self._read_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
 
     def read(self) -> Mapping[str, Any]:
         start = self.clock()
         lock = threading.Lock()
+        board = copy.deepcopy(self.board)
         items: list[dict[str, Any]] = []
         running: set[str] = set()
         unreadable = 0
@@ -116,17 +123,18 @@ class ProjectBoardAdapter:
             nonlocal unreadable, truncated
             try:
                 names = ["Status", "Priority", "Agent"]
-                missing = [name for name in names if name not in self.board.fields]
+                missing = [name for name in names if name not in board.fields]
                 if missing:
-                    cards.learn_fields(self.board, self.transport, missing)
-                for ident, item_id in sorted(self.board.items.items()):
+                    cards.learn_fields(board, self.transport, missing)
+                for ident, item_id in sorted(board.items.items()):
                     if self.clock() - start >= self.budget_seconds:
                         with lock:
                             truncated = True
+                            unreadable += 1
                         break
                     try:
                         owner, repo, number = boardmap.parse_key(ident)
-                        values = cards.current_values(self.board, self.transport, ident, item_id, names)
+                        values = cards.current_values(board, self.transport, ident, item_id, names)
                         answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
                         if not isinstance(answer, dict):
                             raise ConfigError("ready source issue read returned no object")
@@ -154,15 +162,25 @@ class ProjectBoardAdapter:
                     unreadable += 1
                     truncated = True
 
-        thread = threading.Thread(target=read_board, daemon=True)
-        thread.start()
+        with self._read_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return {
+                    "workers": 0,
+                    "items": [],
+                    "unreadable": 1,
+                    "truncated": True,
+                    "note": "previous board read is still running",
+                }
+            thread = threading.Thread(target=read_board, daemon=True)
+            self._thread = thread
+            thread.start()
         thread.join(max(0.0, self.budget_seconds - (self.clock() - start)))
         with lock:
             timed_out = thread.is_alive() or self.clock() - start >= self.budget_seconds
             return {
                 "workers": len(running),
                 "items": [item.copy() for item in items],
-                "unreadable": unreadable + int(timed_out),
+                "unreadable": unreadable + int(timed_out and not truncated),
                 "truncated": truncated or timed_out,
             }
 

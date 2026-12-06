@@ -60,7 +60,7 @@ inside the Stop hook's `hooks` array is:
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
 
-An unreadable card or a truncated card read makes the readiness result incomplete, so the hook only emits a degraded notice. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
+An unreadable card or a truncated card read makes the readiness result incomplete, so the hook only emits a degraded notice. The hook uses the board adapter once per process. A blocked read leaves at most one daemon thread per adapter, and a repeated read while it remains blocked returns an incomplete snapshot. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
 
 ## Known limits
 
