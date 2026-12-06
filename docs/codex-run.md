@@ -42,12 +42,30 @@ What is NOT closed (residual risk):
 - It cannot commit or run any command that writes to git. Such commands fail; the lead commits the finished work.
 - It cannot remove files it created in scratch. The brief must say to leave scratch, and the lead cleans it up.
 - It cannot bind loopback sockets. A test fixture that opens a local server errors at setup; the lead runs those tests.
-- It has no network access. Network calls fail; the lead handles work that needs a connection.
-- It refuses a worktree if its path or git metadata directory is group or world writable. A shell umask of `0002`
-  creates such directories; fix the permissions with `chmod` on the new worktree and its metadata folder before running.
+- For `implementer`, Codex's workspace-write sandbox has network access switched off; the lead handles work that needs
+  a connection. The switch depends on Codex's own sandbox.
+- It checks every component of the resolved worktree and linked git-directory paths, up to the root. Components must be
+  owned by the user or root and not group or world writable; a directory with the sticky bit is an exception. A shell
+  umask of `0002` can make a parent or leaf group writable. Inspect both chains with the read-only commands below, then
+  correct the offending components' permissions before running.
 - Plain `pytest` may not be on the path. Test commands must name the virtual environment's Python explicitly.
-- It often reports a partial pass. A run that changes no files or stops with a question is failed; send a second-round
-  brief with the answer.
+- Check implementer work for completion: if an implementation was needed but no files changed, follow up. Read-only
+  runs are judged by their result or verdict. The wrapper's incomplete test checks the result, not file changes or
+  whether it asks a question (see below).
+
+| Class | Network behavior |
+| --- | --- |
+| `implementer` | Sets `sandbox_workspace_write.network_access=false`. |
+| `review` | Does not set that switch. |
+| `copy`, `security`, `security-report`, `security-handoff`, `security-remediation` | Do not set that switch; their confinement uses `--share-net` so Codex can reach its service. |
+
+Replace the example path with the worktree to inspect:
+
+```sh
+worktree=/path/to/worktree
+namei -l "$(realpath "$worktree")"
+namei -l "$(git -C "$worktree" rev-parse --absolute-git-dir)"
+```
 
 Open question for the owner: should loopback and commits be allowed? Recommendation: keep both off and have the lead
 verify the work.
