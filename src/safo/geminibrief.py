@@ -1550,8 +1550,6 @@ def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
             or "gemini" in command.lower()
         ):
             return None
-        if _NETWORK_TOOL.search(_strip(outer).lower()) or _SECRET_TOOL.search(_strip(outer).lower()):
-            return None
         try:
             units = shellunits.parse(outer, shellunits._Counter(), tick)
             owners = [u for u in units if u.heredocs]
@@ -1569,6 +1567,13 @@ def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
                 return None
             if sum(u.pipe == owner.pipe for u in units) != 1:
                 return None
+            destination = owner.redirs[0][1].raw
+            start = outer.index(destination, outer.index(">") + 1)
+            outer = outer[:start] + outer[start + len(destination) :]
+            if _NETWORK_TOOL.search(_strip(outer).lower()) or _SECRET_TOOL.search(_strip(outer).lower()):
+                return None
+        except TimeoutError:
+            raise
         except Exception:
             return None
         return outer

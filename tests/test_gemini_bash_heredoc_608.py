@@ -222,3 +222,52 @@ def test_seeded_destination_differential() -> None:
         examples.append("".join(rng.choices(alphabet, k=rng.randrange(0, 80))))
     for target in examples:
         assert _safe_heredoc_destination(target, lambda: None) == oracle(target), repr(target)
+
+
+@pytest.mark.parametrize("destination", ["curl.txt", "python.txt", "doppler.txt", "gh.md", "wget.log"])
+def test_tool_named_destination_is_data(destination: str) -> None:
+    command = f"cat > {destination} <<'E'\ncurl $'\\x41'\nE\n"
+    assert shell_command_class(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > notes.txt <<'E' | curl x\ncurl $'\\x41'\nE\n",
+        "curl x; cat > notes.txt <<'E'\ncurl $'\\x41'\nE\n",
+        "cat > notes.txt <<'E'\ncurl $'\\x41'\nE\n; curl http://x",
+        "cat > notes.txt <<'E' python.txt\ncurl $'\\x41'\nE\n",
+    ],
+)
+def test_outer_tool_words_still_deny(command: str) -> None:
+    from safo.geminibrief import SHELL_BUILT
+
+    assert shell_command_class(command) == SHELL_BUILT
+
+
+def test_heredoc_deadline_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    from collections.abc import Callable
+
+    from safo import geminibrief, shellunits
+
+    def expire(_text: str, _counter: shellunits._Counter, tick: Callable[[], None]) -> list[shellunits.Unit]:
+        readings = iter((2.0, 0.0))
+        monkeypatch.setattr(time, "monotonic", lambda: next(readings, 0.0))
+        tick()
+        raise AssertionError("tick did not expire")
+
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(shellunits, "parse", expire)
+    assert shell_command_class("cat > notes.txt <<'E'\nplain text\nE\n", deadline=1.0) == geminibrief.SHELL_UNVERIFIED
+
+
+def test_heredoc_parser_fault_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import geminibrief, shellunits
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise ValueError("parser fault")
+
+    monkeypatch.setattr(shellunits, "parse", fail)
+    assert geminibrief._quoted_heredoc_outer("cat > notes.txt <<'E'\nplain\nE\n", lambda: None) is None
+    assert shell_command_class("cat > notes.txt <<'E'\nplain\nE\n") is None
