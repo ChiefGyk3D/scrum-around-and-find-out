@@ -1,4 +1,5 @@
 # Changelog
+- Fix (#900): isolate the idle alarm unit verification executable from the test home.
 - Fix (#900): stop silently when all numbered idle alarm quarantine slots are obstructed.
 - Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.
 - Fix (#900): share the hourly diagnostic limit, keep the startup deadline silent, and exclude global help and version requests.

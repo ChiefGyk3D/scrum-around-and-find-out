@@ -201,16 +201,23 @@ def test_units_forbidden_relaxations() -> None:
         assert service["Service"].get(key, "").casefold() != value
 
 
-def test_units_systemd_verify() -> None:
+def test_units_systemd_verify(tmp_path: Path) -> None:
     binary = shutil.which("systemd-analyze")
     if binary is None:
         pytest.skip("systemd-analyze is unavailable")
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
+    stub = tmp_path / ".local/bin/safo"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("#!/bin/sh")
+    stub.chmod(0o755)
+    env = {**os.environ, "HOME": str(tmp_path)}
     verified = subprocess.run(  # noqa: S603 -- resolved executable and repository-owned unit paths
         [binary, "verify", str(root / "safo-idlealarm.service"), str(root / "safo-idlealarm.timer")],
-        check=True,
+        check=False,
         capture_output=True,
+        env=env,
     )
+    assert verified.returncode == 0
     assert verified.stderr == b""
 
 
