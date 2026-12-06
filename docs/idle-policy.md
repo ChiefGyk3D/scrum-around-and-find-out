@@ -86,3 +86,5 @@ F13 hard links (#848): State, temporary state, lock and log opens reject files w
 Local-file worker metadata is ignored by the Stop hook; it records an ignored-count note and uses the registry and process table, including for the policy state hash. Unavailable worker observations permit warnings only. (#848)
 
 F13 log ordering (#848): A block is logged before its policy state is published. If the log is unsafe or unavailable, the hook warns without recording a block, so the next eligible event can block.
+
+Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.

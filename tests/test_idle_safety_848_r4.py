@@ -260,3 +260,27 @@ def test_local_ready_workers_are_reconciled(
     assert (decision == "block") is blocked
     assert fields["running"] == confirmed
     assert "ignored" in str(fields)
+
+
+@pytest.mark.parametrize("title", [None, 42, "", "x" * 301])
+def test_malformed_board_title_degrades(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, title: object) -> None:
+    from safo import boardmap, ready
+    from test_idle_ready_848 import adapter, setup_board
+
+    instance = adapter(["good", "good"])
+    original = instance.transport
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        if path == "repos/o/r/issues/1":
+            payload = {} if title is None else {"title": title}
+            return boardmap.Reply(True, json.dumps(payload).encode())
+        return original(method, path, body)
+
+    instance.transport = transport
+    result = ready.collect(instance, {"Next"})
+    assert result.unreadable == 1 and len(result.items) == 1
+    setup_board(monkeypatch, ["good"])
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *args: instance)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
+    answer, decision, _ = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
+    assert decision == "degraded" and "DEGRADED" in str(answer)

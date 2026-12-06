@@ -22,6 +22,7 @@ from safo.credentials import find_gh
 from safo.errors import EXIT_OK, ApiError, ConfigError, MalformedDataError
 from safo.modes import LocalMode, register_local
 
+MAX_TITLE_CHARS = 300
 BLOCKED_BY = re.compile(r"(?im)^\s*blocked by\s*:?\s+\S+")
 
 
@@ -138,6 +139,15 @@ class ProjectBoardAdapter:
                         answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
                         if not isinstance(answer, dict):
                             raise ConfigError("ready source issue read returned no object")
+                        title = answer.get("title")
+                        if (
+                            not isinstance(title, str)
+                            or not 0 < len(title) <= MAX_TITLE_CHARS
+                            or isinstance(number, bool)
+                            or not isinstance(number, int)
+                            or not isinstance(values["Status"], str)
+                        ):
+                            raise ConfigError("ready source issue has invalid required fields")
                     except (ApiError, MalformedDataError, ConfigError):
                         with lock:
                             unreadable += 1
@@ -150,7 +160,7 @@ class ProjectBoardAdapter:
                             {
                                 "id": ident,
                                 "number": number,
-                                "title": answer.get("title"),
+                                "title": title,
                                 "body": answer.get("body") or "",
                                 "status": status,
                                 "priority": values["Priority"] or "",
@@ -220,7 +230,8 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
     denied = blocked_ids(owner_blocked)
     items: list[Item] = []
     for row in raw:
-        if not isinstance(row, dict) or row.get("status") not in statuses or row.get("status") == "Blocked":
+        if not isinstance(row, dict):
+            unreadable += 1
             continue
         ident, number, title = row.get("id"), row.get("number"), row.get("title")
         if (
@@ -228,11 +239,17 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
             or isinstance(number, bool)
             or not isinstance(number, int)
             or not isinstance(title, str)
+            or not 0 < len(title) <= MAX_TITLE_CHARS
+            or not isinstance(row.get("status"), str)
         ):
+            unreadable += 1
             continue
         try:
             boardmap.parse_key(ident)  # the identifier reaches a one-line hook message: only a real issue key
         except ConfigError:
+            unreadable += 1
+            continue
+        if row["status"] not in statuses or row["status"] == "Blocked":
             continue
         if ident in denied or row.get("agent_running") is True or BLOCKED_BY.search(str(row.get("body", ""))):
             continue
