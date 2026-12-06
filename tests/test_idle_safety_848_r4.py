@@ -223,7 +223,13 @@ def test_late_replace_ignores_future_decision(monkeypatch: pytest.MonkeyPatch, t
     assert guard is not None
     os.close(guard)
     assert json.loads((tmp_path / "idle-policy.json").read_text())["decision_time"] == 1000
-    later, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 1400, True)
-    assert not blocked and later.get("decision") != "block"
     earlier, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 999, True)
     assert blocked and "future" in earlier["reason"].lower()
+    # Restore the late record to test its original, non-sliding debounce window.
+    (tmp_path / "idle-policy.json").write_text(
+        json.dumps({"decision_time": 1000, "last_hash": "hash", "last_block": 1000, "blocks": [1000]})
+    )
+    inside, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 1100, True)
+    assert not blocked and inside.get("decision") != "block"
+    later, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 1400, True)
+    assert blocked and later.get("decision") == "block"

@@ -324,14 +324,20 @@ def _apply_policy(
             blocks = [
                 float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600
             ]
-            same = state.get("last_hash") == result.state_hash
-            gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
+            min_gap = as_int(cfg.get("min_gap_seconds"), 300)
+            decision_time = state.get("decision_time")
+            same = (
+                state.get("last_hash") == result.state_hash
+                and isinstance(decision_time, (int, float))
+                and 0 <= now - decision_time < min_gap
+            )
+            gap = now - float(state.get("last_block", 0)) < min_gap
             capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
             blocked = not (same or gap or capped)
             if blocked:
                 blocks.append(now)
             saved = {
-                "decision_time": now,
+                "decision_time": decision_time if same else now,
                 "last_hash": result.state_hash,
                 "last_block": now if blocked else state.get("last_block", 0),
                 "blocks": blocks,
