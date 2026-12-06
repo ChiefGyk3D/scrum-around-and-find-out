@@ -62,4 +62,4 @@ merged) are UI-only. List them under `ui_only` in `board.yaml`: `bootstrap` prin
 `safo audit` compares them: a field, option, iteration or view the file names and the project lacks is **drift**; a colour
 or description that differs is a **note**, because `safo` cannot change an existing option and would only be nagging.
 
-The `local-first-usage` audit reports drift when a UTC day has at least 10 lead text-write decisions and no lead local-model calls. It counts allowed and warned decisions, excludes subagents and denied decisions, and prints counts only. Both writers record local wall time, which the audit converts using the current local time zone. Missing, unsafe or truncated logs yield a no-data note; malformed rows are skipped. These logs measure observed decisions, not proof that every write completed.
+The `local-first-usage` audit reports no data: the routing guard records dispatch decisions, not individual lead text writes, and the local call records do not identify lead calls. The available records cannot establish the daily comparison.
