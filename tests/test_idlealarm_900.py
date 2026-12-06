@@ -857,6 +857,11 @@ def test_interrupted_notification_is_claimed(tmp_path: Path, monkeypatch: pytest
     assert idlealarm.check(env, 2001) == "already alerted"
     assert sent == [1]
     assert idlealarm.check(env, 2600) == "notify-failed"
-    monkeypatch.setattr(idlealarm, "notify", lambda *args: sent.append(1) or True)
+
+    def record(*args: Any) -> bool:
+        sent.append(1)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record)
     assert idlealarm.check(env, 2900) == "alarm"
     assert sent == [1, 1]
