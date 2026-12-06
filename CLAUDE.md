@@ -5,3 +5,5 @@
 - When a fix, measurement, tool or idea lands here, say in the same response whether it belongs in the portable edition and file or link the issue there. A port is configurable: never hard-code the maintainer's hardware, hostnames, vendors, boards or accounts. A change that is SAFO-only says why.
 - Never copy private details between the two (the maintainer's boards, hosts, accounts and unfixed security findings stay in each project's private tracker), and a port to the portable edition is configurable.
 - Owner order, 2026-11-27 (issue 565).
+
+Design principle: read docs/design-principles.md; the CIA triad applies to every change; corners are not cut. Owner order, 2026-12-06.
