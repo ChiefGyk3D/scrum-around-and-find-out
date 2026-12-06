@@ -33,6 +33,10 @@ SCAN_DEPTH = 8
 SCAN_SECONDS = 5
 
 
+class InvalidSchema(ValueError):
+    """State has an invalid schema."""
+
+
 class ScanBudget(OSError):
     """The transcript scan exceeded a budget."""
 
@@ -104,14 +108,51 @@ def read_state(dfd: int) -> dict[str, Any]:
         data = os.read(fd, CAP + 1)
         if len(data) > CAP:
             raise ValueError("state too large")
-        value = loads(data)
+        try:
+            value = loads(data)
+        except ValueError as exc:
+            if str(exc) == "nonfinite JSON number":
+                raise InvalidSchema("invalid number") from exc
+            raise
         if not isinstance(value, dict):
-            raise ValueError("invalid state")
-        diagnostic = value.get("last_diagnostic")
-        if "last_diagnostic" in value and (
-            isinstance(diagnostic, bool) or not isinstance(diagnostic, (int, float)) or not math.isfinite(diagnostic)
-        ):
-            raise ValueError("invalid diagnostic timestamp")
+            raise InvalidSchema("invalid state")
+        status = value.get("status")
+        required = {
+            "quiet": {"version", "status"},
+            "alerted": {"version", "status", "ready", "transcript", "alert_time", "observed_monotonic"},
+            "notify-failed": {
+                "version",
+                "status",
+                "ready",
+                "transcript",
+                "attempts",
+                "last_attempt",
+                "observed_monotonic",
+            },
+        }
+        keys = required.get(status) if isinstance(status, str) else None
+        if keys is None or set(value) not in (keys, keys | {"last_diagnostic"}):
+            raise InvalidSchema("invalid state keys")
+        if type(value["version"]) is not int or value["version"] != 1:
+            raise InvalidSchema("invalid version")
+        for name in ("last_diagnostic", "alert_time", "last_attempt", "observed_monotonic"):
+            if name in value:
+                number = value[name]
+                if type(number) not in (int, float) or not 0 <= number <= 253402300799 or not math.isfinite(number):
+                    raise InvalidSchema("invalid timestamp")
+        if status != "quiet":
+            ready = value["ready"]
+            stamp = value["transcript"]
+            if (
+                not isinstance(ready, str)
+                or len(ready) != 64
+                or any(c not in "0123456789abcdef" for c in ready)
+                or type(stamp) is not int
+                or not 0 < stamp <= 253402300799000000000
+            ):
+                raise InvalidSchema("invalid identity")
+        if status == "notify-failed" and (type(value["attempts"]) is not int or not 1 <= value["attempts"] <= 6):
+            raise InvalidSchema("invalid attempts")
         return value
     finally:
         os.close(fd)
@@ -286,16 +327,21 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                     os.close(existing)
                 lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            state = read_state(dfd)
-            if "status" in state and state["status"] not in ("alerted", "notify-failed"):
+            try:
+                state = read_state(dfd)
+            except InvalidSchema:
                 if not dry:
                     os.replace("idlealarm.json", "idlealarm.json.bad", src_dir_fd=dfd, dst_dir_fd=dfd)
                 state = {}
+                if not dry:
+                    publish(dfd, {"version": 1, "status": "quiet"})
             if invalid_threshold and not dry:
                 log(dfd, "invalid threshold; using 20 minutes")
         if not result.items:
             if state and not dry and dfd is not None:
-                publish(dfd, {k: state[k] for k in ("last_diagnostic",) if k in state})
+                publish(
+                    dfd, {"version": 1, "status": "quiet", **{k: state[k] for k in ("last_diagnostic",) if k in state}}
+                )
             return "no ready cards"
         if now - stamp / 1e9 < threshold * 60:
             return "transcript fresh"
@@ -320,6 +366,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 publish(
                     dfd,
                     {
+                        "version": 1,
                         **identity,
                         **{k: state[k] for k in ("last_diagnostic",) if k in state},
                         "status": "alerted",
@@ -331,6 +378,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 publish(
                     dfd,
                     {
+                        "version": 1,
                         **identity,
                         **{k: state[k] for k in ("last_diagnostic",) if k in state},
                         "status": "notify-failed",
@@ -365,7 +413,13 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 else:
                     previous = diagnostic_state.get("last_diagnostic")
                     if previous is None or now - previous >= 3600:
-                        publish(dfd, {**diagnostic_state, "last_diagnostic": now})
+                        publish(
+                            dfd,
+                            {
+                                **(diagnostic_state if diagnostic_state else {"version": 1, "status": "quiet"}),
+                                "last_diagnostic": now,
+                            },
+                        )
                         log(dfd, "idle alarm check failed")
         return "error"
     finally:

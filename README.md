@@ -88,7 +88,7 @@ and the implementation plan is split into seven pull-request groups, listed on t
 | `reconcile` | Adds every missing open issue and pull request, marks closed ones Done with the date, fills Area. Idempotent. `--max-writes N` stops cleanly after N writes; `--no-adds` repairs cards already on the board; `--closed-only` writes only Status and Done date on closed cards ([`docs/board-kind.md`](docs/board-kind.md)) |
 | `status` | Posts a project status update from a Markdown file, or builds it from the board with `--post`: the cards are grouped and counted in code, with an optional one-line headline on top |
 | `agents-status` | One read-only view of what Claude, Codex and Copilot are doing |
-| `idlealarm` | Checks for ready work while the lead is idle and optionally sends an alert; see [`docs/idle-policy.md`](docs/idle-policy.md) |
+| `idlealarm` | Checks for ready work while the lead is idle, validates stored state, and optionally sends an alert; see [`docs/idle-policy.md`](docs/idle-policy.md) |
 | `ready` | Prints ready work in deterministic order, with `--json` for the state hash and worker count |
 | `usage` | What each agent has used and has left, from local files only: Codex windows, Claude Code tokens, Copilot sessions, Ollama reachability. `--report` summarises the outcomes log |
 | `spend` | A weekly token-spend report from the Claude transcripts, the Codex sessions and the `llm-local`, hook and `safo-draft` logs: weighted spend by pool, cache-read share, per lead turn and per merged PR, local use, agent first-turn context, and the change against a stored baseline. Read-only, counts only. See [`docs/spend-report.md`](docs/spend-report.md) |

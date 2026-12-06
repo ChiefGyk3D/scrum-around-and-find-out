@@ -1,4 +1,5 @@
 # Changelog
+- Fix (#900): validate versioned idle alarm state and recover invalid records.
 
 - Fix (#900): rate-limit idle alarm check failure diagnostics using persistent state.
 - Fix (#900): quarantine idle alarm state with an invalid status and recover with empty state.

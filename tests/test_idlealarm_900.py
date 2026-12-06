@@ -577,3 +577,62 @@ def test_missing_configuration_cli_rate_limit_boundary(tmp_path: Any, monkeypatc
     monkeypatch.setattr(time, "time", lambda: 5600)
     assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 0
     assert (state / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"] * 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"attempts": "x"},
+        {"attempts": True},
+        {"attempts": -1},
+        {"attempts": 7},
+        {"last_attempt": None},
+        {"last_attempt": True},
+        {"last_attempt": float("inf")},
+        {"last_attempt": -1},
+        {"extra": 1},
+        {"version": 2},
+        {"status": "alerted"},
+        {"status": "alerted", "alert_time": True},
+    ],
+)
+def test_invalid_versioned_state_recovers(tmp_path: Path, monkeypatch: Any, change: dict[str, Any]) -> None:
+    import hashlib
+
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    entry = transcript / "entry"
+    entry.write_text("x")
+    os.utime(entry, (1, 1))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    path = state / "idlealarm.json"
+    data: dict[str, Any] = {
+        "version": 1,
+        "status": "notify-failed",
+        "ready": hashlib.sha256(json.dumps(["a/b#1"]).encode()).hexdigest(),
+        "transcript": entry.stat().st_mtime_ns,
+        "attempts": 1,
+        "last_attempt": 1,
+        "observed_monotonic": 1,
+    }
+    data.update(change)
+    if change == {"last_attempt": None}:
+        del data["last_attempt"]
+    path.write_text(json.dumps(data))
+    path.chmod(0o600)
+    env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    sent: list[str] = []
+
+    def record(text: str, env: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record)
+    assert idlealarm.check(env, 1000) == "transcript fresh"
+    assert json.loads((state / "idlealarm.json.bad").read_text()) == data
+    assert json.loads(path.read_text()) == {"version": 1, "status": "quiet"}
+    assert idlealarm.check(env, 2000) == "alarm"
+    assert idlealarm.check(env, 2001) == "already alerted"
+    assert len(sent) == 1
