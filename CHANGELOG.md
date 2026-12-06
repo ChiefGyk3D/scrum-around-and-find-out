@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Record conservative parse denials as detached-launch denials while retaining their diagnostic (#900).
+
+- Detect path-qualified `nohup` and `setsid` launchers by basename (#900).
+
+- Detect quoted and escaped detached-launch words after shell quote removal, while preserving quoted `coproc` as a plain word (#900).
+
+- Allow the conservative detached-parse diagnostic in guard logs while rejecting unknown identifiers (#900).
+
+- Record conservative detached-launch diagnostics after emitting the denial, even when logging fails (#900).
+
+- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings and balanced arithmetic expansions atomically, accept heredoc terminators at EOF without a newline, distinguish scanner errors after a background operator, and judge detached launches by whole-command co-occurrence with bounded scanning. Count simple literal assignments on their own segment toward co-occurrence and document the variable and alias expansion gap. Emit a computed denial even when logging fails. Document the supported scanner grammar, limits and co-occurrence trade-off; cover paired command orders. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes. Handle heredoc bodies inside substitutions and conservatively deny raw detach markers with long-job entries when scanning fails. Scan executable substitutions inside arithmetic expansions while ignoring arithmetic operators. Charge arithmetic and substitution helper passes to the shared scanning budget.
+- Use default detached-job settings when `HOME` is missing or empty, without reading configuration from the working directory (#900).
+
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
   and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without

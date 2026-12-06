@@ -123,6 +123,7 @@ def warning_for(code: str, event: str = "PreToolUse") -> str:
 
 MODEL_IDS = ("sonnet", "haiku", "opus", "unknown")
 RULE_IDS = (
+    "detached-launch",
     "no-model",
     "unknown-model",
     "approval",
@@ -139,6 +140,9 @@ RULE_IDS = (
     "gemini-material",
 )
 DIAGNOSTICS = (
+    "detached-parse",
+    "detached-parse-conservative",
+    "detached-config",
     "mode",
     "config",
     "input",  # before #615 the one code for three failures; still valid in old rows, no longer written
