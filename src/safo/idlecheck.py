@@ -178,7 +178,54 @@ def write_private(path: Path, data: Any) -> None:
         os.close(directory_fd)
 
 
+def bounded(fn: Callable[[], Any], budget: float) -> tuple[bool, Any]:
+    """Run potentially stalled persistence without holding the decision thread."""
+    if budget <= 0:
+        return False, None
+    completed = threading.Event()
+    values: list[Any] = []
+
+    def run() -> None:
+        try:
+            values.append((True, fn()))
+        except Exception as err:
+            values.append((False, err))
+        finally:
+            completed.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    if not completed.wait(None if budget == float("inf") else budget):
+        return False, None
+    ok, value = values[0]
+    if not ok:
+        raise value
+    return True, value
+
+
+def persistence_budget(deadline: float | None) -> float:
+    return max(0.0, deadline - time.monotonic() - OUTPUT_RESERVE) if deadline is not None else float("inf")
+
+
 def apply_policy(
+    result: Result,
+    cfg: Mapping[str, Any],
+    directory: Path,
+    now: float,
+    owner_answered: bool,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    try:
+        done, value = bounded(
+            lambda: _apply_policy(result, cfg, directory, now, owner_answered, deadline), persistence_budget(deadline)
+        )
+    except Exception:
+        done = False
+    if not done:
+        return {"systemMessage": "idle-check DEGRADED: policy deadline reached or state unavailable"}, False
+    return cast(tuple[dict[str, Any], bool], value)
+
+
+def _apply_policy(
     result: Result,
     cfg: Mapping[str, Any],
     directory: Path,
@@ -244,6 +291,14 @@ def apply_policy(
 
 
 def degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
+    try:
+        done, value = bounded(lambda: _degraded_notice(env, now, text, deadline), persistence_budget(deadline))
+        return cast(dict[str, str], value) if done else {"systemMessage": text}
+    except Exception:
+        return {"systemMessage": text}
+
+
+def _degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return {"systemMessage": text}
     path = log_path(env).parent / "idle-degraded.json"
@@ -760,6 +815,14 @@ def log_path(env: Mapping[str, str]) -> Path:
 
 
 def log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
+    try:
+        done, value = bounded(lambda: _log_row(env, row, deadline), persistence_budget(deadline))
+        return bool(done and value)
+    except Exception:
+        return False
+
+
+def _log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return False
     path = log_path(env)
