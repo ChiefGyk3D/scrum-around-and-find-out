@@ -165,3 +165,32 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     assert record.nonce in out.getvalue() and "stand-in signature" not in out.getvalue()
     assert (tmp_path / ".local/state/safo/model-approvals" / record.nonce).is_file()
     assert not store.challenges(now + dt.timedelta(minutes=15))
+
+
+def test_replay_refused_after_marker_deleted_and_record_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    now = dt.datetime(2026, 12, 6, 12, 1, tzinfo=dt.UTC)
+    payload = geminisign.canonical(
+        {
+            "version": 1,
+            "purpose": geminisign.MODEL_APPROVAL_NAMESPACE,
+            "model": "model-a",
+            "brief_digest": "a" * 64,
+            "reason_sha256": "b" * 64,
+            "created": "2026-12-06T12:00:00Z",
+            "expires_at": "2026-12-06T12:15:00Z",
+            "nonce": "c" * 32,
+        }
+    )
+    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    ident = store.put(payload, "signature")
+    saved = (tmp_path / ident).read_bytes()
+    assert store.consume(ident)
+    (tmp_path / "consumed" / ident).unlink()
+    (tmp_path / ident).write_bytes(saved)
+    (tmp_path / ident).chmod(0o600)
+    assert store.find_valid("model-a", "a" * 64, now) is None
