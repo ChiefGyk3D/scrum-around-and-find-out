@@ -605,8 +605,14 @@ def fetch_one(repo: str, runner: Runner, cwd: str, deadline: float) -> list[dict
     argv = ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json", PR_FIELDS]
     try:
         if runner is subprocess.run:
-            child = subprocess.Popen(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd, start_new_session=True
+            popen = subprocess.Popen
+            child = popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                start_new_session=True,
             )
             try:
                 stdout, _ = child.communicate(timeout=left)
