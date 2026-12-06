@@ -143,9 +143,13 @@ def test_allows_at_floor(env: Env) -> None:
     env.queue.write_text(TABLE)
     for n in range(6):
         make_subagent(env.projects, f"a{n}", "work")
+        make_proc(env.proc, 100 + n, 1, f"codex exec a{n}")
     code, out = env.run()
     assert code == 0 and out is None
     assert env.rows()[-1]["decision"] == "allow" and env.rows()[-1]["running"] == 6
+    make_subagent(env.projects, "unknown", "work")
+    _, out = env.run()
+    assert out is not None and "DEGRADED" in msg(out) and env.rows()[-1]["running"] == 6
 
 
 def test_allows_when_nothing_ready(env: Env) -> None:
@@ -158,17 +162,25 @@ def test_stale_and_finished_subagents_do_not_count(env: Env) -> None:
     make_subagent(env.projects, "old", "work", age=4000)
     make_subagent(env.projects, "done", "work", finished=True)
     make_subagent(env.projects, "live", "work")
+    make_proc(env.proc, 100, 1, "codex exec live")
+    make_subagent(env.projects, "unknown", "work")
     _, out = env.run()
     assert out is not None and "line 4" in msg(out) and env.rows()[-1]["running"] == 1
+    assert "DEGRADED" in msg(out)
 
 
 def test_floor_is_configurable(env: Env) -> None:
     env.queue.write_text(TABLE)
     make_subagent(env.projects, "a", "work")
+    make_proc(env.proc, 100, 1, "codex exec a")
     _, out = env.run(SAFO_IDLE_FLOOR="1")
     assert out is None
+    make_subagent(env.projects, "unknown", "work")
+    _, out = env.run(SAFO_IDLE_FLOOR="1")
+    assert out is not None and "DEGRADED" in msg(out)
+    assert env.rows()[-1]["running"] == 1
     _, out = env.run(SAFO_IDLE_FLOOR="2", SAFO_IDLE_MODE="block")
-    assert out is not None and out["decision"] == "block"
+    assert out is not None and out["decision"] == "block" and "DEGRADED" in msg(out)
 
 
 def test_stop_hook_active_allows(env: Env) -> None:
@@ -257,8 +269,12 @@ def test_pr_with_a_running_agent_is_not_ready(env: Env) -> None:
     env.prs["o/r"] = [pr(7, mergeable="CONFLICTING"), pr(8, mergeable="CONFLICTING", headRefName="feat/x-8")]
     make_subagent(env.projects, "a", "fix PR #7 please")
     make_subagent(env.projects, "b", "work on branch feat/x-8")
+    make_proc(env.proc, 100, 1, "codex exec a")
+    make_proc(env.proc, 101, 1, "codex exec b")
+    make_subagent(env.projects, "unknown", "work")
     _code, out = env.run()
-    assert out is None and env.rows()[-1]["ready"] == 0
+    assert out is not None and "DEGRADED" in msg(out) and env.rows()[-1]["ready"] == 0
+    assert env.rows()[-1]["running"] == 2
 
 
 def test_pr_number_match_is_not_a_substring(env: Env) -> None:

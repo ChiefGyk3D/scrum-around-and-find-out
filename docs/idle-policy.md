@@ -15,6 +15,7 @@ At a Stop event, idle means `running workers < idle.cap` and at least one ready 
 block is newer than the minimum gap, the hourly cap was reached, or the hook cannot prove that the owner's latest
 message has already been answered. Suppression warns without blocking. Internal failures allow the stop and emit at
 most one degraded notice per hour. Logs contain counts only.
+A registry entry without a pid cannot be confirmed on its own; it is reported as degraded and not counted unless a matching process confirms it.
 
 | JSON key | environment | default |
 |---|---|---|

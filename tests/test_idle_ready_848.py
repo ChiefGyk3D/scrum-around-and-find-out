@@ -97,7 +97,13 @@ def test_decision_and_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode:
 def test_workers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
     setup_board(monkeypatch, ["good"], 6)
+    monkeypatch.setattr(idlecheck, "count_processes", lambda *a: ["process"] * 6)
+    monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: [])
     assert idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)[1] == "allow"
+    monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: ["worker"] * 6)
+    answer, decision, _ = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
+    assert decision == "degraded" and "DEGRADED" in str(answer)
+    monkeypatch.setattr(idlecheck, "count_processes", lambda *a: [])
     monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: [])
     assert idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)[1] == "block"
 

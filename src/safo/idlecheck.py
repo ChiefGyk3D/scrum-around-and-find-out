@@ -340,6 +340,53 @@ def finished(path: Path) -> bool:
     return isinstance(message, dict) and entry.get("type") == "assistant" and message.get("stop_reason") == "end_turn"
 
 
+class WorkerText(str):
+    """Worker text with the identity available from its source."""
+
+    pid: int | None
+    registry_id: str | None
+
+    def __new__(cls, text: str, pid: int | None = None, registry_id: str | None = None) -> WorkerText:
+        obj = super().__new__(cls, text)
+        obj.pid = pid
+        obj.registry_id = registry_id
+        return obj
+
+
+def reconcile_workers(
+    agents: list[str], processes: list[str], kill: Callable[[int, int], None] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return confident workers and notes; an unidentified registry observation is not capacity."""
+    kill = os.kill if kill is None else kill
+    confident: dict[tuple[str, str], str] = {}
+    for process in processes:
+        pid = getattr(process, "pid", None)
+        confident[("pid", str(pid)) if pid is not None else ("process", str(len(confident)))] = process
+    notes: list[str] = []
+    for agent in agents:
+        pid = getattr(agent, "pid", None)
+        ident = getattr(agent, "registry_id", None)
+        if pid is not None:
+            try:
+                kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            except OSError:
+                notes.append("observation: worker liveness could not be checked")
+                continue
+            key = ("pid", str(pid))
+            confident[key] = str(confident.get(key, "")) + "\n" + agent
+        elif ident and any(re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p) for p in processes):
+            # The matching process is already counted; retain the agent text for PR matching.
+            key = next(k for k, p in confident.items() if re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p))
+            confident[key] += "\n" + agent
+        else:
+            notes.append("observation: a registry worker could not be reconciled")
+    return list(confident.values()), notes
+
+
 def count_subagents(transcript: str, now: float, window: float) -> list[str]:
     """The opening text of each subagent of this session that is still running: transcript touched within `window`
     seconds and not ended. Returns that text (the first bytes), used to tell which PRs an agent is on."""
@@ -357,7 +404,14 @@ def count_subagents(transcript: str, now: float, window: float) -> list[str]:
             if now - path.stat().st_mtime > window or finished(path):
                 continue
             with path.open("rb") as fh:
-                texts.append(fh.read(HEAD_BYTES).decode("utf-8", "replace"))
+                text = fh.read(HEAD_BYTES).decode("utf-8", "replace")
+                try:
+                    first = loads(text.splitlines()[0])
+                    value = first.get("pid") if isinstance(first, dict) else None
+                    pid = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+                except (ValueError, IndexError):
+                    pid = None
+                texts.append(WorkerText(text, pid, path.stem.removeprefix("agent-")))
     except OSError as err:
         raise Degraded("agents: subagent registry unreadable") from err
     return texts
@@ -385,7 +439,7 @@ def count_processes(root: Path, me: int | None = None) -> list[str]:
                 continue  # a process that exited while the table was read
     except OSError as err:
         raise Degraded("processes: process table unreadable") from err
-    return [cmd for pid, (cmd, ppid) in cands.items() if ppid not in cands or ppid == pid]
+    return [WorkerText(cmd, int(pid)) for pid, (cmd, ppid) in cands.items() if ppid not in cands or ppid == pid]
 
 
 # -- ready work -----------------------------------------------------------------------------------
@@ -696,7 +750,7 @@ def decide(
             notes.append("ready: the card read stopped at its time budget")
         workers: int | None = result.workers
         if not ready_file:
-            busy: list[str] = []
+            observations: dict[str, list[str]] = {}
             window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
             sources = (
                 ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
@@ -705,7 +759,7 @@ def decide(
             failures = 0
             for name, source in sources:
                 try:
-                    busy.extend(read_before_deadline(source, read_deadline))
+                    observations[name] = read_before_deadline(source, read_deadline)
                 except TimeoutError:
                     notes.append("workers: the worker count could not be read in time")
                     failures += 1
@@ -715,6 +769,8 @@ def decide(
                 except Exception:
                     notes.append(f"{name}: unexpected failure reading the running workers")
                     failures += 1
+            busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
+            notes.extend(worker_notes)
             workers = None if failures else len(busy)
         fields = {
             "running": workers,
@@ -814,20 +870,22 @@ def scan_queue_sources(
     read_deadline = deadline - OUTPUT_RESERVE
     window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
     notes: list[str] = []
-    busy: list[str] = []
+    observations: dict[str, list[str]] = {}
     sources: tuple[tuple[str, Callable[[], list[str]]], ...] = (
         ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
         ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
     )
     for name, source in sources:  # each source on its own: one failing never hides the other
         try:
-            busy.extend(read_before_deadline(source, read_deadline))
+            observations[name] = read_before_deadline(source, read_deadline)
         except TimeoutError:
             notes.append("workers: the worker count could not be read in time")
         except Degraded as err:
             notes.append(str(err))
         except Exception:
             notes.append(f"{name}: unexpected failure reading the running workers")
+    busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
+    notes.extend(worker_notes)
     ready: list[str] = []
     try:
         default_queue = [str(Path(env.get("HOME", "")) / DEFAULT_QUEUE)]
