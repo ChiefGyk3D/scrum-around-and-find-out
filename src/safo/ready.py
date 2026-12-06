@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +17,7 @@ from safo import boardmap, cards
 from safo.bounded import MAX_BYTES, loads, read_bounded
 from safo.context import LocalContext
 from safo.credentials import find_gh
-from safo.errors import EXIT_OK, ConfigError
+from safo.errors import EXIT_OK, ApiError, ConfigError, MalformedDataError
 from safo.modes import LocalMode, register_local
 
 BLOCKED_BY = re.compile(r"(?im)^\s*blocked by\s*:?\s+\S+")
@@ -35,6 +36,8 @@ class Result:
     items: tuple[Item, ...]
     workers: int
     state_hash: str
+    unreadable: int = 0
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,17 @@ class LocalFileAdapter:
 class ProjectBoardAdapter:
     """Read only mapped cards with bounded REST calls; never list project items."""
 
-    def __init__(self, board: boardmap.BoardMap, transport: boardmap.Transport):
+    def __init__(
+        self,
+        board: boardmap.BoardMap,
+        transport: boardmap.Transport,
+        budget_seconds: float = 6.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        if not 0 < budget_seconds <= 8.0:
+            raise ConfigError("ready read budget must be positive and at most 8 seconds")
+        self.budget_seconds = budget_seconds
+        self.clock = clock
         self.board = board
         self.transport = transport
 
@@ -97,12 +110,22 @@ class ProjectBoardAdapter:
             cards.learn_fields(self.board, self.transport, missing)
         items: list[dict[str, Any]] = []
         running: set[str] = set()
+        unreadable = 0
+        truncated = False
+        start = self.clock()
         for ident, item_id in sorted(self.board.items.items()):
-            owner, repo, number = boardmap.parse_key(ident)
-            values = cards.current_values(self.board, self.transport, ident, item_id, names)
-            answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
-            if not isinstance(answer, dict):
-                raise ConfigError("ready source issue read returned no object")
+            if self.clock() - start >= self.budget_seconds:
+                truncated = True
+                break
+            try:
+                owner, repo, number = boardmap.parse_key(ident)
+                values = cards.current_values(self.board, self.transport, ident, item_id, names)
+                answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
+                if not isinstance(answer, dict):
+                    raise ConfigError("ready source issue read returned no object")
+            except (ApiError, MalformedDataError, ConfigError):
+                unreadable += 1
+                continue
             status, agent = values["Status"], values["Agent"]
             if status == "In progress" and isinstance(agent, str) and agent:
                 running.add(agent)
@@ -117,7 +140,7 @@ class ProjectBoardAdapter:
                     "agent_running": isinstance(agent, str) and bool(agent),
                 }
             )
-        return {"workers": len(running), "items": items}
+        return {"workers": len(running), "items": items, "unreadable": unreadable, "truncated": truncated}
 
 
 def blocked_ids(path: Path | None) -> set[str]:
@@ -143,6 +166,15 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
     workers = data.get("workers", 0)
     if not isinstance(raw, list) or isinstance(workers, bool) or not isinstance(workers, int):
         raise ConfigError("ready source has invalid items or worker count")
+    unreadable = data.get("unreadable", 0)
+    truncated = data.get("truncated", False)
+    if (
+        isinstance(unreadable, bool)
+        or not isinstance(unreadable, int)
+        or unreadable < 0
+        or not isinstance(truncated, bool)
+    ):
+        raise ConfigError("ready source has invalid read status")
     denied = blocked_ids(owner_blocked)
     items: list[Item] = []
     for row in raw:
@@ -164,7 +196,7 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
             continue
         items.append(Item(ident, number, title, str(row.get("priority", ""))))
     items.sort(key=lambda x: (x.priority, x.number, x.ident))
-    return Result(tuple(items), workers, state_hash([x.ident for x in items], workers))
+    return Result(tuple(items), workers, state_hash([x.ident for x in items], workers), unreadable, truncated)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

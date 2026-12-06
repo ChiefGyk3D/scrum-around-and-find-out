@@ -21,17 +21,20 @@ import select
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 from safo import output
 from safo.bounded import loads
 from safo.ready import QueueScan, QueueSourceAdapter, Result
 
+IDLE_READ_DEADLINE_SECONDS = 8.0
 DEFAULT_FLOOR = 6
 DEFAULT_WINDOW = 300.0
 GH_TIMEOUT = 10.0
@@ -599,11 +602,52 @@ def log_row(env: Mapping[str, str], row: dict[str, Any]) -> bool:
     return True
 
 
+def read_before_deadline(source: Callable[[], Any], deadline: float) -> Any:
+    """Bound even a single stalled read; abandoned readers cannot hold the hook open."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    completed = threading.Event()
+    values: list[Any] = []
+
+    def read() -> None:
+        try:
+            values.append((True, source()))
+        except Exception as err:
+            values.append((False, err))
+        finally:
+            completed.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    if not completed.wait(left) or time.monotonic() >= deadline:
+        raise TimeoutError
+    ok, value = values[0]
+    if not ok:
+        raise value
+    return value
+
+
 def decide(
     payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """(output, decision, row fields). Every source failure is reported in the notes, never raised."""
-    cfg = load_config(env)
+    deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    try:
+        cfg = read_before_deadline(lambda: load_config(env), deadline)
+    except TimeoutError:
+        note = "config: the configuration could not be read in time"
+        return (
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}"),
+            "degraded",
+            {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
+        )
+    except Exception:
+        note = "config: idle-check.json unreadable"
+        return (
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}"),
+            "degraded",
+            {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
+        )
     if env.get("SAFO_READY_FILE") or "SAFO_IDLE_QUEUE" not in env:
         from safo import boardmap
         from safo.credentials import find_gh
@@ -612,37 +656,95 @@ def decide(
         statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
         denied = env.get("SAFO_OWNER_BLOCKED_FILE")
         ready_file = env.get("SAFO_READY_FILE")
-        adapter = (
-            LocalFileAdapter(Path(ready_file))
-            if ready_file
-            else ProjectBoardAdapter(
-                boardmap.load(boardmap.map_path(env)),
-                boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+
+        def read_ready() -> Result:
+            adapter = (
+                LocalFileAdapter(Path(ready_file))
+                if ready_file
+                else ProjectBoardAdapter(
+                    boardmap.load(boardmap.map_path(env)),
+                    boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+                )
             )
-        )
-        result = collect(adapter, statuses, Path(denied) if denied else None)
-        owner_answered = owner_message_answered(payload)
-        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_answered)
-        kind = "block" if blocked else ("warn" if answer else "allow")
-        return (
-            answer,
-            kind,
-            {
-                "running": result.workers,
-                "ready": len(result.items),
-                "floor": as_int(cfg.get("cap"), 6),
-                "skipped_untrusted": 0,
-                "degraded": [],
-            },
-        )
-    return decide_queue(payload, env, runner, now, cfg)
+            return collect(adapter, statuses, Path(denied) if denied else None)
+
+        notes: list[str] = []
+        try:
+            result = read_before_deadline(read_ready, deadline)
+        except TimeoutError:
+            result = Result((), 0, "", truncated=True)
+        if result.unreadable:
+            notes.append(f"ready: {result.unreadable} cards could not be read")
+        if result.truncated:
+            notes.append("ready: the card read stopped at its time budget")
+        workers: int | None = result.workers
+        if not ready_file:
+            busy: list[str] = []
+            window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
+            sources = (
+                ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
+                ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
+            )
+            failures = 0
+            for name, source in sources:
+                try:
+                    busy.extend(read_before_deadline(source, deadline))
+                except TimeoutError:
+                    notes.append("workers: the worker count could not be read in time")
+                    failures += 1
+                except Degraded as err:
+                    notes.append(str(err))
+                    failures += 1
+                except Exception:
+                    notes.append(f"{name}: unexpected failure reading the running workers")
+                    failures += 1
+            workers = None if failures else len(busy)
+        fields = {
+            "running": workers,
+            "ready": len(result.items),
+            "floor": as_int(cfg.get("cap"), 6),
+            "skipped_untrusted": 0,
+            "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
+            "degraded_notes": notes,
+        }
+        if workers is None:
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text), "degraded", fields
+        result = replace(result, workers=workers)
+        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_message_answered(payload))
+        if answer:
+            key = "reason" if "reason" in answer else "systemMessage"
+            answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in notes)
+            return answer, "block" if blocked else "warn", fields
+        if notes:
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text), "degraded", fields
+        return {}, "allow", fields
+    return decide_queue(payload, env, runner, now, cfg, deadline)
 
 
 def decide_queue(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    cfg: Mapping[str, Any],
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """The `SAFO_IDLE_QUEUE` input (queue files, open pull requests) decided by the same policy as every other input."""
-    result, scan = QueueSourceAdapter(lambda: scan_queue_sources(payload, env, runner, now, cfg)).result()
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    try:
+        result, scan = read_before_deadline(
+            lambda: QueueSourceAdapter(lambda: scan_queue_sources(payload, env, runner, now, cfg, deadline)).result(),
+            deadline,
+        )
+    except TimeoutError:
+        result = None
+        scan = QueueScan(None, (), ("workers: the worker count could not be read in time",))
+    except Exception:
+        result = None
+        scan = QueueScan(None, (), ("queue: the sources could not be read",))
     if result is None:  # the running workers are unknown: no policy decision on a guess, only a notice
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
         fields: dict[str, Any] = {
@@ -652,6 +754,7 @@ def decide_queue(
             "skipped_untrusted": scan.skipped,
         }
         fields["degraded"] = [n.split(":")[0] for n in scan.notes]
+        fields["degraded_notes"] = list(scan.notes)
         notice = degraded_notice(env, now, text)
         return notice, "degraded", fields
     answer, blocked = apply_policy(
@@ -660,6 +763,7 @@ def decide_queue(
     fields = {"running": result.workers, "ready": len(result.items), "floor": queue_cap(cfg)}
     fields["skipped_untrusted"] = scan.skipped
     fields["degraded"] = [n.split(":")[0] for n in scan.notes]
+    fields["degraded_notes"] = list(scan.notes)
     if answer:
         key = "reason" if "reason" in answer else "systemMessage"
         answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in scan.notes)
@@ -676,10 +780,17 @@ def queue_cap(cfg: Mapping[str, Any]) -> int:
 
 
 def scan_queue_sources(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    cfg: Mapping[str, Any],
+    deadline: float | None = None,
 ) -> QueueScan:
     """The input of `SAFO_IDLE_QUEUE`: running workers, queue-file items and open pull requests that need work. Every
     source failure is a note, never raised; the idle policy decides what to do with the result."""
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
     window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
     notes: list[str] = []
     busy: list[str] = []
@@ -689,7 +800,9 @@ def scan_queue_sources(
     )
     for name, source in sources:  # each source on its own: one failing never hides the other
         try:
-            busy.extend(source())
+            busy.extend(read_before_deadline(source, deadline))
+        except TimeoutError:
+            notes.append("workers: the worker count could not be read in time")
         except Degraded as err:
             notes.append(str(err))
         except Exception:
@@ -697,23 +810,39 @@ def scan_queue_sources(
     ready: list[str] = []
     try:
         default_queue = [str(Path(env.get("HOME", "")) / DEFAULT_QUEUE)]
-        ready.extend(read_queues(list(cfg.get("queue_paths", default_queue))))
+        ready.extend(read_before_deadline(lambda: read_queues(list(cfg.get("queue_paths", default_queue))), deadline))
+    except TimeoutError:
+        notes.append("queue: the queue could not be read in time")
     except Degraded as err:
         notes.append(str(err))
     repos = cfg.get("repos")
     try:
-        repos = repos if isinstance(repos, list) else tracked_repos(env)
+        repos = repos if isinstance(repos, list) else read_before_deadline(lambda: tracked_repos(env), deadline)
+    except TimeoutError:
+        notes.append("repos: the repositories could not be read in time")
+        repos = []
     except Degraded as err:
         notes.append(str(err))
         repos = []
     where = log_path(env).parent
     ttl = as_float(cfg.get("cache_seconds"), DEFAULT_CACHE) if str(cfg.get("cache_seconds")) != "0" else 0.0
-    prs = cached_prs(env, repos, ttl, now) if ttl else None
-    if prs is None:
-        prs, pr_notes = fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/"))
-        notes += pr_notes
-        if ttl and not pr_notes:
-            store_prs(env, repos, prs, now)  # only a complete scan is cached, so a failure is never served again
+    try:
+        prs = read_before_deadline(lambda: cached_prs(env, repos, ttl, now), deadline) if ttl else None
+        if prs is None:
+            prs, pr_notes = read_before_deadline(
+                lambda: fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/")), deadline
+            )
+            notes += pr_notes
+            if ttl and not pr_notes:
+                read_before_deadline(
+                    lambda: store_prs(env, repos, cast(list[tuple[str, dict[str, Any]]], prs), now), deadline
+                )
+    except TimeoutError:
+        notes.append("prs: the pull requests could not be read in time")
+        prs = []
+    except Exception:
+        notes.append("prs: the pull requests could not be read")
+        prs = []
     exempt = {x for x in cfg.get("exempt", []) if isinstance(x, str)}
     trusted = cfg.get("trusted_authors")
     allow = {login_key(a) for a in trusted if isinstance(a, str)} if isinstance(trusted, list) else set()
@@ -721,7 +850,7 @@ def scan_queue_sources(
         prs, "\n".join(busy), exempt, cfg.get("include_unreviewed") is True, allow, cfg.get("allow_forks") is True
     )
     ready.extend(found)
-    unknown = any(n.startswith(("agents:", "processes:")) for n in notes)
+    unknown = any(n.startswith(("agents:", "processes:", "workers:")) for n in notes)
     return QueueScan(None if unknown else len(busy), tuple(ready), tuple(notes), skipped)
 
 
