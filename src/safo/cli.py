@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import datetime as dt
 import os
+import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -196,6 +197,19 @@ def person_at_a_terminal() -> bool:
 
 
 def run() -> None:
+    if "idlealarm" in sys.argv[1:]:
+
+        def expired(signum: int, frame: Any) -> None:
+            try:
+                os.set_blocking(2, False)
+                os.write(2, b"idle alarm deadline exceeded\n")
+            except OSError:
+                pass
+            finally:
+                os._exit(0)
+
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, 25)
     early = wrapper.early_refusal(sys.argv[1:], os.environ)  # first of all: a startup variable beside `gemini` (#267)
     if early is not None:
         raise SystemExit(early)

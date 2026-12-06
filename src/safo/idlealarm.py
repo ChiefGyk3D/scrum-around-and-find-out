@@ -179,19 +179,28 @@ def notify(text: str, env: Mapping[str, str]) -> bool:
     }
     child_env["PATH"] = "/usr/bin:/bin"
     program = find_executable("notify-send", {**env, "PATH": child_env["PATH"]}, home_ok=True)
-    if program:
-        return (
-            subprocess.run(  # noqa: S603 - executable resolved from fixed system paths
-                [program, "--", "SAFO idle alarm", text],
-                env=child_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            ).returncode
-            == 0
-        )
-    return False
+    if not program:
+        return False
+    child = subprocess.Popen(  # noqa: S603 - executable resolved from fixed system paths
+        [program, "--", "SAFO idle alarm", text],
+        env=child_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        return child.wait(timeout=3) == 0
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=0.5)
+        # Kill the group even if its leader exited: descendants may still be alive.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=0.5)
+        return False
 
 
 def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalContext | None = None) -> str:
@@ -283,21 +292,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
-    def expired(signum: int, frame: Any) -> None:
-        raise TimeoutError("deadline")
-
-    previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, 29)
-    try:
-        dry = args.idlealarm_action == "status" or args.dry_run
-        decision = check(ctx.env, time.time(), dry=dry, ctx=ctx)
-        if dry:
-            ctx.say(decision)
-    except Exception:  # noqa: S110 - the timer must fail silently
-        pass
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+    dry = args.idlealarm_action == "status" or args.dry_run
+    decision = check(ctx.env, time.time(), dry=dry, ctx=ctx)
+    if dry:
+        ctx.say(decision)
     return 0
 
 

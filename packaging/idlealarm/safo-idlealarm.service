@@ -12,5 +12,6 @@ ProtectHome=read-only
 ReadWritePaths=%h/.local/state/safo
 MemoryMax=256M
 CPUQuota=50%
-TimeoutStartSec=60
+TimeoutStartSec=45
+RuntimeMaxSec=45
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

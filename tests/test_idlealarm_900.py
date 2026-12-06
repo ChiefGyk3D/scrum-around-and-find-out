@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import configparser
+import contextlib
 import io
 import json
 import os
@@ -134,27 +135,6 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path: Any, monkeypatch: Any, 
     assert "SECRET TITLE" not in (state / "idlealarm.log").read_text()
 
 
-def test_runtime_cap_fails_open(tmp_path: Any, monkeypatch: Any) -> None:
-    import argparse
-    import datetime
-    import time
-
-    from safo.context import LocalContext
-
-    def block(ctx: Any) -> Result:
-        time.sleep(40)
-        return result("a/b#1")
-
-    monkeypatch.setattr(idlealarm, "read_ready", block)
-    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("sent"))
-    out = io.StringIO()
-    ctx = LocalContext(out, {"HOME": str(tmp_path)}, datetime.datetime.now())
-    start = time.monotonic()
-    assert idlealarm.run(ctx, argparse.Namespace(idlealarm_action="check", dry_run=False)) == 0
-    assert time.monotonic() - start < 32
-    assert out.getvalue() == ""
-
-
 def test_hardening_values() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
     service = configparser.ConfigParser(interpolation=None)
@@ -167,7 +147,8 @@ def test_hardening_values() -> None:
         "ReadWritePaths": "%h/.local/state/safo",
         "MemoryMax": "256M",
         "CPUQuota": "50%",
-        "TimeoutStartSec": "60",
+        "TimeoutStartSec": "45",
+        "RuntimeMaxSec": "45",
         "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX",
     }
     for key, value in expected.items():
@@ -226,9 +207,12 @@ def test_untrusted_path_notifier_never_runs(tmp_path: Any, monkeypatch: Any) -> 
 def test_notification_arguments_and_environment(monkeypatch: Any) -> None:
     calls: list[Any] = []
     monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: "/usr/bin/notify-send")
-    monkeypatch.setattr(
-        subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)) or subprocess.CompletedProcess(args, 0)
-    )
+
+    class Child:
+        def wait(self, timeout: float) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)) or Child())
     idlealarm.notify("--leading text", {"SECRET_VALUE": "secret", "DISPLAY": ":1", "PATH": "/hostile"})
     args, kwargs = calls[0]
     assert args[0] == ["/usr/bin/notify-send", "--", "SAFO idle alarm", "--leading text"]
@@ -284,13 +268,20 @@ def test_notification_retry_and_rearm(tmp_path: Any, monkeypatch: Any, failure: 
         idlealarm, "find_executable", lambda *args, **kwargs: None if failure == "absent" else "/usr/bin/notify-send"
     )
 
-    def run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(1)
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired("notify-send", 3)
-        return subprocess.CompletedProcess(args, 1)
+    class Child:
+        pid = 123
 
-    monkeypatch.setattr(subprocess, "run", run)
+        def wait(self, timeout: float) -> int:
+            if failure == "timeout" and timeout == 3:
+                raise subprocess.TimeoutExpired("notify-send", 3)
+            return 1
+
+    def popen(*args: Any, **kwargs: Any) -> Child:
+        calls.append(1)
+        return Child()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", lambda *args: None)
     assert idlealarm.check(env, 2000) == "alarm"
     saved = json.loads((state / "idlealarm.json").read_text())
     assert saved["status"] == "notify-failed" and saved["attempts"] == 1 and saved["last_attempt"] == 2000
@@ -396,3 +387,43 @@ def test_dry_run_state_tree_unchanged(tmp_path: Path, monkeypatch: Any, action: 
     args = ["idlealarm", action] + (["--dry-run"] if action == "check" else [])
     assert _run(args, env={"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}, out=io.StringIO()) == 0
     assert snapshot() == before
+
+
+def test_entry_deadline_covers_hung_startup() -> None:
+    import sys
+
+    code = """
+import signal, sys, time
+from safo import cli
+original = signal.setitimer
+def fast(which, seconds, *args):
+    assert seconds == 25
+    return original(which, 0.2, *args)
+signal.setitimer = fast
+cli.wrapper.early_refusal = lambda *args: time.sleep(10)
+sys.argv = ["safo", "idlealarm", "check"]
+cli.run()
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=4, check=False)  # noqa: S603
+    assert proc.returncode == 0
+
+
+def test_notifier_kills_term_ignoring_child(tmp_path: Any, monkeypatch: Any) -> None:
+    import time
+
+    script = tmp_path / "notifier"
+    marker = tmp_path / "ready"
+    script.write_text(f"#!/bin/sh\ntrap '' TERM\necho $$ > '{marker}'\nwhile :; do sleep 1; done\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: str(script))
+    started = time.monotonic()
+    assert not idlealarm.notify("test", {})
+    assert marker.exists()
+    pid = int(marker.read_text())
+    try:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, 9)
+    assert time.monotonic() - started < 6
