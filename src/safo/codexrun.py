@@ -94,6 +94,7 @@ import fcntl
 import hashlib
 import os
 import pwd
+import re
 import secrets
 import shutil
 import signal
@@ -653,6 +654,7 @@ class RunConfig:
     confine: bool
     ro_paths: tuple[str, ...]
     rw_paths: tuple[str, ...]
+    cpu_slice: str | None = None
     network_hosts: tuple[str, ...] = agentpolicy.DEFAULT_IMPLEMENTER_HOSTS  # policy only; the sandbox stays offline
 
 
@@ -735,8 +737,55 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
         confine=confine,
         ro_paths=_path_list(config, "ro_paths", home),
         rw_paths=_path_list(config, "rw_paths", home),
+        cpu_slice=_cpu_slice(config),
         network_hosts=_network_hosts(config),
     )
+
+
+def _cpu_slice(config: Mapping[str, object]) -> str | None:
+    runner = config.get("runner", {})
+    if not isinstance(runner, dict):
+        raise CodexRunError('the config key "runner" must be an object; nothing was run')
+    value = runner.get("cpu_slice")
+    if value is None and "cpu_slice" not in runner:
+        return None
+    if not isinstance(value, str) or len(value) > 255 or not re.fullmatch(r"[A-Za-z0-9_.-]+\.slice", value):
+        raise CodexRunError('the config key "runner.cpu_slice" must be a valid slice name; nothing was run')
+    return value
+
+
+def runtime_dir(caller_env: Mapping[str, str]) -> str:
+    uid = os.getuid()
+    expected = f"/run/user/{uid}"
+    candidate = caller_env.get("XDG_RUNTIME_DIR", expected)
+    try:
+        info = os.lstat(candidate)
+    except OSError:
+        raise CodexRunError("runner.cpu_slice requires a private, owned XDG_RUNTIME_DIR; nothing was run") from None
+    if candidate != expected or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise CodexRunError("runner.cpu_slice requires a private, owned XDG_RUNTIME_DIR; nothing was run")
+    return candidate
+
+
+def scope_argv(argv: list[str], cpu_slice: str | None, path: str) -> list[str]:
+    if cpu_slice is None:
+        return argv
+    executable = shutil.which("systemd-run", path=path)
+    if executable is None:
+        raise CodexRunError("runner.cpu_slice requires systemd-run on PATH; nothing was run")
+    return [
+        executable,
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--slice={cpu_slice}",
+        "--",
+        "/usr/bin/env",
+        "-u",
+        "XDG_RUNTIME_DIR",
+        *argv,
+    ]
 
 
 def _network_hosts(config: dict[str, Any]) -> tuple[str, ...]:
@@ -994,12 +1043,13 @@ def ledger_row(
     run: str,
     status: str,
     confined: bool,
+    cpu_slice: str | None = None,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output. Two rows per run share `run`: `started` (written
     before codex starts; no row, no run) and `finished`. A `started` row with no `finished` row is a run that did not
     end cleanly or could not be recorded."""
     spec = SPECS[cls]
-    return {
+    row: dict[str, object] = {
         "run": run,
         "status": status,
         "confined": confined,
@@ -1014,6 +1064,9 @@ def ledger_row(
         "prompt_bytes": len(prompt.data),
         "prompt_sha256": prompt.sha256,
     }
+    if cpu_slice is not None:
+        row["cpu_slice"] = cpu_slice
+    return row
 
 
 def append_row(fd: int, row: Mapping[str, object]) -> None:
@@ -1168,7 +1221,6 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
-    del caller_env  # nothing is inherited from the caller: not PATH, not CODEX_HOME
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
     confined_class = spec.root == "empty"
@@ -1204,11 +1256,26 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         if confined:
             argv = confine_argv(cfg, argv, root, meta, result, home)
         env = child_env(home, cfg.codex, cfg.node, cfg.codex_home, meta)
+        argv = scope_argv(argv, cfg.cpu_slice, env["PATH"])
+        if cfg.cpu_slice is not None:
+            env["XDG_RUNTIME_DIR"] = runtime_dir(caller_env)
         if worktree and worktree_identity(worktree, home) != identity:
             raise CodexRunError("the worktree was replaced after it was checked; nothing was run")
         try:  # no row, no run: the audit trail is written BEFORE codex starts
             append_row(
-                ledger, ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", confined=confined)
+                ledger,
+                ledger_row(
+                    cls,
+                    prompt,
+                    None,
+                    None,
+                    0.0,
+                    now,
+                    run=run_id,
+                    status="started",
+                    confined=confined,
+                    cpu_slice=cfg.cpu_slice,
+                ),
             )
         except OSError:
             raise CodexRunError("the ledger row could not be written; nothing was run") from None
@@ -1237,6 +1304,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             run=run_id,
             status="finished",
             confined=confined,
+            cpu_slice=cfg.cpu_slice,
         )
         try:
             append_row(ledger, row)
