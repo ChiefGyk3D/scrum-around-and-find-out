@@ -141,3 +141,5 @@ Local-file worker metadata is ignored by the Stop hook; it records an ignored-co
 F13 log ordering (#848): A block is logged before its policy state is published. If the log is unsafe or unavailable, the hook warns without recording a block, so the next eligible event can block.
 
 Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
+
+Before notification, the alarm durably records an attempt with a unique identifier. An interrupted attempt suppresses repeat notifications for ten minutes; thereafter it follows the existing bounded retry schedule. An interruption before delivery can therefore delay or suppress a notification. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.

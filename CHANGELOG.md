@@ -1,4 +1,6 @@
 # Changelog
+
+- Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
 - Fix (#900): isolate the idle alarm unit verification executable from the test home.
 - Fix (#900): stop silently when all numbered idle alarm quarantine slots are obstructed.
 - Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.

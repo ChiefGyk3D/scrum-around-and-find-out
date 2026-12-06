@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -804,3 +805,58 @@ def test_version_request_does_not_arm_deadline(monkeypatch: Any) -> None:
     monkeypatch.setattr(wrapper, "early_refusal", lambda *args: 0)
     with pytest.raises(SystemExit):
         cli.run()
+
+
+@pytest.mark.parametrize("content", [b"{bad}", b'{"version":1,', b"\xff"])
+def test_corrupt_decoding_recovers_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, content: bytes
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    path = state / "idlealarm.json"
+    path.write_bytes(content)
+    os.chmod(path, 0o600)
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    assert idlealarm.check(env, 2000) == "no ready cards"
+    assert (state / "idlealarm.json.bad").read_bytes() == content
+    assert json.loads(path.read_text()) == {"version": 1, "status": "quiet"}
+    assert idlealarm.check(env, 2001) == "no ready cards"
+    assert len(list(state.glob("idlealarm.json.bad*"))) == 1
+    assert not (state / "idlealarm.log").exists()
+    assert capsys.readouterr() == ("", "")
+
+
+def test_interrupted_notification_is_claimed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    sent: list[int] = []
+
+    def interrupted(*args: Any) -> bool:
+        sent.append(1)
+        os.kill(os.getpid(), signal.SIGALRM)
+        return True
+
+    def alarm_handler(signum: int, frame: Any) -> None:
+        raise SystemExit(0)
+
+    monkeypatch.setattr(idlealarm, "notify", interrupted)
+    previous = signal.signal(signal.SIGALRM, alarm_handler)
+    try:
+        with pytest.raises(SystemExit):
+            idlealarm.check(env, 2000)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert json.loads((state / "idlealarm.json").read_text())["status"] == "claimed"
+    assert idlealarm.check(env, 2001) == "already alerted"
+    assert sent == [1]
+    assert idlealarm.check(env, 2600) == "notify-failed"
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: sent.append(1) or True)
+    assert idlealarm.check(env, 2900) == "alarm"
+    assert sent == [1, 1]

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import boardmap
-from safo.bounded import DuplicateKeyError, loads
+from safo.bounded import loads
 from safo.context import LocalContext
 from safo.credentials import find_executable, find_gh
 from safo.modes import LocalMode, register_local
@@ -110,18 +110,24 @@ def read_state(dfd: int) -> dict[str, Any]:
             raise ValueError("state too large")
         try:
             value = loads(data)
-        except DuplicateKeyError as exc:
-            raise InvalidSchema("duplicate state key") from exc
-        except ValueError as exc:
-            if str(exc) == "nonfinite JSON number":
-                raise InvalidSchema("invalid number") from exc
-            raise
+        except (ValueError, RecursionError) as exc:
+            raise InvalidSchema("invalid state encoding") from exc
         if not isinstance(value, dict):
             raise InvalidSchema("invalid state")
         status = value.get("status")
         required = {
             "quiet": {"version", "status"},
             "alerted": {"version", "status", "ready", "transcript", "alert_time", "observed_monotonic"},
+            "claimed": {
+                "version",
+                "status",
+                "ready",
+                "transcript",
+                "attempts",
+                "last_attempt",
+                "observed_monotonic",
+                "attempt_id",
+            },
             "notify-failed": {
                 "version",
                 "status",
@@ -153,8 +159,16 @@ def read_state(dfd: int) -> dict[str, Any]:
                 or not 0 < stamp <= 253402300799000000000
             ):
                 raise InvalidSchema("invalid identity")
-        if status == "notify-failed" and (type(value["attempts"]) is not int or not 1 <= value["attempts"] <= 6):
+        if status in ("notify-failed", "claimed") and (
+            type(value["attempts"]) is not int or not 1 <= value["attempts"] <= 6
+        ):
             raise InvalidSchema("invalid attempts")
+        if status == "claimed" and (
+            not isinstance(value["attempt_id"], str)
+            or len(value["attempt_id"]) != 32
+            or any(c not in "0123456789abcdef" for c in value["attempt_id"])
+        ):
+            raise InvalidSchema("invalid attempt")
         return value
     finally:
         os.close(fd)
@@ -415,13 +429,28 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             same = False
         if same and state.get("status") == "alerted":
             return "already alerted"
-        attempts = state.get("attempts", 0) if same and state.get("status") == "notify-failed" else 0
+        if same and state.get("status") == "claimed" and now - state["last_attempt"] < 600:
+            return "already alerted"
+        attempts = state.get("attempts", 0) if same and state.get("status") in ("notify-failed", "claimed") else 0
         if attempts and (attempts >= 6 or now - state["last_attempt"] < 900):
             return "notify-failed"
         if not dry and dfd is not None:
             text = f"{len(result.items)} ready cards; no transcript activity for {threshold} minutes"
             if not attempts:
                 log(dfd, text)
+            publish(
+                dfd,
+                {
+                    "version": 1,
+                    **identity,
+                    **{k: state[k] for k in ("last_diagnostic",) if k in state},
+                    "status": "claimed",
+                    "attempt_id": secrets.token_hex(16),
+                    "attempts": attempts + 1,
+                    "last_attempt": now,
+                    "observed_monotonic": time.monotonic(),
+                },
+            )
             success = False
             with contextlib.suppress(Exception):
                 success = notify(text, env)
@@ -461,7 +490,10 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 if lock is None:
                     lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                diagnostic_state = read_state(dfd)
+                try:
+                    diagnostic_state = read_state(dfd)
+                except InvalidSchema:
+                    return "error"
                 message = (
                     "transcript scan budget exhausted: 1"
                     if isinstance(error, ScanBudget)
