@@ -27,6 +27,13 @@ from safo.ready import LocalFileAdapter, ProjectBoardAdapter, Result, collect
 
 CAP = 4096
 LOG_CAP = 65536
+SCAN_ENTRIES = 20_000
+SCAN_DEPTH = 8
+SCAN_SECONDS = 5
+
+
+class ScanBudget(OSError):
+    """The transcript scan exceeded a budget."""
 
 
 class UnsafeState(OSError):
@@ -156,19 +163,49 @@ def read_ready(ctx: LocalContext) -> Result:
     return collect(adapter, statuses, Path(blocked) if blocked else None)
 
 
-def newest(path: Path) -> int:
-    if not path.is_dir():
-        raise OSError("transcript directory unavailable")
-    found = []
-    for root, dirs, files in os.walk(path, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
-        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
-        for name in files:
-            info = (Path(root) / name).stat(follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode):
-                found.append(info.st_mtime_ns)
-    if not found:
-        raise OSError("no transcripts")
-    return max(found)
+def newest(path: Path, deadline: float | None = None) -> int:
+    """Find the newest regular file without following links, within fixed budgets."""
+    if deadline is None:
+        deadline = time.monotonic() + SCAN_SECONDS
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    root = os.open("/", flags)
+    stack: list[tuple[int, int]] = []
+    try:
+        for part in path.absolute().parts[1:]:
+            child = os.open(part, flags, dir_fd=root)
+            os.close(root)
+            root = child
+        stack.append((root, 0))
+        root = -1
+        maximum = 0
+        found = False
+        count = 0
+        while stack:
+            fd, depth = stack.pop()
+            try:
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        count += 1
+                        if count > SCAN_ENTRIES or time.monotonic() >= deadline:
+                            raise ScanBudget("scan budget exhausted")
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode):
+                            maximum = max(maximum, info.st_mtime_ns)
+                            found = True
+                        elif stat.S_ISDIR(info.st_mode):
+                            if depth >= SCAN_DEPTH:
+                                raise ScanBudget("scan depth exhausted")
+                            stack.append((os.open(entry.name, flags, dir_fd=fd), depth + 1))
+            finally:
+                os.close(fd)
+        if not found:
+            raise OSError("no transcripts")
+        return maximum
+    finally:
+        if root >= 0:
+            os.close(root)
+        for fd, _ in stack:
+            os.close(fd)
 
 
 def notify(text: str, env: Mapping[str, str]) -> bool:
@@ -204,6 +241,7 @@ def notify(text: str, env: Mapping[str, str]) -> bool:
 
 
 def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalContext | None = None) -> str:
+    deadline = time.monotonic() + SCAN_SECONDS
     dfd = None
     lock = None
     try:
@@ -221,7 +259,9 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             threshold = 20
             invalid_threshold = True
         result = read_ready(ctx)
-        stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"])) if result.items else 0
+        stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"]), deadline) if result.items else 0
+        if result.items and (stamp <= 0 or stamp / 1e9 > now + 300):
+            raise OSError("invalid transcript timestamp")
         try:
             dfd = directory(state_dir(env), create=not dry)
         except FileNotFoundError:
@@ -252,6 +292,8 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
         digest = hashlib.sha256(json.dumps(sorted(x.ident for x in result.items)).encode()).hexdigest()
         identity = {"ready": digest, "transcript": stamp}
         same = state.get("ready") == digest and state.get("transcript") == stamp
+        if same and now < state.get("alert_time", state.get("last_attempt", now)):
+            same = False
         if same and state.get("status") == "alerted":
             return "already alerted"
         attempts = state.get("attempts", 0) if same and state.get("status") == "notify-failed" else 0
@@ -265,10 +307,28 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             with contextlib.suppress(Exception):
                 success = notify(text, env)
             if success:
-                publish(dfd, {**identity, "status": "alerted"})
+                publish(
+                    dfd, {**identity, "status": "alerted", "alert_time": now, "observed_monotonic": time.monotonic()}
+                )
             else:
-                publish(dfd, {**identity, "status": "notify-failed", "attempts": attempts + 1, "last_attempt": now})
+                publish(
+                    dfd,
+                    {
+                        **identity,
+                        "status": "notify-failed",
+                        "attempts": attempts + 1,
+                        "last_attempt": now,
+                        "observed_monotonic": time.monotonic(),
+                    },
+                )
         return "alarm"
+    except ScanBudget:
+        if not dry:
+            with contextlib.suppress(Exception):
+                if dfd is None:
+                    dfd = directory(state_dir(env))
+                log(dfd, "transcript scan budget exhausted: 1")
+        return "error"
     except OSError:
         return "error"
     except Exception:

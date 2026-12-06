@@ -5,6 +5,7 @@
 ## Unreleased
 
 - Fix (#900): bound idle alarm startup and notifier processes, with systemd service limits.
+- Fix (#900): bound transcript scans and handle invalid timestamps and backward clock steps.
 - Fix (#900): protect idle alarm state, bound log growth, and keep status and dry runs read-only.
 
 - Fix (#900): retry failed idle notifications with a bounded schedule and retain a counts-only fallback log.

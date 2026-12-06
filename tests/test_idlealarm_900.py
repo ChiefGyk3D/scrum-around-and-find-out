@@ -427,3 +427,30 @@ def test_notifier_kills_term_ignoring_child(tmp_path: Any, monkeypatch: Any) -> 
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, 9)
     assert time.monotonic() - started < 6
+
+
+def test_scan_budget_and_no_follow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "one").write_text("x")
+    (root / "two").write_text("x")
+    monkeypatch.setattr(idlealarm, "SCAN_ENTRIES", 1, raising=False)
+    with pytest.raises(OSError):
+        idlealarm.newest(root)
+
+
+def test_timestamp_validity_and_clock_rearm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "tree"
+    root.mkdir()
+    session = root / "session"
+    session.write_text("x")
+    env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(root), "SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: True)
+    os.utime(session, (0, 0))
+    assert idlealarm.check(env, 2000) == "error"
+    os.utime(session, (2301, 2301))
+    assert idlealarm.check(env, 2000) == "error"
+    os.utime(session, (1, 1))
+    assert idlealarm.check(env, 2000) == "alarm"
+    assert idlealarm.check(env, 1900) == "alarm"
