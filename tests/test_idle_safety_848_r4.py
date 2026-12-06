@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import IO, Any, cast
 
 import pytest
 
@@ -52,26 +53,26 @@ def test_transcript_huge_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     sizes: list[int] = []
 
     class Reader:
-        def __init__(self, fd: int, mode: str):
-            self.file = original(fd, mode)
+        def __init__(self, fd: int, mode: str) -> None:
+            self.file = cast(IO[str], original(fd, mode))
 
-        def __enter__(self):
+        def __enter__(self) -> "Reader":
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, *args: object) -> None:
             self.file.close()
 
-        def fileno(self):
+        def fileno(self) -> int:
             return self.file.fileno()
 
-        def seek(self, *args):
+        def seek(self, *args: Any) -> int:
             return self.file.seek(*args)
 
-        def read(self, size):
+        def read(self, size: int) -> str:
             sizes.append(size)
             return self.file.read(size)
 
-    monkeypatch.setattr(idlecheck.os, "fdopen", Reader)
+    monkeypatch.setattr(os, "fdopen", Reader)
     assert idlecheck.owner_message_answered({"transcript_path": str(path)})
     assert sizes == [idlecheck.INPUT_CAP + 1]
 
