@@ -486,3 +486,20 @@ def test_variable_expansion_is_a_documented_gap(command: str) -> None:
 @pytest.mark.parametrize("command", ['job=pytest; "$job" &', "launcher=nohup; $launcher pytest"])
 def test_simple_literal_assignment_cooccurrence(command: str) -> None:
     assert detachguard.check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["echo $((0+" + "1" * 32750 + "))", "echo " + "$(echo " * 12 + "x" * 3000 + ")" * 12],
+)
+def test_nested_scan_work_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    with pytest.raises(detachguard.ScanBudgetError):
+        detachguard.check(command)
+    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+
+
+def test_medium_scan_work_within_budget() -> None:
+    assert not detachguard.check("echo $((0+" + "1" * 4000 + "))")

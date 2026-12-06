@@ -44,23 +44,30 @@ LONG_JOBS = frozenset(
 )
 
 
-def arithmetic_end(command: str, start: int, level: int, visit: Callable[[str, int], None] | None = None) -> int:
+def arithmetic_end(
+    command: str, start: int, level: int, state: dict[str, Any], visit: Callable[[str, int], None] | None = None
+) -> int:
     """Skip a balanced arithmetic expansion without interpreting its operators."""
+    charge(state, 3)
     depth = 2
     i = start + 3
     quote = ""
     while i < len(command):
         c = command[i]
+        charge(state, 1)
         if c == "\\" and quote != "'":
+            charge(state, min(1, len(command) - i - 1))
             i += 2
             continue
         if quote != "'" and command.startswith("$((", i):
             if level + 1 > MAX_DEPTH:
                 raise ScanBudgetError
-            i = arithmetic_end(command, i, level + 1, visit)
+            state["work"] -= 1
+            i = arithmetic_end(command, i, level + 1, state, visit)
             continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
-            body, i = substitution(command, i, level + 1)
+            state["work"] -= 1
+            body, i = substitution(command, i, level + 1, state)
             if visit is not None:
                 visit(body, level + 1)
             continue
@@ -82,31 +89,38 @@ def arithmetic_end(command: str, start: int, level: int, visit: Callable[[str, i
     raise ValueError("arithmetic")
 
 
-def substitution(command: str, start: int, level: int) -> tuple[str, int]:
+def substitution(command: str, start: int, level: int, state: dict[str, Any]) -> tuple[str, int]:
     """Extract a shell substitution, respecting nested quotes and substitutions."""
     if level > MAX_DEPTH:
         raise ValueError("depth")
     backtick = command[start] == "`"
     i = start + (1 if backtick else 2)
+    charge(state, i - start)
     begin = i
     quote = ""
     parens = 0
     pending: list[tuple[str, bool]] = []
     while i < len(command):
         c = command[i]
+        charge(state, 1)
         if not quote and command.startswith("<<<", i):
+            charge(state, 2)
             i += 3
             continue
         if not quote and command.startswith("<<", i):
+            charge(state, 1)
             i += 2
             strip = i < len(command) and command[i] == "-"
             i += int(strip)
+            charge(state, int(strip))
             while i < len(command) and command[i] in " \t":
+                charge(state, 1)
                 i += 1
             delim: list[str] = []
             q = ""
             while i < len(command) and (q or command[i] not in " \t\r\n;|&<>()"):
                 x = command[i]
+                charge(state, 1)
                 if x in "'\"":
                     if not q:
                         q = x
@@ -118,6 +132,7 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
                     i += 1
                     if i >= len(command):
                         raise ValueError("heredoc")
+                    charge(state, 1)
                     delim.append(command[i])
                 else:
                     delim.append(x)
@@ -132,7 +147,9 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
                 while True:
                     end = command.find("\n", i)
                     line = command[i:] if end < 0 else command[i:end]
-                    i = len(command) if end < 0 else end + 1
+                    next_i = len(command) if end < 0 else end + 1
+                    charge(state, next_i - i)
+                    i = next_i
                     if (line.lstrip("\t") if strip else line) == delimiter:
                         break
                     if end < 0:
@@ -140,15 +157,18 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
             pending.clear()
             continue
         if c == "\\" and quote != "'":
+            charge(state, min(1, len(command) - i - 1))
             i += 2
             continue
         if quote != "'" and command.startswith("$((", i):
-            i = arithmetic_end(command, i, level)
+            state["work"] -= 1
+            i = arithmetic_end(command, i, level, state)
             continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             if backtick and c == "`" and not quote:
                 return command[begin:i], i + 1
-            _, i = substitution(command, i, level + 1)
+            state["work"] -= 1
+            _, i = substitution(command, i, level + 1, state)
             continue
         if c in "'\"":
             if not quote:
@@ -212,6 +232,12 @@ class ScanBudgetError(Exception):
     """The scanner exhausted its bounded work allowance."""
 
 
+def charge(state: dict[str, Any], amount: int) -> None:
+    state["work"] += amount
+    if state["work"] > MAX_WORK:
+        raise ScanBudgetError
+
+
 def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) -> bool:
     """Find detach constructs and long-job sequences anywhere in the command."""
     if len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND:
@@ -235,9 +261,7 @@ def _scan(
 ) -> None:
     if level > MAX_DEPTH:
         raise ScanBudgetError
-    state["work"] += len(command)
-    if state["work"] > MAX_WORK:
-        raise ScanBudgetError
+    charge(state, len(command))
     word: list[str] = []
     segment: list[tuple[str, bool]] = []
     started = False
@@ -284,12 +308,14 @@ def _scan(
         if quote != "'" and command.startswith("$((", i):
             started = True
             unquoted = False
-            i = arithmetic_end(command, i, level, lambda body, nested: _scan(body, patterns, prefixes, state, nested))
+            i = arithmetic_end(
+                command, i, level, state, lambda body, nested: _scan(body, patterns, prefixes, state, nested)
+            )
             continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             flush()
             try:
-                body, end = substitution(command, i, level + 1)
+                body, end = substitution(command, i, level + 1, state)
             except ValueError as exc:
                 if str(exc) == "depth":
                     raise ScanBudgetError from exc
