@@ -873,9 +873,8 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   SAFO session; if it did not, a sub-agent's watch would be flagged as the lead's (a warning in `warn` mode, a denial in
   `block`). Test that in a disposable session before `block`.
 
-- The approval token is forgeable (see rule 2). A channel the model cannot write to, such as a signed or
-  session-bound approval the maintainer issues outside the conversation, is future work; v0.1.0 has none, and nothing in
-  `block` mode should be read as proof of approval.
+- The approval token is forgeable (see rule 2). Signed key approvals provide a separate single-use option; they are not
+  bound to a session or brief. See [key approval setup](key-approval-apply.md).
 - Directory checks look at the SAFO directory itself, not the path above it, and the installer's own lock and temp file
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
@@ -891,3 +890,7 @@ Model approvals may use a signed, single-use key approval or the existing token.
 nonempty list of distinct supported methods to restrict them. Verification or
 storage failures reject key approval for gated models. The decision log records
 only the method used, not the approval or its reason.
+
+A key approval binds the model, creation and expiry times, a nonce and a digest of the reason. It expires after at most
+15 minutes and is consumed once. The verified signed text must be canonical. A missing key or verifier failure refuses
+key approval for gated models; ungated work is unaffected. The token remains available when enabled.

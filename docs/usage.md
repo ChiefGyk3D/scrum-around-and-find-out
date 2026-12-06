@@ -14,6 +14,17 @@ safo hooks install                  # make Claude Code enforce the routing rules
 safo hooks status                   # the guard mode and what it has logged
 ```
 
+## Approve a gated model
+
+At a terminal, after [setting up a hardware key](key-approval-apply.md), run:
+
+```sh
+safo approve opus --reason "Explain the need for this model"
+```
+
+Touch the key and enter its PIN when prompted. The approval expires in 15 minutes and permits one matching gated
+dispatch. It binds the model and a digest of the reason, but no session or brief. The token remains an option if enabled.
+
 ## What stays on your machine
 
 `safo usage` reads files and runs commands on this machine, read-only, and sends nothing about your sessions anywhere.
