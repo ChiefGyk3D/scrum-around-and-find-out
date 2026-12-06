@@ -164,7 +164,10 @@ def publish(dfd: int, value: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(name, "idlealarm.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(name, dir_fd=dfd)
@@ -183,9 +186,11 @@ def log(dfd: int, text: str) -> None:
                 pass
             else:
                 os.close(previous)
+            os.fsync(fd)
             os.close(fd)
             fd = -1
             os.replace("idlealarm.log", "idlealarm.log.1", src_dir_fd=dfd, dst_dir_fd=dfd)
+            os.fsync(dfd)
             fd = safe_file(dfd, "idlealarm.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, capped=False)
         if os.write(fd, data) != len(data):
             raise OSError("short log write")
@@ -331,7 +336,13 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 state = read_state(dfd)
             except InvalidSchema:
                 if not dry:
+                    invalid = safe_file(dfd, "idlealarm.json", os.O_RDONLY)
+                    try:
+                        os.fsync(invalid)
+                    finally:
+                        os.close(invalid)
                     os.replace("idlealarm.json", "idlealarm.json.bad", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.fsync(dfd)
                 state = {}
                 if not dry:
                     publish(dfd, {"version": 1, "status": "quiet"})

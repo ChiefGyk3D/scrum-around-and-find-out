@@ -636,3 +636,41 @@ def test_invalid_versioned_state_recovers(tmp_path: Path, monkeypatch: Any, chan
     assert idlealarm.check(env, 2000) == "alarm"
     assert idlealarm.check(env, 2001) == "already alerted"
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("operation", ["publish", "quarantine", "rotation"])
+def test_durable_rename_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd: int) -> None:
+        events.append("directory sync" if os.path.samestat(os.fstat(fd), tmp_path.stat()) else "file sync")
+        real_fsync(fd)
+
+    def replace(src: str, dst: str, **kwargs: Any) -> None:
+        events.append("rename")
+        real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    if operation == "quarantine":
+        path = tmp_path / "idlealarm.json"
+        path.write_text('{"status": 7}')
+        path.chmod(0o600)
+        monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+        idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, 2000)
+        assert events[:3] == ["file sync", "rename", "directory sync"]
+    else:
+        if operation == "rotation":
+            path = tmp_path / "idlealarm.log"
+            path.write_bytes(b"x" * idlealarm.LOG_CAP)
+            path.chmod(0o600)
+        dfd = idlealarm.directory(tmp_path)
+        try:
+            if operation == "publish":
+                idlealarm.publish(dfd, {"version": 1, "status": "quiet"})
+            else:
+                idlealarm.log(dfd, "x")
+        finally:
+            os.close(dfd)
+        assert events == ["file sync", "rename", "directory sync"]

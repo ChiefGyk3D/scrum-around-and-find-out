@@ -1,4 +1,5 @@
 # Changelog
+- Fix (#900): make idle alarm state publication, quarantine, and log rotation durable across crashes.
 - Fix (#900): validate versioned idle alarm state and recover invalid records.
 
 - Fix (#900): rate-limit idle alarm check failure diagnostics using persistent state.
