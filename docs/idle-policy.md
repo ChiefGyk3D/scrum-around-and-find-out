@@ -15,6 +15,7 @@ At a Stop event, idle means `running workers < idle.cap` and at least one ready 
 block is newer than the minimum gap, the hourly cap was reached, or the hook cannot prove that the owner's latest
 message has already been answered. Suppression warns without blocking. Internal failures allow the stop and emit at
 most one degraded notice per hour. Logs contain counts only.
+A registry entry without a pid cannot be confirmed on its own; it is reported as degraded and not counted unless a matching process confirms it.
 
 | JSON key | environment | default |
 |---|---|---|
@@ -30,8 +31,8 @@ value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB
 log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
 
 State lives in `idle-policy.json` beside the idle log (`SAFO_IDLE_LOG`). A missing state directory is created owner-only;
-an existing one is never chmodded, and one that is a symlink or belongs to another user is not used (the hook then only
-warns). Updates run under a lock file (`idle-policy.lock`, tried for 2 seconds) and replace the state file atomically,
+an existing one is never chmodded, and one that is a symlink, belongs to another user, or is group- or world-writable is refused (the hook then only
+warns). State, lock, degraded-notice and log operations use one retained descriptor for the validated directory, including opens, creates, renames, unlinks and directory fsync. A detected pathname substitution degrades the operation. Updates run under a lock file (`idle-policy.lock`, tried for at most 0.5 seconds, shortened by the time remaining before the output reserve) and replace the state file atomically,
 so two Stop events cannot lose each other's block count; an event that cannot take the lock only warns. The owner-message
 check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
 when the newest row is malformed, repeats a key or is not an object, or when no owner or assistant row is in the window.
@@ -59,6 +60,7 @@ inside the Stop hook's `hooks` array is:
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
 
+<<<<<<< HEAD
 ### Mechanism 1: detached launches
 
 The `safo-detachguard` Bash PreToolUse hook denies when both a detach construct and a configured long-job word or sequence occur anywhere in the command, unless `run_in_background` is true. Order and shell command boundaries do not matter: pipelines, groups, substitutions and wrapper prefixes are included. A detach construct is a whole shell word whose cooked basename is `nohup` or `setsid`, whose cooked value is `disown`, the unquoted word `coproc`, or an unquoted `&` other than `&&`, `&>`, `>&`, `<&`, `|&` or `&>>`. Quote removal and escapes, including backslash-newline joins, are applied to whole words; text inside a larger quoted word is not a separate word. Quoted or escaped `coproc` is a plain word because quoting disables keyword recognition. Comments and heredoc bodies do not count. A `#` starts a comment only at a new word; empty quotes already start a word. Substitutions are scanned even inside double quotes; here-strings are recognized; arithmetic operators are ignored while command and backtick substitutions inside arithmetic expansions are scanned. Heredoc terminators may end at EOF. Long-job words can be quoted and are matched by basename; sequences must be consecutive words without a command boundary. A simple unquoted literal assignment alone on a command segment contributes its assigned long-job word or detach word to co-occurrence. The guard does not evaluate shell variables or aliases; a launch built from variables is not detected unless this literal-assignment rule or another co-occurrence catches it. This is not a complete shell parser and does not interpret shell execution semantics.
@@ -68,3 +70,33 @@ This secure default can deny harmless co-occurrences such as `grep nohup pytest`
 The defaults are in `LONG_JOBS`; set `long_jobs` in `~/.config/safo/idle-check.json` (top level or `idle`), or set `SAFO_DETACH_LONG_JOBS` to a JSON array, to replace them. Entries contain one to eight nonempty words separated by single spaces, at most 128 characters per entry and 128 entries. The user-owned regular config file is read without following a final symlink, with a 1 MiB limit. Missing or empty `HOME`, or unsafe or invalid configuration, records `detached-config` and uses defaults.
 
 The scanner has limits of 65,536 UTF-8 command bytes, 32,768 units of scanning work, 4,096 words and 16 levels of group or substitution nesting. Each scanner invocation charges one unit per character in its input, including text skipped by that invocation; arithmetic and substitution extraction share that counter and charge characters they traverse, including heredoc bodies, on each helper pass. Nested scans charge their input again. Heredoc bodies inside substitutions are skipped through their terminators. If scanning fails or exceeds a limit, the guard checks raw text for both a detach marker and a configured long-job entry at word boundaries. When both are present it emits a denial saying parsing failed, then attempts to record a `detached-launch` denial with diagnostic `detached-parse-conservative`; otherwise it allows and records `detached-parse`. Both diagnostics are accepted by the log's identifier allowlist. A logging failure cannot erase the denial. This fallback can deny text that shell parsing would have excluded. Warning records contain identifiers only. Measure: detached launches per day = 0.
+=======
+An unreadable card or a truncated card read makes the readiness result incomplete, so the hook only emits a degraded notice. The hook uses the board adapter once per process. A blocked read leaves at most one daemon thread per adapter, and a repeated read while it remains blocked returns an incomplete snapshot. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
+
+## Known limits
+
+Worker detection matches flattened command lines, which can misidentify arguments.
+A body line such as `Blocked by:` excludes a card from ready work.
+
+PR scans use daemon workers and share the remaining read deadline; real `gh` children run in their own process groups and are killed on timeout; pipe cleanup and child reaping are bounded even if a descendant leaves the process group. The hook writes output through a nonblocking descriptor with the remaining deadline and exits without waiting for abandoned workers. State and log rotation check the open file against the directory entry immediately before a descriptor-relative rename. The lock file is capped at 64 KiB; a state temporary file is exclusively created and capped at 1 MiB. A failed check degrades to a warning.
+
+Descriptor-relative operations remove the check-to-rename window for the directory itself. The state and log publication checks have an accepted residual at the final rename entry: POSIX rename leaves a window between the directory-entry identity check and the rename, even in owner-only directories. A process running as the same user can already write or replace these files directly. Group- or world-writable directories are refused.
+
+Policy state, degraded notices and log writes run in daemon workers within the remaining deadline. A stalled or failed state publication produces a degraded warning, never a block; the hook exits without waiting for stalled persistence.
+
+The owner-message transcript check shares the remaining deadline. It opens only a regular file without following a symlink and reads at most the last 1 MiB plus one boundary byte. Unsafe, unreadable or timed-out transcripts produce a degraded warning and no block on both board and queue paths.
+
+F9/F12 (#848): A timed-out persistence worker is cancelled before its final rename or write if it has not entered that syscall. A syscall already in progress may finish after the caller returns; the worker then closes its descriptors and releases any policy lock. A late state publication cannot change the timed-out hook’s warning into a block or hold that hook open. A reader ignores state with a decision time later than its own start and warns. F13 (#848): A late record can suppress an unchanged state only for the configured minimum gap measured from the original hook start; suppressed hooks do not extend that window. Gap and hourly-cap suppression retain their configured limits.
+
+F10 (#848): Retain the validated owner-controlled, non-group- or world-writable directory descriptor for state and log operations; detect a substitution at validation and degrade.
+
+F11 (#848): Any source read failure, timeout or truncation produces a degraded warning and never a block, even when another source found ready work. Unknown note kinds also fail open.
+
+F13 hard links (#848): State, temporary state, lock and log opens reject files with more than one hard link and degrade to a warning without writing to the linked file.
+
+Local-file worker metadata is ignored by the Stop hook; it records an ignored-count note and uses the registry and process table, including for the policy state hash. Unavailable worker observations permit warnings only. (#848)
+
+F13 log ordering (#848): A block is logged before its policy state is published. If the log is unsafe or unavailable, the hook warns without recording a block, so the next eligible event can block.
+
+Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
+>>>>>>> origin/main
