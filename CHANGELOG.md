@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Model approval (#913): document hardware-key enrollment, single-use signed approvals and the token fallback.
+- Model approval (#913): document hardware-key enrollment, single-use signed approvals, the token fallback and its limits;
+  list the approval mode and check the approval tests with whole-repository typing.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker

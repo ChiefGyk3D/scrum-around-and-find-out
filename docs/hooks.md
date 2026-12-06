@@ -874,7 +874,7 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   `block`). Test that in a disposable session before `block`.
 
 - The approval token is forgeable (see rule 2). Signed key approvals provide a separate single-use option; they are not
-  bound to a session or brief. See [key approval setup](key-approval-apply.md).
+  bound to a session or brief. Future work may address remaining limits. See [key approval setup](key-approval-apply.md).
 - Directory checks look at the SAFO directory itself, not the path above it, and the installer's own lock and temp file
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land

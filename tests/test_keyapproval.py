@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from safo import geminisign, keyapproval
+from safo.gemini import RefusedError
 
 
 def test_record_requires_exact_canonical_ascii() -> None:
@@ -27,7 +28,7 @@ def test_record_requires_exact_canonical_ascii() -> None:
             keyapproval.parse(bad)
 
 
-def test_model_approval_store(tmp_path, monkeypatch) -> None:
+def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datetime as dt
 
     now = dt.datetime(2026, 12, 6, 12, 1, tzinfo=dt.UTC)
@@ -48,13 +49,15 @@ def test_model_approval_store(tmp_path, monkeypatch) -> None:
     store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
     ident = store.put(payload, "signature")
     assert store.find_valid("model-b", now) is None
-    assert store.find_valid("model-a", now).id == ident
+    approval = store.find_valid("model-a", now)
+    assert approval is not None
+    assert approval.id == ident
     assert store.consume(ident)
     assert not store.consume(ident)
     assert store.find_valid("model-a", now) is None
 
 
-def test_store_refuses_untrusted_and_unsafe_entries(tmp_path, monkeypatch) -> None:
+def test_store_refuses_untrusted_and_unsafe_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datetime as dt
     import os
 
@@ -81,7 +84,7 @@ def test_store_refuses_untrusted_and_unsafe_entries(tmp_path, monkeypatch) -> No
     assert store.find_valid("model-a", now) is None
 
 
-def test_store_expiry_corruption_revocation_and_race(tmp_path, monkeypatch) -> None:
+def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datetime as dt
     from concurrent.futures import ThreadPoolExecutor
 
@@ -102,14 +105,16 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path, monkeypatch) -> N
     (tmp_path / ("f" * 32)).write_text("broken")
     (tmp_path / ("a" * 32)).symlink_to(tmp_path / ident)
 
-    def revoked(*args, **kwargs):
-        raise geminisign.RefusedError("revoked")
+    def revoked(*args: object, **kwargs: object) -> None:
+        raise RefusedError("revoked")
 
     monkeypatch.setattr(geminisign, "verify", revoked)
     assert store.find_valid("model-a", now) is None
     monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
     assert store.find_valid("model-a", now + dt.timedelta(minutes=15)) is None
-    assert store.find_valid("model-a", now).id == ident
+    approval = store.find_valid("model-a", now)
+    assert approval is not None
+    assert approval.id == ident
     with ThreadPoolExecutor(max_workers=2) as executor:
         assert sorted(executor.map(store.consume, [ident, ident])) == [False, True]
     with pytest.raises(ValueError):

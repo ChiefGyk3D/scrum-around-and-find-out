@@ -3,11 +3,13 @@
 
 from dataclasses import replace
 
+import pytest
+
 from agentsdata import agents_with
-from safo import hooks
+from safo import hooks, keyapproval
 
 
-def test_key_approval_allows_gated_dispatch(monkeypatch) -> None:
+def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda model: True)
@@ -16,7 +18,7 @@ def test_key_approval_allows_gated_dispatch(monkeypatch) -> None:
     assert verdict.approval_method == "key"
 
 
-def test_token_method_and_key_only(monkeypatch) -> None:
+def test_token_method_and_key_only(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda model: False)
     prompt = {"model": "opus", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
@@ -28,14 +30,14 @@ def test_token_method_and_key_only(monkeypatch) -> None:
     assert hooks.APPROVAL not in hooks.check_dispatch(doc, {"model": "sonnet"}, False).rules
 
 
-def test_store_failure_denies_gated_only(monkeypatch) -> None:
+def test_store_failure_denies_gated_only(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
 
-    def broken(*args, **kwargs):
+    def broken(*args: object, **kwargs: object) -> None:
         raise ValueError("invalid configuration")
 
-    monkeypatch.setattr(hooks.keyapproval, "Store", broken)
+    monkeypatch.setattr(keyapproval, "Store", broken)
     assert hooks.APPROVAL in hooks.check_dispatch(doc, {"model": "opus"}, False).rules
     assert hooks.APPROVAL not in hooks.check_dispatch(doc, {"model": "sonnet"}, False).rules
 
