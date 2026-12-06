@@ -227,6 +227,14 @@ def test_scanner_exception_after_background_warns(
         ("pytest\necho ok &", True),
         ("echo ok\npytest &", True),
         ("pytest &&  echo", False),
+        ("nohup; pytest", True),
+        ("pytest; nohup", True),
+        ("echo &; pytest", True),
+        ("pytest; echo &", True),
+        ("'nohup'; pytest", False),
+        ("pytest; 'nohup'", False),
+        ("echo nohup; echo", False),
+        ("pytest; echo ok", False),
     ],
 )
 def test_cooccurrence_detachment(command: str, denied: bool) -> None:
