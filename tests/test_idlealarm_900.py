@@ -454,3 +454,38 @@ def test_timestamp_validity_and_clock_rearm(tmp_path: Path, monkeypatch: pytest.
     os.utime(session, (1, 1))
     assert idlealarm.check(env, 2000) == "alarm"
     assert idlealarm.check(env, 1900) == "alarm"
+
+
+def test_corrupt_state_recovers_without_repeat(tmp_path: Path, monkeypatch: Any) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    (transcript / "entry").write_text("x")
+    os.utime(transcript / "entry", (1, 1))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    path = state / "idlealarm.json"
+    path.write_text('{"status": 7}')
+    path.chmod(0o600)
+    env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    sent: list[str] = []
+    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
+    idlealarm.check(env, 2000)
+    assert (state / "idlealarm.json.bad").read_text() == '{"status": 7}'
+    idlealarm.check(env, 2001)
+    assert len(sent) <= 1
+
+
+def test_missing_configuration_error_is_rate_limited(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    env = {"SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    for now in (2000, 2001, 5599):
+        assert idlealarm.check(env, now) == "error"
+    assert len((tmp_path / "state" / "idlealarm.log").read_text().splitlines()) == 1
+    assert capsys.readouterr() == ("", "")
+
+
+def test_environment_file_is_optional() -> None:
+    service = configparser.ConfigParser(interpolation=None)
+    service.read(Path(__file__).resolve().parents[1] / "packaging/idlealarm/safo-idlealarm.service")
+    assert service["Service"]["EnvironmentFile"].startswith("-")
