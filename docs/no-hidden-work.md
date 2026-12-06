@@ -274,3 +274,5 @@ Jira is not in use today and there is no Jira instance. The model is tracker-neu
 The tracking module (`src/safo/tracking.py`) is the seam. A tracker is a pattern for its references and a resolver that answers `open`, `closed`,
 `missing` or `error`. The guard already accepts a Jira key by shape; a Jira resolver would replace the shape check with a
 lookup. Nothing here calls Jira.
+
+When reconcile adds an issue card, it can fill a blank Kind from an exact `Kind: <option>` line and a blank Epic from `Epic: #N` or `Epic: owner/repo#N` in the issue body. The Kind must exist on the board and the Epic must name an open issue. Each field is checked independently: an unreadable or closed Epic leaves an Epic gap without preventing a valid Kind from being set. Ambiguous, invalid, or unreadable hints leave the usual human gaps; existing values are not overwritten.

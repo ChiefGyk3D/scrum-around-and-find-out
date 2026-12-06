@@ -49,6 +49,7 @@ from safo.items import (
 from safo.live import LiveBoard, load_live
 from safo.modes import Mode, register
 from safo.plan import Plan, build_plan
+from safo.reconcile_body import tracking_hints
 from safo.rules import area_for, done_day, target_status
 from safo.schema import Board, Repository
 from safo.threatmodel import unthreatened_issues
@@ -100,6 +101,7 @@ class Outcome:
     capped: bool = False  # the run stopped because --max-writes was spent
     cards_owed: int = 0
     not_added: list[str] = field(default_factory=list)  # cards left off the board because of --no-adds
+    filled: dict[str, set[str]] = field(default_factory=dict)
     left_alone: int = 0  # open cards on the board that --closed-only did not touch
 
 
@@ -247,6 +249,61 @@ def _observe(
         )
 
 
+Q_BODY = """query ReconcileBody($id: ID!) {
+  node(id: $id) { ... on Issue { body } }
+}"""
+Q_CARD_TRACKING = """query ReconcileTracking($id: ID!, $kind: String!, $epic: String!) {
+  node(id: $id) { ... on ProjectV2Item {
+    kind: fieldValueByName(name: $kind) { __typename }
+    epic: fieldValueByName(name: $epic) { __typename }
+  } }
+}"""
+Q_EPIC = """query ReconcileEpic($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) { issue(number: $number) { state } }
+}"""
+
+
+def body_writes(ctx: Context, live: LiveBoard, content: Content, item: ItemState) -> list[Write]:
+    """Read untrusted hints once; unreadable hints leave the ordinary human gaps."""
+    tracking = ctx.board.rules.tracking
+    kind_field = live.fields.get(tracking.kind_field)
+    epic_field = live.fields.get(tracking.epic_field)
+    if content.kind != "issue" or not (kind_field or epic_field):
+        return []
+    try:
+        node = ctx.client.execute(Q_BODY, {"id": content.id}).get("node")
+        body = node.get("body") if isinstance(node, dict) else None
+        if not isinstance(body, str):
+            return []
+        if ctx.client.dry_run:
+            held = {"kind": None, "epic": None}
+        else:
+            held = ctx.client.execute(
+                Q_CARD_TRACKING, {"id": item.id, "kind": tracking.kind_field, "epic": tracking.epic_field}
+            ).get("node")
+            if not isinstance(held, dict) or "kind" not in held or "epic" not in held:
+                return []
+        options = {o.name for o in kind_field.options} if kind_field and kind_field.type == "single_select" else set()
+        kind, epic = tracking_hints(body, content.repo, options)
+        writes = []
+        if kind and held["kind"] is None:
+            writes.append(Write("select", tracking.kind_field, kind, f"{tracking.kind_field} = {kind}"))
+        if epic and epic_field and epic_field.type == "text" and held["epic"] is None:
+            owner, repo = epic[0].split("/", 1)
+            try:
+                data = ctx.client.execute(Q_EPIC, {"owner": owner, "repo": repo, "number": epic[1]})
+            except (SafoError, OSError, ValueError, TypeError):
+                data = {}
+            repository = data.get("repository")
+            issue = repository.get("issue") if isinstance(repository, dict) else None
+            if isinstance(issue, dict) and issue.get("state") == "OPEN":
+                value = f"{epic[0]}#{epic[1]}"
+                writes.append(Write("text", tracking.epic_field, value, f"{tracking.epic_field} = {value}"))
+        return writes
+    except (SafoError, OSError, ValueError, TypeError):
+        return []
+
+
 def apply_plan(
     ctx: Context,
     live: LiveBoard,
@@ -330,6 +387,16 @@ def apply_plan(
                     out.verified.append((content.id, item.id))
             only = frozenset({ctx.board.rules.status_field, ctx.board.rules.done_date_field}) if closed_only else None
             initialize(ctx, live, repo, content, item, did=did, budget=budget, only=only)
+            if added:
+                for write in body_writes(ctx, live, content, item):
+                    if budget is not None:
+                        budget.take()
+                    if write.kind == "select":
+                        applier.set_select(item.id, write.field, write.value)
+                    else:
+                        applier.set_text(item.id, write.field, write.value)
+                    did.append(write.text)
+                    out.filled.setdefault(label, set()).add(write.field)
         except WriteCap:
             if did or added:
                 applied(added, label, did, stopped=True)
@@ -484,7 +551,14 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     for line in plan.anomalies:
         say(ctx, f"NOTE {line}")
     for line in human:
+        if any(line == f"MISSING {name} on {label}" for label, names in out.filled.items() for name in names):
+            continue
         say(ctx, f"HUMAN {line}")
+    human = [
+        line
+        for line in human
+        if not any(line == f"MISSING {name} on {label}" for label, names in out.filled.items() for name in names)
+    ]
     if problem:
         say(ctx, problem)
     if unread > 0:

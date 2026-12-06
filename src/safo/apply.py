@@ -24,6 +24,12 @@ M_SET_SELECT = """mutation SetSelect($projectId: ID!, $itemId: ID!, $fieldId: ID
   ) { projectV2Item { id } }
 }"""
 
+M_SET_TEXT = """mutation SetText($projectId: ID!, $itemId: ID!, $fieldId: ID!, $text: String!) {
+  updateProjectV2ItemFieldValue(
+    input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {text: $text}}
+  ) { projectV2Item { id } }
+}"""
+
 M_SET_DATE = """mutation SetDate($projectId: ID!, $itemId: ID!, $fieldId: ID!, $date: Date!) {
   updateProjectV2ItemFieldValue(
     input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {date: $date}}
@@ -63,6 +69,15 @@ class Applier:
             "optionId": self._live.option_id(field_name, option_name),
         }
         self._write(M_SET_SELECT, variables, "updateProjectV2ItemFieldValue")
+
+    def set_text(self, item_id: str, field_name: str, text: str) -> None:
+        variables = {
+            "projectId": self._live.id,
+            "itemId": item_id,
+            "fieldId": self._live.field(field_name).id,
+            "text": text,
+        }
+        self._write(M_SET_TEXT, variables, "updateProjectV2ItemFieldValue")
 
     def set_date(self, item_id: str, field_name: str, day: str) -> None:
         variables = {
