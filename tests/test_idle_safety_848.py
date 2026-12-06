@@ -98,6 +98,25 @@ def test_regular_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert (tmp_path / "idle-policy.json").is_file() and (tmp_path / "log").is_file()
 
 
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o700])
+def test_directory_permissions_fail_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: int) -> None:
+    setup_board(monkeypatch, ["good"])
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    directory.chmod(mode)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(directory / "log"), "SAFO_IDLE_MODE": "block"}
+    out = io.StringIO()
+    assert idlecheck.main_with(io.StringIO("{}"), out, env, cast(idlecheck.Runner, None)) == 0
+    result = json.loads(out.getvalue())
+    if mode == 0o700:
+        assert result["decision"] == "block"
+        assert (directory / "idle-policy.json").is_file() and (directory / "log").is_file()
+    else:
+        assert result.get("decision") != "block"
+        assert "DEGRADED" in result["systemMessage"]
+        assert not list(directory.iterdir())
+
+
 def test_swapped_state_entry_is_not_published(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     path = tmp_path / "state"
     path.write_text("original")

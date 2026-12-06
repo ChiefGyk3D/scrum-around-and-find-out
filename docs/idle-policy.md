@@ -31,7 +31,7 @@ value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB
 log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
 
 State lives in `idle-policy.json` beside the idle log (`SAFO_IDLE_LOG`). A missing state directory is created owner-only;
-an existing one is never chmodded, and one that is a symlink or belongs to another user is not used (the hook then only
+an existing one is never chmodded, and one that is a symlink, belongs to another user, or is group- or world-writable is refused (the hook then only
 warns). Updates run under a lock file (`idle-policy.lock`, tried for at most 0.5 seconds, shortened by the time remaining before the output reserve) and replace the state file atomically,
 so two Stop events cannot lose each other's block count; an event that cannot take the lock only warns. The owner-message
 check reads the last 1 MiB of the transcript, drops a first line the window cut, and answers "not answered" (warn only)
@@ -69,6 +69,6 @@ A body line such as `Blocked by:` excludes a card from ready work.
 
 PR scans use daemon workers and share the remaining read deadline; real `gh` children run in their own process groups and are killed on timeout; pipe cleanup and child reaping are bounded even if a descendant leaves the process group. The hook writes output through a nonblocking descriptor with the remaining deadline and exits without waiting for abandoned workers. State and log rotation check the open file against the directory entry immediately before a descriptor-relative rename. The lock file is capped at 64 KiB; a state temporary file is exclusively created and capped at 1 MiB. A failed check degrades to a warning.
 
-The state publication check has an accepted residual: POSIX rename leaves a window between the directory-entry identity check and the rename. A process running as the same user can already write or replace the state file directly, so that window grants it nothing it lacks. The check defends against accidents and non-owner races.
+The state and log publication checks have an accepted residual: POSIX rename leaves a window between the directory-entry identity check and the rename, even in owner-only directories. A process running as the same user can already write or replace these files directly. Group- or world-writable directories are refused.
 
 Policy state, degraded notices and log writes run in daemon workers within the remaining deadline. A stalled or failed state publication produces a degraded warning, never a block; the hook exits without waiting for stalled persistence.

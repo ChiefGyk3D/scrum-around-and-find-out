@@ -63,8 +63,7 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 def private_dir(path: Path) -> bool:
     """True when `path` is a directory this user may keep state in. A missing one is created owner-only (each missing
     level made with mode 0o700 and never chmodded afterwards); an existing one is used as it is, never chmodded, and
-    refused when it is a symlink or belongs to another user, so a path chosen through the environment cannot make this
-    code change the mode of a folder it did not create."""
+    refused when it is a symlink, belongs to another user, or is group- or world-writable."""
     missing: list[Path] = []
     here = path
     while True:
@@ -89,10 +88,14 @@ def private_dir(path: Path) -> bool:
         except OSError:
             return False
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
 def safe_open(
@@ -249,7 +252,7 @@ def _apply_policy(
     if remaining <= 0:
         return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
     if not private_dir(directory):
-        return {"systemMessage": line}, False  # no safe place to remember a block, so none is made
+        return {"systemMessage": line + " | DEGRADED: policy directory unsafe"}, False
     remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
     if remaining <= 0:
         return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
@@ -827,7 +830,8 @@ def _log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None
         return False
     path = log_path(env)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if not private_dir(path.parent):
+            return False
         fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         if os.fstat(fd).st_size > LOG_CAP:
             directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
