@@ -19,7 +19,7 @@ The probe also runs the runner's read-only status command when `SAFO_RUNNER_STAT
 
 A fresh unreachable probe also emits the NOT SEEN reminder for each Agent, Task, and Bash call, including a clean dispatch.
 
-Each guarded Agent, Task and Bash call repeats the owner notice while a fresh probe confirms the local LLM is unreachable; it stops when the probe reports recovery (#911).
+Each guarded Agent, Task and Bash call repeats the owner notice while a fresh probe confirms the local LLM is unreachable; it stops when the probe reports recovery (#911). For Bash calls, the reminder lookup is best effort and read failures stay silent.
 
 Session limit of the runner probe (#462): the probe runs the status command in its own process group. On timeout it kills that group and waits, for a short bounded grace, for the group to empty. A descendant that starts a new session (for example with `setsid()`) leaves the group, so the probe cannot see or kill it, and it may outlive the probe; a leader that exits 0 still reads as reachable. The status command is trusted operator configuration, set in the owner's own session environment with the same trust as the shell, and "reachable" means its exit code. A status command should not start detached background processes.
 

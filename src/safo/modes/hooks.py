@@ -1268,6 +1268,20 @@ def outage_reminder(state: dict[str, Any] | None, max_age: int, now: float) -> s
     )
 
 
+def quiet_outage_reminder(
+    ctx: LocalContext, args: argparse.Namespace, payload: dict[str, Any], deadline: float, run: Run
+) -> str:
+    """Return a reminder only when the optional reads confirm a fresh outage."""
+    try:
+        doc = load_config(ctx, args, deadline, run)
+        folder = state_dir(ctx.env)
+        path = state_path(folder, session_id(payload), doc) if folder else None
+        done, state = run_bounded(lambda: read_state(path), io_budget(run), run)
+        return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp()) if done else ""
+    except Exception:
+        return ""
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1322,14 +1336,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             run.capture_verdict = "deny"
             run.capture_rule = err.code
             raise
-        doc = load_or_degrade(ctx, args, deadline, run)
-        if doc is None:
-            return
-        folder = state_dir(ctx.env)
-        path = state_path(folder, session_id(payload), doc) if folder else None
-        done, state = run_bounded(lambda: read_state(path), io_budget(run), run)
-        if done:
-            run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
+        run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
         lead_wait(ctx, args, payload, deadline, run)
         if run.outage_note and not run.attempted:
             emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix (#911): repeat the local outage owner notice on guarded calls until recovery.
+- Fix (#911): repeat the local outage owner notice on guarded calls until recovery; optional Bash reminder read failures stay silent.
 
 - Audit (#911): report days with at least 10 lead text-write decisions and no lead local-model calls; missing or unsafe logs are no data.
 
