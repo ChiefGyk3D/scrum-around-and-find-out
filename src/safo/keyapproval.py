@@ -11,17 +11,14 @@ from safo import bounded, gemini, geminisign
 from safo.broker.records import parse_stamp
 
 MAX_RECORD_BYTES = 4096
-_FIELDS = {"version", "purpose", "model", "session", "brief_sha256", "reason_sha256", "created", "expires_at", "nonce"}
+_FIELDS = {"version", "purpose", "model", "reason_sha256", "created", "expires_at", "nonce"}
 _HEX = re.compile(r"[0-9a-f]{64}")
 _NONCE = re.compile(r"[0-9a-f]{32,64}")
-_SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 @dataclass(frozen=True)
 class Record:
     model: str
-    session: str
-    brief_sha256: str
     reason_sha256: str
     created: dt.datetime
     expires_at: dt.datetime
@@ -42,8 +39,6 @@ def parse(text: object) -> Record:
             raise ValueError
         for key, pattern in (
             ("model", gemini.MODEL_NAME),
-            ("session", _SESSION),
-            ("brief_sha256", _HEX),
             ("reason_sha256", _HEX),
             ("nonce", _NONCE),
         ):
@@ -52,8 +47,6 @@ def parse(text: object) -> Record:
         created, expires = parse_stamp(data["created"]), parse_stamp(data["expires_at"])
         if created is None or expires is None or not created < expires <= created + dt.timedelta(minutes=15):
             raise ValueError
-        return Record(
-            data["model"], data["session"], data["brief_sha256"], data["reason_sha256"], created, expires, data["nonce"]
-        )
+        return Record(data["model"], data["reason_sha256"], created, expires, data["nonce"])
     except (ValueError, TypeError, RecursionError):
         raise ValueError("invalid approval record") from None
