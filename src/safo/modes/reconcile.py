@@ -397,7 +397,9 @@ def apply_plan(
                     else:
                         applier.set_text(item.id, write.field, write.value)
                     did.append(write.text)
-                    out.filled.setdefault(label, set()).add(write.field)
+                    out.filled.setdefault(label, set()).update(
+                        {write.field, "Kind" if write.field == ctx.board.rules.tracking.kind_field else "Epic"}
+                    )
         except WriteCap:
             if did or added:
                 applied(added, label, did, stopped=True)

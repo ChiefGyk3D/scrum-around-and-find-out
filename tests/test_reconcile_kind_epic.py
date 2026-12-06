@@ -11,8 +11,10 @@ import pytest
 
 from fakegh import FakeGitHub
 from fakegh.item_ops import _item
+from safo.coverage import card_findings
 from safo.errors import ApiError
 from safo.graphql import Client, operation_name
+from safo.modes import reconcile
 from safo.modes.reconcile import run
 from safo.schema import Field, Option
 from world import build_world, load_test_board, make_context
@@ -37,12 +39,25 @@ class LocalClient(Client):
 
 
 def scenario(
-    body: str, *, state: str = "OPEN", fail_body: bool = False, fail_epic: bool = False, held: bool = False
+    body: str,
+    *,
+    state: str = "OPEN",
+    fail_body: bool = False,
+    fail_epic: bool = False,
+    held: bool = False,
+    kind_field: str = "Kind",
+    epic_field: str = "Epic",
+    option: str = "Task",
 ) -> tuple[int, str, str | None, str | None]:
     fake = FakeGitHub()
     board = load_test_board()
     board = dataclasses.replace(
-        board, fields=(*board.fields, Field("Kind", "single_select", (Option("Task"),)), Field("Epic", "text"))
+        board,
+        fields=(*board.fields, Field(kind_field, "single_select", (Option(option),)), Field(epic_field, "text")),
+        rules=dataclasses.replace(
+            board.rules,
+            tracking=dataclasses.replace(board.rules.tracking, kind_field=kind_field, epic_field=epic_field),
+        ),
     )
     _, project = build_world(fake, board)
     content = fake.add_content("acme/widgets", "Issue", 1)
@@ -65,7 +80,7 @@ def scenario(
     ctx, out = make_context(fake, board, LocalClient(fake))
     code = run(ctx, argparse.Namespace())
     item = next(i for i in project.items if i.content_id == content.id)
-    return code, out.getvalue(), fake.value(project, item, "Kind"), fake.value(project, item, "Epic")
+    return code, out.getvalue(), fake.value(project, item, kind_field), fake.value(project, item, epic_field)
 
 
 def test_both_present() -> None:
@@ -116,4 +131,40 @@ def test_hostile_body_not_echoed() -> None:
     body = "SECRET\x1b[31m" + "x" * 10_000_000 + "\nEpic: #\uff11\uff12"
     code, text, kind, epic = scenario(body)
     assert (code, kind, epic) == (1, None, None)
+    assert "SECRET" not in text and "\x1b" not in text
+
+
+def test_renamed_tracking_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = card_findings
+
+    def logical_findings(*args: Any, **kwargs: Any) -> list[str]:
+        return [
+            line.replace("MISSING Type on", "MISSING Kind on").replace("MISSING Parent on", "MISSING Epic on")
+            for line in original(*args, **kwargs)
+        ]
+
+    monkeypatch.setattr(reconcile, "card_findings", logical_findings)
+    code, text, kind, epic = scenario("Kind: Task\nEpic: #42", kind_field="Type", epic_field="Parent")
+    assert (code, kind, epic) == (0, "Task", "acme/widgets#42"), text
+    assert "HUMAN MISSING" not in text
+
+
+def test_unicode_kind_and_control_refusal() -> None:
+    code, text, kind, epic = scenario("Kind: Tâche\nEpic: #42", option="Tâche")
+    assert (code, kind, epic) == (0, "Tâche", "acme/widgets#42"), text
+    code, text, kind, epic = scenario("Kind: Ta\x01sk\nEpic: #42", option="Ta\x01sk")
+    assert (code, kind, epic) == (1, None, "acme/widgets#42"), text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Kind: Task\r\nEpic: #42\r\nSECRET\x1b",
+        "Kind: Task\rEpic: #42\rSECRET\x1b",
+        "SECRET\x1b\r\nKind: Task\rEpic: #42\n",
+    ],
+)
+def test_newline_conventions(body: str) -> None:
+    code, text, kind, epic = scenario(body)
+    assert (code, kind, epic) == (0, "Task", "acme/widgets#42"), text
     assert "SECRET" not in text and "\x1b" not in text
