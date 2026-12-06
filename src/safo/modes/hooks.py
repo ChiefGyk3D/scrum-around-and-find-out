@@ -932,7 +932,15 @@ def finish(
         context = data["hookSpecificOutput"].get("additionalContext")
         data["hookSpecificOutput"]["additionalContext"] = f"{context} {note}" if context else note
     emit_then_persist(
-        ctx, run, data if out_text or notices or note else None, folder, record, clear, claim, refresh, after_emit
+        ctx,
+        run,
+        data if out_text or notices or note or run.outage_note else None,
+        folder,
+        record,
+        clear,
+        claim,
+        refresh,
+        after_emit,
     )
 
 
@@ -1383,7 +1391,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             first_probe = False
     if slow:
         state, health, first_probe = None, "unknown", False
-    # A stale (not refreshed) or unknown state disables ONLY the local-step rule, keeping model/approval checks.
+    # Unknown health keeps the local-step and model checks active.
     reachable = health == "healthy" and state is not None and state["reachable"] is True
     run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
 
