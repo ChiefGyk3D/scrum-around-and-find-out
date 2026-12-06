@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.
+
 - Fix (#911): apply outage brief requirements only to fresh confirmed outages; unknown probe state stands down the local-step rule.
 
 - Fix (#911): repeat the local outage owner notice on guarded calls until recovery; optional Bash reminder read failures stay silent.
