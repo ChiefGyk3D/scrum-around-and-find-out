@@ -754,13 +754,38 @@ def _cpu_slice(config: Mapping[str, object]) -> str | None:
     return value
 
 
+def runtime_dir(caller_env: Mapping[str, str]) -> str:
+    uid = os.getuid()
+    expected = f"/run/user/{uid}"
+    candidate = caller_env.get("XDG_RUNTIME_DIR", expected)
+    try:
+        info = os.lstat(candidate)
+    except OSError:
+        raise CodexRunError("runner.cpu_slice requires a private, owned XDG_RUNTIME_DIR; nothing was run") from None
+    if candidate != expected or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise CodexRunError("runner.cpu_slice requires a private, owned XDG_RUNTIME_DIR; nothing was run")
+    return candidate
+
+
 def scope_argv(argv: list[str], cpu_slice: str | None, path: str) -> list[str]:
     if cpu_slice is None:
         return argv
     executable = shutil.which("systemd-run", path=path)
     if executable is None:
         raise CodexRunError("runner.cpu_slice requires systemd-run on PATH; nothing was run")
-    return [executable, "--user", "--scope", "--quiet", "--collect", f"--slice={cpu_slice}", "--", *argv]
+    return [
+        executable,
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--slice={cpu_slice}",
+        "--",
+        "/usr/bin/env",
+        "-u",
+        "XDG_RUNTIME_DIR",
+        *argv,
+    ]
 
 
 def _network_hosts(config: dict[str, Any]) -> tuple[str, ...]:
@@ -1196,7 +1221,6 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
-    del caller_env  # nothing is inherited from the caller: not PATH, not CODEX_HOME
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
     confined_class = spec.root == "empty"
@@ -1233,6 +1257,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             argv = confine_argv(cfg, argv, root, meta, result, home)
         env = child_env(home, cfg.codex, cfg.node, cfg.codex_home, meta)
         argv = scope_argv(argv, cfg.cpu_slice, env["PATH"])
+        if cfg.cpu_slice is not None:
+            env["XDG_RUNTIME_DIR"] = runtime_dir(caller_env)
         if worktree and worktree_identity(worktree, home) != identity:
             raise CodexRunError("the worktree was replaced after it was checked; nothing was run")
         try:  # no row, no run: the audit trail is written BEFORE codex starts

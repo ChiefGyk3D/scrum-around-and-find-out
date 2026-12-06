@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -1438,9 +1439,11 @@ def test_a_bad_network_hosts_value_is_a_clean_exit_2_refusal_not_a_traceback(
 
 def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     launches: list[list[str]] = []
+    environments: list[dict[str, str]] = []
 
     def launch(argv: Any, env: Any, cwd: str, stdin_path: str, meta: str, timeout: int) -> tuple[int, bool]:
         launches.append(list(argv))
+        environments.append(dict(env))
         Path(argv[argv.index("-o") + 1]).write_text("finished work")
         return 0, False
 
@@ -1451,6 +1454,7 @@ def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyP
     assert go(world, "copy") == 0
     original = launches[-1]
     assert all("cpu_slice" not in row for row in world.ledger_all()[-2:])
+    monkeypatch.setattr(codexrun, "runtime_dir", lambda env: "/run/user/123")
     world.configure(runner={"cpu_slice": "example.slice"})
     assert go(world, "copy") == 0
     scoped = launches[-1]
@@ -1464,7 +1468,11 @@ def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyP
         "--",
     ]
     # Result paths are deliberately unique; every other original argument is unchanged.
-    before, after = original[:], scoped[7:]
+    assert scoped[7:10] == ["/usr/bin/env", "-u", "XDG_RUNTIME_DIR"]
+    assert {k: v for k, v in environments[-1].items() if k not in environments[-2]} == {
+        "XDG_RUNTIME_DIR": "/run/user/123"
+    }
+    before, after = original[:], scoped[10:]
     before[before.index("-o") + 1] = after[after.index("-o") + 1]
     before[before.index("-C") + 1] = after[after.index("-C") + 1]
     assert before == after
@@ -1489,3 +1497,67 @@ def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyP
     count = len(launches)
     assert go(world, "copy") == 2
     assert len(launches) == count
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "unset", "wrong_uid", "wrong_mode", "symlink", "file", "relative", "other_uid", "missing"]
+)
+def test_runtime_dir_validation(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    uid = 123
+    expected = f"/run/user/{uid}"
+    path = {"relative": "runtime", "other_uid": "/run/user/124"}.get(case, expected)
+    env = {} if case == "unset" else {"XDG_RUNTIME_DIR": path}
+    mode = {"wrong_mode": stat.S_IFDIR | 0o750, "symlink": stat.S_IFLNK | 0o700, "file": stat.S_IFREG | 0o700}.get(
+        case, stat.S_IFDIR | 0o700
+    )
+    owner = 124 if case == "wrong_uid" else uid
+    monkeypatch.setattr(os, "getuid", lambda: uid)
+
+    def fake_lstat(path: str) -> os.stat_result:
+        if case == "missing":
+            raise FileNotFoundError(path)
+        return os.stat_result((mode, 0, 0, 0, owner, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    if case in ("valid", "unset"):
+        assert codexrun.runtime_dir(env) == expected
+    else:
+        with pytest.raises(codexrun.CodexRunError, match="nothing was run"):
+            codexrun.runtime_dir(env)
+
+
+@pytest.mark.skipif(os.environ.get("SAFO_REAL_SYSTEMD_TEST") != "1", reason="real systemd test is opt-in")
+def test_real_systemd_slice() -> None:
+    slice_name = os.environ.get("SAFO_REAL_SYSTEMD_SLICE", "")
+    if not slice_name:
+        pytest.skip("SAFO_REAL_SYSTEMD_SLICE is required")
+    codexrun._cpu_slice({"runner": {"cpu_slice": slice_name}})
+    try:
+        runtime = codexrun.runtime_dir(os.environ)
+    except codexrun.CodexRunError as exc:
+        pytest.skip(f"user manager runtime unavailable: {exc}")
+    path = os.environ.get("PATH", "")
+    if shutil.which("systemd-run", path=path) is None:
+        pytest.skip("systemd-run is missing from PATH")
+    systemctl = shutil.which("systemctl", path=path)
+    if systemctl is None:
+        pytest.skip("systemctl is missing from PATH")
+    argv = codexrun.scope_argv(["sh", "-c", "cat /proc/self/cgroup"], slice_name, path)
+    env = {"PATH": path, "XDG_RUNTIME_DIR": runtime}
+    try:
+        probe = subprocess.run(  # noqa: S603
+            [systemctl, "--user", "show-environment"], env=env, capture_output=True, text=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip("systemd user manager probe timed out")
+    if probe.returncode:
+        pytest.skip("systemd user manager is unreachable")
+    result = subprocess.run(  # noqa: S603
+        argv,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert slice_name in result.stdout

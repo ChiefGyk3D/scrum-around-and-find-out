@@ -65,3 +65,5 @@ In the private `~/.config/safo/codex-run.json`, set `"runner": {"cpu_slice": "NA
 INFERRED: `systemd-run --user --scope --quiet --collect --slice=NAME --` places the command in the named user slice and propagates its resource limit. Verify the installed systemd-run man page and the slice's configured quota on the target. Measure a running agent by reading `/proc/PID/cgroup` and expect the configured slice name in its cgroup path.
 
 Port note: SHIT should offer this as a configurable option, with no machine-specific default.
+
+To opt in to the real user-manager check, run `SAFO_REAL_SYSTEMD_TEST=1 SAFO_REAL_SYSTEMD_SLICE="$SLICE_NAME" PYTHONPATH=src python -m pytest tests/test_codexrun.py -k real_systemd_slice` in a session with that slice configured. The test probes the user manager with `systemctl --user show-environment` before launching the scope with `systemd-run`.
