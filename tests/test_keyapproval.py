@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The model approval record accepts only the exact signed representation."""
 
+from pathlib import Path
+
 import pytest
 
 from safo import geminisign, keyapproval
@@ -112,3 +114,39 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path, monkeypatch) -> N
         assert sorted(executor.map(store.consume, [ident, ident])) == [False, True]
     with pytest.raises(ValueError):
         store.put(payload, "signature")
+
+
+def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import hashlib
+    import io
+
+    from safo import cli
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    signed: list[tuple[str, bytes, str]] = []
+
+    def sign(key: str, payload: bytes, namespace: str, env: object) -> str:
+        signed.append((key, payload, namespace))
+        return "stand-in signature"
+
+    monkeypatch.setattr(geminisign, "sign", sign)
+    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
+    now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.main(["approve", "model-a", "--reason", "brief"], env=env, out=out, err=err, stdin=io.StringIO(), now=now)
+        != 0
+    )
+    assert not signed
+    assert (
+        cli.main(["approve", "model-a", "--reason", "brief"], env=env, out=out, err=err, stdin=Terminal(), now=now) == 0
+    )
+    record = keyapproval.parse(signed[0][1].decode("ascii"))
+    assert record.reason_sha256 == hashlib.sha256(b"brief").hexdigest()
+    assert signed[0][2] == geminisign.MODEL_APPROVAL_NAMESPACE
+    assert record.nonce in out.getvalue() and "stand-in signature" not in out.getvalue()
+    assert (tmp_path / ".local/state/safo/model-approvals" / record.nonce).is_file()

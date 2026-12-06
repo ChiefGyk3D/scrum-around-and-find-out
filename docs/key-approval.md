@@ -1,12 +1,11 @@
 # Hardware-key model approval design
 
-Issue #913 · The strict record and store are implemented; command and guard wiring are pending.
+Issue #913 · The strict record, store and signing command are implemented; guard wiring is pending.
 
 ## Scope and trust
 
 An approval authorizes one dispatch of one gated model. The owner starts `safo approve <model> --reason TEXT` at a real
-terminal and touches an enrolled hardware key. It displays the model, reason and expiry for the owner before signing. It never prints or logs a signature or
-secret. The private key remains on the authenticator. PIN entry follows the
+terminal and touches an enrolled hardware key. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File
@@ -16,6 +15,8 @@ physical touch, not the state directory. A malicious process may delete state,
 request a touch, or alter the terminal; the owner must inspect what is being
 approved. This design does not protect against a compromised terminal or an
 owner tricked into touching the key.
+
+The command stores approvals under the SAFO state directory in `model-approvals`. The current record does not bind a session; guard integration is pending and must address this limitation before relying on session binding.
 
 ## Signed record and verifier
 
@@ -115,7 +116,7 @@ legitimate refusals; it must not lengthen the signed lifetime.
 
 - **A:** purpose-aware verifier, strict record and atomic store, including
   concurrency, crash, replay and trust-boundary tests.
-- **B:** terminal-only `safo approve` command and hardware signing flow.
+- **B:** terminal-only `safo approve` command and hardware signing flow implemented.
 - **C:** guard wiring, method configuration and decision logging, with gated
   failure and ungated availability tests.
 - **D:** user documentation and a reviewable live-configuration diff; applying
