@@ -2532,6 +2532,10 @@ def test_a_local_overlay_path_beginning_with_a_dash_is_salvaged_and_applied(
     assert "degraded" not in out
 
 
+def test_idlealarm_is_a_top_level_command_for_the_guard() -> None:
+    assert "idlealarm" in mod.TOP_LEVEL_COMMANDS
+
+
 def test_the_static_top_level_commands_match_the_real_registry() -> None:
     """The guard never reads the registry; this is the only place it is compared against it."""
     from safo.modes import load_all  # local: the test, never the guard path, enumerates the modes

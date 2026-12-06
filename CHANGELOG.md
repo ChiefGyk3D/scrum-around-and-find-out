@@ -4,6 +4,8 @@
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
+- Fix (#900): list `idlealarm` in the README and guard command registry so documentation and command checks stay in sync.
+
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
   and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
