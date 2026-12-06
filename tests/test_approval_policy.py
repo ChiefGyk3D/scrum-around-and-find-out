@@ -51,3 +51,11 @@ def test_policy_gates_model_and_alarm(tmp_path: Path, monkeypatch: pytest.Monkey
     assert guardlog.valid_record(row)
     row["weaker_than_enrolled"] = 1
     assert not guardlog.valid_record(row)
+
+
+def test_log_omits_false_approval_flags() -> None:
+    verdict = hooks.Verdict((), (), "sonnet", False, False)
+    row = hooks.log_record("2026-01-01T00:00:00", "allow", "block", verdict, False)
+    assert "downgrade_blocked" not in row
+    assert "weaker_than_enrolled" not in row
+    assert guardlog.valid_record(row)

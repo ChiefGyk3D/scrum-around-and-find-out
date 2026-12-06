@@ -907,8 +907,10 @@ def log_record(
         "diagnostic": diagnostic,
     }
     if verdict:
-        record["downgrade_blocked"] = verdict.downgrade_blocked
-        record["weaker_than_enrolled"] = verdict.weaker_than_enrolled
+        if verdict.downgrade_blocked:
+            record["downgrade_blocked"] = True
+        if verdict.weaker_than_enrolled:
+            record["weaker_than_enrolled"] = True
         if verdict.approval_method is not None:
             record["method"] = verdict.approval_method
         if verdict.approval_signer is not None:
