@@ -60,7 +60,7 @@ NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "o
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
-def private_dir(path: Path) -> bool:
+def private_dir(path: Path) -> int | None:
     """True when `path` is a directory this user may keep state in. A missing one is created owner-only (each missing
     level made with mode 0o700 and never chmodded afterwards); an existing one is used as it is, never chmodded, and
     refused when it is a symlink, belongs to another user, or is group- or world-writable."""
@@ -72,13 +72,13 @@ def private_dir(path: Path) -> bool:
         except FileNotFoundError:
             missing.append(here)
             if here.parent == here:
-                return False
+                return None
             here = here.parent
             continue
         except OSError:
-            return False
+            return None
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return False
+            return None
         break
     for level in reversed(missing):
         try:
@@ -86,16 +86,28 @@ def private_dir(path: Path) -> bool:
         except FileExistsError:
             pass
         except OSError:
-            return False
+            return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            info = os.fstat(fd)
-            return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
-        finally:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             os.close(fd)
+            return None
+        try:
+            after_directory_validation(path, fd)
+            entry = path.stat(follow_symlinks=False)
+            if (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError("directory changed after validation")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
     except OSError:
-        return False
+        return None
+
+
+def after_directory_validation(path: Path, directory_fd: int) -> None:
+    """Test seam after validating the directory descriptor."""
 
 
 def safe_open(
@@ -113,8 +125,8 @@ def safe_open(
     return fd
 
 
-def read_state(path: Path) -> bytes:
-    fd = safe_open(path, os.O_RDONLY)
+def read_state(path: Path | str, directory_fd: int | None = None) -> bytes:
+    fd = safe_open(path, os.O_RDONLY, dir_fd=directory_fd)
     try:
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(INPUT_CAP + 1)
@@ -125,11 +137,16 @@ def read_state(path: Path) -> bytes:
         os.close(fd)
 
 
-def locked(directory: Path, wait: float = LOCK_WAIT) -> int | None:
+def locked(directory: Path | int, wait: float = LOCK_WAIT) -> int | None:
     """An exclusive lock on `idle-policy.lock` in `directory`, tried for LOCK_WAIT seconds; the open descriptor (closing
     it releases the lock), or None when it could not be taken. Never waits without a bound."""
     try:
-        fd = safe_open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT, max_size=65536)
+        fd = safe_open(
+            "idle-policy.lock" if isinstance(directory, int) else directory / "idle-policy.lock",
+            os.O_WRONLY | os.O_CREAT,
+            max_size=65536,
+            dir_fd=directory if isinstance(directory, int) else None,
+        )
     except OSError:
         return None
     until = time.monotonic() + max(0.0, wait)
@@ -161,10 +178,17 @@ def publish_checked(
     os.replace(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
 
 
-def write_private(path: Path, data: Any, cancel: threading.Event | None = None) -> None:
+def write_private(path: Path | tuple[int, str], data: Any, cancel: threading.Event | None = None) -> None:
     """Publish a checked, newly created private state entry."""
-    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    name = f"{path.name}.{os.getpid()}.tmp"
+    owned = isinstance(path, Path)
+    if isinstance(path, Path):
+        directory_fd = private_dir(path.parent)
+        if directory_fd is None:
+            raise OSError("unsafe directory")
+        target = path.name
+    else:
+        directory_fd, target = path
+    name = f"{target}.{os.getpid()}.tmp"
     fd = -1
     created = False
     try:
@@ -174,7 +198,8 @@ def write_private(path: Path, data: Any, cancel: threading.Event | None = None) 
         with os.fdopen(os.dup(fd), "w") as fh:
             json.dump(data, fh)
         os.fsync(fd)
-        publish_checked(directory_fd, name, path.name, fd, cancel)
+        publish_checked(directory_fd, name, target, fd, cancel)
+        os.fsync(directory_fd)
         created = False
     finally:
         if fd >= 0:
@@ -182,7 +207,8 @@ def write_private(path: Path, data: Any, cancel: threading.Event | None = None) 
         if created:
             with contextlib.suppress(OSError):
                 os.unlink(name, dir_fd=directory_fd)
-        os.close(directory_fd)
+        if owned:
+            os.close(directory_fd)
 
 
 def bounded(fn: Callable[[threading.Event], Any], budget: float) -> tuple[bool, Any]:
@@ -259,45 +285,51 @@ def _apply_policy(
     remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
     if remaining <= 0:
         return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
-    if not private_dir(directory):
+    directory_fd = private_dir(directory)
+    if directory_fd is None:
         return {"systemMessage": line + " | DEGRADED: policy directory unsafe"}, False
-    remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
-    if remaining <= 0:
-        return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
-    guard = locked(directory, min(LOCK_WAIT, remaining))
-    if guard is None:
-        return {"systemMessage": line + " | DEGRADED: policy lock unavailable"}, False
-    if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
-        os.close(guard)
-        return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
     try:
-        path = directory / "idle-policy.json"
-        state: dict[str, Any] = {}
+        remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
+        if remaining <= 0:
+            return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
+        guard = locked(directory_fd, min(LOCK_WAIT, remaining))
+        if guard is None:
+            return {"systemMessage": line + " | DEGRADED: policy lock unavailable"}, False
+        if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+            os.close(guard)
+            return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
         try:
-            loaded = loads(read_state(path))
-            state = loaded if isinstance(loaded, dict) else {}
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError):
-            return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
-        blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
-        same = state.get("last_hash") == result.state_hash
-        gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
-        capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
-        blocked = not (same or gap or capped)
-        if blocked:
-            blocks.append(now)
-        saved = {
-            "last_hash": result.state_hash,
-            "last_block": now if blocked else state.get("last_block", 0),
-            "blocks": blocks,
-        }
-        try:
-            write_private(path, saved, cancel)
-        except OSError:
-            return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+            path = directory / "idle-policy.json"
+            state: dict[str, Any] = {}
+            try:
+                loaded = loads(read_state(path.name, directory_fd))
+                state = loaded if isinstance(loaded, dict) else {}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError):
+                return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+            blocks = [
+                float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600
+            ]
+            same = state.get("last_hash") == result.state_hash
+            gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
+            capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
+            blocked = not (same or gap or capped)
+            if blocked:
+                blocks.append(now)
+            saved = {
+                "last_hash": result.state_hash,
+                "last_block": now if blocked else state.get("last_block", 0),
+                "blocks": blocks,
+            }
+            try:
+                write_private((directory_fd, path.name), saved, cancel)
+            except OSError:
+                return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+        finally:
+            os.close(guard)
     finally:
-        os.close(guard)
+        os.close(directory_fd)
     return ({"decision": "block", "reason": line} if blocked else {"systemMessage": line}), blocked
 
 
@@ -321,17 +353,20 @@ def _degraded_notice(
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return {"systemMessage": text}
     path = log_path(env).parent / "idle-degraded.json"
-    last = 0.0
-    with contextlib.suppress(OSError, ValueError, TypeError):
-        data = loads(read_state(path))
-        last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
-    if last > 0 and now - last < 3600:
-        return {}
+    directory_fd = private_dir(path.parent)
+    if directory_fd is None:
+        return {"systemMessage": text}
     try:
-        if private_dir(path.parent):
-            write_private(path, {"ts": now}, cancel)
-    except OSError:
-        pass
+        last = 0.0
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            data = loads(read_state(path.name, directory_fd))
+            last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
+        if last > 0 and now - last < 3600:
+            return {}
+        with contextlib.suppress(OSError):
+            write_private((directory_fd, path.name), {"ts": now}, cancel)
+    finally:
+        os.close(directory_fd)
     return {"systemMessage": text}
 
 
@@ -854,20 +889,17 @@ def _log_row(
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return False
     path = log_path(env)
+    directory_fd = private_dir(path.parent)
+    if directory_fd is None:
+        return False
     try:
-        if not private_dir(path.parent):
-            return False
-        fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        fd = safe_open(path.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, dir_fd=directory_fd)
         try:
             if os.fstat(fd).st_size > LOG_CAP:
-                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd, cancel)
-                finally:
-                    os.close(directory_fd)
+                publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd, cancel)
                 os.close(fd)
                 fd = -1
-                fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+                fd = safe_open(path.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, dir_fd=directory_fd)
             payload = (json.dumps(row, sort_keys=True) + "\n").encode()
             if cancel is not None and cancel.is_set():
                 return False
@@ -878,6 +910,8 @@ def _log_row(
                 os.close(fd)
     except OSError:
         return False
+    finally:
+        os.close(directory_fd)
     return True
 
 

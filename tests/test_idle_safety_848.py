@@ -317,3 +317,35 @@ sys.exit(idlecheck.main_with(io.StringIO('{\"stop_hook_active\":true}'), sys.std
         if pidfile.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o770])
+@pytest.mark.parametrize("operation", ["policy", "notice", "log"])
+def test_directory_swap_degrades_without_writing_substitute(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: int, operation: str
+) -> None:
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    substitute = tmp_path / "substitute"
+    substitute.mkdir(mode=mode)
+    substitute.chmod(mode)
+    moved = tmp_path / "original"
+
+    def swap(path: Path, directory_fd: int) -> None:
+        path.rename(moved)
+        substitute.rename(path)
+
+    monkeypatch.setattr(idlecheck, "after_directory_validation", swap)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(directory / "log")}
+    if operation == "policy":
+        from safo.ready import Item, Result
+
+        result = Result((Item("o/r#1", 1, "title", "P1"),), 0, "hash")
+        message, blocked = idlecheck.apply_policy(result, {"mode": "block"}, directory, time.time(), True)
+        assert not blocked and "DEGRADED" in message["systemMessage"]
+    elif operation == "notice":
+        assert idlecheck.degraded_notice(env, time.time(), "DEGRADED") == {"systemMessage": "DEGRADED"}
+    else:
+        assert not idlecheck.log_row(env, {"count": 1})
+    assert not list(directory.iterdir())
+    assert not list(moved.iterdir())
