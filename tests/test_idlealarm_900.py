@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -168,7 +169,7 @@ def test_hardening_values() -> None:
         "PrivateTmp": "yes",
         "ProtectSystem": "strict",
         "ProtectHome": "read-only",
-        "ReadWritePaths": "%h/.local/state/safo",
+        "ReadWritePaths": "%h/.local/state/safo/idlealarm",
         "MemoryMax": "256M",
         "CPUQuota": "50%",
         "TimeoutStartSec": "45",
@@ -190,7 +191,7 @@ def test_idlealarm_unit_execution_policy() -> None:
     assert command.startswith(("/", "%h/"))
     assert "/usr/bin/env" not in command
     assert "Environment=PATH=/usr/bin:/bin" in lines
-    assert "Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo" in lines
+    assert "Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo/idlealarm" in lines
 
 
 def test_units_forbidden_relaxations() -> None:
@@ -211,6 +212,7 @@ def test_units_systemd_verify(tmp_path: Path) -> None:
     stub.parent.mkdir(parents=True)
     stub.write_text("#!/bin/sh")
     stub.chmod(0o755)
+    (tmp_path / ".local/state/safo/idlealarm").mkdir(parents=True)
     env = {**os.environ, "HOME": str(tmp_path)}
     verified = subprocess.run(  # noqa: S603 -- resolved executable and repository-owned unit paths
         [binary, "verify", str(root / "safo-idlealarm.service"), str(root / "safo-idlealarm.timer")],
@@ -692,7 +694,10 @@ def test_durable_rename_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, o
                 idlealarm.log(dfd, "x")
         finally:
             os.close(dfd)
-        assert events == ["file sync", "rename", "directory sync"]
+        expected = ["file sync", "rename", "directory sync"]
+        if operation == "rotation":
+            expected += ["file sync", "directory sync"]
+        assert events == expected
 
 
 @pytest.mark.parametrize("kind", ["empty-dir", "nonempty-dir", "fifo", "symlink", "hardlink"])
@@ -856,12 +861,84 @@ def test_interrupted_notification_is_claimed(tmp_path: Path, monkeypatch: pytest
     assert json.loads((state / "idlealarm.json").read_text())["status"] == "claimed"
     assert idlealarm.check(env, 2001) == "already alerted"
     assert sent == [1]
-    assert idlealarm.check(env, 2600) == "notify-failed"
+    assert idlealarm.check(env, 2600) == "already alerted"
 
     def record(*args: Any) -> bool:
         sent.append(1)
         return True
 
     monkeypatch.setattr(idlealarm, "notify", record)
-    assert idlealarm.check(env, 2900) == "alarm"
-    assert sent == [1, 1]
+    assert idlealarm.check(env, 2900) == "already alerted"
+    assert sent == [1]
+
+
+def test_incomplete_ready_preserves_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
+    observations = iter(
+        [
+            result("a/b#1"),
+            Result(result("a/b#1", "a/b#2").items, 0, "", truncated=True),
+            Result((), 0, "", unreadable=1),
+            result("a/b#1"),
+        ]
+    )
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: next(observations))
+    sent: list[int] = []
+
+    def record(*args: Any) -> bool:
+        sent.append(1)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record)
+    assert idlealarm.check(env, 2000) == "alarm"
+    assert idlealarm.check(env, 2300) == "error"
+    assert idlealarm.check(env, 2600) == "error"
+    assert idlealarm.check(env, 2900) == "already alerted"
+    assert sent == [1]
+
+
+def test_transcript_siblings_under_descriptor_limit(tmp_path: Path) -> None:
+    for i in range(80):
+        (tmp_path / str(i)).mkdir()
+    (tmp_path / "session").write_text("x")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(64, soft), hard))
+        assert idlealarm.newest(tmp_path) > 0
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_future_diagnostic_is_quarantined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "idlealarm.json"
+    state.write_text(json.dumps({"version": 1, "status": "quiet", "last_diagnostic": 2301}))
+    state.chmod(0o600)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, 2000) == "no ready cards"
+    assert (tmp_path / "idlealarm.json.bad").exists()
+
+
+def test_default_state_directory(tmp_path: Path) -> None:
+    assert idlealarm.state_dir({"HOME": str(tmp_path)}) == tmp_path / ".local/state/safo/idlealarm"
+
+
+def test_log_syncs_before_return(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dfd = idlealarm.directory(tmp_path)
+    calls: list[int] = []
+    real_fsync = os.fsync
+
+    def sync(fd: int) -> None:
+        calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    try:
+        idlealarm.log(dfd, "alarm")
+        assert len(calls) >= 2
+    finally:
+        os.close(dfd)

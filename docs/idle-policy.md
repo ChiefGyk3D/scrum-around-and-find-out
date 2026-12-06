@@ -66,7 +66,7 @@ The service uses an absolute command path and pins its system PATH and state dir
 `ExecStart` path with the installed absolute path before enabling the timer. Its oneshot startup is bounded by
 `TimeoutStartSec=45`. The user timer checks every five minutes. The transcript directory has no default; when unset,
 the alarm degrades silently. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240 (default 20).
-The unit pins the state directory to the user's local state directory and permits writes there. If changing
+The unit pins the state directory to a dedicated directory under the user's local state directory and permits writes there. If changing
 `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied unit too. There is no environment file because
 its values could override the pinned PATH and state directory. Configure the threshold and transcript directory
 with an owner-managed service drop-in instead. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. Diagnostics share one hourly limit when valid state can be written; the alarm fallback is separate. The startup deadline exits silently; global help and version requests do not arm it. State with duplicate JSON keys or an invalid status is moved to quarantine and the check continues with empty state. Obstructing entries are removed safely when possible; otherwise a bounded numbered quarantine is used, replacing the oldest safe entry when full. If all 100 numbered entries are obstructed, the alarm degrades silently; an attacker able to create them in the owner-only state directory already has the owner’s permissions.
@@ -77,14 +77,14 @@ State uses a versioned schema; invalid records are quarantined before the alarm 
 The first detection writes a counts-only line to `idlealarm.log` as a fallback when notifications fail. Failed notifications retry no more than once per 15 minutes, up to six attempts; a changed Ready set or transcript re-arms the alarm.
 The service retains network access for board queries and session notification access; it does not set `PrivateNetwork=yes`.
 The CLI has a 25-second deadline. Python cannot bound a process in uninterruptible filesystem sleep; only systemd’s kill bounds it, with service limits of 45 seconds.
-The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
+The measure is idle gaps over 20 minutes with Ready cards and a durable alarm log line. The five-minute schedule and
 unavailable board, notifier, or transcript data limit what this mechanism can observe.
 
 From the repository root, the owner can install the templates, replace the command path in the copied service,
 and create a drop-in before enabling the timer:
 
 ```sh
-mkdir -p ~/.config/systemd/user ~/.local/state/safo
+mkdir -p ~/.config/systemd/user ~/.local/state/safo/idlealarm
 cp packaging/idlealarm/safo-idlealarm.{service,timer} ~/.config/systemd/user/
 # Edit the copied service and set ExecStart to the installed absolute command path.
 systemctl --user edit safo-idlealarm'.'service
@@ -142,4 +142,4 @@ F13 log ordering (#848): A block is logged before its policy state is published.
 
 Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
 
-Before notification, the alarm durably records an attempt with a unique identifier. An interrupted attempt suppresses repeat notifications for ten minutes; thereafter it follows the existing bounded retry schedule. An interruption before delivery can therefore delay or suppress a notification. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.
+Before notification, the alarm durably records an attempt with a unique identifier. An interrupted claim suppresses repeat notifications until the Ready set or transcript changes. A process death between claim and send can lose a notification; the durable alarm log line is written before the claim. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.

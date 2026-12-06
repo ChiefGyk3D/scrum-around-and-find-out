@@ -5,7 +5,7 @@ Description=SAFO out-of-session idle alarm
 Type=oneshot
 ExecStart=%h/.local/bin/safo idlealarm check
 Environment=PATH=/usr/bin:/bin
-Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo
+Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo/idlealarm
 NoNewPrivileges=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -20,7 +20,7 @@ CapabilityBoundingSet=
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/safo
+ReadWritePaths=%h/.local/state/safo/idlealarm
 MemoryMax=256M
 CPUQuota=50%
 TimeoutStartSec=45

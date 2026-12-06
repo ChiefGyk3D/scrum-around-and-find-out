@@ -52,7 +52,7 @@ def owned(info: os.stat_result) -> bool:
 def state_dir(env: Mapping[str, str]) -> Path:
     return Path(
         env.get("SAFO_IDLEALARM_STATE_DIR")
-        or Path(env.get("XDG_STATE_HOME") or Path(env["HOME"]) / ".local/state") / "safo"
+        or Path(env.get("XDG_STATE_HOME") or Path(env["HOME"]) / ".local/state") / "safo" / "idlealarm"
     )
 
 
@@ -251,6 +251,8 @@ def log(dfd: int, text: str) -> None:
             fd = safe_file(dfd, "idlealarm.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, capped=False)
         if os.write(fd, data) != len(data):
             raise OSError("short log write")
+        os.fsync(fd)
+        os.fsync(dfd)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -278,20 +280,24 @@ def newest(path: Path, deadline: float | None = None) -> int:
         deadline = time.monotonic() + SCAN_SECONDS
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     root = os.open("/", flags)
-    stack: list[tuple[int, int]] = []
+    stack: list[tuple[tuple[str, ...], int]] = []
     try:
         for part in path.absolute().parts[1:]:
             child = os.open(part, flags, dir_fd=root)
             os.close(root)
             root = child
-        stack.append((root, 0))
-        root = -1
+        stack.append(((), 0))
         maximum = 0
         found = False
         count = 0
         while stack:
-            fd, depth = stack.pop()
+            parts, depth = stack.pop()
+            fd = os.dup(root)
             try:
+                for part in parts:
+                    child = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
                 with os.scandir(fd) as entries:
                     for entry in entries:
                         count += 1
@@ -304,7 +310,7 @@ def newest(path: Path, deadline: float | None = None) -> int:
                         elif stat.S_ISDIR(info.st_mode):
                             if depth >= SCAN_DEPTH:
                                 raise ScanBudget("scan depth exhausted")
-                            stack.append((os.open(entry.name, flags, dir_fd=fd), depth + 1))
+                            stack.append(((*parts, entry.name), depth + 1))
             finally:
                 os.close(fd)
         if not found:
@@ -313,8 +319,6 @@ def newest(path: Path, deadline: float | None = None) -> int:
     finally:
         if root >= 0:
             os.close(root)
-        for fd, _ in stack:
-            os.close(fd)
 
 
 def notify(text: str, env: Mapping[str, str]) -> bool:
@@ -377,6 +381,8 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             threshold = 20
             invalid_threshold = True
         result = read_ready(ctx)
+        if result.truncated or result.unreadable:
+            raise OSError("incomplete ready data")
         stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"]), deadline) if result.items else 0
         if result.items and (stamp <= 0 or stamp / 1e9 > now + 300):
             raise OSError("invalid transcript timestamp")
@@ -400,6 +406,13 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 state = read_state(dfd)
+                if any(state.get(name, 0) > now + 300 for name in ("last_diagnostic", "alert_time", "last_attempt")):
+                    raise InvalidSchema("future timestamp")
+                if (
+                    state.get("transcript", 0) > (now + 300) * 1e9
+                    or state.get("observed_monotonic", 0) > time.monotonic() + 300
+                ):
+                    raise InvalidSchema("future timestamp")
             except InvalidSchema:
                 if not dry:
                     invalid = safe_file(dfd, "idlealarm.json", os.O_RDONLY)
@@ -425,13 +438,13 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
         digest = hashlib.sha256(json.dumps(sorted(x.ident for x in result.items)).encode()).hexdigest()
         identity = {"ready": digest, "transcript": stamp}
         same = state.get("ready") == digest and state.get("transcript") == stamp
-        if same and now < state.get("alert_time", state.get("last_attempt", now)):
+        if same and state.get("status") != "claimed" and now < state.get("alert_time", state.get("last_attempt", now)):
             same = False
         if same and state.get("status") == "alerted":
             return "already alerted"
-        if same and state.get("status") == "claimed" and now - state["last_attempt"] < 600:
+        if same and state.get("status") == "claimed":
             return "already alerted"
-        attempts = state.get("attempts", 0) if same and state.get("status") in ("notify-failed", "claimed") else 0
+        attempts = state.get("attempts", 0) if same and state.get("status") == "notify-failed" else 0
         if attempts and (attempts >= 6 or now - state["last_attempt"] < 900):
             return "notify-failed"
         if not dry and dfd is not None:

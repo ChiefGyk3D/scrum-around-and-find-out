@@ -32,7 +32,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 | `audit`, `bootstrap`, `reconcile`, `sync`, `status` (including `status --post`, grouped and counted in code) | Built, merged on `main` |
 | `validate` and the Action (`action.yml`: a fresh hash-pinned venv, credential masking, a one-hour App installation token on the App credential path, no checkout needed) | Built, merged on `main` and released in v0.1.0. Read the trust boundary below before you call it |
 | `agents-status` (the board, Codex, Copilot and the routing-guard counts in one read-only view) | Built, merged on `main` and released in v0.1.0 |
-| `idlealarm` (an optional out-of-session idle alert with durable state, hourly diagnostics, obstruction recovery, and rotation; see [`docs/idle-policy.md`](docs/idle-policy.md)) | Built for #900; unreleased (after v0.2.0) |
+| `idlealarm` (an optional out-of-session idle alert with durable claims, hourly diagnostics, obstruction recovery, and rotation; see [`docs/idle-policy.md`](docs/idle-policy.md)) | Built for #900; unreleased (after v0.2.0) |
 | `ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md)) | Built for #674 (#675); merged on `main` and unreleased (after v0.2.0) |
 | `safo-digest` (run `git` or `gh` only, save the full output to a private file and print a small capped digest in a fixed untrusted-data frame; see [`docs/digest.md`](docs/digest.md)) | Built for #531; merged on `main` and unreleased (after v0.2.0) |
 | `lead-curve` (a read-only lead-session cost curve and handoff cost; see [`docs/spend-report.md`](docs/spend-report.md)) | Built for #556 (#558); merged on `main` and unreleased (after v0.2.0) |

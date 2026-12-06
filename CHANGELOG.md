@@ -1,5 +1,7 @@
 # Changelog
 
+- Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
+
 - Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
 - Fix (#900): isolate the idle alarm unit verification executable from the test home.
 - Fix (#900): stop silently when all numbered idle alarm quarantine slots are obstructed.
