@@ -944,7 +944,7 @@ def test_a_slow_endpoint_and_a_held_log_lock_still_leave_a_decision_inside_the_h
         folder.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         with file_lock(folder / "log.jsonl.lock"):
-            code, out, _ = guard(_private_home, path, dispatch(model=None))
+            code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     assert code == 0 and slow.requests, "the slow endpoint was really asked"
     assert elapsed < 10 - 2, f"{elapsed:.1f} s: the decision must be written by decide_by, 2 s before the host timeout"
@@ -2027,7 +2027,7 @@ def test_a_slow_endpoint_costs_the_guard_one_bounded_wait_and_never_a_decision(
         set_probe(_private_home, age=900, agents=path)
         set_mode(_private_home, "block")
         started = time.monotonic()
-        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt=NO_STEP))
+        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     # the bound sits far under the 120 s stall and far over the two 1.5 s re-probes: a loaded runner cannot trip it
     assert code == 0 and elapsed < 40, "the re-probe gives up after its own short timeout, not the stall"
