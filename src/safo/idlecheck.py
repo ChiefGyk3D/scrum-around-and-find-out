@@ -166,6 +166,7 @@ def write_private(path: Path, data: Any) -> None:
         os.ftruncate(fd, 0)
         with os.fdopen(os.dup(fd), "w") as fh:
             json.dump(data, fh)
+        os.fsync(fd)
         publish_checked(directory_fd, name, path.name, fd)
         created = False
     finally:

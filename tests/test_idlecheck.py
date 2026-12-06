@@ -106,6 +106,9 @@ def msg(out: dict[str, Any] | None) -> str:
 
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
+    count_processes = idlecheck.count_processes
+    # Synthetic PIDs can coincide with the pytest worker PID in a container.
+    monkeypatch.setattr(idlecheck, "count_processes", lambda root: count_processes(root, me=-1))
     return Env(tmp_path, monkeypatch)
 
 

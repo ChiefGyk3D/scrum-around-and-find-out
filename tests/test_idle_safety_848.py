@@ -210,3 +210,48 @@ idlecheck.main_with(io.StringIO('{\"stop_hook_active\":true}'), sys.stdout, {'SA
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def test_real_runner_kills_sleeping_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import signal
+    import subprocess
+    import sys
+
+    pidfile = tmp_path / "child.pid"
+    runner = tmp_path / "gh"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, subprocess, sys\n"
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    runner.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    deadline_seconds = 1.0
+    started = time.monotonic()
+    pid = None
+    try:
+        assert idlecheck.fetch_one("a/b", subprocess.run, str(tmp_path), started + deadline_seconds) is None
+        assert time.monotonic() - started < deadline_seconds + 1.5
+        pid = int(pidfile.read_text())
+        # A killed orphan can briefly remain a zombie until its new parent reaps it.
+        until = time.monotonic() + 1.0
+        while time.monotonic() < until:
+            try:
+                status = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0]
+            except FileNotFoundError:
+                break
+            if status == "Z":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("sleeping child survived process-group kill")
+    finally:
+        if pid is None and pidfile.exists():
+            pid = int(pidfile.read_text())
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
