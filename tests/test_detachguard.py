@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 import io
 import json
 import time
@@ -31,11 +32,17 @@ from safo import detachguard, guardlog
         ('echo "pytest &"', False),
     ],
 )
-def test_shapes(command, denied):
+def test_shapes(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
 
 
-def invoke(monkeypatch, tmp_path, capsys, command, background=False):
+def invoke(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    background: bool = False,
+) -> str:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     event = {"tool_name": "Bash", "tool_input": {"command": command, "run_in_background": background}}
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
@@ -44,11 +51,15 @@ def invoke(monkeypatch, tmp_path, capsys, command, background=False):
 
 
 @pytest.mark.parametrize("command", ["nohup pytest &", "setsid pytest", "chain.sh a b &"])
-def test_background_allowed(monkeypatch, tmp_path, capsys, command):
+def test_background_allowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
     assert invoke(monkeypatch, tmp_path, capsys, command, True) == ""
 
 
-def test_denial_log_and_message(monkeypatch, tmp_path, capsys):
+def test_denial_log_and_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     result = json.loads(invoke(monkeypatch, tmp_path, capsys, "nohup pytest &"))
     assert result["hookSpecificOutput"]["permissionDecisionReason"] == (
         "A detached job never wakes the lead. Relaunch it as a Bash call with "
@@ -58,32 +69,34 @@ def test_denial_log_and_message(monkeypatch, tmp_path, capsys):
     assert len(rows) == 1 and rows[0]["decision"] == "deny" and rows[0]["rules"] == ["detached-launch"]
 
 
-def test_parse_warning(monkeypatch, tmp_path, capsys):
+def test_parse_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert invoke(monkeypatch, tmp_path, capsys, "pytest '&") == ""
     assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
 
 
-def test_large_fails_open(monkeypatch, tmp_path, capsys):
+def test_large_fails_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     start = time.monotonic()
     assert invoke(monkeypatch, tmp_path, capsys, "pytest & " + "x" * 1_000_000) == ""
     assert time.monotonic() - start < 2
     assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
 
 
-def test_entrypoint():
+def test_entrypoint() -> None:
     import tomllib
 
     data = tomllib.loads(Path("pyproject.toml").read_text())
     assert data["project"]["scripts"]["safo-detachguard"] == "safo.detachguard:run"
 
 
-def test_depth_cap_fails_open(monkeypatch, tmp_path, capsys):
+def test_depth_cap_fails_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     command = "echo " + "$(echo " * (detachguard.MAX_DEPTH + 1) + "pytest &" + ")" * (detachguard.MAX_DEPTH + 1)
     assert invoke(monkeypatch, tmp_path, capsys, command) == ""
     assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
 
 
-def test_custom_config(monkeypatch, tmp_path, capsys):
+def test_custom_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("SAFO_DETACH_LONG_JOBS", '["custom-job"]')
     assert (
         json.loads(invoke(monkeypatch, tmp_path, capsys, "custom-job &"))["hookSpecificOutput"]["permissionDecision"]
@@ -92,7 +105,9 @@ def test_custom_config(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("value", ["[1]", '["' + "x" * 129 + '"]', json.dumps(["x"] * 129), "broken"])
-def test_bad_config_defaults(monkeypatch, tmp_path, capsys, value):
+def test_bad_config_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
     monkeypatch.setenv("SAFO_DETACH_LONG_JOBS", value)
     assert (
         json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))["hookSpecificOutput"]["permissionDecision"]
@@ -101,7 +116,7 @@ def test_bad_config_defaults(monkeypatch, tmp_path, capsys, value):
     assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
 
 
-def test_config_file(monkeypatch, tmp_path, capsys):
+def test_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     folder = tmp_path / ".config/safo"
     folder.mkdir(parents=True)
