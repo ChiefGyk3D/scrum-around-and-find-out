@@ -141,7 +141,10 @@ def test_parse_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: 
         json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest '&"))["hookSpecificOutput"]["permissionDecision"]
         == "deny"
     )
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse-conservative"
+    row = guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]
+    assert row["decision"] == "deny"
+    assert row["rules"] == ["detached-launch"]
+    assert row["diagnostic"] == "detached-parse-conservative"
 
 
 def test_large_fails_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

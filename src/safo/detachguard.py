@@ -441,7 +441,7 @@ def _scan(
         raise ValueError("incomplete")
 
 
-def record(denied: bool, diagnostic: str = "detached-parse") -> None:
+def record(denied: bool, diagnostic: str = "") -> None:
     folder = guardlog.state_dir(os.environ)
     if folder is None:
         return
@@ -452,7 +452,7 @@ def record(denied: bool, diagnostic: str = "detached-parse") -> None:
         None,
         False,
         "healthy" if denied else "degraded",
-        "" if denied else diagnostic,
+        diagnostic if denied else diagnostic or "detached-parse",
     )
     if denied:
         row["rules"] = ["detached-launch"]
@@ -507,7 +507,7 @@ def main() -> int:
             )
             with contextlib.suppress(Exception):
                 if parse_failed:
-                    record(False, "detached-parse-conservative")
+                    record(True, "detached-parse-conservative")
                 else:
                     record(True)
     except Exception:

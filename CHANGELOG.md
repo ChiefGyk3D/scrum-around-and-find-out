@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Record conservative parse denials as detached-launch denials while retaining their diagnostic (#900).
+
 - Detect path-qualified `nohup` and `setsid` launchers by basename (#900).
 
 - Detect quoted and escaped detached-launch words after shell quote removal, while preserving quoted `coproc` as a plain word (#900).
