@@ -95,3 +95,13 @@ Consumers follow the same rule. The marker line `exit=N status=WORD` that the se
 produced outside this repository and cannot prove completeness: count a review as complete only when its verdict
 parser says so (for example a recognized `VERDICT:` line, see [handoff](handoff.md)) or this exit code is 0. A missing
 or unparseable verdict is not reviewed, never a pass.
+
+## Optional CPU slice
+
+In the private `~/.config/safo/codex-run.json`, set `"runner": {"cpu_slice": "NAME"}` to launch the entire command in a transient user scope in that slice. Omit the setting to preserve the existing launch and require no systemd. The name is limited to ASCII letters, digits, dash, underscore and dot, must end in the suffix "slice" preceded by a dot, and is at most 255 characters. If `systemd-run` is missing from the runner's sanitized PATH, the run is refused. The slice name is recorded in both run ledger rows; it is not a CPU quota by itself.
+
+INFERRED: `systemd-run --user --scope --quiet --collect --slice=NAME --` places the command in the named user slice and propagates its resource limit. Verify the installed systemd-run man page and the slice's configured quota on the target. Measure a running agent by reading `/proc/PID/cgroup` and expect the configured slice name in its cgroup path.
+
+Port note: SHIT should offer this as a configurable option, with no machine-specific default.
+
+To opt in to the real user-manager check, run `SAFO_REAL_SYSTEMD_TEST=1 SAFO_REAL_SYSTEMD_SLICE="$SLICE_NAME" PYTHONPATH=src python -m pytest tests/test_codexrun.py -k real_systemd_slice` in a session with that slice configured. The test probes the user manager with `systemctl --user show-environment` before launching the scope with `systemd-run`.

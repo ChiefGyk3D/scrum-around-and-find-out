@@ -18,20 +18,23 @@ import json
 import os
 import re
 import select
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 from safo import output
 from safo.bounded import loads
 from safo.ready import QueueScan, QueueSourceAdapter, Result
 
+IDLE_READ_DEADLINE_SECONDS = 8.0
 DEFAULT_FLOOR = 6
 DEFAULT_WINDOW = 300.0
 GH_TIMEOUT = 10.0
@@ -40,12 +43,13 @@ GH_WORKERS = 8
 DEFAULT_CACHE = 60.0
 CACHE_CAP = 16_777_216
 INPUT_CAP = 1_048_576
-INPUT_WAIT = 10.0
+INPUT_WAIT = 2.0
 QUEUE_CAP = 1_048_576
 HEAD_BYTES = 4096
 TAIL_BYTES = 8192
 LOG_CAP = 5_000_000
-LOCK_WAIT = 2.0
+LOCK_WAIT = 0.5
+OUTPUT_RESERVE = 0.5
 PR_FIELDS = "number,title,headRefName,isDraft,mergeable,reviewDecision,statusCheckRollup,author,isCrossRepository"
 DEFAULT_QUEUE = ".local/share/agent-box-dev/QUEUE.md"
 DEFAULT_LOG = ".local/share/safo-dev/idle-check.log"
@@ -55,12 +59,21 @@ SELF = re.compile(r"idlecheck|safo-idle-check")
 NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "owner", "closed")
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
+# Source note kinds that mean the snapshot is incomplete. Unknown kinds fail open too.
+INCOMPLETE_NOTE_KINDS = frozenset(
+    {"agents", "processes", "workers", "observation", "queue", "repos", "prs", "ready", "config", "transcript"}
+)
+INFORMATIONAL_NOTE_KINDS: frozenset[str] = frozenset()
 
-def private_dir(path: Path) -> bool:
+
+def incomplete_notes(notes: tuple[str, ...] | list[str]) -> bool:
+    return any(n.partition(":")[0] not in INFORMATIONAL_NOTE_KINDS for n in notes)
+
+
+def private_dir(path: Path) -> int | None:
     """True when `path` is a directory this user may keep state in. A missing one is created owner-only (each missing
     level made with mode 0o700 and never chmodded afterwards); an existing one is used as it is, never chmodded, and
-    refused when it is a symlink or belongs to another user, so a path chosen through the environment cannot make this
-    code change the mode of a folder it did not create."""
+    refused when it is a symlink, belongs to another user, or is group- or world-writable."""
     missing: list[Path] = []
     here = path
     while True:
@@ -69,13 +82,13 @@ def private_dir(path: Path) -> bool:
         except FileNotFoundError:
             missing.append(here)
             if here.parent == here:
-                return False
+                return None
             here = here.parent
             continue
         except OSError:
-            return False
+            return None
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return False
+            return None
         break
     for level in reversed(missing):
         try:
@@ -83,22 +96,71 @@ def private_dir(path: Path) -> bool:
         except FileExistsError:
             pass
         except OSError:
-            return False
+            return None
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            os.close(fd)
+            return None
+        try:
+            after_directory_validation(path, fd)
+            entry = path.stat(follow_symlinks=False)
+            if (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError("directory changed after validation")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
     except OSError:
-        return False
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+        return None
 
 
-def locked(directory: Path) -> int | None:
+def after_directory_validation(path: Path, directory_fd: int) -> None:
+    """Test seam after validating the directory descriptor."""
+
+
+def safe_open(
+    path: Path | str, flags: int, mode: int = 0o600, *, max_size: int | None = None, dir_fd: int | None = None
+) -> int:
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or (max_size is not None and info.st_size > max_size)
+    ):
+        os.close(fd)
+        raise OSError("unsafe file")
+    return fd
+
+
+def read_state(path: Path | str, directory_fd: int | None = None) -> bytes:
+    fd = safe_open(path, os.O_RDONLY, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(INPUT_CAP + 1)
+        if len(data) > INPUT_CAP:
+            raise OSError("state too large")
+        return data
+    finally:
+        os.close(fd)
+
+
+def locked(directory: Path | int, wait: float = LOCK_WAIT) -> int | None:
     """An exclusive lock on `idle-policy.lock` in `directory`, tried for LOCK_WAIT seconds; the open descriptor (closing
     it releases the lock), or None when it could not be taken. Never waits without a bound."""
     try:
-        fd = os.open(directory / "idle-policy.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = safe_open(
+            "idle-policy.lock" if isinstance(directory, int) else directory / "idle-policy.lock",
+            os.O_WRONLY | os.O_CREAT,
+            max_size=65536,
+            dir_fd=directory if isinstance(directory, int) else None,
+        )
     except OSError:
         return None
-    until = time.monotonic() + LOCK_WAIT
+    until = time.monotonic() + max(0.0, wait)
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -107,25 +169,119 @@ def locked(directory: Path) -> int | None:
             if time.monotonic() >= until:
                 os.close(fd)
                 return None
-            time.sleep(0.01)
+            time.sleep(min(0.01, max(0.0, until - time.monotonic())))
 
 
-def write_private(path: Path, data: Any) -> None:
-    """Replace `path` atomically with a 0o600 file, so a reader never sees half a document."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+def before_publish(directory_fd: int, name: str) -> None:
+    """Test seam immediately before checking the entry to publish."""
+
+
+def publish_checked(
+    directory_fd: int, source: str, target: str, fd: int, cancel: threading.Event | None = None
+) -> None:
+    before_publish(directory_fd, source)
+    entry = os.stat(source, dir_fd=directory_fd, follow_symlinks=False)
+    opened = os.fstat(fd)
+    if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+        raise OSError("file changed before publication")
+    if cancel is not None and cancel.is_set():
+        raise OSError("persistence cancelled")
+    os.replace(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+
+
+def write_private(path: Path | tuple[int, str], data: Any, cancel: threading.Event | None = None) -> None:
+    """Publish a checked, newly created private state entry."""
+    owned = isinstance(path, Path)
+    if isinstance(path, Path):
+        directory_fd = private_dir(path.parent)
+        if directory_fd is None:
+            raise OSError("unsafe directory")
+        target = path.name
+    else:
+        directory_fd, target = path
+    name = f"{target}.{os.getpid()}.tmp"
+    fd = -1
+    created = False
     try:
-        with os.fdopen(fd, "w") as fh:
+        fd = safe_open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, max_size=INPUT_CAP, dir_fd=directory_fd)
+        created = True
+        os.ftruncate(fd, 0)
+        with os.fdopen(os.dup(fd), "w") as fh:
             json.dump(data, fh)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        os.fsync(fd)
+        publish_checked(directory_fd, name, target, fd, cancel)
+        os.fsync(directory_fd)
+        created = False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=directory_fd)
+        if owned:
+            os.close(directory_fd)
+
+
+def bounded(fn: Callable[[threading.Event], Any], budget: float) -> tuple[bool, Any]:
+    """Run potentially stalled persistence without holding the decision thread."""
+    if budget <= 0:
+        return False, None
+    completed = threading.Event()
+    cancel = threading.Event()
+    values: list[Any] = []
+
+    def run() -> None:
+        try:
+            values.append((True, fn(cancel)))
+        except Exception as err:
+            values.append((False, err))
+        finally:
+            completed.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    if not completed.wait(None if budget == float("inf") else budget):
+        cancel.set()
+        return False, None
+    ok, value = values[0]
+    if not ok:
+        raise value
+    return True, value
+
+
+def persistence_budget(deadline: float | None) -> float:
+    return max(0.0, deadline - time.monotonic() - OUTPUT_RESERVE) if deadline is not None else float("inf")
 
 
 def apply_policy(
-    result: Result, cfg: Mapping[str, Any], directory: Path, now: float, owner_answered: bool
+    result: Result,
+    cfg: Mapping[str, Any],
+    directory: Path,
+    now: float,
+    owner_answered: bool,
+    deadline: float | None = None,
+    before_block: Callable[[], bool] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    try:
+        done, value = bounded(
+            lambda cancel: _apply_policy(result, cfg, directory, now, owner_answered, deadline, cancel, before_block),
+            persistence_budget(deadline),
+        )
+    except Exception:
+        done = False
+    if not done:
+        return {"systemMessage": "idle-check DEGRADED: policy deadline reached or state unavailable"}, False
+    return cast(tuple[dict[str, Any], bool], value)
+
+
+def _apply_policy(
+    result: Result,
+    cfg: Mapping[str, Any],
+    directory: Path,
+    now: float,
+    owner_answered: bool,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+    before_block: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply the event-only idle policy and atomically remember counts in a private file."""
     cap = as_int(cfg.get("cap"), 6)
@@ -139,51 +295,103 @@ def apply_policy(
     )
     if mode != "block" or not owner_answered:
         return {"systemMessage": line}, False
-    if not private_dir(directory):
-        return {"systemMessage": line}, False  # no safe place to remember a block, so none is made
-    guard = locked(directory)
-    if guard is None:
-        return {"systemMessage": line}, False  # another event holds the state; this one only warns
+    remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
+    if remaining <= 0:
+        return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
+    directory_fd = private_dir(directory)
+    if directory_fd is None:
+        return {"systemMessage": line + " | DEGRADED: policy directory unsafe"}, False
     try:
-        path = directory / "idle-policy.json"
-        state: dict[str, Any] = {}
-        with contextlib.suppress(OSError, ValueError, TypeError):
-            loaded = loads(path.read_bytes())
-            state = loaded if isinstance(loaded, dict) else {}
-        blocks = [float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600]
-        same = state.get("last_hash") == result.state_hash
-        gap = now - float(state.get("last_block", 0)) < as_int(cfg.get("min_gap_seconds"), 300)
-        capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
-        blocked = not (same or gap or capped)
-        if blocked:
-            blocks.append(now)
-        saved = {
-            "last_hash": result.state_hash,
-            "last_block": now if blocked else state.get("last_block", 0),
-            "blocks": blocks,
-        }
+        remaining = float("inf") if deadline is None else deadline - time.monotonic() - OUTPUT_RESERVE
+        if remaining <= 0:
+            return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
+        guard = locked(directory_fd, min(LOCK_WAIT, remaining))
+        if guard is None:
+            return {"systemMessage": line + " | DEGRADED: policy lock unavailable"}, False
+        if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+            os.close(guard)
+            return {"systemMessage": line + " | DEGRADED: policy deadline reached"}, False
         try:
-            write_private(path, saved)
-        except OSError:
-            blocked = False  # a block that cannot be remembered would repeat, so it is only a warning
+            path = directory / "idle-policy.json"
+            state: dict[str, Any] = {}
+            try:
+                loaded = loads(read_state(path.name, directory_fd))
+                state = loaded if isinstance(loaded, dict) else {}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError):
+                return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+            if isinstance(state.get("decision_time"), (int, float)) and state["decision_time"] > now:
+                state = {}
+                line += " | WARNING: future policy state ignored"
+            blocks = [
+                float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600
+            ]
+            min_gap = as_int(cfg.get("min_gap_seconds"), 300)
+            decision_time = state.get("decision_time")
+            same = (
+                state.get("last_hash") == result.state_hash
+                and isinstance(decision_time, (int, float))
+                and 0 <= now - decision_time < min_gap
+            )
+            gap = now - float(state.get("last_block", 0)) < min_gap
+            capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
+            blocked = not (same or gap or capped)
+            if blocked and before_block is not None and not before_block():
+                return {"systemMessage": line + " | DEGRADED: log unavailable"}, False
+            if blocked:
+                blocks.append(now)
+            saved = {
+                "decision_time": decision_time if same else now,
+                "last_hash": result.state_hash,
+                "last_block": now if blocked else state.get("last_block", 0),
+                "blocks": blocks,
+            }
+            try:
+                write_private((directory_fd, path.name), saved, cancel)
+            except OSError:
+                return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+        finally:
+            os.close(guard)
     finally:
-        os.close(guard)
+        os.close(directory_fd)
     return ({"decision": "block", "reason": line} if blocked else {"systemMessage": line}), blocked
 
 
-def degraded_notice(env: Mapping[str, str], now: float, text: str) -> dict[str, str]:
-    path = log_path(env).parent / "idle-degraded.json"
-    last = 0.0
-    with contextlib.suppress(OSError, ValueError, TypeError):
-        data = loads(path.read_bytes())
-        last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
-    if last > 0 and now - last < 3600:
-        return {}
+def degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
     try:
-        if private_dir(path.parent):
-            write_private(path, {"ts": now})
-    except OSError:
-        pass
+        done, value = bounded(
+            lambda cancel: _degraded_notice(env, now, text, deadline, cancel), persistence_budget(deadline)
+        )
+        return cast(dict[str, str], value) if done else {"systemMessage": text}
+    except Exception:
+        return {"systemMessage": text}
+
+
+def _degraded_notice(
+    env: Mapping[str, str],
+    now: float,
+    text: str,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, str]:
+    if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+        return {"systemMessage": text}
+    path = log_path(env).parent / "idle-degraded.json"
+    directory_fd = private_dir(path.parent)
+    if directory_fd is None:
+        return {"systemMessage": text}
+    try:
+        last = 0.0
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            data = loads(read_state(path.name, directory_fd))
+            last = float(data.get("ts", 0)) if isinstance(data, dict) else 0.0
+        if last > 0 and now - last < 3600:
+            return {}
+        with contextlib.suppress(OSError):
+            write_private((directory_fd, path.name), {"ts": now}, cancel)
+    finally:
+        os.close(directory_fd)
     return {"systemMessage": text}
 
 
@@ -191,13 +399,17 @@ def transcript_tail(path: str) -> list[bytes]:
     """The whole lines of the last INPUT_CAP bytes of a transcript, read through a window (never the whole file). When
     the window starts inside a line, that cut line is dropped. An unreadable file gives no lines."""
     try:
-        with open(path, "rb") as fh:
-            size = fh.seek(0, os.SEEK_END)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("not a regular file")
+            size = info.st_size
             start = max(0, size - INPUT_CAP)
             fh.seek(max(0, start - 1))
             data = fh.read(size - start + (1 if start else 0))
-    except OSError:
-        return []
+    except OSError as err:
+        raise Degraded("transcript: unreadable or unsafe") from err
     if start:
         cut = data[:1] != b"\n"
         data = data[1:]
@@ -322,6 +534,57 @@ def finished(path: Path) -> bool:
     return isinstance(message, dict) and entry.get("type") == "assistant" and message.get("stop_reason") == "end_turn"
 
 
+class WorkerText(str):
+    """Worker text with the identity available from its source."""
+
+    pid: int | None
+    registry_id: str | None
+
+    def __new__(cls, text: str, pid: int | None = None, registry_id: str | None = None) -> WorkerText:
+        obj = super().__new__(cls, text)
+        obj.pid = pid
+        obj.registry_id = registry_id
+        return obj
+
+
+def reconcile_workers(
+    agents: list[str], processes: list[str], kill: Callable[[int, int], None] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return confident workers and notes; an unidentified registry observation is not capacity."""
+    kill = os.kill if kill is None else kill
+    confident: dict[tuple[str, str], str] = {}
+    for process in processes:
+        pid = getattr(process, "pid", None)
+        confident[("pid", str(pid)) if pid is not None else ("process", str(len(confident)))] = process
+    notes: list[str] = []
+    for agent in agents:
+        pid = getattr(agent, "pid", None)
+        ident = getattr(agent, "registry_id", None)
+        if pid is not None:
+            try:
+                kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                notes.append("observation: worker liveness could not be checked")
+                continue
+            except OSError:
+                notes.append("observation: worker liveness could not be checked")
+                continue
+            key = ("pid", str(pid))
+            if key not in confident:
+                notes.append("observation: a registry worker could not be reconciled")
+                continue
+            confident[key] += "\n" + agent
+        elif ident and any(re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p) for p in processes):
+            # The matching process is already counted; retain the agent text for PR matching.
+            key = next(k for k, p in confident.items() if re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", p))
+            confident[key] += "\n" + agent
+        else:
+            notes.append("observation: a registry worker could not be reconciled")
+    return list(confident.values()), notes
+
+
 def count_subagents(transcript: str, now: float, window: float) -> list[str]:
     """The opening text of each subagent of this session that is still running: transcript touched within `window`
     seconds and not ended. Returns that text (the first bytes), used to tell which PRs an agent is on."""
@@ -339,7 +602,14 @@ def count_subagents(transcript: str, now: float, window: float) -> list[str]:
             if now - path.stat().st_mtime > window or finished(path):
                 continue
             with path.open("rb") as fh:
-                texts.append(fh.read(HEAD_BYTES).decode("utf-8", "replace"))
+                text = fh.read(HEAD_BYTES).decode("utf-8", "replace")
+                try:
+                    first = loads(text.splitlines()[0])
+                    value = first.get("pid") if isinstance(first, dict) else None
+                    pid = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+                except (ValueError, IndexError):
+                    pid = None
+                texts.append(WorkerText(text, pid, path.stem.removeprefix("agent-")))
     except OSError as err:
         raise Degraded("agents: subagent registry unreadable") from err
     return texts
@@ -367,7 +637,7 @@ def count_processes(root: Path, me: int | None = None) -> list[str]:
                 continue  # a process that exited while the table was read
     except OSError as err:
         raise Degraded("processes: process table unreadable") from err
-    return [cmd for pid, (cmd, ppid) in cands.items() if ppid not in cands or ppid == pid]
+    return [WorkerText(cmd, int(pid)) for pid, (cmd, ppid) in cands.items() if ppid not in cands or ppid == pid]
 
 
 # -- ready work -----------------------------------------------------------------------------------
@@ -466,16 +736,41 @@ def pr_reasons(pr: dict[str, Any], unreviewed: bool = False) -> list[str]:
     return reasons
 
 
-def fetch_one(repo: str, runner: Runner, cwd: str, began: float) -> list[dict[str, Any]] | None:
-    """The open PRs of one repo, or None when gh failed, timed out, or the total time was spent."""
-    left = GH_TOTAL - (time.monotonic() - began)
+def fetch_one(repo: str, runner: Runner, cwd: str, deadline: float) -> list[dict[str, Any]] | None:
+    left = min(GH_TIMEOUT, deadline - time.monotonic())
     if left <= 0:
         return None
     argv = ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json", PR_FIELDS]
     try:
-        done = runner(argv, capture_output=True, text=True, timeout=min(GH_TIMEOUT, left), cwd=cwd, check=False)
-        data = loads(done.stdout, CACHE_CAP) if done.returncode == 0 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
+        if runner is subprocess.run:
+            popen = subprocess.Popen
+            child = popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                start_new_session=True,
+            )
+            try:
+                stdout, _ = child.communicate(timeout=min(left, max(0.0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=min(0.5, max(0.0, deadline - time.monotonic())))
+                if child.stdout is not None:
+                    child.stdout.close()
+                if child.stderr is not None:
+                    child.stderr.close()
+                return None
+            data = loads(stdout, CACHE_CAP) if child.returncode == 0 else None
+        else:
+            done = runner(argv, capture_output=True, text=True, timeout=left, cwd=cwd, check=False)
+            data = loads(done.stdout, CACHE_CAP) if done.returncode == 0 else None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return None
     return (
         [p for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
@@ -484,11 +779,28 @@ def fetch_one(repo: str, runner: Runner, cwd: str, began: float) -> list[dict[st
     )
 
 
-def fetch_prs(repos: list[str], runner: Runner, cwd: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Open PRs of every repo, a few gh calls at a time, bounded by GH_TOTAL. One note names the repos that failed."""
-    began = time.monotonic()
-    with ThreadPoolExecutor(max_workers=GH_WORKERS) as pool:
-        results = list(pool.map(lambda r: fetch_one(r, runner, cwd, began), repos))
+def fetch_prs(
+    repos: list[str], runner: Runner, cwd: str, deadline: float | None = None
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Fetch using daemon workers, all sharing the same deadline."""
+    until = min(time.monotonic() + GH_TOTAL, deadline if deadline is not None else float("inf"))
+    results: list[list[dict[str, Any]] | None] = [None] * len(repos)
+    next_index = iter(range(len(repos)))
+    lock = threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                index = next(next_index, None)
+            if index is None or time.monotonic() >= until:
+                return
+            results[index] = fetch_one(repos[index], runner, cwd, until)
+
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(min(GH_WORKERS, len(repos)))]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(max(0.0, until - time.monotonic()))
     prs = [(repo, p) for repo, got in zip(repos, results, strict=True) for p in got or []]
     failed = [repo for repo, got in zip(repos, results, strict=True) if got is None]
     if not failed:
@@ -585,88 +897,264 @@ def log_path(env: Mapping[str, str]) -> Path:
     return Path(env.get("SAFO_IDLE_LOG") or Path(env.get("HOME", "")) / DEFAULT_LOG)
 
 
-def log_row(env: Mapping[str, str], row: dict[str, Any]) -> bool:
-    path = log_path(env)
+def log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > LOG_CAP:
-            path.replace(path.with_suffix(".log.1"))
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
+        done, value = bounded(lambda cancel: _log_row(env, row, deadline, cancel), persistence_budget(deadline))
+        return bool(done and value)
+    except Exception:
+        return False
+
+
+def _log_row(
+    env: Mapping[str, str],
+    row: dict[str, Any],
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> bool:
+    if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
+        return False
+    path = log_path(env)
+    directory_fd = private_dir(path.parent)
+    if directory_fd is None:
+        return False
+    try:
+        fd = safe_open(path.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, dir_fd=directory_fd)
+        try:
+            if os.fstat(fd).st_size > LOG_CAP:
+                publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd, cancel)
+                os.close(fd)
+                fd = -1
+                fd = safe_open(path.name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, dir_fd=directory_fd)
+            payload = (json.dumps(row, sort_keys=True) + "\n").encode()
+            if cancel is not None and cancel.is_set():
+                return False
+            if os.write(fd, payload) != len(payload):
+                return False
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         return False
+    finally:
+        os.close(directory_fd)
     return True
 
 
+def read_before_deadline(source: Callable[[], Any], deadline: float) -> Any:
+    """Bound even a single stalled read; abandoned readers cannot hold the hook open."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    completed = threading.Event()
+    values: list[Any] = []
+
+    def read() -> None:
+        try:
+            values.append((True, source()))
+        except Exception as err:
+            values.append((False, err))
+        finally:
+            completed.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    if not completed.wait(left) or time.monotonic() >= deadline:
+        raise TimeoutError
+    ok, value = values[0]
+    if not ok:
+        raise value
+    return value
+
+
 def decide(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    deadline: float | None = None,
+    before_block: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """(output, decision, row fields). Every source failure is reported in the notes, never raised."""
-    cfg = load_config(env)
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    read_deadline = deadline - OUTPUT_RESERVE
+    try:
+        cfg = read_before_deadline(lambda: load_config(env), read_deadline)
+    except TimeoutError:
+        note = "config: the configuration could not be read in time"
+        return (
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline),
+            "degraded",
+            {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
+        )
+    except Exception:
+        note = "config: idle-check.json unreadable"
+        return (
+            degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline),
+            "degraded",
+            {"running": None, "ready": None, "floor": None, "degraded": ["config"], "degraded_notes": [note]},
+        )
     if env.get("SAFO_READY_FILE") or "SAFO_IDLE_QUEUE" not in env:
         from safo import boardmap
         from safo.credentials import find_gh
-        from safo.ready import LocalFileAdapter, ProjectBoardAdapter, collect
+        from safo.ready import LocalFileAdapter, ProjectBoardAdapter, collect, state_hash
 
         statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
         denied = env.get("SAFO_OWNER_BLOCKED_FILE")
         ready_file = env.get("SAFO_READY_FILE")
-        adapter = (
-            LocalFileAdapter(Path(ready_file))
-            if ready_file
-            else ProjectBoardAdapter(
-                boardmap.load(boardmap.map_path(env)),
-                boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+
+        def read_ready() -> Result:
+            adapter = (
+                LocalFileAdapter(Path(ready_file))
+                if ready_file
+                else ProjectBoardAdapter(
+                    boardmap.load(boardmap.map_path(env)),
+                    boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+                )
             )
+            return collect(adapter, statuses, Path(denied) if denied else None)
+
+        notes: list[str] = []
+        try:
+            result = read_before_deadline(read_ready, read_deadline)
+        except TimeoutError:
+            result = Result((), 0, "", truncated=True)
+        if result.unreadable:
+            notes.append(f"ready: {result.unreadable} cards could not be read")
+        if result.truncated:
+            notes.append("ready: the card read stopped at its time budget")
+        observations: dict[str, list[str]] = {}
+        window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
+        sources = (
+            ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
+            ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
         )
-        result = collect(adapter, statuses, Path(denied) if denied else None)
-        owner_answered = owner_message_answered(payload)
-        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, owner_answered)
-        kind = "block" if blocked else ("warn" if answer else "allow")
-        return (
-            answer,
-            kind,
-            {
-                "running": result.workers,
-                "ready": len(result.items),
-                "floor": as_int(cfg.get("cap"), 6),
-                "skipped_untrusted": 0,
-                "degraded": [],
-            },
+        failures = 0
+        for name, source in sources:
+            try:
+                observations[name] = read_before_deadline(source, read_deadline)
+            except TimeoutError:
+                notes.append("workers: the worker count could not be read in time")
+                failures += 1
+            except Degraded as err:
+                notes.append(str(err))
+                failures += 1
+            except Exception:
+                notes.append(f"{name}: unexpected failure reading the running workers")
+                failures += 1
+        busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
+        notes.extend(worker_notes)
+        workers = None if failures else len(busy)
+        fields = {
+            "running": workers,
+            "ready": len(result.items),
+            "floor": as_int(cfg.get("cap"), 6),
+            "skipped_untrusted": 0,
+            "ignored_file_worker_counts": int(bool(ready_file)),
+            "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
+            "degraded_notes": notes,
+        }
+        if workers is None or result.unreadable or result.truncated or incomplete_notes(notes):
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text, deadline), "degraded", fields
+        result = replace(result, workers=workers, state_hash=state_hash([item.ident for item in result.items], workers))
+        try:
+            answered = read_before_deadline(lambda: owner_message_answered(payload), read_deadline)
+        except Exception:
+            note = "transcript: owner message check unavailable"
+            fields["degraded"] = [*dict.fromkeys(n.split(":")[0] for n in notes), "transcript"]
+            fields["degraded_notes"] = [*notes, note]
+            return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
+        answer, blocked = apply_policy(
+            result,
+            cfg,
+            log_path(env).parent,
+            now,
+            answered,
+            deadline,
+            (lambda: before_block(fields)) if before_block else None,
         )
-    return decide_queue(payload, env, runner, now, cfg)
+        if answer:
+            key = "reason" if "reason" in answer else "systemMessage"
+            answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in notes)
+            return answer, "block" if blocked else "warn", fields
+        if notes:
+            text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
+            return degraded_notice(env, now, text, deadline), "degraded", fields
+        return {}, "allow", fields
+    return decide_queue(payload, env, runner, now, cfg, deadline, before_block)
 
 
 def decide_queue(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    cfg: Mapping[str, Any],
+    deadline: float | None = None,
+    before_block: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """The `SAFO_IDLE_QUEUE` input (queue files, open pull requests) decided by the same policy as every other input."""
-    result, scan = QueueSourceAdapter(lambda: scan_queue_sources(payload, env, runner, now, cfg)).result()
-    if result is None:  # the running workers are unknown: no policy decision on a guess, only a notice
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    read_deadline = deadline - OUTPUT_RESERVE
+    try:
+        result, scan = read_before_deadline(
+            lambda: QueueSourceAdapter(lambda: scan_queue_sources(payload, env, runner, now, cfg, deadline)).result(),
+            read_deadline,
+        )
+    except TimeoutError:
+        result = None
+        scan = QueueScan(None, (), ("workers: the worker count could not be read in time",))
+    except Exception:
+        result = None
+        scan = QueueScan(None, (), ("queue: the sources could not be read",))
+    if result is None or incomplete_notes(scan.notes):  # incomplete snapshots cannot support a policy decision
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
+        if scan.refs:
+            text += f"; {len(scan.refs)} ready; {output.line(scan.refs[0])}"
         fields: dict[str, Any] = {
-            "running": None,
+            "running": scan.workers,
             "ready": len(scan.refs),
             "floor": queue_cap(cfg),
             "skipped_untrusted": scan.skipped,
         }
         fields["degraded"] = [n.split(":")[0] for n in scan.notes]
-        notice = degraded_notice(env, now, text)
+        fields["degraded_notes"] = list(scan.notes)
+        notice = degraded_notice(env, now, text, deadline)
         return notice, "degraded", fields
-    answer, blocked = apply_policy(
-        result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, owner_message_answered(payload)
-    )
+    try:
+        answered = read_before_deadline(lambda: owner_message_answered(payload), read_deadline)
+    except Exception:
+        note = "transcript: owner message check unavailable"
+        fields = {
+            "running": result.workers,
+            "ready": len(result.items),
+            "floor": queue_cap(cfg),
+            "skipped_untrusted": scan.skipped,
+            "degraded": ["transcript"],
+            "degraded_notes": [note],
+        }
+        return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
     fields = {"running": result.workers, "ready": len(result.items), "floor": queue_cap(cfg)}
     fields["skipped_untrusted"] = scan.skipped
     fields["degraded"] = [n.split(":")[0] for n in scan.notes]
+    fields["degraded_notes"] = list(scan.notes)
+    answer, blocked = apply_policy(
+        result,
+        {**cfg, "cap": queue_cap(cfg)},
+        log_path(env).parent,
+        now,
+        answered,
+        deadline,
+        (lambda: before_block(fields)) if before_block else None,
+    )
     if answer:
         key = "reason" if "reason" in answer else "systemMessage"
         answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in scan.notes)
         return answer, "block" if blocked else "warn", fields
     if scan.notes:
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
-        return degraded_notice(env, now, text), "degraded", fields
+        return degraded_notice(env, now, text, deadline), "degraded", fields
     return {}, "allow", fields
 
 
@@ -676,44 +1164,75 @@ def queue_cap(cfg: Mapping[str, Any]) -> int:
 
 
 def scan_queue_sources(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, cfg: Mapping[str, Any]
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    cfg: Mapping[str, Any],
+    deadline: float | None = None,
 ) -> QueueScan:
     """The input of `SAFO_IDLE_QUEUE`: running workers, queue-file items and open pull requests that need work. Every
     source failure is a note, never raised; the idle policy decides what to do with the result."""
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    read_deadline = deadline - OUTPUT_RESERVE
     window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
     notes: list[str] = []
-    busy: list[str] = []
+    observations: dict[str, list[str]] = {}
     sources: tuple[tuple[str, Callable[[], list[str]]], ...] = (
         ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
         ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
     )
     for name, source in sources:  # each source on its own: one failing never hides the other
         try:
-            busy.extend(source())
+            observations[name] = read_before_deadline(source, read_deadline)
+        except TimeoutError:
+            notes.append("workers: the worker count could not be read in time")
         except Degraded as err:
             notes.append(str(err))
         except Exception:
             notes.append(f"{name}: unexpected failure reading the running workers")
+    busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
+    notes.extend(worker_notes)
     ready: list[str] = []
     try:
         default_queue = [str(Path(env.get("HOME", "")) / DEFAULT_QUEUE)]
-        ready.extend(read_queues(list(cfg.get("queue_paths", default_queue))))
+        ready.extend(
+            read_before_deadline(lambda: read_queues(list(cfg.get("queue_paths", default_queue))), read_deadline)
+        )
+    except TimeoutError:
+        notes.append("queue: the queue could not be read in time")
     except Degraded as err:
         notes.append(str(err))
     repos = cfg.get("repos")
     try:
-        repos = repos if isinstance(repos, list) else tracked_repos(env)
+        repos = repos if isinstance(repos, list) else read_before_deadline(lambda: tracked_repos(env), read_deadline)
+    except TimeoutError:
+        notes.append("repos: the repositories could not be read in time")
+        repos = []
     except Degraded as err:
         notes.append(str(err))
         repos = []
     where = log_path(env).parent
     ttl = as_float(cfg.get("cache_seconds"), DEFAULT_CACHE) if str(cfg.get("cache_seconds")) != "0" else 0.0
-    prs = cached_prs(env, repos, ttl, now) if ttl else None
-    if prs is None:
-        prs, pr_notes = fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/"))
-        notes += pr_notes
-        if ttl and not pr_notes:
-            store_prs(env, repos, prs, now)  # only a complete scan is cached, so a failure is never served again
+    try:
+        prs = read_before_deadline(lambda: cached_prs(env, repos, ttl, now), read_deadline) if ttl else None
+        if prs is None:
+            prs, pr_notes = read_before_deadline(
+                lambda: fetch_prs(repos, runner, str(where) if where.is_dir() else env.get("HOME", "/"), read_deadline),
+                read_deadline,
+            )
+            notes += pr_notes
+            if ttl and not pr_notes:
+                read_before_deadline(
+                    lambda: store_prs(env, repos, cast(list[tuple[str, dict[str, Any]]], prs), now), read_deadline
+                )
+    except TimeoutError:
+        notes.append("prs: the pull requests could not be read in time")
+        prs = []
+    except Exception:
+        notes.append("prs: the pull requests could not be read")
+        prs = []
     exempt = {x for x in cfg.get("exempt", []) if isinstance(x, str)}
     trusted = cfg.get("trusted_authors")
     allow = {login_key(a) for a in trusted if isinstance(a, str)} if isinstance(trusted, list) else set()
@@ -721,11 +1240,39 @@ def scan_queue_sources(
         prs, "\n".join(busy), exempt, cfg.get("include_unreviewed") is True, allow, cfg.get("allow_forks") is True
     )
     ready.extend(found)
-    unknown = any(n.startswith(("agents:", "processes:")) for n in notes)
+    unknown = any(n.startswith(("agents:", "processes:", "workers:")) for n in notes)
     return QueueScan(None if unknown else len(busy), tuple(ready), tuple(notes), skipped)
 
 
-def main_with(stdin: TextIO, stdout: TextIO, env: Mapping[str, str], runner: Runner = subprocess.run) -> int:
+def bounded_output(stream: TextIO, text: str, deadline: float) -> None:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        stream.write(text)
+        stream.flush()
+        return
+    try:
+        os.set_blocking(fd, False)
+        data = text.encode("utf-8")
+        while data:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [fd], [], left)[1]:
+                return
+            try:
+                data = data[os.write(fd, data) :]
+            except BlockingIOError:
+                continue
+    except (OSError, ValueError):
+        return
+
+
+def main_with(
+    stdin: TextIO,
+    stdout: TextIO,
+    env: Mapping[str, str],
+    runner: Runner = subprocess.run,
+    deadline: float | None = None,
+) -> int:
     now = time.time()
     stamp = dt.datetime.fromtimestamp(now).strftime("%Y-%m-%dT%H:%M:%S")
     row: dict[str, Any] = {
@@ -737,6 +1284,15 @@ def main_with(stdin: TextIO, stdout: TextIO, env: Mapping[str, str], runner: Run
         "skipped_untrusted": 0,  # on every log path, including the stop_hook_active and error paths
         "degraded": [],
     }
+    if deadline is None:
+        deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    logged_block = False
+
+    def log_block(fields: dict[str, Any]) -> bool:
+        nonlocal logged_block
+        logged_block = log_row(env, {**row, **fields, "decision": "block"}, deadline)
+        return logged_block
+
     try:
         payload = loads(stdin.read(INPUT_CAP))
         if not isinstance(payload, dict):
@@ -744,20 +1300,26 @@ def main_with(stdin: TextIO, stdout: TextIO, env: Mapping[str, str], runner: Run
         row["session"] = str(payload.get("session_id", ""))[:64]
         if payload.get("stop_hook_active") is True:
             row["decision"] = "active"
-            log_row(env, row)
+            if not log_row(env, row, deadline):
+                bounded_output(
+                    stdout, json.dumps({"systemMessage": "idle-check DEGRADED: log unavailable"}) + "\n", deadline
+                )
             return 0
-        out, decision, fields = decide(payload, env, runner, now)
+        out, decision, fields = decide(payload, env, runner, now, deadline, log_block)
         row.update(fields)
     except Exception as err:  # fail open, loudly: a fixed notice with the exception class only
-        out = degraded_notice(env, now, f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked")
+        out = degraded_notice(
+            env, now, f"idle-check DEGRADED: {type(err).__name__}; the idle rule was not checked", deadline
+        )
         decision = "degraded"
         row["degraded"] = ["input" if isinstance(err, (ValueError, Degraded)) else "unexpected"]
     row["decision"] = decision
-    if not log_row(env, row) and out.get("systemMessage"):
-        out["systemMessage"] += " (idle-check log not writable)"
+    if not logged_block and not log_row(env, row, deadline):
+        if "decision" in out:
+            out = {"systemMessage": out.get("reason", "idle-check")}
+        out["systemMessage"] = out.get("systemMessage", "idle-check") + " | DEGRADED: log unavailable"
     if out:
-        stdout.write(json.dumps(out) + "\n")
-        stdout.flush()
+        bounded_output(stdout, json.dumps(out) + "\n", deadline)
     return 0
 
 
@@ -807,7 +1369,10 @@ def read_event(stream: TextIO, wait: float = INPUT_WAIT) -> TextIO:
 def run() -> None:
     if "--stats" in sys.argv[1:]:
         sys.exit(stats(os.environ, sys.stdout))
-    sys.exit(main_with(read_event(sys.stdin), sys.stdout, os.environ))
+    deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    event = read_event(sys.stdin, min(INPUT_WAIT, max(0.0, deadline - time.monotonic())))
+    code = main_with(event, sys.stdout, os.environ, deadline=deadline)
+    os._exit(code)
 
 
 if __name__ == "__main__":
