@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import itertools
 import json
 import os
 import re
@@ -103,7 +102,13 @@ def long_job_config() -> frozenset[str]:
     if (
         not isinstance(value, list)
         or len(value) > MAX_WORDS
-        or any(not isinstance(item, str) or not item or len(item) > MAX_WORD_LENGTH for item in value)
+        or any(
+            not isinstance(item, str)
+            or len(item) > MAX_WORD_LENGTH
+            or len(item.split(" ")) > 8
+            or any(not word or any(c.isspace() for c in word) for word in item.split(" "))
+            for item in value
+        )
     ):
         raise ValueError("long jobs config")
     return frozenset(value)
@@ -127,7 +132,7 @@ def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) 
 
 
 def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background: list[bool]) -> bool:
-    if _level > MAX_DEPTH or len(command) > MAX_COMMAND:
+    if _level > MAX_DEPTH or len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND:
         raise ValueError("oversize")
     words: list[str] = []
     word: list[str] = []
@@ -151,7 +156,12 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
         nonlocal denied
         flush()
         names = [w.rsplit("/", 1)[-1] for w in words]
-        long = any(w in long_jobs for w in names) or any(f"{a} {b}" in long_jobs for a, b in itertools.pairwise(names))
+        long = any(
+            names[i : i + len(parts)] == parts
+            for entry in long_jobs
+            for parts in [entry.split(" ")]
+            for i in range(len(names) - len(parts) + 1)
+        )
         command_words = names[:]
         while command_words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", command_words[0]):
             command_words.pop(0)

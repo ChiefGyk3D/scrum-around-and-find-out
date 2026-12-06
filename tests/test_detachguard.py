@@ -264,3 +264,34 @@ def test_foreign_owner_defaults(
         == "deny"
     )
     assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
+
+
+def test_long_job_sequences() -> None:
+    jobs = frozenset({"python -m pytest", "one two three four five six seven eight"})
+    assert detachguard.check("python -m pytest &", jobs)
+    assert detachguard.check("one two three four five six seven eight &", jobs)
+    assert not detachguard.check("python -m other pytest &", jobs)
+    assert not detachguard.check("python -m; pytest &", jobs)
+
+
+@pytest.mark.parametrize(
+    "entry", ["one  two", " one", "one ", "one\ttwo", "one two three four five six seven eight nine"]
+)
+def test_invalid_sequence_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], entry: str
+) -> None:
+    monkeypatch.setenv("SAFO_DETACH_LONG_JOBS", json.dumps([entry]))
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
+
+
+def test_utf8_byte_cap_fails_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command = "pytest & " + "😀" * (detachguard.MAX_COMMAND // 4)
+    assert len(command) < detachguard.MAX_COMMAND
+    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
