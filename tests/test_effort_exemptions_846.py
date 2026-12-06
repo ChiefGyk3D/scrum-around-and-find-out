@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
 import random
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Any, cast
 
 import pytest
 
 from safo.coverage import TrackedValues, card_findings, read_tracked, tracked_query
 from safo.errors import ConfigError
+from safo.graphql import JSON, Client
 from safo.items import Content, ItemState
 from safo.schema import Reader, Tracking, _parse_tracking
 from test_no_hidden_work import full_board, with_tracking
 
 
-def findings(tracking, content, kind=None, labels=()):
+def findings(
+    tracking: Tracking, content: Content | None, kind: str | None = None, labels: Iterable[str] = ()
+) -> list[str]:
     board = with_tracking(full_board(), tracking)
     held = TrackedValues()
     held["1"] = set(labels)
@@ -21,7 +26,7 @@ def findings(tracking, content, kind=None, labels=()):
     return card_findings(board, [item], held, {r.full_name.lower(): r for r in board.repositories})
 
 
-def content(kind="issue", state="open", draft=False):
+def content(kind: str = "issue", state: str = "open", draft: bool = False) -> Content:
     return Content("id", kind, state, draft, None, 1, "acme/widgets")
 
 
@@ -37,13 +42,13 @@ def content(kind="issue", state="open", draft=False):
         (None, False),
     ],
 )
-def test_closed_exemption(enabled, item, eligible):
+def test_closed_exemption(enabled: bool, item: Content | None, eligible: bool) -> None:
     result = findings(Tracking(effort_exempt_closed=enabled), item)
     assert any("MISSING Effort" in x for x in result) == (not (enabled and eligible))
 
 
 @pytest.mark.parametrize("kind,exempt", [("Epic", True), ("epic", False), ("Bug", False), ("", False), (None, False)])
-def test_kind_exemption(kind, exempt):
+def test_kind_exemption(kind: str | None, exempt: bool) -> None:
     result = findings(Tracking(effort_exempt_kinds=("Epic",)), content(), kind)
     assert any("MISSING Effort" in x for x in result) == (not exempt)
 
@@ -56,7 +61,7 @@ def test_kind_exemption(kind, exempt):
         (Tracking(effort_exempt_closed=True, effort_exempt_kinds=("Epic",)), content(state="closed"), "Epic"),
     ],
 )
-def test_other_checks_never_exempt(tracking, item, kind):
+def test_other_checks_never_exempt(tracking: Tracking, item: Content, kind: str | None) -> None:
     result = findings(tracking, item, kind)
     assert result == ["MISSING Kind on acme/widgets#1", "MISSING Epic on acme/widgets#1"]
 
@@ -72,12 +77,12 @@ def test_other_checks_never_exempt(tracking, item, kind):
         ("unknown", True),
     ],
 )
-def test_invalid(key, value):
+def test_invalid(key: str, value: object) -> None:
     with pytest.raises(ConfigError, match="rules.tracking." + key):
         _parse_tracking(Reader("board"), {key: value})
 
 
-def test_defaults_and_query():
+def test_defaults_and_query() -> None:
     assert _parse_tracking(Reader("board"), {}) == Tracking()
     assert "SingleSelectValue" not in tracked_query(3)
     assert "SingleSelectValue" in tracked_query(3, 0)
@@ -86,7 +91,7 @@ def test_defaults_and_query():
     )
 
 
-def test_random_oracle():
+def test_random_oracle() -> None:
     rng = random.Random(846)  # noqa: S311
     tracking = Tracking(effort_exempt_closed=True, effort_exempt_kinds=("Epic",))
     for _ in range(300):
@@ -107,9 +112,11 @@ def test_random_oracle():
         assert findings(tracking, item, kind, labels) == expected
 
 
-def test_read_kind_name():
+def test_read_kind_name() -> None:
     class Fake:
-        def nodes(self, query, variables, *args):
+        def nodes(
+            self, query: str, variables: Mapping[str, Any], path: Sequence[str], require: Sequence[str] = ()
+        ) -> Iterator[JSON]:
             assert "SingleSelectValue" in query
             return iter(
                 [
@@ -123,6 +130,9 @@ def test_read_kind_name():
             )
 
     board = with_tracking(full_board(), Tracking(effort_exempt_kinds=("Epic",)))
-    held = read_tracked(Fake(), board, dataclasses.make_dataclass("Live", [("id", str)])("id"))
+    held = read_tracked(
+        cast(Client, cast(object, Fake())), board, dataclasses.make_dataclass("Live", [("id", str)])("id")
+    )
     assert held == {"1": {"Kind"}}
+    assert isinstance(held, TrackedValues)
     assert held.kinds == {"1": "Epic"}
