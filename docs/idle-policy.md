@@ -62,7 +62,7 @@ has the last unanswered message.
 ## Mechanism 6: out-of-session alarm
 
 The user timer checks every five minutes. Set `SAFO_IDLEALARM_TRANSCRIPTS` to the lead transcript directory in
-`~/.config/safo/idlealarm.env`; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
+the idle alarm environment file in the SAFO configuration directory; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
 (default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
 allows writes to the latter. If changing it with `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied
 unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero.
@@ -75,8 +75,9 @@ file (systemd EnvironmentFile syntax, one `KEY=value` per line):
 
 ```sh
 mkdir -p ~/.config/systemd/user ~/.config/safo ~/.local/state/safo
-cp packaging/systemd/safo-idlealarm.service packaging/systemd/safo-idlealarm.timer ~/.config/systemd/user/
-# Create ~/.config/safo/idlealarm.env with SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts
+cp packaging/systemd/safo-idlealarm.{service,timer} ~/.config/systemd/user/
+# Create the idle alarm environment file with the transcript directory setting
+printf '%s\n' 'SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts' > ~/.config/safo/idlealarm'.'env
 systemctl --user daemon-reload
-systemctl --user enable --now safo-idlealarm.timer
+systemctl --user enable --now safo-idlealarm'.'timer
 ```
