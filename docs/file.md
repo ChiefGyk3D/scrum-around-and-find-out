@@ -135,8 +135,9 @@ without a variation selector pass. A private target is not affected. A public ta
 
 The target can still turn public between a lookup and the create. The window is made as small as it can be, not closed:
 after the decision and the `pending` record, `safo-file` looks the repo up once more immediately before `gh issue create`
-(a repo that is public by then needs the same decision, else exit 1), and for private-workflow work looks once more
-immediately after it. If the repo is public then, the output has a loud `EXPOSED` line naming the issue URL, the ledger
+(a repo that is public by then needs the same decision, else exit 1), and for an initially private target looks once more
+immediately after it. A target that becomes public before creation gets the same recorded public decision before filing.
+If the repo is public then and the public decision would refuse the work, the output has a loud `EXPOSED` line naming the issue URL, the ledger
 gets a `routed` record with `outcome` `exposed`, and the exit is 2, so the owner can close or edit the issue. If that last
 lookup fails, the URL is printed with a note that visibility could not be checked (exit 2). A flip inside the create call
 itself is caught only by the last lookup, after the fact.

@@ -356,12 +356,18 @@ def file_issue(args: argparse.Namespace, deps: Deps, out: TextIO, err: TextIO, n
             raise SafoError(f"cannot tell whether {args.repo} is public; nothing was filed")
         cls, how, matched, why = verdict
         reason_ok, reason_problem = public_ok_reason(args.body) if args.allow_public else (False, "")
-        outcome = "private-repo"
-        if deps.is_public(args.repo):  # a live lookup for every filing; any doubt raises and nothing is filed
-            outcome = "public-product" if not why else ("override" if reason_ok else "refused")
-        if outcome != "private-repo":  # the decisions that matter are the ones about a public target
-            routed = routed_record(rid, now, args.repo, args.working_repo, cls, how, matched, True, outcome=outcome)
+        public_outcome = "public-product" if not why else ("override" if reason_ok else "refused")
+
+        def record_public_decision() -> None:
+            routed = routed_record(
+                rid, now, args.repo, args.working_repo, cls, how, matched, True, outcome=public_outcome
+            )
             append(fd, routed, "nothing was filed")
+
+        first_public = deps.is_public(args.repo)  # a live lookup for every filing; any doubt raises
+        outcome = public_outcome if first_public else "private-repo"
+        if first_public:
+            record_public_decision()
         if outcome == "refused":
             output.write(err, f"refused: {args.repo} is public and {why}; {reason_problem or OVERRIDE_HELP}")
             return EXIT_REFUSED
@@ -372,7 +378,9 @@ def file_issue(args: argparse.Namespace, deps: Deps, out: TextIO, err: TextIO, n
         # The lookup and the create are adjacent, so the window in which the repo can turn public is as small as it
         # can be made; it cannot be closed (docs/file.md). A repo that is public now needs the same decision again.
         public_now = deps.is_public(args.repo)
-        if public_now and why and outcome != "override":
+        if public_now and not first_public:
+            record_public_decision()
+        if public_now and public_outcome == "refused":
             output.write(
                 err, f"refused: {args.repo} became public just before filing; {reason_problem or OVERRIDE_HELP}"
             )
@@ -383,13 +391,13 @@ def file_issue(args: argparse.Namespace, deps: Deps, out: TextIO, err: TextIO, n
         except OSError as problem:
             output.write(err, f"safo-file: the issue was created but not recorded in the ledger ({problem}): {url}")
             return EXIT_ERROR
-        if why and not public_now:  # private-workflow work: look once more, right after the create
+        if not first_public or (why and not public_now):  # retain the check for private work after a visibility flip
             try:
                 exposed = deps.is_public(args.repo)
             except SafoError:
                 output.write(err, f"safo-file: the issue was created ({url}) but its visibility could not be checked")
                 return EXIT_ERROR
-            if exposed:
+            if exposed and (first_public or public_outcome == "refused"):
                 output.write(err, f"safo-file: EXPOSED: {args.repo} became public while this issue was filed: {url}")
                 with contextlib.suppress(SafoError):  # the error line is out; the record is best effort
                     exposure = routed_record(
