@@ -228,6 +228,7 @@ def _scan(
     if state["work"] > MAX_WORK:
         raise ScanBudgetError
     word: list[str] = []
+    segment: list[tuple[str, bool]] = []
     started = False
     unquoted = True
     pending: list[tuple[str, bool]] = []
@@ -243,6 +244,7 @@ def _scan(
         if state["tokens"] > MAX_TOKENS:
             raise ScanBudgetError
         value = "".join(word)
+        segment.append((value, unquoted))
         name = value.rsplit("/", 1)[-1]
         if unquoted and value in {"nohup", "setsid", "disown", "coproc"}:
             state["detach"] = True
@@ -254,6 +256,17 @@ def _scan(
         word.clear()
         started = False
         unquoted = True
+
+    def end_segment() -> None:
+        if len(segment) == 1 and segment[0][1]:
+            match = re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*=([a-zA-Z0-9_./-]+)", segment[0][0])
+            if match:
+                literal = match.group(1)
+                if literal in {"nohup", "setsid", "disown", "coproc"}:
+                    state["detach"] = True
+                if (literal.rsplit("/", 1)[-1],) in patterns:
+                    state["long"] = True
+        segment.clear()
 
     while i < len(command):
         c = command[i]
@@ -339,6 +352,7 @@ def _scan(
             continue
         elif c == "\n":
             flush()
+            end_segment()
             state["active"] = set()
             i += 1
             for delimiter, strip in pending:
@@ -354,6 +368,7 @@ def _scan(
             continue
         elif c == "&":
             flush()
+            end_segment()
             if i + 1 < len(command) and command[i + 1] in "&>":
                 i += 1
                 if command[i] == ">" and i + 1 < len(command) and command[i + 1] == ">":
@@ -371,12 +386,14 @@ def _scan(
                 # A case arm can close with an unmatched parenthesis.
                 depth = max(0, depth - 1)
             if c in ";|(){}":
+                end_segment()
                 state["active"] = set()
         else:
             started = True
             word.append(c)
         i += 1
     flush()
+    end_segment()
     if quote or depth or pending:
         raise ValueError("incomplete")
 

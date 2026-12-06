@@ -432,3 +432,13 @@ def test_conservative_failure_denies_even_if_log_fails(
     result = json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest '&"))
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "could not be parsed" in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", ['job="pytest"; "$job" &', 'launcher="nohup"; $launcher pytest'])
+def test_variable_expansion_is_a_documented_gap(command: str) -> None:
+    assert not detachguard.check(command)
+
+
+@pytest.mark.parametrize("command", ['job=pytest; "$job" &', "launcher=nohup; $launcher pytest"])
+def test_simple_literal_assignment_cooccurrence(command: str) -> None:
+    assert detachguard.check(command)
