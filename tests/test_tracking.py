@@ -573,14 +573,13 @@ def test_the_configured_opt_out_lets_the_bound_repository_dispatch_without_an_it
     here = tmp_path / "scratch"
     here.mkdir()
     assert start_session(_private_home, exempt, here, bin_dir)[0] == 0
-    assert (
+    assert_allow_output(
         run_guard(
             _private_home,
             exempt,
             with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
             bin_dir,
         )[0]
-        == ""
     )
     stand_in_git(bin_dir, "https://github.com/evil/scratch.git")  # a namesake directory, another repository
     assert start_session(_private_home, exempt, here, bin_dir, "session-b")[0] == 0
@@ -647,26 +646,24 @@ def test_the_guard_keeps_an_active_sessions_binding_out_of_the_prune(_private_ho
     binding = repo_file(_private_home, exempt)
     week_old = time.time() - 30 * 86400
     os.utime(binding, (week_old, week_old))
-    assert (
+    assert_allow_output(
         run_guard(
             _private_home,
             exempt,
             with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
             bin_dir,
         )[0]
-        == ""
     )
     assert binding.stat().st_mtime > time.time() - 600, "reading the binding refreshes it"
     prune_state(state_folder(_private_home), time.time())
     assert binding.exists(), "an active session's binding is not pruned"
-    assert (
+    assert_allow_output(
         run_guard(
             _private_home,
             exempt,
             with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
             bin_dir,
         )[0]
-        == ""
     )
 
 
@@ -703,14 +700,13 @@ def test_a_resumed_session_finds_the_binding_made_at_startup(_private_home: Path
     for source in ("resume", "compact", "clear"):
         code, out, _ = start_session(_private_home, exempt, here, bin_dir, source=source)
         assert code == 0 and "degraded" not in out
-    assert (
+    assert_allow_output(
         run_guard(
             _private_home,
             exempt,
             with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
             bin_dir,
         )[0]
-        == ""
     )
 
 
@@ -748,14 +744,13 @@ def test_a_brief_citing_an_unrelated_open_issue_is_denied_without_a_lookup(_priv
     out, log = run_guard(_private_home, listed, foreign, bin_dir)
     assert denied(out) and log[-1]["rules"] == ["issue-unusable"]
     assert "accepted: acme/widgets" in out and not (tmp_path / "gh.log").exists()
-    assert (
+    assert_allow_output(
         run_guard(
             _private_home,
             listed,
             dispatch(prompt="issue: acme/widgets#7\nlocal-llm: n/a - code work", tracked=False),
             bin_dir,
         )[0]
-        == ""
     )
 
 
