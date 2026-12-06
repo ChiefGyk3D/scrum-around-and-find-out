@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings atomically, distinguish scanner errors after a background operator, and judge detached launches by command segment including substitution text.
+- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings atomically, distinguish scanner errors after a background operator, and judge detached launches by command segment including substitution text. Emit a computed denial even when logging fails.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker

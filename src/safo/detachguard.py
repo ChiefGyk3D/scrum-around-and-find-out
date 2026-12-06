@@ -300,7 +300,6 @@ def main() -> int:
                 record(False, "unexpected")
             return 0
         if denied:
-            record(True)
             output.write(
                 sys.stdout,
                 json.dumps(
@@ -313,6 +312,8 @@ def main() -> int:
                     }
                 ),
             )
+            with contextlib.suppress(Exception):
+                record(True)
     except Exception:
         with contextlib.suppress(Exception):
             record(False)

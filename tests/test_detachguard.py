@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import detachguard, guardlog
+from safo import detachguard, guardlog, hooks
 
 
 @pytest.mark.parametrize(
@@ -67,6 +67,30 @@ def test_denial_log_and_message(
     )
     rows = guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")
     assert len(rows) == 1 and rows[0]["decision"] == "deny" and rows[0]["rules"] == ["detached-launch"]
+
+
+@pytest.mark.parametrize("failure", ["append", "lock", "symlink"])
+def test_denial_survives_log_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    if failure == "symlink":
+        folder = tmp_path / "safo/hooks"
+        folder.mkdir(parents=True)
+        (folder / "log.jsonl").symlink_to(tmp_path / "target")
+    elif failure == "lock":
+
+        def fail_lock(*args: object, **kwargs: object) -> None:
+            raise TimeoutError("lock timeout")
+
+        monkeypatch.setattr(hooks, "file_lock", fail_lock)
+    else:
+
+        def fail_append(*args: object, **kwargs: object) -> None:
+            raise OSError("append failure")
+
+        monkeypatch.setattr(hooks, "append_log", fail_append)
+    result = json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_parse_warning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
