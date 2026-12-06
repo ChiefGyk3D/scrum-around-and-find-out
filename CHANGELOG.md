@@ -1,6 +1,6 @@
 # Changelog
 - Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.
-- Fix (#900): share the hourly diagnostic limit and keep the startup deadline silent.
+- Fix (#900): share the hourly diagnostic limit, keep the startup deadline silent, and exclude global help and version requests.
 - Fix (#900): recover invalid idle alarm state when its quarantine target is obstructed.
 - Fix (#900): make idle alarm state publication, quarantine, and log rotation durable across crashes.
 - Fix (#900): validate versioned idle alarm state and recover invalid records.

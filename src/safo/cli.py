@@ -200,6 +200,8 @@ def run() -> None:
     startup_words = iter(sys.argv[1:])
     command = None
     for word in startup_words:
+        if word in ("--version", "--help", "-h"):
+            break
         if word in ("--board", "--gh-user"):
             next(startup_words, None)
         elif word.startswith("-"):

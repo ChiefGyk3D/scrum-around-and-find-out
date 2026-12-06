@@ -745,3 +745,15 @@ def test_unrelated_argument_does_not_arm_deadline(monkeypatch: Any) -> None:
     monkeypatch.setattr(wrapper, "early_refusal", lambda *args: 0)
     with pytest.raises(SystemExit):
         cli.run()
+
+
+def test_version_request_does_not_arm_deadline(monkeypatch: Any) -> None:
+    import signal
+
+    from safo import cli, wrapper
+
+    monkeypatch.setattr(sys, "argv", ["safo", "--version", "idlealarm"])
+    monkeypatch.setattr(signal, "setitimer", lambda *args: pytest.fail("armed"))
+    monkeypatch.setattr(wrapper, "early_refusal", lambda *args: 0)
+    with pytest.raises(SystemExit):
+        cli.run()
