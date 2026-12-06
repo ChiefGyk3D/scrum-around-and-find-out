@@ -58,3 +58,7 @@ inside the Stop hook's `hooks` array is:
 
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
+
+### Mechanism 1: detached launches
+
+The `safo-detachguard` Bash PreToolUse hook denies a detached launch when the command contains a configured long-job word and `run_in_background` is not true. The default words are defined in `safo.detachguard.LONG_JOBS`; callers can supply another set to the scanner. Relaunch the job itself with `run_in_background` true. Measure: detached launches per day = 0. Denials are recorded as `detached-launch` in the existing hooks JSONL log, timestamped for daily counting. Parse errors and commands over 64 KiB allow the call and record `detached-parse`; the scanner is not a complete shell parser. The hook must be registered separately by the operator.
