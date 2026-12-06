@@ -62,7 +62,7 @@ consume so exactly one succeeds; persist the consumed marker before allowing,
 and fail closed on any lock, write or durability failure. A crash after
 consumption may require a new approval. Keep consumed markers at least through
 the record's expiry; reject a reused nonce even if its signed file is copied
-back. A same-user attacker who deletes the consumed marker can replay an approval only for the same brief digest within 15 minutes, which the owner already approved; it cannot be spent on another brief. Restoring an older state snapshot or an attacker with the same account
+back. A separate bounded used-nonce log also rejects a restored record when its consumed marker is removed. An unsafe log refuses key approvals. The log rotates when full; older entries then rely on consumed markers. Restoring an older state snapshot or an attacker with the same account
 who can rewrite the whole store can erase that history: filesystem state alone
 cannot provide rollback-resistant replay protection. Addressing that requires an
 independent trusted monotonic store; do not claim this design prevents it.

@@ -18,6 +18,8 @@ from pathlib import Path
 from safo import bounded, gemini, geminisign
 from safo.broker.records import parse_stamp
 
+USED_LOG = "used-nonces"
+USED_LOG_CAP = 1_048_576
 MAX_RECORD_BYTES = 4096
 _FIELDS = {"version", "purpose", "model", "brief_digest", "reason_sha256", "created", "expires_at", "nonce"}
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -87,10 +89,15 @@ class Approval:
     signer: str
 
 
+class StoreUnavailable(ValueError):
+    """The used nonce log cannot be trusted."""
+
+
 class Store:
     """Owner-only model approval records, keyed by the signed nonce."""
 
     def __init__(self, directory: Path, signers: Path, revoked: Path) -> None:
+        self.last_replay_skipped = False
         self.directory = Path(directory)
         self.trust = geminisign.Trust(signers, revoked)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -238,9 +245,54 @@ class Store:
             os.fsync(fd)
         return record.nonce
 
+    @staticmethod
+    def _used_read(fd: int) -> frozenset[str]:
+        try:
+            try:
+                file = os.open(USED_LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                return frozenset()
+            try:
+                Store._check(file)
+                if os.fstat(file).st_size > USED_LOG_CAP:
+                    raise ValueError
+                data = os.read(file, USED_LOG_CAP).decode("ascii")
+                return frozenset(line for line in data.splitlines() if _NONCE.fullmatch(line))
+            finally:
+                os.close(file)
+        except (OSError, ValueError, UnicodeError):
+            raise ValueError("approval store unavailable") from None
+
+    @staticmethod
+    def _used_append(fd: int, nonce: str) -> None:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        file = os.open(USED_LOG, flags, 0o600, dir_fd=fd)
+        try:
+            Store._check(file)
+            if os.fstat(file).st_size >= USED_LOG_CAP:
+                os.rename(USED_LOG, USED_LOG + ".1", src_dir_fd=fd, dst_dir_fd=fd)
+                os.close(file)
+                file = os.open(USED_LOG, flags | os.O_EXCL, 0o600, dir_fd=fd)
+                Store._check(file)
+            view = memoryview((nonce + "\n").encode("ascii"))
+            while view:
+                written = os.write(file, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(file)
+            os.fsync(fd)
+        finally:
+            os.close(file)
+
     def find_valid(self, model: str, brief_digest: str, now: dt.datetime) -> Approval | None:
+        self.last_replay_skipped = False
         found: list[Approval] = []
         with self._directory() as fd, self._child(fd) as consumed:
+            try:
+                used = self._used_read(fd)
+            except ValueError:
+                raise StoreUnavailable("approval store unavailable") from None
             for name in os.listdir(fd):
                 if _NONCE.fullmatch(name) is None:
                     continue
@@ -259,6 +311,9 @@ class Store:
                         or record.brief_digest != brief_digest
                         or not record.created <= now < record.expires_at
                     ):
+                        continue
+                    if name in used:
+                        self.last_replay_skipped = True
                         continue
                     verified = geminisign.verify(
                         self.trust,
@@ -283,6 +338,10 @@ class Store:
                 os.close(marker)
                 os.fsync(consumed)
                 os.rename(ident, ident, src_dir_fd=fd, dst_dir_fd=consumed)
+                try:
+                    self._used_append(fd, ident)
+                except (OSError, ValueError, UnicodeError):
+                    return True
                 os.fsync(consumed)
                 os.fsync(fd)
                 return True

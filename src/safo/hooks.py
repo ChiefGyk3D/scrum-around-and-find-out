@@ -513,6 +513,7 @@ class Verdict:
     downgrade_blocked: bool = False
     weaker_than_enrolled: bool = False
     policy_invalid: bool = False
+    replay_refused: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -612,7 +613,7 @@ def effective_method(hooks: Hooks, roster_state: int | None) -> str:
     return hooks.approval_method or ("key" if roster_state is None or roster_state > 0 else "token")
 
 
-def _consume_key_approval(model: str, brief_digest: str) -> str | None:
+def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bool]:
     """Verify and consume an available approval, failing closed on errors."""
     try:
         base = os.environ.get("XDG_STATE_HOME", "")
@@ -624,9 +625,14 @@ def _consume_key_approval(model: str, brief_digest: str) -> str | None:
             Path("/etc/safo/model-revoked-signers"),
         )
         approval = store.find_valid(model, brief_digest, dt.datetime.now(dt.UTC))
-        return approval.signer if approval is not None and store.consume(approval.id) else None
+        return (
+            approval.signer if approval is not None and store.consume(approval.id) else None,
+            store.last_replay_skipped,
+        )
+    except keyapproval.StoreUnavailable:
+        raise
     except Exception:
-        return None
+        return (None, False)
 
 
 def check_dispatch(
@@ -683,6 +689,8 @@ def check_dispatch(
         )
     approval_method = None
     approval_signer = None
+    replay_refused = False
+    store_unavailable = False
     if reachable and not local_step and not na:
         rules.append(NO_LOCAL_STEP)
         reasons.append("the local LLM is reachable but the brief names no local step and gives no reason for none")
@@ -749,7 +757,16 @@ def check_dispatch(
         reasons.append("approval policy is unavailable or invalid; approval is required")
     elif gated:
         brief_digest = keyapproval.digest(raw.lower(), prompt)
-        signer = _consume_key_approval(raw.lower(), brief_digest) if not rules and method == "key" else None
+        signer = None
+        if not rules and method == "key":
+            try:
+                result = _consume_key_approval(raw.lower(), brief_digest)
+                if isinstance(result, tuple):
+                    signer, replay_refused = result
+                else:
+                    signer = result
+            except keyapproval.StoreUnavailable:
+                store_unavailable = True
         if signer:
             approval_method = "key"
             approval_signer = signer if isinstance(signer, str) else None
@@ -763,7 +780,9 @@ def check_dispatch(
             )
             if method == "key":
                 message = f"model {model} needs the maintainer's recorded OK."
-            if method == "key" and len(rules) == 1:
+            if store_unavailable:
+                message = "the approval store is unavailable"
+            if method == "key" and len(rules) == 1 and not store_unavailable:
                 try:
                     base = os.environ.get("XDG_STATE_HOME", "")
                     if not base or not Path(base).is_absolute():
@@ -794,6 +813,7 @@ def check_dispatch(
         downgrade_blocked,
         weaker_than_enrolled,
         gated and floor == "invalid",
+        replay_refused,
     )
 
 
@@ -907,6 +927,8 @@ def log_record(
         "diagnostic": diagnostic,
     }
     if verdict:
+        if verdict.replay_refused:
+            record["replay_refused"] = True
         if verdict.downgrade_blocked:
             record["downgrade_blocked"] = True
         if verdict.weaker_than_enrolled:

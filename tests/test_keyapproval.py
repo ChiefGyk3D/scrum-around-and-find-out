@@ -52,6 +52,8 @@ def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     ident = store.put(payload, "signature")
     assert store.find_valid("model-b", "a" * 64, now) is None
     assert store.find_valid("model-a", "b" * 64, now) is None
+    (tmp_path / keyapproval.USED_LOG).write_text("f" * 32 + "\n")
+    (tmp_path / keyapproval.USED_LOG).chmod(0o600)
     approval = store.find_valid("model-a", "a" * 64, now)
     assert approval is not None
     assert approval.id == ident
@@ -123,6 +125,7 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch
     assert approval.id == ident
     with ThreadPoolExecutor(max_workers=2) as executor:
         assert sorted(executor.map(store.consume, [ident, ident])) == [False, True]
+    assert (tmp_path / keyapproval.USED_LOG).read_text().splitlines() == [ident]
     with pytest.raises(ValueError):
         store.put(payload, "signature")
 
@@ -194,3 +197,28 @@ def test_replay_refused_after_marker_deleted_and_record_restored(
     (tmp_path / ident).write_bytes(saved)
     (tmp_path / ident).chmod(0o600)
     assert store.find_valid("model-a", "a" * 64, now) is None
+
+
+def test_used_log_safety_and_rotation(tmp_path: Path) -> None:
+    import datetime as dt
+
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    log = tmp_path / keyapproval.USED_LOG
+    now = dt.datetime.now(dt.UTC)
+    log.symlink_to(tmp_path / "missing")
+    with pytest.raises(keyapproval.StoreUnavailable):
+        store.find_valid("model-a", "a" * 64, now)
+    log.unlink()
+    log.mkdir()
+    with pytest.raises(keyapproval.StoreUnavailable):
+        store.find_valid("model-a", "a" * 64, now)
+    log.rmdir()
+    log.write_bytes(b"x" * keyapproval.USED_LOG_CAP)
+    log.chmod(0o600)
+    with store._directory() as fd:
+        store._used_append(fd, "a" * 32)
+        assert store._used_read(fd) == frozenset({"a" * 32})
+    assert (tmp_path / (keyapproval.USED_LOG + ".1")).stat().st_size == keyapproval.USED_LOG_CAP
+    log.chmod(0)
+    with pytest.raises(keyapproval.StoreUnavailable):
+        store.find_valid("model-a", "a" * 64, now)

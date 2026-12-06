@@ -120,3 +120,24 @@ def test_effective_method_enrollment_and_explicit_override() -> None:
     assert hooks.effective_method(default, 1) == "key"
     assert hooks.effective_method(default, 0) == "token"
     assert hooks.effective_method(explicit, 1) == "token"
+
+
+def test_unavailable_store_denies_with_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+
+    def unavailable(*args: object) -> None:
+        raise keyapproval.StoreUnavailable("unavailable")
+
+    monkeypatch.setattr(hooks, "_consume_key_approval", unavailable)
+    verdict = hooks.check_dispatch(doc, {"model": "opus"}, False)
+    assert hooks.APPROVAL in verdict.rules
+    assert "the approval store is unavailable" in verdict.reasons
+
+
+def test_replay_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, True))
+    verdict = hooks.check_dispatch(doc, {"model": "opus"}, False)
+    assert hooks.log_record("2026-01-01T00:00:00", "deny", "block", verdict, False)["replay_refused"] is True

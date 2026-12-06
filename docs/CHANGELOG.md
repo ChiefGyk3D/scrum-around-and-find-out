@@ -1,3 +1,4 @@
+- Reject restored key approvals using a bounded used-nonce log; unsafe logs refuse key approval.
 - Add an optional approval policy floor and downgrade alarm.
 
 - Model approval selects either token or key; key decisions record the signer label.
