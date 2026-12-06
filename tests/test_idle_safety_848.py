@@ -349,3 +349,22 @@ def test_directory_swap_degrades_without_writing_substitute(
         assert not idlecheck.log_row(env, {"count": 1})
     assert not list(directory.iterdir())
     assert not list(moved.iterdir())
+
+
+@pytest.mark.parametrize("target", ["log", "lock", "state"])
+def test_hard_linked_files_degrade_without_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: str
+) -> None:
+    setup_board(monkeypatch, ["good"])
+    victim = tmp_path / "victim"
+    original = b"{}"
+    victim.write_bytes(original)
+    paths = {"log": "log", "lock": "idle-policy.lock", "state": "idle-policy.json"}
+    os.link(victim, tmp_path / paths[target])
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
+    out = io.StringIO()
+    assert idlecheck.main_with(io.StringIO("{}"), out, env, cast(idlecheck.Runner, None)) == 0
+    result = json.loads(out.getvalue())
+    assert result.get("decision") != "block"
+    assert "DEGRADED" in result["systemMessage"]
+    assert victim.read_bytes() == original

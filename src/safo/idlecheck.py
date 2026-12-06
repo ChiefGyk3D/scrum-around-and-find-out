@@ -128,6 +128,7 @@ def safe_open(
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.getuid()
+        or info.st_nlink != 1
         or (max_size is not None and info.st_size > max_size)
     ):
         os.close(fd)
