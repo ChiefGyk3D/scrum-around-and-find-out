@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The approval guide states the practical trust boundary."""
+
+from pathlib import Path
+
+
+def test_key_approval_guidance_and_residual_risks() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/key-approval.md").read_text()
+    guide = (root / "docs/key-approval-apply.md").read_text()
+    for text in (design, guide):
+        assert "## Residual risks" in text
+        for phrase in (
+            "same-user attacker",
+            "gated-agent definitions",
+            "file ownership",
+            "root-owned policy source",
+            "same brief",
+            "digest prefix",
+            "denial message",
+            "Software keys are refused",
+        ):
+            assert phrase in text
+    assert "approval_methods: [key]" in guide
+    assert "approval_methods: [key, token]" in guide
+    assert "token pass is the weaker method" in guide
+    assert "enrolled and tested" in guide
+    assert "forged token" in design

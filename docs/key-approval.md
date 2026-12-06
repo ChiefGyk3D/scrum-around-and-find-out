@@ -120,3 +120,12 @@ legitimate refusals; it must not lengthen the signed lifetime.
   failure and ungated availability tests.
 - **D:** user documentation and a reviewable live-configuration diff; applying
   guard configuration remains a separate owner-authorized action.
+
+
+## Residual risks
+
+A same-user attacker who can edit the SAFO configuration or the gated-agent definitions can weaken the gate. The
+guarantee depends on guard files being protected by the hooks and by file ownership. A root-owned policy source is
+future work and remains an open item. Deleting a consumed marker can permit replay only for the same brief within the
+approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
+denial message before approving. Software keys are refused.

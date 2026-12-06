@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Docs (#913): recommend key-only approval after enrollment and testing, and state the remaining trust and replay risks.
+
 - Fix (#913): key-only approval no longer accepts a token to bypass the unknown-model rule.
 
 - Model approval (#913): document hardware-key enrollment, single-use signed approvals, the token fallback and its limits;

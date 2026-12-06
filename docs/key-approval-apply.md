@@ -1,7 +1,6 @@
 # Set up model approval with a hardware key
 
-These are owner-operated steps. They modify the trust files and the guard configuration. Keep the existing token method
-enabled if access without the key is needed. The key needs a PIN and a touch; enroll a second key for recovery if desired.
+These are owner-operated steps. They modify the trust files and the guard configuration. The token method is an explicit owner opt-in if access without the key is needed. The key needs a PIN and a touch; enroll a second key for recovery if desired.
 
 1. Enroll the attached security key. Choose an absolute path for its local key handle and set a passphrase when prompted.
    This creates a handle and a public key; the signing secret stays on the hardware. Do not overwrite an existing key.
@@ -31,9 +30,10 @@ enabled if access without the key is needed. The key needs a PIN and a touch; en
    To revoke a key, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
    revocation file is valid; a missing or unreadable file refuses key approval.
 
-3. Back up the guard configuration before editing it. Add the following under the existing `hooks` mapping, replacing
-   an existing `approval_methods` entry if present; do not create a second `hooks` mapping. Both methods are already the
-   default when this entry is absent. Use only `key` to disable the token, or only `token` to disable key approvals.
+3. Once the key is enrolled and tested using step 4 and the existing default methods, back up the guard configuration.
+   Add the
+   following under the existing `hooks` mapping, replacing any existing `approval_methods` entry; do not create a
+   second `hooks` mapping. Both methods are the default when the entry is absent.
 
    ```sh
    mkdir -p "$HOME/safo-config-backup"
@@ -42,8 +42,16 @@ enabled if access without the key is needed. The key needs a PIN and a touch; en
 
    ```diff
     hooks:
-   +  approval_methods: [key, token]
+   +  approval_methods: [key]
    ```
+
+   To opt in to token access without a key, the owner may instead set:
+
+   ```yaml
+   approval_methods: [key, token]
+   ```
+
+   A token pass is the weaker method: a forged token can pass when enabled.
 
    After the owner applies the edit, read it back:
 
@@ -55,10 +63,20 @@ enabled if access without the key is needed. The key needs a PIN and a touch; en
 
    ```sh
    export SAFO_APPROVAL_KEY="$HOME/.ssh/safo-model-approval"
-   safo approve opus --reason "Explain the need for this model"
+   safo approve --list
+   safo approve CHALLENGE_ID
    ```
 
    Enter the PIN and touch the key when prompted. The command prints an identifier, model and expiry, not the reason.
    The signed canonical text binds the model, expiry, nonce and reason digest, with a maximum 15-minute lifetime. One
-   matching gated dispatch consumes it; it is not bound to a session or brief. Verification or storage failure refuses
+   matching gated dispatch consumes it; it is bound to the exact brief. Verification or storage failure refuses
    key approval for gated models. Ungated work is unaffected, and the token remains available if enabled.
+
+
+## Residual risks
+
+A same-user attacker who can edit the SAFO configuration or the gated-agent definitions can weaken the gate. The
+guarantee depends on guard files being protected by the hooks and by file ownership. A root-owned policy source is
+future work and remains an open item. Deleting a consumed marker can permit replay only for the same brief within the
+approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
+denial message before approving. Software keys are refused.
