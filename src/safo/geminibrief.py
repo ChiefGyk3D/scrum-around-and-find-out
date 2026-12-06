@@ -1519,69 +1519,6 @@ def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
         return False
 
 
-_HEREDOC_DENIED_NAMES = frozenset(
-    [
-        "makefile",
-        "gnumakefile",
-        "dockerfile",
-        "jenkinsfile",
-        "vagrantfile",
-        "conftest.py",
-        "setup.py",
-        "sitecustomize.py",
-        "usercustomize.py",
-        "__init__.py",
-        "package.json",
-        "pyproject.toml",
-        "tox.ini",
-        "noxfile.py",
-        "rakefile",
-        "gemfile",
-        "authorized_keys",
-        "crontab",
-        "sudoers",
-        "profile",
-        "bashrc",
-        "zshrc",
-        "config",
-    ]
-)
-_HEREDOC_DENIED_EXTENSIONS = frozenset(
-    [
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".fish",
-        ".py",
-        ".pl",
-        ".rb",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".php",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".service",
-        ".timer",
-        ".socket",
-        ".desktop",
-        ".plist",
-        ".cron",
-        ".conf",
-        ".rules",
-        ".so",
-        ".dll",
-        ".dylib",
-        ".exe",
-        ".bin",
-        ".run",
-        ".command",
-        ".pth",
-        ".rc",
-    ]
-)
 _HEREDOC_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
 
 
@@ -1593,9 +1530,9 @@ def _safe_heredoc_destination(raw: str, tick: Callable[[], None]) -> bool:
     parts = raw.split("/")
     if len(parts) > 4 or any(not _HEREDOC_COMPONENT.fullmatch(part) or part.endswith(".") for part in parts):
         return False
-    name = parts[-1].lower()
-    extension = "." + name.rsplit(".", 1)[-1] if "." in name else ""
-    return name not in _HEREDOC_DENIED_NAMES and extension not in _HEREDOC_DENIED_EXTENSIONS
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*\.(?:md|txt|json|yaml|yml|csv|log|prompt)", parts[-1], re.ASCII)
+    )
 
 
 def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:

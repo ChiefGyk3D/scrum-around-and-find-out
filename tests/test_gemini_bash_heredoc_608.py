@@ -46,7 +46,7 @@ def test_seeded_literal_bodies_against_oracle() -> None:
     words = [r"pattern\.x", r"\\(x\\)", r"%s\\n", "python", "curl", "gh", "git archive", "daybreak-run"]
     for _ in range(300):
         body = "python regex$'\n" + " ".join(rng.choices(words, k=8))
-        command = "cat > out <<'END'\n" + body + "\nEND\n"
+        command = "cat > out.txt <<'END'\n" + body + "\nEND\n"
         # The oracle knows these generated bodies contain no protected route or executable shell syntax.
         assert shell_command_class(command) is None, command
 
@@ -78,7 +78,7 @@ def test_disguised_payload_in_write_only_heredoc_is_allowed() -> None:
 def test_textual_destination_cases() -> None:
     from safo.geminibrief import _safe_heredoc_destination
 
-    allowed = ["notes.md", "out.txt", "review/prompt.md", "data/brief.json", "build/review-prompt.txt", "fixture608"]
+    allowed = ["notes.md", "out.txt", "review/prompt.md", "data/brief.json", "build/review-prompt.txt", "a/b/c/d.txt"]
     denied = [
         "/etc/profile.d/x.txt",
         "/dev/tcp/h/80",
@@ -97,6 +97,17 @@ def test_textual_destination_cases() -> None:
         "../x.txt",
         "a/b/c/d/e.txt",
         "/".join(["a" * 50] * 4),
+        "x",
+        "x.txt.sh",
+        "a.b.txt",
+        "X.MD",
+        "x.Txt",
+        ".md",
+        "x.md.",
+        "x.yaml.bak",
+        "x.csv.exe",
+        "x\uff0etxt",
+        "\uff58.txt",
         "Makefile",
         "makefile",
         "x.sh",
@@ -153,69 +164,6 @@ def test_seeded_destination_differential() -> None:
     from safo.geminibrief import _safe_heredoc_destination
 
     rng = random.Random(608)  # noqa: S311 - reproducible test cases
-    forbidden_names = set(
-        [
-            "makefile",
-            "gnumakefile",
-            "dockerfile",
-            "jenkinsfile",
-            "vagrantfile",
-            "conftest.py",
-            "setup.py",
-            "sitecustomize.py",
-            "usercustomize.py",
-            "__init__.py",
-            "package.json",
-            "pyproject.toml",
-            "tox.ini",
-            "noxfile.py",
-            "rakefile",
-            "gemfile",
-            "authorized_keys",
-            "crontab",
-            "sudoers",
-            "profile",
-            "bashrc",
-            "zshrc",
-            "config",
-        ]
-    )
-    forbidden_exts = set(
-        [
-            "sh",
-            "bash",
-            "zsh",
-            "fish",
-            "py",
-            "pl",
-            "rb",
-            "js",
-            "mjs",
-            "cjs",
-            "ts",
-            "php",
-            "ps1",
-            "bat",
-            "cmd",
-            "service",
-            "timer",
-            "socket",
-            "desktop",
-            "plist",
-            "cron",
-            "conf",
-            "rules",
-            "so",
-            "dll",
-            "dylib",
-            "exe",
-            "bin",
-            "run",
-            "command",
-            "pth",
-            "rc",
-        ]
-    )
 
     def oracle(path: str) -> bool:
         parts = path.split("/")
@@ -228,8 +176,13 @@ def test_seeded_destination_differential() -> None:
                 return False
             if any(c not in rest for c in part):
                 return False
-        name = parts[-1].lower()
-        return name not in forbidden_names and not ("." in name and name.rsplit(".", 1)[1] in forbidden_exts)
+        name = parts[-1].split(".")
+        return (
+            len(name) == 2
+            and bool(name[0])
+            and all(c in first + "-" for c in name[0])
+            and name[1] in {"md", "txt", "json", "yaml", "yml", "csv", "log", "prompt"}
+        )
 
     alphabet = string.ascii_letters + string.digits + "_.-/$ ~*{}é\x00"
     examples = ["notes.md", "x.sh", "Makefile", "a/b.txt"]
