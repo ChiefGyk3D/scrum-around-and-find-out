@@ -17,7 +17,7 @@ rows:
   state: Built, merged on `main` and released in v0.1.0. Read the trust boundary below before you call it
 - piece: '`agents-status` (the board, Codex, Copilot and the routing-guard counts in one read-only view)'
   state: Built, merged on `main` and released in v0.1.0
-- piece: '`idlealarm` (an optional out-of-session idle alert with durable state and rotation; see [`docs/idle-policy.md`](docs/idle-policy.md))'
+- piece: '`idlealarm` (an optional out-of-session idle alert with durable state, obstruction recovery, and rotation; see [`docs/idle-policy.md`](docs/idle-policy.md))'
   state: 'Built for #900; unreleased (after v0.2.0)'
 - piece: '`ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md))'
   state: 'Built for #674 (#675); merged on `main` and unreleased (after v0.2.0)'

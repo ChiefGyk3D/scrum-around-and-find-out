@@ -158,6 +158,43 @@ def read_state(dfd: int) -> dict[str, Any]:
         os.close(fd)
 
 
+def quarantine(dfd: int) -> None:
+    """Move invalid state aside without following an obstructing entry."""
+    name = "idlealarm.json.bad"
+    try:
+        info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if info is not None and not (stat.S_ISREG(info.st_mode) and owned(info) and info.st_nlink == 1):
+        try:
+            if stat.S_ISDIR(info.st_mode):
+                os.rmdir(name, dir_fd=dfd)
+            else:
+                os.unlink(name, dir_fd=dfd)
+        except OSError:
+            # Exclusive links prevent overwriting an existing fallback entry.
+            candidates = []
+            for index in range(1, 101):
+                candidate = f"{name}.{index}"
+                try:
+                    os.link("idlealarm.json", candidate, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                except FileExistsError:
+                    entry = os.stat(candidate, dir_fd=dfd, follow_symlinks=False)
+                    if stat.S_ISREG(entry.st_mode) and owned(entry) and entry.st_nlink == 1:
+                        candidates.append((entry.st_mtime_ns, candidate))
+                else:
+                    os.unlink("idlealarm.json", dir_fd=dfd)
+                    return
+            if not candidates:
+                raise UnsafeState("quarantine slots obstructed") from None
+            oldest = min(candidates)[1]
+            os.unlink(oldest, dir_fd=dfd)
+            os.link("idlealarm.json", oldest, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            os.unlink("idlealarm.json", dir_fd=dfd)
+            return
+    os.replace("idlealarm.json", name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
 def publish(dfd: int, value: dict[str, Any]) -> None:
     name = ".idlealarm-" + secrets.token_hex(16)
     fd = safe_file(dfd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -341,7 +378,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                         os.fsync(invalid)
                     finally:
                         os.close(invalid)
-                    os.replace("idlealarm.json", "idlealarm.json.bad", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    quarantine(dfd)
                     os.fsync(dfd)
                 state = {}
                 if not dry:

@@ -674,3 +674,34 @@ def test_durable_rename_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, o
         finally:
             os.close(dfd)
         assert events == ["file sync", "rename", "directory sync"]
+
+
+@pytest.mark.parametrize("kind", ["empty-dir", "nonempty-dir", "fifo", "symlink", "hardlink"])
+def test_quarantine_obstructed_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    live = state / "idlealarm.json"
+    live.write_text('{"status": 7}')
+    live.chmod(0o600)
+    target = state / "idlealarm.json.bad"
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    if kind.endswith("dir"):
+        target.mkdir()
+        if kind == "nonempty-dir":
+            (target / "keep").write_text("keep")
+    elif kind == "fifo":
+        os.mkfifo(target)
+    elif kind == "symlink":
+        target.symlink_to(outside)
+    else:
+        os.link(outside, target)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    env = {"SAFO_IDLEALARM_STATE_DIR": str(state)}
+    assert idlealarm.check(env, 1000) == "no ready cards"
+    assert json.loads(live.read_text())["status"] == "quiet"
+    quarantines = [p for p in state.glob("idlealarm.json.bad*") if p.is_file() and not p.is_symlink()]
+    assert any(p.read_text() == '{"status": 7}' for p in quarantines)
+    assert outside.read_text() == "keep"
+    if kind == "nonempty-dir":
+        assert (target / "keep").read_text() == "keep"
