@@ -1398,7 +1398,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             first_probe = False
     if slow:
         state, health, first_probe = None, "unknown", False
-    # Unknown health keeps the local-step and model checks active.
+    # Unknown health stands down the local-step rule; model checks remain active.
     reachable = health == "healthy" and state is not None and state["reachable"] is True
     run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
 
@@ -1430,6 +1430,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             approval_check=approval_checker(ctx),
             terms=private_terms_provider,
             deadline=deadline,
+            confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
         )
     except Exception:
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a

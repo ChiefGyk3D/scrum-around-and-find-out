@@ -235,8 +235,8 @@ every Agent dispatch and checks the brief:
 - A model that `agents.yaml` marks `approval_required` (Opus, in the shipped file), or a model the guard cannot identify
   (`inherit`, an unrecognised name), comes with the approval token from the
   `hooks` section of `agents.yaml` in the brief, which the maintainer adds only after saying yes.
-- A brief names a local step or gives a reason for none. When the local model is not reachable, text classes require
-  `local-llm: n/a - outage` and a timezone-aware ISO 8601 timestamp; code work still needs a reason.
+- A brief names a local step or gives a reason for none. During a fresh confirmed outage, text classes require
+  `local-llm: n/a - outage` and a timezone-aware ISO 8601 timestamp; code work still needs a reason. Unknown or stale probe state stands down this rule and grants no outage exception.
 - The brief has a line of its own, `issue: owner/repo#123` (or a Jira-style `issue: KEY-123`), naming an issue that exists and
   is open. No hidden work: file the issue and put it on the board first ([No hidden work](no-hidden-work.md)).
 

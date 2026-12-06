@@ -561,6 +561,8 @@ def check_dispatch(
     terms: TermsSource = (),
     deadline: float | None = None,
     pace_mode_override: str | None = None,
+    *,
+    confirmed_outage: bool = False,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -605,7 +607,7 @@ def check_dispatch(
     task_class = paceroute.parse_class(prompt)
     text_class = task_class in {"text-local", "public-copy", "web-read", "design-judgment"}
     outage_exception = False
-    if not reachable and text_class:
+    if confirmed_outage and not reachable and text_class:
         match = re.search(
             r"(?im)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
             r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))[ \t]*$",
@@ -614,7 +616,11 @@ def check_dispatch(
         if match:
             with contextlib.suppress(ValueError):
                 outage_exception = dt.datetime.fromisoformat(match.group(1)).tzinfo is not None
-    missing_local = (not local_step and not na) if reachable else (not outage_exception if text_class else not na)
+    missing_local = (
+        (not local_step and not na)
+        if reachable
+        else ((not outage_exception if text_class else not na) if confirmed_outage else False)
+    )
     if missing_local:
         rules.append(NO_LOCAL_STEP)
         reasons.append(

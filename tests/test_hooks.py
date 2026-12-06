@@ -644,10 +644,15 @@ def test_outage_text_briefs_require_timestamped_outage_and_log_it(task_class: st
 
     doc = parse_agents(agents_dict())
     for line in ("", "local-llm: n/a - code work", "local-llm: n/a - outage", "llm-local"):
-        verdict = safo_hooks.check_dispatch(doc, {"model": "sonnet", "prompt": f"class: {task_class}\n{line}"}, False)
+        verdict = safo_hooks.check_dispatch(
+            doc, {"model": "sonnet", "prompt": f"class: {task_class}\n{line}"}, False, confirmed_outage=True
+        )
         assert "no-local-step" in verdict.rules
     verdict = safo_hooks.check_dispatch(
-        doc, {"model": "sonnet", "prompt": f"class: {task_class}\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"}, False
+        doc,
+        {"model": "sonnet", "prompt": f"class: {task_class}\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"},
+        False,
+        confirmed_outage=True,
     )
     assert "no-local-step" not in verdict.rules
     assert safo_hooks.log_record("2026-12-06T12:00:00Z", "allow", "block", verdict, False)["outage_exception"] is True
@@ -659,11 +664,14 @@ def test_outage_code_briefs_still_require_a_reason() -> None:
     doc = parse_agents(agents_dict())
     for line in ("", "local-llm: n/a -"):
         verdict = safo_hooks.check_dispatch(
-            doc, {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"}, False
+            doc, {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"}, False, confirmed_outage=True
         )
         assert "no-local-step" in verdict.rules
     verdict = safo_hooks.check_dispatch(
-        doc, {"model": "sonnet", "prompt": "class: implementer-specified\nlocal-llm: n/a - code work"}, False
+        doc,
+        {"model": "sonnet", "prompt": "class: implementer-specified\nlocal-llm: n/a - code work"},
+        False,
+        confirmed_outage=True,
     )
     assert "no-local-step" not in verdict.rules
 
@@ -672,9 +680,7 @@ def test_outage_code_briefs_still_require_a_reason() -> None:
     "case",
     ["unreachable", "stale", "future", "no-state"],
 )
-def test_the_local_rule_remains_active_when_the_probe_is_unavailable(
-    _private_home: Path, agents: Path, case: str
-) -> None:
+def test_the_local_rule_depends_on_confirmed_outage(_private_home: Path, agents: Path, case: str) -> None:
     if case == "unreachable":
         set_probe(_private_home, reachable=False)
     elif case == "stale":
@@ -684,7 +690,7 @@ def test_the_local_rule_remains_active_when_the_probe_is_unavailable(
         set_probe(_private_home, age=-5)
     code, out, _ = guard(_private_home, agents, dispatch(prompt=NO_STEP))
     assert code == 0 and read_log(_private_home)[0]["local_reachable"] is False
-    assert "no-local-step" in read_log(_private_home)[0]["rules"]
+    assert ("no-local-step" in read_log(_private_home)[0]["rules"]) is (case == "unreachable")
     assert ("SAFO routing guard degraded" in out) is (case != "unreachable")
 
 

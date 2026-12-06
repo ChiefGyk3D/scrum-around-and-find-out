@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): apply outage brief requirements only to fresh confirmed outages; unknown probe state stands down the local-step rule.
+
 - Fix (#911): repeat the local outage owner notice on guarded calls until recovery; optional Bash reminder read failures stay silent.
 
 - Audit (#911): report days with at least 10 lead text-write decisions and no lead local-model calls; missing or unsafe logs are no data.
