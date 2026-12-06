@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.
+
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
   and are skipped, with a stated reason and a counted summary line, when the binary is absent. A runner image without
