@@ -137,7 +137,7 @@ def newest(path: Path) -> int:
     return max(found)
 
 
-def notify(text: str, env: Mapping[str, str]) -> None:
+def notify(text: str, env: Mapping[str, str]) -> bool:
     child_env = {
         key: env[key]
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
@@ -146,14 +146,18 @@ def notify(text: str, env: Mapping[str, str]) -> None:
     child_env["PATH"] = "/usr/bin:/bin"
     program = find_executable("notify-send", {**env, "PATH": child_env["PATH"]}, home_ok=True)
     if program:
-        subprocess.run(  # noqa: S603 - executable resolved from fixed system paths
-            [program, "--", "SAFO idle alarm", text],
-            env=child_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
+        return (
+            subprocess.run(  # noqa: S603 - executable resolved from fixed system paths
+                [program, "--", "SAFO idle alarm", text],
+                env=child_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            ).returncode
+            == 0
         )
+    return False
 
 
 def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalContext | None = None) -> str:
@@ -192,14 +196,24 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
         if now - stamp / 1e9 < threshold * 60:
             return "transcript fresh"
         digest = hashlib.sha256(json.dumps(sorted(x.ident for x in result.items)).encode()).hexdigest()
-        if state == {"ready": digest, "transcript": stamp}:
+        identity = {"ready": digest, "transcript": stamp}
+        same = state.get("ready") == digest and state.get("transcript") == stamp
+        if same and state.get("status") == "alerted":
             return "already alerted"
+        attempts = state.get("attempts", 0) if same and state.get("status") == "notify-failed" else 0
+        if attempts and (attempts >= 6 or now - state["last_attempt"] < 900):
+            return "notify-failed"
         if not dry:
             text = f"{len(result.items)} ready cards; no transcript activity for {threshold} minutes"
-            log(dfd, text)
-            publish(dfd, {"ready": digest, "transcript": stamp})
+            if not attempts:
+                log(dfd, text)
+            success = False
             with contextlib.suppress(Exception):
-                notify(text, env)
+                success = notify(text, env)
+            if success:
+                publish(dfd, {**identity, "status": "alerted"})
+            else:
+                publish(dfd, {**identity, "status": "notify-failed", "attempts": attempts + 1, "last_attempt": now})
         return "alarm"
     except Exception:
         if not dry:

@@ -26,7 +26,7 @@ def test_decisions_and_rearm(tmp_path: Any, monkeypatch: Any) -> None:
     os.utime(file, (100, 100))
     env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
     sent: list[str] = []
-    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text))
+    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     assert idlealarm.check(env, 2000) == "no ready cards"
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
@@ -127,7 +127,7 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path: Any, monkeypatch: Any, 
     }
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
     sent: list[str] = []
-    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text))
+    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
     assert idlealarm.check(env, 1202) == "alarm"
     assert "20 minutes" in sent[0]
     assert "invalid threshold" in (state / "idlealarm.log").read_text()
@@ -186,7 +186,7 @@ def test_threshold_boundaries(tmp_path: Any, monkeypatch: Any, minutes: int) -> 
     os.utime(session, (1, 1))
     env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_MINUTES": str(minutes)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
-    monkeypatch.setattr(idlealarm, "notify", lambda *args: None)
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: True)
     assert idlealarm.check(env, minutes * 60) == "transcript fresh"
     assert idlealarm.check(env, minutes * 60 + 1) == "alarm"
 
@@ -226,7 +226,9 @@ def test_untrusted_path_notifier_never_runs(tmp_path: Any, monkeypatch: Any) -> 
 def test_notification_arguments_and_environment(monkeypatch: Any) -> None:
     calls: list[Any] = []
     monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: "/usr/bin/notify-send")
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)) or subprocess.CompletedProcess(args, 0)
+    )
     idlealarm.notify("--leading text", {"SECRET_VALUE": "secret", "DISPLAY": ":1", "PATH": "/hostile"})
     args, kwargs = calls[0]
     assert args[0] == ["/usr/bin/notify-send", "--", "SAFO idle alarm", "--leading text"]
@@ -264,3 +266,57 @@ def test_duplicate_state_keys_degrade_silently(tmp_path: Any, monkeypatch: Any, 
     assert state_file.read_text() == original
     assert (state / "idlealarm.log").read_text() == "idle alarm check failed\n"
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("failure", ["absent", "exit", "timeout"])
+def test_notification_retry_and_rearm(tmp_path: Any, monkeypatch: Any, failure: str) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    calls: list[int] = []
+    monkeypatch.setattr(
+        idlealarm, "find_executable", lambda *args, **kwargs: None if failure == "absent" else "/usr/bin/notify-send"
+    )
+
+    def run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(1)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("notify-send", 3)
+        return subprocess.CompletedProcess(args, 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert idlealarm.check(env, 2000) == "alarm"
+    saved = json.loads((state / "idlealarm.json").read_text())
+    assert saved["status"] == "notify-failed" and saved["attempts"] == 1 and saved["last_attempt"] == 2000
+    assert idlealarm.check(env, 2899) != "alarm"
+    for attempt in range(2, 7):
+        idlealarm.check(env, 2000 + (attempt - 1) * 900)
+    idlealarm.check(env, 2000 + 6 * 900)
+    assert json.loads((state / "idlealarm.json").read_text())["attempts"] == 6
+    assert len(calls) == (0 if failure == "absent" else 6)
+    assert len((state / "idlealarm.log").read_text().splitlines()) == 1
+    os.utime(session, (2, 2))
+    idlealarm.check(env, 8000)
+    assert json.loads((state / "idlealarm.json").read_text())["attempts"] == 1
+
+
+def test_notification_success_after_failure(tmp_path: Any, monkeypatch: Any) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    outcomes = iter([False, True])
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: next(outcomes))
+    idlealarm.check(env, 2000)
+    idlealarm.check(env, 2900)
+    assert json.loads((state / "idlealarm.json").read_text())["status"] == "alerted"
+    assert idlealarm.check(env, 3800) == "already alerted"

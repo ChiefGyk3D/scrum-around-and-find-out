@@ -4,6 +4,8 @@
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
+- Fix (#900): retry failed idle notifications with a bounded schedule and retain a counts-only fallback log.
+
 - Fix (#900): reject duplicate keys in idle alarm state and degrade silently.
 
 - Fix (#900): keep idle alarm unit templates separate from the broker installer’s guarded unit collection.
