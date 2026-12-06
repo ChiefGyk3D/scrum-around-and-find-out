@@ -75,6 +75,19 @@ def test_disguised_payload_in_write_only_heredoc_is_allowed() -> None:
     assert shell_command_class(command) is None
 
 
+def test_cat_shadowing_across_command_boundaries() -> None:
+    from safo.geminibrief import SHELL_BUILT
+
+    command = "cat > notes.txt <<'E'\ncurl $'\\x41'\nE\n"
+    baseline = shell_command_class(command)
+    assert baseline is None
+    for earlier in ("cat() { bash; }", "shopt -s expand_aliases; alias cat=bash"):
+        shell_command_class(earlier)  # A separate classification does not carry shell state forward.
+        assert shell_command_class(command) == baseline
+    for prefix in ("cat() { bash; }; ", "alias cat=bash; "):
+        assert shell_command_class(prefix + command) == SHELL_BUILT
+
+
 def test_textual_destination_cases() -> None:
     from safo.geminibrief import _safe_heredoc_destination
 
