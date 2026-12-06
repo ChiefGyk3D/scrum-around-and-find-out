@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
 import random
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, cast
 
@@ -10,8 +11,9 @@ from safo.coverage import TrackedValues, card_findings, read_tracked, tracked_qu
 from safo.errors import ConfigError
 from safo.graphql import JSON, Client
 from safo.items import Content, ItemState
-from safo.schema import Reader, Tracking, _parse_tracking
+from safo.schema import Reader, Tracking, _parse_tracking, parse_board
 from test_no_hidden_work import full_board, with_tracking
+from test_schema import doc
 
 
 def findings(
@@ -136,3 +138,39 @@ def test_read_kind_name() -> None:
     assert held == {"1": {"Kind"}}
     assert isinstance(held, TrackedValues)
     assert held.kinds == {"1": "Epic"}
+
+
+@pytest.mark.parametrize(
+    "field_type,kinds,error",
+    [
+        ("single_select", ["Epci"], "Epci.*options: Epic, Bug"),
+        (None, ["Epic"], "field 'Kind'.*single_select"),
+        ("text", ["Epic"], "field 'Kind'.*single_select"),
+        ("single_select", ["Epic"], None),
+        ("single_select", ["epic"], "epic.*options: Epic, Bug"),
+        (None, [], None),
+        ("text", [], None),
+    ],
+)
+def test_exempt_kind_schema(field_type: str | None, kinds: list[str], error: str | None) -> None:
+    board = doc()
+    if field_type is not None:
+        kind: dict[str, Any] = {"name": "Kind", "type": field_type}
+        if field_type == "single_select":
+            kind["options"] = [{"name": "Epic"}, {"name": "Bug"}]
+        board["fields"].append(kind)
+    board["rules"]["tracking"] = {"effort_exempt_kinds": kinds}
+    if error is None:
+        assert parse_board(board).rules.tracking.effort_exempt_kinds == tuple(kinds)
+    else:
+        with pytest.raises(ConfigError) as exc:
+            parse_board(board)
+        message = str(exc.value)
+        assert "rules.tracking.effort_exempt_kinds" in message
+        assert re.search(error, message)
+        if field_type == "single_select":
+            assert "effort_exempt_kinds[0]" in message
+
+
+def test_exempt_kind_keys_unset() -> None:
+    assert parse_board(doc()).rules.tracking == Tracking()

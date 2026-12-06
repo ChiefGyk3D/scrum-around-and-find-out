@@ -887,6 +887,20 @@ def _cross_check(r: Reader, board: Board, agents_present: bool = False) -> None:
             listed = legacy_options_text([o.name for o in f.options])
             raise r.fail(path, f"{rep(option)} is not an option of {rep(field_name)} (options: {listed})")
 
+    tracking = rules.tracking
+    if tracking.effort_exempt_kinds:
+        path = "rules.tracking.effort_exempt_kinds"
+        kind = board.field_named(tracking.kind_field)
+        if kind is None or kind.type != "single_select":
+            raise r.fail(path, f"field {show(tracking.kind_field)} must be a single_select field in fields")
+        names = [option.name for option in kind.options]
+        for i, name in enumerate(tracking.effort_exempt_kinds):
+            if name not in names:
+                raise r.fail(
+                    f"{path}[{i}]",
+                    f"{show(name)} is not an option of {show(kind.name)} (options: {options_text(names)})",
+                )
+
     s = rules.status
     for key in ("opened", "reopened", "closed", "merged", "opened_pr", "draft_pr"):
         value = getattr(s, key)
