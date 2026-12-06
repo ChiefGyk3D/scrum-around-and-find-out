@@ -510,6 +510,9 @@ class Verdict:
     pace_route_error: bool = False
     approval_method: str | None = None
     approval_signer: str | None = None
+    downgrade_blocked: bool = False
+    weaker_than_enrolled: bool = False
+    policy_invalid: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -550,6 +553,40 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     """True when `model` names an agent that agents.yaml marks approval_required (Opus, in the shipped file); with
     several agents on one model, any one of them is enough, so the order of agents.yaml never decides."""
     return any(a.approval_required for a in known_agents(doc, model))
+
+
+APPROVAL_POLICY_PATH = Path("/etc/safo/approval-policy.json")
+
+
+def approval_policy() -> tuple[str, frozenset[str]]:
+    """Read the optional trusted policy; an invalid policy is represented by invalid."""
+    path = Path(APPROVAL_POLICY_PATH)
+    try:
+        if not path.is_absolute():
+            raise ValueError
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return "none", frozenset()
+        if any(part.is_symlink() for part in (path, *path.parents)):
+            raise ValueError
+        raw = geminisign.read_trust_file(path, 0, "approval policy")
+        data = loads(raw, geminisign.TRUST_FILE_BYTES)
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"version", "method_floor", "gated_models"}
+            or type(data["version"]) is not int
+            or data["version"] != 1
+            or data["method_floor"] != "key"
+            or not isinstance(data["gated_models"], list)
+            or any(not isinstance(x, str) or not x.strip() for x in data["gated_models"])
+        ):
+            raise ValueError
+        return "key", frozenset(x.lower() for x in data["gated_models"])
+    except geminisign.MissingTrustFile:
+        return "none", frozenset()
+    except (OSError, ValueError, UnicodeError, gemini.RefusedError):
+        return "invalid", frozenset()
 
 
 MODEL_SIGNERS = Path("/etc/safo/model-allowed-signers")
@@ -617,7 +654,13 @@ def check_dispatch(
     unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
-    method = effective_method(hooks, enrolled_key_count())
+    count = enrolled_key_count()
+    method = effective_method(hooks, count)
+    floor, policy_models = approval_policy()
+    downgrade_blocked = floor == "key" and method == "token"
+    if downgrade_blocked:
+        method = "key"
+    weaker_than_enrolled = method == "token" and count is not None and count > 0
     lowered = prompt.lower()
     local_step = any(marker in lowered for marker in hooks.local_step_markers)
     # The marker's own words may be separated by any whitespace; a reason (a non-blank character) must follow it.
@@ -700,7 +743,11 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
-    if any(a.approval_required for a in agents):
+    gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
+    if gated and floor == "invalid":
+        rules.insert(0, APPROVAL)
+        reasons.append("approval policy is unavailable or invalid; approval is required")
+    elif gated:
         brief_digest = keyapproval.digest(raw.lower(), prompt)
         signer = _consume_key_approval(raw.lower(), brief_digest) if not rules and method == "key" else None
         if signer:
@@ -744,6 +791,9 @@ def check_dispatch(
         pace_route_error,
         approval_method,
         approval_signer,
+        downgrade_blocked,
+        weaker_than_enrolled,
+        gated and floor == "invalid",
     )
 
 
@@ -799,7 +849,7 @@ def decide(verdict: Verdict, mode: str) -> str:
     """allow when nothing is wrong; otherwise deny in block mode and warn (allow, but say so) in warn mode."""
     if not verdict.rules:
         return "allow"
-    if any(rule in ALWAYS_BLOCK for rule in verdict.rules):
+    if verdict.policy_invalid or any(rule in ALWAYS_BLOCK for rule in verdict.rules):
         return "deny"
     if all(rule in WARN_ONLY for rule in verdict.rules):
         return "warn"
@@ -857,6 +907,8 @@ def log_record(
         "diagnostic": diagnostic,
     }
     if verdict:
+        record["downgrade_blocked"] = verdict.downgrade_blocked
+        record["weaker_than_enrolled"] = verdict.weaker_than_enrolled
         if verdict.approval_method is not None:
             record["method"] = verdict.approval_method
         if verdict.approval_signer is not None:

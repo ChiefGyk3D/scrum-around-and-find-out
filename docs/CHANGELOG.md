@@ -1,3 +1,5 @@
+- Add an optional approval policy floor and downgrade alarm.
+
 - Model approval selects either token or key; key decisions record the signer label.
 
 - Key approvals use terminal-confirmed challenges bound to the exact dispatch brief.

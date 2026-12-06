@@ -892,3 +892,5 @@ Model approvals use either the existing token or a signed, single-use key approv
 A key approval binds the model, exact brief digest, creation and expiry times, a nonce and a digest of the reason. It expires after at most
 15 minutes and is consumed once. The verified signed text must be canonical. A missing key or verifier failure refuses
 key approval for gated models; ungated work is unaffected. The token remains available when enabled.
+
+The optional root-owned approval policy sets a key floor and can require approval for additional models. Invalid policy blocks gated dispatches. Status reports the effective method, floor, enrolled key count and blocked downgrade; decision records also flag a weaker method while keys are enrolled.

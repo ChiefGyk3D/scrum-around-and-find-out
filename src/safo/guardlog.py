@@ -294,6 +294,8 @@ def valid_record(row: Any) -> bool:
         "override_len",
         "method",
         "signer",
+        "downgrade_blocked",
+        "weaker_than_enrolled",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
         return False
@@ -312,6 +314,8 @@ def valid_record(row: Any) -> bool:
     if "pace_mode" in row and row["pace_mode"] not in pace.MODES:
         return False
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
+        return False
+    if any(key in row and type(row[key]) is not bool for key in ("downgrade_blocked", "weaker_than_enrolled")):
         return False
     if "override" in row and type(row["override"]) is not bool:
         return False

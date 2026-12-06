@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
 from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
+from safo import hooks as dispatch_hooks
 from safo.agentsfile import AgentsFile
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
@@ -1889,6 +1890,20 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
 def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        floor, _ = dispatch_hooks.approval_policy()
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        downgrade = floor == "key" and method == "token"
+        if downgrade:
+            method = "key"
+        ctx.say(
+            f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
+            f"downgrade={'yes' if downgrade else 'no'}"
+        )
+    except (OSError, ValueError, ConfigError):
+        ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
     try:
