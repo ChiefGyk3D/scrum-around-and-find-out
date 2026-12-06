@@ -314,3 +314,5 @@ A brace list anywhere on a line with a Gemini-risk option is blocked, including 
 For the shell-command check, a quoted here-document written by `cat` to a file can contain literal escape patterns
 and tool names without pairing them as an escape-built command. This narrow exception requires no network or secret
 tool, Gemini word, or command substitution outside the body; other Gemini and protected-material checks still read it.
+
+A script written in one command and run in a later command is not examined at write time; the later run is checked as its own command.

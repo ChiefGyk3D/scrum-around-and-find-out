@@ -1527,7 +1527,7 @@ def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
         if not match:
             continue
         end = next((j for j in range(index + 1, len(lines)) if lines[j].rstrip("\n") == match.group(2)), None)
-        if end is None:
+        if end is None or index != 0 or any(line.strip() for line in lines[end + 1 :]):
             return None
         outer = "".join(lines[: index + 1] + lines[end:])
         if (
@@ -1541,10 +1541,16 @@ def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
         try:
             units = shellunits.parse(outer, shellunits._Counter(), tick)
             owners = [u for u in units if u.heredocs]
-            if len(owners) != 1 or len(owners[0].heredocs) != 1:
+            if len(units) != 1 or len(owners) != 1 or len(owners[0].heredocs) != 1:
                 return None
             owner = owners[0]
-            if not owner.heredocs[0].quoted or not owner.words or owner.words[0].value != "cat":
+            if (
+                not owner.heredocs[0].quoted
+                or len(owner.words) != 1
+                or owner.words[0].value != "cat"
+                or len(owner.redirs) != 1
+                or owner.redirs[0][0] != ">"
+            ):
                 return None
             if sum(u.pipe == owner.pipe for u in units) != 1:
                 return None

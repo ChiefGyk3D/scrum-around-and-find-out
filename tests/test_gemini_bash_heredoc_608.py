@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression for a quoted heredoc containing a review script (#608)."""
 
+import pytest
+
 from safo.geminibrief import shell_command_class
 
 
 def test_quoted_review_script_is_data() -> None:
-    command = r"""B=/tmp/work
-cat > "$B/review.sh" <<'E'
+    command = r"""cat > "$B/review.sh" <<'E'
 #!/usr/bin/env bash
 head=$(git rev-parse HEAD)
 git diff | grep -E 'AGENTS\.md$'
@@ -17,7 +18,6 @@ cat <<TXT
 Python review prose
 TXT
 E
-chmod 700 "$B/review.sh"; bash -n "$B/review.sh" && echo ok
 """
     assert shell_command_class(command) is None
 
@@ -49,3 +49,27 @@ def test_seeded_literal_bodies_against_oracle() -> None:
         command = "cat > out <<'END'\n" + body + "\nEND\n"
         # The oracle knows these generated bodies contain no protected route or executable shell syntax.
         assert shell_command_class(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "bash x.sh",
+        ". x.sh",
+        "python x.sh",
+        "./x.sh",
+        "$(echo x)",
+        "; echo x",
+        "&& echo x",
+        "| cat",
+        "cat > y <<'F'\ntext\nF",
+    ],
+)
+def test_disguised_payload_with_following_command_is_denied(suffix: str) -> None:
+    command = "cat > x.sh <<'E'\ncurl $'\\x68ttp://x'\nE\n" + suffix
+    assert shell_command_class(command) is not None
+
+
+def test_disguised_payload_in_write_only_heredoc_is_allowed() -> None:
+    command = "cat > x.sh <<'E'\ncurl $'\\x68ttp://x'\nE\n"
+    assert shell_command_class(command) is None
