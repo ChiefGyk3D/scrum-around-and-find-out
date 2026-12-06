@@ -110,6 +110,7 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
         raise ValueError("oversize")
     words: list[str] = []
     word: list[str] = []
+    word_started = False
     pending: list[tuple[str, bool]] = []
     denied = False
     groups: list[list[str]] = []
@@ -119,9 +120,11 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
     i = 0
 
     def flush() -> None:
-        if word:
+        nonlocal word_started
+        if word_started:
             words.append("".join(word))
             word.clear()
+            word_started = False
 
     def segment(background: bool = False) -> None:
         nonlocal denied
@@ -145,6 +148,7 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
                 detached_substitution = True
             flush()
             words.extend(re.findall(r"[A-Za-z0-9_./-]+", body))
+            word_started = True
             i = end
             continue
         if quote:
@@ -160,14 +164,16 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
             i += 1
             continue
         if c in "'\"":
+            word_started = True
             quote = c
         elif c == "\\":
             i += 1
             if i >= len(command):
                 raise ValueError("escape")
             if command[i] != "\n":
+                word_started = True
                 word.append(command[i])
-        elif c == "#" and not word:
+        elif c == "#" and not word_started:
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
@@ -249,6 +255,7 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
         elif c == "`":
             raise ValueError("backtick")
         else:
+            word_started = True
             word.append(c)
         i += 1
     flush()

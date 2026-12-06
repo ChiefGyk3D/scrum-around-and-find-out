@@ -202,3 +202,17 @@ def test_scanner_exception_after_background_warns(
 )
 def test_segment_detachment(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ('pytest ""# &', True),
+        ('pytest a""#b &', True),
+        ("pytest a #c &", False),
+        ('echo "#" &', False),
+        ("pytest $(echo ok)# &", True),
+    ],
+)
+def test_comment_requires_new_word(command: str, denied: bool) -> None:
+    assert detachguard.check(command) == denied
