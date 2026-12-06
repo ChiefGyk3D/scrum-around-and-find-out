@@ -2319,7 +2319,7 @@ def test_malformed_guard_argv_with_a_denyable_event_exits_two_and_never_zero(
 def test_malformed_guard_argv_with_an_allowable_event_is_allowed_with_a_verdict(
     entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], block_home: Path, argv: list[str]
 ) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch()))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch(prompt="Summarise it. local-llm: n/a - code work")))
     assert entry(argv) == 0
     assert hard_exits == [0]
     data = lines(capsys.readouterr().out)
@@ -2361,7 +2361,9 @@ def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_denies_promptly(
 
 
 def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_allows_an_allowable_event(block_home: Path) -> None:
-    result, untouched = run_entry(block_home, ["hooks", "gua"], payload=dispatch())
+    result, untouched = run_entry(
+        block_home, ["hooks", "gua"], payload=dispatch(prompt="Summarise it. local-llm: n/a - code work")
+    )
     assert not result.killed and untouched and result.status == 0
     assert WARNING not in result.raw.decode(), "a verdict, not the cannot-tell notice"
 

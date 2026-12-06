@@ -17,7 +17,17 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from hooksdata import agents_file, dispatch, hooks, probe_file, read_log, set_mode, set_probe, state_folder
+from hooksdata import (
+    agents_file,
+    assert_allow_output,
+    dispatch,
+    hooks,
+    probe_file,
+    read_log,
+    set_mode,
+    set_probe,
+    state_folder,
+)
 from safo import tracking
 from safo.agentsfile import parse_agents
 from safo.errors import ConfigError
@@ -458,7 +468,8 @@ def test_an_open_github_item_passes_after_one_read_only_lookup(
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE})
     payload = dispatch(prompt=f"issue: {GOOD}\nwork\nlocal-llm: n/a - code work", tracked=False)
     out, log = run_guard(_private_home, agents, payload, bin_dir)
-    assert out == "" and log[-1]["decision"] == "allow"
+    assert_allow_output(out)
+    assert log[-1]["decision"] == "allow"
     assert (tmp_path / "gh.log").read_text().splitlines() == [
         'api repos/acme/widgets/issues/12 --jq {state: .state, pull_request: has("pull_request")}'
     ]

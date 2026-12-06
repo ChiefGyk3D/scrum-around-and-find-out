@@ -1171,6 +1171,7 @@ def test_a_hook_that_meets_garbage_fails_open_even_in_block_mode(
 
 
 def test_wrong_types_in_the_input_are_treated_as_a_missing_model_and_brief(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home, reachable=False, agents=agents)
     payload = json.loads(dispatch())
     payload["tool_input"] = {"prompt": 7, "model": 7}
     payload = json.dumps(payload)

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from hooksdata import dispatch, set_mode, set_probe, state_folder
+from hooksdata import assert_allow_output, dispatch, set_mode, set_probe, state_folder
 from safo import tracking
 from safo.modes import hooks as hooks_mod
 from safo.tracking import Ref
@@ -144,9 +144,11 @@ def test_end_to_end_rest_answers_while_graphql_is_limited(_private_home: Path, a
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE}, graphql=False)
     payload = dispatch(prompt=f"issue: {GOOD}\nwork\nlocal-llm: n/a - code work", tracked=False)
     out, log = run_guard(_private_home, agents, payload, bin_dir)
-    assert out == "" and log[-1]["decision"] == "allow"
+    assert_allow_output(out)
+    assert log[-1]["decision"] == "allow"
     out2, _ = run_guard(_private_home, agents, payload, bin_dir)
-    assert out2 == "" and len((tmp_path / "gh.log").read_text().splitlines()) == 1, "the second dispatch is cached"
+    assert_allow_output(out2)
+    assert len((tmp_path / "gh.log").read_text().splitlines()) == 1, "the second dispatch is cached"
     assert (state_folder(_private_home) / tracking.CACHE_NAME).is_file()
 
 
@@ -349,7 +351,8 @@ def test_a_store_that_raises_does_not_change_the_verdict(
 
     monkeypatch.setattr(tracking, "cache_store", boom)
     out, log = guard_once(_private_home, agents, tmp_path)
-    assert out == "" and log[-1]["decision"] == "allow"
+    assert_allow_output(out)
+    assert log[-1]["decision"] == "allow"
 
 
 def test_a_store_that_blocks_cannot_hold_the_hook_past_its_limit(
@@ -367,7 +370,7 @@ def test_a_store_that_blocks_cannot_hold_the_hook_past_its_limit(
         out, _log = guard_once(_private_home, agents, tmp_path)
     finally:
         release.set()
-    assert out == "", "the allow was delivered"
+    assert_allow_output(out)
     # the store blocks for 120 s on an event and the limit is 8 s: a bound of 60 s separates a cut-off from a full wait
     # and leaves a loaded runner room (the hook's limit itself is a wall-clock deadline by design)
     assert time.monotonic() - began < 60, "the blocked store was cut off at the hook's own limit"
