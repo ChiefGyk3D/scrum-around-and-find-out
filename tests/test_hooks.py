@@ -2372,3 +2372,23 @@ def test_a_wrapper_of_any_other_shape_is_not_taken_for_the_guard(command: str) -
     settings = _guarded_settings()
     settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = command
     assert guard_forms(settings) == (set(), [])
+
+
+@pytest.mark.parametrize("tool", ["Agent", "Task", "Bash"])
+def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, agents: Path, tool: str) -> None:
+    event = json.loads(dispatch(prompt="local-llm: n/a - code work"))
+    event["tool_name"] = tool
+    if tool == "Bash":
+        event["tool_input"] = {"command": "true"}
+    payload = json.dumps(event)
+    set_probe(_private_home, reachable=False, age=60)
+    expected = (
+        'Local LLM: NOT SEEN (state 60 seconds old). Tell the owner before troubleshooting or a workaround; '
+        'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
+    )
+    for _ in range(3):
+        output = json.loads(guard(_private_home, agents, payload)[1])
+        assert expected in output["hookSpecificOutput"]["additionalContext"]
+    set_probe(_private_home, reachable=True)
+    output = guard(_private_home, agents, payload)[1]
+    assert "NOT SEEN" not in output
