@@ -21,8 +21,8 @@ def test_key_approval_guidance_and_residual_risks() -> None:
             "Software keys are refused",
         ):
             assert phrase in text
-    assert "approval_methods: [key]" in guide
-    assert "approval_methods: [key, token]" in guide
+    assert "approval_method: key" in guide
+    assert "approval_method: token" in guide
     assert "token pass is the weaker method" in guide
     assert "enrolled and tested" in guide
     assert "forged token" in design

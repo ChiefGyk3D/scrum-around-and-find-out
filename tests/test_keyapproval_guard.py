@@ -11,7 +11,7 @@ from safo import hooks, keyapproval
 
 def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: True)
     verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
     assert hooks.APPROVAL not in verdict.rules
@@ -25,14 +25,14 @@ def test_token_method_and_key_only(monkeypatch: pytest.MonkeyPatch) -> None:
     verdict = hooks.check_dispatch(doc, prompt, False)
     assert verdict.approval_method == "token"
     assert hooks.log_record("2026-01-01T00:00:00", "allow", "block", verdict, False)["method"] == "token"
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     assert hooks.APPROVAL in hooks.check_dispatch(doc, prompt, False).rules
     assert hooks.APPROVAL not in hooks.check_dispatch(doc, {"model": "sonnet"}, False).rules
 
 
 def test_store_failure_denies_gated_only(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
 
     def broken(*args: object, **kwargs: object) -> None:
         raise ValueError("invalid configuration")
@@ -42,23 +42,20 @@ def test_store_failure_denies_gated_only(monkeypatch: pytest.MonkeyPatch) -> Non
     assert hooks.APPROVAL not in hooks.check_dispatch(doc, {"model": "sonnet"}, False).rules
 
 
-def test_approval_methods_validation() -> None:
-    import pytest
-
+def test_approval_method_validation() -> None:
     from safo.agentsfile import _hooks
     from safo.errors import ConfigError
     from safo.schema import Reader
 
-    assert _hooks(Reader("test"), {}).approval_methods == ("key", "token")
-    assert _hooks(Reader("test"), {"approval_methods": ["key"]}).approval_methods == ("key",)
-    for invalid in ([], ["key", "key"], ["other"], "key"):
+    assert _hooks(Reader("test"), {"approval_method": "key"}).approval_method == "key"
+    for invalid in ([], ["key"], "other", 1):
         with pytest.raises(ConfigError):
-            _hooks(Reader("test"), {"approval_methods": invalid})
+            _hooks(Reader("test"), {"approval_method": invalid})
 
 
 def test_denied_dispatch_does_not_consume_key(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     calls: list[object] = []
 
     def consume(*args: object) -> bool:
@@ -78,7 +75,7 @@ def test_denial_writes_escaped_challenge(tmp_path: object, monkeypatch: pytest.M
     path = Path(str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(path))
     doc = agents_with()
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     prompt = "local-llm: n/a code\nissue: example\x00"
     verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": prompt}, False)
     ident = keyapproval.digest("opus", prompt)[:12]
@@ -96,7 +93,7 @@ def test_model_less_fork_token_requires_enabled_method() -> None:
     doc = agents_with()
     dispatch = {"subagent_type": "fork", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
     assert hooks.UNKNOWN_MODEL not in hooks.check_dispatch(doc, dispatch, False).rules
-    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     assert hooks.UNKNOWN_MODEL in hooks.check_dispatch(doc, dispatch, False).rules
 
 
@@ -105,3 +102,10 @@ def test_scalar_approval_method_default() -> None:
     from safo.schema import Reader
 
     assert _hooks(Reader("test"), {}).approval_method == "token"
+
+
+def test_key_mode_token_cannot_allow_unknown_model() -> None:
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    verdict = hooks.check_dispatch(doc, {"model": "invented", "prompt": "OPUS-APPROVED"}, False)
+    assert hooks.UNKNOWN_MODEL in verdict.rules

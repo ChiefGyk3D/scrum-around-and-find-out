@@ -84,6 +84,7 @@ class Challenge:
 class Approval:
     id: str
     record: Record
+    signer: str
 
 
 class Store:
@@ -267,7 +268,7 @@ class Store:
                         now=now,
                     )
                     if verified.hardware and verified.user_present is True:
-                        found.append(Approval(name, record))
+                        found.append(Approval(name, record, verified.label))
                 except (OSError, ValueError, UnicodeError, gemini.RefusedError):
                     continue
         return max(found, key=lambda item: (item.record.created, item.id), default=None)

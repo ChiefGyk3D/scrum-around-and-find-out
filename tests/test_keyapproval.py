@@ -55,6 +55,7 @@ def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     approval = store.find_valid("model-a", "a" * 64, now)
     assert approval is not None
     assert approval.id == ident
+    assert approval.signer == "key"
     assert store.consume(ident)
     assert not store.consume(ident)
     assert store.find_valid("model-a", "a" * 64, now) is None

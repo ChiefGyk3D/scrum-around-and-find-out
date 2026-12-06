@@ -69,17 +69,7 @@ independent trusted monotonic store; do not claim this design prevents it.
 
 ## Guard and configuration
 
-`hooks.approval_methods` defaults to `['key', 'token']` for compatibility. The
-existing token remains a weaker alternative only when `token` is enabled; a
-valid key approval is an alternative only when `key` is enabled. Removing
-`token` also prevents a token from bypassing the unknown-model rule, including for a model-less fork. Record `method=token` or `method=key` on a pass
-in the decision log without logging the signature or reason. Reject malformed,
-unknown, duplicate or empty method configuration for gated dispatches. Resolve
-whether the dispatch is gated before consulting approval state or this setting,
-so approval configuration and verifier failures never block ungated work.
-Preserve the separate unknown-model rule and other dispatch checks; an approval
-must not override an unrelated denial. Consume only when all other checks pass
-and the guard is ready to allow the dispatch.
+`hooks.approval_method` is exactly `token` (the default) or `key`. Token mode keeps the existing token behavior and does not create challenges. Key mode requires a signed challenge and the token grants no exception, including for unknown models. A valid key approval is consumed only at the final allow; the decision log records the method and signer label. Verification failures refuse gated work. Set `hooks.approval_key_file` to an absolute signing key path or pass `--key PATH` to the approval command; the guard does not read the key file.
 
 ## Refusals
 

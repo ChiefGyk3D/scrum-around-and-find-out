@@ -284,8 +284,24 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len", "method"}
+    optional = {
+        "check_ms",
+        "class",
+        "pace_mode",
+        "route",
+        "override",
+        "override_digest",
+        "override_len",
+        "method",
+        "signer",
+    }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "signer" in row and (
+        type(row["signer"]) is not str
+        or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", row["signer"]) is None
+        or row.get("method") != "key"
+    ):
         return False
     if "method" in row and row["method"] not in ("key", "token"):
         return False

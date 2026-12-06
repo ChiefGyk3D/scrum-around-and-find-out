@@ -1,5 +1,7 @@
 # Changelog
 
+- Model approvals select either token or key and record the key signer label.
+
 ## Unreleased
 
 - Docs (#913): recommend key-only approval after enrollment and testing, and state the remaining trust and replay risks.

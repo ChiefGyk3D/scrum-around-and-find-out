@@ -13,12 +13,15 @@ from pathlib import Path
 from safo import geminisign, keyapproval
 from safo.context import LocalContext
 from safo.errors import ConfigError
+from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
 from safo.modes import LocalMode, register_local
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--key", default="")
+    add_agents_arguments(parser)
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -56,9 +59,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     reason = stream.readline().strip()
     if not reason:
         raise ConfigError("a nonempty reason is required")
-    key = ctx.env.get("SAFO_APPROVAL_KEY", "")
+    key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
+    if not key and agents_path(ctx, args).is_file():
+        key = load_agents_for(ctx, args).hooks.approval_key_file
     if not key.startswith("/") or "\x00" in key:
-        raise ConfigError("SAFO_APPROVAL_KEY must name an absolute signing key path")
+        raise ConfigError("signing key must be an absolute path")
     now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
     expiry = now + dt.timedelta(minutes=15)
 

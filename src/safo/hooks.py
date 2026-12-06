@@ -509,6 +509,7 @@ class Verdict:
     pace_override: str | None = None
     pace_route_error: bool = False
     approval_method: str | None = None
+    approval_signer: str | None = None
 
     @property
     def override_digest(self) -> str | None:
@@ -551,7 +552,7 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     return any(a.approval_required for a in known_agents(doc, model))
 
 
-def _consume_key_approval(model: str, brief_digest: str) -> bool:
+def _consume_key_approval(model: str, brief_digest: str) -> str | None:
     """Verify and consume an available approval, failing closed on errors."""
     try:
         base = os.environ.get("XDG_STATE_HOME", "")
@@ -563,9 +564,9 @@ def _consume_key_approval(model: str, brief_digest: str) -> bool:
             Path("/etc/safo/model-revoked-signers"),
         )
         approval = store.find_valid(model, brief_digest, dt.datetime.now(dt.UTC))
-        return approval is not None and store.consume(approval.id)
+        return approval.signer if approval is not None and store.consume(approval.id) else None
     except Exception:
-        return False
+        return None
 
 
 def check_dispatch(
@@ -600,7 +601,7 @@ def check_dispatch(
     rules: list[str] = []
     reasons: list[str] = []
     # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = "token" in hooks.approval_methods and hooks.approval_token.lower() in lowered
+    token = hooks.approval_method == "token" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
         reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
@@ -614,6 +615,7 @@ def check_dispatch(
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
     approval_method = None
+    approval_signer = None
     if reachable and not local_step and not na:
         rules.append(NO_LOCAL_STEP)
         reasons.append("the local LLM is reachable but the brief names no local step and gives no reason for none")
@@ -676,14 +678,23 @@ def check_dispatch(
         reasons.append(f"{rule}: {why}")
     if any(a.approval_required for a in agents):
         brief_digest = keyapproval.digest(raw.lower(), prompt)
-        if not rules and "key" in hooks.approval_methods and _consume_key_approval(raw.lower(), brief_digest):
+        signer = (
+            _consume_key_approval(raw.lower(), brief_digest) if not rules and hooks.approval_method == "key" else None
+        )
+        if signer:
             approval_method = "key"
-        elif not rules and "token" in hooks.approval_methods and token:
+            approval_signer = signer if isinstance(signer, str) else None
+        elif not rules and hooks.approval_method == "token" and token:
             approval_method = "token"
-        elif not rules:
-            rules.append(APPROVAL)
-            message = f"model {model} needs the maintainer's recorded OK."
-            if "key" in hooks.approval_methods:
+        elif not token or hooks.approval_method == "key":
+            rules.insert(0, APPROVAL)
+            message = (
+                f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
+                f"(hooks.approval_token) to the brief only once he has said yes; {APPROVAL_NOTE}"
+            )
+            if hooks.approval_method == "key":
+                message = f"model {model} needs the maintainer's recorded OK."
+            if hooks.approval_method == "key" and len(rules) == 1:
                 try:
                     base = os.environ.get("XDG_STATE_HOME", "")
                     if not base or not Path(base).is_absolute():
@@ -710,6 +721,7 @@ def check_dispatch(
         pace_override,
         pace_route_error,
         approval_method,
+        approval_signer,
     )
 
 
@@ -825,6 +837,8 @@ def log_record(
     if verdict:
         if verdict.approval_method is not None:
             record["method"] = verdict.approval_method
+        if verdict.approval_signer is not None:
+            record["signer"] = verdict.approval_signer
         if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
             record["class"] = verdict.pace_class
         if verdict.pace_mode in pace.MODES:

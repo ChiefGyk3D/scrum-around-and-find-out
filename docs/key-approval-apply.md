@@ -1,6 +1,6 @@
 # Set up model approval with a hardware key
 
-These are owner-operated steps. They modify the trust files and the guard configuration. The token method is an explicit owner opt-in if access without the key is needed. The key needs a PIN and a touch; enroll a second key for recovery if desired.
+These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll a second key for recovery if desired.
 
 1. Enroll the attached security key. Choose an absolute path for its local key handle and set a passphrase when prompted.
    This creates a handle and a public key; the signing secret stays on the hardware. Do not overwrite an existing key.
@@ -27,13 +27,13 @@ These are owner-operated steps. They modify the trust files and the guard config
    sudo cat /etc/safo/model-allowed-signers /etc/safo/model-revoked-signers
    ```
 
-   To revoke a key, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
+   Enroll a second key with its own unique label and a second namespace-restricted public key line in the same roster. To revoke one key while retaining the other, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
    revocation file is valid; a missing or unreadable file refuses key approval.
 
-3. Once the key is enrolled and tested using step 4 and the existing default methods, back up the guard configuration.
+3. Once the key is enrolled and tested, back up the guard configuration.
    Add the
-   following under the existing `hooks` mapping, replacing any existing `approval_methods` entry; do not create a
-   second `hooks` mapping. Both methods are the default when the entry is absent.
+   following under the existing `hooks` mapping, replacing any existing `approval_method` entry; do not create a
+   second `hooks` mapping. The token method is the default when the entry is absent.
 
    ```sh
    mkdir -p "$HOME/safo-config-backup"
@@ -42,13 +42,13 @@ These are owner-operated steps. They modify the trust files and the guard config
 
    ```diff
     hooks:
-   +  approval_methods: [key]
+   +  approval_method: key
    ```
 
    To opt in to token access without a key, the owner may instead set:
 
    ```yaml
-   approval_methods: [key, token]
+   approval_method: token
    ```
 
    A token pass is the weaker method: a forged token can pass when enabled.
