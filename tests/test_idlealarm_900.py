@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -139,7 +140,17 @@ def test_hardening_values() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
     service = configparser.ConfigParser(interpolation=None)
     assert service.read(root / "safo-idlealarm.service")
-    expected = {
+    required = {
+        "PrivateDevices": "yes",
+        "ProtectKernelTunables": "yes",
+        "ProtectKernelModules": "yes",
+        "ProtectControlGroups": "yes",
+        "ProtectClock": "yes",
+        "RestrictSUIDSGID": "yes",
+        "LockPersonality": "yes",
+        "SystemCallArchitectures": "native",
+        "UMask": "0077",
+        "CapabilityBoundingSet": "",
         "NoNewPrivileges": "yes",
         "PrivateTmp": "yes",
         "ProtectSystem": "strict",
@@ -151,11 +162,32 @@ def test_hardening_values() -> None:
         "RuntimeMaxSec": "45",
         "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX",
     }
-    for key, value in expected.items():
+    for key, value in required.items():
         assert service["Service"][key] == value
     timer = configparser.ConfigParser(interpolation=None)
     assert timer.read(root / "safo-idlealarm.timer")
     assert timer["Timer"]["Unit"] == "safo-idlealarm.service"
+
+
+def test_units_forbidden_relaxations() -> None:
+    root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
+    service = configparser.ConfigParser(interpolation=None)
+    assert service.read(root / "safo-idlealarm.service")
+    forbidden = {"User": "root", "PrivateNetwork": "no"}
+    for key, value in forbidden.items():
+        assert service["Service"].get(key, "").casefold() != value
+
+
+def test_units_systemd_verify() -> None:
+    binary = shutil.which("systemd-analyze")
+    if binary is None:
+        pytest.skip("systemd-analyze is unavailable")
+    root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
+    subprocess.run(  # noqa: S603 -- resolved executable and repository-owned unit paths
+        [binary, "verify", str(root / "safo-idlealarm.service"), str(root / "safo-idlealarm.timer")],
+        check=True,
+        capture_output=True,
+    )
 
 
 @pytest.mark.parametrize("minutes", [5, 240])

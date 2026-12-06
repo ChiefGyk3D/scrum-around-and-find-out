@@ -69,6 +69,7 @@ unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `
 `safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without creating, locking, logging, or publishing state. State files and their final directory must be private to the user. The log rotates at 64 KiB to `idlealarm.log.1`.
 Transcript scans stop after 20,000 entries, eight directory levels, or five seconds of the check; exhaustion is recorded as a count and produces no alarm. Zero timestamps and timestamps over five minutes in the future are unavailable. A backward wall-clock step re-arms the alarm.
 The first detection writes a counts-only line to `idlealarm.log` as a fallback when notifications fail. Failed notifications retry no more than once per 15 minutes, up to six attempts; a changed Ready set or transcript re-arms the alarm.
+The service retains network access for board queries and session notification access; it does not set `PrivateNetwork=yes`.
 The CLI has a 25-second deadline. Python cannot bound a process in uninterruptible filesystem sleep; only systemd’s kill bounds it, with service limits of 45 seconds.
 The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
 unavailable board, notifier, or transcript data limit what this mechanism can observe.
