@@ -160,9 +160,20 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             import io
 
             ctx = LocalContext(io.StringIO(), env, datetime.datetime.now())
-        threshold = int(env.get("SAFO_IDLEALARM_MINUTES", "20"))
-        if not 5 <= threshold <= 240:
-            raise ValueError("invalid threshold")
+        try:
+            threshold = int(env.get("SAFO_IDLEALARM_MINUTES", "20"))
+            if not 5 <= threshold <= 240:
+                raise ValueError("invalid threshold")
+        except ValueError:
+            threshold = 20
+            if not dry:
+                with contextlib.suppress(Exception):
+                    dfd = directory(state_dir(env))
+                    try:
+                        log(dfd, "invalid threshold; using 20 minutes")
+                    finally:
+                        os.close(dfd)
+                        dfd = None
         result = read_ready(ctx)
         stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"])) if result.items else 0
         dfd = directory(state_dir(env))

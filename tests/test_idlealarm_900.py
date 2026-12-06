@@ -60,7 +60,8 @@ def test_failure_and_unsafe_state(tmp_path, monkeypatch):
     p.write_bytes(b"x" * 10000)
     assert idlealarm.check(env, 2000) == "error"
     p.write_text("{}")
-    monkeypatch.setattr(idlealarm, "owned", lambda info: False)
+    real_owned = idlealarm.owned
+    monkeypatch.setattr(idlealarm, "owned", lambda info: real_owned(info) and info.st_ino != p.stat().st_ino)
     assert idlealarm.check(env, 2000) == "error"
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: 1 / 0)
     assert idlealarm.check(env, 2000) == "error"
@@ -104,3 +105,96 @@ def test_cli_dry_run(tmp_path, monkeypatch):
         out=out,
     )
     assert rc == 0 and out.getvalue().strip() == "alarm"
+
+
+@pytest.mark.parametrize("value", ["4", "241", "invalid"])
+def test_invalid_threshold_falls_back_and_logs(tmp_path, monkeypatch, value):
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {
+        "HOME": str(tmp_path),
+        "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript),
+        "SAFO_IDLEALARM_STATE_DIR": str(state),
+        "SAFO_IDLEALARM_MINUTES": value,
+    }
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    sent = []
+    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text))
+    assert idlealarm.check(env, 1202) == "alarm"
+    assert "20 minutes" in sent[0]
+    assert "invalid threshold" in (state / "idlealarm.log").read_text()
+    assert "SECRET TITLE" not in (state / "idlealarm.log").read_text()
+
+
+def test_runtime_cap_fails_open(tmp_path, monkeypatch):
+    import argparse
+    import datetime
+    import time
+
+    from safo.context import LocalContext
+
+    def block(ctx):
+        time.sleep(40)
+        return result("a/b#1")
+
+    monkeypatch.setattr(idlealarm, "read_ready", block)
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("sent"))
+    out = io.StringIO()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, datetime.datetime.now())
+    start = time.monotonic()
+    assert idlealarm.run(ctx, argparse.Namespace(idlealarm_action="check", dry_run=False)) == 0
+    assert time.monotonic() - start < 32
+    assert out.getvalue() == ""
+
+
+def test_hardening_values():
+    root = Path(__file__).resolve().parents[1] / "packaging/systemd"
+    service = configparser.ConfigParser(interpolation=None)
+    assert service.read(root / "safo-idlealarm.service")
+    expected = {
+        "NoNewPrivileges": "yes",
+        "PrivateTmp": "yes",
+        "ProtectSystem": "strict",
+        "ProtectHome": "read-only",
+        "ReadWritePaths": "%h/.local/state/safo",
+        "MemoryMax": "256M",
+        "CPUQuota": "50%",
+        "TimeoutStartSec": "60",
+        "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX",
+    }
+    for key, value in expected.items():
+        assert service["Service"][key] == value
+    timer = configparser.ConfigParser(interpolation=None)
+    assert timer.read(root / "safo-idlealarm.timer")
+    assert timer["Timer"]["Unit"] == "safo-idlealarm.service"
+
+
+@pytest.mark.parametrize("minutes", [5, 240])
+def test_threshold_boundaries(tmp_path, monkeypatch, minutes):
+    transcript = tmp_path / "t"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_MINUTES": str(minutes)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: None)
+    assert idlealarm.check(env, minutes * 60) == "transcript fresh"
+    assert idlealarm.check(env, minutes * 60 + 1) == "alarm"
+
+
+def test_board_failure_exit_zero_silent(tmp_path, monkeypatch):
+    from safo.cli import _run
+
+    def fail(ctx):
+        raise OSError("board failed")
+
+    monkeypatch.setattr(idlealarm, "read_ready", fail)
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("sent"))
+    out = io.StringIO()
+    assert _run(["idlealarm", "check"], env={"HOME": str(tmp_path)}, out=out) == 0
+    assert out.getvalue() == ""
