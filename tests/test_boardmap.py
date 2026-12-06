@@ -15,7 +15,7 @@ import pytest
 
 from localcli import tool
 from safo import boardmap as bm
-from safo import card_cli
+from safo import card_cli, cards
 from safo import ratebudget as rbmod
 from safo.errors import ApiError, ConfigError, MalformedDataError, UnknownOutcomeError
 
@@ -706,3 +706,87 @@ def test_cli_refresh_is_remembered_and_said_once(tmp_path: Path, monkeypatch: py
     saved = json.loads((tmp_path / ".local" / "state" / "safo" / "ratebudget" / "boardmap.json").read_text())
     assert saved["fields"]["Status"]["options"]["Done"] == FRESH
     assert [m for m, _, _ in script.calls] == ["PATCH", "GET", "PATCH"]
+
+
+@pytest.mark.parametrize("target_page,target_index", [(3, 0), (2, 49)])
+def test_resolve_finds_items_on_later_and_full_boundary_pages(target_page: int, target_index: int) -> None:
+    calls: list[tuple[str, str, str | None]] = []
+
+    def transport(method: str, path: str, body: str | None) -> bm.Reply:
+        calls.append((method, path, body))
+        if path.startswith("repos/"):
+            return issue_reply()
+        page = int(path.rsplit("after=p", 1)[1]) if "&after=p" in path else 1
+        count = (
+            50
+            if page < target_page or (target_index == 49 and page == target_page)
+            else 1
+            if page == target_page
+            else 0
+        )
+        entries = [item(1000 + i, 1, "other") for i in range(count)]
+        if page == target_page:
+            entries[target_index] = item(99, 356, "Persist ids")
+        next_page = page + 1
+        headers = {"link": f'<https://api.github.com/items?after=p{next_page}>; rel="next"'} if count == 50 else {}
+        return bm.Reply(True, json.dumps(entries).encode(), headers=headers)
+
+    assert bm.resolve_item(bm.default_map(), transport, KEY) == 99
+    assert all(method == "GET" for method, _, _ in calls)
+    assert len(calls) == 1 + target_page + (target_index == 49)
+
+
+def test_resolve_cap_refuses_incomplete_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bm, "RESOLVE_MAX_PAGES", 2)
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> bm.Reply:
+        calls.append(method)
+        if path.startswith("repos/"):
+            return issue_reply()
+        page = int(path.rsplit("after=p", 1)[1]) if "&after=p" in path else 1
+        return bm.Reply(
+            True,
+            json.dumps([item(i + 1, 1, "other") for i in range(50)]).encode(),
+            headers={"link": f'<https://api.github.com/items?after=p{page + 1}>; rel="next"'},
+        )
+
+    board = bm.default_map()
+    with pytest.raises(MalformedDataError, match="pagination cap reached"):
+        bm.resolve_item(board, transport, KEY)
+    assert board.items == {} and calls == ["GET"] * 3
+
+
+def test_resolve_missing_explains_database_id() -> None:
+    stub = Stub({("GET", "repos/"): issue_reply(), ("GET", f"{PROJECT}/items"): items_reply()})
+    with pytest.raises(MalformedDataError, match=r"0 board items match.*databaseId.*projectItems.*GraphQL"):
+        bm.resolve_item(bm.default_map(), stub, KEY)
+    assert all(method == "GET" for method, _, _ in stub.calls)
+
+
+def test_cursor_errors_name_the_calling_operation() -> None:
+    link = {"link": '<https://example.invalid/items?after=bad%20cursor>; rel="next"'}
+
+    def transport(method: str, path: str, body: str | None) -> bm.Reply:
+        if path.startswith("repos/"):
+            return issue_reply()
+        if "?q=repo" in path:
+            return items_reply()
+        return bm.Reply(True, b"[{}]", headers=link)
+
+    with pytest.raises(MalformedDataError, match=r"card resolution failed.*invalid next cursor"):
+        bm.resolve_item(bm.default_map(), transport, KEY)
+    with pytest.raises(MalformedDataError, match=r"duplicate add recovery.*invalid next cursor"):
+        cards.find_existing_item_after_duplicate(bm.default_map(), transport, KEY, "Issue")
+
+
+def test_resolve_hint_queries_issue_and_pull_request_nodes() -> None:
+    stub = Stub({("GET", "repos/"): issue_reply(), ("GET", f"{PROJECT}/items"): items_reply()})
+    with pytest.raises(MalformedDataError) as error:
+        bm.resolve_item(bm.default_map(), stub, KEY)
+    message = str(error.value)
+    query = message.split(" API query ", 1)[1]
+    assert query.startswith('{ repository(owner: "OWNER", name: "REPO") { issueOrPullRequest(number: 123) {')
+    assert "... on Issue { projectItems(first: 20) { nodes { databaseId project { number } } } }" in query
+    assert "... on PullRequest { projectItems(first: 20) { nodes { databaseId project { number } } } }" in query
+    assert "ChiefGyk3D" not in query and "scrum-around-and-find-out" not in query
