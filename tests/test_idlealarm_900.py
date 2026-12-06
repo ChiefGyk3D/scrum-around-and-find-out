@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -561,3 +562,18 @@ def test_idlealarm_typechecks() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_missing_configuration_cli_rate_limit_boundary(tmp_path: Any, monkeypatch: Any) -> None:
+    from safo.cli import _run
+
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    for now in (2000, 2001, 5599):
+        monkeypatch.setattr(time, "time", lambda now=now: now)
+        assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 0
+    assert (state / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"]
+    monkeypatch.setattr(time, "time", lambda: 5600)
+    assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 0
+    assert (state / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"] * 2

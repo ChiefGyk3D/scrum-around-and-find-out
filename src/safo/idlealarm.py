@@ -8,6 +8,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import signal
@@ -106,6 +107,11 @@ def read_state(dfd: int) -> dict[str, Any]:
         value = loads(data)
         if not isinstance(value, dict):
             raise ValueError("invalid state")
+        diagnostic = value.get("last_diagnostic")
+        if "last_diagnostic" in value and (
+            isinstance(diagnostic, bool) or not isinstance(diagnostic, (int, float)) or not math.isfinite(diagnostic)
+        ):
+            raise ValueError("invalid diagnostic timestamp")
         return value
     finally:
         os.close(fd)
@@ -289,7 +295,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 log(dfd, "invalid threshold; using 20 minutes")
         if not result.items:
             if state and not dry and dfd is not None:
-                publish(dfd, {})
+                publish(dfd, {k: state[k] for k in ("last_diagnostic",) if k in state})
             return "no ready cards"
         if now - stamp / 1e9 < threshold * 60:
             return "transcript fresh"
@@ -312,13 +318,21 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 success = notify(text, env)
             if success:
                 publish(
-                    dfd, {**identity, "status": "alerted", "alert_time": now, "observed_monotonic": time.monotonic()}
+                    dfd,
+                    {
+                        **identity,
+                        **{k: state[k] for k in ("last_diagnostic",) if k in state},
+                        "status": "alerted",
+                        "alert_time": now,
+                        "observed_monotonic": time.monotonic(),
+                    },
                 )
             else:
                 publish(
                     dfd,
                     {
                         **identity,
+                        **{k: state[k] for k in ("last_diagnostic",) if k in state},
                         "status": "notify-failed",
                         "attempts": attempts + 1,
                         "last_attempt": now,
@@ -340,7 +354,19 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             with contextlib.suppress(Exception):
                 if dfd is None:
                     dfd = directory(state_dir(env))
-                log(dfd, "idle alarm check failed")
+                if lock is None:
+                    lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    diagnostic_state = read_state(dfd)
+                except (ValueError, OSError):
+                    # Preserve malformed or unsafe state instead of replacing it.
+                    log(dfd, "idle alarm check failed")
+                else:
+                    previous = diagnostic_state.get("last_diagnostic")
+                    if previous is None or now - previous >= 3600:
+                        publish(dfd, {**diagnostic_state, "last_diagnostic": now})
+                        log(dfd, "idle alarm check failed")
         return "error"
     finally:
         if lock is not None:
