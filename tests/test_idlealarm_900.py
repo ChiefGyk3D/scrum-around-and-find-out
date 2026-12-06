@@ -72,7 +72,7 @@ def test_failure_and_unsafe_state(tmp_path: Any, monkeypatch: Any) -> None:
 
 
 def test_units() -> None:
-    root = Path(__file__).resolve().parents[1] / "packaging/systemd"
+    root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
     service = configparser.ConfigParser(interpolation=None)
     service.read(root / "safo-idlealarm.service")
     for key in (
@@ -156,7 +156,7 @@ def test_runtime_cap_fails_open(tmp_path: Any, monkeypatch: Any) -> None:
 
 
 def test_hardening_values() -> None:
-    root = Path(__file__).resolve().parents[1] / "packaging/systemd"
+    root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
     service = configparser.ConfigParser(interpolation=None)
     assert service.read(root / "safo-idlealarm.service")
     expected = {

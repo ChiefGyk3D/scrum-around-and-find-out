@@ -75,7 +75,7 @@ file (systemd EnvironmentFile syntax, one `KEY=value` per line):
 
 ```sh
 mkdir -p ~/.config/systemd/user ~/.config/safo ~/.local/state/safo
-cp packaging/systemd/safo-idlealarm.{service,timer} ~/.config/systemd/user/
+cp packaging/idlealarm/safo-idlealarm.{service,timer} ~/.config/systemd/user/
 # Create the idle alarm environment file with the transcript directory setting
 printf '%s\n' 'SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts' > ~/.config/safo/idlealarm'.'env
 systemctl --user daemon-reload
