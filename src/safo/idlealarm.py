@@ -160,6 +160,10 @@ def read_state(dfd: int) -> dict[str, Any]:
         os.close(fd)
 
 
+class QuarantineExhausted(UnsafeState):
+    """All bounded quarantine slots are obstructed."""
+
+
 def quarantine(dfd: int) -> None:
     """Move invalid state aside without following an obstructing entry."""
     name = "idlealarm.json.bad"
@@ -188,7 +192,7 @@ def quarantine(dfd: int) -> None:
                     os.unlink("idlealarm.json", dir_fd=dfd)
                     return
             if not candidates:
-                raise UnsafeState("quarantine slots obstructed") from None
+                raise QuarantineExhausted("quarantine slots obstructed") from None
             oldest = min(candidates)[1]
             os.unlink(oldest, dir_fd=dfd)
             os.link("idlealarm.json", oldest, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
@@ -447,6 +451,8 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                     },
                 )
         return "alarm"
+    except QuarantineExhausted:
+        return "error"
     except Exception as error:
         if not dry:
             with contextlib.suppress(Exception):

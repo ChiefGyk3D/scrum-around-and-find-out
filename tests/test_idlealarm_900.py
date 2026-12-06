@@ -718,6 +718,46 @@ def test_quarantine_obstructed_target(tmp_path: Path, monkeypatch: pytest.Monkey
         assert (target / "keep").read_text() == "keep"
 
 
+def test_exhausted_quarantine_is_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    import argparse
+    import datetime
+
+    from safo.context import LocalContext
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    live = state / "idlealarm.json"
+    live.write_text('{"status": 7}')
+    live.chmod(0o600)
+    target = state / "idlealarm.json.bad"
+    target.mkdir()
+    (target / "keep").write_text("keep")
+    for index in range(1, 101):
+        (state / f"idlealarm.json.bad.{index}").mkdir()
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    original = idlealarm.read_state
+    calls = 0
+
+    def read_once(dfd: int) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return original(dfd)
+
+    monkeypatch.setattr(idlealarm, "read_state", read_once)
+    output = io.StringIO()
+    ctx = LocalContext(output, {"SAFO_IDLEALARM_STATE_DIR": str(state)}, datetime.datetime.now())
+    args = argparse.Namespace(idlealarm_action="check", dry_run=False)
+    for _ in range(2):
+        assert idlealarm.run(ctx, args) == 0
+        assert calls == 1
+        calls = 0
+    assert output.getvalue() == ""
+    assert capsys.readouterr() == ("", "")
+    log = state / "idlealarm.log"
+    assert not log.exists() or len(log.read_text().splitlines()) <= 1
+    assert live.read_text() == '{"status": 7}'
+
+
 def test_diagnostics_share_hourly_limit(tmp_path: Any, monkeypatch: Any) -> None:
     env = {
         "SAFO_IDLEALARM_STATE_DIR": str(tmp_path),
