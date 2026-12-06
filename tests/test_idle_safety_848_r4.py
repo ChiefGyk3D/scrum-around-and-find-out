@@ -3,12 +3,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from safo import idlecheck
+from safo.ready import Item, Result
 
 
 @pytest.mark.parametrize("source", ["board", "queue"])
@@ -72,3 +74,67 @@ def test_transcript_huge_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(idlecheck.os, "fdopen", Reader)
     assert idlecheck.owner_message_answered({"transcript_path": str(path)})
     assert sizes == [idlecheck.INPUT_CAP + 1]
+
+
+def test_timed_out_policy_does_not_publish_or_leak(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    original = idlecheck.write_private
+
+    def stall(path: Path, data: object, cancel: threading.Event | None = None) -> None:
+        entered.set()
+        try:
+            assert release.wait(5)
+            original(path, data, cancel)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(idlecheck, "write_private", stall)
+    result = Result((Item("o/r#1", 1, "title", "P1"),), 0, "hash")
+    before = len(os.listdir("/proc/self/fd"))
+    try:
+        decision, blocked = idlecheck.apply_policy(
+            result, {"mode": "block"}, tmp_path, time.time(), True, time.monotonic() + 0.7
+        )
+        assert entered.is_set() and not blocked and decision.get("decision") != "block"
+    finally:
+        release.set()
+    assert exited.wait(5)
+    guard = idlecheck.locked(tmp_path, 1)
+    assert guard is not None
+    os.close(guard)
+    assert not (tmp_path / "idle-policy.json").exists()
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_repeated_timed_out_policy_releases_workers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    original = idlecheck.write_private
+    result = Result((Item("o/r#1", 1, "title", "P1"),), 0, "hash")
+    before = set(threading.enumerate())
+    for _ in range(10):
+        entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+        def stall(path: Path, data: object, cancel: threading.Event | None = None) -> None:
+            entered.set()  # noqa: B023
+            try:
+                assert release.wait(5)  # noqa: B023
+                original(path, data, cancel)
+            finally:
+                exited.set()  # noqa: B023
+
+        monkeypatch.setattr(idlecheck, "write_private", stall)
+        try:
+            _, blocked = idlecheck.apply_policy(
+                result, {"mode": "block"}, tmp_path, time.time(), True, time.monotonic() + 0.55
+            )
+            assert entered.is_set() and not blocked
+        finally:
+            release.set()
+        assert exited.wait(5)
+        guard = idlecheck.locked(tmp_path, 1)
+        assert guard is not None
+        os.close(guard)
+    until = time.monotonic() + 2
+    while set(threading.enumerate()) - before and time.monotonic() < until:
+        time.sleep(0.01)
+    assert not (set(threading.enumerate()) - before)
+    assert not (tmp_path / "idle-policy.json").exists()

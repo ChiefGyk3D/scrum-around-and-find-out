@@ -74,3 +74,5 @@ The state and log publication checks have an accepted residual: POSIX rename lea
 Policy state, degraded notices and log writes run in daemon workers within the remaining deadline. A stalled or failed state publication produces a degraded warning, never a block; the hook exits without waiting for stalled persistence.
 
 The owner-message transcript check shares the remaining deadline. It opens only a regular file without following a symlink and reads at most the last 1 MiB plus one boundary byte. Unsafe, unreadable or timed-out transcripts produce a degraded warning and no block on both board and queue paths.
+
+F9: Timed-out persistence signals its worker to abandon state publication, log rotation, and log writes; the worker closes its descriptors and releases any policy lock when it resumes.

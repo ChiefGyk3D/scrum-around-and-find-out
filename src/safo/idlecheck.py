@@ -148,16 +148,20 @@ def before_publish(directory_fd: int, name: str) -> None:
     """Test seam immediately before checking the entry to publish."""
 
 
-def publish_checked(directory_fd: int, source: str, target: str, fd: int) -> None:
+def publish_checked(
+    directory_fd: int, source: str, target: str, fd: int, cancel: threading.Event | None = None
+) -> None:
     before_publish(directory_fd, source)
     entry = os.stat(source, dir_fd=directory_fd, follow_symlinks=False)
     opened = os.fstat(fd)
     if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
         raise OSError("file changed before publication")
+    if cancel is not None and cancel.is_set():
+        raise OSError("persistence cancelled")
     os.replace(source, target, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
 
 
-def write_private(path: Path, data: Any) -> None:
+def write_private(path: Path, data: Any, cancel: threading.Event | None = None) -> None:
     """Publish a checked, newly created private state entry."""
     directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     name = f"{path.name}.{os.getpid()}.tmp"
@@ -170,7 +174,7 @@ def write_private(path: Path, data: Any) -> None:
         with os.fdopen(os.dup(fd), "w") as fh:
             json.dump(data, fh)
         os.fsync(fd)
-        publish_checked(directory_fd, name, path.name, fd)
+        publish_checked(directory_fd, name, path.name, fd, cancel)
         created = False
     finally:
         if fd >= 0:
@@ -181,16 +185,17 @@ def write_private(path: Path, data: Any) -> None:
         os.close(directory_fd)
 
 
-def bounded(fn: Callable[[], Any], budget: float) -> tuple[bool, Any]:
+def bounded(fn: Callable[[threading.Event], Any], budget: float) -> tuple[bool, Any]:
     """Run potentially stalled persistence without holding the decision thread."""
     if budget <= 0:
         return False, None
     completed = threading.Event()
+    cancel = threading.Event()
     values: list[Any] = []
 
     def run() -> None:
         try:
-            values.append((True, fn()))
+            values.append((True, fn(cancel)))
         except Exception as err:
             values.append((False, err))
         finally:
@@ -198,6 +203,7 @@ def bounded(fn: Callable[[], Any], budget: float) -> tuple[bool, Any]:
 
     threading.Thread(target=run, daemon=True).start()
     if not completed.wait(None if budget == float("inf") else budget):
+        cancel.set()
         return False, None
     ok, value = values[0]
     if not ok:
@@ -219,7 +225,8 @@ def apply_policy(
 ) -> tuple[dict[str, Any], bool]:
     try:
         done, value = bounded(
-            lambda: _apply_policy(result, cfg, directory, now, owner_answered, deadline), persistence_budget(deadline)
+            lambda cancel: _apply_policy(result, cfg, directory, now, owner_answered, deadline, cancel),
+            persistence_budget(deadline),
         )
     except Exception:
         done = False
@@ -235,6 +242,7 @@ def _apply_policy(
     now: float,
     owner_answered: bool,
     deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply the event-only idle policy and atomically remember counts in a private file."""
     cap = as_int(cfg.get("cap"), 6)
@@ -285,7 +293,7 @@ def _apply_policy(
             "blocks": blocks,
         }
         try:
-            write_private(path, saved)
+            write_private(path, saved, cancel)
         except OSError:
             return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
     finally:
@@ -295,13 +303,21 @@ def _apply_policy(
 
 def degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
     try:
-        done, value = bounded(lambda: _degraded_notice(env, now, text, deadline), persistence_budget(deadline))
+        done, value = bounded(
+            lambda cancel: _degraded_notice(env, now, text, deadline, cancel), persistence_budget(deadline)
+        )
         return cast(dict[str, str], value) if done else {"systemMessage": text}
     except Exception:
         return {"systemMessage": text}
 
 
-def _degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: float | None = None) -> dict[str, str]:
+def _degraded_notice(
+    env: Mapping[str, str],
+    now: float,
+    text: str,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, str]:
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return {"systemMessage": text}
     path = log_path(env).parent / "idle-degraded.json"
@@ -313,7 +329,7 @@ def _degraded_notice(env: Mapping[str, str], now: float, text: str, deadline: fl
         return {}
     try:
         if private_dir(path.parent):
-            write_private(path, {"ts": now})
+            write_private(path, {"ts": now}, cancel)
     except OSError:
         pass
     return {"systemMessage": text}
@@ -823,13 +839,18 @@ def log_path(env: Mapping[str, str]) -> Path:
 
 def log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
     try:
-        done, value = bounded(lambda: _log_row(env, row, deadline), persistence_budget(deadline))
+        done, value = bounded(lambda cancel: _log_row(env, row, deadline, cancel), persistence_budget(deadline))
         return bool(done and value)
     except Exception:
         return False
 
 
-def _log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None = None) -> bool:
+def _log_row(
+    env: Mapping[str, str],
+    row: dict[str, Any],
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> bool:
     if deadline is not None and time.monotonic() >= deadline - OUTPUT_RESERVE:
         return False
     path = log_path(env)
@@ -837,16 +858,24 @@ def _log_row(env: Mapping[str, str], row: dict[str, Any], deadline: float | None
         if not private_dir(path.parent):
             return False
         fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        if os.fstat(fd).st_size > LOG_CAP:
-            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd)
-            finally:
-                os.close(directory_fd)
+        try:
+            if os.fstat(fd).st_size > LOG_CAP:
+                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    publish_checked(directory_fd, path.name, path.with_suffix(".log.1").name, fd, cancel)
+                finally:
+                    os.close(directory_fd)
                 os.close(fd)
-            fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps(row, sort_keys=True) + "\n")
+                fd = -1
+                fd = safe_open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+            payload = (json.dumps(row, sort_keys=True) + "\n").encode()
+            if cancel is not None and cancel.is_set():
+                return False
+            if os.write(fd, payload) != len(payload):
+                return False
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         return False
     return True
