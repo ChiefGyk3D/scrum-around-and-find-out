@@ -1,0 +1,16 @@
+[Unit]
+Description=SAFO out-of-session idle alarm
+
+[Service]
+Type=oneshot
+ExecStart=safo idlealarm check
+EnvironmentFile=%h/.config/safo/idlealarm.env
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/safo
+MemoryMax=256M
+CPUQuota=50%
+TimeoutStartSec=60
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

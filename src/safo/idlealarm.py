@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Out-of-session, counts-only idle alarm. All failures are silent."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import signal
+import stat
+import subprocess
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from safo import boardmap
+from safo.context import LocalContext
+from safo.credentials import find_gh
+from safo.modes import LocalMode, register_local
+from safo.ready import LocalFileAdapter, ProjectBoardAdapter, Result, collect
+
+CAP = 4096
+
+
+def owned(info: os.stat_result) -> bool:
+    return info.st_uid == os.getuid()
+
+
+def state_dir(env: Mapping[str, str]) -> Path:
+    return Path(
+        env.get("SAFO_IDLEALARM_STATE_DIR")
+        or Path(env.get("XDG_STATE_HOME") or Path(env["HOME"]) / ".local/state") / "safo"
+    )
+
+
+def directory(path: Path) -> int:
+    # Walk every component by descriptor so no intermediate symlink can redirect state.
+    path = path.absolute()
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if not owned(os.fstat(fd)):
+            raise OSError("state directory owner")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def safe_file(dfd: int, name: str, flags: int, mode: int = 0o600, *, capped: bool = True) -> int:
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode, dir_fd=dfd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or not owned(info) or (capped and info.st_size > CAP):
+        os.close(fd)
+        raise OSError("unsafe file")
+    return fd
+
+
+def read_state(dfd: int) -> dict[str, Any]:
+    try:
+        fd = safe_file(dfd, "idlealarm.json", os.O_RDONLY)
+    except FileNotFoundError:
+        return {}
+    try:
+        data = os.read(fd, CAP + 1)
+        if len(data) > CAP:
+            raise ValueError("state too large")
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise ValueError("invalid state")
+        return value
+    finally:
+        os.close(fd)
+
+
+def publish(dfd: int, value: dict[str, Any]) -> None:
+    name = ".idlealarm-" + secrets.token_hex(16)
+    fd = safe_file(dfd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream)
+        os.replace(name, "idlealarm.json", src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=dfd)
+
+
+def log(dfd: int, text: str) -> None:
+    fd = safe_file(dfd, "idlealarm.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, capped=False)
+    try:
+        os.write(fd, (text + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def read_ready(ctx: LocalContext) -> Result:
+    env = ctx.env
+    path = env.get("SAFO_READY_FILE")
+    adapter = (
+        LocalFileAdapter(Path(path))
+        if path
+        else ProjectBoardAdapter(
+            boardmap.load(boardmap.map_path(env)),
+            boardmap.gh_transport(env, run=ctx.run, gh=find_gh(env, home_ok=True)),
+        )
+    )
+    statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
+    blocked = env.get("SAFO_OWNER_BLOCKED_FILE")
+    return collect(adapter, statuses, Path(blocked) if blocked else None)
+
+
+def newest(path: Path) -> int:
+    if not path.is_dir():
+        raise OSError("transcript directory unavailable")
+    found = []
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        for name in files:
+            info = (Path(root) / name).stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                found.append(info.st_mtime_ns)
+    if not found:
+        raise OSError("no transcripts")
+    return max(found)
+
+
+def notify(text: str, env: Mapping[str, str]) -> None:
+    import shutil
+
+    program = shutil.which("notify-send", path=env.get("PATH", ""))
+    if program:
+        subprocess.run(  # noqa: S603 - executable resolved from the configured PATH; arguments are fixed or counts
+            [program, "SAFO idle alarm", text],
+            env=dict(env),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+
+
+def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalContext | None = None) -> str:
+    dfd = None
+    lock = None
+    try:
+        if ctx is None:
+            import datetime
+            import io
+
+            ctx = LocalContext(io.StringIO(), env, datetime.datetime.now())
+        threshold = int(env.get("SAFO_IDLEALARM_MINUTES", "20"))
+        if not 5 <= threshold <= 240:
+            raise ValueError("invalid threshold")
+        result = read_ready(ctx)
+        stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"])) if result.items else 0
+        dfd = directory(state_dir(env))
+        lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = read_state(dfd)
+        if not result.items:
+            if state and not dry:
+                publish(dfd, {})
+            return "no ready cards"
+        if now - stamp / 1e9 < threshold * 60:
+            return "transcript fresh"
+        digest = hashlib.sha256(json.dumps(sorted(x.ident for x in result.items)).encode()).hexdigest()
+        if state == {"ready": digest, "transcript": stamp}:
+            return "already alerted"
+        if not dry:
+            text = f"{len(result.items)} ready cards; no transcript activity for {threshold} minutes"
+            log(dfd, text)
+            publish(dfd, {"ready": digest, "transcript": stamp})
+            with contextlib.suppress(Exception):
+                notify(text, env)
+        return "alarm"
+    except Exception:
+        if not dry:
+            with contextlib.suppress(Exception):
+                if dfd is None:
+                    dfd = directory(state_dir(env))
+                log(dfd, "idle alarm check failed")
+        return "error"
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if dfd is not None:
+            os.close(dfd)
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="idlealarm_action", required=True)
+    sub.add_parser("status")
+    sub.add_parser("check").add_argument("--dry-run", action="store_true")
+
+
+def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    def expired(signum: int, frame: Any) -> None:
+        raise TimeoutError("deadline")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, 29)
+    try:
+        dry = args.idlealarm_action == "status" or args.dry_run
+        decision = check(ctx.env, time.time(), dry=dry, ctx=ctx)
+        if dry:
+            ctx.say(decision)
+    except Exception:  # noqa: S110 - the timer must fail silently
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    return 0
+
+
+register_local(LocalMode("idlealarm", "check the out-of-session idle alarm", add_arguments, run))

@@ -58,3 +58,25 @@ inside the Stop hook's `hooks` array is:
 
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
+
+## Mechanism 6: out-of-session alarm
+
+The user timer checks every five minutes. Set `SAFO_IDLEALARM_TRANSCRIPTS` to the lead transcript directory in
+`~/.config/safo/idlealarm.env`; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
+(default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
+allows writes to the latter. If changing it with `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied
+unit too. The alarm logs counts only and uses `notify-send` when available. Errors are silent and return zero.
+`safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without sending an alert.
+The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
+unavailable board, notifier, or transcript data limit what this mechanism can observe.
+
+From the repository root, the owner can install the templates after setting the transcript directory in the environment
+file (systemd EnvironmentFile syntax, one `KEY=value` per line):
+
+```sh
+mkdir -p ~/.config/systemd/user ~/.config/safo ~/.local/state/safo
+cp packaging/systemd/safo-idlealarm.service packaging/systemd/safo-idlealarm.timer ~/.config/systemd/user/
+# Create ~/.config/safo/idlealarm.env with SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts
+systemctl --user daemon-reload
+systemctl --user enable --now safo-idlealarm.timer
+```

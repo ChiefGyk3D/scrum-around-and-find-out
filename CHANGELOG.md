@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add an optional out-of-session idle alarm and user timer.
 ## Unreleased
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
