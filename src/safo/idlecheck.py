@@ -987,7 +987,7 @@ def decide(
     if env.get("SAFO_READY_FILE") or "SAFO_IDLE_QUEUE" not in env:
         from safo import boardmap
         from safo.credentials import find_gh
-        from safo.ready import LocalFileAdapter, ProjectBoardAdapter, collect
+        from safo.ready import LocalFileAdapter, ProjectBoardAdapter, collect, state_hash
 
         statuses = {x.strip() for x in env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
         denied = env.get("SAFO_OWNER_BLOCKED_FILE")
@@ -1013,42 +1013,41 @@ def decide(
             notes.append(f"ready: {result.unreadable} cards could not be read")
         if result.truncated:
             notes.append("ready: the card read stopped at its time budget")
-        workers: int | None = result.workers
-        if not ready_file:
-            observations: dict[str, list[str]] = {}
-            window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
-            sources = (
-                ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
-                ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
-            )
-            failures = 0
-            for name, source in sources:
-                try:
-                    observations[name] = read_before_deadline(source, read_deadline)
-                except TimeoutError:
-                    notes.append("workers: the worker count could not be read in time")
-                    failures += 1
-                except Degraded as err:
-                    notes.append(str(err))
-                    failures += 1
-                except Exception:
-                    notes.append(f"{name}: unexpected failure reading the running workers")
-                    failures += 1
-            busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
-            notes.extend(worker_notes)
-            workers = None if failures else len(busy)
+        observations: dict[str, list[str]] = {}
+        window = as_float(cfg.get("window_seconds"), DEFAULT_WINDOW)
+        sources = (
+            ("agents", lambda: count_subagents(str(payload.get("transcript_path") or ""), now, window)),
+            ("processes", lambda: count_processes(Path(env.get("SAFO_IDLE_PROC") or "/proc"))),
+        )
+        failures = 0
+        for name, source in sources:
+            try:
+                observations[name] = read_before_deadline(source, read_deadline)
+            except TimeoutError:
+                notes.append("workers: the worker count could not be read in time")
+                failures += 1
+            except Degraded as err:
+                notes.append(str(err))
+                failures += 1
+            except Exception:
+                notes.append(f"{name}: unexpected failure reading the running workers")
+                failures += 1
+        busy, worker_notes = reconcile_workers(observations.get("agents", []), observations.get("processes", []))
+        notes.extend(worker_notes)
+        workers = None if failures else len(busy)
         fields = {
             "running": workers,
             "ready": len(result.items),
             "floor": as_int(cfg.get("cap"), 6),
             "skipped_untrusted": 0,
+            "ignored_file_worker_counts": int(bool(ready_file)),
             "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
             "degraded_notes": notes,
         }
         if workers is None or result.unreadable or result.truncated or incomplete_notes(notes):
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
             return degraded_notice(env, now, text, deadline), "degraded", fields
-        result = replace(result, workers=workers)
+        result = replace(result, workers=workers, state_hash=state_hash([item.ident for item in result.items], workers))
         try:
             answered = read_before_deadline(lambda: owner_message_answered(payload), read_deadline)
         except Exception:

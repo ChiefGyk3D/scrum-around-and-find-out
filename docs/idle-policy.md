@@ -82,3 +82,5 @@ F10 (#848): Retain the validated owner-controlled, non-group- or world-writable 
 F11 (#848): Any source read failure, timeout or truncation produces a degraded warning and never a block, even when another source found ready work. Unknown note kinds also fail open.
 
 F13 hard links (#848): State, temporary state, lock and log opens reject files with more than one hard link and degrade to a warning without writing to the linked file.
+
+Local-file worker metadata is ignored by the Stop hook; it records an ignored-count note and uses the registry and process table, including for the policy state hash. Unavailable worker observations permit warnings only. (#848)

@@ -233,3 +233,30 @@ def test_late_replace_ignores_future_decision(monkeypatch: pytest.MonkeyPatch, t
     assert not blocked and inside.get("decision") != "block"
     later, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 1400, True)
     assert blocked and later.get("decision") == "block"
+
+
+@pytest.mark.parametrize(("file_workers", "confirmed", "blocked"), [(0, 1, False), (9, 0, True)])
+def test_local_ready_workers_are_reconciled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_workers: int, confirmed: int, blocked: bool
+) -> None:
+    source = tmp_path / "ready.json"
+    source.write_text(
+        json.dumps(
+            {"workers": file_workers, "items": [{"id": "o/r#1", "number": 1, "title": "title", "status": "Next"}]}
+        )
+    )
+    monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: [])
+    monkeypatch.setattr(idlecheck, "count_processes", lambda *a: [])
+    monkeypatch.setattr(idlecheck, "reconcile_workers", lambda *a: (["worker"] * confirmed, []))
+    monkeypatch.setattr(idlecheck, "owner_message_answered", lambda *a: True)
+    env = {
+        "HOME": str(tmp_path),
+        "SAFO_IDLE_LOG": str(tmp_path / "log"),
+        "SAFO_IDLE_MODE": "block",
+        "SAFO_IDLE_CAP": "1",
+        "SAFO_READY_FILE": str(source),
+    }
+    _, decision, fields = idlecheck.decide({}, env, cast(idlecheck.Runner, None), time.time())
+    assert (decision == "block") is blocked
+    assert fields["running"] == confirmed
+    assert "ignored" in str(fields)
