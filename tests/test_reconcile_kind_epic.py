@@ -4,6 +4,8 @@
 import argparse
 import dataclasses
 import json
+from collections.abc import Mapping
+from typing import Any, cast
 
 import pytest
 
@@ -17,11 +19,13 @@ from world import build_world, load_test_board, make_context
 
 
 class LocalClient(Client):
-    def __init__(self, fake):
+    def __init__(self, fake: FakeGitHub) -> None:
         super().__init__(fake.token, "https://example.invalid/graphql")
         self.fake = fake
 
-    def execute(self, document, variables=None, *, dry_result=None):
+    def execute(
+        self, document: str, variables: Mapping[str, Any] | None = None, *, dry_result: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         op = operation_name(document)
         status, _, payload, _ = self.fake.respond(
             {"query": document, "variables": variables or {}, "operationName": op}, f"Bearer {self.fake.token}"
@@ -29,10 +33,12 @@ class LocalClient(Client):
         data = json.loads(payload)
         if status != 200 or data.get("errors"):
             raise ApiError("fake read failed")
-        return data["data"]
+        return cast(dict[str, Any], data["data"])
 
 
-def scenario(body, *, state="OPEN", fail_body=False, fail_epic=False, held=False):
+def scenario(
+    body: str, *, state: str = "OPEN", fail_body: bool = False, fail_epic: bool = False, held: bool = False
+) -> tuple[int, str, str | None, str | None]:
     fake = FakeGitHub()
     board = load_test_board()
     board = dataclasses.replace(
@@ -50,7 +56,7 @@ def scenario(body, *, state="OPEN", fail_body=False, fail_epic=False, held=False
     if fail_epic:
         fake.handlers["ReconcileEpic"] = lambda f, v: (_ for _ in ()).throw(OSError("secret"))
 
-    def set_text(f, v):
+    def set_text(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
         _, item = _item(f, v)
         item.values[v["fieldId"]] = v["text"]
         return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": item.id}}}
@@ -62,7 +68,7 @@ def scenario(body, *, state="OPEN", fail_body=False, fail_epic=False, held=False
     return code, out.getvalue(), fake.value(project, item, "Kind"), fake.value(project, item, "Epic")
 
 
-def test_both_present():
+def test_both_present() -> None:
     code, text, kind, epic = scenario("Kind: Task\nEpic: #42")
     assert (code, kind, epic) == (0, "Task", "acme/widgets#42"), text
 
@@ -77,36 +83,36 @@ def test_both_present():
         ("Kind: Task\nEpic: acme/manuals#42", "OPEN", "Task", "acme/manuals#42"),
     ],
 )
-def test_hints(body, state, kind, epic):
+def test_hints(body: str, state: str, kind: str | None, epic: str | None) -> None:
     code, text, actual_kind, actual_epic = scenario(body, state=state)
     assert (actual_kind, actual_epic) == (kind, epic), text
     assert code == (0 if kind and epic else 1), text
 
 
-def test_closed_epic():
+def test_closed_epic() -> None:
     code, text, kind, epic = scenario("Kind: Task\nEpic: #42", state="CLOSED")
     assert (code, kind, epic) == (1, "Task", None), text
     assert "HUMAN MISSING Epic" in text
 
 
-def test_epic_failure_keeps_kind():
+def test_epic_failure_keeps_kind() -> None:
     code, text, kind, epic = scenario("Kind: Task\nEpic: #42", fail_epic=True)
     assert (code, kind, epic) == (1, "Task", None), text
 
 
-def test_body_failure():
+def test_body_failure() -> None:
     code, text, kind, epic = scenario("", fail_body=True)
     assert (code, kind, epic) == (1, None, None), text
     assert "secret" not in text
 
 
-def test_already_set():
+def test_already_set() -> None:
     code, text, kind, epic = scenario("Kind: Task\nEpic: #42", held=True)
     assert kind is None and epic == "acme/widgets#42", text
     assert code == 1
 
 
-def test_hostile_body_not_echoed():
+def test_hostile_body_not_echoed() -> None:
     body = "SECRET\x1b[31m" + "x" * 10_000_000 + "\nEpic: #\uff11\uff12"
     code, text, kind, epic = scenario(body)
     assert (code, kind, epic) == (1, None, None)

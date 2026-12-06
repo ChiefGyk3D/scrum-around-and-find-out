@@ -20,7 +20,7 @@ from safo.reconcile_body import tracking_hints
         ("x" * 10_000_000, (None, None)),
     ],
 )
-def test_tracking_hints(body: str, expected: tuple) -> None:
+def test_tracking_hints(body: str, expected: tuple[str | None, tuple[str, int] | None]) -> None:
     assert tracking_hints(body, "acme/widgets", {"Task"}) == expected
 
 

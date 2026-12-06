@@ -276,13 +276,14 @@ def body_writes(ctx: Context, live: LiveBoard, content: Content, item: ItemState
         if not isinstance(body, str):
             return []
         if ctx.client.dry_run:
-            held = {"kind": None, "epic": None}
+            held: dict[str, object] = {"kind": None, "epic": None}
         else:
-            held = ctx.client.execute(
+            card_tracking = ctx.client.execute(
                 Q_CARD_TRACKING, {"id": item.id, "kind": tracking.kind_field, "epic": tracking.epic_field}
             ).get("node")
-            if not isinstance(held, dict) or "kind" not in held or "epic" not in held:
+            if not isinstance(card_tracking, dict) or "kind" not in card_tracking or "epic" not in card_tracking:
                 return []
+            held = card_tracking
         options = {o.name for o in kind_field.options} if kind_field and kind_field.type == "single_select" else set()
         kind, epic = tracking_hints(body, content.repo, options)
         writes = []
