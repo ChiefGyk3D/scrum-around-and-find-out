@@ -318,6 +318,9 @@ def _apply_policy(
                 pass
             except (OSError, ValueError, TypeError):
                 return {"systemMessage": line + " | DEGRADED: policy state unavailable"}, False
+            if isinstance(state.get("decision_time"), (int, float)) and state["decision_time"] > now:
+                state = {}
+                line += " | WARNING: future policy state ignored"
             blocks = [
                 float(x) for x in state.get("blocks", []) if isinstance(x, (int, float)) and now - float(x) < 3600
             ]
@@ -328,6 +331,7 @@ def _apply_policy(
             if blocked:
                 blocks.append(now)
             saved = {
+                "decision_time": now,
                 "last_hash": result.state_hash,
                 "last_block": now if blocked else state.get("last_block", 0),
                 "blocks": blocks,

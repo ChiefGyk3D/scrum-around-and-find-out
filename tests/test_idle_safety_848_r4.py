@@ -194,3 +194,36 @@ def test_emitted_note_kinds_are_classified() -> None:
     assert emitted == idlecheck.INCOMPLETE_NOTE_KINDS | idlecheck.INFORMATIONAL_NOTE_KINDS
     assert not idlecheck.INCOMPLETE_NOTE_KINDS & idlecheck.INFORMATIONAL_NOTE_KINDS
     assert idlecheck.incomplete_notes(["new-kind: unclassified"])
+
+
+def test_late_replace_ignores_future_decision(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = os.replace
+
+    def stalled(*args: object, **kwargs: object) -> None:
+        entered.set()
+        try:
+            assert release.wait(5)
+            original(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(os, "replace", stalled)
+    result = Result((Item("o/r#1", 1, "title", "P1"),), 0, "hash")
+    try:
+        decision, blocked = idlecheck.apply_policy(
+            result, {"mode": "block"}, tmp_path, 1000, True, time.monotonic() + 0.7
+        )
+        assert entered.is_set() and not blocked and decision.get("decision") != "block"
+    finally:
+        release.set()
+    assert finished.wait(5)
+    monkeypatch.setattr(os, "replace", original)
+    guard = idlecheck.locked(tmp_path, 1)
+    assert guard is not None
+    os.close(guard)
+    assert json.loads((tmp_path / "idle-policy.json").read_text())["decision_time"] == 1000
+    later, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 1400, True)
+    assert not blocked and later.get("decision") != "block"
+    earlier, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 999, True)
+    assert blocked and "future" in earlier["reason"].lower()

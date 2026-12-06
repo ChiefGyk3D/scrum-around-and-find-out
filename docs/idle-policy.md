@@ -75,7 +75,7 @@ Policy state, degraded notices and log writes run in daemon workers within the r
 
 The owner-message transcript check shares the remaining deadline. It opens only a regular file without following a symlink and reads at most the last 1 MiB plus one boundary byte. Unsafe, unreadable or timed-out transcripts produce a degraded warning and no block on both board and queue paths.
 
-F9: Timed-out persistence signals its worker to abandon state publication, log rotation, and log writes; the worker closes its descriptors and releases any policy lock when it resumes.
+F9/F12 (#848): A timed-out persistence worker is cancelled before its final rename or write if it has not entered that syscall. A syscall already in progress may finish after the caller returns; the worker then closes its descriptors and releases any policy lock. A late state publication cannot change the timed-out hook’s warning into a block or hold that hook open. A reader ignores state with a decision time later than its own start and warns. A later hook can still be suppressed by a late record: unchanged-state debounce has no time limit, and gap and hourly-cap suppression have their configured limits.
 
 F10 (#848): Retain the validated owner-controlled, non-group- or world-writable directory descriptor for state and log operations; detect a substitution at validation and degrade.
 
