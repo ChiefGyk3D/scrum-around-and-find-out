@@ -315,4 +315,4 @@ For the shell-command check, a quoted here-document written by `cat` to a file c
 and tool names without pairing them as an escape-built command. This narrow exception requires no network or secret
 tool, Gemini word, or command substitution outside the body; other Gemini and protected-material checks still read it.
 
-A script written in one command and run in a later command is not examined at write time; the later run is checked as its own command.
+The destination must be a plain literal ordinary non-executable file (or a new file in an existing safe directory), outside special trees and startup or autoload paths, with no final symlink. The body is not examined at write time; a later command such as `bash x.sh`, `source x.sh`, or `./x.sh` is checked by file name and command text only, so a staged call is not rediscovered. This guard is a speed bump against accidents, not a sandbox.

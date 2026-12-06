@@ -25,8 +25,10 @@ Nothing here repeats any text of the brief in a reason.
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import shlex
+import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1519,6 +1521,62 @@ def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
         return False
 
 
+# Extend this tuple when another startup or autoload basename must be protected.
+_HEREDOC_DENIED_NAMES = (
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".bash_logout",
+    ".inputrc",
+    ".gitconfig",
+    ".npmrc",
+    ".pypirc",
+    "authorized_keys",
+)
+_HEREDOC_SPECIAL_ROOTS = ("/dev", "/proc", "/sys", "/run")
+
+
+def _safe_heredoc_destination(raw: str, tick: Callable[[], None]) -> bool:
+    """Prove a literal destination resolves to an ordinary non-executable file or a new file."""
+    tick()
+    if not raw or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+        return False
+    if any(c in raw for c in "$`~*?[]{}\\'\""):
+        return False
+    try:
+        parent, name = os.path.split(raw)
+        if not name or name in (".", ".."):
+            return False
+        resolved_parent = os.path.realpath(parent or ".", strict=True)
+        tick()
+        if not stat.S_ISDIR(os.stat(resolved_parent).st_mode):
+            return False
+        path = os.path.join(resolved_parent, name)
+        if any(os.path.commonpath((path, root)) == root for root in _HEREDOC_SPECIAL_ROOTS):
+            return False
+        parts = path.split(os.sep)
+        if (
+            name in _HEREDOC_DENIED_NAMES
+            or any(parts[i : i + 2] in ([".git", "hooks"], [".config", "autostart"]) for i in range(len(parts) - 1))
+            or "/cron/" in path
+            or "/crontabs/" in path
+            or "/cron." in path
+        ):
+            return False
+        tick()
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(mode) and not mode & 0o111
+    except (OSError, ValueError):
+        return False
+
+
 def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
     """Prove the limited cat-to-file shape and return its text without the literal body."""
     lines = command.splitlines(keepends=True)
@@ -1550,6 +1608,7 @@ def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
                 or owner.words[0].value != "cat"
                 or len(owner.redirs) != 1
                 or owner.redirs[0][0] != ">"
+                or not _safe_heredoc_destination(owner.redirs[0][1].raw, tick)
             ):
                 return None
             if sum(u.pipe == owner.pipe for u in units) != 1:

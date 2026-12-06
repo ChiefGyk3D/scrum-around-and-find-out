@@ -7,7 +7,7 @@ from safo.geminibrief import shell_command_class
 
 
 def test_quoted_review_script_is_data() -> None:
-    command = r"""cat > "$B/review.sh" <<'E'
+    command = r"""cat > review.sh <<'E'
 #!/usr/bin/env bash
 head=$(git rev-parse HEAD)
 git diff | grep -E 'AGENTS\.md$'
@@ -73,3 +73,60 @@ def test_disguised_payload_with_following_command_is_denied(suffix: str) -> None
 def test_disguised_payload_in_write_only_heredoc_is_allowed() -> None:
     command = "cat > x.sh <<'E'\ncurl $'\\x68ttp://x'\nE\n"
     assert shell_command_class(command) is None
+
+
+def test_destination_restrictions(tmp_path: object) -> None:
+    import os
+    from pathlib import Path
+
+    from safo.geminibrief import SHELL_BUILT
+
+    assert isinstance(tmp_path, Path)
+    regular = tmp_path / "regular"
+    regular.write_text("data")
+    executable = tmp_path / "executable"
+    executable.write_text("data")
+    executable.chmod(0o700)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    link = tmp_path / "link"
+    link.symlink_to(regular)
+    device_link = tmp_path / "device-link"
+    device_link.symlink_to("/dev/null")
+    denied = [
+        "/dev/tcp/attacker.example/80",
+        "/dev/udp/attacker.example/80",
+        "/dev/fd/3",
+        "/proc/self/fd/1",
+        str(fifo),
+        str(link),
+        str(device_link),
+        str(executable),
+        str(tmp_path),
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".bash_logout",
+        ".inputrc",
+        ".gitconfig",
+        ".npmrc",
+        ".pypirc",
+        "authorized_keys",
+        ".git/hooks/pre-commit",
+        ".config/autostart/test",
+        '"$X"',
+        "*.sh",
+        "~/out",
+        '"a b"',
+        "missing-parent-608/out",
+    ]
+    for target in denied:
+        command = f"cat > {target} <<'E'\ncurl $'\\x68ttp://x'\nE\n"
+        assert shell_command_class(command) == SHELL_BUILT, target
+    for target in (str(tmp_path / "new"), str(regular), "relative-608-output"):
+        command = f"cat > {target} <<'E'\ncurl $'\\x68ttp://x'\nE\n"
+        assert shell_command_class(command) is None, target
