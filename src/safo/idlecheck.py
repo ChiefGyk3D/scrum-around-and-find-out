@@ -259,10 +259,11 @@ def apply_policy(
     now: float,
     owner_answered: bool,
     deadline: float | None = None,
+    before_block: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     try:
         done, value = bounded(
-            lambda cancel: _apply_policy(result, cfg, directory, now, owner_answered, deadline, cancel),
+            lambda cancel: _apply_policy(result, cfg, directory, now, owner_answered, deadline, cancel, before_block),
             persistence_budget(deadline),
         )
     except Exception:
@@ -280,6 +281,7 @@ def _apply_policy(
     owner_answered: bool,
     deadline: float | None = None,
     cancel: threading.Event | None = None,
+    before_block: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply the event-only idle policy and atomically remember counts in a private file."""
     cap = as_int(cfg.get("cap"), 6)
@@ -335,6 +337,8 @@ def _apply_policy(
             gap = now - float(state.get("last_block", 0)) < min_gap
             capped = len(blocks) >= as_int(cfg.get("max_blocks_per_hour"), 3)
             blocked = not (same or gap or capped)
+            if blocked and before_block is not None and not before_block():
+                return {"systemMessage": line + " | DEGRADED: log unavailable"}, False
             if blocked:
                 blocks.append(now)
             saved = {
@@ -962,7 +966,12 @@ def read_before_deadline(source: Callable[[], Any], deadline: float) -> Any:
 
 
 def decide(
-    payload: dict[str, Any], env: Mapping[str, str], runner: Runner, now: float, deadline: float | None = None
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    runner: Runner,
+    now: float,
+    deadline: float | None = None,
+    before_block: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """(output, decision, row fields). Every source failure is reported in the notes, never raised."""
     if deadline is None:
@@ -1055,7 +1064,15 @@ def decide(
             fields["degraded"] = [*dict.fromkeys(n.split(":")[0] for n in notes), "transcript"]
             fields["degraded_notes"] = [*notes, note]
             return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
-        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, answered, deadline)
+        answer, blocked = apply_policy(
+            result,
+            cfg,
+            log_path(env).parent,
+            now,
+            answered,
+            deadline,
+            (lambda: before_block(fields)) if before_block else None,
+        )
         if answer:
             key = "reason" if "reason" in answer else "systemMessage"
             answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in notes)
@@ -1064,7 +1081,7 @@ def decide(
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
             return degraded_notice(env, now, text, deadline), "degraded", fields
         return {}, "allow", fields
-    return decide_queue(payload, env, runner, now, cfg, deadline)
+    return decide_queue(payload, env, runner, now, cfg, deadline, before_block)
 
 
 def decide_queue(
@@ -1074,6 +1091,7 @@ def decide_queue(
     now: float,
     cfg: Mapping[str, Any],
     deadline: float | None = None,
+    before_block: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """The `SAFO_IDLE_QUEUE` input (queue files, open pull requests) decided by the same policy as every other input."""
     if deadline is None:
@@ -1117,13 +1135,19 @@ def decide_queue(
             "degraded_notes": [note],
         }
         return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
-    answer, blocked = apply_policy(
-        result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, answered, deadline
-    )
     fields = {"running": result.workers, "ready": len(result.items), "floor": queue_cap(cfg)}
     fields["skipped_untrusted"] = scan.skipped
     fields["degraded"] = [n.split(":")[0] for n in scan.notes]
     fields["degraded_notes"] = list(scan.notes)
+    answer, blocked = apply_policy(
+        result,
+        {**cfg, "cap": queue_cap(cfg)},
+        log_path(env).parent,
+        now,
+        answered,
+        deadline,
+        (lambda: before_block(fields)) if before_block else None,
+    )
     if answer:
         key = "reason" if "reason" in answer else "systemMessage"
         answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in scan.notes)
@@ -1262,6 +1286,13 @@ def main_with(
     }
     if deadline is None:
         deadline = time.monotonic() + IDLE_READ_DEADLINE_SECONDS
+    logged_block = False
+
+    def log_block(fields: dict[str, Any]) -> bool:
+        nonlocal logged_block
+        logged_block = log_row(env, {**row, **fields, "decision": "block"}, deadline)
+        return logged_block
+
     try:
         payload = loads(stdin.read(INPUT_CAP))
         if not isinstance(payload, dict):
@@ -1274,7 +1305,7 @@ def main_with(
                     stdout, json.dumps({"systemMessage": "idle-check DEGRADED: log unavailable"}) + "\n", deadline
                 )
             return 0
-        out, decision, fields = decide(payload, env, runner, now, deadline)
+        out, decision, fields = decide(payload, env, runner, now, deadline, log_block)
         row.update(fields)
     except Exception as err:  # fail open, loudly: a fixed notice with the exception class only
         out = degraded_notice(
@@ -1283,7 +1314,7 @@ def main_with(
         decision = "degraded"
         row["degraded"] = ["input" if isinstance(err, (ValueError, Degraded)) else "unexpected"]
     row["decision"] = decision
-    if not log_row(env, row, deadline):
+    if not logged_block and not log_row(env, row, deadline):
         if "decision" in out:
             out = {"systemMessage": out.get("reason", "idle-check")}
         out["systemMessage"] = out.get("systemMessage", "idle-check") + " | DEGRADED: log unavailable"

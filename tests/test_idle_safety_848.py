@@ -368,3 +368,26 @@ def test_hard_linked_files_degrade_without_writing(
     assert result.get("decision") != "block"
     assert "DEGRADED" in result["systemMessage"]
     assert victim.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_unsafe_log_does_not_record_undelivered_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    setup_board(monkeypatch, ["good"])
+    path = tmp_path / "log"
+    victim = tmp_path / "victim"
+    victim.write_text("original")
+    if kind == "symlink":
+        path.symlink_to(victim)
+    else:
+        os.link(victim, path)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(path), "SAFO_IDLE_MODE": "block"}
+    out = io.StringIO()
+    idlecheck.main_with(io.StringIO("{}"), out, env, cast(idlecheck.Runner, None))
+    assert "DEGRADED" in json.loads(out.getvalue())["systemMessage"]
+    assert not (tmp_path / "idle-policy.json").exists()
+    path.unlink()
+    out = io.StringIO()
+    idlecheck.main_with(io.StringIO("{}"), out, env, cast(idlecheck.Runner, None))
+    assert json.loads(out.getvalue())["decision"] == "block"
