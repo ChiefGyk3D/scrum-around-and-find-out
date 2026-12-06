@@ -12,6 +12,7 @@ import pytest
 
 from safo import idlecheck
 from safo.ready import Item, Result
+from test_idle_ready_848 import setup_board
 
 
 @pytest.mark.parametrize("source", ["board", "queue"])
@@ -139,3 +140,57 @@ def test_repeated_timed_out_policy_releases_workers(monkeypatch: pytest.MonkeyPa
         time.sleep(0.01)
     assert not (set(threading.enumerate()) - before)
     assert not (tmp_path / "idle-policy.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["second_queue", "pr_failed", "pr_timeout", "queue_failed", "none"])
+def test_incomplete_queue_scan_never_blocks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str) -> None:
+    queue = tmp_path / "queue"
+    queue.write_text("READY: work\n")
+    paths = [str(queue)]
+    if failure in ("second_queue", "queue_failed"):
+        paths.append(str(tmp_path / "missing"))
+    monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: [])
+    monkeypatch.setattr(idlecheck, "count_processes", lambda *a: [])
+    monkeypatch.setattr(idlecheck, "owner_message_answered", lambda *a: True)
+    pr = {"number": 1, "mergeable": "CONFLICTING", "author": {"login": "a"}}
+
+    def fetch(*args: object) -> object:
+        if failure == "pr_timeout":
+            raise TimeoutError
+        if failure == "pr_failed":
+            return [], ["prs: gh pr list failed or timed out"]
+        return [("a/b", pr)] if failure == "queue_failed" else [], []
+
+    monkeypatch.setattr(idlecheck, "fetch_prs", fetch)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_QUEUE": str(queue)}
+    cfg = {"mode": "block", "queue_paths": paths, "repos": ["a/b"], "cache_seconds": 0, "trusted_authors": ["a"]}
+    message, decision, _ = idlecheck.decide_queue(
+        {}, env, cast(idlecheck.Runner, lambda *a, **k: None), time.time(), cfg
+    )
+    if failure == "none":
+        assert decision == "block" and message.get("decision") == "block"
+    else:
+        assert decision == "degraded" and "DEGRADED" in message.get("systemMessage", "")
+        assert message.get("decision") != "block"
+
+
+def test_incomplete_board_observation_never_blocks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    setup_board(monkeypatch, ["good"])
+    monkeypatch.setattr(
+        idlecheck, "reconcile_workers", lambda *a: ([], ["observation: worker liveness could not be checked"])
+    )
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
+    message, decision, _ = idlecheck.decide({}, env, cast(idlecheck.Runner, lambda *a, **k: None), time.time())
+    assert decision == "degraded" and "DEGRADED" in message.get("systemMessage", "")
+    assert message.get("decision") != "block"
+
+
+def test_emitted_note_kinds_are_classified() -> None:
+    import re
+
+    source = Path(idlecheck.__file__).read_text()
+    # Literal note prefixes, including Degraded exceptions and PR worker results.
+    emitted = set(re.findall(r'["\']([a-z_]+): ', source))
+    assert emitted == idlecheck.INCOMPLETE_NOTE_KINDS | idlecheck.INFORMATIONAL_NOTE_KINDS
+    assert not idlecheck.INCOMPLETE_NOTE_KINDS & idlecheck.INFORMATIONAL_NOTE_KINDS
+    assert idlecheck.incomplete_notes(["new-kind: unclassified"])

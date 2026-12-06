@@ -78,3 +78,5 @@ The owner-message transcript check shares the remaining deadline. It opens only 
 F9: Timed-out persistence signals its worker to abandon state publication, log rotation, and log writes; the worker closes its descriptors and releases any policy lock when it resumes.
 
 F10 (#848): Retain the validated owner-controlled, non-group- or world-writable directory descriptor for state and log operations; detect a substitution at validation and degrade.
+
+F11 (#848): Any incomplete board, worker, queue, repository or PR snapshot produces a degraded warning without applying block policy, even when another source found ready work. Unknown note kinds also fail open.

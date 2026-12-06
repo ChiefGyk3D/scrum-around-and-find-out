@@ -59,6 +59,16 @@ SELF = re.compile(r"idlecheck|safo-idle-check")
 NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "owner", "closed")
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
+# Source note kinds that mean the snapshot is incomplete. Unknown kinds fail open too.
+INCOMPLETE_NOTE_KINDS = frozenset(
+    {"agents", "processes", "workers", "observation", "queue", "repos", "prs", "ready", "config", "transcript"}
+)
+INFORMATIONAL_NOTE_KINDS: frozenset[str] = frozenset()
+
+
+def incomplete_notes(notes: tuple[str, ...] | list[str]) -> bool:
+    return any(n.partition(":")[0] not in INFORMATIONAL_NOTE_KINDS for n in notes)
+
 
 def private_dir(path: Path) -> int | None:
     """True when `path` is a directory this user may keep state in. A missing one is created owner-only (each missing
@@ -1024,7 +1034,7 @@ def decide(
             "degraded": list(dict.fromkeys(n.split(":")[0] for n in notes)),
             "degraded_notes": notes,
         }
-        if workers is None or result.unreadable or result.truncated:
+        if workers is None or result.unreadable or result.truncated or incomplete_notes(notes):
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
             return degraded_notice(env, now, text, deadline), "degraded", fields
         result = replace(result, workers=workers)
@@ -1070,10 +1080,10 @@ def decide_queue(
     except Exception:
         result = None
         scan = QueueScan(None, (), ("queue: the sources could not be read",))
-    if result is None:  # the running workers are unknown: no policy decision on a guess, only a notice
+    if result is None or incomplete_notes(scan.notes):  # incomplete snapshots cannot support a policy decision
         text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in scan.notes)
         fields: dict[str, Any] = {
-            "running": None,
+            "running": scan.workers,
             "ready": len(scan.refs),
             "floor": queue_cap(cfg),
             "skipped_untrusted": scan.skipped,
