@@ -885,3 +885,9 @@ The installer merges three entries: the session probe, the Agent/Task/Bash guard
 
 The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
 `safo hooks status` reports `merge hint: installed` or `merge hint: absent`.
+
+Model approvals may use a signed, single-use key approval or the existing token. The
+`hooks.approval_methods` list defaults to both `key` and `token`; set it to a
+nonempty list of distinct supported methods to restrict them. Verification or
+storage failures reject key approval for gated models. The decision log records
+only the method used, not the approval or its reason.

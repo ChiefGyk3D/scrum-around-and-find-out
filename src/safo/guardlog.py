@@ -284,8 +284,10 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len"}
+    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len", "method"}
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "method" in row and row["method"] not in ("key", "token"):
         return False
     if "class" in row and (
         not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))

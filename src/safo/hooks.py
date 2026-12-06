@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import pace, paceroute, tracking
+from safo import keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier
@@ -508,6 +508,7 @@ class Verdict:
     pace_route: str | None = None
     pace_override: str | None = None
     pace_route_error: bool = False
+    approval_method: str | None = None
 
     @property
     def override_digest(self) -> str | None:
@@ -548,6 +549,23 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     """True when `model` names an agent that agents.yaml marks approval_required (Opus, in the shipped file); with
     several agents on one model, any one of them is enough, so the order of agents.yaml never decides."""
     return any(a.approval_required for a in known_agents(doc, model))
+
+
+def _consume_key_approval(model: str) -> bool:
+    """Verify and consume an available approval, failing closed on errors."""
+    try:
+        base = os.environ.get("XDG_STATE_HOME", "")
+        if not base or not Path(base).is_absolute():
+            base = str(Path.home() / ".local" / "state")
+        store = keyapproval.Store(
+            Path(base) / "safo" / "model-approvals",
+            Path("/etc/safo/model-allowed-signers"),
+            Path("/etc/safo/model-revoked-signers"),
+        )
+        approval = store.find_valid(model, dt.datetime.now(dt.UTC))
+        return approval is not None and store.consume(approval.id)
+    except Exception:
+        return False
 
 
 def check_dispatch(
@@ -595,7 +613,13 @@ def check_dispatch(
             "proof of approval: "
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
-    if any(a.approval_required for a in agents) and not token:
+    approval_method = None
+    if any(a.approval_required for a in agents):
+        if "key" in hooks.approval_methods and _consume_key_approval(raw.lower()):
+            approval_method = "key"
+        elif "token" in hooks.approval_methods and token:
+            approval_method = "token"
+    if any(a.approval_required for a in agents) and approval_method is None:
         rules.append(APPROVAL)
         reasons.append(
             f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
@@ -672,6 +696,7 @@ def check_dispatch(
         pace_route,
         pace_override,
         pace_route_error,
+        approval_method,
     )
 
 
@@ -785,6 +810,8 @@ def log_record(
         "diagnostic": diagnostic,
     }
     if verdict:
+        if verdict.approval_method is not None:
+            record["method"] = verdict.approval_method
         if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
             record["class"] = verdict.pace_class
         if verdict.pace_mode in pace.MODES:

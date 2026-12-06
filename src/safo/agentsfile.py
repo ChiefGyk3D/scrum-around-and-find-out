@@ -228,6 +228,7 @@ class Hooks:
 
     # a brief for an approval_required model must contain this marker, which is typed by hand and is not a credential
     approval_token: str = "OPUS-APPROVED"  # noqa: S105
+    approval_methods: tuple[str, ...] = ("key", "token")
     max_state_age_seconds: int = 300  # how long a probe is trusted; past it the guard re-probes lazily, bounded
     local_step_markers: tuple[str, ...] = ("safo local run", "llm-local")  # any one names the brief's local step
     na_marker: str = "local-llm: n/a -"  # followed by a reason, it says why the brief has no local step
@@ -421,6 +422,7 @@ def _hooks(r: Reader, value: object) -> Hooks:
         "hooks",
         {
             "approval_token",
+            "approval_methods",
             "max_state_age_seconds",
             "local_step_markers",
             "na_marker",
@@ -433,6 +435,9 @@ def _hooks(r: Reader, value: object) -> Hooks:
     token = r.string(m.get("approval_token", default.approval_token), "hooks.approval_token")
     if len(token) < 8 or token != token.strip() or any(c.isspace() for c in token):
         raise r.fail("hooks.approval_token", "expected at least 8 characters with no whitespace")
+    methods = _strings(r, m.get("approval_methods", list(default.approval_methods)), "hooks.approval_methods")
+    if not methods or len(set(methods)) != len(methods) or any(x not in ("key", "token") for x in methods):
+        raise r.fail("hooks.approval_methods", "expected a nonempty list of distinct key or token methods")
     age = r.integer(
         m.get("max_state_age_seconds", default.max_state_age_seconds), "hooks.max_state_age_seconds", minimum=60
     )
@@ -451,6 +456,7 @@ def _hooks(r: Reader, value: object) -> Hooks:
         named[key] = tuple(names)
     return Hooks(
         token,
+        methods,
         age,
         tuple(x.lower() for x in markers),
         na.strip().lower(),
