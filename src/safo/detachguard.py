@@ -284,7 +284,7 @@ def _scan(
         value = "".join(word)
         segment.append((value, unquoted))
         name = value.rsplit("/", 1)[-1]
-        if value in {"nohup", "setsid", "disown"} or (unquoted and value == "coproc"):
+        if name in {"nohup", "setsid"} or value == "disown" or (unquoted and value == "coproc"):
             state["detach"] = True
         active = {(*sequence, name) for sequence in state["active"]}
         active.add((name,))

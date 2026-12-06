@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Detect path-qualified `nohup` and `setsid` launchers by basename (#900).
+
 - Detect quoted and escaped detached-launch words after shell quote removal, while preserving quoted `coproc` as a plain word (#900).
 
 - Allow the conservative detached-parse diagnostic in guard logs while rejecting unknown identifiers (#900).

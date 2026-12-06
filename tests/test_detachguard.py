@@ -308,6 +308,11 @@ def test_cooked_detach_words(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
 
 
+@pytest.mark.parametrize("launcher", ["/usr/bin/nohup", "/usr/bin/setsid"])
+def test_path_qualified_detach_launcher(launcher: str) -> None:
+    assert detachguard.check(f"{launcher} pytest")
+
+
 @pytest.mark.parametrize(
     ("command", "denied"),
     [
