@@ -323,13 +323,17 @@ def transcript_tail(path: str) -> list[bytes]:
     """The whole lines of the last INPUT_CAP bytes of a transcript, read through a window (never the whole file). When
     the window starts inside a line, that cut line is dropped. An unreadable file gives no lines."""
     try:
-        with open(path, "rb") as fh:
-            size = fh.seek(0, os.SEEK_END)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("not a regular file")
+            size = info.st_size
             start = max(0, size - INPUT_CAP)
             fh.seek(max(0, start - 1))
             data = fh.read(size - start + (1 if start else 0))
-    except OSError:
-        return []
+    except OSError as err:
+        raise Degraded("transcript: unreadable or unsafe") from err
     if start:
         cut = data[:1] != b"\n"
         data = data[1:]
@@ -961,9 +965,14 @@ def decide(
             text = "idle-check " + "; ".join(f"DEGRADED: {output.line(n)}" for n in notes)
             return degraded_notice(env, now, text, deadline), "degraded", fields
         result = replace(result, workers=workers)
-        answer, blocked = apply_policy(
-            result, cfg, log_path(env).parent, now, owner_message_answered(payload), deadline
-        )
+        try:
+            answered = read_before_deadline(lambda: owner_message_answered(payload), read_deadline)
+        except Exception:
+            note = "transcript: owner message check unavailable"
+            fields["degraded"] = [*dict.fromkeys(n.split(":")[0] for n in notes), "transcript"]
+            fields["degraded_notes"] = [*notes, note]
+            return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
+        answer, blocked = apply_policy(result, cfg, log_path(env).parent, now, answered, deadline)
         if answer:
             key = "reason" if "reason" in answer else "systemMessage"
             answer[key] += "".join(f" | DEGRADED: {output.line(n)}" for n in notes)
@@ -1010,8 +1019,21 @@ def decide_queue(
         fields["degraded_notes"] = list(scan.notes)
         notice = degraded_notice(env, now, text, deadline)
         return notice, "degraded", fields
+    try:
+        answered = read_before_deadline(lambda: owner_message_answered(payload), read_deadline)
+    except Exception:
+        note = "transcript: owner message check unavailable"
+        fields = {
+            "running": result.workers,
+            "ready": len(result.items),
+            "floor": queue_cap(cfg),
+            "skipped_untrusted": scan.skipped,
+            "degraded": ["transcript"],
+            "degraded_notes": [note],
+        }
+        return degraded_notice(env, now, f"idle-check DEGRADED: {note}", deadline), "degraded", fields
     answer, blocked = apply_policy(
-        result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, owner_message_answered(payload), deadline
+        result, {**cfg, "cap": queue_cap(cfg)}, log_path(env).parent, now, answered, deadline
     )
     fields = {"running": result.workers, "ready": len(result.items), "floor": queue_cap(cfg)}
     fields["skipped_untrusted"] = scan.skipped

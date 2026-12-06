@@ -72,3 +72,5 @@ PR scans use daemon workers and share the remaining read deadline; real `gh` chi
 The state and log publication checks have an accepted residual: POSIX rename leaves a window between the directory-entry identity check and the rename, even in owner-only directories. A process running as the same user can already write or replace these files directly. Group- or world-writable directories are refused.
 
 Policy state, degraded notices and log writes run in daemon workers within the remaining deadline. A stalled or failed state publication produces a degraded warning, never a block; the hook exits without waiting for stalled persistence.
+
+The owner-message transcript check shares the remaining deadline. It opens only a regular file without following a symlink and reads at most the last 1 MiB plus one boundary byte. Unsafe, unreadable or timed-out transcripts produce a degraded warning and no block on both board and queue paths.
