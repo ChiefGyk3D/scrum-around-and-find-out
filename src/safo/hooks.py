@@ -551,7 +551,7 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     return any(a.approval_required for a in known_agents(doc, model))
 
 
-def _consume_key_approval(model: str) -> bool:
+def _consume_key_approval(model: str, brief_digest: str) -> bool:
     """Verify and consume an available approval, failing closed on errors."""
     try:
         base = os.environ.get("XDG_STATE_HOME", "")
@@ -562,7 +562,7 @@ def _consume_key_approval(model: str) -> bool:
             Path("/etc/safo/model-allowed-signers"),
             Path("/etc/safo/model-revoked-signers"),
         )
-        approval = store.find_valid(model, dt.datetime.now(dt.UTC))
+        approval = store.find_valid(model, brief_digest, dt.datetime.now(dt.UTC))
         return approval is not None and store.consume(approval.id)
     except Exception:
         return False
@@ -614,17 +614,6 @@ def check_dispatch(
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
     approval_method = None
-    if any(a.approval_required for a in agents):
-        if "key" in hooks.approval_methods and _consume_key_approval(raw.lower()):
-            approval_method = "key"
-        elif "token" in hooks.approval_methods and token:
-            approval_method = "token"
-    if any(a.approval_required for a in agents) and approval_method is None:
-        rules.append(APPROVAL)
-        reasons.append(
-            f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
-            f"(hooks.approval_token) to the brief, with his reason, only once he has said yes; {APPROVAL_NOTE}"
-        )
     if reachable and not local_step and not na:
         rules.append(NO_LOCAL_STEP)
         reasons.append("the local LLM is reachable but the brief names no local step and gives no reason for none")
@@ -685,6 +674,30 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
+    if any(a.approval_required for a in agents):
+        brief_digest = keyapproval.digest(raw.lower(), prompt)
+        if not rules and "key" in hooks.approval_methods and _consume_key_approval(raw.lower(), brief_digest):
+            approval_method = "key"
+        elif not rules and "token" in hooks.approval_methods and token:
+            approval_method = "token"
+        elif not rules:
+            rules.append(APPROVAL)
+            message = f"model {model} needs the maintainer's recorded OK."
+            if "key" in hooks.approval_methods:
+                try:
+                    base = os.environ.get("XDG_STATE_HOME", "")
+                    if not base or not Path(base).is_absolute():
+                        base = str(Path.home() / ".local" / "state")
+                    store = keyapproval.Store(
+                        Path(base) / "safo" / "model-approvals",
+                        Path("/etc/safo/model-allowed-signers"),
+                        Path("/etc/safo/model-revoked-signers"),
+                    )
+                    challenge = store.challenge(raw.lower(), prompt, dt.datetime.now(dt.UTC))
+                    message += f" Challenge {challenge.id}: run 'safo approve {challenge.id}' at a terminal."
+                except Exception:
+                    message += " Approval state is unavailable."
+            reasons.append(message)
     return Verdict(
         tuple(rules),
         tuple(reasons),

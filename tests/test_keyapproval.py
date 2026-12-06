@@ -14,6 +14,7 @@ def test_record_requires_exact_canonical_ascii() -> None:
         "version": 1,
         "purpose": geminisign.MODEL_APPROVAL_NAMESPACE,
         "model": "model-a",
+        "brief_digest": "a" * 64,
         "reason_sha256": "b" * 64,
         "created": "2026-12-06T12:00:00Z",
         "expires_at": "2026-12-06T12:15:00Z",
@@ -37,6 +38,7 @@ def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             "version": 1,
             "purpose": geminisign.MODEL_APPROVAL_NAMESPACE,
             "model": "model-a",
+            "brief_digest": "a" * 64,
             "reason_sha256": "b" * 64,
             "created": "2026-12-06T12:00:00Z",
             "expires_at": "2026-12-06T12:15:00Z",
@@ -48,13 +50,14 @@ def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     )
     store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
     ident = store.put(payload, "signature")
-    assert store.find_valid("model-b", now) is None
-    approval = store.find_valid("model-a", now)
+    assert store.find_valid("model-b", "a" * 64, now) is None
+    assert store.find_valid("model-a", "b" * 64, now) is None
+    approval = store.find_valid("model-a", "a" * 64, now)
     assert approval is not None
     assert approval.id == ident
     assert store.consume(ident)
     assert not store.consume(ident)
-    assert store.find_valid("model-a", now) is None
+    assert store.find_valid("model-a", "a" * 64, now) is None
 
 
 def test_store_refuses_untrusted_and_unsafe_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,6 +70,7 @@ def test_store_refuses_untrusted_and_unsafe_entries(tmp_path: Path, monkeypatch:
             "version": 1,
             "purpose": geminisign.MODEL_APPROVAL_NAMESPACE,
             "model": "model-a",
+            "brief_digest": "a" * 64,
             "reason_sha256": "b" * 64,
             "created": "2026-12-06T12:00:00Z",
             "expires_at": "2026-12-06T12:15:00Z",
@@ -78,10 +82,10 @@ def test_store_refuses_untrusted_and_unsafe_entries(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(
         geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "software", False, None, None)
     )
-    assert store.find_valid("model-a", now) is None
+    assert store.find_valid("model-a", "a" * 64, now) is None
     monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
     os.link(tmp_path / ident, tmp_path / "linked")
-    assert store.find_valid("model-a", now) is None
+    assert store.find_valid("model-a", "a" * 64, now) is None
 
 
 def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,6 +98,7 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch
             "version": 1,
             "purpose": geminisign.MODEL_APPROVAL_NAMESPACE,
             "model": "model-a",
+            "brief_digest": "a" * 64,
             "reason_sha256": "b" * 64,
             "created": "2026-12-06T12:00:00Z",
             "expires_at": "2026-12-06T12:15:00Z",
@@ -109,10 +114,10 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch
         raise RefusedError("revoked")
 
     monkeypatch.setattr(geminisign, "verify", revoked)
-    assert store.find_valid("model-a", now) is None
+    assert store.find_valid("model-a", "a" * 64, now) is None
     monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
-    assert store.find_valid("model-a", now + dt.timedelta(minutes=15)) is None
-    approval = store.find_valid("model-a", now)
+    assert store.find_valid("model-a", "a" * 64, now + dt.timedelta(minutes=15)) is None
+    approval = store.find_valid("model-a", "a" * 64, now)
     assert approval is not None
     assert approval.id == ident
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -142,16 +147,20 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
     now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
     out, err = io.StringIO(), io.StringIO()
-    assert (
-        cli.main(["approve", "model-a", "--reason", "brief"], env=env, out=out, err=err, stdin=io.StringIO(), now=now)
-        != 0
+    store = keyapproval.Store(
+        tmp_path / ".local/state/safo/model-approvals", tmp_path / "signers", tmp_path / "revoked"
     )
+    challenge = store.challenge("model-a", "issue: example\nhello\x00world", now)
+    assert "\\u0000" in challenge.excerpt
+    assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now) == 0
+    assert challenge.id in out.getvalue()
+    assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0
     assert not signed
-    assert (
-        cli.main(["approve", "model-a", "--reason", "brief"], env=env, out=out, err=err, stdin=Terminal(), now=now) == 0
-    )
+    assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=Terminal("y\nbrief\n"), now=now) == 0
     record = keyapproval.parse(signed[0][1].decode("ascii"))
     assert record.reason_sha256 == hashlib.sha256(b"brief").hexdigest()
+    assert record.brief_digest == challenge.brief_digest
     assert signed[0][2] == geminisign.MODEL_APPROVAL_NAMESPACE
     assert record.nonce in out.getvalue() and "stand-in signature" not in out.getvalue()
     assert (tmp_path / ".local/state/safo/model-approvals" / record.nonce).is_file()
+    assert not store.challenges(now + dt.timedelta(minutes=15))

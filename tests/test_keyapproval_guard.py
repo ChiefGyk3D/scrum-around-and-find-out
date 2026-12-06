@@ -12,7 +12,7 @@ from safo import hooks, keyapproval
 def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
-    monkeypatch.setattr(hooks, "_consume_key_approval", lambda model: True)
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: True)
     verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
     assert hooks.APPROVAL not in verdict.rules
     assert verdict.approval_method == "key"
@@ -20,7 +20,7 @@ def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_token_method_and_key_only(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
-    monkeypatch.setattr(hooks, "_consume_key_approval", lambda model: False)
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: False)
     prompt = {"model": "opus", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
     verdict = hooks.check_dispatch(doc, prompt, False)
     assert verdict.approval_method == "token"
@@ -54,3 +54,39 @@ def test_approval_methods_validation() -> None:
     for invalid in ([], ["key", "key"], ["other"], "key"):
         with pytest.raises(ConfigError):
             _hooks(Reader("test"), {"approval_methods": invalid})
+
+
+def test_denied_dispatch_does_not_consume_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    calls: list[object] = []
+
+    def consume(*args: object) -> bool:
+        calls.append(args)
+        return True
+
+    monkeypatch.setattr(hooks, "_consume_key_approval", consume)
+    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": ""}, True)
+    assert hooks.NO_LOCAL_STEP in verdict.rules
+    assert not calls
+    assert verdict.approval_method is None
+
+
+def test_denial_writes_escaped_challenge(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    path = Path(str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(path))
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    prompt = "local-llm: n/a code\nissue: example\x00"
+    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": prompt}, False)
+    ident = keyapproval.digest("opus", prompt)[:12]
+    assert hooks.APPROVAL in verdict.rules
+    assert ident in " ".join(verdict.reasons)
+    store = keyapproval.Store(path / "safo/model-approvals", path / "signers", path / "revoked")
+    import datetime as dt
+
+    challenge = store.challenges(dt.datetime.now(dt.UTC))[0]
+    assert "\\u0000" in challenge.excerpt
+    assert challenge.issue.startswith("issue:")

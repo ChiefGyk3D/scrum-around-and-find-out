@@ -1,11 +1,10 @@
 # Hardware-key model approval design
 
-Issue #913 · The strict record, store and signing command are implemented; guard wiring is pending.
+Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model. The owner starts `safo approve <model> --reason TEXT` at a real
-terminal and touches an enrolled hardware key. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list`, then starts `safo approve CHALLENGE_ID` at a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenges expire after 15 minutes. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File
@@ -16,7 +15,7 @@ request a touch, or alter the terminal; the owner must inspect what is being
 approved. This design does not protect against a compromised terminal or an
 owner tricked into touching the key.
 
-The command stores approvals under the SAFO state directory in `model-approvals`. The current record does not bind a session; guard integration is pending and must address this limitation before relying on session binding.
+The command stores approvals under the SAFO state directory in `model-approvals`. The signed record binds the digest of the exact brief and model.
 
 ## Signed record and verifier
 
@@ -27,7 +26,7 @@ equal the verified text byte for byte. Bound sizes and types before parsing.
 The record contains:
 
 - version and purpose `safo-model-approval-v1`;
-- normalized, exact model;
+- normalized, exact model and SHA-256 digest of the canonical pair of model and exact brief;
 - SHA-256 digest of the exact UTF-8 reason; the reason itself need not be stored;
 - creation and expiry times in UTC, with `created < expiry <= created + 15
   minutes`; and
@@ -56,14 +55,14 @@ permissions and link count, and reject hard links. Publish a complete record
 atomically after signing; reject partial, oversized or unreadable records. No
 signature or reason is written to the decision log.
 
-For a gated dispatch, compare the model,
+For a gated dispatch, compare the model and brief digest,
 validate the time window and signature, then atomically consume the nonce
 before allowing the dispatch. Concurrent guards must serialize the check and
 consume so exactly one succeeds; persist the consumed marker before allowing,
 and fail closed on any lock, write or durability failure. A crash after
 consumption may require a new approval. Keep consumed markers at least through
 the record's expiry; reject a reused nonce even if its signed file is copied
-back. Restoring an older state snapshot or an attacker with the same account
+back. A same-user attacker who deletes the consumed marker can replay an approval only for the same brief digest within 15 minutes, which the owner already approved; it cannot be spent on another brief. Restoring an older state snapshot or an attacker with the same account
 who can rewrite the whole store can erase that history: filesystem state alone
 cannot provide rollback-resistant replay protection. Addressing that requires an
 independent trusted monotonic store; do not claim this design prevents it.

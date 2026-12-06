@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
+import json
 import os
 import re
 import stat
@@ -17,7 +19,7 @@ from safo import bounded, gemini, geminisign
 from safo.broker.records import parse_stamp
 
 MAX_RECORD_BYTES = 4096
-_FIELDS = {"version", "purpose", "model", "reason_sha256", "created", "expires_at", "nonce"}
+_FIELDS = {"version", "purpose", "model", "brief_digest", "reason_sha256", "created", "expires_at", "nonce"}
 _HEX = re.compile(r"[0-9a-f]{64}")
 _NONCE = re.compile(r"[0-9a-f]{32,64}")
 
@@ -25,6 +27,7 @@ _NONCE = re.compile(r"[0-9a-f]{32,64}")
 @dataclass(frozen=True)
 class Record:
     model: str
+    brief_digest: str
     reason_sha256: str
     created: dt.datetime
     expires_at: dt.datetime
@@ -45,6 +48,7 @@ def parse(text: object) -> Record:
             raise ValueError
         for key, pattern in (
             ("model", gemini.MODEL_NAME),
+            ("brief_digest", _HEX),
             ("reason_sha256", _HEX),
             ("nonce", _NONCE),
         ):
@@ -53,9 +57,27 @@ def parse(text: object) -> Record:
         created, expires = parse_stamp(data["created"]), parse_stamp(data["expires_at"])
         if created is None or expires is None or not created < expires <= created + dt.timedelta(minutes=15):
             raise ValueError
-        return Record(data["model"], data["reason_sha256"], created, expires, data["nonce"])
+        return Record(data["model"], data["brief_digest"], data["reason_sha256"], created, expires, data["nonce"])
     except (ValueError, TypeError, RecursionError):
         raise ValueError("invalid approval record") from None
+
+
+def digest(model: str, prompt: str) -> str:
+    """Hash an unambiguous encoding of the model and exact prompt."""
+    return hashlib.sha256(geminisign.canonical({"model": model, "prompt": prompt}).encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Challenge:
+    model: str
+    brief_digest: str
+    excerpt: str
+    issue: str
+    created: str
+
+    @property
+    def id(self) -> str:
+        return self.brief_digest[:12]
 
 
 @dataclass(frozen=True)
@@ -72,8 +94,9 @@ class Store:
         self.trust = geminisign.Trust(signers, revoked)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._directory() as fd:
-            with suppress(FileExistsError):
-                os.mkdir("consumed", 0o700, dir_fd=fd)
+            for name in ("consumed", "pending"):
+                with suppress(FileExistsError):
+                    os.mkdir(name, 0o700, dir_fd=fd)
             with self._child(fd):
                 pass
 
@@ -95,8 +118,8 @@ class Store:
             os.close(fd)
 
     @contextmanager
-    def _child(self, fd: int) -> Iterator[int]:
-        child = os.open("consumed", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    def _child(self, fd: int, name: str = "consumed") -> Iterator[int]:
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
         try:
             self._check(child, True)
             yield child
@@ -122,6 +145,75 @@ class Store:
         finally:
             os.close(file)
 
+    def challenges(self, now: dt.datetime) -> list[Challenge]:
+        result: list[Challenge] = []
+        with self._directory() as fd, self._child(fd, "pending") as pending:
+            for name in os.listdir(pending):
+                if re.fullmatch(r"[0-9a-f]{12}", name) is None:
+                    continue
+                try:
+                    file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
+                    try:
+                        self._check(file)
+                        raw = os.read(file, MAX_RECORD_BYTES + 1)
+                    finally:
+                        os.close(file)
+                    obj = bounded.loads(raw.decode("ascii"), MAX_RECORD_BYTES)
+                    if type(obj) is not dict or set(obj) != {"model", "brief_digest", "excerpt", "issue", "created"}:
+                        continue
+                    if any(type(v) is not str for v in obj.values()):
+                        continue
+                    challenge = Challenge(**obj)
+                    created = parse_stamp(challenge.created)
+                    if created is None or not created <= now < created + dt.timedelta(minutes=15):
+                        os.unlink(name, dir_fd=pending)
+                        continue
+                    if (
+                        _HEX.fullmatch(challenge.brief_digest)
+                        and challenge.id == name
+                        and gemini.MODEL_NAME.fullmatch(challenge.model)
+                        and len(challenge.excerpt) <= 1200
+                        and len(challenge.issue) <= 1200
+                    ):
+                        result.append(challenge)
+                except (OSError, ValueError, UnicodeError, TypeError):
+                    continue
+            os.fsync(pending)
+        return result
+
+    def challenge(self, model: str, prompt: str, now: dt.datetime) -> Challenge:
+        brief_digest = digest(model, prompt)
+        excerpt = json.dumps(prompt[:200], ensure_ascii=True)[1:-1]
+        issue = next((line for line in prompt.splitlines() if line.lower().startswith("issue:")), "")[:200]
+        issue = json.dumps(issue, ensure_ascii=True)[1:-1]
+        challenge = Challenge(
+            model, brief_digest, excerpt, issue, now.isoformat(timespec="seconds").replace("+00:00", "Z")
+        )
+        self.challenges(now)
+        data = geminisign.canonical(vars(challenge)).encode("ascii")
+        with self._directory() as fd, self._child(fd, "pending") as pending:
+            # Replace only an ordinary owner-only record; never follow a link.
+            try:
+                existing = os.open(challenge.id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    self._check(existing)
+                finally:
+                    os.close(existing)
+                os.unlink(challenge.id, dir_fd=pending)
+            file = os.open(challenge.id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pending)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(file, view) :]
+                os.fsync(file)
+            finally:
+                os.close(file)
+            os.fsync(pending)
+        return challenge
+
     def put(self, payload: str, signature: str) -> str:
         record = parse(payload)
         if type(signature) is not str or not signature.isascii() or len(signature) > geminisign.SIGNATURE_BYTES:
@@ -145,7 +237,7 @@ class Store:
             os.fsync(fd)
         return record.nonce
 
-    def find_valid(self, model: str, now: dt.datetime) -> Approval | None:
+    def find_valid(self, model: str, brief_digest: str, now: dt.datetime) -> Approval | None:
         found: list[Approval] = []
         with self._directory() as fd, self._child(fd) as consumed:
             for name in os.listdir(fd):
@@ -160,7 +252,12 @@ class Store:
                         continue
                     payload, signature = self._read(fd, name)
                     record = parse(payload)
-                    if record.nonce != name or record.model != model or not record.created <= now < record.expires_at:
+                    if (
+                        record.nonce != name
+                        or record.model != model
+                        or record.brief_digest != brief_digest
+                        or not record.created <= now < record.expires_at
+                    ):
                         continue
                     verified = geminisign.verify(
                         self.trust,
