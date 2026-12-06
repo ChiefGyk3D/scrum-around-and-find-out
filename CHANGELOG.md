@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): bound the optional Bash outage reminder so a stalled lookup leaves time for the decision.
+
 - Fix (#911): include the local outage notice when a Bash vendor command is denied.
 
 - Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.

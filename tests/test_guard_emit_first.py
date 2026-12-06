@@ -2946,3 +2946,25 @@ def test_a_blocked_write_that_completes_around_the_deadline_gives_at_most_one_li
         assert len(complete) == 1 and tail.endswith(b"\n"), "exit 0 means the line was delivered whole"
     if offset == 0.0:
         assert status == 0 and len(complete) == 1, "drained from the start: delivered"
+
+
+def test_bash_reminder_wedged_loader_uses_only_its_small_slice(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+
+    def wedged(*_args: Any) -> Any:
+        release.wait(10)
+        return None
+
+    monkeypatch.setattr(mod, "load_agents_for", wedged)
+    run = mod.Run()
+    started = time.monotonic()
+    try:
+        note = mod.quiet_outage_reminder(
+            context(_private_home, "", io.StringIO()), namespace(agents), {}, started + 2, run
+        )
+        assert note == ""
+        assert time.monotonic() - started < 0.8
+    finally:
+        release.set()
