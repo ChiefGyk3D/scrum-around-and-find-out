@@ -942,3 +942,41 @@ def test_log_syncs_before_return(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert len(calls) >= 2
     finally:
         os.close(dfd)
+
+
+@pytest.mark.parametrize("status", ["alerted", "claimed", "notify-failed"])
+def test_reboot_preserves_notification_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    import hashlib
+
+    transcript = tmp_path / "transcript"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    record: dict[str, Any] = {"version": 1, "status": status, "ready": hashlib.sha256(json.dumps(["a/b#1"]).encode()).hexdigest(), "transcript": 1000000000, "observed_monotonic": 86400}
+    if status == "alerted":
+        record["alert_time"] = 1900
+    else:
+        record.update(attempts=1, last_attempt=1900)
+        if status == "claimed":
+            record["attempt_id"] = "a" * 32
+    path = state / "idlealarm.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    monkeypatch.setattr(idlealarm.time, "monotonic", lambda: 1.0)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("re-delivered"))
+    env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    assert idlealarm.check(env, 2000) == ("notify-failed" if status == "notify-failed" else "already alerted")
+
+
+def test_oversize_state_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "idlealarm.json"
+    path.write_bytes(b"x" * 4097)
+    path.chmod(0o600)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, 2000) == "no ready cards"
+    assert json.loads(path.read_text())["status"] == "quiet"
+    assert len(list(tmp_path.glob("idlealarm.json.bad.*"))) == 1

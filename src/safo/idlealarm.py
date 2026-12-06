@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import signal
 import stat
@@ -101,13 +103,13 @@ def safe_file(dfd: int, name: str, flags: int, mode: int = 0o600, *, capped: boo
 
 def read_state(dfd: int) -> dict[str, Any]:
     try:
-        fd = safe_file(dfd, "idlealarm.json", os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        fd = safe_file(dfd, "idlealarm.json", os.O_RDONLY | getattr(os, "O_NOATIME", 0), capped=False)
     except FileNotFoundError:
         return {}
     try:
         data = os.read(fd, CAP + 1)
         if len(data) > CAP:
-            raise ValueError("state too large")
+            raise InvalidSchema("state too large")
         try:
             value = loads(data)
         except (ValueError, RecursionError) as exc:
@@ -174,44 +176,14 @@ def read_state(dfd: int) -> dict[str, Any]:
         os.close(fd)
 
 
-class QuarantineExhausted(UnsafeState):
-    """All bounded quarantine slots are obstructed."""
-
-
 def quarantine(dfd: int) -> None:
-    """Move invalid state aside without following an obstructing entry."""
-    name = "idlealarm.json.bad"
-    try:
-        info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        info = None
-    if info is not None and not (stat.S_ISREG(info.st_mode) and owned(info) and info.st_nlink == 1):
-        try:
-            if stat.S_ISDIR(info.st_mode):
-                os.rmdir(name, dir_fd=dfd)
-            else:
-                os.unlink(name, dir_fd=dfd)
-        except OSError:
-            # Exclusive links prevent overwriting an existing fallback entry.
-            candidates = []
-            for index in range(1, 101):
-                candidate = f"{name}.{index}"
-                try:
-                    os.link("idlealarm.json", candidate, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-                except FileExistsError:
-                    entry = os.stat(candidate, dir_fd=dfd, follow_symlinks=False)
-                    if stat.S_ISREG(entry.st_mode) and owned(entry) and entry.st_nlink == 1:
-                        candidates.append((entry.st_mtime_ns, candidate))
-                else:
-                    os.unlink("idlealarm.json", dir_fd=dfd)
-                    return
-            if not candidates:
-                raise QuarantineExhausted("quarantine slots obstructed") from None
-            oldest = min(candidates)[1]
-            os.unlink(oldest, dir_fd=dfd)
-            os.link("idlealarm.json", oldest, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-            os.unlink("idlealarm.json", dir_fd=dfd)
-            return
+    """Keep three timestamped quarantine files, moving state in one atomic step."""
+    pattern = re.compile(r"idlealarm\.json\.bad\.\d{14}\.\d+")
+    entries = sorted(name for name in os.listdir(dfd) if pattern.fullmatch(name))
+    for name in entries[: max(0, len(entries) - 2)]:
+        os.unlink(name, dir_fd=dfd)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    name = f"idlealarm.json.bad.{stamp}.{os.getpid()}"
     os.replace("idlealarm.json", name, src_dir_fd=dfd, dst_dir_fd=dfd)
 
 
@@ -398,7 +370,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 # Check existing files before creating or writing anything.
                 for name in ("idlealarm.json", "idlealarm.lock", "idlealarm.log", "idlealarm.log.1"):
                     try:
-                        existing = safe_file(dfd, name, os.O_RDONLY, capped=name == "idlealarm.json")
+                        existing = safe_file(dfd, name, os.O_RDONLY, capped=False)
                     except FileNotFoundError:
                         continue
                     os.close(existing)
@@ -408,14 +380,11 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 state = read_state(dfd)
                 if any(state.get(name, 0) > now + 300 for name in ("last_diagnostic", "alert_time", "last_attempt")):
                     raise InvalidSchema("future timestamp")
-                if (
-                    state.get("transcript", 0) > (now + 300) * 1e9
-                    or state.get("observed_monotonic", 0) > time.monotonic() + 300
-                ):
+                if state.get("transcript", 0) > (now + 300) * 1e9:
                     raise InvalidSchema("future timestamp")
             except InvalidSchema:
                 if not dry:
-                    invalid = safe_file(dfd, "idlealarm.json", os.O_RDONLY)
+                    invalid = safe_file(dfd, "idlealarm.json", os.O_RDONLY, capped=False)
                     try:
                         os.fsync(invalid)
                     finally:
@@ -493,8 +462,6 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                     },
                 )
         return "alarm"
-    except QuarantineExhausted:
-        return "error"
     except Exception as error:
         if not dry:
             with contextlib.suppress(Exception):
