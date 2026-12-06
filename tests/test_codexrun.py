@@ -1434,3 +1434,57 @@ def test_a_bad_network_hosts_value_is_a_clean_exit_2_refusal_not_a_traceback(
     assert go(world, "implementer") == 2
     assert world.calls() == []
     assert "nothing was run" in capsys.readouterr().err
+
+
+def test_cpu_slice_launch_and_refusals(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    launches: list[list[str]] = []
+
+    def launch(argv: Any, env: Any, cwd: str, stdin_path: str, meta: str, timeout: int) -> tuple[int, bool]:
+        launches.append(list(argv))
+        Path(argv[argv.index("-o") + 1]).write_text("finished work")
+        return 0, False
+
+    # The sandbox maps / and /home to nobody; trust validation is covered separately.
+    monkeypatch.setattr(codexrun, "_trusted_chain", lambda path, what: None)
+    monkeypatch.setattr(codexrun, "run_codex", launch)
+    monkeypatch.setattr(shutil, "which", lambda name, path: "/usr/bin/systemd-run")
+    assert go(world, "copy") == 0
+    original = launches[-1]
+    world.configure(runner={"cpu_slice": "example.slice"})
+    assert go(world, "copy") == 0
+    scoped = launches[-1]
+    assert scoped[:7] == [
+        "/usr/bin/systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice=example.slice",
+        "--",
+    ]
+    # Result paths are deliberately unique; every other original argument is unchanged.
+    before, after = original[:], scoped[7:]
+    before[before.index("-o") + 1] = after[after.index("-o") + 1]
+    before[before.index("-C") + 1] = after[after.index("-C") + 1]
+    assert before == after
+    assert all(row["cpu_slice"] == "example.slice" for row in world.ledger_all()[-2:])
+    assert all(isinstance(arg, str) for arg in scoped)
+    for name in (
+        "bad name.slice",
+        "bad;.slice",
+        "bad\n.slice",
+        "../bad.slice",
+        "bad\\name.slice",
+        "é.slice",
+        "a" * 250 + ".slice",
+        "missing",
+    ):
+        world.configure(runner={"cpu_slice": name})
+        count = len(launches)
+        assert go(world, "copy") == 2
+        assert len(launches) == count
+    world.configure(runner={"cpu_slice": "example.slice"})
+    monkeypatch.setattr(shutil, "which", lambda name, path: None)
+    count = len(launches)
+    assert go(world, "copy") == 2
+    assert len(launches) == count
