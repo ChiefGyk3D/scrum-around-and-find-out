@@ -1,16 +1,11 @@
 # Hardware-key model approval design
 
-Issue #913 · Stage 1 design only; none of this is implemented yet.
+Issue #913 · The strict record and store are implemented; command and guard wiring are pending.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model in one session, for one
-exact brief. The owner starts `safo approve <model> --reason TEXT` at a real
-terminal and touches an enrolled hardware key. The command must obtain the
-session identifier and exact dispatch brief from the active session context;
-if either is unavailable or ambiguous, it refuses and asks for a fresh,
-unambiguous context. It displays the model, session, brief digest, reason and
-expiry for the owner before signing. It never prints or logs a signature or
+An approval authorizes one dispatch of one gated model. The owner starts `safo approve <model> --reason TEXT` at a real
+terminal and touches an enrolled hardware key. It displays the model, reason and expiry for the owner before signing. It never prints or logs a signature or
 secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
@@ -31,9 +26,8 @@ equal the verified text byte for byte. Bound sizes and types before parsing.
 The record contains:
 
 - version and purpose `safo-model-approval-v1`;
-- normalized, exact model and session identifier;
-- SHA-256 digest of the exact UTF-8 dispatch brief, and SHA-256 digest of the
-  exact UTF-8 reason; the reason itself need not be stored;
+- normalized, exact model;
+- SHA-256 digest of the exact UTF-8 reason; the reason itself need not be stored;
 - creation and expiry times in UTC, with `created < expiry <= created + 15
   minutes`; and
 - a cryptographically random nonce generated independently for each approval.
@@ -43,8 +37,7 @@ constant namespace `safo-model-approval-v1`. The guard verifies those exact
 canonical bytes with the existing verifier, the allowed-signers file and the
 required revocation list. Only enrolled `sk-ed25519` or `sk-ecdsa` keys with a
 verified user-presence flag are accepted; apply the enrolled PIN requirement
-and never enable the software-key opt-in. The verified principal must match any
-principal included in the signed record. Use a bounded verifier timeout and
+and never enable the software-key opt-in. The record contains no principal. Use a bounded verifier timeout and
 refuse all verifier errors.
 
 Enrollment uses a separate allowed-signers file for each purpose. Model approval
@@ -62,7 +55,7 @@ permissions and link count, and reject hard links. Publish a complete record
 atomically after signing; reject partial, oversized or unreadable records. No
 signature or reason is written to the decision log.
 
-For a gated dispatch, compare model, session and the digest of the actual brief,
+For a gated dispatch, compare the model,
 validate the time window and signature, then atomically consume the nonce
 before allowing the dispatch. Concurrent guards must serialize the check and
 consume so exactly one succeeds; persist the consumed marker before allowing,
@@ -104,7 +97,7 @@ gated dispatch when no enabled alternative succeeds.
 | Unreadable state | Approval state is unavailable; no key approval was accepted. |
 | Verifier timeout | Approval verification timed out; no key approval was accepted. |
 
-Wrong session or brief, malformed records, future creation times and other
+Malformed records, future creation times and other
 verification errors also deny with a plain reason. Ungated work never consults
 this path. Reject future creation times beyond a small explicit skew allowance;
 never extend expiry for skew. Clock rollback can otherwise make expired records
@@ -116,7 +109,7 @@ rollback across restored state needs an independent trusted clock or store.
 A forged token can pass while the weaker token method is enabled; remove that
 method to require a hardware signature. A model can write an approval file but
 cannot create a valid hardware signature without a touch. A stolen signed file
-is bound to the model, session, brief digest and nonce, expires quickly and is
+is bound to the model, expiry, reason digest and nonce, expires quickly and is
 single use subject to the state rollback limitation above. Clock skew can cause
 legitimate refusals; it must not lengthen the signed lifetime.
 
