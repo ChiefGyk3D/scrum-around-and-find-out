@@ -1,5 +1,7 @@
 # Changelog
 
+- Fix (#900): quarantine idle alarm state with an invalid status and recover with empty state.
+
 
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased

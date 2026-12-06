@@ -281,6 +281,10 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state = read_state(dfd)
+            if "status" in state and state["status"] not in ("alerted", "notify-failed"):
+                if not dry:
+                    os.replace("idlealarm.json", "idlealarm.json.bad", src_dir_fd=dfd, dst_dir_fd=dfd)
+                state = {}
             if invalid_threshold and not dry:
                 log(dfd, "invalid threshold; using 20 minutes")
         if not result.items:

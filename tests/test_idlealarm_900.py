@@ -524,10 +524,16 @@ def test_corrupt_state_recovers_without_repeat(tmp_path: Path, monkeypatch: Any)
         return True
 
     monkeypatch.setattr(idlealarm, "notify", record_notification)
-    idlealarm.check(env, 2000)
+    assert idlealarm.check(env, 1000) == "transcript fresh"
     assert (state / "idlealarm.json.bad").read_text() == '{"status": 7}'
-    idlealarm.check(env, 2001)
-    assert len(sent) <= 1
+    assert idlealarm.check(env, 2000) == "alarm"
+    assert idlealarm.check(env, 2001) == "already alerted"
+    assert len(sent) == 1
+    path.write_text('{"status": 8}')
+    assert idlealarm.check(env, 2002) == "alarm"
+    assert (state / "idlealarm.json.bad").read_text() == '{"status": 8}'
+    assert idlealarm.check(env, 2003) == "already alerted"
+    assert len(sent) == 2
 
 
 def test_missing_configuration_error_is_rate_limited(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
