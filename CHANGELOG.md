@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Audit (#911): report days with at least 10 lead text-write decisions and no lead local-model calls; missing or unsafe logs are no data.
+
 - Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process

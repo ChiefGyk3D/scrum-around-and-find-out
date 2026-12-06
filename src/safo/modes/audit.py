@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from safo.context import Context
@@ -15,6 +17,7 @@ from safo.items import ItemState, collect_work, list_board_items
 from safo.live import LiveBoard, LiveField, load_live
 from safo.mergeability import read_mergeability
 from safo.modes import Mode, register
+from safo.modes.local_report import day_of, home_read, json_rows
 from safo.plan import build_plan
 from safo.schema import Board, Field
 from safo.threatmodel import unthreatened_issues
@@ -131,6 +134,55 @@ def check_tracking(ctx: Context, board: Board, live: LiveBoard, items: list[Item
     out.notes += notes
 
 
+def local_usage(env: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """Count lead activity by UTC day; unsafe or truncated inputs cannot establish absence."""
+    calls = home_read(env, ".local", "state", "llm-local", "calls.jsonl")
+    if not calls.found and not calls.refused:
+        calls = home_read(env, ".local", "share", "llm-local", "calls.jsonl")
+    writes = home_read(env, ".local", "state", "lead-text-guard", "log.jsonl")
+    if not calls.found or not writes.found or calls.truncated or writes.truncated:
+        return [], ["local-first-usage: no data"]
+
+    def utc_day(row: Mapping[str, object]) -> dt.date | None:
+        if day_of(row) is None:
+            return None
+        try:
+            stamp = dt.datetime.fromisoformat(str(row["ts"]))
+            return stamp.astimezone(dt.UTC).date()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    call_counts: Counter[dt.date] = Counter()
+    write_counts: Counter[dt.date] = Counter()
+    for row in json_rows(calls):
+        day = utc_day(row)
+        if day is not None and row.get("kind", "call") == "call" and row.get("caller") == "lead":
+            call_counts[day] += 1
+    for row in json_rows(writes):
+        day = utc_day(row)
+        if (
+            day is not None
+            and row.get("sidechain") is False
+            and row.get("decision") in ("allow", "warn")
+            and row.get("kind")
+            in (
+                "gh issue create",
+                "gh issue comment",
+                "gh issue edit",
+                "gh pr create",
+                "gh pr comment",
+                "gh pr edit",
+                "gh api",
+            )
+        ):
+            write_counts[day] += 1
+    return [
+        f"local-first-usage: {count} writes, 0 calls"
+        for day, count in sorted(write_counts.items())
+        if count >= 10 and call_counts[day] == 0
+    ], []
+
+
 def run(ctx: Context, args: argparse.Namespace) -> int:
     board = ctx.board
     findings = Findings()
@@ -155,6 +207,9 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     plan = build_plan(board, items, work, unreachable, ctx.today)
     findings.drift += plan.lines() + plan.anomalies
     check_tracking(ctx, board, live, items, findings)
+    usage_drift, usage_notes = local_usage(ctx.env)
+    findings.drift += usage_drift
+    findings.notes += usage_notes
     ctx.say(
         f"audit {board.project.owner}/{board.project.number}: "
         f"{len(live.fields)} fields, {len(live.views)} views, {live.items_total} items"
