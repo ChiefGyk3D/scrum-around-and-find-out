@@ -1519,6 +1519,41 @@ def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
         return False
 
 
+def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
+    """Prove the limited cat-to-file shape and return its text without the literal body."""
+    lines = command.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        match = re.fullmatch(r"[ \t]*cat[ \t]+>[^\n]*?<<[ \t]*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\n", line)
+        if not match:
+            continue
+        end = next((j for j in range(index + 1, len(lines)) if lines[j].rstrip("\n") == match.group(2)), None)
+        if end is None:
+            return None
+        outer = "".join(lines[: index + 1] + lines[end:])
+        if (
+            "<<" in "".join(lines[:index] + lines[end + 1 :])
+            or re.search(r"\$\(|`|[<>]\(", outer)
+            or "gemini" in command.lower()
+        ):
+            return None
+        if _NETWORK_TOOL.search(_strip(outer).lower()) or _SECRET_TOOL.search(_strip(outer).lower()):
+            return None
+        try:
+            units = shellunits.parse(outer, shellunits._Counter(), tick)
+            owners = [u for u in units if u.heredocs]
+            if len(owners) != 1 or len(owners[0].heredocs) != 1:
+                return None
+            owner = owners[0]
+            if not owner.heredocs[0].quoted or not owner.words or owner.words[0].value != "cat":
+                return None
+            if sum(u.pipe == owner.pipe for u in units) != 1:
+                return None
+        except Exception:
+            return None
+        return outer
+    return None
+
+
 def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
     """The old classification. `soft=False` leaves out the three classes the proof may relax (a project or config name,
     an expansion beside the secret tool, a word built from escapes), so what it finds is never relaxed."""
@@ -1542,8 +1577,12 @@ def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
         if soft and secret_tool and any(_SHELL_CONFIG.search(v) for v in (low, pre_low)):
             found = found or SHELL_STORE
     tick()
-    built = bool(CONCEAL.search(command.lower()) or CONCEAL.search(_join(command).lower()))
-    if soft and found is None and built and (network or secret_tool):
+    built_command = _quoted_heredoc_outer(command, tick) if soft else None
+    built_text = built_command if built_command is not None else command
+    built_network = network if built_command is None else bool(_NETWORK_TOOL.search(_strip(built_command).lower()))
+    built_secret = secret_tool if built_command is None else bool(_SECRET_TOOL.search(_strip(built_command).lower()))
+    built = bool(CONCEAL.search(built_text.lower()) or CONCEAL.search(_join(built_text).lower()))
+    if soft and found is None and built and (built_network or built_secret):
         found = SHELL_BUILT
     if soft and found is None and secret_tool and (_DOLLAR.search(command) or "`" in command):
         found = SHELL_TOOL

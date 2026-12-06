@@ -310,3 +310,7 @@ quoted words containing a brace are treated conservatively as expansions.
 A brace list anywhere on a line with a Gemini-risk option is blocked, including inside a quoted shell command or after a wrapper. A brace list alone is not a Gemini-risk signal. Shell backslash-newline continuations are folded before analysis; an even run of backslashes does not continue the line. Unreadable and oversized lines are handled conservatively.
 
 `LINE_CAP` bounds how much of a line is analyzed in depth; the initial scans still take linear time in the event size. Callers must bound event size externally.
+
+For the shell-command check, a quoted here-document written by `cat` to a file can contain literal escape patterns
+and tool names without pairing them as an escape-built command. This narrow exception requires no network or secret
+tool, Gemini word, or command substitution outside the body; other Gemini and protected-material checks still read it.
