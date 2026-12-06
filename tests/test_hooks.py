@@ -2231,15 +2231,18 @@ def test_approval_does_not_depend_on_the_order_of_agents_sharing_a_model(model: 
     doc = AgentsFile(agents, (), (), (), hooks=Hooks())
     if model in ("safe", "gated"):
         # an id names exactly one agent: only that agent's own flag counts
-        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
         assert (verdict.rules == ("approval",)) == (model == "gated")
         return
-    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
     assert verdict.rules == ("approval",) and decide(verdict, "block") == "deny"
     # the logged model stays the enum: an alias is logged as itself, a full id never is (it logs as unknown)
     assert verdict.model == ("unknown" if model.startswith("claude-") else "sonnet")
     token = doc.hooks.approval_token
-    assert check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}"}, False).rules == ()
+    assert (
+        check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}\nlocal-llm: n/a - code work"}, False).rules
+        == ()
+    )
 
 
 GUARDED_GUARD = "command -v safo-guard >/dev/null 2>&1 && exec safo-guard || exit 0"
@@ -2383,7 +2386,7 @@ def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, ag
     payload = json.dumps(event)
     set_probe(_private_home, reachable=False, age=60)
     expected = (
-        'Local LLM: NOT SEEN (state 60 seconds old). Tell the owner before troubleshooting or a workaround; '
+        "Local LLM: NOT SEEN (state 60 seconds old). Tell the owner before troubleshooting or a workaround; "
         'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
     )
     for _ in range(3):
