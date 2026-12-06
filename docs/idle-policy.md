@@ -59,4 +59,9 @@ inside the Stop hook's `hooks` array is:
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
 
-A card that cannot be read no longer disables the check; it is counted in a degraded note. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
+An unreadable card or a truncated card read makes the readiness result incomplete, so the hook only emits a degraded notice. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
+
+## Known limits
+
+Worker detection matches flattened command lines, which can misidentify arguments.
+A body line such as `Blocked by:` excludes a card from ready work.

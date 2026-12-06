@@ -87,10 +87,10 @@ def test_decision_and_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode:
     out = io.StringIO()
     assert idlecheck.main_with(io.StringIO("{}"), out, env, runner=cast(idlecheck.Runner, lambda *a, **k: None)) == 0
     result = json.loads(out.getvalue())
-    assert ("decision" in result) == (mode == "block")
+    assert "decision" not in result
     assert "ready: 1 cards could not be read" in str(result)
     row = json.loads((tmp_path / "log").read_text())
-    assert row["degraded"] == ["ready"] and row["decision"] == mode
+    assert row["degraded"] == ["ready"] and row["decision"] == "degraded"
     assert HOSTILE not in out.getvalue() + (tmp_path / "log").read_text()
 
 
@@ -199,3 +199,28 @@ def test_queue_deadline_in_stdout_and_log(monkeypatch: pytest.MonkeyPatch, tmp_p
     note = "workers: the worker count could not be read in time"
     assert note in out.getvalue()
     assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+
+
+def test_policy_deadline_reserves_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import fcntl
+
+    lock = (tmp_path / "idle-policy.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(time, "monotonic", lambda: 7.9)
+        result = ready.Result((ready.Item("o/r#1", 1, "", ""),), 0, "hash")
+        answer, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 10000, True, 8.0)
+        assert not blocked
+        assert "DEGRADED: policy deadline reached" in answer["systemMessage"]
+    finally:
+        lock.close()
+
+
+def test_policy_lock_wait_is_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(time, "monotonic", lambda: 7.2)
+    monkeypatch.setattr(idlecheck, "locked", lambda directory, wait: waits.append(wait))
+    result = ready.Result((ready.Item("o/r#1", 1, "", ""),), 0, "hash")
+    answer, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 10000, True, 8.0)
+    assert waits == pytest.approx([0.3])
+    assert not blocked and "DEGRADED" in answer["systemMessage"]
