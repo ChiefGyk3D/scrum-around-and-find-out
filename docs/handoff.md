@@ -154,3 +154,19 @@ COLLABORATOR (a `ROLE:` line then a `HEAD:` line, any role) and checks its shape
 find, unverified, blocked, 403, could not read, not read or no statement found must list at least two distinct `query:` or
 `search:` lines, or name a `fallback:`, `archive:` or `second source:`. It prints `OK`, `WARN` or `OFF` and exits 0 for all
 three, and 2 when no report can be read. It checks the report's shape, never whether the claim or the queries are true.
+
+## Session handoff schema (stage 1)
+
+The handoff module provides an in-memory version 1 JSON contract; it does not write files, invoke commands, fetch boards,
+or authorize actions. All fields are required and unknown fields are rejected: `schema_version` (integer 1),
+`source_commit` (full lowercase 40- or 64-hex object ID), `created_utc` (UTC timestamp in `YYYY-MM-DDTHH:MM:SSZ`),
+`board_snapshot_hash` (lowercase SHA-256 hex), `tasks` (objects with `action` and `target`), `open_decisions`, and
+`blockers` (arrays of strings). Actions are `read`, `verify`, `implement`, `review`, or `wait`. Text is inert data;
+no action is approved by the presence of an enum.
+
+Input is UTF-8 JSON at most 32,768 bytes, at most eight nested objects/arrays, at most 20 entries per array, and at
+most 256 UTF-8 bytes per text field. Duplicate keys, control characters, malformed JSON, and unsupported versions are
+rejected. Serialization sorts object keys, uses no extra whitespace, and emits UTF-8. The board hash is SHA-256 over
+that canonical encoding of an ordered list of card objects with exactly `repo`, `number`, `status`, `kind`, `epic`,
+and `effort`; `number` is a positive integer and other fields are strings. List order is significant. A hash neither
+authenticates the snapshot nor establishes freshness. SHIT issue #112 tracks a configurable portable counterpart.
