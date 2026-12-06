@@ -36,6 +36,7 @@
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
+- [Sprint plan](sprint-plan.md)
 
 ## Hooks and guard
 
