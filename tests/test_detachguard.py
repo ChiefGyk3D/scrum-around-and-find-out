@@ -25,6 +25,10 @@ from safo import detachguard, guardlog
         ("pytest & echo ok", True),
         ("echo $(pytest &)", True),
         ("coproc pytest", True),
+        ('echo "$(nohup chain.sh a &)"', True),
+        ('echo "`setsid pytest &`"', True),
+        ('echo "$(echo "$(nohup chain.sh a &)")"', True),
+        ('echo "pytest &"', False),
     ],
 )
 def test_shapes(command, denied):
@@ -71,3 +75,36 @@ def test_entrypoint():
 
     data = tomllib.loads(Path("pyproject.toml").read_text())
     assert data["project"]["scripts"]["safo-detachguard"] == "safo.detachguard:run"
+
+
+def test_depth_cap_fails_open(monkeypatch, tmp_path, capsys):
+    command = "echo " + "$(echo " * (detachguard.MAX_DEPTH + 1) + "pytest &" + ")" * (detachguard.MAX_DEPTH + 1)
+    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+
+
+def test_custom_config(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("SAFO_DETACH_LONG_JOBS", '["custom-job"]')
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "custom-job &"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+
+
+@pytest.mark.parametrize("value", ["[1]", '["' + "x" * 129 + '"]', json.dumps(["x"] * 129), "broken"])
+def test_bad_config_defaults(monkeypatch, tmp_path, capsys, value):
+    monkeypatch.setenv("SAFO_DETACH_LONG_JOBS", value)
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
+
+
+def test_config_file(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".config/safo"
+    folder.mkdir(parents=True)
+    (folder / "idle-check.json").write_text(json.dumps({"idle": {"long_jobs": ["x"]}}))
+    result = json.loads(invoke(monkeypatch, tmp_path, capsys, 'echo "`setsid x &`"'))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"

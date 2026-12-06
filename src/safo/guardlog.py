@@ -141,6 +141,7 @@ RULE_IDS = (
 )
 DIAGNOSTICS = (
     "detached-parse",
+    "detached-config",
     "mode",
     "config",
     "input",  # before #615 the one code for three failures; still valid in old rows, no longer written

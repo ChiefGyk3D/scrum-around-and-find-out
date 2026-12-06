@@ -10,9 +10,12 @@ import json
 import os
 import sys
 
-from safo import bounded, guardlog, hooks, output
+from safo import bounded, guardlog, hooks, idlecheck, output
 
 MAX_COMMAND = 65536
+MAX_DEPTH = 16
+MAX_WORDS = 128
+MAX_WORD_LENGTH = 128
 MESSAGE = (
     "A detached job never wakes the lead. Relaunch it as a Bash call with "
     "run_in_background true whose command is itself the job."
@@ -35,14 +38,64 @@ LONG_JOBS = frozenset(
 )
 
 
-def check(command: str, long_jobs: frozenset[str] = LONG_JOBS) -> bool:
+def substitution(command: str, start: int, level: int) -> tuple[str, int]:
+    """Extract a shell substitution, respecting nested quotes and substitutions."""
+    if level > MAX_DEPTH:
+        raise ValueError("depth")
+    backtick = command[start] == "`"
+    i = start + (1 if backtick else 2)
+    begin = i
+    quote = ""
+    parens = 0
+    while i < len(command):
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote != "'" and (command.startswith("$(", i) or c == "`"):
+            if backtick and c == "`" and not quote:
+                return command[begin:i], i + 1
+            _, i = substitution(command, i, level + 1)
+            continue
+        if c in "'\"":
+            if not quote:
+                quote = c
+            elif quote == c:
+                quote = ""
+        elif not quote and not backtick:
+            if c == "(":
+                parens += 1
+            elif c == ")":
+                if not parens:
+                    return command[begin:i], i + 1
+                parens -= 1
+        i += 1
+    raise ValueError("substitution")
+
+
+def long_job_config() -> frozenset[str]:
+    cfg = idlecheck.load_config(os.environ)
+    value = cfg.get("long_jobs", list(LONG_JOBS))
+    if "SAFO_DETACH_LONG_JOBS" in os.environ:
+        value = bounded.loads(os.environ["SAFO_DETACH_LONG_JOBS"])
+    if (
+        not isinstance(value, list)
+        or len(value) > MAX_WORDS
+        or any(not isinstance(item, str) or not item or len(item) > MAX_WORD_LENGTH for item in value)
+    ):
+        raise ValueError("long jobs config")
+    return frozenset(value)
+
+
+def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) -> bool:
     """Tokenize common shell syntax; raise ValueError for unsupported or incomplete input."""
-    if len(command) > MAX_COMMAND:
+    if _level > MAX_DEPTH or len(command) > MAX_COMMAND:
         raise ValueError("oversize")
     words: list[str] = []
     word: list[str] = []
     pending: list[tuple[str, bool]] = []
     detached = False
+    detached_substitution = False
     quote = ""
     depth = 0
     i = 0
@@ -54,6 +107,12 @@ def check(command: str, long_jobs: frozenset[str] = LONG_JOBS) -> bool:
 
     while i < len(command):
         c = command[i]
+        if quote != "'" and (command.startswith("$(", i) or c == "`"):
+            body, end = substitution(command, i, _level + 1)
+            if check(body, long_jobs, _level + 1):
+                detached_substitution = True
+            i = end
+            continue
         if quote:
             if c == quote:
                 quote = ""
@@ -150,10 +209,12 @@ def check(command: str, long_jobs: frozenset[str] = LONG_JOBS) -> bool:
         raise ValueError("incomplete")
     names = [w.rsplit("/", 1)[-1] for w in words]
     long = any(w in long_jobs for w in names) or any(f"{a} {b}" in long_jobs for a, b in itertools.pairwise(names))
-    return long and (detached or any(w in {"nohup", "setsid", "disown", "coproc"} for w in names))
+    return detached_substitution or (
+        long and (detached or any(w in {"nohup", "setsid", "disown", "coproc"} for w in names))
+    )
 
 
-def record(denied: bool) -> None:
+def record(denied: bool, diagnostic: str = "detached-parse") -> None:
     folder = guardlog.state_dir(os.environ)
     if folder is None:
         return
@@ -164,7 +225,7 @@ def record(denied: bool) -> None:
         None,
         False,
         "healthy" if denied else "degraded",
-        "" if denied else "detached-parse",
+        "" if denied else diagnostic,
     )
     if denied:
         row["rules"] = ["detached-launch"]
@@ -182,7 +243,13 @@ def main() -> int:
         command = data.get("command")
         if not isinstance(command, str):
             raise ValueError("command")
-        if check(command):
+        try:
+            long_jobs = long_job_config()
+        except Exception:
+            with contextlib.suppress(Exception):
+                record(False, "detached-config")
+            long_jobs = LONG_JOBS
+        if check(command, long_jobs):
             record(True)
             output.write(
                 sys.stdout,
