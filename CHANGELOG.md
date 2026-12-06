@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow the conservative detached-parse diagnostic in guard logs while rejecting unknown identifiers (#900).
+
 - Record conservative detached-launch diagnostics after emitting the denial, even when logging fails (#900).
 
 - Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings and balanced arithmetic expansions atomically, accept heredoc terminators at EOF without a newline, distinguish scanner errors after a background operator, and judge detached launches by whole-command co-occurrence with bounded scanning. Count simple literal assignments on their own segment toward co-occurrence and document the variable and alias expansion gap. Emit a computed denial even when logging fails. Document the supported scanner grammar, limits and co-occurrence trade-off; cover paired command orders. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes. Handle heredoc bodies inside substitutions and conservatively deny raw detach markers with long-job entries when scanning fails.

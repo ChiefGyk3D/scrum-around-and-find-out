@@ -141,6 +141,7 @@ RULE_IDS = (
 )
 DIAGNOSTICS = (
     "detached-parse",
+    "detached-parse-conservative",
     "detached-config",
     "mode",
     "config",
