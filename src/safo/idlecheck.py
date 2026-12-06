@@ -615,11 +615,18 @@ def fetch_one(repo: str, runner: Runner, cwd: str, deadline: float) -> list[dict
                 start_new_session=True,
             )
             try:
-                stdout, _ = child.communicate(timeout=left)
+                stdout, _ = child.communicate(timeout=min(left, max(0.0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
-                child.communicate()
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=min(0.5, max(0.0, deadline - time.monotonic())))
+                if child.stdout is not None:
+                    child.stdout.close()
+                if child.stderr is not None:
+                    child.stderr.close()
                 return None
             data = loads(stdout, CACHE_CAP) if child.returncode == 0 else None
         else:

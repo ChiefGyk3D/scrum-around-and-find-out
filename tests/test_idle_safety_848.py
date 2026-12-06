@@ -257,3 +257,44 @@ def test_real_runner_kills_sleeping_child(monkeypatch: pytest.MonkeyPatch, tmp_p
         if pid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+
+
+def test_escaped_pipe_holder_does_not_hold_hook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import signal
+    import subprocess
+    import sys
+
+    pidfile = tmp_path / "escaped.pid"
+    gh = tmp_path / "gh"
+    helper = (
+        "import os, pathlib, time; os.setsid(); "
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(60)"
+    )
+    gh.write_text(
+        f"#!{sys.executable}\nimport subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {helper!r}]).wait()\n"
+    )
+    gh.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    script = """import io, subprocess, sys, threading, time
+from safo import idlecheck
+end = time.monotonic() + 0.5
+worker = threading.Thread(target=idlecheck.fetch_one, args=('a/b', subprocess.run, sys.argv[1], end), daemon=True)
+worker.start()
+worker.join(2)
+if worker.is_alive():
+    sys.exit(9)
+sys.exit(idlecheck.main_with(io.StringIO('{\"stop_hook_active\":true}'), sys.stdout,
+                              {'SAFO_IDLE_LOG': sys.argv[1] + '/log'}, deadline=time.monotonic()+0.5))
+"""
+    started = time.monotonic()
+    try:
+        run = subprocess.run
+        result = run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, timeout=4, check=False)
+        assert result.returncode == 0, result.stderr
+        assert time.monotonic() - started < 3
+        assert json.loads(result.stdout).get("decision") != "block"
+        assert pidfile.exists()
+    finally:
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
