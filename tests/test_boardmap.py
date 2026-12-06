@@ -15,7 +15,7 @@ import pytest
 
 from localcli import tool
 from safo import boardmap as bm
-from safo import card_cli
+from safo import card_cli, cards
 from safo import ratebudget as rbmod
 from safo.errors import ApiError, ConfigError, MalformedDataError, UnknownOutcomeError
 
@@ -762,3 +762,31 @@ def test_resolve_missing_explains_database_id() -> None:
     with pytest.raises(MalformedDataError, match=r"0 board items match.*databaseId.*projectItems.*GraphQL"):
         bm.resolve_item(bm.default_map(), stub, KEY)
     assert all(method == "GET" for method, _, _ in stub.calls)
+
+
+def test_cursor_errors_name_the_calling_operation() -> None:
+    link = {"link": '<https://example.invalid/items?after=bad%20cursor>; rel="next"'}
+
+    def transport(method: str, path: str, body: str | None) -> bm.Reply:
+        if path.startswith("repos/"):
+            return issue_reply()
+        if "?q=repo" in path:
+            return items_reply()
+        return bm.Reply(True, b"[{}]", headers=link)
+
+    with pytest.raises(MalformedDataError, match=r"card resolution failed.*invalid next cursor"):
+        bm.resolve_item(bm.default_map(), transport, KEY)
+    with pytest.raises(MalformedDataError, match=r"duplicate add recovery.*invalid next cursor"):
+        cards.find_existing_item_after_duplicate(bm.default_map(), transport, KEY, "Issue")
+
+
+def test_resolve_hint_queries_issue_and_pull_request_nodes() -> None:
+    stub = Stub({("GET", "repos/"): issue_reply(), ("GET", f"{PROJECT}/items"): items_reply()})
+    with pytest.raises(MalformedDataError) as error:
+        bm.resolve_item(bm.default_map(), stub, KEY)
+    message = str(error.value)
+    query = message.split(" API query ", 1)[1]
+    assert query.startswith('{ repository(owner: "OWNER", name: "REPO") { issueOrPullRequest(number: 123) {')
+    assert "... on Issue { projectItems(first: 20) { nodes { databaseId project { number } } } }" in query
+    assert "... on PullRequest { projectItems(first: 20) { nodes { databaseId project { number } } } }" in query
+    assert "ChiefGyk3D" not in query and "scrum-around-and-find-out" not in query

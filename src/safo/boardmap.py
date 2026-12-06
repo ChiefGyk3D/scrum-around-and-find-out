@@ -448,21 +448,25 @@ def resolve_item(board: BoardMap, transport: Transport, key: str) -> int:
                 raise MalformedDataError(f"{key}: an item has no usable id")
             if _repo_matches(content, owner, repo) is True:
                 found.add(item_id)
-        cursor = _next_cursor(reply.headers.get("link", ""), key)
+        cursor = _next_cursor(reply.headers.get("link", ""), f"{key}: card resolution failed;")
         if cursor is None:
             if len(listing) >= RESOLVE_PAGE_SIZE:
                 raise MalformedDataError(f"{key}: pagination header unavailable after a full page; lookup incomplete")
             break
         if cursor in seen:
-            raise MalformedDataError(f"{key}: repeated pagination cursor; lookup incomplete")
+            raise MalformedDataError(f"{key}: card resolution failed; repeated pagination cursor; lookup incomplete")
         seen.add(cursor)
     else:
         raise MalformedDataError(f"{key}: board item pagination cap reached; lookup incomplete")
     if len(found) != 1:
         raise MalformedDataError(
             f"{key}: {len(found)} board items match; map it with --item-id using the databaseId "
-            "of the issue's projectItems node; query issue { projectItems(first: 100) "
-            "{ nodes { databaseId project { number } } } } with the GitHub GraphQL API"
+            "of the issue or pull request projectItems node; replace OWNER, REPO and 123 "
+            "in the GitHub GraphQL API query "
+            '{ repository(owner: "OWNER", name: "REPO") { issueOrPullRequest(number: 123) { '
+            "... on Issue { projectItems(first: 20) { nodes { databaseId project { number } } } } "
+            "... on PullRequest { projectItems(first: 20) { nodes { databaseId project { number } } } } "
+            "} } }"
         )
     (item_id,) = found
     board.items[key] = item_id

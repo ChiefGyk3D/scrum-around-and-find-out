@@ -342,7 +342,7 @@ def find_existing_item_after_duplicate(
             return item_id
         if not listing:
             break
-        cursor = _next_cursor(reply.headers.get("link", ""), key)
+        cursor = _next_cursor(reply.headers.get("link", ""), f"{key}: duplicate add recovery")
         if cursor is None:
             if len(listing) == 30:
                 raise ApiError(f"{key}: duplicate add recovery: pagination header unavailable after a full page")
@@ -353,7 +353,7 @@ def find_existing_item_after_duplicate(
     raise ApiError(f"{key}: GitHub says the card already exists, but it was not found within 10 pages")
 
 
-def _next_cursor(link: str, key: str) -> str | None:
+def _next_cursor(link: str, context: str) -> str | None:
     """Validated `after` cursor from the next relation of an RFC-style Link header."""
     for part in link.split(","):
         if 'rel="next"' not in part:
@@ -362,7 +362,7 @@ def _next_cursor(link: str, key: str) -> str | None:
         values = parse_qs(urlparse(match.group(1)).query).get("after") if match is not None else None
         cursor = values[0] if values and len(values) == 1 else None
         if cursor is None or _CURSOR.fullmatch(cursor) is None:
-            raise MalformedDataError(f"{key}: duplicate add recovery has an invalid next cursor")
+            raise MalformedDataError(f"{context} has an invalid next cursor")
         return cursor
     return None
 
