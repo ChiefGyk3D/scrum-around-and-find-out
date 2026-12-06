@@ -142,7 +142,7 @@ def test_end_to_end_rest_answers_while_graphql_is_limited(_private_home: Path, a
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE}, graphql=False)
-    payload = dispatch(prompt=f"issue: {GOOD}\nwork", tracked=False)
+    payload = dispatch(prompt=f"issue: {GOOD}\nwork\nlocal-llm: n/a - code work", tracked=False)
     out, log = run_guard(_private_home, agents, payload, bin_dir)
     assert out == "" and log[-1]["decision"] == "allow"
     out2, _ = run_guard(_private_home, agents, payload, bin_dir)
@@ -158,7 +158,9 @@ def test_end_to_end_both_sources_down_is_denied_and_names_them(
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE}, rest=False, graphql=False)
-    out, log = run_guard(_private_home, agents, dispatch(prompt=f"issue: {GOOD}", tracked=False), bin_dir)
+    out, log = run_guard(
+        _private_home, agents, dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False), bin_dir
+    )
     reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
     assert log[-1]["rules"] == ["issue-unverified"] and "REST and GraphQL failed" in reason
 
@@ -303,7 +305,9 @@ def guard_once(home: Path, agents_path: Path, tmp_path: Path) -> tuple[str, list
     set_mode(home, "block")
     set_probe(home, reachable=False, agents=agents_path)
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE})
-    return run_guard(home, agents_path, dispatch(prompt=f"issue: {GOOD}\nwork", tracked=False), bin_dir)
+    return run_guard(
+        home, agents_path, dispatch(prompt=f"issue: {GOOD}\nwork\nlocal-llm: n/a - code work", tracked=False), bin_dir
+    )
 
 
 def test_the_verdict_is_emitted_before_the_cache_is_written(
