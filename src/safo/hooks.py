@@ -600,7 +600,7 @@ def check_dispatch(
     rules: list[str] = []
     reasons: list[str] = []
     # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = hooks.approval_token.lower() in lowered
+    token = "token" in hooks.approval_methods and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
         reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")

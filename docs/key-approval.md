@@ -72,7 +72,7 @@ independent trusted monotonic store; do not claim this design prevents it.
 `hooks.approval_methods` defaults to `['key', 'token']` for compatibility. The
 existing token remains a weaker alternative only when `token` is enabled; a
 valid key approval is an alternative only when `key` is enabled. Removing
-`token` denies a token alone. Record `method=token` or `method=key` on a pass
+`token` also prevents a token from bypassing the unknown-model rule, including for a model-less fork. Record `method=token` or `method=key` on a pass
 in the decision log without logging the signature or reason. Reject malformed,
 unknown, duplicate or empty method configuration for gated dispatches. Resolve
 whether the dispatch is gated before consulting approval state or this setting,

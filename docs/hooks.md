@@ -63,7 +63,7 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
 1. **An explicit, known model.** A brief with no `model` is flagged (`no-model`). A model counts as explicit only when it
    is an exact id or model name of an agent in `agents.yaml` (or a full `claude-<family>-<version>` id of one). `inherit`,
    any unrecognised name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
-   `unknown-model` unless the approval token is in the brief, the same as Opus; in `block` mode that is a denial. The log
+   `unknown-model` unless token approval is enabled and the approval token is in the brief; in `block` mode that is a denial. The log
    records the model as `unknown`, never the value that was sent.
 2. **The approval token.** A known model that `agents.yaml` marks `approval_required` needs `hooks.approval_token` in the
    brief, found however it is cased or wrapped. Put it there only with the maintainer's recorded OK. **The token is a

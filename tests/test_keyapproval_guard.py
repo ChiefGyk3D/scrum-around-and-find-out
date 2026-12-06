@@ -90,3 +90,11 @@ def test_denial_writes_escaped_challenge(tmp_path: object, monkeypatch: pytest.M
     challenge = store.challenges(dt.datetime.now(dt.UTC))[0]
     assert "\\u0000" in challenge.excerpt
     assert challenge.issue.startswith("issue:")
+
+
+def test_model_less_fork_token_requires_enabled_method() -> None:
+    doc = agents_with()
+    dispatch = {"subagent_type": "fork", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
+    assert hooks.UNKNOWN_MODEL not in hooks.check_dispatch(doc, dispatch, False).rules
+    doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
+    assert hooks.UNKNOWN_MODEL in hooks.check_dispatch(doc, dispatch, False).rules

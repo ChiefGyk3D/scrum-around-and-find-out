@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#913): key-only approval no longer accepts a token to bypass the unknown-model rule.
+
 - Model approval (#913): document hardware-key enrollment, single-use signed approvals, the token fallback and its limits;
   list the approval mode and check the approval tests with whole-repository typing.
 
