@@ -303,12 +303,25 @@ def issue_verdict(args: argparse.Namespace, deps: Deps) -> tuple[str, str, tuple
     if risky:
         return "unclassified", "unclassified", (), f"the text has {risky}, so it cannot be classified"
     private = [(c, m) for c, m in routes.matching(table, text) if c.private]
+    if same_repo(args.repo, args.working_repo):
+        allowed = table.product_terms_for(args.repo)
+        private = [
+            (c, tuple(t for t in m if not (t.startswith("keyword ") and routes._norm(t[8:]) in allowed)))
+            for c, m in private
+        ]
+        private = [(c, m) for c, m in private if m]
     if explicit is not None and explicit.private:
         return explicit.name, "explicit", (), f"{explicit.name} is a private-workflow class"
     if private:
-        names = ", ".join(c.name for c, _ in private)
         terms = tuple(t for _, m in private for t in m)
-        return private[0][0].name, "matched", terms, f"private-workflow wording matched ({names})"
+        remaining = routes.MATCHED_SHOWN
+        shown = []
+        for cls, matches in private:
+            selected = matches[:remaining]
+            if selected:
+                shown.append(f"{cls.name}: {', '.join(selected)}")
+                remaining -= len(selected)
+        return private[0][0].name, "matched", terms, f"private-workflow wording matched ({'; '.join(shown)})"
     if (explicit is not None) or same_repo(args.repo, args.working_repo):
         return routes.PRODUCT, "explicit" if explicit else "working-repo", (), ""
     return (

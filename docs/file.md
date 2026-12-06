@@ -97,7 +97,12 @@ paths = ["infra", "ops/runner"]                      # path segments
 [classes."radio"]                                       # a new class: repo is required
 repo = "ChiefGyk3D/radio-notes"
 keywords = ["sdr", "meshtastic"]
+
+[repos."ChiefGyk3D/example-product"]
+product_terms = ["runner", "prompt"]
 ```
+
+A listed product term stops counting as a private keyword only when filing into that same working repo. Path hints still count. The refusal names the remaining matched keywords and paths, up to 20 terms. At most 32 repos may have product terms.
 
 Every class except `product` is always private, and the file cannot say otherwise: a `private` key (any value), an unknown key such as `visibility`, or a class that is not a table is refused with exit 2, so the file cannot turn the public-repo refusal off. `product` takes no `repo`. At most 32 classes and 200 terms per list.
 
