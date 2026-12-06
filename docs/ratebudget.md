@@ -83,6 +83,8 @@ A single-select value is an option name from the map or an 8-hex-digit option id
 `--option Status:Done=<id>`. `Field=` clears the field. An unknown outcome (timeout after the send) is reported and
 never repeated. Unverified: the live shape of the REST items listing and the Epic field's kind (`text` in the map).
 
+When a board is configured, `safo card` refuses an edit if its project differs from the card map's project.
+
 Stale option ids (#500): when GitHub answers 400 "Value is not a valid option for this column", or an option name is
 not in the map, `safo-card` reads that field's live options once (`GET users/<owner>/projectsV2/<n>/fields`, never the
 items), updates `boardmap.json`, retries the edit once and prints one line saying so. A name still missing after the

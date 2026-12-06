@@ -50,6 +50,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     boardmap.parse_key(key)
     path = boardmap.map_path(ctx.env)
     board = boardmap.load(path)
+    board_path = getattr(args, "board", None)
+    if board_path or ctx.env.get("SAFO_BOARD") or ctx.env.get("SAFO_PROJECT_URL") or os.path.lexists("board.yaml"):
+        from safo.cli import resolve_board  # deferred: the command line imports the modes
+
+        project = resolve_board(board_path, ctx.env).project
+        if project.number is None:
+            raise ConfigError(
+                "project.number is not set; run `safo bootstrap` to create the project, "
+                "then write its number in board.yaml"
+            )
+        owner_kind = "users" if project.owner_type == "user" else "orgs"
+        project_path = f"{owner_kind}/{project.owner}/projectsV2/{project.number}"
+        if project_path != board.project:
+            raise ConfigError(
+                f"the board file names project {project_path} but the card map is for {board.project}; "
+                "run safo card with a map for that project (this card edit was not sent)"
+            )
     before = boardmap.to_json(board)
     for spec in args.option:
         _learn(board, spec)
