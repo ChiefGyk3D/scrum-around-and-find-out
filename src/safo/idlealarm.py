@@ -329,6 +329,15 @@ def notify(text: str, env: Mapping[str, str]) -> bool:
         return False
 
 
+def diagnostic(dfd: int, state: dict[str, Any], now: float, text: str) -> dict[str, Any]:
+    previous = state.get("last_diagnostic")
+    if previous is None or now - previous >= 3600:
+        state = {**(state or {"version": 1, "status": "quiet"}), "last_diagnostic": now}
+        publish(dfd, state)
+        log(dfd, text)
+    return state
+
+
 def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalContext | None = None) -> str:
     deadline = time.monotonic() + SCAN_SECONDS
     dfd = None
@@ -384,7 +393,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 if not dry:
                     publish(dfd, {"version": 1, "status": "quiet"})
             if invalid_threshold and not dry:
-                log(dfd, "invalid threshold; using 20 minutes")
+                state = diagnostic(dfd, state, now, "invalid threshold; using 20 minutes")
         if not result.items:
             if state and not dry and dfd is not None:
                 publish(
@@ -436,16 +445,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                     },
                 )
         return "alarm"
-    except ScanBudget:
-        if not dry:
-            with contextlib.suppress(Exception):
-                if dfd is None:
-                    dfd = directory(state_dir(env))
-                log(dfd, "transcript scan budget exhausted: 1")
-        return "error"
-    except OSError:
-        return "error"
-    except Exception:
+    except Exception as error:
         if not dry:
             with contextlib.suppress(Exception):
                 if dfd is None:
@@ -453,22 +453,13 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 if lock is None:
                     lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                try:
-                    diagnostic_state = read_state(dfd)
-                except (ValueError, OSError):
-                    # Preserve malformed or unsafe state instead of replacing it.
-                    log(dfd, "idle alarm check failed")
-                else:
-                    previous = diagnostic_state.get("last_diagnostic")
-                    if previous is None or now - previous >= 3600:
-                        publish(
-                            dfd,
-                            {
-                                **(diagnostic_state if diagnostic_state else {"version": 1, "status": "quiet"}),
-                                "last_diagnostic": now,
-                            },
-                        )
-                        log(dfd, "idle alarm check failed")
+                diagnostic_state = read_state(dfd)
+                message = (
+                    "transcript scan budget exhausted: 1"
+                    if isinstance(error, ScanBudget)
+                    else "idle alarm check failed"
+                )
+                diagnostic(dfd, diagnostic_state, now, message)
         return "error"
     finally:
         if lock is not None:

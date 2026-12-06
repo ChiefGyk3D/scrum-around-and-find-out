@@ -197,16 +197,20 @@ def person_at_a_terminal() -> bool:
 
 
 def run() -> None:
-    if "idlealarm" in sys.argv[1:]:
+    startup_words = iter(sys.argv[1:])
+    command = None
+    for word in startup_words:
+        if word in ("--board", "--gh-user"):
+            next(startup_words, None)
+        elif word.startswith("-"):
+            continue
+        else:
+            command = word
+            break
+    if command == "idlealarm":
 
         def expired(signum: int, frame: Any) -> None:
-            try:
-                os.set_blocking(2, False)
-                os.write(2, b"idle alarm deadline exceeded\n")
-            except OSError:
-                pass
-            finally:
-                os._exit(0)
+            os._exit(0)
 
         signal.signal(signal.SIGALRM, expired)
         signal.setitimer(signal.ITIMER_REAL, 25)

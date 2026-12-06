@@ -456,6 +456,8 @@ cli.run()
 """
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=4, check=False)  # noqa: S603
     assert proc.returncode == 0
+    assert proc.stdout == b""
+    assert proc.stderr == b""
 
 
 def test_notifier_kills_term_ignoring_child(tmp_path: Any, monkeypatch: Any) -> None:
@@ -705,3 +707,32 @@ def test_quarantine_obstructed_target(tmp_path: Path, monkeypatch: pytest.Monkey
     assert outside.read_text() == "keep"
     if kind == "nonempty-dir":
         assert (target / "keep").read_text() == "keep"
+
+
+def test_diagnostics_share_hourly_limit(tmp_path: Any, monkeypatch: Any) -> None:
+    env = {
+        "SAFO_IDLEALARM_STATE_DIR": str(tmp_path),
+        "SAFO_IDLEALARM_MINUTES": "bad",
+        "SAFO_IDLEALARM_TRANSCRIPTS": str(tmp_path),
+    }
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+    monkeypatch.setattr(idlealarm, "newest", lambda *args: (_ for _ in ()).throw(idlealarm.ScanBudget()))
+    for now in (1000, 1900, 2800, 3700, 4600):
+        assert idlealarm.check(env, now) == "error"
+    assert len((tmp_path / "idlealarm.log").read_text().splitlines()) == 2
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    for now in (4700, 5600, 6500, 7400, 8200):
+        idlealarm.check(env, now)
+    assert len((tmp_path / "idlealarm.log").read_text().splitlines()) == 3
+
+
+def test_unrelated_argument_does_not_arm_deadline(monkeypatch: Any) -> None:
+    import signal
+
+    from safo import cli, wrapper
+
+    monkeypatch.setattr(sys, "argv", ["safo", "--board", "idlealarm", "validate"])
+    monkeypatch.setattr(signal, "setitimer", lambda *args: pytest.fail("armed"))
+    monkeypatch.setattr(wrapper, "early_refusal", lambda *args: 0)
+    with pytest.raises(SystemExit):
+        cli.run()
