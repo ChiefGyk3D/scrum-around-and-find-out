@@ -937,6 +937,7 @@ GLOBAL_VALUE_OPTIONS = ("--board", "--gh-user")  # the top-level options that ta
 # compares this tuple with load_all().
 TOP_LEVEL_COMMANDS = (
     "agents-status",
+    "approve",
     "audit",
     "bootstrap",
     "card",
