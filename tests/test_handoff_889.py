@@ -28,6 +28,35 @@ def test_round_trip() -> None:
     assert load(serialize(model)) == model
 
 
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "2026-1-1T15:00:00Z",
+        "2026-01-1T15:00:00Z",
+        "2026-01-01T5:00:00Z",
+        "\uff12\uff10\uff12\uff16-01-01T15:00:00Z",
+        "2026-01-01T15:00:00Z\n",
+        "2026-01-01T15:00:00Z ",
+        "2026-01-01t15:00:00Z",
+        "2026-01-01T15:00:00z",
+        "2026-01-01T15:00:00+00:00",
+        "2026-01-01T15:00:60Z",
+        "2026-13-01T15:00:00Z",
+    ],
+)
+def test_invalid_timestamp(timestamp: str) -> None:
+    data = sample()
+    data["created_utc"] = timestamp
+    with pytest.raises(ValueError):
+        load(raw(data))
+
+
+def test_canonical_timestamp() -> None:
+    data = sample()
+    data["created_utc"] = "2026-01-01T15:00:00Z"
+    assert load(raw(data)).created_utc == data["created_utc"]
+
+
 def test_size_boundary() -> None:
     data = raw(sample())
     assert load(data + b" " * (32768 - len(data)))

@@ -117,6 +117,8 @@ def load(raw: bytes) -> Handoff:
         raise ValueError("invalid board hash")
     from datetime import datetime
 
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", timestamp):
+        raise ValueError("invalid timestamp")
     try:
         datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError as exc:
