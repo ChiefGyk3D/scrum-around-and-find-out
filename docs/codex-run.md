@@ -37,6 +37,26 @@ What is NOT closed (residual risk):
   from the repository while a run is in progress. A test (`test_documented_boundary_...`) documents the boundary and
   must be changed together with this text if the boundary ever moves.
 
+## What the Codex runner sandbox cannot do
+
+- It cannot commit or run any command that writes to git. Such commands fail; the lead commits the finished work.
+- It cannot remove files it created in scratch. The brief must say to leave scratch, and the lead cleans it up.
+- It cannot bind loopback sockets. A test fixture that opens a local server errors at setup; the lead runs those tests.
+- It has no network access. Network calls fail; the lead handles work that needs a connection.
+- It refuses a worktree if its path or git metadata directory is group or world writable. A shell umask of `0002`
+  creates such directories; fix the permissions with `chmod` on the new worktree and its metadata folder before running.
+- Plain `pytest` may not be on the path. Test commands must name the virtual environment's Python explicitly.
+- It often reports a partial pass. A run that changes no files or stops with a question is failed; send a second-round
+  brief with the answer.
+
+Open question for the owner: should loopback and commits be allowed? Recommendation: keep both off and have the lead
+verify the work.
+
+## Brief checklist
+
+Pass the prompt to `llm-local` as an argument, never on stdin, and close stdin with `< /dev/null`; it hangs on an open
+stdin. A brief that says `local-llm: n/a` must give a true reason.
+
 ## Partial clones and lazy fetch
 
 Every git call this wrapper makes (and `safo-digest`, which shares the config check in the `gitconfig` module of the safo package) runs with
