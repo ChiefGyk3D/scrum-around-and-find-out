@@ -78,8 +78,27 @@ def test_disguised_payload_in_write_only_heredoc_is_allowed() -> None:
 def test_textual_destination_cases() -> None:
     from safo.geminibrief import _safe_heredoc_destination
 
-    allowed = ["notes.md", "out.txt", "review/prompt.md", "data/brief.json", "build/review-prompt.txt", "a/b/c/d.txt"]
+    allowed = [
+        "notes.md",
+        "out.txt",
+        "review/prompt.md",
+        "build/review-prompt.txt",
+        "data.csv",
+        "run.log",
+        "x.prompt",
+        "a/b/c/d.txt",
+    ]
     denied = [
+        "package.json",
+        "composer.json",
+        "deno.json",
+        "tsconfig.json",
+        "docker-compose.yml",
+        "compose.yaml",
+        "ci.yml",
+        "brief.json",
+        "data.yaml",
+        "x.yml",
         "/etc/profile.d/x.txt",
         "/dev/tcp/h/80",
         "/proc/self/fd/1",
@@ -181,11 +200,11 @@ def test_seeded_destination_differential() -> None:
             len(name) == 2
             and bool(name[0])
             and all(c in first + "-" for c in name[0])
-            and name[1] in {"md", "txt", "json", "yaml", "yml", "csv", "log", "prompt"}
+            and name[1] in {"md", "txt", "csv", "log", "prompt"}
         )
 
     alphabet = string.ascii_letters + string.digits + "_.-/$ ~*{}é\x00"
-    examples = ["notes.md", "x.sh", "Makefile", "a/b.txt"]
+    examples = ["notes.md", "x.sh", "Makefile", "a/b.txt", "brief.json", "data.yaml", "x.yml"]
     for _ in range(1000):
         examples.append("".join(rng.choices(alphabet, k=rng.randrange(0, 80))))
     for target in examples:

@@ -1530,9 +1530,7 @@ def _safe_heredoc_destination(raw: str, tick: Callable[[], None]) -> bool:
     parts = raw.split("/")
     if len(parts) > 4 or any(not _HEREDOC_COMPONENT.fullmatch(part) or part.endswith(".") for part in parts):
         return False
-    return bool(
-        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*\.(?:md|txt|json|yaml|yml|csv|log|prompt)", parts[-1], re.ASCII)
-    )
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*\.(?:md|txt|csv|log|prompt)", parts[-1], re.ASCII))
 
 
 def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
