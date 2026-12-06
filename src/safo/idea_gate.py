@@ -391,7 +391,7 @@ def file_issue(args: argparse.Namespace, deps: Deps, out: TextIO, err: TextIO, n
         except OSError as problem:
             output.write(err, f"safo-file: the issue was created but not recorded in the ledger ({problem}): {url}")
             return EXIT_ERROR
-        if not first_public or (why and not public_now):  # retain the check for private work after a visibility flip
+        if why and not public_now:  # check private-workflow work after creation
             try:
                 exposed = deps.is_public(args.repo)
             except SafoError:
