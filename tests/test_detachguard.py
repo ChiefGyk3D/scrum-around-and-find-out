@@ -202,6 +202,24 @@ def test_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: py
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("home", [None, ""])
+def test_missing_home_ignores_cwd_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], home: str | None
+) -> None:
+    folder = tmp_path / ".config/safo"
+    folder.mkdir(parents=True)
+    (folder / "idle-check.json").write_text('{"long_jobs": []}')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SAFO_DETACH_LONG_JOBS", raising=False)
+    if home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", home)
+    result = json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
+
+
 @pytest.mark.parametrize(
     ("command", "denied"),
     [

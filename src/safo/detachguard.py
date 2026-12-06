@@ -187,7 +187,10 @@ def substitution(command: str, start: int, level: int, state: dict[str, Any]) ->
 
 
 def long_job_config() -> frozenset[str]:
-    path = Path(os.environ.get("HOME", "")) / ".config" / "safo" / "idle-check.json"
+    home = os.environ.get("HOME")
+    if not home:
+        raise ValueError("missing home")
+    path = Path(home) / ".config" / "safo" / "idle-check.json"
     data: Any
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
