@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import boardmap
+from safo.bounded import loads
 from safo.context import LocalContext
 from safo.credentials import find_executable, find_gh
 from safo.modes import LocalMode, register_local
@@ -77,7 +78,7 @@ def read_state(dfd: int) -> dict[str, Any]:
         data = os.read(fd, CAP + 1)
         if len(data) > CAP:
             raise ValueError("state too large")
-        value = json.loads(data)
+        value = loads(data)
         if not isinstance(value, dict):
             raise ValueError("invalid state")
         return value

@@ -249,3 +249,18 @@ def test_missing_notifier_is_silent_and_logs(tmp_path: Any, monkeypatch: Any, ca
     assert calls == []
     assert "1 ready cards" in (state / "idlealarm.log").read_text()
     assert capsys.readouterr() == ("", "")
+
+
+def test_duplicate_state_keys_degrade_silently(tmp_path: Any, monkeypatch: Any, capsys: Any) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    state_file = state / "idlealarm.json"
+    original = '{"ready":"first","ready":"second"}'
+    state_file.write_text(original)
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("notified"))
+    assert idlealarm.check(env, 2000) == "error"
+    assert state_file.read_text() == original
+    assert (state / "idlealarm.log").read_text() == "idle alarm check failed\n"
+    assert capsys.readouterr() == ("", "")

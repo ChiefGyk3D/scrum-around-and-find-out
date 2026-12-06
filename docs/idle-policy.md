@@ -65,7 +65,7 @@ The user timer checks every five minutes. Set `SAFO_IDLEALARM_TRANSCRIPTS` to th
 the idle alarm environment file in the SAFO configuration directory; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
 (default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
 allows writes to the latter. If changing it with `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied
-unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero.
+unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. State files with duplicate JSON keys are rejected without changing the state or sending a notification.
 `safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without sending an alert.
 The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
 unavailable board, notifier, or transcript data limit what this mechanism can observe.
