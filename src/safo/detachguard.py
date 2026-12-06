@@ -42,6 +42,34 @@ LONG_JOBS = frozenset(
 )
 
 
+def arithmetic_end(command: str, start: int, level: int) -> int:
+    """Skip a balanced arithmetic expansion without interpreting its operators."""
+    depth = 2
+    i = start + 3
+    quote = ""
+    while i < len(command):
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if c in "'\"":
+            if not quote:
+                quote = c
+            elif quote == c:
+                quote = ""
+        elif not quote:
+            if c == "(":
+                depth += 1
+                if depth + level - 2 > MAX_DEPTH:
+                    raise ScanBudgetError
+            elif c == ")":
+                depth -= 1
+                if not depth:
+                    return i + 1
+        i += 1
+    raise ValueError("arithmetic")
+
+
 def substitution(command: str, start: int, level: int) -> tuple[str, int]:
     """Extract a shell substitution, respecting nested quotes and substitutions."""
     if level > MAX_DEPTH:
@@ -55,6 +83,9 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
         c = command[i]
         if c == "\\" and quote != "'":
             i += 2
+            continue
+        if quote != "'" and command.startswith("$((", i):
+            i = arithmetic_end(command, i, level)
             continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             if backtick and c == "`" and not quote:
@@ -179,6 +210,11 @@ def _scan(
 
     while i < len(command):
         c = command[i]
+        if quote != "'" and command.startswith("$((", i):
+            started = True
+            unquoted = False
+            i = arithmetic_end(command, i, level)
+            continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             flush()
             try:
@@ -261,12 +297,12 @@ def _scan(
             for delimiter, strip in pending:
                 while True:
                     end = command.find("\n", i)
-                    if end < 0:
-                        raise ValueError("heredoc")
-                    line = command[i:end]
-                    i = end + 1
+                    line = command[i:] if end < 0 else command[i:end]
+                    i = len(command) if end < 0 else end + 1
                     if (line.lstrip("\t") if strip else line) == delimiter:
                         break
+                    if end < 0:
+                        raise ValueError("heredoc")
             pending.clear()
             continue
         elif c == "&":

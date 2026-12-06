@@ -39,6 +39,32 @@ def test_shapes(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<EOF\npytest &\nEOF",
+        "cat <<'EOF'\npytest &\nEOF",
+        "cat <<-EOF\npytest &\n\tEOF",
+        "cat <<A <<'B'\npytest &\nA\nnohup pytest\nB",
+    ],
+)
+def test_heredoc_final_delimiter_without_newline(command: str) -> None:
+    assert not detachguard.check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $((pytest & 1))",
+        "echo $(((pytest | 1) & (2 + 3)))",
+        "echo $((pytest & 'x)'))",
+        "echo $(echo $((pytest & 1)))",
+    ],
+)
+def test_arithmetic_is_atomic(command: str) -> None:
+    assert not detachguard.check(command)
+
+
 def invoke(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
