@@ -62,8 +62,18 @@ def test_random_oracle() -> None:
 
 
 def test_budget() -> None:
-    ticks = iter([0, 0, 6])
-    result = ready.collect(adapter(["good", "good"], lambda: next(ticks)), {"Next"})
+    now = [0.0]
+    instance = adapter(["good", "good"], lambda: now[0])
+    original = instance.transport
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        result = original(method, path, body)
+        if path.startswith("repos/"):
+            now[0] = 6.0
+        return result
+
+    instance.transport = transport
+    result = ready.collect(instance, {"Next"})
     assert len(result.items) == 1 and result.truncated
 
 
@@ -116,12 +126,22 @@ def test_workers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def test_budget_note(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    ticks = iter([0, 0, 6])
-    setup_board(monkeypatch, ["good", "good"], clock=lambda: next(ticks))
+    now = [0.0]
+    setup_board(monkeypatch, ["good", "good"], clock=lambda: now[0])
+    instance = ready.ProjectBoardAdapter()
+    fields = instance.board.fields.copy()
+    instance.board.fields.clear()
+
+    def discover(*args: Any) -> None:
+        instance.board.fields.update(fields)
+        now[0] = 6.0
+
+    monkeypatch.setattr(ready.cards, "learn_fields", discover)
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log")}
     answer, _, fields = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
     assert "ready: the card read stopped at its time budget" in str(answer)
     assert fields["degraded"] == ["ready"]
+    assert fields["ready"] == 0
 
 
 def test_all_bad_decision(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

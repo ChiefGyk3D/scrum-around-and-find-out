@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -104,43 +105,66 @@ class ProjectBoardAdapter:
         self.transport = transport
 
     def read(self) -> Mapping[str, Any]:
-        names = ["Status", "Priority", "Agent"]
-        missing = [name for name in names if name not in self.board.fields]
-        if missing:
-            cards.learn_fields(self.board, self.transport, missing)
+        start = self.clock()
+        lock = threading.Lock()
         items: list[dict[str, Any]] = []
         running: set[str] = set()
         unreadable = 0
         truncated = False
-        start = self.clock()
-        for ident, item_id in sorted(self.board.items.items()):
-            if self.clock() - start >= self.budget_seconds:
-                truncated = True
-                break
+
+        def read_board() -> None:
+            nonlocal unreadable, truncated
             try:
-                owner, repo, number = boardmap.parse_key(ident)
-                values = cards.current_values(self.board, self.transport, ident, item_id, names)
-                answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
-                if not isinstance(answer, dict):
-                    raise ConfigError("ready source issue read returned no object")
-            except (ApiError, MalformedDataError, ConfigError):
-                unreadable += 1
-                continue
-            status, agent = values["Status"], values["Agent"]
-            if status == "In progress" and isinstance(agent, str) and agent:
-                running.add(agent)
-            items.append(
-                {
-                    "id": ident,
-                    "number": number,
-                    "title": answer.get("title"),
-                    "body": answer.get("body") or "",
-                    "status": status,
-                    "priority": values["Priority"] or "",
-                    "agent_running": isinstance(agent, str) and bool(agent),
-                }
-            )
-        return {"workers": len(running), "items": items, "unreadable": unreadable, "truncated": truncated}
+                names = ["Status", "Priority", "Agent"]
+                missing = [name for name in names if name not in self.board.fields]
+                if missing:
+                    cards.learn_fields(self.board, self.transport, missing)
+                for ident, item_id in sorted(self.board.items.items()):
+                    if self.clock() - start >= self.budget_seconds:
+                        with lock:
+                            truncated = True
+                        break
+                    try:
+                        owner, repo, number = boardmap.parse_key(ident)
+                        values = cards.current_values(self.board, self.transport, ident, item_id, names)
+                        answer = cards._get(self.transport, f"repos/{owner}/{repo}/issues/{number}", ident)
+                        if not isinstance(answer, dict):
+                            raise ConfigError("ready source issue read returned no object")
+                    except (ApiError, MalformedDataError, ConfigError):
+                        with lock:
+                            unreadable += 1
+                        continue
+                    status, agent = values["Status"], values["Agent"]
+                    with lock:
+                        if status == "In progress" and isinstance(agent, str) and agent:
+                            running.add(agent)
+                        items.append(
+                            {
+                                "id": ident,
+                                "number": number,
+                                "title": answer.get("title"),
+                                "body": answer.get("body") or "",
+                                "status": status,
+                                "priority": values["Priority"] or "",
+                                "agent_running": isinstance(agent, str) and bool(agent),
+                            }
+                        )
+            except Exception:
+                with lock:
+                    unreadable += 1
+                    truncated = True
+
+        thread = threading.Thread(target=read_board, daemon=True)
+        thread.start()
+        thread.join(max(0.0, self.budget_seconds - (self.clock() - start)))
+        with lock:
+            timed_out = thread.is_alive() or self.clock() - start >= self.budget_seconds
+            return {
+                "workers": len(running),
+                "items": [item.copy() for item in items],
+                "unreadable": unreadable + int(timed_out),
+                "truncated": truncated or timed_out,
+            }
 
 
 def blocked_ids(path: Path | None) -> set[str]:
