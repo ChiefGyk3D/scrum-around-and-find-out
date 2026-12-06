@@ -2,6 +2,7 @@
 """Per-repository product vocabulary at the public filing boundary."""
 
 import random
+from pathlib import Path
 
 import pytest
 
@@ -12,11 +13,13 @@ from test_idea_gate_real import Box
 from test_idea_gate_routes import write_routes
 
 
-def table():
+def table() -> routes.RouteTable:
     return routes._merge({"repos": {"o/pub": {"product_terms": ["runner", "prompt", "side-project", "infra"]}}})
 
 
-def file(f, title, *, repo="o/pub", working="o/pub", vocabulary=None):
+def file(
+    f: Fakes, title: str, *, repo: str = "o/pub", working: str = "o/pub", vocabulary: routes.RouteTable | None = None
+) -> tuple[int, str]:
     deps = f.deps()
     deps.routes = lambda: vocabulary or table()
     deps.is_public = lambda _: True
@@ -29,7 +32,7 @@ def file(f, title, *, repo="o/pub", working="o/pub", vocabulary=None):
     return (1 if reason else 0), reason
 
 
-def test_allowed_and_remaining(tmp_path):
+def test_allowed_and_remaining(tmp_path: Path) -> None:
     f = Fakes(tmp_path)
     assert file(f, "runner prompt")[0] == 0
     code, err = file(f, "runner proxmox")
@@ -37,22 +40,22 @@ def test_allowed_and_remaining(tmp_path):
 
 
 @pytest.mark.parametrize(("repo", "working"), [("o/other", "o/other"), ("o/pub", "o/other")])
-def test_scope(tmp_path, repo, working):
+def test_scope(tmp_path: Path, repo: str, working: str) -> None:
     code, err = file(Fakes(tmp_path), "runner", repo=repo, working=working)
     assert code == 1 and "keyword runner" in err
 
 
 @pytest.mark.parametrize("text", ["SIDE PROJECT", "side_project", "side.project", "side-project"])
-def test_normalization(tmp_path, text):
+def test_normalization(tmp_path: Path, text: str) -> None:
     assert file(Fakes(tmp_path), text)[0] == 0
 
 
-def test_path_not_dropped(tmp_path):
+def test_path_not_dropped(tmp_path: Path) -> None:
     code, err = file(Fakes(tmp_path), "infra/main.tf")
     assert code == 1 and "path infra" in err and "keyword infra" not in err
 
 
-def test_message_limit_and_table_only(tmp_path):
+def test_message_limit_and_table_only(tmp_path: Path) -> None:
     cls = routes.RouteClass("custom", "o/x", True, tuple(f"word{i}" for i in range(25)), ())
     t = routes.RouteTable((cls,))
     code, err = file(Fakes(tmp_path), " ".join(cls.keywords) + " extra", vocabulary=t)
@@ -62,7 +65,7 @@ def test_message_limit_and_table_only(tmp_path):
 
 
 @pytest.mark.parametrize("text", ["runner" + chr(0x200B), "runner " + chr(0x43E)])
-def test_hazards(tmp_path, text):
+def test_hazards(tmp_path: Path, text: str) -> None:
     code, err = file(Fakes(tmp_path), text)
     assert code == 1 and "cannot be classified" in err
 
@@ -83,12 +86,12 @@ def test_hazards(tmp_path, text):
         {"repos": {f"o/r{i}": {} for i in range(33)}},
     ],
 )
-def test_invalid(data):
+def test_invalid(data: dict[str, object]) -> None:
     with pytest.raises(SafoError, match="routes file"):
         routes._merge(data)
 
 
-def test_randomized_oracle(tmp_path):
+def test_randomized_oracle(tmp_path: Path) -> None:
     rng = random.Random(849)  # noqa: S311 -- deterministic test data
     words = ["runner", "prompt", "proxmox", "firewall", "filler"]
     for _ in range(500):
@@ -100,7 +103,7 @@ def test_randomized_oracle(tmp_path):
             assert (f"keyword {word}" in err) == (word in expected)
 
 
-def test_real_entry_with_fake_dependencies(tmp_path, monkeypatch):
+def test_real_entry_with_fake_dependencies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     box = Box(tmp_path, monkeypatch)
     write_routes(box, '[repos."o/r"]\nproduct_terms = ["runner"]\n')
     from test_idea_gate_routes import go_real
