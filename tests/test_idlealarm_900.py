@@ -255,10 +255,11 @@ def test_missing_notifier_is_silent_and_logs(tmp_path: Any, monkeypatch: Any, ca
 
 def test_duplicate_state_keys_degrade_silently(tmp_path: Any, monkeypatch: Any, capsys: Any) -> None:
     state = tmp_path / "state"
-    state.mkdir()
+    state.mkdir(mode=0o700)
     state_file = state / "idlealarm.json"
     original = '{"ready":"first","ready":"second"}'
     state_file.write_text(original)
+    state_file.chmod(0o600)
     env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("notified"))
@@ -320,3 +321,78 @@ def test_notification_success_after_failure(tmp_path: Any, monkeypatch: Any) -> 
     idlealarm.check(env, 2900)
     assert json.loads((state / "idlealarm.json").read_text())["status"] == "alerted"
     assert idlealarm.check(env, 3800) == "already alerted"
+
+
+@pytest.mark.parametrize("name", ["idlealarm.json", "idlealarm.lock", "idlealarm.log"])
+@pytest.mark.parametrize("fault", ["links", "mode"])
+def test_private_files_rejected(tmp_path: Path, name: str, fault: str) -> None:
+    dfd = idlealarm.directory(tmp_path)
+    path = tmp_path / name
+    path.write_text("{}")
+    path.chmod(0o600)
+    if fault == "links":
+        os.link(path, tmp_path / "other")
+    else:
+        path.chmod(0o640)
+    try:
+        with pytest.raises(OSError):
+            idlealarm.safe_file(dfd, name, os.O_RDONLY)
+    finally:
+        os.close(dfd)
+
+
+def test_private_directory_rejected(tmp_path: Path) -> None:
+    tmp_path.chmod(0o770)
+    with pytest.raises(OSError):
+        idlealarm.directory(tmp_path)
+
+
+@pytest.mark.parametrize("size", [65534, 65535, 65536, 65537])
+def test_log_rotation(tmp_path: Path, size: int) -> None:
+    path = tmp_path / "idlealarm.log"
+    path.write_bytes(b"x" * size)
+    path.chmod(0o600)
+    dfd = idlealarm.directory(tmp_path)
+    try:
+        idlealarm.log(dfd, "x")
+    finally:
+        os.close(dfd)
+    assert path.stat().st_size <= 65536
+    if size + 2 > 65536:
+        assert (tmp_path / "idlealarm.log.1").read_bytes() == b"x" * size
+    else:
+        assert not (tmp_path / "idlealarm.log.1").exists()
+
+
+@pytest.mark.parametrize("action", ["status", "check"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_dry_run_state_tree_unchanged(tmp_path: Path, monkeypatch: Any, action: str, exists: bool) -> None:
+    from safo.cli import _run
+
+    state = tmp_path / "state"
+    if exists:
+        state.mkdir(mode=0o700)
+        (state / "idlealarm.json").write_text("{}")
+        (state / "idlealarm.json").chmod(0o600)
+
+    def snapshot() -> list[tuple[str, bytes, int, int, int]]:
+        return (
+            [
+                (
+                    str(p.relative_to(tmp_path)),
+                    p.read_bytes() if p.is_file() else b"",
+                    p.stat().st_mode,
+                    p.stat().st_mtime_ns,
+                    p.stat().st_ctime_ns,
+                )
+                for p in [state, *sorted(state.iterdir())]
+            ]
+            if state.exists()
+            else []
+        )
+
+    before = snapshot()
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    args = ["idlealarm", action] + (["--dry-run"] if action == "check" else [])
+    assert _run(args, env={"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}, out=io.StringIO()) == 0
+    assert snapshot() == before

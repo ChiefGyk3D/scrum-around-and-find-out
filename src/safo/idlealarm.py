@@ -26,6 +26,11 @@ from safo.modes import LocalMode, register_local
 from safo.ready import LocalFileAdapter, ProjectBoardAdapter, Result, collect
 
 CAP = 4096
+LOG_CAP = 65536
+
+
+class UnsafeState(OSError):
+    """State failed a private-file check."""
 
 
 def owned(info: os.stat_result) -> bool:
@@ -39,21 +44,28 @@ def state_dir(env: Mapping[str, str]) -> Path:
     )
 
 
-def directory(path: Path) -> int:
+def directory(path: Path, *, create: bool = True) -> int:
     # Walk every component by descriptor so no intermediate symlink can redirect state.
     path = path.absolute()
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    read_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    fd = os.open("/", read_flags)
     try:
-        for part in path.parts[1:]:
+        for index, part in enumerate(path.parts[1:]):
+            flags = read_flags | os.O_NOFOLLOW
+            if not create and index == len(path.parts) - 2:
+                flags |= getattr(os, "O_NOATIME", 0)
             try:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
+                if not create:
+                    raise
                 os.mkdir(part, 0o700, dir_fd=fd)
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                child = os.open(part, read_flags | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        if not owned(os.fstat(fd)):
-            raise OSError("state directory owner")
+        info = os.fstat(fd)
+        if not owned(info) or info.st_mode & 0o077:
+            raise UnsafeState("unsafe state directory")
         return fd
     except BaseException:
         os.close(fd)
@@ -63,15 +75,21 @@ def directory(path: Path) -> int:
 def safe_file(dfd: int, name: str, flags: int, mode: int = 0o600, *, capped: bool = True) -> int:
     fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode, dir_fd=dfd)
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or not owned(info) or (capped and info.st_size > CAP):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or not owned(info)
+        or info.st_nlink != 1
+        or info.st_mode & 0o077
+        or (capped and info.st_size > CAP)
+    ):
         os.close(fd)
-        raise OSError("unsafe file")
+        raise UnsafeState("unsafe file")
     return fd
 
 
 def read_state(dfd: int) -> dict[str, Any]:
     try:
-        fd = safe_file(dfd, "idlealarm.json", os.O_RDONLY)
+        fd = safe_file(dfd, "idlealarm.json", os.O_RDONLY | getattr(os, "O_NOATIME", 0))
     except FileNotFoundError:
         return {}
     try:
@@ -99,11 +117,27 @@ def publish(dfd: int, value: dict[str, Any]) -> None:
 
 
 def log(dfd: int, text: str) -> None:
+    data = (text + "\n").encode()
+    if len(data) > LOG_CAP:
+        raise UnsafeState("log entry too large")
     fd = safe_file(dfd, "idlealarm.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, capped=False)
     try:
-        os.write(fd, (text + "\n").encode())
+        if os.fstat(fd).st_size + len(data) > LOG_CAP:
+            try:
+                previous = safe_file(dfd, "idlealarm.log.1", os.O_RDONLY, capped=False)
+            except FileNotFoundError:
+                pass
+            else:
+                os.close(previous)
+            os.close(fd)
+            fd = -1
+            os.replace("idlealarm.log", "idlealarm.log.1", src_dir_fd=dfd, dst_dir_fd=dfd)
+            fd = safe_file(dfd, "idlealarm.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, capped=False)
+        if os.write(fd, data) != len(data):
+            raise OSError("short log write")
     finally:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
 
 
 def read_ready(ctx: LocalContext) -> Result:
@@ -169,26 +203,37 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             import io
 
             ctx = LocalContext(io.StringIO(), env, datetime.datetime.now())
+        invalid_threshold = False
         try:
             threshold = int(env.get("SAFO_IDLEALARM_MINUTES", "20"))
             if not 5 <= threshold <= 240:
                 raise ValueError("invalid threshold")
         except ValueError:
             threshold = 20
-            if not dry:
-                with contextlib.suppress(Exception):
-                    dfd = directory(state_dir(env))
-                    try:
-                        log(dfd, "invalid threshold; using 20 minutes")
-                    finally:
-                        os.close(dfd)
-                        dfd = None
+            invalid_threshold = True
         result = read_ready(ctx)
         stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"])) if result.items else 0
-        dfd = directory(state_dir(env))
-        lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = read_state(dfd)
+        try:
+            dfd = directory(state_dir(env), create=not dry)
+        except FileNotFoundError:
+            if not dry:
+                raise
+        if dfd is None:
+            state = {}
+        else:
+            if not dry:
+                # Check existing files before creating or writing anything.
+                for name in ("idlealarm.json", "idlealarm.lock", "idlealarm.log", "idlealarm.log.1"):
+                    try:
+                        existing = safe_file(dfd, name, os.O_RDONLY, capped=name == "idlealarm.json")
+                    except FileNotFoundError:
+                        continue
+                    os.close(existing)
+                lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state = read_state(dfd)
+            if invalid_threshold and not dry:
+                log(dfd, "invalid threshold; using 20 minutes")
         if not result.items:
             if state and not dry:
                 publish(dfd, {})
@@ -215,6 +260,8 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             else:
                 publish(dfd, {**identity, "status": "notify-failed", "attempts": attempts + 1, "last_attempt": now})
         return "alarm"
+    except OSError:
+        return "error"
     except Exception:
         if not dry:
             with contextlib.suppress(Exception):

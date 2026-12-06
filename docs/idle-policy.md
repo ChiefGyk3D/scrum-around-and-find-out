@@ -66,7 +66,7 @@ the idle alarm environment file in the SAFO configuration directory; it has no d
 (default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
 allows writes to the latter. If changing it with `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied
 unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. State files with duplicate JSON keys are rejected without changing the state or sending a notification.
-`safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without sending an alert.
+`safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without creating, locking, logging, or publishing state. State files and their final directory must be private to the user. The log rotates at 64 KiB to `idlealarm.log.1`.
 The first detection writes a counts-only line to `idlealarm.log` as a fallback when notifications fail. Failed notifications retry no more than once per 15 minutes, up to six attempts; a changed Ready set or transcript re-arms the alarm.
 The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
 unavailable board, notifier, or transcript data limit what this mechanism can observe.
