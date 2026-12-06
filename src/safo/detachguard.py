@@ -9,7 +9,10 @@ import itertools
 import json
 import os
 import re
+import stat
 import sys
+from pathlib import Path
+from typing import Any
 
 from safo import bounded, guardlog, hooks, idlecheck, output
 
@@ -75,7 +78,25 @@ def substitution(command: str, start: int, level: int) -> tuple[str, int]:
 
 
 def long_job_config() -> frozenset[str]:
-    cfg = idlecheck.load_config(os.environ)
+    path = Path(os.environ.get("HOME", "")) / ".config" / "safo" / "idle-check.json"
+    data: Any
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        data = {}
+    else:
+        with os.fdopen(fd, "rb") as config:
+            info = os.fstat(config.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > idlecheck.INPUT_CAP:
+                raise ValueError("unsafe config")
+            raw = config.read(idlecheck.INPUT_CAP + 1)
+        if len(raw) > idlecheck.INPUT_CAP:
+            raise ValueError("oversize config")
+        data = bounded.loads(raw) if raw else {}
+    cfg = data if isinstance(data, dict) else {}
+    idle = cfg.get("idle")
+    if isinstance(idle, dict):
+        cfg = {**cfg, **idle}
     value = cfg.get("long_jobs", list(LONG_JOBS))
     if "SAFO_DETACH_LONG_JOBS" in os.environ:
         value = bounded.loads(os.environ["SAFO_DETACH_LONG_JOBS"])

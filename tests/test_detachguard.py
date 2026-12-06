@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import io
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from safo import detachguard, guardlog, hooks
+from safo import detachguard, guardlog, hooks, idlecheck
 
 
 @pytest.mark.parametrize(
@@ -216,3 +219,48 @@ def test_segment_detachment(command: str, denied: bool) -> None:
 )
 def test_comment_requires_new_word(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
+
+
+@pytest.mark.parametrize("kind", ["oversized", "symlink", "fifo"])
+def test_unsafe_config_defaults_promptly(tmp_path: Path, kind: str) -> None:
+    folder = tmp_path / ".config/safo"
+    folder.mkdir(parents=True)
+    path = folder / "idle-check.json"
+    if kind == "oversized":
+        with path.open("wb") as file:
+            file.truncate(idlecheck.INPUT_CAP + 1)
+    elif kind == "symlink":
+        target = tmp_path / "target"
+        target.write_text('{"long_jobs": []}')
+        path.symlink_to(target)
+    else:
+        os.mkfifo(path)
+    env = {**os.environ, "HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path)}
+    env.pop("SAFO_DETACH_LONG_JOBS", None)
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest &"}})
+    result = subprocess.run(
+        [sys.executable, "-c", "from safo.detachguard import run; run()"],
+        input=event,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=2,
+        check=True,
+    )
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
+
+
+def test_foreign_owner_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".config/safo"
+    folder.mkdir(parents=True)
+    (folder / "idle-check.json").write_text('{"long_jobs": []}')
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(folder).st_uid + 1)
+    assert (
+        json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest &"))["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-config"
