@@ -47,10 +47,9 @@ and never enable the software-key opt-in. The verified principal must match any
 principal included in the signed record. Use a bounded verifier timeout and
 refuse all verifier errors.
 
-The current signer parser requires the broker namespace even though the
-verifier accepts a namespace argument. Stage A must make trust parsing explicitly
-purpose-aware, retaining the broker's existing strict namespace checks and
-using a separately scoped signer entry for this purpose. A broker signature,
+Enrollment uses a separate allowed-signers file for each purpose. Model approval
+entries bind the model approval namespace; broker entries bind the broker
+namespace. Enrolling a key for the broker does not let it approve models. A broker signature,
 dry-run signature, or approval for another purpose must never verify here. Do
 not change the broker's trust policy as a side effect.
 

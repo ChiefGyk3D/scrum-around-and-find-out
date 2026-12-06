@@ -37,6 +37,8 @@ from safo.errors import ConfigError
 from safo.gemini import RefusedError
 
 NAMESPACE = "safo-gemini-approval"
+MODEL_APPROVAL_NAMESPACE = "safo-model-approval-v1"
+ENROLL_NAMESPACES = (NAMESPACE, MODEL_APPROVAL_NAMESPACE)
 DRYRUN_NAMESPACE = "safo-gemini-approval-dryrun"
 HARDWARE_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
 SOFTWARE_TYPES = ("ssh-ed25519",)
@@ -214,7 +216,10 @@ def _window_time(value: str, name: str, number: int) -> dt.datetime:
         raise RefusedError(f"allowed-signers line {number}: {name} is not a real time") from None
 
 
-def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.datetime | None]:
+def _check_options(
+    options: str, number: int, *, enroll_namespace: str = NAMESPACE
+) -> tuple[dt.datetime | None, dt.datetime | None]:
+    _check_enroll_namespace(enroll_namespace)
     namespaces_ok = False
     after: dt.datetime | None = None
     before: dt.datetime | None = None
@@ -227,8 +232,8 @@ def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.da
                 "touch; it is refused"
             )
         if name == "namespaces":
-            if value.strip('"') != NAMESPACE:
-                raise RefusedError(f'allowed-signers line {number}: namespaces must be exactly "{NAMESPACE}"')
+            if value.strip('"') != enroll_namespace:
+                raise RefusedError(f'allowed-signers line {number}: namespaces must be exactly "{enroll_namespace}"')
             namespaces_ok = True
         elif name == "valid-after":
             after = _window_time(value.strip('"'), name, number)
@@ -239,7 +244,7 @@ def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.da
     if after is not None and before is not None and before <= after:
         raise RefusedError(f"allowed-signers line {number}: valid-before must be later than valid-after")
     if not namespaces_ok:
-        raise RefusedError(f'allowed-signers line {number}: the key must be bound with namespaces="{NAMESPACE}"')
+        raise RefusedError(f'allowed-signers line {number}: the key must be bound with namespaces="{enroll_namespace}"')
     return after, before
 
 
@@ -269,10 +274,16 @@ def _valid_blob(blob: bytes, key_type: str) -> bool:
         return False
 
 
-def parse_signers(text: str) -> list[Enrolled]:
+def _check_enroll_namespace(enroll_namespace: str) -> None:
+    if enroll_namespace not in ENROLL_NAMESPACES:
+        raise RefusedError("unknown enrollment namespace")
+
+
+def parse_signers(text: str, *, enroll_namespace: str = NAMESPACE) -> list[Enrolled]:
     """Strict: one principal label per key, only the namespace and validity options, only ed25519 and sk key types, no
     `no-touch-required`, no certificate authority, no duplicate label or key. A `# safo: <label> <flag>` comment line
     is the written opt-in for a software key (`allow-software`) or a PIN requirement (`require-pin`)."""
+    _check_enroll_namespace(enroll_namespace)
     keys: list[Enrolled] = []
     flags: dict[str, set[str]] = {}
     for number, raw in enumerate(text.splitlines(), 1):
@@ -299,7 +310,7 @@ def parse_signers(text: str) -> list[Enrolled]:
         if len(rest) < 2:
             raise RefusedError(f"allowed-signers line {number}: expected key type and key")
         key_type, b64 = rest[0], rest[1]
-        after, before = _check_options(options, number)
+        after, before = _check_options(options, number, enroll_namespace=enroll_namespace)
         if key_type not in KEY_TYPES:
             raise RefusedError(f"allowed-signers line {number}: key type {key_type[:40]!r} is not accepted")
         try:
@@ -372,8 +383,12 @@ class Roster:
         return key.fingerprint in self.revoked_prints
 
 
-def load_roster(trust: Trust) -> Roster:
-    keys = parse_signers(read_trust_file(trust.signers, trust.uid, "allowed-signers file").decode("utf-8", "replace"))
+def load_roster(trust: Trust, *, enroll_namespace: str = NAMESPACE) -> Roster:
+    _check_enroll_namespace(enroll_namespace)
+    keys = parse_signers(
+        read_trust_file(trust.signers, trust.uid, "allowed-signers file").decode("utf-8", "replace"),
+        enroll_namespace=enroll_namespace,
+    )
     present = os.path.lexists(trust.revoked)
     prints: frozenset[str] = frozenset()
     if present or trust.revocation_required:  # required: a missing list is read, and refused, not treated as empty
@@ -544,12 +559,14 @@ def verify(
     trust: Trust, payload: bytes, armor: str, *, namespace: str = NAMESPACE, now: dt.datetime | None = None
 ) -> Verified:
     """Who signed `payload`, or why nobody who counts did. Every refusal is a RefusedError."""
+    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE):
+        raise RefusedError("unknown verification namespace")
     info = parse_signature(armor)
     if info.namespace != namespace:
         raise RefusedError("the signature was made for another purpose (wrong namespace)")
     if info.hashalg not in ("sha256", "sha512"):
         raise RefusedError("the signature uses a hash that is not accepted")
-    roster = load_roster(trust)
+    roster = load_roster(trust, enroll_namespace=NAMESPACE if namespace == DRYRUN_NAMESPACE else namespace)
     key = next((k for k in roster.keys if k.blob == info.blob), None)
     if key is None:
         raise RefusedError("the approval was not signed by an enrolled key")

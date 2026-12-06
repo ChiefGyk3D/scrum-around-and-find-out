@@ -677,3 +677,36 @@ def test_the_label_ssh_keygen_names_must_be_the_one_that_was_checked(rig: Rig, m
     monkeypatch.setattr(subprocess, "run", lying)
     with refused("does not match the one"):
         geminisign.verify(rig.trust(), PAYLOAD, armor)
+
+
+def test_purpose_bound_rosters(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    model = "safo-model-approval-v1"
+    broker_line = signers_line("yubikey-a", rig.a.with_suffix(".pub"))
+    model_line = broker_line.replace(NAMESPACE, model)
+    rig.set_signers(model_line)
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust())
+    assert len(geminisign.load_roster(rig.trust(), enroll_namespace=model).keys) == 1
+    rig.set_signers(broker_line)
+    assert len(geminisign.load_roster(rig.trust()).keys) == 1
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust(), enroll_namespace=model)
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust(), enroll_namespace="unknown")
+    for wide in ("*", f"{model},{NAMESPACE}"):
+        rig.set_signers(broker_line.replace(NAMESPACE, wide))
+        with refused("namespace"):
+            geminisign.load_roster(rig.trust(), enroll_namespace=model)
+
+
+@pytest.mark.needs_ssh_keygen
+def test_model_signature_uses_model_roster_and_unknown_purpose_refused(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    model = "safo-model-approval-v1"
+    rig.set_signers(signers_line("yubikey-a", rig.a.with_suffix(".pub")).replace(NAMESPACE, model))
+    assert geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace=model), namespace=model).label == "yubikey-a"
+    with refused("namespace"):
+        geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace="unknown"), namespace="unknown")
