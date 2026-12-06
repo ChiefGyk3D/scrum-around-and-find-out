@@ -310,3 +310,11 @@ quoted words containing a brace are treated conservatively as expansions.
 A brace list anywhere on a line with a Gemini-risk option is blocked, including inside a quoted shell command or after a wrapper. A brace list alone is not a Gemini-risk signal. Shell backslash-newline continuations are folded before analysis; an even run of backslashes does not continue the line. Unreadable and oversized lines are handled conservatively.
 
 `LINE_CAP` bounds how much of a line is analyzed in depth; the initial scans still take linear time in the event size. Callers must bound event size externally.
+
+For the shell-command check, a quoted here-document written by `cat` to a file can contain literal escape patterns
+and tool names without pairing them as an escape-built command. This narrow exception requires no network or secret
+tool, Gemini word, or command substitution outside the body; other Gemini and protected-material checks still read it.
+
+The destination must be an unquoted ASCII relative path of at most 200 characters and four components, each 1–64 characters beginning with a letter, digit or underscore and otherwise containing only letters, digits, underscores, dots or hyphens, with no component ending in a dot. The final component must have a non-empty stem containing only letters, digits, underscores or hyphens, followed by exactly one case-sensitive extension: `.md`, `.txt`, `.csv`, `.log` or `.prompt`. Structured configuration types (`.json`, `.yaml` and `.yml`) are excluded on purpose because tools can execute commands from them.
+
+The guard decides from command text only: it does not detect a symlink, FIFO or special file staged under an allowed relative name by an earlier command. It also cannot detect a shell function, alias (with alias expansion enabled), or PATH entry staged by an earlier command that shadows the command word `cat`; like the staged symlink, this shell state is outside the text being checked. A script written this way and run by a later command is checked only by file name and command text; this guard is a speed bump against accidents, not a sandbox. Write script files with the file-writing tool.

@@ -1519,6 +1519,67 @@ def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
         return False
 
 
+_HEREDOC_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
+
+
+def _safe_heredoc_destination(raw: str, tick: Callable[[], None]) -> bool:
+    """Allow only bounded, literal relative names without inspecting the filesystem."""
+    tick()
+    if not raw or len(raw) > 200:
+        return False
+    parts = raw.split("/")
+    if len(parts) > 4 or any(not _HEREDOC_COMPONENT.fullmatch(part) or part.endswith(".") for part in parts):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*\.(?:md|txt|csv|log|prompt)", parts[-1], re.ASCII))
+
+
+def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
+    """Prove the limited cat-to-file shape and return its text without the literal body."""
+    lines = command.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        match = re.fullmatch(r"[ \t]*cat[ \t]+>[^\n]*?<<[ \t]*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\n", line)
+        if not match:
+            continue
+        end = next((j for j in range(index + 1, len(lines)) if lines[j].rstrip("\n") == match.group(2)), None)
+        if end is None or index != 0 or any(line.strip() for line in lines[end + 1 :]):
+            return None
+        outer = "".join(lines[: index + 1] + lines[end:])
+        if (
+            "<<" in "".join(lines[:index] + lines[end + 1 :])
+            or re.search(r"\$\(|`|[<>]\(", outer)
+            or "gemini" in command.lower()
+        ):
+            return None
+        try:
+            units = shellunits.parse(outer, shellunits._Counter(), tick)
+            owners = [u for u in units if u.heredocs]
+            if len(units) != 1 or len(owners) != 1 or len(owners[0].heredocs) != 1:
+                return None
+            owner = owners[0]
+            if (
+                not owner.heredocs[0].quoted
+                or len(owner.words) != 1
+                or owner.words[0].value != "cat"
+                or len(owner.redirs) != 1
+                or owner.redirs[0][0] != ">"
+                or not _safe_heredoc_destination(owner.redirs[0][1].raw, tick)
+            ):
+                return None
+            if sum(u.pipe == owner.pipe for u in units) != 1:
+                return None
+            destination = owner.redirs[0][1].raw
+            start = outer.index(destination, outer.index(">") + 1)
+            outer = outer[:start] + outer[start + len(destination) :]
+            if _NETWORK_TOOL.search(_strip(outer).lower()) or _SECRET_TOOL.search(_strip(outer).lower()):
+                return None
+        except TimeoutError:
+            raise
+        except Exception:
+            return None
+        return outer
+    return None
+
+
 def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
     """The old classification. `soft=False` leaves out the three classes the proof may relax (a project or config name,
     an expansion beside the secret tool, a word built from escapes), so what it finds is never relaxed."""
@@ -1542,8 +1603,12 @@ def _classify(command: str, tick: Callable[[], None], soft: bool) -> str | None:
         if soft and secret_tool and any(_SHELL_CONFIG.search(v) for v in (low, pre_low)):
             found = found or SHELL_STORE
     tick()
-    built = bool(CONCEAL.search(command.lower()) or CONCEAL.search(_join(command).lower()))
-    if soft and found is None and built and (network or secret_tool):
+    built_command = _quoted_heredoc_outer(command, tick) if soft else None
+    built_text = built_command if built_command is not None else command
+    built_network = network if built_command is None else bool(_NETWORK_TOOL.search(_strip(built_command).lower()))
+    built_secret = secret_tool if built_command is None else bool(_SECRET_TOOL.search(_strip(built_command).lower()))
+    built = bool(CONCEAL.search(built_text.lower()) or CONCEAL.search(_join(built_text).lower()))
+    if soft and found is None and built and (built_network or built_secret):
         found = SHELL_BUILT
     if soft and found is None and secret_tool and (_DOLLAR.search(command) or "`" in command):
         found = SHELL_TOOL
