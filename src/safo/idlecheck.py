@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 from safo import output
 from safo.bounded import loads
@@ -834,7 +834,9 @@ def scan_queue_sources(
             )
             notes += pr_notes
             if ttl and not pr_notes:
-                read_before_deadline(lambda: store_prs(env, repos, prs, now), deadline)
+                read_before_deadline(
+                    lambda: store_prs(env, repos, cast(list[tuple[str, dict[str, Any]]], prs), now), deadline
+                )
     except TimeoutError:
         notes.append("prs: the pull requests could not be read in time")
         prs = []
