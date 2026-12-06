@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,12 @@ def test_decisions_and_rearm(tmp_path: Any, monkeypatch: Any) -> None:
     os.utime(file, (100, 100))
     env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
     sent: list[str] = []
-    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
+
+    def record_notification(text: str, env: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record_notification)
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     assert idlealarm.check(env, 2000) == "no ready cards"
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
@@ -129,7 +135,12 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path: Any, monkeypatch: Any, 
     }
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
     sent: list[str] = []
-    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
+
+    def record_notification(text: str, env: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record_notification)
     assert idlealarm.check(env, 1202) == "alarm"
     assert "20 minutes" in sent[0]
     assert "invalid threshold" in (state / "idlealarm.log").read_text()
@@ -244,7 +255,11 @@ def test_notification_arguments_and_environment(monkeypatch: Any) -> None:
         def wait(self, timeout: float) -> int:
             return 0
 
-    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)) or Child())
+    def popen(*args: Any, **kwargs: Any) -> Child:
+        calls.append((args, kwargs))
+        return Child()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     idlealarm.notify("--leading text", {"SECRET_VALUE": "secret", "DISPLAY": ":1", "PATH": "/hostile"})
     args, kwargs = calls[0]
     assert args[0] == ["/usr/bin/notify-send", "--", "SAFO idle alarm", "--leading text"]
@@ -501,7 +516,12 @@ def test_corrupt_state_recovers_without_repeat(tmp_path: Path, monkeypatch: Any)
     env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
     sent: list[str] = []
-    monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text) or True)
+
+    def record_notification(text: str, env: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(idlealarm, "notify", record_notification)
     idlealarm.check(env, 2000)
     assert (state / "idlealarm.json.bad").read_text() == '{"status": 7}'
     idlealarm.check(env, 2001)
@@ -521,3 +541,15 @@ def test_environment_file_is_optional() -> None:
     service = configparser.ConfigParser(interpolation=None)
     service.read(Path(__file__).resolve().parents[1] / "packaging/idlealarm/safo-idlealarm.service")
     assert service["Service"]["EnvironmentFile"].startswith("-")
+
+
+def test_idlealarm_typechecks() -> None:
+    root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, "-m", "mypy", "src/safo/idlealarm.py", "tests/test_idlealarm_900.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

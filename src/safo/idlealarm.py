@@ -284,7 +284,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             if invalid_threshold and not dry:
                 log(dfd, "invalid threshold; using 20 minutes")
         if not result.items:
-            if state and not dry:
+            if state and not dry and dfd is not None:
                 publish(dfd, {})
             return "no ready cards"
         if now - stamp / 1e9 < threshold * 60:
@@ -299,7 +299,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
         attempts = state.get("attempts", 0) if same and state.get("status") == "notify-failed" else 0
         if attempts and (attempts >= 6 or now - state["last_attempt"] < 900):
             return "notify-failed"
-        if not dry:
+        if not dry and dfd is not None:
             text = f"{len(result.items)} ready cards; no transcript activity for {threshold} minutes"
             if not attempts:
                 log(dfd, text)
