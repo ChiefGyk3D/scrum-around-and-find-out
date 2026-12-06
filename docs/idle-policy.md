@@ -61,13 +61,14 @@ has the last unanswered message.
 
 ## Mechanism 6: out-of-session alarm
 
-The service uses `/usr/bin/env` to find `safo` on the unit’s PATH; ensure the installed command is on that PATH. Its oneshot startup is bounded by `TimeoutStartSec=45`.
-
-The user timer checks every five minutes. Set `SAFO_IDLEALARM_TRANSCRIPTS` to the lead transcript directory in
-the idle alarm environment file in the SAFO configuration directory; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
-(default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
-allows writes to the latter. If changing it with `SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied
-unit too. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. Diagnostics share one hourly limit when valid state can be written; the alarm fallback is separate. The startup deadline exits silently. State files with duplicate JSON keys are rejected without changing the state or sending a notification. A state with an invalid status is moved to quarantine and the check continues with empty state. Obstructing entries are removed safely when possible; otherwise a bounded numbered quarantine is used, replacing the oldest safe entry when full. If every numbered entry is obstructed, recovery stops safely.
+The service uses an absolute command path and pins its system PATH and state directory. Replace the template's
+`ExecStart` path with the installed absolute path before enabling the timer. Its oneshot startup is bounded by
+`TimeoutStartSec=45`. The user timer checks every five minutes. The transcript directory has no default; when unset,
+the alarm degrades silently. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240 (default 20).
+The unit pins the state directory to the user's local state directory and permits writes there. If changing
+`SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied unit too. There is no environment file because
+its values could override the pinned PATH and state directory. Configure the threshold and transcript directory
+with an owner-managed service drop-in instead. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. Diagnostics share one hourly limit when valid state can be written; the alarm fallback is separate. The startup deadline exits silently. State files with duplicate JSON keys are rejected without changing the state or sending a notification. A state with an invalid status is moved to quarantine and the check continues with empty state. Obstructing entries are removed safely when possible; otherwise a bounded numbered quarantine is used, replacing the oldest safe entry when full. If every numbered entry is obstructed, recovery stops safely.
 `safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without creating, locking, logging, or publishing state. State files and their final directory must be private to the user. State publication, quarantine, and log rotation sync the file before renaming and the directory afterward. The log rotates at 64 KiB to `idlealarm.log.1`.
 Transcript scans stop after 20,000 entries, eight directory levels, or five seconds of the check; exhaustion is recorded as a count and produces no alarm. Zero timestamps and timestamps over five minutes in the future are unavailable. A backward wall-clock step re-arms the alarm.
 State uses a versioned schema; invalid records are quarantined before the alarm recovers.
@@ -78,14 +79,25 @@ The CLI has a 25-second deadline. Python cannot bound a process in uninterruptib
 The measure is idle gaps over 20 minutes with Ready cards = 0 notifications missed. The five-minute schedule and
 unavailable board, notifier, or transcript data limit what this mechanism can observe.
 
-From the repository root, the owner can install the templates after setting the transcript directory in the environment
-file (systemd EnvironmentFile syntax, one `KEY=value` per line):
+From the repository root, the owner can install the templates, replace the command path in the copied service,
+and create a drop-in before enabling the timer:
 
 ```sh
-mkdir -p ~/.config/systemd/user ~/.config/safo ~/.local/state/safo
+mkdir -p ~/.config/systemd/user ~/.local/state/safo
 cp packaging/idlealarm/safo-idlealarm.{service,timer} ~/.config/systemd/user/
-# Create the idle alarm environment file with the transcript directory setting
-printf '%s\n' 'SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts' > ~/.config/safo/idlealarm'.'env
+# Edit the copied service and set ExecStart to the installed absolute command path.
+systemctl --user edit safo-idlealarm'.'service
+```
+
+Enter these lines in the drop-in, replacing the transcript path with the owner's absolute directory:
+
+```ini
+[Service]
+Environment=SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts
+Environment=SAFO_IDLEALARM_MINUTES=20
+```
+
+```sh
 systemctl --user daemon-reload
 systemctl --user enable --now safo-idlealarm'.'timer
 ```

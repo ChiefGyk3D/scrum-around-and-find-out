@@ -3,8 +3,9 @@ Description=SAFO out-of-session idle alarm
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env safo idlealarm check
-EnvironmentFile=-%h/.config/safo/idlealarm.env
+ExecStart=%h/.local/bin/safo idlealarm check
+Environment=PATH=/usr/bin:/bin
+Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo
 NoNewPrivileges=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

@@ -82,7 +82,7 @@ def test_failure_and_unsafe_state(tmp_path: Any, monkeypatch: Any) -> None:
 
 def test_units() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
-    service = configparser.ConfigParser(interpolation=None)
+    service = configparser.ConfigParser(interpolation=None, strict=False)
     service.read(root / "safo-idlealarm.service")
     for key in (
         "NoNewPrivileges",
@@ -150,7 +150,7 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path: Any, monkeypatch: Any, 
 
 def test_hardening_values() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
-    service = configparser.ConfigParser(interpolation=None)
+    service = configparser.ConfigParser(interpolation=None, strict=False)
     assert service.read(root / "safo-idlealarm.service")
     required = {
         "PrivateDevices": "yes",
@@ -171,20 +171,30 @@ def test_hardening_values() -> None:
         "MemoryMax": "256M",
         "CPUQuota": "50%",
         "TimeoutStartSec": "45",
-        "ExecStart": "/usr/bin/env safo idlealarm check",
         "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX",
     }
     for key, value in required.items():
         assert service["Service"][key] == value
     assert "RuntimeMaxSec" not in service["Service"]
-    timer = configparser.ConfigParser(interpolation=None)
+    timer = configparser.ConfigParser(interpolation=None, strict=False)
     assert timer.read(root / "safo-idlealarm.timer")
     assert timer["Timer"]["Unit"] == "safo-idlealarm.service"
 
 
+def test_idlealarm_unit_execution_policy() -> None:
+    unit = (Path(__file__).resolve().parents[1] / "packaging/idlealarm/safo-idlealarm.service").read_text()
+    lines = unit.splitlines()
+    assert not any(line.startswith("EnvironmentFile=") for line in lines)
+    command = next(line.removeprefix("ExecStart=") for line in lines if line.startswith("ExecStart="))
+    assert command.startswith(("/", "%h/"))
+    assert "/usr/bin/env" not in command
+    assert "Environment=PATH=/usr/bin:/bin" in lines
+    assert "Environment=SAFO_IDLEALARM_STATE_DIR=%h/.local/state/safo" in lines
+
+
 def test_units_forbidden_relaxations() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
-    service = configparser.ConfigParser(interpolation=None)
+    service = configparser.ConfigParser(interpolation=None, strict=False)
     assert service.read(root / "safo-idlealarm.service")
     forbidden = {"User": "root", "PrivateNetwork": "no"}
     for key, value in forbidden.items():
@@ -546,12 +556,6 @@ def test_missing_configuration_error_is_rate_limited(tmp_path: Path, monkeypatch
         assert idlealarm.check(env, now) == "error"
     assert len((tmp_path / "state" / "idlealarm.log").read_text().splitlines()) == 1
     assert capsys.readouterr() == ("", "")
-
-
-def test_environment_file_is_optional() -> None:
-    service = configparser.ConfigParser(interpolation=None)
-    service.read(Path(__file__).resolve().parents[1] / "packaging/idlealarm/safo-idlealarm.service")
-    assert service["Service"]["EnvironmentFile"].startswith("-")
 
 
 def test_idlealarm_typechecks() -> None:
