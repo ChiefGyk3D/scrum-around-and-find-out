@@ -25,10 +25,8 @@ Nothing here repeats any text of the brief in a reason.
 from __future__ import annotations
 
 import dataclasses
-import os
 import re
 import shlex
-import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1521,60 +1519,83 @@ def _store_words_are_data(command: str, tick: Callable[[], None]) -> bool:
         return False
 
 
-# Extend this tuple when another startup or autoload basename must be protected.
-_HEREDOC_DENIED_NAMES = (
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".zshrc",
-    ".zshenv",
-    ".zprofile",
-    ".bash_logout",
-    ".inputrc",
-    ".gitconfig",
-    ".npmrc",
-    ".pypirc",
-    "authorized_keys",
+_HEREDOC_DENIED_NAMES = frozenset(
+    [
+        "makefile",
+        "gnumakefile",
+        "dockerfile",
+        "jenkinsfile",
+        "vagrantfile",
+        "conftest.py",
+        "setup.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "__init__.py",
+        "package.json",
+        "pyproject.toml",
+        "tox.ini",
+        "noxfile.py",
+        "rakefile",
+        "gemfile",
+        "authorized_keys",
+        "crontab",
+        "sudoers",
+        "profile",
+        "bashrc",
+        "zshrc",
+        "config",
+    ]
 )
-_HEREDOC_SPECIAL_ROOTS = ("/dev", "/proc", "/sys", "/run")
+_HEREDOC_DENIED_EXTENSIONS = frozenset(
+    [
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".py",
+        ".pl",
+        ".rb",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".php",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".service",
+        ".timer",
+        ".socket",
+        ".desktop",
+        ".plist",
+        ".cron",
+        ".conf",
+        ".rules",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".exe",
+        ".bin",
+        ".run",
+        ".command",
+        ".pth",
+        ".rc",
+    ]
+)
+_HEREDOC_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
 
 
 def _safe_heredoc_destination(raw: str, tick: Callable[[], None]) -> bool:
-    """Prove a literal destination resolves to an ordinary non-executable file or a new file."""
+    """Allow only bounded, literal relative names without inspecting the filesystem."""
     tick()
-    if not raw or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+    if not raw or len(raw) > 200:
         return False
-    if any(c in raw for c in "$`~*?[]{}\\'\""):
+    parts = raw.split("/")
+    if len(parts) > 4 or any(not _HEREDOC_COMPONENT.fullmatch(part) or part.endswith(".") for part in parts):
         return False
-    try:
-        parent, name = os.path.split(raw)
-        if not name or name in (".", ".."):
-            return False
-        resolved_parent = os.path.realpath(parent or ".", strict=True)
-        tick()
-        if not stat.S_ISDIR(os.stat(resolved_parent).st_mode):
-            return False
-        path = os.path.join(resolved_parent, name)
-        if any(os.path.commonpath((path, root)) == root for root in _HEREDOC_SPECIAL_ROOTS):
-            return False
-        parts = path.split(os.sep)
-        if (
-            name in _HEREDOC_DENIED_NAMES
-            or any(parts[i : i + 2] in ([".git", "hooks"], [".config", "autostart"]) for i in range(len(parts) - 1))
-            or "/cron/" in path
-            or "/crontabs/" in path
-            or "/cron." in path
-        ):
-            return False
-        tick()
-        try:
-            mode = os.lstat(path).st_mode
-        except FileNotFoundError:
-            return True
-        return stat.S_ISREG(mode) and not mode & 0o111
-    except (OSError, ValueError):
-        return False
+    name = parts[-1].lower()
+    extension = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+    return name not in _HEREDOC_DENIED_NAMES and extension not in _HEREDOC_DENIED_EXTENSIONS
 
 
 def _quoted_heredoc_outer(command: str, tick: Callable[[], None]) -> str | None:
