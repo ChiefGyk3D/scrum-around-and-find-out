@@ -445,8 +445,9 @@ def main() -> int:
         except Exception:
             parse_failed = True
             denied = conservative(command, long_jobs)
-            with contextlib.suppress(Exception):
-                record(False, "detached-parse-conservative" if denied else "detached-parse")
+            if not denied:
+                with contextlib.suppress(Exception):
+                    record(False, "detached-parse")
         if denied:
             output.write(
                 sys.stdout,
@@ -461,8 +462,10 @@ def main() -> int:
                     }
                 ),
             )
-            if not parse_failed:
-                with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):
+                if parse_failed:
+                    record(False, "detached-parse-conservative")
+                else:
                     record(True)
     except Exception:
         with contextlib.suppress(Exception):

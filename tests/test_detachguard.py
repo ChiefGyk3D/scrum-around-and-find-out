@@ -428,8 +428,16 @@ def test_parse_failure_one_marker_allows(
 def test_conservative_failure_denies_even_if_log_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(detachguard, "record", lambda *args: (_ for _ in ()).throw(OSError()))
-    result = json.loads(invoke(monkeypatch, tmp_path, capsys, "pytest '&"))
+    emitted: list[str] = []
+
+    def fail_record(denied: bool, diagnostic: str = "detached-parse") -> None:
+        emitted.append(capsys.readouterr().out)
+        raise OSError
+
+    monkeypatch.setattr(detachguard, "record", fail_record)
+    invoke(monkeypatch, tmp_path, capsys, "pytest '&")
+    assert len(emitted) == 1
+    result = json.loads(emitted[0])
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "could not be parsed" in result["hookSpecificOutput"]["permissionDecisionReason"]
 
