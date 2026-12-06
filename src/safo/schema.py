@@ -138,6 +138,9 @@ class Tracking:
         str, ...
     ] = ()  # logins of bot accounts (`dependabot`): their pull requests need no linked issue
 
+    effort_exempt_closed: bool = False
+    effort_exempt_kinds: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True)
 class ThreatModel:
@@ -698,7 +701,19 @@ def _parse_gate_exempt(r: Reader, raw: object, key: str) -> tuple[str, ...]:
 
 
 def _parse_tracking(r: Reader, raw: object) -> Tracking:
-    m = r.mapping(raw, "rules.tracking", {"kind_field", "epic_field", "effort_field", "exempt_repos", "exempt_authors"})
+    m = r.mapping(
+        raw,
+        "rules.tracking",
+        {
+            "kind_field",
+            "epic_field",
+            "effort_field",
+            "exempt_repos",
+            "exempt_authors",
+            "effort_exempt_closed",
+            "effort_exempt_kinds",
+        },
+    )
     d = Tracking()
     exempt: list[str] = []
     for i, name in enumerate(_capped(r, m.get("exempt_repos", []), "rules.tracking.exempt_repos", MAX_EXEMPT)):
@@ -713,12 +728,21 @@ def _parse_tracking(r: Reader, raw: object) -> Tracking:
         if not LOGIN.fullmatch(text.lower().removesuffix("[bot]")):
             raise r.fail(f"rules.tracking.exempt_authors[{i}]", "expected a GitHub login")
         authors.append(text)
+    closed = m.get("effort_exempt_closed", False)
+    if not isinstance(closed, bool):
+        raise r.fail("rules.tracking.effort_exempt_closed", "expected a boolean")
+    kinds = tuple(
+        r.string(name, f"rules.tracking.effort_exempt_kinds[{i}]")
+        for i, name in enumerate(_capped(r, m.get("effort_exempt_kinds", []), "rules.tracking.effort_exempt_kinds", 20))
+    )
     return Tracking(
         r.string(m.get("kind_field", d.kind_field), "rules.tracking.kind_field", empty=True),
         r.string(m.get("epic_field", d.epic_field), "rules.tracking.epic_field", empty=True),
         r.string(m.get("effort_field", d.effort_field), "rules.tracking.effort_field", empty=True),
         tuple(exempt),
         tuple(authors),
+        closed,
+        kinds,
     )
 
 
@@ -862,6 +886,20 @@ def _cross_check(r: Reader, board: Board, agents_present: bool = False) -> None:
         if option not in {o.name for o in f.options}:
             listed = legacy_options_text([o.name for o in f.options])
             raise r.fail(path, f"{rep(option)} is not an option of {rep(field_name)} (options: {listed})")
+
+    tracking = rules.tracking
+    if tracking.effort_exempt_kinds:
+        path = "rules.tracking.effort_exempt_kinds"
+        kind = board.field_named(tracking.kind_field)
+        if kind is None or kind.type != "single_select":
+            raise r.fail(path, f"field {show(tracking.kind_field)} must be a single_select field in fields")
+        names = [option.name for option in kind.options]
+        for i, name in enumerate(tracking.effort_exempt_kinds):
+            if name not in names:
+                raise r.fail(
+                    f"{path}[{i}]",
+                    f"{show(name)} is not an option of {show(kind.name)} (options: {options_text(names)})",
+                )
 
     s = rules.status
     for key in ("opened", "reopened", "closed", "merged", "opened_pr", "draft_pr"):
