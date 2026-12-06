@@ -1,27 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
 import configparser
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from safo import idlealarm
+from safo.credentials import find_executable
 from safo.ready import Item, Result
 
 
-def result(*ids):
+def result(*ids: str) -> Result:
     return Result(tuple(Item(x, 1, "SECRET TITLE", "") for x in ids), 0, "")
 
 
-def test_decisions_and_rearm(tmp_path, monkeypatch):
+def test_decisions_and_rearm(tmp_path: Any, monkeypatch: Any) -> None:
     transcript = tmp_path / "transcripts"
     transcript.mkdir()
     file = transcript / "session"
     file.write_text("x")
     os.utime(file, (100, 100))
     env = {"SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(tmp_path / "state")}
-    sent = []
+    sent: list[str] = []
     monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text))
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     assert idlealarm.check(env, 2000) == "no ready cards"
@@ -38,7 +42,7 @@ def test_decisions_and_rearm(tmp_path, monkeypatch):
     assert len(sent) == 3
 
 
-def test_failure_and_unsafe_state(tmp_path, monkeypatch):
+def test_failure_and_unsafe_state(tmp_path: Any, monkeypatch: Any) -> None:
     t = tmp_path / "t"
     t.mkdir()
     (t / "x").write_text("x")
@@ -67,7 +71,7 @@ def test_failure_and_unsafe_state(tmp_path, monkeypatch):
     assert idlealarm.check(env, 2000) == "error"
 
 
-def test_units():
+def test_units() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/systemd"
     service = configparser.ConfigParser(interpolation=None)
     service.read(root / "safo-idlealarm.service")
@@ -88,7 +92,7 @@ def test_units():
     assert timer["Timer"]["OnUnitActiveSec"] == "5min"
 
 
-def test_cli_dry_run(tmp_path, monkeypatch):
+def test_cli_dry_run(tmp_path: Any, monkeypatch: Any) -> None:
     from safo.cli import _run
 
     transcript = tmp_path / "transcripts"
@@ -108,7 +112,7 @@ def test_cli_dry_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["4", "241", "invalid"])
-def test_invalid_threshold_falls_back_and_logs(tmp_path, monkeypatch, value):
+def test_invalid_threshold_falls_back_and_logs(tmp_path: Any, monkeypatch: Any, value: str) -> None:
     transcript = tmp_path / "transcripts"
     transcript.mkdir()
     session = transcript / "session"
@@ -122,7 +126,7 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path, monkeypatch, value):
         "SAFO_IDLEALARM_MINUTES": value,
     }
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
-    sent = []
+    sent: list[str] = []
     monkeypatch.setattr(idlealarm, "notify", lambda text, env: sent.append(text))
     assert idlealarm.check(env, 1202) == "alarm"
     assert "20 minutes" in sent[0]
@@ -130,14 +134,14 @@ def test_invalid_threshold_falls_back_and_logs(tmp_path, monkeypatch, value):
     assert "SECRET TITLE" not in (state / "idlealarm.log").read_text()
 
 
-def test_runtime_cap_fails_open(tmp_path, monkeypatch):
+def test_runtime_cap_fails_open(tmp_path: Any, monkeypatch: Any) -> None:
     import argparse
     import datetime
     import time
 
     from safo.context import LocalContext
 
-    def block(ctx):
+    def block(ctx: Any) -> Result:
         time.sleep(40)
         return result("a/b#1")
 
@@ -151,7 +155,7 @@ def test_runtime_cap_fails_open(tmp_path, monkeypatch):
     assert out.getvalue() == ""
 
 
-def test_hardening_values():
+def test_hardening_values() -> None:
     root = Path(__file__).resolve().parents[1] / "packaging/systemd"
     service = configparser.ConfigParser(interpolation=None)
     assert service.read(root / "safo-idlealarm.service")
@@ -174,7 +178,7 @@ def test_hardening_values():
 
 
 @pytest.mark.parametrize("minutes", [5, 240])
-def test_threshold_boundaries(tmp_path, monkeypatch, minutes):
+def test_threshold_boundaries(tmp_path: Any, monkeypatch: Any, minutes: int) -> None:
     transcript = tmp_path / "t"
     transcript.mkdir()
     session = transcript / "session"
@@ -187,10 +191,10 @@ def test_threshold_boundaries(tmp_path, monkeypatch, minutes):
     assert idlealarm.check(env, minutes * 60 + 1) == "alarm"
 
 
-def test_board_failure_exit_zero_silent(tmp_path, monkeypatch):
+def test_board_failure_exit_zero_silent(tmp_path: Any, monkeypatch: Any) -> None:
     from safo.cli import _run
 
-    def fail(ctx):
+    def fail(ctx: Any) -> None:
         raise OSError("board failed")
 
     monkeypatch.setattr(idlealarm, "read_ready", fail)
@@ -200,15 +204,15 @@ def test_board_failure_exit_zero_silent(tmp_path, monkeypatch):
     assert out.getvalue() == ""
 
 
-def test_untrusted_path_notifier_never_runs(tmp_path, monkeypatch):
+def test_untrusted_path_notifier_never_runs(tmp_path: Any, monkeypatch: Any) -> None:
     marker = tmp_path / "marker"
     fake = tmp_path / "notify-send"
     fake.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
     fake.chmod(0o755)
-    calls = []
-    real_find = idlealarm.find_executable
+    calls: list[Any] = []
+    real_find = find_executable
 
-    def find(name, env, **kwargs):
+    def find(name: Any, env: Any, **kwargs: Any) -> Any:
         found = real_find(name, env, **kwargs)
         calls.append(found)
         return found
@@ -219,17 +223,17 @@ def test_untrusted_path_notifier_never_runs(tmp_path, monkeypatch):
     assert not marker.exists()
 
 
-def test_notification_arguments_and_environment(monkeypatch):
-    calls = []
+def test_notification_arguments_and_environment(monkeypatch: Any) -> None:
+    calls: list[Any] = []
     monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: "/usr/bin/notify-send")
-    monkeypatch.setattr(idlealarm.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
     idlealarm.notify("--leading text", {"SECRET_VALUE": "secret", "DISPLAY": ":1", "PATH": "/hostile"})
     args, kwargs = calls[0]
     assert args[0] == ["/usr/bin/notify-send", "--", "SAFO idle alarm", "--leading text"]
     assert kwargs["env"] == {"DISPLAY": ":1", "PATH": "/usr/bin:/bin"}
 
 
-def test_missing_notifier_is_silent_and_logs(tmp_path, monkeypatch, capsys):
+def test_missing_notifier_is_silent_and_logs(tmp_path: Any, monkeypatch: Any, capsys: Any) -> None:
     transcript = tmp_path / "transcripts"
     transcript.mkdir()
     session = transcript / "session"
@@ -239,8 +243,8 @@ def test_missing_notifier_is_silent_and_logs(tmp_path, monkeypatch, capsys):
     env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
     monkeypatch.setattr(idlealarm, "find_executable", lambda *args, **kwargs: None)
-    calls = []
-    monkeypatch.setattr(idlealarm.subprocess, "run", lambda *args, **kwargs: calls.append(args))
+    calls: list[Any] = []
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(args))
     assert idlealarm.check(env, 2000) == "alarm"
     assert calls == []
     assert "1 ready cards" in (state / "idlealarm.log").read_text()
