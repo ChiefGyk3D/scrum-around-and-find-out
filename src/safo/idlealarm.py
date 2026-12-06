@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import boardmap
-from safo.bounded import loads
+from safo.bounded import DuplicateKeyError, loads
 from safo.context import LocalContext
 from safo.credentials import find_executable, find_gh
 from safo.modes import LocalMode, register_local
@@ -110,6 +110,8 @@ def read_state(dfd: int) -> dict[str, Any]:
             raise ValueError("state too large")
         try:
             value = loads(data)
+        except DuplicateKeyError as exc:
+            raise InvalidSchema("duplicate state key") from exc
         except ValueError as exc:
             if str(exc) == "nonfinite JSON number":
                 raise InvalidSchema("invalid number") from exc

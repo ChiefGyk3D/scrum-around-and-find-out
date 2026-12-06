@@ -22,7 +22,7 @@
 
 - Fix (#900): retry failed idle notifications with a bounded schedule and retain a counts-only fallback log.
 
-- Fix (#900): reject duplicate keys in idle alarm state and degrade silently.
+- Fix (#900): quarantine duplicate keys in idle alarm state and recover silently.
 
 - Fix (#900): keep idle alarm unit templates separate from the broker installer’s guarded unit collection.
 

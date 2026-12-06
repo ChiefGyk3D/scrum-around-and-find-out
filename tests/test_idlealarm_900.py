@@ -307,9 +307,14 @@ def test_duplicate_state_keys_degrade_silently(tmp_path: Any, monkeypatch: Any, 
     env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("notified"))
-    assert idlealarm.check(env, 2000) == "error"
-    assert state_file.read_text() == original
-    assert (state / "idlealarm.log").read_text() == "idle alarm check failed\n"
+    assert idlealarm.check(env, 2000) == "no ready cards"
+    quarantined = state / "idlealarm.json.bad"
+    assert quarantined.read_text() == original
+    assert json.loads(state_file.read_text()) == {"version": 1, "status": "quiet"}
+    assert idlealarm.check(env, 2001) == "no ready cards"
+    assert list(state.glob("idlealarm.json.bad*")) == [quarantined]
+    assert quarantined.read_text() == original
+    assert not (state / "idlealarm.log").exists()
     assert capsys.readouterr() == ("", "")
 
 
