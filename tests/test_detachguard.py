@@ -105,7 +105,7 @@ def test_large_fails_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsy
     start = time.monotonic()
     assert invoke(monkeypatch, tmp_path, capsys, "pytest & " + "x" * 1_000_000) == ""
     assert time.monotonic() - start < 2
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
 
 
 def test_entrypoint() -> None:
@@ -120,7 +120,7 @@ def test_depth_cap_fails_open(
 ) -> None:
     command = "echo " + "$(echo " * (detachguard.MAX_DEPTH + 1) + "pytest &" + ")" * (detachguard.MAX_DEPTH + 1)
     assert invoke(monkeypatch, tmp_path, capsys, command) == ""
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
 
 
 def test_custom_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -189,21 +189,21 @@ def test_scanner_exception_after_background_warns(
         ("$(echo pytest) &", True),
         ("$(which pytest) &", True),
         ("`echo pytest` &", True),
-        ("grep nohup pytest", False),
+        ("grep nohup pytest", True),
         ("echo nohup", False),
-        ("pytest; echo ok &", False),
+        ("pytest; echo ok &", True),
         ("pytest & echo ok", True),
         ("nohup pytest", True),
         ("FOO=1 nohup chain.sh a", True),
         ("a | pytest &", True),
         ("(pytest) &", True),
         ("{ pytest; } &", True),
-        ("pytest\necho ok &", False),
+        ("pytest\necho ok &", True),
         ("echo ok\npytest &", True),
         ("pytest &&  echo", False),
     ],
 )
-def test_segment_detachment(command: str, denied: bool) -> None:
+def test_cooccurrence_detachment(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
 
 
@@ -294,4 +294,64 @@ def test_utf8_byte_cap_fails_open(
     command = "pytest & " + "😀" * (detachguard.MAX_COMMAND // 4)
     assert len(command) < detachguard.MAX_COMMAND
     assert invoke(monkeypatch, tmp_path, capsys, command) == ""
-    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "detached-parse"
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest | cat &",
+        "cat | pytest &",
+        "if true; then pytest; fi &",
+        "while false; do pytest; done &",
+        "f(){ pytest; }; f &",
+        "case x in x) pytest &;; esac",
+        "env nohup pytest",
+        "command nohup pytest",
+        "exec nohup pytest",
+        "sudo nohup pytest",
+        "timeout 10 nohup pytest",
+        "xargs nohup pytest",
+        "(pytest) &",
+        "{ pytest; } &",
+        "$(echo pytest) &",
+    ],
+)
+def test_whole_command_denied(command: str) -> None:
+    assert detachguard.check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest",
+        "pytest && echo ok",
+        'echo "nohup pytest"',
+        "echo hi # nohup pytest",
+        "cmd 2>&1",
+        "cmd &> f",
+        "pytest --help",
+        "ls &",
+        "nohup sleep 1 &",
+    ],
+)
+def test_whole_command_allowed(command: str) -> None:
+    assert not detachguard.check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(" * 9000 + "x " * 9000 + ")" * 9000,
+        "&" * 60000,
+        "x " * 60000,
+        "$(echo " * 100 + "x" + ")" * 100,
+    ],
+)
+def test_work_budget_fails_open_promptly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    start = time.monotonic()
+    assert invoke(monkeypatch, tmp_path, capsys, command) == ""
+    assert time.monotonic() - start < 2
+    assert guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")[0]["diagnostic"] == "input-oversize"

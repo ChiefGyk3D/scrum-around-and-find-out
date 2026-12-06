@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings atomically, distinguish scanner errors after a background operator, and judge detached launches by command segment including substitution text. Emit a computed denial even when logging fails. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes.
+- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings atomically, distinguish scanner errors after a background operator, and judge detached launches by whole-command co-occurrence with bounded scanning. Emit a computed denial even when logging fails. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker

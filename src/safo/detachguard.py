@@ -7,7 +7,6 @@ import contextlib
 import datetime as dt
 import json
 import os
-import re
 import stat
 import sys
 from pathlib import Path
@@ -19,6 +18,8 @@ MAX_COMMAND = 65536
 MAX_DEPTH = 16
 MAX_WORDS = 128
 MAX_WORD_LENGTH = 128
+MAX_WORK = 32768
+MAX_TOKENS = 4096
 MESSAGE = (
     "A detached job never wakes the lead. Relaunch it as a Bash call with "
     "run_in_background true whose command is itself the job."
@@ -118,68 +119,77 @@ class DetachedScanError(Exception):
     """Scanning failed after an unquoted background operator."""
 
 
+class ScanBudgetError(Exception):
+    """The scanner exhausted its bounded work allowance."""
+
+
 def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) -> bool:
-    """Tokenize common shell syntax; report errors after a background operator."""
-    seen_background = [False]
+    """Find detach constructs and long-job sequences anywhere in the command."""
+    if len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND:
+        raise ScanBudgetError
+    patterns = {tuple(entry.split(" ")) for entry in long_jobs}
+    prefixes = {pattern[:i] for pattern in patterns for i in range(1, len(pattern) + 1)}
+    state: dict[str, Any] = {"work": 0, "tokens": 0, "detach": False, "long": False, "active": set()}
     try:
-        return _scan(command, long_jobs, _level, seen_background)
-    except DetachedScanError:
+        _scan(command, patterns, prefixes, state, _level)
+    except (ScanBudgetError, ValueError):
         raise
     except Exception as exc:
-        if seen_background[0]:
+        if state["detach"]:
             raise DetachedScanError from exc
         raise
+    return bool(state["detach"] and state["long"])
 
 
-def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background: list[bool]) -> bool:
-    if _level > MAX_DEPTH or len(command.encode("utf-8", "surrogatepass")) > MAX_COMMAND:
-        raise ValueError("oversize")
-    words: list[str] = []
+def _scan(
+    command: str, patterns: set[tuple[str, ...]], prefixes: set[tuple[str, ...]], state: dict[str, Any], level: int
+) -> None:
+    if level > MAX_DEPTH:
+        raise ScanBudgetError
+    state["work"] += len(command)
+    if state["work"] > MAX_WORK:
+        raise ScanBudgetError
     word: list[str] = []
-    word_started = False
+    started = False
+    unquoted = True
     pending: list[tuple[str, bool]] = []
-    denied = False
-    groups: list[list[str]] = []
-    detached_substitution = False
     quote = ""
     depth = 0
     i = 0
 
     def flush() -> None:
-        nonlocal word_started
-        if word_started:
-            words.append("".join(word))
-            word.clear()
-            word_started = False
-
-    def segment(background: bool = False) -> None:
-        nonlocal denied
-        flush()
-        names = [w.rsplit("/", 1)[-1] for w in words]
-        long = any(
-            names[i : i + len(parts)] == parts
-            for entry in long_jobs
-            for parts in [entry.split(" ")]
-            for i in range(len(names) - len(parts) + 1)
-        )
-        command_words = names[:]
-        while command_words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", command_words[0]):
-            command_words.pop(0)
-        wrapper = bool(command_words and command_words[0] in {"nohup", "setsid", "disown", "coproc"})
-        denied |= long and (background or wrapper)
-        if groups:
-            groups[-1].extend(words)
-        words.clear()
+        nonlocal started, unquoted
+        if not started:
+            return
+        state["tokens"] += 1
+        if state["tokens"] > MAX_TOKENS:
+            raise ScanBudgetError
+        value = "".join(word)
+        name = value.rsplit("/", 1)[-1]
+        if unquoted and value in {"nohup", "setsid", "disown", "coproc"}:
+            state["detach"] = True
+        active = {(*sequence, name) for sequence in state["active"]}
+        active.add((name,))
+        state["active"] = active & prefixes
+        if state["active"] & patterns:
+            state["long"] = True
+        word.clear()
+        started = False
+        unquoted = True
 
     while i < len(command):
         c = command[i]
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
-            body, end = substitution(command, i, _level + 1)
-            if check(body, long_jobs, _level + 1):
-                detached_substitution = True
             flush()
-            words.extend(re.findall(r"[A-Za-z0-9_./-]+", body))
-            word_started = True
+            try:
+                body, end = substitution(command, i, level + 1)
+            except ValueError as exc:
+                if str(exc) == "depth":
+                    raise ScanBudgetError from exc
+                raise
+            _scan(body, patterns, prefixes, state, level + 1)
+            started = True
+            unquoted = False
             i = end
             continue
         if quote:
@@ -195,16 +205,18 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
             i += 1
             continue
         if c in "'\"":
-            word_started = True
+            started = True
+            unquoted = False
             quote = c
         elif c == "\\":
             i += 1
             if i >= len(command):
                 raise ValueError("escape")
             if command[i] != "\n":
-                word_started = True
+                started = True
+                unquoted = False
                 word.append(command[i])
-        elif c == "#" and not word_started:
+        elif c == "#" and not started:
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
@@ -243,7 +255,8 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
             pending.append(("".join(delim), strip))
             continue
         elif c == "\n":
-            segment()
+            flush()
+            state["active"] = set()
             i += 1
             for delimiter, strip in pending:
                 while True:
@@ -259,41 +272,30 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
         elif c == "&":
             flush()
             if i + 1 < len(command) and command[i + 1] in "&>":
-                if command[i + 1] == "&":
-                    segment()
                 i += 1
-                if i + 1 < len(command) and command[i] == ">" and command[i + 1] == ">":
+                if command[i] == ">" and i + 1 < len(command) and command[i + 1] == ">":
                     i += 1
-            elif i and command[i - 1] in "><|":
-                pass
-            else:
-                segment(background=True)
-                seen_background[0] = True
+            elif not i or command[i - 1] not in "><|":
+                state["detach"] = True
+            state["active"] = set()
         elif c in "();|{}<> \t\r":
             flush()
             if c in "({":
                 depth += 1
-                groups.append([])
+                if depth + level > MAX_DEPTH:
+                    raise ScanBudgetError
             elif c in ")}":
-                if not groups:
-                    raise ValueError("parentheses")
-                segment()
-                grouped = groups.pop()
-                words.extend(grouped)
-                depth -= 1
-            elif c in ";|":
-                segment()
-        elif c == "`":
-            raise ValueError("backtick")
+                # A case arm can close with an unmatched parenthesis.
+                depth = max(0, depth - 1)
+            if c in ";|(){}":
+                state["active"] = set()
         else:
-            word_started = True
+            started = True
             word.append(c)
         i += 1
     flush()
     if quote or depth or pending:
         raise ValueError("incomplete")
-    segment()
-    return detached_substitution or denied
 
 
 def record(denied: bool, diagnostic: str = "detached-parse") -> None:
@@ -333,6 +335,10 @@ def main() -> int:
             long_jobs = LONG_JOBS
         try:
             denied = check(command, long_jobs)
+        except ScanBudgetError:
+            with contextlib.suppress(Exception):
+                record(False, "input-oversize")
+            return 0
         except DetachedScanError:
             with contextlib.suppress(Exception):
                 record(False, "unexpected")
