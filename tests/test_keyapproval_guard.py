@@ -98,3 +98,10 @@ def test_model_less_fork_token_requires_enabled_method() -> None:
     assert hooks.UNKNOWN_MODEL not in hooks.check_dispatch(doc, dispatch, False).rules
     doc = replace(doc, hooks=replace(doc.hooks, approval_methods=("key",)))
     assert hooks.UNKNOWN_MODEL in hooks.check_dispatch(doc, dispatch, False).rules
+
+
+def test_scalar_approval_method_default() -> None:
+    from safo.agentsfile import _hooks
+    from safo.schema import Reader
+
+    assert _hooks(Reader("test"), {}).approval_method == "token"
