@@ -6,8 +6,8 @@ The user-owned board answers REST on the `core` bucket: `PATCH users/<owner>/pro
 `{"fields": [{"id": <numeric field id>, "value": <option id | text | null>}]}` (verified 2026-11-07, read back
 before and after; see the project-board-rest-api memory note).
 Nothing here lists the board: an unmapped card is a `MapMiss`, and the one way to learn an item id is
-`resolve_item`, which asks the REST item finder (`items?q=<title>`) once and caches the answer only when exactly one
-item matches the issue's number and repository.
+`resolve_item`, which asks the REST item finder (`items?q=<title>`) across pages and caches the answer only when
+exactly one item matches the issue's number and repository.
 
 UNVERIFIED: the shape of the REST items listing (`id`, `content.number`, `content.repository_url`) is read
 defensively as documented and has not been exercised against the live board by this code; a listing that does not
@@ -37,6 +37,8 @@ from safo.errors import ApiError, ConfigError, MalformedDataError, RateLimitedEr
 DEFAULT_PROJECT = "users/ChiefGyk3D/projectsV2/3"
 MAX_MAP_BYTES = 524_288
 MAX_ITEMS = 5000
+RESOLVE_PAGE_SIZE = 50
+RESOLVE_MAX_PAGES = 100
 MAP_NAME = "boardmap.json"
 MAP_LOCK = "boardmap.lock"
 
@@ -266,7 +268,7 @@ def build_request(board: BoardMap, key: str, edits: Mapping[str, str | None]) ->
     if item_id is None:
         raise MapMiss(
             f"{key} is not in the board map; add it with --item-id N, or look it up once with --resolve "
-            "(two REST reads, then it is remembered); a board listing is never made"
+            "(then it is remembered)"
         )
     body = []
     for name, value in edits.items():
@@ -409,7 +411,7 @@ def _repo_matches(content: Mapping[str, Any], owner: str, repo: str) -> bool | N
 
 
 def resolve_item(board: BoardMap, transport: Transport, key: str) -> int:
-    """The item id for `key`: the map's, else two REST reads (the issue, then the item finder), cached if unique."""
+    """The item id for `key`: the map's, else REST reads (the issue, then every item page), cached if unique."""
     owner, repo, number = parse_key(key)
     if key in board.items:
         return board.items[key]
@@ -423,20 +425,45 @@ def resolve_item(board: BoardMap, transport: Transport, key: str) -> int:
     title = issue.get("title") if isinstance(issue, dict) else None
     if not isinstance(title, str) or not title:
         raise MalformedDataError(f"{key}: the issue has no title")
-    listing = _json_list(transport("GET", f"{board.project}/items?q={quote(title, safe='')}&per_page=50", None), key)
     found: set[int] = set()
-    for entry in listing:
-        content = entry.get("content") if isinstance(entry, dict) else None
-        if not isinstance(content, dict) or content.get("number") != number or isinstance(content.get("number"), bool):
-            continue
-        item_id = entry.get("id")
-        if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
-            raise MalformedDataError(f"{key}: an item has no usable id")
-        if _repo_matches(content, owner, repo) is not True:  # no repository identity is no match
-            continue
-        found.add(item_id)
+    from safo.cards import _next_cursor
+
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(RESOLVE_MAX_PAGES):
+        suffix = "" if cursor is None else f"&after={quote(cursor, safe='')}"
+        path = f"{board.project}/items?q={quote(title, safe='')}&per_page={RESOLVE_PAGE_SIZE}{suffix}"
+        reply = transport("GET", path, None)
+        listing = _json_list(reply, key)
+        for entry in listing:
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if (
+                not isinstance(content, dict)
+                or content.get("number") != number
+                or isinstance(content.get("number"), bool)
+            ):
+                continue
+            item_id = entry.get("id")
+            if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
+                raise MalformedDataError(f"{key}: an item has no usable id")
+            if _repo_matches(content, owner, repo) is True:
+                found.add(item_id)
+        cursor = _next_cursor(reply.headers.get("link", ""), key)
+        if cursor is None:
+            if len(listing) >= RESOLVE_PAGE_SIZE:
+                raise MalformedDataError(f"{key}: pagination header unavailable after a full page; lookup incomplete")
+            break
+        if cursor in seen:
+            raise MalformedDataError(f"{key}: repeated pagination cursor; lookup incomplete")
+        seen.add(cursor)
+    else:
+        raise MalformedDataError(f"{key}: board item pagination cap reached; lookup incomplete")
     if len(found) != 1:
-        raise MalformedDataError(f"{key}: {len(found)} board items match; map it with --item-id")
+        raise MalformedDataError(
+            f"{key}: {len(found)} board items match; map it with --item-id using the databaseId "
+            "of the issue's projectItems node; query issue { projectItems(first: 100) "
+            "{ nodes { databaseId project { number } } } } with the GitHub GraphQL API"
+        )
     (item_id,) = found
     board.items[key] = item_id
     return item_id

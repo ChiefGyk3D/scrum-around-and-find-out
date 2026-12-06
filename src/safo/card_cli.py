@@ -4,8 +4,9 @@
     safo-card owner/repo#N Field=Value [Field=Value ...] [--item-id N | --resolve] [--option Field:Name=ID]
 
 The map lives beside the rate-budget ledger (`boardmap.json`). A card not in it needs `--item-id` (from a read you made)
-or `--resolve` (two REST reads, once). `Field=` with no value clears the field. `--dry-run` prints the request and sends
-nothing; the map is still updated, since it is a local file. The call goes through the shared budget (`ghw` rules).
+or `--resolve` (paginated REST reads, once). `Field=` with no value clears the field. `--dry-run` prints the request
+and sends nothing; the map is still updated, since it is a local file. The call goes through the shared budget
+(`ghw` rules).
 """
 
 from __future__ import annotations
@@ -100,12 +101,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _item_id(value: str) -> int:
+    if value.startswith("PVTI_"):
+        raise argparse.ArgumentTypeError(
+            "--item-id needs the numeric databaseId of the issue's projectItems node, not its GraphQL node id"
+        )
+    try:
+        return int(value)
+    except ValueError as problem:
+        raise argparse.ArgumentTypeError("--item-id must be a numeric databaseId") from problem
+
+
 def add_arguments(p: argparse.ArgumentParser) -> None:
     """The arguments, shared by `safo-card` and `safo card`."""
     p.add_argument("issue", help="owner/repo#N")
     p.add_argument("edits", nargs="*", help="Field=Value (Field= clears)")
-    p.add_argument("--item-id", type=int, default=0, help="the card's project item id; remembered in the map")
-    p.add_argument("--resolve", action="store_true", help="find the item id with two REST reads, once")
+    p.add_argument("--item-id", type=_item_id, default=0, help="the project item databaseId; remembered in the map")
+    p.add_argument("--resolve", action="store_true", help="find the item id with paginated REST reads, once")
     p.add_argument("--option", action="append", default=[], help="learn an option: Field:Name=ID (8 hex digits)")
     p.add_argument("--dry-run", dest="card_dry_run", action="store_true", help="print the request, send nothing")
 

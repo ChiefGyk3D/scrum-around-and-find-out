@@ -159,3 +159,15 @@ def test_card_resolves_other_board_sources(tmp_path: Path, monkeypatch: pytest.M
     assert code == ConfigError.exit_code
     assert "orgs/ChiefGyk3D/projectsV2/13" in err
     assert "PATCH" not in out
+
+
+def test_card_refuses_graphql_node_id_with_database_id_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+    monkeypatch.setattr(boardmap, "gh_transport", lambda *a, **k: calls.append(a))
+    with pytest.raises(SystemExit) as stop:
+        cli("card", "example/repo#5", "Kind=Task", "--item-id", "PVTI_example", home=tmp_path)
+    assert stop.value.code == 2
+    assert "projectItems node, not its GraphQL node id" in capsys.readouterr().err
+    assert calls == []
