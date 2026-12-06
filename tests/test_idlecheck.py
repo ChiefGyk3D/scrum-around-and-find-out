@@ -182,8 +182,9 @@ def test_floor_is_configurable(env: Env) -> None:
     _, out = env.run(SAFO_IDLE_FLOOR="1")
     assert out is not None and "DEGRADED" in msg(out)
     assert env.rows()[-1]["running"] == 1
+    make_subagent(env.projects, "unknown", "work", finished=True)
     _, out = env.run(SAFO_IDLE_FLOOR="2", SAFO_IDLE_MODE="block")
-    assert out is not None and out["decision"] == "block" and "DEGRADED" in msg(out)
+    assert out is not None and out["decision"] == "block"
 
 
 def test_stop_hook_active_allows(env: Env) -> None:
@@ -835,5 +836,13 @@ def test_queue_route_message_is_one_line_with_notes(env: Env) -> None:
     block_env(env, "READY: alpha\n")
     env.prs["o/r"] = OSError("no gh")
     out = env.run()[1]
+    assert out is not None and "decision" not in out
+    assert "\n" not in out["systemMessage"] and "DEGRADED" in out["systemMessage"]
+    assert "gh pr list failed or timed out" in out["systemMessage"] and "alpha" not in out["systemMessage"]
+
+
+def test_queue_route_message_is_one_line_with_healthy_sources(env: Env) -> None:
+    block_env(env, "READY: alpha\n")
+    out = env.run()[1]
     assert out is not None and out["decision"] == "block"
-    assert "\n" not in out["reason"] and "DEGRADED" in out["reason"] and "alpha" not in out["reason"]
+    assert "\n" not in out["reason"] and "alpha" not in out["reason"]
