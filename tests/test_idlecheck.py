@@ -606,8 +606,10 @@ def test_debounce_gap_cap_owner_and_hostile_title(tmp_path: Path) -> None:
     result = Result((Item("o/r#7", 7, hostile, "P1"),), 0, "same")
     first, blocked = idlecheck.apply_policy(result, {"mode": "block", "cap": 6}, tmp_path, 1000, True)
     assert blocked and "https" not in first["reason"] and chr(7) not in first["reason"] and "\n" not in first["reason"]
+    inside, blocked = idlecheck.apply_policy(result, {"mode": "block", "cap": 6}, tmp_path, 1100, True)
+    assert not blocked and "systemMessage" in inside
     second, blocked = idlecheck.apply_policy(result, {"mode": "block", "cap": 6}, tmp_path, 1400, True)
-    assert not blocked and "systemMessage" in second
+    assert blocked and second.get("decision") == "block"
     _, blocked = idlecheck.apply_policy(_result(1, hash_="new"), {"mode": "block", "cap": 6}, tmp_path, 1500, False)
     assert not blocked
 
