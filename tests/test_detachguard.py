@@ -244,13 +244,35 @@ def test_scanner_exception_after_background_warns(
         ("pytest; nohup", True),
         ("echo &; pytest", True),
         ("pytest; echo &", True),
-        ("'nohup'; pytest", False),
-        ("pytest; 'nohup'", False),
+        ("'nohup'; pytest", True),
+        ("pytest; 'nohup'", True),
         ("echo nohup; echo", False),
         ("pytest; echo ok", False),
     ],
 )
 def test_cooccurrence_detachment(command: str, denied: bool) -> None:
+    assert detachguard.check(command) == denied
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("'nohup' pytest", True),
+        ('no"h"up pytest', True),
+        ("no\\hup pytest", True),
+        ("nohu\\\np pytest", True),
+        ('"nohu\\\np" pytest', True),
+        ("'setsid' pytest", True),
+        ("di's'own pytest", True),
+        ("'coproc' pytest", False),
+        ("co\\proc pytest", False),
+        ("pytest '&'", False),
+        ("pytest \\&", False),
+        ("echo 'nohup'", False),
+        ('echo "nohup pytest"', False),
+    ],
+)
+def test_cooked_detach_words(command: str, denied: bool) -> None:
     assert detachguard.check(command) == denied
 
 

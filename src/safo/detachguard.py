@@ -246,7 +246,7 @@ def _scan(
         value = "".join(word)
         segment.append((value, unquoted))
         name = value.rsplit("/", 1)[-1]
-        if unquoted and value in {"nohup", "setsid", "disown", "coproc"}:
+        if value in {"nohup", "setsid", "disown"} or (unquoted and value == "coproc"):
             state["detach"] = True
         active = {(*sequence, name) for sequence in state["active"]}
         active.add((name,))
@@ -295,7 +295,10 @@ def _scan(
                 i += 1
                 if i >= len(command):
                     raise ValueError("escape")
-                word.append(command[i])
+                if command[i] != "\n":
+                    if command[i] not in '$`"\\':
+                        word.append("\\")
+                    word.append(command[i])
             else:
                 word.append(c)
             i += 1
