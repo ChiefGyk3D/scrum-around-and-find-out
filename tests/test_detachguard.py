@@ -55,6 +55,7 @@ def test_heredoc_final_delimiter_without_newline(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "echo $((a & b))",
         "echo $((pytest & 1))",
         "echo $(((pytest | 1) & (2 + 3)))",
         "echo $((pytest & 'x)'))",
@@ -63,6 +64,19 @@ def test_heredoc_final_delimiter_without_newline(command: str) -> None:
 )
 def test_arithmetic_is_atomic(command: str) -> None:
     assert not detachguard.check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $(( $(pytest &) + 0 ))",
+        "echo $(( `pytest &` + 0 ))",
+        "echo $(( 1 + $(( $(pytest &) + 0 )) ))",
+        "echo $(echo $(( `pytest &` + 0 )))",
+    ],
+)
+def test_arithmetic_executed_substitutions(command: str) -> None:
+    assert detachguard.check(command)
 
 
 def invoke(

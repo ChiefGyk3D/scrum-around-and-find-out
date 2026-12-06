@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +44,7 @@ LONG_JOBS = frozenset(
 )
 
 
-def arithmetic_end(command: str, start: int, level: int) -> int:
+def arithmetic_end(command: str, start: int, level: int, visit: Callable[[str, int], None] | None = None) -> int:
     """Skip a balanced arithmetic expansion without interpreting its operators."""
     depth = 2
     i = start + 3
@@ -52,6 +53,16 @@ def arithmetic_end(command: str, start: int, level: int) -> int:
         c = command[i]
         if c == "\\" and quote != "'":
             i += 2
+            continue
+        if quote != "'" and command.startswith("$((", i):
+            if level + 1 > MAX_DEPTH:
+                raise ScanBudgetError
+            i = arithmetic_end(command, i, level + 1, visit)
+            continue
+        if quote != "'" and (command.startswith("$(", i) or c == "`"):
+            body, i = substitution(command, i, level + 1)
+            if visit is not None:
+                visit(body, level + 1)
             continue
         if c in "'\"":
             if not quote:
@@ -273,7 +284,7 @@ def _scan(
         if quote != "'" and command.startswith("$((", i):
             started = True
             unquoted = False
-            i = arithmetic_end(command, i, level)
+            i = arithmetic_end(command, i, level, lambda body, nested: _scan(body, patterns, prefixes, state, nested))
             continue
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             flush()
