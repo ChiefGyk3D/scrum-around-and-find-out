@@ -8,6 +8,7 @@ import datetime as dt
 import itertools
 import json
 import os
+import re
 import sys
 
 from safo import bounded, guardlog, hooks, idlecheck, output
@@ -110,7 +111,8 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
     words: list[str] = []
     word: list[str] = []
     pending: list[tuple[str, bool]] = []
-    detached = False
+    denied = False
+    groups: list[list[str]] = []
     detached_substitution = False
     quote = ""
     depth = 0
@@ -121,12 +123,28 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
             words.append("".join(word))
             word.clear()
 
+    def segment(background: bool = False) -> None:
+        nonlocal denied
+        flush()
+        names = [w.rsplit("/", 1)[-1] for w in words]
+        long = any(w in long_jobs for w in names) or any(f"{a} {b}" in long_jobs for a, b in itertools.pairwise(names))
+        command_words = names[:]
+        while command_words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", command_words[0]):
+            command_words.pop(0)
+        wrapper = bool(command_words and command_words[0] in {"nohup", "setsid", "disown", "coproc"})
+        denied |= long and (background or wrapper)
+        if groups:
+            groups[-1].extend(words)
+        words.clear()
+
     while i < len(command):
         c = command[i]
         if quote != "'" and (command.startswith("$(", i) or c == "`"):
             body, end = substitution(command, i, _level + 1)
             if check(body, long_jobs, _level + 1):
                 detached_substitution = True
+            flush()
+            words.extend(re.findall(r"[A-Za-z0-9_./-]+", body))
             i = end
             continue
         if quote:
@@ -188,7 +206,7 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
             pending.append(("".join(delim), strip))
             continue
         elif c == "\n":
-            flush()
+            segment()
             i += 1
             for delimiter, strip in pending:
                 while True:
@@ -204,22 +222,30 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
         elif c == "&":
             flush()
             if i + 1 < len(command) and command[i + 1] in "&>":
+                if command[i + 1] == "&":
+                    segment()
                 i += 1
                 if i + 1 < len(command) and command[i] == ">" and command[i + 1] == ">":
                     i += 1
             elif i and command[i - 1] in "><|":
                 pass
             else:
-                detached = True
+                segment(background=True)
                 seen_background[0] = True
-        elif c in "();|<> \t\r":
+        elif c in "();|{}<> \t\r":
             flush()
-            if c == "(":
+            if c in "({":
                 depth += 1
-            elif c == ")":
-                depth -= 1
-                if depth < 0:
+                groups.append([])
+            elif c in ")}":
+                if not groups:
                     raise ValueError("parentheses")
+                segment()
+                grouped = groups.pop()
+                words.extend(grouped)
+                depth -= 1
+            elif c in ";|":
+                segment()
         elif c == "`":
             raise ValueError("backtick")
         else:
@@ -228,11 +254,8 @@ def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background:
     flush()
     if quote or depth or pending:
         raise ValueError("incomplete")
-    names = [w.rsplit("/", 1)[-1] for w in words]
-    long = any(w in long_jobs for w in names) or any(f"{a} {b}" in long_jobs for a, b in itertools.pairwise(names))
-    return detached_substitution or (
-        long and (detached or any(w in {"nohup", "setsid", "disown", "coproc"} for w in names))
-    )
+    segment()
+    return detached_substitution or denied
 
 
 def record(denied: bool, diagnostic: str = "detached-parse") -> None:

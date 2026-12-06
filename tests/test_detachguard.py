@@ -154,3 +154,27 @@ def test_scanner_exception_after_background_warns(
     rows = guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")
     assert rows[0]["diagnostic"] == "unexpected"
     assert "private details" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("$(echo pytest) &", True),
+        ("$(which pytest) &", True),
+        ("`echo pytest` &", True),
+        ("grep nohup pytest", False),
+        ("echo nohup", False),
+        ("pytest; echo ok &", False),
+        ("pytest & echo ok", True),
+        ("nohup pytest", True),
+        ("FOO=1 nohup chain.sh a", True),
+        ("a | pytest &", True),
+        ("(pytest) &", True),
+        ("{ pytest; } &", True),
+        ("pytest\necho ok &", False),
+        ("echo ok\npytest &", True),
+        ("pytest &&  echo", False),
+    ],
+)
+def test_segment_detachment(command: str, denied: bool) -> None:
+    assert detachguard.check(command) == denied
