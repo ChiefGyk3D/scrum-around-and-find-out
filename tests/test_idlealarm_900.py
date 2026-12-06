@@ -170,11 +170,12 @@ def test_hardening_values() -> None:
         "MemoryMax": "256M",
         "CPUQuota": "50%",
         "TimeoutStartSec": "45",
-        "RuntimeMaxSec": "45",
+        "ExecStart": "/usr/bin/env safo idlealarm check",
         "RestrictAddressFamilies": "AF_INET AF_INET6 AF_UNIX",
     }
     for key, value in required.items():
         assert service["Service"][key] == value
+    assert "RuntimeMaxSec" not in service["Service"]
     timer = configparser.ConfigParser(interpolation=None)
     assert timer.read(root / "safo-idlealarm.timer")
     assert timer["Timer"]["Unit"] == "safo-idlealarm.service"
@@ -194,11 +195,12 @@ def test_units_systemd_verify() -> None:
     if binary is None:
         pytest.skip("systemd-analyze is unavailable")
     root = Path(__file__).resolve().parents[1] / "packaging/idlealarm"
-    subprocess.run(  # noqa: S603 -- resolved executable and repository-owned unit paths
+    verified = subprocess.run(  # noqa: S603 -- resolved executable and repository-owned unit paths
         [binary, "verify", str(root / "safo-idlealarm.service"), str(root / "safo-idlealarm.timer")],
         check=True,
         capture_output=True,
     )
+    assert verified.stderr == b""
 
 
 @pytest.mark.parametrize("minutes", [5, 240])

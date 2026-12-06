@@ -4,6 +4,8 @@
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
+- Fix (#900): correct idle alarm unit command and bound oneshot startup.
+
 - Fix (#900): strengthen idle alarm service sandbox settings and check the unit policy.
 
 - Fix (#900): bound idle alarm startup and notifier processes, with systemd service limits.

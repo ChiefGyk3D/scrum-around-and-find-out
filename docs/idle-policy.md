@@ -61,6 +61,8 @@ has the last unanswered message.
 
 ## Mechanism 6: out-of-session alarm
 
+The service uses `/usr/bin/env` to find `safo` on the unit’s PATH; ensure the installed command is on that PATH. Its oneshot startup is bounded by `TimeoutStartSec=45`.
+
 The user timer checks every five minutes. Set `SAFO_IDLEALARM_TRANSCRIPTS` to the lead transcript directory in
 the idle alarm environment file in the SAFO configuration directory; it has no default. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240
 (default 20). The state directory defaults to `$XDG_STATE_HOME/safo`, or `~/.local/state/safo`; the supplied unit
