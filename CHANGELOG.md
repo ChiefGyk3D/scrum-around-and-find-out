@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): include the local outage notice when a Bash vendor command is denied.
+
 - Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.
 
 - Fix (#911): apply outage brief requirements only to fresh confirmed outages; unknown probe state stands down the local-step rule.

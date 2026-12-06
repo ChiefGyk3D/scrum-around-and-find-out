@@ -2403,6 +2403,21 @@ def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, ag
     assert "NOT SEEN" not in output
 
 
+def test_denied_bash_vendor_call_keeps_outage_reminder(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import trust
+
+    monkeypatch.setattr(trust, "_check_directory", lambda *_args, **_kwargs: None)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "doppler secrets get GEMINI_API_KEY"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    output = json.loads(guard(_private_home, agents, json.dumps(event))[1])["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "NOT SEEN" in output["additionalContext"]
+
+
 def test_clean_dispatch_with_outage_reminder_emits_output(monkeypatch: pytest.MonkeyPatch) -> None:
     from safo.modes import hooks as mode
 

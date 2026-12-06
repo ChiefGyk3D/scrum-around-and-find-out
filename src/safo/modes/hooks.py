@@ -1330,13 +1330,13 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         if isinstance(command, str):
             run.capture_text = command
             run.capture_tool = BASH_TOOL
+        run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
         try:
             shell_vendor_check(payload, deadline)
         except GeminiEventDeny as err:
             run.capture_verdict = "deny"
             run.capture_rule = err.code
             raise
-        run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
         lead_wait(ctx, args, payload, deadline, run)
         if run.outage_note and not run.attempted:
             emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
