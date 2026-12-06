@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): repeat the local outage owner notice on guarded calls until recovery.
+
 - Audit (#911): report days with at least 10 lead text-write decisions and no lead local-model calls; missing or unsafe logs are no data.
 
 - Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.

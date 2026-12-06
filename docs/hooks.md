@@ -17,6 +17,8 @@ A new top-level `safo` command (a new mode) must also be added to the `TOP_LEVEL
 
 The probe also runs the runner's read-only status command when `SAFO_RUNNER_STATUS` is set (a command line, no shell, 8 s; for example `ssh <host> status`). Exit 0 is reachable, exit 75 is busy (retry or wait, no notice), any other exit, a command that cannot start or a timeout is not seen. Unset or blank means not applicable, never an error. When the local LLM or the runner is not seen, the session line tells the owner to be told that turn, before troubleshooting or any workaround, and to be asked four choices: yes (continue without it, temporary, scoped to named tasks), no, retry, troubleshoot. A hook line is not approval (#462).
 
+Each guarded Agent, Task and Bash call repeats the owner notice while a fresh probe confirms the local LLM is unreachable; it stops when the probe reports recovery (#911).
+
 Session limit of the runner probe (#462): the probe runs the status command in its own process group. On timeout it kills that group and waits, for a short bounded grace, for the group to empty. A descendant that starts a new session (for example with `setsid()`) leaves the group, so the probe cannot see or kill it, and it may outlive the probe; a leader that exits 0 still reads as reachable. The status command is trusted operator configuration, set in the owner's own session environment with the same trust as the shell, and "reachable" means its exit code. A status command should not start detached background processes.
 
 A line `safo hooks guard ...` from an earlier install is the legacy form. It keeps working (see below) and `install`
@@ -747,7 +749,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   here: an actor running as the same user can damage, replace or delete the log and these files; the log is advisory
   telemetry, not tamper-evident evidence.
 - A re-probe that times out stores an unreachable state for `max_state_age_seconds` (300 s by default), so later
-  dispatches log health `healthy` and `local_reachable` false with no notice, as after a stale-state re-probe.
+  dispatches log health `healthy` and `local_reachable` false and repeat the owner notice.
 - The line shown after the first probe under a new configuration says there was no saved probe for it (an edit, or a
   session with no probe yet; SAFO cannot tell which) and that no `tracking_exempt_repos` binding carries over.
 - `safo hooks probe` run by hand on a terminal waits a quarter of a second for an event; if none arrives it prints a
