@@ -123,3 +123,34 @@ def test_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: py
     (folder / "idle-check.json").write_text(json.dumps({"idle": {"long_jobs": ["x"]}}))
     result = json.loads(invoke(monkeypatch, tmp_path, capsys, 'echo "`setsid x &`"'))
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("pytest <<< x &", True),
+        ("pytest & <<< x", True),
+        ("pytest <<< x", False),
+        ("pytest <<-EOF &\n\tdata\n\tEOF\n", True),
+        ("pytest <<'EOF' &\ndata\nEOF\n", True),
+        ("pytest <&0", False),
+        ("pytest >&1", False),
+        ("pytest &> output", False),
+        ("pytest |& cat", False),
+    ],
+)
+def test_redirection_forms(command: str, denied: bool) -> None:
+    assert detachguard.check(command) == denied
+
+
+def test_scanner_exception_after_background_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(*args: object) -> tuple[str, int]:
+        raise RuntimeError("private details")
+
+    monkeypatch.setattr(detachguard, "substitution", fail)
+    assert invoke(monkeypatch, tmp_path, capsys, "pytest & $(x)") == ""
+    rows = guardlog.read_log(tmp_path / "safo/hooks/log.jsonl")
+    assert rows[0]["diagnostic"] == "unexpected"
+    assert "private details" not in json.dumps(rows)

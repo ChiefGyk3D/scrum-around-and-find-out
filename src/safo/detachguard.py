@@ -87,8 +87,24 @@ def long_job_config() -> frozenset[str]:
     return frozenset(value)
 
 
+class DetachedScanError(Exception):
+    """Scanning failed after an unquoted background operator."""
+
+
 def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) -> bool:
-    """Tokenize common shell syntax; raise ValueError for unsupported or incomplete input."""
+    """Tokenize common shell syntax; report errors after a background operator."""
+    seen_background = [False]
+    try:
+        return _scan(command, long_jobs, _level, seen_background)
+    except DetachedScanError:
+        raise
+    except Exception as exc:
+        if seen_background[0]:
+            raise DetachedScanError from exc
+        raise
+
+
+def _scan(command: str, long_jobs: frozenset[str], _level: int, seen_background: list[bool]) -> bool:
     if _level > MAX_DEPTH or len(command) > MAX_COMMAND:
         raise ValueError("oversize")
     words: list[str] = []
@@ -137,7 +153,11 @@ def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) 
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
-        elif command.startswith("<<", i) and not command.startswith("<<<", i):
+        elif command.startswith("<<<", i):
+            flush()
+            i += 3
+            continue
+        elif command.startswith("<<", i):
             flush()
             i += 2
             strip = i < len(command) and command[i] == "-"
@@ -187,10 +207,11 @@ def check(command: str, long_jobs: frozenset[str] = LONG_JOBS, _level: int = 0) 
                 i += 1
                 if i + 1 < len(command) and command[i] == ">" and command[i + 1] == ">":
                     i += 1
-            elif i and command[i - 1] in "><":
+            elif i and command[i - 1] in "><|":
                 pass
             else:
                 detached = True
+                seen_background[0] = True
         elif c in "();|<> \t\r":
             flush()
             if c == "(":
@@ -249,7 +270,13 @@ def main() -> int:
             with contextlib.suppress(Exception):
                 record(False, "detached-config")
             long_jobs = LONG_JOBS
-        if check(command, long_jobs):
+        try:
+            denied = check(command, long_jobs)
+        except DetachedScanError:
+            with contextlib.suppress(Exception):
+                record(False, "unexpected")
+            return 0
+        if denied:
             record(True)
             output.write(
                 sys.stdout,
