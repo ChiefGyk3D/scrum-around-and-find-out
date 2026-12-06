@@ -158,3 +158,37 @@ def test_registry_deadline_in_stdout_and_log(monkeypatch, tmp_path):
     note = "workers: the worker count could not be read in time"
     assert note in out.getvalue()
     assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+
+
+def test_config_deadline_in_stdout_and_log(monkeypatch, tmp_path):
+    now = [0.0]
+    monkeypatch.setattr(idlecheck.time, "monotonic", lambda: now[0])
+
+    def slow(env):
+        now[0] = 8.0
+        return {}
+
+    monkeypatch.setattr(idlecheck, "load_config", slow)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log")}
+    out = io.StringIO()
+    idlecheck.main_with(io.StringIO("{}"), out, env)
+    note = "config: the configuration could not be read in time"
+    assert note in out.getvalue()
+    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
+
+
+def test_queue_deadline_in_stdout_and_log(monkeypatch, tmp_path):
+    now = [0.0]
+    monkeypatch.setattr(idlecheck.time, "monotonic", lambda: now[0])
+
+    def slow(*args):
+        now[0] = 8.0
+        return []
+
+    monkeypatch.setattr(idlecheck, "count_subagents", slow)
+    env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_QUEUE": "queue"}
+    out = io.StringIO()
+    idlecheck.main_with(io.StringIO("{}"), out, env)
+    note = "workers: the worker count could not be read in time"
+    assert note in out.getvalue()
+    assert note in json.loads((tmp_path / "log").read_text())["degraded_notes"]
