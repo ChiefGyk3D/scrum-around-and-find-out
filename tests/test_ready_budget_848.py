@@ -144,3 +144,41 @@ def test_blocked_discovery_is_isolated_and_single_thread(monkeypatch: Any) -> No
     thread.join(5)
     assert not thread.is_alive()
     assert instance.board.fields == original_fields and first["items"] == []
+
+
+def test_large_board_uses_bounded_pages_not_per_card_reads() -> None:
+    import json
+
+    instance = make_adapter(680)
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        assert "/items?" in path and method == "GET" and body is None
+        page = len(calls)
+        rows = [
+            {
+                "id": n,
+                "content_type": "Issue",
+                "content": {
+                    "number": n,
+                    "repository_url": "https://api.github.com/repos/o/r",
+                    "title": f"issue {n}",
+                    "body": "",
+                    "state": "open",
+                },
+                "fields": [
+                    {"name": "Status", "value": "Next"},
+                    {"name": "Priority", "value": "P1"},
+                    {"name": "Agent", "value": None},
+                ],
+            }
+            for n in range((page - 1) * 100 + 1, min(page * 100, 680) + 1)
+        ]
+        headers = {"link": f'<https://api.github.com/items?after={page}>; rel="next"'} if page < 7 else {}
+        return boardmap.Reply(True, json.dumps(rows).encode(), headers=headers)
+
+    instance.transport = transport
+    result = instance.read()
+    assert not result["truncated"] and result["unreadable"] == 0
+    assert len(result["items"]) == 680 and len(calls) == 7
