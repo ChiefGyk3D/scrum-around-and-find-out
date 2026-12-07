@@ -1,0 +1,13 @@
+- Isolate in-process guard tests from watchdog timing while retaining deadline coverage.
+- Link approval guidance and the changelog from the documentation indexes.
+- Restore blocking exit status for every undelivered computed denial.
+- Restore the original token-mode dispatch rules and reasons while retaining fail-closed key and policy checks.
+- Deny potentially gated dispatches when approval checks or durable consumption fail; key approval blocks in warn mode.
+- Reject restored key approvals using a bounded used-nonce log; unsafe logs refuse key approval.
+- Add an optional approval policy floor and downgrade alarm.
+
+- Model approval selects either token or key; key decisions record the signer label.
+
+- Key approvals use terminal-confirmed challenges bound to the exact dispatch brief.
+- The dispatch guard can consume a single-use signed model approval and records the approval method.
+- Deny malformed dispatch events when the approval configuration read times out.

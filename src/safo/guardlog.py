@@ -127,6 +127,7 @@ RULE_IDS = (
     "no-model",
     "unknown-model",
     "approval",
+    "approval-unavailable",
     "no-local-step",
     "no-issue",
     "issue-unusable",
@@ -296,9 +297,22 @@ def valid_record(row: Any) -> bool:
         "override",
         "override_digest",
         "override_len",
+        "method",
+        "signer",
+        "downgrade_blocked",
+        "weaker_than_enrolled",
+        "replay_refused",
         "outage_exception",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "signer" in row and (
+        type(row["signer"]) is not str
+        or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", row["signer"]) is None
+        or row.get("method") != "key"
+    ):
+        return False
+    if "method" in row and row["method"] not in ("key", "token"):
         return False
     if "class" in row and (
         not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))
@@ -308,9 +322,12 @@ def valid_record(row: Any) -> bool:
         return False
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
         return False
-    if "override" in row and type(row["override"]) is not bool:
+    if any(
+        key in row and type(row[key]) is not bool
+        for key in ("downgrade_blocked", "weaker_than_enrolled", "replay_refused", "outage_exception")
+    ):
         return False
-    if "outage_exception" in row and type(row["outage_exception"]) is not bool:
+    if "override" in row and type(row["override"]) is not bool:
         return False
     if "override_digest" in row and (
         not isinstance(row["override_digest"], str) or not re.fullmatch(r"[0-9a-f]{12}", row["override_digest"])

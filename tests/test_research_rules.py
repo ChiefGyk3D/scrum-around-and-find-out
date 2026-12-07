@@ -164,3 +164,10 @@ def test_the_new_rules_are_counted_by_the_status_summary(_private_home: Path, ag
     counts = summarise(read_guard_log(state_folder(_private_home) / "log.jsonl"))
     assert dict(counts.rules) == {"research-ladder": 1, "research-route": 1}
     assert "research-route 1" in hooks("status", home=_private_home)[1]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

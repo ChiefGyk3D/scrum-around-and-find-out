@@ -493,6 +493,14 @@ def test_the_guard_over_the_repos_own_docs_has_a_small_false_positive_ceiling() 
 FALSE_POSITIVE_CEILING = 0
 
 
+def test_generated_status_table_is_not_gemini_material() -> None:
+    from safo.readme_status import load_status, render_table
+
+    root = Path(__file__).parent.parent
+    table = render_table(load_status(root / "docs" / "status.yml"))
+    assert findings(table, accepts()) == []
+
+
 def test_more_than_fifty_commands_fail_closed_on_their_own() -> None:
     line = "safo gemini ask --model m --material public\n"
     assert rules(line * 10 + PUBLIC, accepts()) == []
@@ -1569,3 +1577,10 @@ def test_an_end_anchor_means_the_end_of_the_text_not_of_a_chunk() -> None:
     assert hit((term,), [text[:TERMS_CHUNK]]) is True  # it does end this text
     assert not hit((re.compile(r"\Asecret"),), ["x" * (TERMS_CHUNK - 200) + "secret" + "y" * 500])
     assert hit((re.compile(r"\Asecret"),), ["secret" + "y" * 9000])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

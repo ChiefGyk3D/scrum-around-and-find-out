@@ -33,3 +33,10 @@ def test_bash_reminder_follows_both_decision_checks(
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
     hooks("guard", "--agents", str(tmp_path / "missing"), home=_private_home, stdin=payload)
     assert calls == ["shell", "wait", "reminder"]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

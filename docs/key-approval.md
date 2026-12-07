@@ -1,0 +1,154 @@
+# Hardware-key model approval design
+
+Issue #913 · Challenge-response binding for gated dispatches.
+
+## Scope and trust
+
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+key's enrolled policy.
+
+The same account can write the approval state and run the command. File
+permissions do not distinguish the owner from a model running under that
+account: the security boundary is the hardware signature and its required
+physical touch, not the state directory. A malicious process may delete state,
+request a touch, or alter the terminal; the owner must inspect what is being
+approved. This design does not protect against a compromised terminal or an
+owner tricked into touching the key.
+
+The command stores approvals under the SAFO state directory in `model-approvals`. The signed record binds the digest of the exact brief and model.
+
+When the agents configuration is loaded, its approval settings decide which known models are gated, including Opus. The root-owned policy can add gated models and cannot be edited by the user. When configuration or dispatch checks fail, potentially gated models are denied. Missing, inherited, unknown and Opus models are potentially gated; a readable root policy can gate additional models. Only the Sonnet and Haiku aliases and their numeric versioned model names retain the visible degraded allow unless that policy gates them. Other names are potentially gated.
+
+## Change log
+
+- Narrowed unavailable-approval denials to potentially gated models; clearly ungated models keep the degraded allow.
+
+## Signed record and verifier
+
+Use the existing canonical JSON function: sorted keys, no whitespace and ASCII
+encoding. The strict JSON loader rejects duplicate keys and malformed input;
+the parser accepts an exact, versioned field set and requires re-encoding to
+equal the verified text byte for byte. Bound sizes and types before parsing.
+The record contains:
+
+- version and purpose `safo-model-approval-v1`;
+- normalized, exact model and SHA-256 digest of the canonical pair of model and exact brief;
+- SHA-256 digest of the exact UTF-8 reason; the reason itself need not be stored;
+- creation and expiry times in UTC, with `created < expiry <= created + 15
+  minutes`; and
+- a cryptographically random nonce generated independently for each approval.
+
+The command uses the existing signing helper and `ssh-keygen -Y sign` with the
+constant namespace `safo-model-approval-v1`. The guard verifies those exact
+canonical bytes with the existing verifier, the allowed-signers file and the
+required revocation list. Only enrolled `sk-ed25519` or `sk-ecdsa` keys with a
+verified user-presence flag are accepted; apply the enrolled PIN requirement
+and never enable the software-key opt-in. The record contains no principal. Use a bounded verifier timeout and
+refuse all verifier errors.
+
+Enrollment uses a separate allowed-signers file for each purpose. Model approval
+entries bind the model approval namespace; broker entries bind the broker
+namespace. Enrolling a key for the broker does not let it approve models. A broker signature,
+dry-run signature, or approval for another purpose must never verify here. Do
+not change the broker's trust policy as a side effect.
+
+## State and consumption
+
+Store signed records under an owner-only directory in the SAFO state directory:
+directories mode 0700, files mode 0600. Traverse and open relative to verified
+directory descriptors, without following symlinks; check ownership, type,
+permissions and link count, and reject hard links. Publish a complete record
+atomically after signing; reject partial, oversized or unreadable records. No
+signature or reason is written to the decision log.
+
+For a gated dispatch, compare the model and brief digest,
+validate the time window and signature, then atomically consume the nonce
+before allowing the dispatch. Concurrent guards must serialize the check and
+consume so exactly one succeeds; persist the consumed marker before allowing,
+and fail closed on any lock, write or durability failure. A crash after
+consumption may require a new approval. Keep consumed markers at least through
+the record's expiry; reject a reused nonce even if its signed file is copied
+back. A separate bounded used-nonce log also rejects a restored record when its consumed marker is removed. An unsafe log refuses key approvals. The log rotates when full; older entries then rely on consumed markers. Restoring an older state snapshot or an attacker with the same account
+who can rewrite the whole store can erase that history: filesystem state alone
+cannot provide rollback-resistant replay protection. Addressing that requires an
+independent trusted monotonic store; do not claim this design prevents it.
+
+## Guard and configuration
+
+`hooks.approval_method` may explicitly select `token` or `key`. When omitted, an enrolled, unrevoked hardware key selects `key`; otherwise it selects `token`. An unreadable configured roster fails closed. Token mode keeps the existing token behavior and does not create challenges. Key mode requires a signed challenge and the token grants no exception, including for unknown models. A valid key approval is consumed only at the final allow; the decision log records the method and signer label. Verification failures refuse gated work. Set `hooks.approval_key_file` to an absolute signing key path or pass `--key PATH` to the approval command; the guard does not read the key file.
+
+In key mode, missing and unknown models are denied even when the guard is set to warn, without creating a challenge. A key approval cannot match an unknown model, regardless of the brief digest; specify a recognized model instead.
+
+For a malformed dispatch event, a timed-out approval configuration read denies the dispatch.
+
+## Refusals
+
+All messages are plain and omit signature material. A token may still authorize
+when explicitly enabled; the following are key-method refusals, and deny a
+gated dispatch when no enabled alternative succeeds.
+
+| Condition | Reason shown |
+| --- | --- |
+| No enrolled key | No approval key is enrolled; enroll one or use an enabled alternative. |
+| Expired | Approval expired; request a fresh approval. |
+| Replayed | Approval was already used; request a fresh approval. |
+| Wrong model | Approval is for another model; request a fresh approval. |
+| Revoked key | Approval key is revoked; use an enrolled key. |
+| Oversized dispatch | A dispatch or unknown tool is denied when key enforcement applies; other tools retain the degraded behavior. |
+| Contended store lock | Approval state is unavailable after a bounded wait; no key approval was accepted. |
+| Unreadable state | Approval state is unavailable; no key approval was accepted. |
+| Verifier timeout | Approval verification timed out; no key approval was accepted. |
+
+Malformed records, future creation times and other
+verification errors also deny with a plain reason. Ungated work never consults
+this path. Reject future creation times beyond a small explicit skew allowance;
+never extend expiry for skew. Clock rollback can otherwise make expired records
+appear valid: fail closed on detected rollback and document that detecting a
+rollback across restored state needs an independent trusted clock or store.
+
+## Threats and delivery
+
+A forged token can pass while the weaker token method is enabled; remove that
+method to require a hardware signature. A model can write an approval file but
+cannot create a valid hardware signature without a touch. A stolen signed file
+is bound to the model, expiry, reason digest and nonce, expires quickly and is
+single use subject to the state rollback limitation above. Clock skew can cause
+legitimate refusals; it must not lengthen the signed lifetime.
+
+- **A:** purpose-aware verifier, strict record and atomic store, including
+  concurrency, crash, replay and trust-boundary tests.
+- **B:** terminal-only `safo approve` command and hardware signing flow implemented.
+- **C:** guard wiring, method configuration and decision logging, with gated
+  failure and ungated availability tests.
+- **D:** user documentation and a reviewable live-configuration diff; applying
+  guard configuration remains a separate owner-authorized action.
+
+
+## Residual risks
+
+A same-user process can stop or kill the guard with SIGSTOP or SIGKILL. This produces no decision and the host proceeds; the guard cannot close this gap. A host-enforced blocking timeout or a protected component such as the central broker (SAFO #294) is needed.
+
+A same-user attacker who can edit the SAFO configuration or the gated-agent definitions can weaken the gate. The
+guarantee depends on guard files being protected by the hooks and by file ownership. The optional root-owned policy source protects its configured floor and additional models. Deleting a consumed marker can permit replay only for the same brief within the
+approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
+denial message before approving. Software keys are refused.
+
+If recording consumption fails, the dispatch is denied. The marker may already exist, so the approval is spent and a fresh approval is needed. Key approval blocks in warn mode too; token approval keeps warn mode behavior. When an approval check is unavailable, potentially gated dispatches are denied.
+
+A terminal check (`isatty`) does not authenticate the owner. Hardware touch and checking the displayed digest provide
+that boundary. A wall-clock rollback can revalidate an unexpired approval only if replay state is also reset. A
+same-user replacement of the whole state tree defeats replay history. Without the root-owned policy file, a same-user
+attacker can switch the method or un-gate a model. The policy file is the control; installing it is the owner’s step
+and agents never do it. Closing these remaining items needs a privileged component such as a central broker (SAFO #294).
+
+A malformed event is denied when enforcement applies regardless of its tool prefix; a healthy host does not send malformed events. For oversized events, timeouts and unexpected failures, the guard checks the first 4096 bytes. For oversized events this leaves a residual risk: the host builds the top-level keys while a model controls only the tool input contents. An Agent or Task event, or one whose tool cannot be identified, is denied if key enforcement applies, the policy is invalid, or enforcement cannot be determined; the configuration read has a 2 s budget and a timeout fails closed. Clearly identified other tools retain their diagnostic; token mode with a valid or absent policy retains its diagnostic.
+
+If the agents configuration cannot be read, its explicit key method cannot be honored; an enrolled key or the root policy keeps enforcement on.
+
+For a potentially gated dispatch, an invalid policy always denies. With an absent or valid policy, key mode allows only a matching key approval and otherwise denies in both modes; token mode allows a matching token and otherwise warns in warn mode or denies in block mode. Dispatches that are not potentially gated are unaffected by this approval gate.
+
+With a valid or absent policy, token mode preserves the original dispatch rules and reasons. An invalid policy adds `approval-unavailable`; key mode adds `approval-required` when no key approval is consumed. Both rules block in warn and block modes.
+
+For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
+
+A whole-run watchdog fires only when no decision is reached by its deadline. A stalled filesystem or policy read denies all Agent and Task dispatches until it clears, including in token mode; the watchdog flushes the denial and exits with status 0 after delivery. If another thread already claimed the decision, the watchdog leaves delivery and exit to that thread. Other tools receive nothing from the watchdog. Per-call time bounds remain in place.

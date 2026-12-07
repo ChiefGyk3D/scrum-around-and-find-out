@@ -14,6 +14,19 @@ safo hooks install                  # make Claude Code enforce the routing rules
 safo hooks status                   # the guard mode and what it has logged
 ```
 
+## Approve a gated model
+
+In key mode, a denied dispatch names a challenge ID. After [setting up a hardware key](key-approval-apply.md), use a terminal:
+
+```sh
+safo approve --list
+safo approve CHALLENGE_ID
+```
+
+The list shows the ID, model, digest prefix and age. The confirmation shows the excerpt and issue; compare the digest
+prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
+up to 15 minutes and permits one matching dispatch of the exact brief. Token mode uses the existing token instead.
+
 ## What stays on your machine
 
 `safo usage` reads files and runs commands on this machine, read-only, and sends nothing about your sessions anywhere.

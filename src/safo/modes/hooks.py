@@ -11,6 +11,8 @@
 
 `probe` and `guard` fail open on hook errors. A fixed warning and bounded diagnostic visibly report degradation.
 The guard writes its decision first and persists afterwards (best effort, bounded), so a logging failure cannot lose it.
+Limits: a same-user process that signals the guard (SIGSTOP or SIGKILL) produces no decision; the host then proceeds;
+this is not closed by the guard.
 """
 
 from __future__ import annotations
@@ -30,8 +32,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
 from types import SimpleNamespace
@@ -39,6 +42,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
 from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
+from safo import hooks as dispatch_hooks
 from safo.agentsfile import AgentsFile
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
@@ -106,6 +110,7 @@ if TYPE_CHECKING:  # imported only where needed: the guard's entry never loads a
 
 LOOKUP_RESERVE_SECONDS = 2.0  # a re-probe leaves at least this much of the hook's budget for the issue lookup
 MIN_REPROBE_TIMEOUT_SECONDS = 0.5  # below this per request a re-probe is skipped, not attempted
+FAILSAFE_CONFIG_SECONDS = 2.0  # bounded configuration read on the degraded path
 LOG_MARGIN_SECONDS = 1.0  # the log wait ends this long before the host's timeout
 MIN_LOG_WAIT_SECONDS = 0.05  # with less than this left before that, the append is skipped, never stretched past it
 LOG_FAILED_NAME = "log-failed"  # presence marker: the last best-effort log write failed; the next guard run reports it
@@ -115,7 +120,7 @@ CONFIG_TIMEOUT_NOTICE = "budget exceeded: configuration load timed out, rules di
 NOTICES_SKIPPED = "notices skipped: state folder slow"  # fixed text: learning it needs no filesystem call
 MODE_SLOW_NOTICE = "state folder slow: mode file skipped"  # the mode read did not finish: fail closed (block)
 STATE_SLOW_NOTICE = "state folder slow: probe state skipped"  # a pre-decision state operation did not finish
-OUTAGE_REMINDER_BUDGET_SECONDS = 1.5  # cap the optional lookup after the Bash decision checks
+OUTAGE_REMINDER_BUDGET_SECONDS = 1.5
 NOTICE_IO_CAP_SECONDS = 1.0  # first-notice flag and marker inspection together get at most this long before the emit
 MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; at the cap nothing more is moved aside
 SIDE_PREFIX = ".log-failed.junk."
@@ -191,7 +196,11 @@ class GeminiEventDeny(Exception):
 
 
 class OversizeEvent(ValueError):
-    """The hook event is over the size cap and was read to the end without a marker: logged as `input-oversize`."""
+    """The event exceeds the cap; retain only its bounded prefix."""
+
+    def __init__(self, prefix: bytes = b"") -> None:
+        super().__init__("oversized event")
+        self.prefix = prefix[:4096]
 
 
 def _json_unescape(m: re.Match[str]) -> str:
@@ -297,7 +306,7 @@ class EventScan:
         )
 
 
-def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, bool]:
+def read_event(source: EventStream, until: float | None = None, run: Run | None = None) -> tuple[bytes, bool]:
     """(the event as read, whether it is over the cap). At most MAX_BYTES + 1 bytes are kept; EventTimeout when the
     event stalls for STDIN_TIMEOUT_SECONDS, or sooner at the monotonic time `until` (the guard's shared clock)."""
     deadline = time.monotonic() + STDIN_TIMEOUT_SECONDS if source.fd is not None else 0.0
@@ -313,8 +322,111 @@ def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, 
         if not chunk:
             break
         chunks.append(chunk)
+        if run is not None:
+            run.raw_prefix = (run.raw_prefix + chunk)[:4096]
         total += len(chunk)
     return b"".join(chunks), total > MAX_BYTES
+
+
+def failsafe_configured_key(env: Mapping[str, str]) -> bool:
+    """Read only a small configuration under a separate short wall-clock budget.
+
+    A timeout fails closed.
+    """
+
+    try:
+        import yaml
+
+        from safo.agentsfile import merge
+        from safo.localfiles import agents_path, local_path
+        from safo.schema import _safe_load
+
+        def read() -> bool:
+            ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
+            args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
+
+            def parse(path: Path) -> Any:
+                text = bounded_read(path, 65_536).decode("utf-8")
+                for event in yaml.parse(text):
+                    if isinstance(event, yaml.events.AliasEvent) or (
+                        isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
+                    ):
+                        raise ValueError("unsupported YAML")
+                return _safe_load(text, "agents file")
+
+            data = parse(agents_path(ctx, args))
+            local = local_path(ctx, args)
+            if os.path.lexists(local):
+                data = merge(data, parse(local))
+            return (
+                isinstance(data, dict)
+                and isinstance(data.get("hooks"), dict)
+                and data["hooks"].get("approval_method") == "key"
+            )
+
+        done, result = run_bounded(read, FAILSAFE_CONFIG_SECONDS)
+        return not done or result is True
+    except Exception:
+        return False
+
+
+def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False) -> str | None:
+    """Conservatively classify an unreadable event using only its bounded prefix."""
+    prefix = prefix[:4096]
+    depth = 0
+    index = 0
+    tool: str | None = None
+    while index < len(prefix):
+        byte = prefix[index]
+        if byte in (123, 91):
+            depth += 1
+        elif byte in (125, 93):
+            depth -= 1
+        elif byte == 34:
+            start = index
+            index += 1
+            while index < len(prefix):
+                if prefix[index] == 92:
+                    index += 2
+                    continue
+                if prefix[index] == 34:
+                    break
+                index += 1
+            if index >= len(prefix):
+                break
+            if depth == 1 and prefix[start : index + 1] == b'"tool_name"':
+                pos = index + 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                if pos >= len(prefix) or prefix[pos] != 58:
+                    break
+                pos += 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(prefix[pos:].decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    break
+                if not isinstance(value, str) or tool is not None:
+                    tool = None
+                    break
+                tool = value
+        index += 1
+    if not parse_failure and tool is not None and tool not in AGENT_TOOLS:
+        return None
+    try:
+        floor, _ = dispatch_hooks.approval_policy()
+        count = dispatch_hooks.enrolled_key_count()
+        if floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
+            return None
+    except Exception:
+        return "the event cannot be checked against the approval gate"
+    return "the event cannot be checked against the approval gate"
+
+
+def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
+    """Compatibility predicate for the bounded event check."""
+    return failsafe_deny(prefix, env) is not None
 
 
 def scan_event(source: EventStream | None, prefix: bytes) -> str:
@@ -352,7 +464,7 @@ def event_input(ctx: LocalContext) -> dict[str, Any]:
     """
     raw, oversize = read_event(EventStream(ctx))
     if oversize:
-        raise OversizeEvent("oversized event")
+        raise OversizeEvent(raw[:4096])
     payload = loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("invalid event")
@@ -379,11 +491,14 @@ class Run:
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
+    raw_prefix: bytes = b""
     capture_text: str = ""  # Bash command only; never copied from the environment
     capture_tool: str = ""
     capture_verdict: str = "allow"
     capture_rule: str = ""
     outage_note: str = ""
+    decision_lock: Any = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -399,7 +514,9 @@ def exit_code(run: Run) -> int:
         return EXIT_BLOCK if run.deny else EXIT_OK
     if not run.failed:
         return EXIT_OK
-    return EXIT_BLOCK if run.deny else EXIT_NOT_DELIVERED
+    if run.deny:
+        return EXIT_BLOCK
+    return EXIT_NOT_DELIVERED if watchdog_potential(run.raw_prefix) else EXIT_OK
 
 
 def write_all(stream: Any, text: str) -> bool:
@@ -415,7 +532,16 @@ def write_all(stream: Any, text: str) -> bool:
     return True
 
 
-def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
+class EmitResult(Enum):
+    DELIVERED = auto()
+    LOST_RACE = auto()
+    FAILED = auto()
+
+    def __bool__(self) -> bool:
+        return self is EmitResult.DELIVERED
+
+
+def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
     """Write the whole line and flush it, in a worker thread that the main thread waits for until `decide_by` (and never
     past run.limit). A reader that never drains a full pipe cannot hold the decision past the host's timeout: at the
     deadline the line counts as undelivered, and the entry ends the process with the exit code of an undelivered
@@ -423,14 +549,23 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     no time to try: nothing is waited for or written (`run.expired`), and the exit code is 2 for a denial and 0
     otherwise (the allow is silent). A failed or short write is the same undelivered decision. After the first attempt
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
-    standard error and never changes flags on a shared file description."""
-    if run.outage_note:
+    standard error on delivery failure only and never changes flags on a shared file description."""
+    if run.outage_note and data.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
         hook = data.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
         context = hook.get("additionalContext", "")
         hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
     text = output.line(json.dumps(data)) + "\n"
-    run.attempted = True
-    run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+    with run.decision_lock:
+        if run.attempted:
+            return EmitResult.LOST_RACE
+        run.attempted = True
+        run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+        run.decided.set()
+    return EmitResult.DELIVERED if write_decision(ctx, run, text) else EmitResult.FAILED
+
+
+def write_decision(ctx: LocalContext, run: Run, text: str) -> bool:
+    """Write an already claimed decision with the existing deadline."""
     left = (run.decide_by - time.monotonic()) if run.decide_by is not None else APPEND_LOCK_TIMEOUT + 1.0
     if left <= 0:
         run.expired = True
@@ -881,6 +1016,18 @@ def load_config(ctx: LocalContext, args: argparse.Namespace, deadline: float, ru
     return doc
 
 
+class ApprovalUnavailable(Exception):
+    """An approval check could not be completed."""
+
+
+def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None) -> bool:
+    try:
+        policy = dispatch_hooks.approval_policy()
+    except Exception:
+        policy = ("invalid", frozenset())
+    return dispatch_hooks.potentially_gated(tool_input, doc, policy)
+
+
 def load_or_degrade(
     ctx: LocalContext, args: argparse.Namespace, deadline: float, run: Run, tool_input: dict[str, Any] | None = None
 ) -> AgentsFile | None:
@@ -892,6 +1039,8 @@ def load_or_degrade(
         timed_out = True
     except Exception:
         timed_out = False
+    if tool_input is not None and approval_may_be_required(tool_input, None):
+        raise ApprovalUnavailable from None
     reasons = (
         gemini_reasons(ctx, tool_input, time.monotonic() + ISOLATED_CHECK_SECONDS if timed_out else deadline)
         if tool_input is not None
@@ -951,6 +1100,7 @@ GLOBAL_VALUE_OPTIONS = ("--board", "--gh-user")  # the top-level options that ta
 # compares this tuple with load_all().
 TOP_LEVEL_COMMANDS = (
     "agents-status",
+    "approve",
     "audit",
     "bootstrap",
     "card",
@@ -1316,9 +1466,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     source = EventStream(ctx)
     raw = b""
     try:
-        raw, oversize = read_event(source, deadline)
+        raw, oversize = read_event(source, deadline, run)
         if oversize:
-            raise OversizeEvent("oversized event")
+            raise OversizeEvent(raw[:4096])
         payload = loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("invalid event")
@@ -1416,7 +1566,6 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         state, health, first_probe = None, "unknown", False
     # Unknown health stands down the local-step rule; model checks remain active.
     reachable = health == "healthy" and state is not None and state["reachable"] is True
-    run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
 
     def remaining() -> float:
         return deadline - time.monotonic()
@@ -1437,18 +1586,34 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         return bound
 
     try:
-        verdict = check_dispatch(
-            doc,
-            payload["tool_input"],
-            reachable,
-            resolve,
-            repo,
-            approval_check=approval_checker(ctx),
-            terms=private_terms_provider,
-            deadline=deadline,
-            confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
-        )
+
+        def check() -> Verdict:
+            return check_dispatch(
+                doc,
+                payload["tool_input"],
+                reachable,
+                resolve,
+                repo,
+                approval_check=approval_checker(ctx),
+                terms=private_terms_provider,
+                deadline=min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)),
+                confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
+            )
+
+        if approval_may_be_required(payload["tool_input"], doc):
+            done, result = run_bounded(
+                check,
+                max(0.0, min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)) - time.monotonic()),
+                run,
+            )
+            if not done or result is None:
+                raise ApprovalUnavailable
+            verdict = result
+        else:
+            verdict = check()
     except Exception:
+        if approval_may_be_required(payload["tool_input"], doc):
+            raise ApprovalUnavailable from None
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a
         # failure elsewhere can never cancel a denial: a violation is denied, a clean brief is the degraded allow.
         reasons = gemini_reasons(ctx, payload["tool_input"], time.monotonic() + ISOLATED_CHECK_SECONDS)
@@ -1456,6 +1621,8 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise GeminiEventDeny("unexpected", reasons) from None
         raise
     decision = decide(verdict, mode)
+    if decision == "allow":
+        run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
     run.deny = decision == "deny"  # known from here on: an unexpected failure before the emit must still block
     # One visible notice per session for a probe that cannot be trusted; every dispatch is still logged with its health.
     # No state I/O at all after a slow state folder.
@@ -1617,6 +1784,51 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
         guardcapture.FAILURES.add()
 
 
+def watchdog_potential(prefix: bytes) -> bool:
+    """Classify only a complete, strictly decoded bounded event; ambiguity is gated."""
+    try:
+        payload = loads(prefix[:4096])
+        if not isinstance(payload, dict):
+            return True
+        tool = payload.get("tool_name")
+        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS
+    except (ValueError, UnicodeError):
+        return True
+
+
+WATCHDOG_ENABLED = True
+
+
+def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
+    """Enforce the whole-run deadline without consulting policy or storage."""
+    if not WATCHDOG_ENABLED:
+        return
+    decide_by = run.decide_by if run.decide_by is not None else begun
+    wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
+
+    def watch() -> None:
+        if run.decided.wait(max(0.0, wake - time.monotonic())) or not watchdog_potential(run.raw_prefix):
+            return
+        verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+        data = json.loads(guard_output("deny", verdict))
+        result = emit(ctx, run, data)
+        if result is EmitResult.LOST_RACE:
+            return
+        if result is EmitResult.FAILED:
+            delivery_warning(ctx)
+        hard_exit(0 if result is EmitResult.DELIVERED else EXIT_BLOCK)
+
+    threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
+
+
+def delivery_warning(ctx: LocalContext) -> None:
+    """Best-effort fixed message; a broken error stream cannot prevent blocking."""
+    with contextlib.suppress(Exception):
+        if ctx.err is not None:
+            ctx.err.write("safo guard: decision could not be written, blocked\n")
+            ctx.err.flush()
+
+
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
     begun = time.monotonic() if begun is None else begun
     run = run or Run()
@@ -1625,8 +1837,18 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
     code = ""
     deny = ""
     check_ms: int | None = None
+    start_watchdog(ctx, run, begun)
     try:
         guard(ctx, args, begun, run)
+    except ApprovalUnavailable:
+        if not run.attempted:
+            try:
+                when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
+                verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+                record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "degraded")
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
     except GeminiEventDeny as err:
         code, deny, check_ms = err.code, err.reason, err.check_ms
     except TimeoutError:
@@ -1635,8 +1857,24 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
         code = "input-oversize"
     except (ValueError, UnicodeError):
         code = "input-parse"
-    except Exception:
+    except (Exception, KeyboardInterrupt, SystemExit):
         code = "unexpected"
+    if code and not deny and not run.attempted:
+        env = dict(ctx.env)
+        if getattr(args, "agents", ""):
+            env["SAFO_AGENTS"] = args.agents
+        if getattr(args, "agents_local", ""):
+            env["SAFO_AGENTS_LOCAL"] = args.agents_local
+        reason = failsafe_deny(run.raw_prefix, env, parse_failure=code == "input-parse")
+        if reason:
+            try:
+                verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)
+                record = log_record(
+                    ctx.now.strftime("%Y-%m-%dT%H:%M:%S"), "deny", read_mode(ctx.env), verdict, False, "degraded"
+                )
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
     if code and not run.attempted:  # once any byte of a decision was attempted, nothing else is ever written
         if run.deny:
             run.failed = True  # a denial was computed but cannot be delivered: block on the exit code, say nothing else
@@ -1646,7 +1884,11 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
             except Exception:
                 run.failed = True
     capture_after_verdict(ctx, args, run)
-    return exit_code(run)
+    run.decided.set()
+    result = exit_code(run)
+    if result == EXIT_BLOCK and (run.failed or run.expired):
+        delivery_warning(ctx)
+    return result
 
 
 process_started: float | None = None
@@ -1947,6 +2189,20 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
 def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        floor, _ = dispatch_hooks.approval_policy()
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        downgrade = floor == "key" and method == "token"
+        if downgrade:
+            method = "key"
+        ctx.say(
+            f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
+            f"downgrade={'yes' if downgrade else 'no'}"
+        )
+    except (OSError, ValueError, ConfigError):
+        ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
     try:

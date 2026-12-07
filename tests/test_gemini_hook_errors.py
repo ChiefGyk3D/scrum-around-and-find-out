@@ -360,3 +360,10 @@ def test_an_oversized_event_with_a_brace_built_option_and_an_expansion_is_denied
     assert decision(run(agents, _private_home, event_with("$BIN $SUB ask --{p,un}aid --model m"))) == "deny"
     out = run(agents, _private_home, event_with("echo {a,b} and ordinary text"))
     assert decision(out) is None
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

@@ -1,5 +1,13 @@
 # Changelog
 
+- Fix (#913): normalize policy model names, record approval methods only for gated dispatches, and enforce configured key mode on malformed events. Document root-owned policy setup.
+
+- Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.
+
+- Model approvals select either token or key and record the key signer label.
+
+## Unreleased
+
 - Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
 
 - Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
@@ -16,8 +24,6 @@
 
 
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
-## Unreleased
-
 - Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
 
 - Fix (#911): move the bounded Bash outage reminder after the decision checks; denied calls carry no reminder.
@@ -66,6 +72,44 @@
 
 - Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings and balanced arithmetic expansions atomically, accept heredoc terminators at EOF without a newline, distinguish scanner errors after a background operator, and judge detached launches by whole-command co-occurrence with bounded scanning. Count simple literal assignments on their own segment toward co-occurrence and document the variable and alias expansion gap. Emit a computed denial even when logging fails. Document the supported scanner grammar, limits and co-occurrence trade-off; cover paired command orders. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes. Handle heredoc bodies inside substitutions and conservatively deny raw detach markers with long-job entries when scanning fails. Scan executable substitutions inside arithmetic expansions while ignoring arithmetic operators. Charge arithmetic and substitution helper passes to the shared scanning budget.
 - Use default detached-job settings when `HOME` is missing or empty, without reading configuration from the working directory (#900).
+
+- Fix (#913): avoid blocking when the watchdog loses the decision emission race.
+
+- Fix (#913): block potentially gated dispatches when a guard decision cannot be delivered; document the process signal limit.
+
+- Fix (#913): deny all Agent and Task dispatches when policy or filesystem reads stall past the watchdog deadline.
+
+- Fix (#913): bound key approval verification within the guard decision budget using the verifier timeout.
+
+- Fix (#913): honor configured model approval settings while retaining the root policy floor.
+
+- Fix (#913): enforce approval for ambiguous model names and deny malformed events when key enforcement applies.
+
+- Fix (#913): preserve the degraded diagnostic when the agents configuration is unreadable and neither enrollment nor policy requires key approval.
+
+- Fix (#913): deny unreadable dispatch events when key approval may be required.
+
+- Fix (#913): deny oversized dispatch events when key approval may be required.
+
+- Fix (#913): bound approval store lock waits so contention cannot stall the guard indefinitely.
+
+- Fix (#913): consistently deny potentially gated dispatches when the approval policy is invalid.
+
+- Fix (#913): deny unknown models in key mode even when the guard is set to warn.
+
+- Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure. Reject damaged nonce logs, rotate before overflow, preserve colliding challenges, require terminal output, and enforce expiry during signing.
+- Model approval (#913): deny potentially gated dispatches without a key approval even in warn mode.
+
+- Model approval (#913): choose key approval by default when an unrevoked hardware key is enrolled.
+
+- Fix (#913): keep the guard's command list in sync and restore the approval policy roadmap.
+
+- Docs (#913): recommend key-only approval after enrollment and testing, and state the remaining trust and replay risks.
+
+- Fix (#913): key-only approval no longer accepts a token to bypass the unknown-model rule.
+
+- Model approval (#913): document hardware-key enrollment, single-use signed approvals, the token fallback and its limits;
+  list the approval mode and check the approval tests with whole-repository typing.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import pace, paceroute, tracking
+from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier
@@ -94,7 +94,7 @@ RULES = (
 )
 # These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
 # is blocked and not noted (#200, #195).
-ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL)
+ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
 # These never deny, block mode included: they warn until a week of measurements says otherwise (#353).
 WARN_ONLY = (RESEARCH_ROUTE, RESEARCH_LADDER)
 NO_SEARCH_TYPES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber")  # named in the message only
@@ -508,6 +508,16 @@ class Verdict:
     pace_route: str | None = None
     pace_override: str | None = None
     pace_route_error: bool = False
+    approval_method: str | None = None
+    approval_signer: str | None = None
+    downgrade_blocked: bool = False
+    weaker_than_enrolled: bool = False
+    policy_invalid: bool = False
+    replay_refused: bool = False
+    key_approval_blocking: bool = False
+    gate_warn_deny: bool = False
+    gate_block_deny: bool = False
+    gate_evaluated: bool = False
     outage_exception: bool = False
 
     @property
@@ -521,7 +531,7 @@ class Verdict:
         return len(self.pace_override) if self.pace_override is not None else None
 
 
-FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
+FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*")  # claude-opus-5-5: a full id of a named family
 APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
@@ -551,6 +561,128 @@ def needs_approval(doc: AgentsFile, model: str) -> bool:
     return any(a.approval_required for a in known_agents(doc, model))
 
 
+APPROVAL_POLICY_PATH = Path("/etc/safo/approval-policy.json")
+
+
+def approval_policy() -> tuple[str, frozenset[str]]:
+    """Read the optional trusted policy; an invalid policy is represented by invalid."""
+    path = Path(APPROVAL_POLICY_PATH)
+    try:
+        if not path.is_absolute():
+            raise ValueError
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return "none", frozenset()
+        if any(part.is_symlink() for part in (path, *path.parents)):
+            raise ValueError
+        raw = geminisign.read_trust_file(path, 0, "approval policy")
+        data = loads(raw, geminisign.TRUST_FILE_BYTES)
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"version", "method_floor", "gated_models"}
+            or type(data["version"]) is not int
+            or data["version"] != 1
+            or data["method_floor"] != "key"
+            or not isinstance(data["gated_models"], list)
+            or any(not isinstance(x, str) or not x.strip() for x in data["gated_models"])
+        ):
+            raise ValueError
+        return "key", frozenset(x.strip().lower() for x in data["gated_models"])
+    except geminisign.MissingTrustFile:
+        return "none", frozenset()
+    except (OSError, ValueError, UnicodeError, gemini.RefusedError):
+        return "invalid", frozenset()
+
+
+MODEL_SIGNERS = Path("/etc/safo/model-allowed-signers")
+MODEL_REVOKED = Path("/etc/safo/model-revoked-signers")
+
+
+def enrolled_key_count() -> int | None:
+    """Count enrolled hardware keys, or return None when configured trust cannot be read."""
+    if not os.path.lexists(MODEL_SIGNERS):
+        return 0
+    try:
+        roster = geminisign.load_roster(
+            geminisign.Trust(MODEL_SIGNERS, MODEL_REVOKED),
+            enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        )
+        return sum(key.hardware and not roster.is_revoked(key) for key in roster.keys)
+    except (OSError, ValueError, gemini.RefusedError):
+        return None
+
+
+def effective_method(hooks: Hooks, roster_state: int | None) -> str:
+    """Resolve an explicit method or select the enrollment-sensitive default."""
+    return hooks.approval_method or ("key" if roster_state is None or roster_state > 0 else "token")
+
+
+def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | None = None) -> tuple[str | None, bool]:
+    """Verify and consume an available approval, failing closed on errors."""
+    try:
+        base = os.environ.get("XDG_STATE_HOME", "")
+        if not base or not Path(base).is_absolute():
+            base = str(Path.home() / ".local" / "state")
+        store = keyapproval.Store(
+            Path(base) / "safo" / "model-approvals",
+            Path("/etc/safo/model-allowed-signers"),
+            Path("/etc/safo/model-revoked-signers"),
+        )
+        approval = store.find_valid(
+            model, brief_digest, dt.datetime.now(dt.UTC), **({"deadline": deadline} if deadline is not None else {})
+        )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise keyapproval.StoreUnavailable("approval store unavailable")
+        if approval is not None and not store.consume(approval.id):
+            raise keyapproval.StoreUnavailable("recording failed")
+        return (approval.signer if approval is not None else None, store.last_replay_skipped)
+    except keyapproval.StoreUnavailable:
+        raise
+    except Exception:
+        return (None, False)
+
+
+def is_clearly_ungated(model: str) -> bool:
+    """Recognize only the supported ungated aliases and versioned model names."""
+    if not isinstance(model, str) or not model.isascii():
+        return False
+    model = model.strip().lower()
+    return (
+        model in ("sonnet", "haiku")
+        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?", model) is not None
+    )
+
+
+def potentially_gated(
+    tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
+) -> bool:
+    """Conservatively classify dispatches whose effective model may require approval."""
+    raw = tool_input.get("model")
+    model = raw.strip().lower() if isinstance(raw, str) else ""
+    if model in policy[1]:
+        return True
+    if doc is None:
+        return not is_clearly_ungated(model)
+    agents = known_agents(doc, model) if model else []
+    if agents:
+        return any(agent.approval_required for agent in agents)
+    return model not in ("sonnet", "haiku")
+
+
+def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
+    """Decide the approval gate independently of other dispatch rules."""
+    if not potential:
+        return False, ""
+    if policy_state == "invalid":
+        return True, "approval-unavailable"
+    if approval == method:
+        return False, ""
+    if method == "key" or mode == "block":
+        return True, "approval-required"
+    return False, ""
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -578,6 +710,15 @@ def check_dispatch(
     unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
+    count = enrolled_key_count()
+    method = effective_method(hooks, count)
+    floor, policy_models = approval_policy()
+    policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
+    potential = potentially_gated(tool_input, doc, (floor, policy_models))
+    downgrade_blocked = floor == "key" and method == "token"
+    if downgrade_blocked:
+        method = "key"
+    weaker_than_enrolled = method == "token" and count is not None and count > 0
     lowered = prompt.lower()
     local_step = any(marker in lowered for marker in hooks.local_step_markers)
     # The marker's own words may be separated by any whitespace; a reason (a non-blank character) must follow it.
@@ -585,7 +726,7 @@ def check_dispatch(
     rules: list[str] = []
     reasons: list[str] = []
     # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = hooks.approval_token.lower() in lowered
+    token = method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
         reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
@@ -598,12 +739,17 @@ def check_dispatch(
             "proof of approval: "
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
-    if any(a.approval_required for a in agents) and not token:
+    if method == "token" and any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)
         reasons.append(
             f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
             f"(hooks.approval_token) to the brief, with his reason, only once he has said yes; {APPROVAL_NOTE}"
         )
+    approval_method = None
+    approval_signer = None
+    replay_refused = False
+    store_unavailable = False
+    recording_failed = False
     task_class = paceroute.parse_class(prompt)
     text_class = task_class in {"text-local", "public-copy", "web-read", "design-judgment"}
     outage_exception = False
@@ -684,6 +830,75 @@ def check_dispatch(
     for rule, why in gemini_findings:
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
+    gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
+    if gated and method == "key" and policy_state != "invalid":
+        brief_digest = keyapproval.digest(raw.lower(), prompt)
+        signer = None
+        if not rules and method == "key":
+            try:
+                result = (
+                    _consume_key_approval(raw.lower(), brief_digest, deadline=deadline)
+                    if deadline is not None
+                    else _consume_key_approval(raw.lower(), brief_digest)
+                )
+                if isinstance(result, tuple):
+                    signer, replay_refused = result
+                else:
+                    signer = result
+            except keyapproval.StoreUnavailable as exc:
+                recording_failed = str(exc) == "recording failed"
+                store_unavailable = not recording_failed
+        if signer:
+            approval_method = "key"
+            approval_signer = signer if isinstance(signer, str) else None
+        elif not rules and method == "token" and token:
+            approval_method = "token"
+        elif not token or method == "key":
+            rules.insert(0, APPROVAL)
+            message = (
+                f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
+                f"(hooks.approval_token) to the brief only once he has said yes; {APPROVAL_NOTE}"
+            )
+            if method == "key":
+                message = f"model {model} needs the maintainer's recorded OK."
+            if store_unavailable:
+                message = "the approval store is unavailable"
+            if recording_failed:
+                message = "the approval could not be recorded"
+            if method == "key" and len(rules) == 1 and not store_unavailable and not recording_failed:
+                try:
+                    base = os.environ.get("XDG_STATE_HOME", "")
+                    if not base or not Path(base).is_absolute():
+                        base = str(Path.home() / ".local" / "state")
+                    store = keyapproval.Store(
+                        Path(base) / "safo" / "model-approvals",
+                        Path("/etc/safo/model-allowed-signers"),
+                        Path("/etc/safo/model-revoked-signers"),
+                    )
+                    challenge = store.challenge(raw.lower(), prompt, dt.datetime.now(dt.UTC))
+                    message += f" Challenge {challenge.id}: run 'safo approve {challenge.id}' at a terminal."
+                except Exception:
+                    message += " Approval state is unavailable."
+            reasons.append(message)
+    if potential and method == "token" and token:
+        approval_method = "token"
+    warn_deny, warn_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "warn")
+    block_deny, _block_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "block")
+    if warn_reason == "approval-unavailable":
+        rules.append("approval-unavailable")
+        reasons.append("approval policy is unavailable or invalid; approval is required")
+    elif method == "key" and warn_reason == "approval-required":
+        rules.append("approval-required")
+        if APPROVAL not in rules:
+            reasons.append("a model that may be gated needs an explicit model and a key approval")
+    if (
+        block_deny
+        and method == "token"
+        and policy_state != "invalid"
+        and not any(rule in (NO_MODEL, UNKNOWN_MODEL, APPROVAL) for rule in rules)
+    ):
+        rules.append(APPROVAL)
+        reasons.append("a model that may be gated needs approval")
     return Verdict(
         tuple(rules),
         tuple(reasons),
@@ -695,6 +910,16 @@ def check_dispatch(
         pace_route,
         pace_override,
         pace_route_error,
+        approval_method,
+        approval_signer,
+        downgrade_blocked,
+        weaker_than_enrolled,
+        warn_reason == "approval-unavailable",
+        replay_refused,
+        method == "key" and warn_reason == "approval-required",
+        warn_deny,
+        block_deny,
+        True,
         outage_exception,
     )
 
@@ -749,11 +974,12 @@ def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[
 
 def decide(verdict: Verdict, mode: str) -> str:
     """allow when nothing is wrong; otherwise deny in block mode and warn (allow, but say so) in warn mode."""
-    if not verdict.rules:
+    rules = verdict.rules
+    if not rules:
         return "allow"
-    if any(rule in ALWAYS_BLOCK for rule in verdict.rules):
+    if any(rule in ALWAYS_BLOCK for rule in rules):
         return "deny"
-    if all(rule in WARN_ONLY for rule in verdict.rules):
+    if all(rule in WARN_ONLY for rule in rules):
         return "warn"
     return "deny" if mode == "block" else "warn"
 
@@ -811,6 +1037,16 @@ def log_record(
     if verdict:
         if verdict.outage_exception:
             record["outage_exception"] = True
+        if verdict.replay_refused:
+            record["replay_refused"] = True
+        if verdict.downgrade_blocked:
+            record["downgrade_blocked"] = True
+        if verdict.weaker_than_enrolled:
+            record["weaker_than_enrolled"] = True
+        if verdict.approval_method is not None:
+            record["method"] = verdict.approval_method
+        if verdict.approval_signer is not None:
+            record["signer"] = verdict.approval_signer
         if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
             record["class"] = verdict.pace_class
         if verdict.pace_mode in pace.MODES:

@@ -67,7 +67,7 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
 1. **An explicit, known model.** A brief with no `model` is flagged (`no-model`). A model counts as explicit only when it
    is an exact id or model name of an agent in `agents.yaml` (or a full `claude-<family>-<version>` id of one). `inherit`,
    any unrecognised name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
-   `unknown-model` unless the approval token is in the brief, the same as Opus; in `block` mode that is a denial. The log
+   `unknown-model` unless token approval is enabled and the approval token is in the brief; in `block` mode that is a denial. The log
    records the model as `unknown`, never the value that was sent.
 2. **The approval token.** A known model that `agents.yaml` marks `approval_required` needs `hooks.approval_token` in the
    brief, found however it is cased or wrapped. Put it there only with the maintainer's recorded OK. **The token is a
@@ -637,12 +637,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   took; a short count is written again from where it stopped, and no progress, or a return that is not a count, is a
   failure), then it is flushed. If that fails (a closed or broken pipe) nothing else is done: no log append, no second
   line, no diagnostic, because once any byte of a decision was attempted nothing else is ever written to standard
-  output. The guard's decision path writes NOTHING to standard error (a stderr write cannot be made safe against a
-  second writer sharing the pipe, and it was advisory; the exit code and the next dispatch's notice carry the
-  information). The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
+  output. For an undelivered denial, the guard attempts a fixed warning on standard error; errors there cannot prevent blocking. The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
   misconfiguration, written once at import. The tests that run the guard as a real process use `posix_spawn` (POSIX
   only); none of them needs `/proc`. The exit code says what was lost: a denial that could not be delivered exits 2, which Claude Code reads as "block this call" (so it
-  never fails open); any other undelivered line exits 1, a non-blocking error. This is the one case where the guard
+  never fails open); an undelivered non-denial exits 0 for a known non-agent tool and 1 otherwise, both non-blocking. This is the one case where the guard
   exits 2. That the host treats exit 2 as a block and exit 1 as non-blocking is the host's documented hook contract,
   not verified by a test here. A failure in the diagnostic path is caught and becomes the same exit code.
 - The invariant, true by construction because the guard is a short-lived PROCESS: a thread cannot be cancelled, so
@@ -653,7 +651,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   - The decision is written and flushed by a thread that the main thread waits for until `decide_by` (see the clock
     above). A reader that keeps a full pipe open and never drains it
     cannot hold the decision back: at the deadline the line counts as undelivered and the process ends with exit 2
-    for a denial (the host then relies on exit 2) or exit 1 otherwise. Flags on the shared file description are never
+    for a denial (the host then relies on exit 2), 0 for a known non-agent tool, or 1 otherwise. Flags on the shared file description are never
     changed. A write that returns a short count is written again until complete; no progress is a failure.
   - If a PRE-decision worker overran (config load, state and mode reads, the re-probe), the verdict is computed from
     what is available, the line goes out, and the process ends at once: no audit or decision write is attempted in
@@ -876,9 +874,10 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   SAFO session; if it did not, a sub-agent's watch would be flagged as the lead's (a warning in `warn` mode, a denial in
   `block`). Test that in a disposable session before `block`.
 
-- The approval token is forgeable (see rule 2). A channel the model cannot write to, such as a signed or
-  session-bound approval the maintainer issues outside the conversation, is future work; v0.1.0 has none, and nothing in
-  `block` mode should be read as proof of approval.
+- The approval token is forgeable (see rule 2). Signed key approvals provide a separate single-use option; they are not
+  bound to a session; they bind the exact brief digest. See [key approval setup](key-approval-apply.md).
+  Hardware-key approval is the signed replacement; see [key approval](key-approval.md). The optional root-owned policy enforces a key approval floor and additional gated models.
+  The token roadmap includes future work on stronger protections.
 - Directory checks look at the SAFO directory itself, not the path above it, and the installer's own lock and temp file
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
@@ -888,3 +887,11 @@ The installer merges three entries: the session probe, the Agent/Task/Bash guard
 
 The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
 `safo hooks status` reports `merge hint: installed` or `merge hint: absent`.
+
+Model approvals use either the existing token or a signed, single-use key approval. `hooks.approval_method` is `token` by default; set it to `key` to require a challenge and disable token exceptions. The decision log records the method and, for a key approval, its signer label. Verification or storage failures reject gated key approvals.
+
+A key approval binds the model, exact brief digest, creation and expiry times, a nonce and a digest of the reason. It expires after at most
+15 minutes and is consumed once. The verified signed text must be canonical. A missing key or verifier failure refuses
+key approval for gated models; ungated work is unaffected. The token remains available when enabled.
+
+The optional root-owned approval policy sets a key floor and can require approval for additional models. Invalid policy blocks gated dispatches. Status reports the effective method, floor, enrolled key count and blocked downgrade; decision records also flag a weaker method while keys are enrolled.
