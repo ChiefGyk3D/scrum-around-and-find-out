@@ -818,7 +818,7 @@ def check_dispatch(
         weaker_than_enrolled,
         gated and floor == "invalid",
         replay_refused,
-        gated and method == "key",
+        method == "key" and (gated or unknown),
     )
 
 
@@ -876,7 +876,9 @@ def decide(verdict: Verdict, mode: str) -> str:
         return "allow"
     if (
         verdict.policy_invalid
-        or (APPROVAL in verdict.rules and verdict.key_approval_blocking)
+        or (
+            verdict.key_approval_blocking and any(rule in verdict.rules for rule in (APPROVAL, UNKNOWN_MODEL, NO_MODEL))
+        )
         or any(rule in ALWAYS_BLOCK for rule in verdict.rules)
     ):
         return "deny"

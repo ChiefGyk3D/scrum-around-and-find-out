@@ -153,6 +153,28 @@ def test_warn_mode_blocks_missing_key_but_warns_for_token(monkeypatch: pytest.Mo
     assert hooks.decide(hooks.check_dispatch(token_doc, event, False), "warn") == "warn"
 
 
+@pytest.mark.parametrize("event", [{"subagent_type": "fork"}, {"model": "inherit"}, {"model": "invented"}])
+def test_warn_mode_unknown_model_requires_key_mode_denial(
+    event: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: pytest.fail("unknown model consumed approval"))
+    doc = agents_with()
+    for method, expected in (("key", "deny"), ("token", "warn")):
+        configured = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+        verdict = hooks.check_dispatch(configured, event, False)
+        assert hooks.UNKNOWN_MODEL in verdict.rules
+        assert hooks.decide(verdict, "warn") == expected
+
+
+@pytest.mark.parametrize("model", ["sonnet", "haiku"])
+def test_warn_mode_key_leaves_ungated_models_alone(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    assert hooks.decide(hooks.check_dispatch(doc, {"model": model}, False), "warn") == "allow"
+
+
 def test_failed_consumption_denies_with_plain_reason(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
     from pathlib import Path
     from types import SimpleNamespace

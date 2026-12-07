@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Fix (#913): deny unknown models in key mode even when the guard is set to warn.
+
 - Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure.
 
 - Model approval (#913): choose key approval by default when an unrevoked hardware key is enrolled.
