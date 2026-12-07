@@ -8,6 +8,10 @@
 
 ## Unreleased
 
+- Fix (#914): restrict local usage audit group write access to private primary groups.
+
+- Fix (#914): validate log directories and timestamps, handle outcome rows, and use the audit date.
+
 - Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
 
 - Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
@@ -25,6 +29,7 @@
 
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 - Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
+- Fix (#914): skip local-first findings for days with calls lacking caller attribution, and report the number skipped.
 
 - Fix (#911): move the bounded Bash outage reminder after the decision checks; denied calls carry no reminder.
 
