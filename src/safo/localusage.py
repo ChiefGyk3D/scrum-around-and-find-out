@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Count calls and decisions without exposing records; trust root or user directories through home.
 
-Below home, trust user-owned entries writable only by the user or primary group;
-shared primary groups are equally trusted.
+Below home, trust user-owned entries writable by the user or a private primary group.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import grp
 import os
+import pwd
 import re
 import stat
 from collections import Counter
@@ -29,16 +30,29 @@ _WRITES = frozenset(
 )
 
 
-def _safe_user_entry(info: os.stat_result) -> bool:
+def _private_primary_group() -> bool:
+    try:
+        uid, gid = os.getuid(), os.getgid()
+        user = pwd.getpwuid(uid)
+        return (
+            user.pw_gid == gid
+            and all(member == user.pw_name for member in grp.getgrgid(gid).gr_mem)
+            and all(account.pw_name == user.pw_name or account.pw_gid != gid for account in pwd.getpwall())
+        )
+    except (OSError, KeyError):
+        return False
+
+
+def _safe_user_entry(info: os.stat_result, private_group: bool) -> bool:
     return (
         info.st_uid == os.getuid()
         and not info.st_mode & 0o002
-        and not (info.st_mode & 0o020 and info.st_gid != os.getgid())
+        and not (info.st_mode & 0o020 and (info.st_gid != os.getgid() or not private_group))
     )
 
 
 def _read(
-    path: Path, home: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool, bool]]
+    path: Path, home: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool, bool]], private_group: bool
 ) -> tuple[Counter[dt.date], Counter[dt.date]]:
     if not path.is_absolute() or not home.is_absolute() or ".." in path.parts or ".." in home.parts:
         raise ValueError("unsafe path")
@@ -53,7 +67,7 @@ def _read(
             if above_home:
                 if info.st_uid not in (0, os.getuid()):
                     raise ValueError("unsafe directory")
-            elif not _safe_user_entry(info):
+            elif not _safe_user_entry(info, private_group):
                 raise ValueError("unsafe directory")
             next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
             os.close(dfd)
@@ -61,14 +75,16 @@ def _read(
         info = os.fstat(dfd)
         index = len(parts) - 1
         above_home = index < len(home.parts) and path.parts[: index + 1] == home.parts[: index + 1]
-        if (above_home and info.st_uid not in (0, os.getuid())) or (not above_home and not _safe_user_entry(info)):
+        if (above_home and info.st_uid not in (0, os.getuid())) or (
+            not above_home and not _safe_user_entry(info, private_group)
+        ):
             raise ValueError("unsafe directory")
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     finally:
         os.close(dfd)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not _safe_user_entry(info) or info.st_size > _LIMIT:
+        if not stat.S_ISREG(info.st_mode) or not _safe_user_entry(info, private_group) or info.st_size > _LIMIT:
             raise ValueError("unsafe log")
         counts: Counter[dt.date] = Counter()
         unattributed: Counter[dt.date] = Counter()
@@ -148,11 +164,18 @@ def local_usage(env: Mapping[str, str], today: dt.date | None = None) -> tuple[l
     """Report daily counts, or no data if either input cannot be trusted."""
     try:
         home = Path(env["HOME"])
+        private_group = _private_primary_group()
         calls, unattributed = _read(
-            Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))), home, _call
+            Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))),
+            home,
+            _call,
+            private_group,
         )
         writes, _ = _read(
-            Path(env.get("SAFO_TEXT_GUARD_LOG", str(home / ".local/state/lead-text-guard/log.jsonl"))), home, _decision
+            Path(env.get("SAFO_TEXT_GUARD_LOG", str(home / ".local/state/lead-text-guard/log.jsonl"))),
+            home,
+            _decision,
+            private_group,
         )
         current = today if today is not None else dt.datetime.now(dt.UTC).date()
         candidates = {

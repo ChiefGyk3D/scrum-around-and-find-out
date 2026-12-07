@@ -2,8 +2,10 @@
 """Local usage audit counts only trustworthy records."""
 
 import datetime as dt
+import grp
 import json
 import os
+import pwd
 import time
 from pathlib import Path
 
@@ -201,7 +203,8 @@ def test_parent_directory_safety(tmp_path: Path) -> None:
     private.chmod(0o700)
 
 
-def test_private_group_and_sticky_ancestor(tmp_path: Path) -> None:
+def test_private_group_and_sticky_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_group(monkeypatch)
     tmp_path.chmod(0o1777)
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
@@ -214,23 +217,41 @@ def test_private_group_and_sticky_ancestor(tmp_path: Path) -> None:
     assert local_usage(env, TODAY)[0]
 
 
-def test_other_group_writable_parent_rejected(tmp_path: Path) -> None:
-    groups = [group for group in os.getgroups() if group != os.getgid()]
-    if not groups:
-        pytest.skip("no supplementary group distinct from the primary group")
-    home = tmp_path / "home"
-    home.mkdir()
-    directory = home / "logs"
-    directory.mkdir()
-    env = records(directory, [], [write()] * 10)
-    env["HOME"] = str(home)
-    try:
-        os.chown(directory, -1, groups[0])
-    except OSError as exc:
-        if exc.errno in (1, 22):
-            pytest.skip("supplementary group cannot be assigned in this environment")
-        raise
-    directory.chmod(0o775)
+def mock_group(monkeypatch: pytest.MonkeyPatch, members: list[str] | None = None, other_gid: bool = False) -> None:
+    gid = os.getgid()
+    uid = os.getuid()
+    user = pwd.struct_passwd(("current", "x", uid, gid, "", "/", "/bin/sh"))
+    other = pwd.struct_passwd(("other", "x", uid + 1, gid if other_gid else gid + 1, "", "/", "/bin/sh"))
+    monkeypatch.setattr(pwd, "getpwuid", lambda _: user)
+    monkeypatch.setattr(pwd, "getpwall", lambda: [user, other])
+    monkeypatch.setattr(grp, "getgrgid", lambda _: grp.struct_group(("group", "x", gid, members or [])))
+
+
+@pytest.mark.parametrize("case", ["member", "primary", "lookup", "different_gid"])
+def test_group_writable_untrusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    mock_group(monkeypatch, ["other"] if case == "member" else None, case == "primary")
+    if case == "lookup":
+
+        def fail(_: int) -> grp.struct_group:
+            raise KeyError("missing")
+
+        monkeypatch.setattr(grp, "getgrgid", fail)
+    env = records(tmp_path, [], [write()] * 10)
+    path = Path(env["SAFO_LOCAL_CALLS_LOG"])
+    path.chmod(0o660)
+    if case == "different_gid":
+        original = os.fstat
+        inode = path.stat().st_ino
+
+        def fstat(fd: int) -> os.stat_result:
+            result = original(fd)
+            if result.st_ino == inode:
+                values = list(result)
+                values[5] = os.getgid() + 1
+                return os.stat_result(values)
+            return result
+
+        monkeypatch.setattr(os, "fstat", fstat)
     assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
 
 
