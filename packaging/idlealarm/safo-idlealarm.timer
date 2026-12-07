@@ -1,0 +1,10 @@
+[Unit]
+Description=Check SAFO idle alarm every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=safo-idlealarm.service
+
+[Install]
+WantedBy=timers.target

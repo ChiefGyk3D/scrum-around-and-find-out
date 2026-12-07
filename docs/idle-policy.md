@@ -60,6 +60,59 @@ inside the Stop hook's `hooks` array is:
 The lead follows the same rule: before ending a turn it dispatches ready work when capacity is free, unless the owner
 has the last unanswered message.
 
+## Mechanism 6: out-of-session alarm
+
+The service uses an absolute command path and pins its system PATH and state directory. Replace the template's
+`ExecStart` path with the installed absolute path before enabling the timer. Its oneshot startup is bounded by
+`TimeoutStartSec=45`. The user timer checks every five minutes. The transcript directory has no default; when unset,
+the alarm degrades silently. `SAFO_IDLEALARM_MINUTES` sets the idle threshold from 5 to 240 (default 20).
+The unit pins the state directory to a dedicated directory under the user's local state directory and permits writes there. If changing
+`SAFO_IDLEALARM_STATE_DIR`, update `ReadWritePaths` in the copied unit too. There is no environment file because
+its values could override the pinned PATH and state directory. Configure the threshold and transcript directory
+with an owner-managed service drop-in instead. The alarm logs counts only and uses `notify-send` from `/usr/bin` or `/bin` when available. The notification receives only display and session settings and a fixed system PATH. Errors are silent and return zero. Diagnostics share one hourly limit when valid state can be written; the alarm fallback is separate. The startup deadline exits silently; global help and version requests do not arm it. State with duplicate JSON keys or an invalid status is moved to quarantine and the check continues with empty state. Quarantine uses timestamped names and retains at most three matching regular files, removing the oldest when needed; directories, symbolic links, other entries, and unrelated files are left alone. Pruning errors do not prevent recovery and produce at most one rate-limited diagnostic.
+`safo idlealarm status` and `safo idlealarm check --dry-run` print the current decision without creating, locking, logging, or publishing state. State files and their final directory must be private to the user. State publication and log rotation sync the file before renaming and the directory afterward; quarantine moves the state in one rename. The log rotates at 64 KiB to `idlealarm.log.1`.
+Transcript scans stop after 20,000 entries, eight directory levels, or five seconds of the check; exhaustion is recorded as a count and produces no alarm. Zero timestamps and timestamps over five minutes in the future are unavailable. A backward wall-clock step re-arms alerted and notify-failed records. A claimed record stays already alerted while the Ready identity and transcript stamp are unchanged.
+State uses a versioned schema; invalid records are quarantined before the alarm recovers.
+
+The first detection writes a counts-only line to `idlealarm.log` as a fallback when notifications fail. Failed notifications retry no more than once per 15 minutes, up to six attempts; a changed Ready set or transcript re-arms the alarm.
+The service retains network access for board queries and session notification access; it does not set `PrivateNetwork=yes`.
+The CLI has a 25-second deadline. Python cannot bound a process in uninterruptible filesystem sleep; only systemd’s kill bounds it, with service limits of 45 seconds.
+The measure is idle gaps over 20 minutes with Ready cards and a durable alarm log line. The five-minute schedule and
+unavailable board, notifier, or transcript data limit what this mechanism can observe.
+
+From the repository root, the owner can install the templates, replace the command path in the copied service,
+and create a drop-in before enabling the timer:
+
+```sh
+mkdir -p ~/.config/systemd/user ~/.local/state/safo/idlealarm
+cp packaging/idlealarm/safo-idlealarm.{service,timer} ~/.config/systemd/user/
+# Edit the copied service and set ExecStart to the installed absolute command path.
+systemctl --user edit safo-idlealarm'.'service
+```
+
+Enter these lines in the drop-in, replacing the transcript path with the owner's absolute directory:
+
+```ini
+[Service]
+Environment=SAFO_IDLEALARM_TRANSCRIPTS=/absolute/path/to/transcripts
+Environment=SAFO_IDLEALARM_MINUTES=20
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now safo-idlealarm'.'timer
+```
+
+### Mechanism 1: detached launches
+
+The `safo-detachguard` Bash PreToolUse hook denies when both a detach construct and a configured long-job word or sequence occur anywhere in the command, unless `run_in_background` is true. Order and shell command boundaries do not matter: pipelines, groups, substitutions and wrapper prefixes are included. A detach construct is a whole shell word whose cooked basename is `nohup` or `setsid`, whose cooked value is `disown`, the unquoted word `coproc`, or an unquoted `&` other than `&&`, `&>`, `>&`, `<&`, `|&` or `&>>`. Quote removal and escapes, including backslash-newline joins, are applied to whole words; text inside a larger quoted word is not a separate word. Quoted or escaped `coproc` is a plain word because quoting disables keyword recognition. Comments and heredoc bodies do not count. A `#` starts a comment only at a new word; empty quotes already start a word. Substitutions are scanned even inside double quotes; here-strings are recognized; arithmetic operators are ignored while command and backtick substitutions inside arithmetic expansions are scanned. Heredoc terminators may end at EOF. Long-job words can be quoted and are matched by basename; sequences must be consecutive words without a command boundary. A simple unquoted literal assignment alone on a command segment contributes its assigned long-job word or detach word to co-occurrence. The guard does not evaluate shell variables or aliases; a launch built from variables is not detected unless this literal-assignment rule or another co-occurrence catches it. This is not a complete shell parser and does not interpret shell execution semantics.
+
+This secure default can deny harmless co-occurrences such as `grep nohup pytest`. After a denial, use a foreground command that avoids the co-occurrence, or relaunch the job itself as a Bash call with `run_in_background` true. A computed denial is emitted before logging, so a logging failure cannot erase it. Denials are recorded as `detached-launch` in the existing hooks JSONL log, timestamped for the daily measure; the log contains identifiers, not command text. The hook must be registered separately by the operator.
+
+The defaults are in `LONG_JOBS`; set `long_jobs` in `~/.config/safo/idle-check.json` (top level or `idle`), or set `SAFO_DETACH_LONG_JOBS` to a JSON array, to replace them. Entries contain one to eight nonempty words separated by single spaces, at most 128 characters per entry and 128 entries. The user-owned regular config file is read without following a final symlink, with a 1 MiB limit. Missing or empty `HOME`, or unsafe or invalid configuration, records `detached-config` and uses defaults.
+
+The scanner has limits of 65,536 UTF-8 command bytes, 32,768 units of scanning work, 4,096 words and 16 levels of group or substitution nesting. Each scanner invocation charges one unit per character in its input, including text skipped by that invocation; arithmetic and substitution extraction share that counter and charge characters they traverse, including heredoc bodies, on each helper pass. Nested scans charge their input again. Heredoc bodies inside substitutions are skipped through their terminators. If scanning fails or exceeds a limit, the guard checks raw text for both a detach marker and a configured long-job entry at word boundaries. When both are present it emits a denial saying parsing failed, then attempts to record a `detached-launch` denial with diagnostic `detached-parse-conservative`; otherwise it allows and records `detached-parse`. Both diagnostics are accepted by the log's identifier allowlist. A logging failure cannot erase the denial. This fallback can deny text that shell parsing would have excluded. Warning records contain identifiers only. Measure: detached launches per day = 0.
+
 An unreadable card or a truncated card read makes the readiness result incomplete, so the hook only emits a degraded notice. The hook uses the board adapter once per process. A blocked read leaves at most one daemon thread per adapter, and a repeated read while it remains blocked returns an incomplete snapshot. The card read has a 6 second budget; configuration, card, queue, pull-request and worker reads share an 8 second deadline, and the worker count comes from the subagent registry and the process table.
 
 ## Known limits
@@ -88,3 +141,5 @@ Local-file worker metadata is ignored by the Stop hook; it records an ignored-co
 F13 log ordering (#848): A block is logged before its policy state is published. If the log is unsafe or unavailable, the hook warns without recording a block, so the next eligible event can block.
 
 Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
+
+Before notification, the alarm durably records an attempt with a unique identifier. An interrupted claim suppresses repeat notifications until the Ready set or transcript changes. A process death between claim and send can lose a notification; the durable alarm log line is written before the claim. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.

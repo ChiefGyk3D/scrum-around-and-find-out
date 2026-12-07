@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from safo.context import Context
@@ -131,6 +132,11 @@ def check_tracking(ctx: Context, board: Board, live: LiveBoard, items: list[Item
     out.notes += notes
 
 
+def local_usage(env: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """The available telemetry cannot attribute lead writes or calls."""
+    return [], ["local-first-usage: no data"]
+
+
 def run(ctx: Context, args: argparse.Namespace) -> int:
     board = ctx.board
     findings = Findings()
@@ -155,6 +161,9 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     plan = build_plan(board, items, work, unreachable, ctx.today)
     findings.drift += plan.lines() + plan.anomalies
     check_tracking(ctx, board, live, items, findings)
+    usage_drift, usage_notes = local_usage(ctx.env)
+    findings.drift += usage_drift
+    findings.notes += usage_notes
     ctx.say(
         f"audit {board.project.owner}/{board.project.number}: "
         f"{len(live.fields)} fields, {len(live.views)} views, {live.items_total} items"

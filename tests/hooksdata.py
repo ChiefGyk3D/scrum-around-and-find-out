@@ -86,6 +86,20 @@ def agents_file(
 TRACKED = "issue: TEST-1\n"
 
 
+def assert_allow_output(out: str) -> None:
+    if not out:
+        return
+    rows = out.splitlines()
+    assert len(rows) == 1
+    data = json.loads(rows[0])
+    assert set(data) == {"hookSpecificOutput"}
+    output = data["hookSpecificOutput"]
+    assert set(output) == {"hookEventName", "additionalContext"}
+    assert output["hookEventName"] == "PreToolUse"
+    assert output["additionalContext"].startswith("Local LLM: NOT SEEN (state ")
+    assert output["additionalContext"].endswith("wait for the answer.")
+
+
 def dispatch(
     model: str | None = "sonnet",
     prompt: str = "Summarise it. safo local run --shape ci-log-summary",

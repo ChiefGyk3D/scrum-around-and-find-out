@@ -2329,7 +2329,7 @@ def test_malformed_guard_argv_with_a_denyable_event_exits_two_and_never_zero(
 def test_malformed_guard_argv_with_an_allowable_event_is_allowed_with_a_verdict(
     entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], block_home: Path, argv: list[str]
 ) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch()))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch(prompt="Summarise it. local-llm: n/a - code work")))
     assert entry(argv) == 0
     assert hard_exits == [0]
     data = lines(capsys.readouterr().out)
@@ -2371,7 +2371,9 @@ def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_denies_promptly(
 
 
 def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_allows_an_allowable_event(block_home: Path) -> None:
-    result, untouched = run_entry(block_home, ["hooks", "gua"], payload=dispatch())
+    result, untouched = run_entry(
+        block_home, ["hooks", "gua"], payload=dispatch(prompt="Summarise it. local-llm: n/a - code work")
+    )
     assert not result.killed and untouched and result.status == 0
     assert WARNING not in result.raw.decode(), "a verdict, not the cannot-tell notice"
 
@@ -2540,6 +2542,10 @@ def test_a_local_overlay_path_beginning_with_a_dash_is_salvaged_and_applied(
     else:
         assert code == 0 and not any(denied(row) for row in lines(out)), (code, out)
     assert "degraded" not in out
+
+
+def test_idlealarm_is_a_top_level_command_for_the_guard() -> None:
+    assert "idlealarm" in mod.TOP_LEVEL_COMMANDS
 
 
 def test_the_static_top_level_commands_match_the_real_registry() -> None:
@@ -2957,3 +2963,25 @@ def test_a_blocked_write_that_completes_around_the_deadline_gives_at_most_one_li
         assert len(complete) == 1 and tail.endswith(b"\n"), "exit 0 means the line was delivered whole"
     if offset == 0.0:
         assert status == 0 and len(complete) == 1, "drained from the start: delivered"
+
+
+def test_bash_reminder_wedged_loader_uses_only_its_small_slice(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+
+    def wedged(*_args: Any) -> Any:
+        release.wait(10)
+        return None
+
+    monkeypatch.setattr(mod, "load_agents_for", wedged)
+    run = mod.Run()
+    started = time.monotonic()
+    try:
+        note = mod.quiet_outage_reminder(
+            context(_private_home, "", io.StringIO()), namespace(agents), {}, started + 2, run
+        )
+        assert note == ""
+        assert time.monotonic() - started < 0.8
+    finally:
+        release.set()
