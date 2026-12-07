@@ -1689,18 +1689,8 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
             return
         verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
         data = json.loads(guard_output("deny", verdict))
-        acquired = run.decision_lock.acquire(timeout=0.2)
-        try:
-            if run.attempted:
-                return
-            run.attempted = True
-            run.deny = True
-            run.decided.set()
-        finally:
-            if acquired:
-                run.decision_lock.release()
-        write_decision(ctx, run, output.line(json.dumps(data)) + "\n")
-        hard_exit(EXIT_BLOCK)
+        if emit(ctx, run, data):
+            hard_exit(0)
 
     threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
 

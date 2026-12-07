@@ -137,13 +137,20 @@ def test_watchdog_stalled_guard(tool: str, model: str, denied: bool, monkeypatch
     ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC))
     run = guard.Run(raw_prefix=json.dumps({"tool_name": tool, "tool_input": {"model": model}}).encode())
     monkeypatch.setattr(guard, "GUARD_TIMEOUT_SECONDS", 0.5)
-    monkeypatch.setattr(guard, "hard_exit", lambda code: exited.set())
+    exit_codes: list[int] = []
+
+    def record_exit(code: int) -> None:
+        exit_codes.append(code)
+        exited.set()
+
+    monkeypatch.setattr(guard, "hard_exit", record_exit)
     monkeypatch.setattr(guard, "guard", lambda *args: release.wait(0.7))
     worker = threading.Thread(target=guard.run_guard, args=(ctx, argparse.Namespace()), kwargs={"run": run})
     worker.start()
     try:
         if denied:
             assert exited.wait(0.5)
+            assert exit_codes == [0]
             assert len(out.getvalue().splitlines()) == 1
             assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
         else:
