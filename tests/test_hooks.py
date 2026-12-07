@@ -2404,7 +2404,7 @@ def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, ag
     assert "NOT SEEN" not in output
 
 
-def test_denied_bash_vendor_call_keeps_outage_reminder(
+def test_denied_bash_vendor_call_has_no_outage_reminder(
     _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from safo import trust
@@ -2416,7 +2416,8 @@ def test_denied_bash_vendor_call_keeps_outage_reminder(
     set_probe(_private_home, reachable=False, agents=agents)
     output = json.loads(guard(_private_home, agents, json.dumps(event))[1])["hookSpecificOutput"]
     assert output["permissionDecision"] == "deny"
-    assert "NOT SEEN" in output["additionalContext"]
+    assert "NOT SEEN" not in output.get("additionalContext", "")
+    assert read_log(_private_home)[-1]["decision"] == "deny"
 
 
 def test_clean_dispatch_with_outage_reminder_emits_output(monkeypatch: pytest.MonkeyPatch) -> None:

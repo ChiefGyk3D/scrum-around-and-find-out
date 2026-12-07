@@ -1283,8 +1283,9 @@ def quiet_outage_reminder(
         state = read_state(path)
         return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
 
-    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, deadline - time.monotonic()) / 4)
-    if budget <= 0:
+    remaining = deadline - time.monotonic()
+    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, remaining) / 4)
+    if remaining < 0.05:
         return ""
     try:
         done, note = run_bounded(lookup, budget, run)
@@ -1341,7 +1342,6 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         if isinstance(command, str):
             run.capture_text = command
             run.capture_tool = BASH_TOOL
-        run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
         try:
             shell_vendor_check(payload, deadline)
         except GeminiEventDeny as err:
@@ -1349,8 +1349,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             run.capture_rule = err.code
             raise
         lead_wait(ctx, args, payload, deadline, run)
-        if run.outage_note and not run.attempted:
-            emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+        if not run.attempted:
+            run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
+            if run.outage_note:
+                emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
