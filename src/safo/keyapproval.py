@@ -80,7 +80,7 @@ class Challenge:
 
     @property
     def id(self) -> str:
-        return self.brief_digest[:12]
+        return self.brief_digest[:16]
 
 
 @dataclass(frozen=True)
@@ -167,7 +167,7 @@ class Store:
         result: list[Challenge] = []
         with self._directory() as fd, self._child(fd, "pending") as pending:
             for name in os.listdir(pending):
-                if re.fullmatch(r"[0-9a-f]{12}", name) is None:
+                if re.fullmatch(r"[0-9a-f]{64}", name) is None:
                     continue
                 try:
                     file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
@@ -188,7 +188,7 @@ class Store:
                         continue
                     if (
                         _HEX.fullmatch(challenge.brief_digest)
-                        and challenge.id == name
+                        and challenge.brief_digest == name
                         and gemini.MODEL_NAME.fullmatch(challenge.model)
                         and len(challenge.excerpt) <= 1200
                         and len(challenge.issue) <= 1200
@@ -212,7 +212,7 @@ class Store:
         with self._directory() as fd, self._child(fd, "pending") as pending:
             # Replace only an ordinary owner-only record; never follow a link.
             try:
-                existing = os.open(challenge.id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
+                existing = os.open(challenge.brief_digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
             except FileNotFoundError:
                 pass
             else:
@@ -220,8 +220,10 @@ class Store:
                     self._check(existing)
                 finally:
                     os.close(existing)
-                os.unlink(challenge.id, dir_fd=pending)
-            file = os.open(challenge.id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pending)
+                os.unlink(challenge.brief_digest, dir_fd=pending)
+            file = os.open(
+                challenge.brief_digest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pending
+            )
             try:
                 view = memoryview(data)
                 while view:
@@ -267,11 +269,16 @@ class Store:
                 if os.fstat(file).st_size > USED_LOG_CAP:
                     raise ValueError
                 data = os.read(file, USED_LOG_CAP).decode("ascii")
-                return frozenset(line for line in data.splitlines() if _NONCE.fullmatch(line))
+                if data and not data.endswith("\n"):
+                    raise ValueError
+                lines = data.split("\n")
+                if any(line and re.fullmatch(r"[0-9a-f]{32}", line) is None for line in lines):
+                    raise ValueError
+                return frozenset(line for line in lines if line)
             finally:
                 os.close(file)
         except (OSError, ValueError, UnicodeError):
-            raise ValueError("approval store unavailable") from None
+            raise StoreUnavailable("approval store unavailable") from None
 
     @staticmethod
     def _used_append(fd: int, nonce: str) -> None:
@@ -279,7 +286,7 @@ class Store:
         file = os.open(USED_LOG, flags, 0o600, dir_fd=fd)
         try:
             Store._check(file)
-            if os.fstat(file).st_size >= USED_LOG_CAP:
+            if os.fstat(file).st_size + len(nonce) + 1 > USED_LOG_CAP:
                 os.rename(USED_LOG, USED_LOG + ".1", src_dir_fd=fd, dst_dir_fd=fd)
                 os.close(file)
                 file = os.open(USED_LOG, flags | os.O_EXCL, 0o600, dir_fd=fd)

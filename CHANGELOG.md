@@ -95,7 +95,7 @@
 
 - Fix (#913): deny unknown models in key mode even when the guard is set to warn.
 
-- Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure.
+- Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure. Reject damaged nonce logs, rotate before overflow, preserve colliding challenges, require terminal output, and enforce expiry during signing.
 - Model approval (#913): deny potentially gated dispatches without a key approval even in warn mode.
 
 - Model approval (#913): choose key approval by default when an unrevoked hardware key is enrolled.

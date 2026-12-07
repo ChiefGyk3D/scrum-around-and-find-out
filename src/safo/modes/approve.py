@@ -25,6 +25,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(parser)
 
 
+def _clock() -> dt.datetime:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():
@@ -42,21 +46,26 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             if created is None:
                 continue
             age = int((now - created).total_seconds() // 60)
-            ctx.say(f"{item.id} {item.model} {item.brief_digest[:12]} {age} minutes")
+            ctx.say(f"{item.id} {item.model} {item.brief_digest[:16]} {age} minutes")
         return 0
     try:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
-        terminal = stream.isatty()
+        terminal = stream.isatty() and ctx.out.isatty()
     except (AttributeError, OSError, ValueError):
         terminal = False
     if not terminal:
-        raise ConfigError("model approval requires a terminal")
+        raise ConfigError("model approval requires terminal input and output")
     if ctx.dry_run:
         raise ConfigError("model approval cannot run in dry-run mode")
-    challenge = next((item for item in challenges if item.id == args.challenge), None)
-    if challenge is None:
-        raise ConfigError("pending challenge not found")
-    ctx.say(f"{challenge.model} {challenge.brief_digest[:12]} {challenge.excerpt} {challenge.issue}")
+    matches = [
+        item
+        for item in challenges
+        if args.challenge and len(args.challenge) >= 12 and item.brief_digest.startswith(args.challenge)
+    ]
+    if len(matches) != 1:
+        raise ConfigError("challenge not unique or not found; use --list and a longer prefix")
+    challenge = matches[0]
+    ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {challenge.excerpt} {challenge.issue}")
     ctx.say("Approve this dispatch? [y/N]")
     if stream.readline().strip().lower() != "y":
         raise ConfigError("model approval declined")
@@ -69,8 +78,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         key = load_agents_for(ctx, args).hooks.approval_key_file
     if not key.startswith("/") or "\x00" in key:
         raise ConfigError("signing key must be an absolute path")
-    now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
-    expiry = now + dt.timedelta(minutes=15)
+    now = _clock()
+    created = parse_stamp(challenge.created)
+    if created is None or not created <= now < created + dt.timedelta(minutes=15):
+        raise ConfigError("challenge expired")
+    expiry = min(now + dt.timedelta(minutes=15), created + dt.timedelta(minutes=15))
 
     def stamp(value: dt.datetime) -> str:
         return value.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -89,6 +101,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     )
     try:
         signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, ctx.env)
+        after = _clock()
+        if not now <= after < expiry:
+            raise ConfigError("challenge expired during signing")
         ident = store.put(payload, signature)
     except (OSError, ValueError, UnicodeError):
         raise ConfigError("model approval could not be written") from None

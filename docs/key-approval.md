@@ -4,7 +4,7 @@ Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` at a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenges expire after 15 minutes. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File

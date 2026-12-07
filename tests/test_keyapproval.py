@@ -150,16 +150,19 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
         return "stand-in signature"
 
     monkeypatch.setattr(geminisign, "sign", sign)
+    from safo.modes import approve
+
+    monkeypatch.setattr(approve, "_clock", lambda: dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC))
     env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
     now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
-    out, err = io.StringIO(), io.StringIO()
+    out, err = Terminal(), io.StringIO()
     store = keyapproval.Store(
         tmp_path / ".local/state/safo/model-approvals", tmp_path / "signers", tmp_path / "revoked"
     )
     challenge = store.challenge("model-a", "issue: example\nhello\x00world", now)
     assert "\\u0000" in challenge.excerpt
     assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now + dt.timedelta(minutes=2)) == 0
-    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:12]} 2 minutes"
+    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 2 minutes"
     out.seek(0)
     out.truncate()
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0
@@ -227,3 +230,34 @@ def test_used_log_safety_and_rotation(tmp_path: Path) -> None:
     log.chmod(0)
     with pytest.raises(keyapproval.StoreUnavailable):
         store.find_valid("model-a", "a" * 64, now)
+
+
+def test_damaged_nonce_log_fails_closed(tmp_path: Path) -> None:
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    log = tmp_path / keyapproval.USED_LOG
+    for data in (b"bad\n", b"a" * 32, b"a" * 64 + b"\n"):
+        log.write_bytes(data)
+        log.chmod(0o600)
+        with store._directory() as fd, pytest.raises(keyapproval.StoreUnavailable):
+            store._used_read(fd)
+
+
+def test_nonce_rotation_before_overflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(keyapproval, "USED_LOG_CAP", 65)
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    with store._directory() as fd:
+        store._used_append(fd, "a" * 32)
+        store._used_append(fd, "b" * 32)
+        assert store._used_read(fd) == frozenset({"b" * 32})
+
+
+def test_challenge_digest_collisions_preserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    monkeypatch.setattr(keyapproval, "digest", lambda model, prompt: "a" * 12 + prompt * 52)
+    now = dt.datetime.now(dt.UTC)
+    first = store.challenge("model-a", "b", now)
+    second = store.challenge("model-a", "c", now)
+    assert len(first.id) == 16
+    assert {item.brief_digest for item in store.challenges(now)} == {first.brief_digest, second.brief_digest}
