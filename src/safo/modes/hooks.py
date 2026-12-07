@@ -958,6 +958,7 @@ TOP_LEVEL_COMMANDS = (
     "gemini",
     "handoff",
     "hooks",
+    "idlealarm",
     "kind",
     "lead-curve",
     "local",

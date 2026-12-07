@@ -1,5 +1,21 @@
 # Changelog
 
+- Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
+
+- Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
+- Fix (#900): isolate the idle alarm unit verification executable from the test home.
+- Fix (#900): retain three timestamped idle alarm quarantine entries and preserve unrelated files.
+- Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.
+- Fix (#900): share the hourly diagnostic limit, keep the startup deadline silent, and exclude global help and version requests.
+- Fix (#900): recover invalid idle alarm state when its quarantine target is obstructed.
+- Fix (#900): make idle alarm state publication, quarantine, and log rotation durable across crashes.
+- Fix (#900): validate versioned idle alarm state and recover invalid records.
+
+- Fix (#900): rate-limit idle alarm check failure diagnostics using persistent state.
+- Fix (#900): quarantine idle alarm state with an invalid status and recover with empty state.
+
+
+- Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
 - Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
@@ -15,6 +31,28 @@
 - Fix (#911): report no data for the local-first usage audit until telemetry can identify lead writes and calls.
 
 - Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.
+
+- Fix (#900): preserve alarm claims during lock contention and reject relative state homes.
+
+- Fix (#900): keep non-regular entries from obstructing idle alarm quarantine pruning.
+
+- Fix (#900): preserve quarantine evidence on failed moves and silence malformed idle alarm commands.
+
+- Fix (#900): correct idle alarm unit command and bound oneshot startup.
+
+- Fix (#900): strengthen idle alarm service sandbox settings and check the unit policy.
+
+- Fix (#900): bound idle alarm startup and notifier processes, with systemd service limits.
+- Fix (#900): bound transcript scans and handle invalid timestamps and backward clock steps.
+- Fix (#900): protect idle alarm state, bound log growth, and keep status and dry runs read-only.
+
+- Fix (#900): retry failed idle notifications with a bounded schedule and retain a counts-only fallback log.
+
+- Fix (#900): quarantine duplicate keys in idle alarm state and recover silently.
+
+- Fix (#900): keep idle alarm unit templates separate from the broker installer’s guarded unit collection.
+
+- Fix (#900): list `idlealarm` in the README and guard command registry so documentation and command checks stay in sync.
 
 - Record conservative parse denials as detached-launch denials while retaining their diagnostic (#900).
 
