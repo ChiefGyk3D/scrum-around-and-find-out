@@ -995,3 +995,64 @@ def test_oversize_state_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, 2000) == "no ready cards"
     assert json.loads(path.read_text())["status"] == "quiet"
     assert len(quarantined(tmp_path)) == 1
+
+
+def test_quarantine_exact_obstruction_retains_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = tmp_path / "idlealarm.json"
+    live.write_text('{"status": 7}')
+    live.chmod(0o600)
+    name = "idlealarm.json.bad.20261206000000.42.abcdef12"
+    retained = [tmp_path / f"idlealarm.json.bad.2020010100000{i}.1.12345678" for i in range(3)]
+    for path in retained:
+        path.write_text("evidence")
+    (tmp_path / name).mkdir()
+    monkeypatch.setattr(idlealarm, "quarantine_name", lambda: name, raising=False)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    env = {"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}
+    assert idlealarm.check(env, 1000) == "error"
+    assert live.read_text() == '{"status": 7}'
+    assert all(path.read_text() == "evidence" for path in retained)
+    assert (tmp_path / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"]
+    assert idlealarm.check(env, 1001) == "error"
+    assert (tmp_path / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"]
+
+
+@pytest.mark.parametrize("args", [["idlealarm"], ["idlealarm", "check", "--unknown"], ["idlealarm", "unknown"]])
+def test_idlealarm_bad_args_silent(args: list[str]) -> None:
+    proc = subprocess.run(  # noqa: S603 -- fixed interpreter and test arguments
+        [sys.executable, "-m", "safo", *args], capture_output=True, text=True, check=False
+    )
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+
+
+def test_quarantine_same_second_distinct_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "getpid", lambda: 42)
+    values = iter([b"abcd", b"efgh"])
+    monkeypatch.setattr(os, "urandom", lambda size: next(values))
+    dfd = idlealarm.directory(tmp_path)
+    try:
+        for content in ("first", "second"):
+            (tmp_path / "idlealarm.json").write_text(content)
+            idlealarm.quarantine(dfd)
+    finally:
+        os.close(dfd)
+    assert sorted(path.read_text() for path in quarantined(tmp_path)) == ["first", "second"]
+
+
+def test_claimed_stays_suppressed_after_clock_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    transcript = tmp_path / "transcripts"
+    transcript.mkdir()
+    session = transcript / "session"
+    session.write_text("x")
+    os.utime(session, (1, 1))
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_TRANSCRIPTS": str(transcript), "SAFO_IDLEALARM_STATE_DIR": str(state)}
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
+
+    def interrupted(*args: Any) -> bool:
+        raise SystemExit(0)
+
+    monkeypatch.setattr(idlealarm, "notify", interrupted)
+    with pytest.raises(SystemExit):
+        idlealarm.check(env, 2000)
+    assert idlealarm.check(env, 1900) == "already alerted"

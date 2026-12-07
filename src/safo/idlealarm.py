@@ -176,15 +176,23 @@ def read_state(dfd: int) -> dict[str, Any]:
         os.close(fd)
 
 
-def quarantine(dfd: int) -> None:
-    """Keep three timestamped quarantine files, moving state in one atomic step."""
-    pattern = re.compile(r"idlealarm\.json\.bad\.\d{14}\.\d+")
-    entries = sorted(name for name in os.listdir(dfd) if pattern.fullmatch(name))
-    for name in entries[: max(0, len(entries) - 2)]:
-        os.unlink(name, dir_fd=dfd)
+def quarantine_name() -> str:
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d%H%M%S")
-    name = f"idlealarm.json.bad.{stamp}.{os.getpid()}"
+    return f"idlealarm.json.bad.{stamp}.{os.getpid()}.{os.urandom(4).hex()}"
+
+
+def quarantine(dfd: int) -> None:
+    """Move state before pruning older matching quarantines."""
+    name = quarantine_name()
+    pattern = re.compile(r"idlealarm\.json\.bad\.\d{14}\.\d+(?:\.[0-9a-f]{8})?")
     os.replace("idlealarm.json", name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    scan = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+        entries = sorted(entry for entry in os.listdir(scan) if pattern.fullmatch(entry))
+    finally:
+        os.close(scan)
+    for name in entries[:-3]:
+        os.unlink(name, dir_fd=dfd)
 
 
 def publish(dfd: int, value: dict[str, Any]) -> None:
@@ -325,7 +333,19 @@ def notify(text: str, env: Mapping[str, str]) -> bool:
         return False
 
 
-def diagnostic(dfd: int, state: dict[str, Any], now: float, text: str) -> dict[str, Any]:
+def diagnostic(dfd: int, state: dict[str, Any] | None, now: float, text: str) -> dict[str, Any]:
+    if state is None:
+        try:
+            fd = safe_file(dfd, "idlealarm.log", os.O_RDONLY, capped=False)
+        except FileNotFoundError:
+            log(dfd, text)
+        else:
+            try:
+                if time.time() - os.fstat(fd).st_mtime >= 3600:
+                    log(dfd, text)
+            finally:
+                os.close(fd)
+        return {}
     previous = state.get("last_diagnostic")
     if previous is None or now - previous >= 3600:
         state = {**(state or {"version": 1, "status": "quiet"}), "last_diagnostic": now}
@@ -473,7 +493,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 try:
                     diagnostic_state = read_state(dfd)
                 except InvalidSchema:
-                    return "error"
+                    diagnostic_state = None
                 message = (
                     "transcript scan budget exhausted: 1"
                     if isinstance(error, ScanBudget)
