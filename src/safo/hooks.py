@@ -635,6 +635,19 @@ def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bo
         return (None, False)
 
 
+def potentially_gated(
+    tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
+) -> bool:
+    """Conservatively classify dispatches whose effective model may require approval."""
+    raw = tool_input.get("model")
+    model = raw.strip().lower() if isinstance(raw, str) else ""
+    if not model or model == "opus" or model.startswith("claude-opus"):
+        return True
+    if model in policy[1] or (doc is not None and any(a.approval_required for a in known_agents(doc, model))):
+        return True
+    return not (model in ("sonnet", "haiku") or model.startswith(("claude-sonnet", "claude-haiku")))
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -753,6 +766,7 @@ def check_dispatch(
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
     gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
+    potential = potentially_gated(tool_input, doc, (floor, policy_models))
     if gated and floor == "invalid":
         rules.insert(0, APPROVAL)
         reasons.append("approval policy is unavailable or invalid; approval is required")
@@ -801,6 +815,9 @@ def check_dispatch(
                 except Exception:
                     message += " Approval state is unavailable."
             reasons.append(message)
+    if method == "key" and potential and approval_method != "key" and APPROVAL not in rules:
+        rules.insert(0, APPROVAL)
+        reasons.append("a model that may be gated needs an explicit model and a key approval")
     return Verdict(
         tuple(rules),
         tuple(reasons),
@@ -818,7 +835,7 @@ def check_dispatch(
         weaker_than_enrolled,
         gated and floor == "invalid",
         replay_refused,
-        method == "key" and (gated or unknown),
+        method == "key" and potential,
     )
 
 

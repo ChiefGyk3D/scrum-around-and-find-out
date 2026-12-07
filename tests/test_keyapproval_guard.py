@@ -2,6 +2,7 @@
 """Model approvals are enforced at the dispatch boundary."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,8 @@ def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
     assert hooks.APPROVAL not in verdict.rules
     assert verdict.approval_method == "key"
+    assert hooks.decide(verdict, "warn") == "allow"
+    assert hooks.decide(verdict, "block") == "allow"
 
 
 def test_token_method_and_key_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,3 +278,36 @@ def test_policy_model_and_guard_evaluation_error(tmp_path: object, monkeypatch: 
     assert code == 0
     assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "private detail" not in output
+
+
+@pytest.mark.parametrize("mode", ["warn", "block"])
+@pytest.mark.parametrize("method", ["key", "token"])
+@pytest.mark.parametrize(
+    "event,ungated",
+    [
+        ({}, False),
+        ({"subagent_type": "general-purpose"}, False),
+        ({"subagent_type": "fork"}, False),
+        ({"model": "inherit"}, False),
+        ({"model": "invented"}, False),
+        ({"model": "claude-opus-5-5"}, False),
+        ({"model": "opus"}, False),
+        ({"model": "sonnet"}, True),
+        ({"model": "haiku"}, True),
+    ],
+)
+def test_potentially_gated_matrix(
+    mode: str, method: str, event: dict[str, str], ungated: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+    verdict = hooks.check_dispatch(doc, {**event, "prompt": "local-llm: n/a - code"}, False)
+    expected = "allow" if ungated else ("deny" if method == "key" or mode == "block" else "warn")
+    assert hooks.decide(verdict, mode) == expected
+    if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
+        assert "a model that may be gated needs an explicit model and a key approval" in verdict.reasons
+        assert not list(Path(str(tmp_path)).rglob("challenge*"))
