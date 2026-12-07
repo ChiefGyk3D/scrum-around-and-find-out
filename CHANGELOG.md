@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Guard the ready board reader against GraphQL and non-read requests.
 - Fix (#913): normalize policy model names, record approval methods only for gated dispatches, and enforce configured key mode on malformed events. Document root-owned policy setup.
 
 - Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.

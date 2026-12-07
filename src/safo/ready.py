@@ -107,7 +107,13 @@ class ProjectBoardAdapter:
         self.budget_seconds = budget_seconds
         self.clock = clock
         self.board = board
-        self.transport = transport
+
+        def rest_only(method: str, path: str, body: str | None) -> boardmap.Reply:
+            if method != "GET" or "graphql" in path.lower() or body is not None:
+                raise ConfigError("ready source refused a non-REST read")
+            return transport(method, path, body)
+
+        self.transport = rest_only
         self._read_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 

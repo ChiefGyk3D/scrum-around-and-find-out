@@ -143,3 +143,5 @@ F13 log ordering (#848): A block is logged before its policy state is published.
 Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
 
 Before notification, the alarm durably records an attempt with a unique identifier. An interrupted claim suppresses repeat notifications until the Ready set or transcript changes. A process death between claim and send can lose a notification; the durable alarm log line is written before the claim. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.
+
+The shared board reader rejects GraphQL and non-read requests before transport.

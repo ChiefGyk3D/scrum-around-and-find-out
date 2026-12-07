@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import boardmap, ready
+from safo import boardmap, cards, ready
 from safo.errors import ConfigError
 
 
@@ -146,3 +146,20 @@ def test_command_rejects_incomplete_ready_data(tmp_path: Path, status: dict[str,
     with pytest.raises(ConfigError, match="incomplete ready data"):
         ready.run(ctx, type("A", (), {"json": True})())
     assert out.getvalue() == ""
+
+
+def test_board_adapter_refuses_graphql_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        return boardmap.Reply(True, b"[]")
+
+    def discover(board: boardmap.BoardMap, guarded: boardmap.Transport, names: object) -> None:
+        guarded("POST", "graphql", "{}")
+
+    monkeypatch.setattr(cards, "learn_fields", discover)
+    board = boardmap.BoardMap("users/o/projectsV2/1", {}, {})
+    result = ready.ProjectBoardAdapter(board, transport).read()
+    assert result["unreadable"] > 0 and result["truncated"] is True
+    assert calls == []
