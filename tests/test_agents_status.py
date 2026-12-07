@@ -282,6 +282,16 @@ def good_row() -> dict[str, Any]:
     return row
 
 
+def test_outage_exception_round_trips_and_rejects_non_boolean(tmp_path: Path) -> None:
+    from safo.guardlog import read_log
+
+    good = {**good_row(), "outage_exception": True}
+    bad = {**good_row(), "outage_exception": "true"}
+    path = tmp_path / "log.jsonl"
+    path.write_text(guard_rows(good, bad))
+    assert read_log(path) == [good]
+
+
 def test_a_guard_line_over_the_record_cap_is_skipped_and_the_rest_counted(tmp_path: Path) -> None:
     from safo.guardlog import RECORD_CAP, read_log
 

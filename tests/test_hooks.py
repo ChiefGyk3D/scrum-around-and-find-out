@@ -461,7 +461,7 @@ def test_a_later_unreachable_probe_overwrites_an_earlier_reachable_one(_private_
 
 
 def test_a_dispatch_with_no_model_is_flagged_in_warn_mode_but_allowed(_private_home: Path, agents: Path) -> None:
-    code, out, _ = guard(_private_home, agents, dispatch(model=None))
+    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt="local-llm: n/a - code work"))
     assert code == 0
     data = json.loads(out)
     assert "no explicit `model`" in data["systemMessage"] and "(warn mode: allowed)" in data["systemMessage"]
@@ -529,7 +529,7 @@ def test_opus_without_the_approval_token_is_denied_in_block_mode_without_printin
     _private_home: Path, agents: Path, model: str
 ) -> None:
     set_mode(_private_home, "block")
-    code, out, _ = guard(_private_home, agents, dispatch(model=model))
+    code, out, _ = guard(_private_home, agents, dispatch(model=model, prompt="local-llm: n/a - code work"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "OPUS-APPROVED" not in out, "the reason names the setting, not the token"
     assert "hooks.approval_token" in reason(out) and read_log(_private_home)[0]["rules"] == ["approval"]
@@ -638,13 +638,49 @@ def test_the_not_applicable_marker_without_a_reason_does_not_count(_private_home
         assert "no-local-step" in read_after(_private_home, agents, dispatch(prompt=brief))["rules"], brief
 
 
+@pytest.mark.parametrize("task_class", ["text-local", "public-copy", "web-read", "design-judgment"])
+def test_outage_text_briefs_require_timestamped_outage_and_log_it(task_class: str) -> None:
+    from safo.agentsfile import parse_agents
+
+    doc = parse_agents(agents_dict())
+    for line in ("", "local-llm: n/a - code work", "local-llm: n/a - outage", "llm-local"):
+        verdict = safo_hooks.check_dispatch(
+            doc, {"model": "sonnet", "prompt": f"class: {task_class}\n{line}"}, False, confirmed_outage=True
+        )
+        assert "no-local-step" in verdict.rules
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": f"class: {task_class}\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"},
+        False,
+        confirmed_outage=True,
+    )
+    assert "no-local-step" not in verdict.rules
+    assert safo_hooks.log_record("2026-12-06T12:00:00Z", "allow", "block", verdict, False)["outage_exception"] is True
+
+
+def test_outage_code_briefs_still_require_a_reason() -> None:
+    from safo.agentsfile import parse_agents
+
+    doc = parse_agents(agents_dict())
+    for line in ("", "local-llm: n/a -"):
+        verdict = safo_hooks.check_dispatch(
+            doc, {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"}, False, confirmed_outage=True
+        )
+        assert "no-local-step" in verdict.rules
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": "class: implementer-specified\nlocal-llm: n/a - code work"},
+        False,
+        confirmed_outage=True,
+    )
+    assert "no-local-step" not in verdict.rules
+
+
 @pytest.mark.parametrize(
     "case",
     ["unreachable", "stale", "future", "no-state"],
 )
-def test_the_local_rule_stands_down_unless_the_local_llm_was_reachable_a_moment_ago(
-    _private_home: Path, agents: Path, case: str
-) -> None:
+def test_the_local_rule_depends_on_confirmed_outage(_private_home: Path, agents: Path, case: str) -> None:
     if case == "unreachable":
         set_probe(_private_home, reachable=False)
     elif case == "stale":
@@ -654,6 +690,7 @@ def test_the_local_rule_stands_down_unless_the_local_llm_was_reachable_a_moment_
         set_probe(_private_home, age=-5)
     code, out, _ = guard(_private_home, agents, dispatch(prompt=NO_STEP))
     assert code == 0 and read_log(_private_home)[0]["local_reachable"] is False
+    assert ("no-local-step" in read_log(_private_home)[0]["rules"]) is (case == "unreachable")
     assert ("SAFO routing guard degraded" in out) is (case != "unreachable")
 
 
@@ -701,12 +738,12 @@ def test_reprobe_is_rate_limited_and_a_failed_one_is_unknown_with_one_notice(
 
     monkeypatch.setattr("safo.hooks.probe_all", down)
     set_probe(_private_home, age=900)
-    brief = dispatch(model=None, prompt=NO_STEP)
+    brief = dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work")
     first = guard(_private_home, agents, brief)[1]
     second = guard(_private_home, agents, brief)[1]
     assert len(calls) == 1, "the second dispatch inside the interval does not probe again"
     rows = read_log(_private_home)
-    assert [r["rules"] for r in rows] == [["no-model"]] * 2, "model rules stand; only the local-step rule is off"
+    assert [r["rules"] for r in rows] == [["no-model"]] * 2, "the explicit local exemption leaves the model rule"
     assert [r["health"] for r in rows] == ["stale", "stale"] and not any(r["local_reachable"] for r in rows)
     assert "SAFO routing guard degraded" in first and "SAFO routing guard degraded" not in second
     later = NOW + dt.timedelta(seconds=61)
@@ -772,7 +809,7 @@ def test_an_unreachable_endpoint_after_a_config_edit_is_still_reported_degraded(
     path = agents_file(tmp_path / "agents.yaml")  # both endpoints on a closed port
     set_probe(_private_home, agents=path)
     edit_agents_file(path)
-    code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP))
+    code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     row = read_log(_private_home)[-1]
     assert code == 0 and "SAFO routing guard degraded" in out
     context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
@@ -913,7 +950,7 @@ def test_a_slow_endpoint_and_a_held_log_lock_still_leave_a_decision_inside_the_h
         folder.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         with file_lock(folder / "log.jsonl.lock"):
-            code, out, _ = guard(_private_home, path, dispatch(model=None))
+            code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     assert code == 0 and slow.requests, "the slow endpoint was really asked"
     assert elapsed < 10 - 2, f"{elapsed:.1f} s: the decision must be written by decide_by, 2 s before the host timeout"
@@ -981,7 +1018,7 @@ def test_a_claimed_attempt_for_the_new_key_means_no_re_probe_and_an_unknown_heal
         edit_agents_file(path)
         state_folder(_private_home).mkdir(parents=True, exist_ok=True)
         block_reprobe(_private_home, path, age=1.0)  # an attempt a second ago under the new key, from any source
-        code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP))
+        code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
         assert code == 0 and a.requests == [] and b.requests == []
     row = read_log(_private_home)[-1]
     assert row["health"] == "unknown" and row["local_reachable"] is False and row["rules"] == []
@@ -1060,7 +1097,7 @@ def test_a_probe_state_that_makes_no_sense_counts_as_the_local_llm_not_being_the
 ) -> None:
     set_probe(_private_home)
     probe_file(_private_home).write_text(text)
-    entry = read_after(_private_home, agents, dispatch(model=None, prompt=NO_STEP))
+    entry = read_after(_private_home, agents, dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     assert entry["rules"] == ["no-model"] and entry["local_reachable"] is False
 
 
@@ -1134,10 +1171,11 @@ def test_a_hook_that_meets_garbage_fails_open_even_in_block_mode(
 
 
 def test_wrong_types_in_the_input_are_treated_as_a_missing_model_and_brief(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home, reachable=False, agents=agents)
     payload = json.loads(dispatch())
     payload["tool_input"] = {"prompt": 7, "model": 7}
     payload = json.dumps(payload)
-    assert read_after(_private_home, agents, payload)["rules"] == ["no-model", "no-issue"]
+    assert read_after(_private_home, agents, payload)["rules"] == ["no-model", "no-local-step", "no-issue"]
 
 
 @pytest.mark.parametrize("broken", ["missing", "garbage"])
@@ -1496,7 +1534,7 @@ def test_hostile_timestamps_do_not_disable_model_checks_or_crash_status(
     set_mode(_private_home, "block")
     set_probe(_private_home)
     probe_file(_private_home).write_text('{"reachable":true,"ts":' + stamp + "}")
-    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt=NO_STEP))
+    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert read_log(_private_home)[-1]["rules"] == ["no-model"]
     code, text, _ = hooks("status", "--session", "session-a", "--agents", str(agents), home=_private_home)
@@ -1996,7 +2034,7 @@ def test_a_slow_endpoint_costs_the_guard_one_bounded_wait_and_never_a_decision(
         set_probe(_private_home, age=900, agents=path)
         set_mode(_private_home, "block")
         started = time.monotonic()
-        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt=NO_STEP))
+        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     # the bound sits far under the 120 s stall and far over the two 1.5 s re-probes: a loaded runner cannot trip it
     assert code == 0 and elapsed < 40, "the re-probe gives up after its own short timeout, not the stall"
@@ -2200,15 +2238,18 @@ def test_approval_does_not_depend_on_the_order_of_agents_sharing_a_model(model: 
     doc = AgentsFile(agents, (), (), (), hooks=Hooks())
     if model in ("safe", "gated"):
         # an id names exactly one agent: only that agent's own flag counts
-        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
         assert (verdict.rules == ("approval",)) == (model == "gated")
         return
-    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
     assert verdict.rules == ("approval",) and decide(verdict, "block") == "deny"
     # the logged model stays the enum: an alias is logged as itself, a full id never is (it logs as unknown)
     assert verdict.model == ("unknown" if model.startswith("claude-") else "sonnet")
     token = doc.hooks.approval_token
-    assert check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}"}, False).rules == ()
+    assert (
+        check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}\nlocal-llm: n/a - code work"}, False).rules
+        == ()
+    )
 
 
 GUARDED_GUARD = "command -v safo-guard >/dev/null 2>&1 && exec safo-guard || exit 0"
@@ -2341,3 +2382,81 @@ def test_a_wrapper_of_any_other_shape_is_not_taken_for_the_guard(command: str) -
     settings = _guarded_settings()
     settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = command
     assert guard_forms(settings) == (set(), [])
+
+
+@pytest.mark.parametrize("tool", ["Agent", "Task", "Bash"])
+def test_not_seen_reminder_repeats_and_stops_on_recovery(
+    _private_home: Path, agents: Path, tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 30.0)
+    event = json.loads(dispatch(prompt="local-llm: n/a - code work"))
+    event["tool_name"] = tool
+    if tool == "Bash":
+        event["tool_input"] = {"command": "true"}
+    payload = json.dumps(event)
+    set_probe(_private_home, reachable=False, age=60)
+    expected = (
+        "Local LLM: NOT SEEN (state 60 seconds old). Tell the owner before troubleshooting or a workaround; "
+        'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
+    )
+    for _ in range(3):
+        output = json.loads(guard(_private_home, agents, payload)[1])
+        assert expected in output["hookSpecificOutput"]["additionalContext"]
+    set_probe(_private_home, reachable=True)
+    output = guard(_private_home, agents, payload)[1]
+    assert "NOT SEEN" not in output
+
+
+def test_bash_zero_reminder_budget_allows_silently(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    calls: list[str] = []
+    original = mode.run_bounded
+
+    def tracked(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn.__name__ == "lookup":
+            calls.append("lookup")
+        return original(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(mode, "run_bounded", tracked)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "true"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    code, output, _ = guard(_private_home, agents, json.dumps(event))
+    assert code == 0 and output == ""
+    assert calls == []
+
+
+def test_denied_bash_vendor_call_has_no_outage_reminder(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import trust
+
+    monkeypatch.setattr(trust, "_check_directory", lambda *_args, **_kwargs: None)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "doppler secrets get GEMINI_API_KEY"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    output = json.loads(guard(_private_home, agents, json.dumps(event))[1])["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "NOT SEEN" not in output.get("additionalContext", "")
+    assert read_log(_private_home)[-1]["decision"] == "deny"
+
+
+def test_clean_dispatch_with_outage_reminder_emits_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import hooks as mode
+
+    captured: list[dict[str, Any] | None] = []
+
+    def capture(ctx: Any, run: Any, data: dict[str, Any] | None, *args: Any, **kwargs: Any) -> None:
+        captured.append(data)
+
+    monkeypatch.setattr(mode, "emit_then_persist", capture)
+    mode.finish(None, mode.Run(outage_note="NOT SEEN"), None, "", [], {})  # type: ignore[arg-type]
+    assert captured == [{"hookSpecificOutput": {"hookEventName": "PreToolUse"}}]

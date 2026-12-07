@@ -288,7 +288,16 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len"}
+    optional = {
+        "check_ms",
+        "class",
+        "pace_mode",
+        "route",
+        "override",
+        "override_digest",
+        "override_len",
+        "outage_exception",
+    }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
         return False
     if "class" in row and (
@@ -300,6 +309,8 @@ def valid_record(row: Any) -> bool:
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
         return False
     if "override" in row and type(row["override"]) is not bool:
+        return False
+    if "outage_exception" in row and type(row["outage_exception"]) is not bool:
         return False
     if "override_digest" in row and (
         not isinstance(row["override_digest"], str) or not re.fullmatch(r"[0-9a-f]{12}", row["override_digest"])

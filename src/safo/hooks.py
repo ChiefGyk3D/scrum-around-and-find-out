@@ -508,6 +508,7 @@ class Verdict:
     pace_route: str | None = None
     pace_override: str | None = None
     pace_route_error: bool = False
+    outage_exception: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -560,6 +561,8 @@ def check_dispatch(
     terms: TermsSource = (),
     deadline: float | None = None,
     pace_mode_override: str | None = None,
+    *,
+    confirmed_outage: bool = False,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -601,9 +604,29 @@ def check_dispatch(
             f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
             f"(hooks.approval_token) to the brief, with his reason, only once he has said yes; {APPROVAL_NOTE}"
         )
-    if reachable and not local_step and not na:
+    task_class = paceroute.parse_class(prompt)
+    text_class = task_class in {"text-local", "public-copy", "web-read", "design-judgment"}
+    outage_exception = False
+    if confirmed_outage and not reachable and text_class:
+        match = re.search(
+            r"(?im)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
+            r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))[ \t]*$",
+            prompt,
+        )
+        if match:
+            with contextlib.suppress(ValueError):
+                outage_exception = dt.datetime.fromisoformat(match.group(1)).tzinfo is not None
+    missing_local = (
+        (not local_step and not na)
+        if reachable
+        else ((not outage_exception if text_class else not na) if confirmed_outage else False)
+    )
+    if missing_local:
         rules.append(NO_LOCAL_STEP)
-        reasons.append("the local LLM is reachable but the brief names no local step and gives no reason for none")
+        reasons.append(
+            "the brief names no local step and gives no reason for none; "
+            "outage text work needs a timestamped outage line"
+        )
     if resolve is not None and not tracking.exempt(
         repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
     ):
@@ -672,6 +695,7 @@ def check_dispatch(
         pace_route,
         pace_override,
         pace_route_error,
+        outage_exception,
     )
 
 
@@ -785,6 +809,8 @@ def log_record(
         "diagnostic": diagnostic,
     }
     if verdict:
+        if verdict.outage_exception:
+            record["outage_exception"] = True
         if verdict.pace_class in pace._ROUTES or may_use_cyber_tier(verdict.pace_class):
             record["class"] = verdict.pace_class
         if verdict.pace_mode in pace.MODES:

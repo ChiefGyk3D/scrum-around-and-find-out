@@ -115,6 +115,7 @@ CONFIG_TIMEOUT_NOTICE = "budget exceeded: configuration load timed out, rules di
 NOTICES_SKIPPED = "notices skipped: state folder slow"  # fixed text: learning it needs no filesystem call
 MODE_SLOW_NOTICE = "state folder slow: mode file skipped"  # the mode read did not finish: fail closed (block)
 STATE_SLOW_NOTICE = "state folder slow: probe state skipped"  # a pre-decision state operation did not finish
+OUTAGE_REMINDER_BUDGET_SECONDS = 1.5  # cap the optional lookup after the Bash decision checks
 NOTICE_IO_CAP_SECONDS = 1.0  # first-notice flag and marker inspection together get at most this long before the emit
 MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; at the cap nothing more is moved aside
 SIDE_PREFIX = ".log-failed.junk."
@@ -382,6 +383,7 @@ class Run:
     capture_tool: str = ""
     capture_verdict: str = "allow"
     capture_rule: str = ""
+    outage_note: str = ""
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -422,6 +424,10 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     otherwise (the allow is silent). A failed or short write is the same undelivered decision. After the first attempt
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
     standard error and never changes flags on a shared file description."""
+    if run.outage_note:
+        hook = data.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
+        context = hook.get("additionalContext", "")
+        hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
     text = output.line(json.dumps(data)) + "\n"
     run.attempted = True
     run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
@@ -927,7 +933,15 @@ def finish(
         context = data["hookSpecificOutput"].get("additionalContext")
         data["hookSpecificOutput"]["additionalContext"] = f"{context} {note}" if context else note
     emit_then_persist(
-        ctx, run, data if out_text or notices or note else None, folder, record, clear, claim, refresh, after_emit
+        ctx,
+        run,
+        data if out_text or notices or note or run.outage_note else None,
+        folder,
+        record,
+        clear,
+        claim,
+        refresh,
+        after_emit,
     )
 
 
@@ -1245,6 +1259,44 @@ def shell_vendor_check(payload: dict[str, Any], limit: float | None = None) -> N
         raise GeminiEventDeny(SERVICE_DENIAL, SHELL_DENIAL.format(found))
 
 
+def outage_reminder(state: dict[str, Any] | None, max_age: int, now: float) -> str:
+    """Remind on each call only while a fresh probe confirms an outage."""
+    if state is None or state_health(state, max_age, now) != "healthy" or state["reachable"]:
+        return ""
+    age = int(now - state["ts"])
+    return (
+        f"Local LLM: NOT SEEN (state {age} seconds old). Tell the owner before troubleshooting or a workaround; "
+        'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
+    )
+
+
+def quiet_outage_reminder(
+    ctx: LocalContext, args: argparse.Namespace, payload: dict[str, Any], deadline: float, run: Run
+) -> str:
+    """Return a reminder only when the optional reads confirm a fresh outage."""
+
+    def lookup() -> str:
+        folder = state_dir(ctx.env)
+        if folder is None:
+            return ""
+        doc = load_agents_for(ctx, args)
+        if doc is None:
+            return ""
+        path = state_path(folder, session_id(payload), doc)
+        state = read_state(path)
+        return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
+
+    remaining = deadline - time.monotonic()
+    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, remaining) / 3)
+    if budget <= 0 or remaining - budget < 0.1:
+        return ""
+    try:
+        done, note = run_bounded(lookup, budget, run)
+        return note if done and note is not None else ""
+    except Exception:
+        return ""
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1300,6 +1352,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             run.capture_rule = err.code
             raise
         lead_wait(ctx, args, payload, deadline, run)
+        if not run.attempted:
+            run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
+            if run.outage_note:
+                emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
@@ -1358,8 +1414,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             first_probe = False
     if slow:
         state, health, first_probe = None, "unknown", False
-    # A stale (not refreshed) or unknown state disables ONLY the local-step rule, keeping model/approval checks.
+    # Unknown health stands down the local-step rule; model checks remain active.
     reachable = health == "healthy" and state is not None and state["reachable"] is True
+    run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
 
     def remaining() -> float:
         return deadline - time.monotonic()
@@ -1389,6 +1446,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             approval_check=approval_checker(ctx),
             terms=private_terms_provider,
             deadline=deadline,
+            confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
         )
     except Exception:
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a

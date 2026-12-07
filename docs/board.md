@@ -61,3 +61,5 @@ merged) are UI-only. List them under `ui_only` in `board.yaml`: `bootstrap` prin
 
 `safo audit` compares them: a field, option, iteration or view the file names and the project lacks is **drift**; a colour
 or description that differs is a **note**, because `safo` cannot change an existing option and would only be nagging.
+
+The `local-first-usage` audit reports no data: the routing guard records dispatch decisions, not individual lead text writes, and the local call records do not identify lead calls. The available records cannot establish the daily comparison.

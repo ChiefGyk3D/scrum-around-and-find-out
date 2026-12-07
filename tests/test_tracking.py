@@ -17,7 +17,17 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from hooksdata import agents_file, dispatch, hooks, probe_file, read_log, set_mode, set_probe, state_folder
+from hooksdata import (
+    agents_file,
+    assert_allow_output,
+    dispatch,
+    hooks,
+    probe_file,
+    read_log,
+    set_mode,
+    set_probe,
+    state_folder,
+)
 from safo import tracking
 from safo.agentsfile import parse_agents
 from safo.errors import ConfigError
@@ -435,7 +445,7 @@ def with_cwd(payload: str, cwd: str) -> str:
 def test_block_mode_denies_a_dispatch_with_no_item_and_says_how_to_file(_private_home: Path, agents: Path) -> None:
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
-    out, log = run_guard(_private_home, agents, dispatch(tracked=False))
+    out, log = run_guard(_private_home, agents, dispatch(prompt="local-llm: n/a - code work", tracked=False))
     reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "no hidden work" in reason and "safo-file issue" in reason
@@ -444,7 +454,7 @@ def test_block_mode_denies_a_dispatch_with_no_item_and_says_how_to_file(_private
 
 def test_warn_mode_reports_and_allows(_private_home: Path, agents: Path) -> None:
     set_probe(_private_home, reachable=False, agents=agents)
-    out, log = run_guard(_private_home, agents, dispatch(tracked=False))
+    out, log = run_guard(_private_home, agents, dispatch(prompt="local-llm: n/a - code work", tracked=False))
     data = json.loads(out)
     assert "warn mode: allowed" in data["systemMessage"] and "permissionDecision" not in data["hookSpecificOutput"]
     assert log[-1]["decision"] == "warn" and log[-1]["rules"] == ["no-issue"]
@@ -456,9 +466,10 @@ def test_an_open_github_item_passes_after_one_read_only_lookup(
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_ISSUE})
-    payload = dispatch(prompt=f"issue: {GOOD}\nwork", tracked=False)
+    payload = dispatch(prompt=f"issue: {GOOD}\nwork\nlocal-llm: n/a - code work", tracked=False)
     out, log = run_guard(_private_home, agents, payload, bin_dir)
-    assert out == "" and log[-1]["decision"] == "allow"
+    assert_allow_output(out)
+    assert log[-1]["decision"] == "allow"
     assert (tmp_path / "gh.log").read_text().splitlines() == [
         'api repos/acme/widgets/issues/12 --jq {state: .state, pull_request: has("pull_request")}'
     ]
@@ -479,7 +490,10 @@ def test_block_mode_denies_a_closed_missing_or_unreadable_item(
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, answers)
     out, log = run_guard(
-        _private_home, agents, dispatch(prompt=f"issue: acme/widgets#{number}", tracked=False), bin_dir
+        _private_home,
+        agents,
+        dispatch(prompt=f"issue: acme/widgets#{number}\nlocal-llm: n/a - code work", tracked=False),
+        bin_dir,
     )
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny" and log[-1]["rules"] == [rule]
 
@@ -487,7 +501,9 @@ def test_block_mode_denies_a_closed_missing_or_unreadable_item(
 def test_block_mode_fails_closed_when_gh_cannot_be_found(_private_home: Path, agents: Path) -> None:
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
-    out, log = run_guard(_private_home, agents, dispatch(prompt=f"issue: {GOOD}", tracked=False))
+    out, log = run_guard(
+        _private_home, agents, dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False)
+    )
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny" and log[-1]["rules"] == [
         "issue-unverified"
     ]
@@ -495,7 +511,9 @@ def test_block_mode_fails_closed_when_gh_cannot_be_found(_private_home: Path, ag
 
 def test_warn_mode_reports_a_lookup_that_failed_and_allows(_private_home: Path, agents: Path) -> None:
     set_probe(_private_home, reachable=False, agents=agents)
-    out, log = run_guard(_private_home, agents, dispatch(prompt=f"issue: {GOOD}", tracked=False))
+    out, log = run_guard(
+        _private_home, agents, dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False)
+    )
     assert "could not confirm" in json.loads(out)["systemMessage"] and log[-1]["decision"] == "warn"
 
 
@@ -504,7 +522,10 @@ def test_a_hostile_reference_runs_nothing(_private_home: Path, agents: Path, tmp
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, {"1": OPEN_ISSUE})
     marker = tmp_path / "pwned"
-    payload = dispatch(prompt=f"issue: acme/widgets#1;touch${{IFS}}{marker}\nissue: $(touch {marker})-1", tracked=False)
+    payload = dispatch(
+        prompt=f"issue: acme/widgets#1;touch${{IFS}}{marker}\nissue: $(touch {marker})-1\nlocal-llm: n/a - code work",
+        tracked=False,
+    )
     out, log = run_guard(_private_home, agents, payload, bin_dir)
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny" and log[-1]["rules"] == ["no-issue"]
     assert not marker.exists() and not (tmp_path / "gh.log").exists(), "nothing was run for a rejected reference"
@@ -552,10 +573,17 @@ def test_the_configured_opt_out_lets_the_bound_repository_dispatch_without_an_it
     here = tmp_path / "scratch"
     here.mkdir()
     assert start_session(_private_home, exempt, here, bin_dir)[0] == 0
-    assert run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0] == ""
+    assert_allow_output(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
     stand_in_git(bin_dir, "https://github.com/evil/scratch.git")  # a namesake directory, another repository
     assert start_session(_private_home, exempt, here, bin_dir, "session-b")[0] == 0
-    other = as_session(with_cwd(dispatch(tracked=False), str(here)), "session-b")
+    other = as_session(with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)), "session-b")
     assert denied(run_guard(_private_home, exempt, other, bin_dir)[0])
 
 
@@ -569,7 +597,14 @@ def test_the_guard_never_re_reads_the_working_tree(_private_home: Path, tmp_path
     here.mkdir()
     start_session(_private_home, exempt, here, bin_dir)
     stand_in_git(bin_dir, "https://github.com/acme/scratch.git")  # forged after the binding
-    assert denied(run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0])
+    assert denied(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
 
 
 def test_a_binding_is_written_once_and_a_later_change_is_refused_and_logged(
@@ -586,7 +621,14 @@ def test_a_binding_is_written_once_and_a_later_change_is_refused_and_logged(
     code, out, _ = start_session(_private_home, exempt, here, bin_dir)  # the same session starts again
     assert code == 0 and "degraded" in out
     assert read_log(_private_home)[-1]["diagnostic"] == "repo-changed"
-    assert denied(run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0])
+    assert denied(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
 
 
 def repo_file(home: Path, agents: Path, session: str = "session-a") -> Path:
@@ -604,11 +646,25 @@ def test_the_guard_keeps_an_active_sessions_binding_out_of_the_prune(_private_ho
     binding = repo_file(_private_home, exempt)
     week_old = time.time() - 30 * 86400
     os.utime(binding, (week_old, week_old))
-    assert run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0] == ""
+    assert_allow_output(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
     assert binding.stat().st_mtime > time.time() - 600, "reading the binding refreshes it"
     prune_state(state_folder(_private_home), time.time())
     assert binding.exists(), "an active session's binding is not pruned"
-    assert run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0] == ""
+    assert_allow_output(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
 
 
 @pytest.mark.parametrize("source", ["resume", "clear", "compact", "fork", "", "other"])
@@ -623,7 +679,14 @@ def test_only_a_fresh_start_creates_a_binding(_private_home: Path, tmp_path: Pat
     code, out, _ = start_session(_private_home, exempt, here, bin_dir, source=source)
     assert code == 0 and "degraded" in out and read_log(_private_home)[-1]["diagnostic"] == "repo-unbound"
     assert not repo_file(_private_home, exempt).exists()
-    assert denied(run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0])
+    assert denied(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
 
 
 def test_a_resumed_session_finds_the_binding_made_at_startup(_private_home: Path, tmp_path: Path) -> None:
@@ -637,7 +700,14 @@ def test_a_resumed_session_finds_the_binding_made_at_startup(_private_home: Path
     for source in ("resume", "compact", "clear"):
         code, out, _ = start_session(_private_home, exempt, here, bin_dir, source=source)
         assert code == 0 and "degraded" not in out
-    assert run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)), bin_dir)[0] == ""
+    assert_allow_output(
+        run_guard(
+            _private_home,
+            exempt,
+            with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here)),
+            bin_dir,
+        )[0]
+    )
 
 
 def test_a_session_started_again_with_the_same_repository_is_fine(_private_home: Path, tmp_path: Path) -> None:
@@ -658,7 +728,11 @@ def test_the_opt_out_fails_closed_when_the_repository_cannot_be_determined(_priv
     here.mkdir()
     assert denied(run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)))[0])  # never bound
     start_session(_private_home, exempt, here)  # bound to "undetermined": no git on PATH
-    assert denied(run_guard(_private_home, exempt, with_cwd(dispatch(tracked=False), str(here)))[0])
+    assert denied(
+        run_guard(
+            _private_home, exempt, with_cwd(dispatch(prompt="local-llm: n/a - code work", tracked=False), str(here))
+        )[0]
+    )
 
 
 def test_a_brief_citing_an_unrelated_open_issue_is_denied_without_a_lookup(_private_home: Path, tmp_path: Path) -> None:
@@ -666,11 +740,18 @@ def test_a_brief_citing_an_unrelated_open_issue_is_denied_without_a_lookup(_priv
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=listed)
     bin_dir = stand_in_gh(tmp_path, {"7": OPEN_ISSUE})
-    foreign = dispatch(prompt="issue: other/elsewhere#7", tracked=False)
+    foreign = dispatch(prompt="issue: other/elsewhere#7\nlocal-llm: n/a - code work", tracked=False)
     out, log = run_guard(_private_home, listed, foreign, bin_dir)
     assert denied(out) and log[-1]["rules"] == ["issue-unusable"]
     assert "accepted: acme/widgets" in out and not (tmp_path / "gh.log").exists()
-    assert run_guard(_private_home, listed, dispatch(prompt="issue: acme/widgets#7", tracked=False), bin_dir)[0] == ""
+    assert_allow_output(
+        run_guard(
+            _private_home,
+            listed,
+            dispatch(prompt="issue: acme/widgets#7\nlocal-llm: n/a - code work", tracked=False),
+            bin_dir,
+        )[0]
+    )
 
 
 def test_a_session_repository_that_is_not_listed_is_not_accepted_for_citing(
@@ -683,7 +764,7 @@ def test_a_session_repository_that_is_not_listed_is_not_accepted_for_citing(
     here = tmp_path / "work"
     here.mkdir()
     start_session(_private_home, unlisted, here, bin_dir)
-    own = with_cwd(dispatch(prompt="issue: acme/widgets#7", tracked=False), str(here))
+    own = with_cwd(dispatch(prompt="issue: acme/widgets#7\nlocal-llm: n/a - code work", tracked=False), str(here))
     assert denied(run_guard(_private_home, unlisted, own, bin_dir)[0]) and not (tmp_path / "gh.log").exists()
 
 
@@ -711,7 +792,7 @@ def test_a_guard_out_of_time_denies_in_block_mode_and_skips_the_append_and_the_n
         NOW,
         run=run,
         which_override=lambda n: "/usr/bin/gh",
-        stdin=io.StringIO(dispatch(prompt=f"issue: {GOOD}", tracked=False)),
+        stdin=io.StringIO(dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False)),
     )
     import time
 
@@ -739,5 +820,7 @@ def test_a_pull_request_reference_is_refused_even_though_gh_issue_view_resolves_
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
     bin_dir = stand_in_gh(tmp_path, {"12": OPEN_PULL})
-    out, log = run_guard(_private_home, agents, dispatch(prompt=f"issue: {GOOD}", tracked=False), bin_dir)
+    out, log = run_guard(
+        _private_home, agents, dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False), bin_dir
+    )
     assert denied(out) and log[-1]["rules"] == ["issue-unusable"] and "pull request" in out

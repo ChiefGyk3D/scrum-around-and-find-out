@@ -18,6 +18,20 @@
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
+- Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
+
+- Fix (#911): move the bounded Bash outage reminder after the decision checks; denied calls carry no reminder.
+
+- Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.
+
+- Fix (#911): apply outage brief requirements only to fresh confirmed outages; unknown probe state stands down the local-step rule.
+
+- Fix (#911): repeat the local outage owner notice on guarded calls until recovery; optional Bash reminder read failures stay silent.
+
+- Fix (#911): report no data for the local-first usage audit until telemetry can identify lead writes and calls.
+
+- Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.
+
 - Fix (#900): preserve alarm claims during lock contention and reject relative state homes.
 
 - Fix (#900): keep non-regular entries from obstructing idle alarm quarantine pruning.
