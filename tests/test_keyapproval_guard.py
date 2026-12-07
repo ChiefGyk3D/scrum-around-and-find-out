@@ -593,7 +593,7 @@ def test_stalled_approval_check_denies_within_budget(tmp_path: Path, monkeypatch
     import json
     import time
 
-    from hooksdata import agents_file, dispatch
+    from hooksdata import agents_file, dispatch, set_probe
     from hooksdata import hooks as run_hook
     from safo.modes import hooks as mode_hooks
 
@@ -607,6 +607,8 @@ def test_stalled_approval_check_denies_within_budget(tmp_path: Path, monkeypatch
     monkeypatch.setattr(mode_hooks, "check_dispatch", stalled)
     monkeypatch.setattr(mode_hooks, "GUARD_TIMEOUT_SECONDS", 4.0)
     agents = agents_file(tmp_path / "agents.yaml")
+    set_probe(tmp_path, agents=agents)
+    monkeypatch.setattr(mode_hooks, "load_config", lambda *_args: agents_with())
     started = time.monotonic()
     code, output, _ = run_hook("guard", "--agents", str(agents), home=tmp_path, stdin=dispatch("opus"))
     assert time.monotonic() - started < 3

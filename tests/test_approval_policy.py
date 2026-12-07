@@ -214,3 +214,14 @@ def test_watchdog_fast_sonnet_has_one_decision(tmp_path: Path) -> None:
     time.sleep(0.1)
     assert len(output.splitlines()) == 1
     assert json.loads(output)["hookSpecificOutput"].get("permissionDecision") != "deny"
+
+
+def test_confirmed_outage_exception_is_logged_and_valid() -> None:
+    doc = agents_with()
+    event = {"model": "sonnet", "prompt": "class: text-local\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"}
+    verdict = hooks.check_dispatch(doc, event, False, confirmed_outage=True)
+    assert hooks.NO_LOCAL_STEP not in verdict.rules
+    row = hooks.log_record("2026-12-06T12:00:00", "allow", "block", verdict, False)
+    assert row["outage_exception"] is True and guardlog.valid_record(row)
+    row["outage_exception"] = 1
+    assert not guardlog.valid_record(row)

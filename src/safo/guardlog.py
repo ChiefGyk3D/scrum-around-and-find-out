@@ -123,6 +123,7 @@ def warning_for(code: str, event: str = "PreToolUse") -> str:
 
 MODEL_IDS = ("sonnet", "haiku", "opus", "unknown")
 RULE_IDS = (
+    "detached-launch",
     "no-model",
     "unknown-model",
     "approval",
@@ -140,6 +141,9 @@ RULE_IDS = (
     "gemini-material",
 )
 DIAGNOSTICS = (
+    "detached-parse",
+    "detached-parse-conservative",
+    "detached-config",
     "mode",
     "config",
     "input",  # before #615 the one code for three failures; still valid in old rows, no longer written
@@ -298,6 +302,7 @@ def valid_record(row: Any) -> bool:
         "downgrade_blocked",
         "weaker_than_enrolled",
         "replay_refused",
+        "outage_exception",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
         return False
@@ -319,7 +324,7 @@ def valid_record(row: Any) -> bool:
         return False
     if any(
         key in row and type(row[key]) is not bool
-        for key in ("downgrade_blocked", "weaker_than_enrolled", "replay_refused")
+        for key in ("downgrade_blocked", "weaker_than_enrolled", "replay_refused", "outage_exception")
     ):
         return False
     if "override" in row and type(row["override"]) is not bool:
