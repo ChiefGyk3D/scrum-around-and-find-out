@@ -252,7 +252,15 @@ def test_a_loader_that_wedges_for_any_reason_still_prints_a_decision_inside_the_
     assert status == 0, "the process ends by itself, with the load still blocked"
     rows = lines(raw.decode())
     assert len(rows) == 1
-    assert mod.CONFIG_TIMEOUT_NOTICE in rows[0]["hookSpecificOutput"]["additionalContext"]
+    # agent: the watchdog denies an Agent event when the load is wedged (fail closed), bash keeps the degraded allow
+    if payload == "agent":
+        output = rows[0]["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        reason = output["permissionDecisionReason"]
+        assert isinstance(reason, str) and reason
+        assert "configuration load timed out, rules disabled" not in reason
+    else:
+        assert mod.CONFIG_TIMEOUT_NOTICE in rows[0]["hookSpecificOutput"]["additionalContext"]
     # SYNTHETIC: the loader is replaced by a call that never returns (a wedged mount or kernel read, which cannot be
     # made without privilege). The load is blocked for good, so the line, the notice and the exit can only come from
     # the guard cutting the wait itself; "before the host's timeout" is the budget arithmetic, proven without a clock.
