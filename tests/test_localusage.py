@@ -92,11 +92,10 @@ def test_legacy_rows_and_local_guard_days(tmp_path: Path, monkeypatch: pytest.Mo
         legacy_write: dict[str, object] = {"ts": "2026-12-06T22:30:00", "decision": "allow", "kind": "gh issue create"}
         ok: tuple[list[str], list[str]] = ([], ["local-first-usage: ok (counts only)"])
         assert local_usage(records(tmp_path, [legacy_call], [legacy_write]), TODAY) == ok
-        finding: tuple[list[str], list[str]] = (
-            ["LOCALFIRST 2026-12-07: 10 lead text writes and no lead llm-local calls"],
+        assert local_usage(records(tmp_path, [legacy_call], [legacy_write] * 10), TODAY) == (
             [],
+            ["local-first-usage: 1 day(s) skipped, calls before caller attribution"],
         )
-        assert local_usage(records(tmp_path, [legacy_call], [legacy_write] * 10), TODAY) == finding
         assert local_usage(records(tmp_path, [call(timestamp="2026-12-06T22:30:00")], [legacy_write] * 10), TODAY) == ok
         assert local_usage(records(tmp_path, [], [{**legacy_write, "epoch": 1796558400.0}] * 10), TODAY)[0] == [
             f"LOCALFIRST {DAY}: 10 lead text writes and no lead llm-local calls"
@@ -149,3 +148,19 @@ def test_calls_without_status_are_legacy(tmp_path: Path) -> None:
         [],
         ["local-first-usage: no data"],
     )
+
+
+def test_unattributable_calls_skip_only_candidate_days(tmp_path: Path) -> None:
+    legacy: dict[str, object] = {"ts": "2026-12-06T12:00:00", "prompt": "private row text"}
+    note = "local-first-usage: 1 day(s) skipped, calls before caller attribution"
+    assert local_usage(records(tmp_path, [legacy], [write()] * 10), TODAY) == ([], [note])
+    assert local_usage(records(tmp_path, [call("analyst")], [write()] * 10), TODAY)[0] == [
+        f"LOCALFIRST {DAY}: 10 lead text writes and no lead llm-local calls"
+    ]
+    second: dict[str, object] = {"ts": "2026-12-05T12:00:00", "prompt": "private row text"}
+    writes = [write()] * 10 + [write(epoch=1796472000.0)] * 10
+    output = local_usage(records(tmp_path, [legacy, second], writes), TODAY)
+    assert output == ([], ["local-first-usage: 2 day(s) skipped, calls before caller attribution"])
+    assert str(tmp_path) not in str(output) and "private row text" not in str(output)
+    output = local_usage(records(tmp_path, [legacy], writes), TODAY)
+    assert len(output[0]) == 1 and output[1] == [note]
