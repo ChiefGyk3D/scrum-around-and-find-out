@@ -1,5 +1,7 @@
 # Changelog
 
+- Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.
+
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased

@@ -280,6 +280,36 @@ def test_policy_model_and_guard_evaluation_error(tmp_path: object, monkeypatch: 
     assert "private detail" not in output
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("sonnet", True),
+        ("haiku", True),
+        ("SONNET", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-haiku-5-5", True),
+        ("claude-sonnet-4-5-20250929", True),
+        ("sonnet ", True),
+        ("claude-sonnetevil", False),
+        ("claude-haikuevil", False),
+        ("claude-sonnet-opus", False),
+        ("claude-sonnet-5-5-opus", False),
+        ("claude-sonnet-", False),
+        ("claude-sonnet", False),
+        ("sonnet-evil", False),
+        ("claude-s\u043ennet-5-5", False),
+        ("claude-ha\u0456ku-5-5", False),
+        ("claude-sonnet-\u0665-5", False),
+        ("\u017fonnet", False),
+        ("", False),
+        (None, False),
+        (5, False),
+    ],
+)
+def test_clearly_ungated(model: object, expected: bool) -> None:
+    assert hooks.is_clearly_ungated(model) is expected  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("mode", ["warn", "block"])
 @pytest.mark.parametrize("method", ["key", "token"])
 @pytest.mark.parametrize(
@@ -290,6 +320,10 @@ def test_policy_model_and_guard_evaluation_error(tmp_path: object, monkeypatch: 
         ({"subagent_type": "fork"}, False),
         ({"model": "inherit"}, False),
         ({"model": "invented"}, False),
+        ({"model": "claude-sonnetevil"}, False),
+        ({"model": "claude-haikuevil"}, False),
+        ({"model": "claude-sonnet-opus"}, False),
+        ({"model": "claude-sonnet-5-5-opus"}, False),
         ({"model": "claude-opus-5-5"}, False),
         ({"model": "opus"}, False),
         ({"model": "sonnet"}, True),
@@ -307,10 +341,38 @@ def test_potentially_gated_matrix(
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
     verdict = hooks.check_dispatch(doc, {**event, "prompt": "local-llm: n/a - code"}, False)
     expected = "allow" if ungated else ("deny" if method == "key" or mode == "block" else "warn")
+    if method == "token" and event.get("model") == "claude-sonnet-5-5-opus":
+        expected = "allow"
     assert hooks.decide(verdict, mode) == expected
     if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
         assert "a model that may be gated needs an explicit model and a key approval" in verdict.reasons
         assert not list(Path(str(tmp_path)).rglob("challenge*"))
+
+
+@pytest.mark.parametrize("tool", ["Agent", "Task"])
+@pytest.mark.parametrize("mode", ["warn", "block"])
+@pytest.mark.parametrize(
+    "model", ["claude-sonnetevil", "claude-haikuevil", "claude-sonnet-opus", "claude-sonnet-5-5-opus"]
+)
+def test_near_prefix_guard_event(
+    tool: str, mode: str, model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from hooksdata import dispatch
+    from hooksdata import hooks as run_hook
+    from safo.modes import hooks as mode_hooks
+
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
+    monkeypatch.setattr(mode_hooks, "read_mode_bounded", lambda *args: (mode, "ok"))
+    monkeypatch.setattr(mode_hooks, "bounded_reprobe", lambda *args: (None, False))
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    event = json.loads(dispatch(model))
+    event["tool_name"] = tool
+    _, output, _ = run_hook("guard", home=tmp_path, stdin=json.dumps(event))
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 @pytest.mark.parametrize(

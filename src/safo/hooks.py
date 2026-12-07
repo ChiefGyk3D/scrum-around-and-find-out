@@ -638,6 +638,17 @@ def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bo
         return (None, False)
 
 
+def is_clearly_ungated(model: str) -> bool:
+    """Recognize only the supported ungated aliases and versioned model names."""
+    if not isinstance(model, str) or not model.isascii():
+        return False
+    model = model.strip().lower()
+    return (
+        model in ("sonnet", "haiku")
+        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?", model) is not None
+    )
+
+
 def potentially_gated(
     tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
 ) -> bool:
@@ -648,7 +659,7 @@ def potentially_gated(
         return True
     if model in policy[1] or (doc is not None and any(a.approval_required for a in known_agents(doc, model))):
         return True
-    return not (model in ("sonnet", "haiku") or model.startswith(("claude-sonnet", "claude-haiku")))
+    return not isinstance(raw, str) or not is_clearly_ungated(raw)
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
