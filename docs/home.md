@@ -42,6 +42,9 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
+- [Key approval](key-approval.md): approval for gated model tiers.
+- [Key approval rollout](key-approval-apply.md): applying the policy.
+- [Changelog](CHANGELOG.md): changes by release.
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.

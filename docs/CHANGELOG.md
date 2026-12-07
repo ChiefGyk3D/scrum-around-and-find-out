@@ -1,3 +1,4 @@
+- Link approval guidance and the changelog from the documentation indexes.
 - Restore blocking exit status for every undelivered computed denial.
 - Restore the original token-mode dispatch rules and reasons while retaining fail-closed key and policy checks.
 - Deny potentially gated dispatches when approval checks or durable consumption fail; key approval blocks in warn mode.

@@ -66,7 +66,9 @@ def test_without_a_default_configuration_a_denyable_event_is_the_visible_degrade
 ) -> None:
     assert not (_private_home / ".config" / "safo" / "agents.yaml").exists(), "no default configuration"
     set_mode(_private_home, "block")
-    result, untouched = go(_private_home, [], dispatch(model=None))
+    # model-less forks are potentially gated and are denied when the configuration cannot load; this test uses an event
+    # that is denyable by the tracking rule instead
+    result, untouched = go(_private_home, [], dispatch(model="sonnet", tracked=False))
     assert not result.killed and untouched and result.status == 0
     [row] = lines(result.raw.decode())
     assert not denied(row) and WARNING in row["systemMessage"]
