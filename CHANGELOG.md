@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-- Fix (#913): bound key approval verification within the guard decision budget.
+- Fix (#913): bound key approval verification within the guard decision budget using the verifier timeout.
 
 - Fix (#913): honor configured model approval settings while retaining the root policy floor.
 

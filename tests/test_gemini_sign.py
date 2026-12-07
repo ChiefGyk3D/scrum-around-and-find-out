@@ -731,8 +731,8 @@ def test_verifier_expired_deadline_never_spawns(monkeypatch: pytest.MonkeyPatch)
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("expired verifier spawned")
 
-    monkeypatch.setattr(geminisign.subprocess, "Popen", forbidden)
-    with pytest.raises(geminisign.RefusedError):
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    with pytest.raises(RefusedError):
         geminisign._ssh_keygen_verify(
             "/unused",
             "line",
@@ -745,28 +745,16 @@ def test_verifier_expired_deadline_never_spawns(monkeypatch: pytest.MonkeyPatch)
         )
 
 
-def test_verifier_timeout_kills_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verifier_timeout_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
-    killed: list[tuple[int, int]] = []
+    timeouts: list[float] = []
 
-    class Stalled:
-        pid = 43210
-        returncode = None
+    def stalled(*args: object, **kwargs: Any) -> None:
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired("verifier", kwargs["timeout"])
 
-        def communicate(self, payload: bytes, timeout: float) -> tuple[bytes, bytes]:
-            time.sleep(timeout)
-            raise subprocess.TimeoutExpired("verifier", timeout)
-
-        def wait(self, timeout: float) -> int:
-            return 0
-
-    def spawn(*args: object, **kwargs: Any) -> Stalled:
-        assert kwargs["start_new_session"] is True
-        return Stalled()
-
-    monkeypatch.setattr(geminisign.subprocess, "Popen", spawn)
-    monkeypatch.setattr(geminisign.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(subprocess, "run", stalled)
     started = time.monotonic()
     with pytest.raises(RefusedError):
         geminisign._ssh_keygen_verify(
@@ -777,7 +765,8 @@ def test_verifier_timeout_kills_process_group(monkeypatch: pytest.MonkeyPatch) -
             "namespace",
             "label",
             dt.datetime.now(dt.UTC),
-            deadline=started + 0.25,
+            deadline=started + 0.5,
         )
     assert time.monotonic() - started < 1.5
-    assert killed == [(43210, __import__("signal").SIGKILL)]
+    assert len(timeouts) == 1
+    assert 0.2 <= timeouts[0] <= 0.5

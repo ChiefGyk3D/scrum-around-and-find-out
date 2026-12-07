@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -28,7 +27,6 @@ import hashlib
 import json
 import os
 import re
-import signal
 import stat
 import subprocess
 import time
@@ -536,7 +534,7 @@ def _ssh_keygen_verify(
         raise RefusedError("ssh-keygen could not verify the signature")
     fds = [_sealed((line + "\n").encode()), _sealed(armor.encode())]
     try:
-        child = subprocess.Popen(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
+        done = subprocess.run(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
             [
                 exe,
                 "-Y",
@@ -551,28 +549,20 @@ def _ssh_keygen_verify(
                 "-s",
                 f"/dev/fd/{fds[1]}",
             ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            input=payload,
+            capture_output=True,
+            check=False,
+            timeout=min(20, remaining),
             env={"PATH": "/usr/bin:/bin"},
             pass_fds=tuple(fds),
-            start_new_session=True,
         )
-        try:
-            stdout, _ = child.communicate(payload, timeout=max(0.05, min(20.0, remaining)))
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=0.2)
-            raise
     except (OSError, subprocess.TimeoutExpired):
         raise RefusedError("ssh-keygen could not verify the signature") from None
     finally:
         for fd in fds:
             os.close(fd)
-    found = _GOOD.fullmatch(stdout)
-    if child.returncode != 0 or found is None:
+    found = _GOOD.fullmatch(done.stdout)
+    if done.returncode != 0 or found is None:
         return None
     if found.group(1).decode() != namespace or found.group(2).decode() != label:
         raise RefusedError("ssh-keygen verified a signature that does not match the one that was checked")

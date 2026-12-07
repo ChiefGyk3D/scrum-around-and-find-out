@@ -146,4 +146,4 @@ For a potentially gated dispatch, an invalid policy always denies. With an absen
 
 With a valid or absent policy, token mode preserves the original dispatch rules and reasons. An invalid policy adds `approval-unavailable`; key mode adds `approval-required` when no key approval is consumed. Both rules block in warn and block modes.
 
-For potentially gated dispatches, signature verification shares a deadline within the guard budget. A stalled verifier is stopped and the dispatch is denied when the approval check cannot finish in time.
+For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
