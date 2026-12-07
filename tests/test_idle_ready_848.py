@@ -75,7 +75,7 @@ def setup_board(
     monkeypatch.setattr(boardmap, "load", lambda path: instance.board)
     monkeypatch.setattr(boardmap, "gh_transport", lambda *a, **kw: instance.transport)
     monkeypatch.setattr("safo.credentials.find_gh", lambda *a, **kw: "gh")
-    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *a: instance)
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *a, **kw: instance)
     monkeypatch.setattr(idlecheck, "count_subagents", lambda *a: ["worker"] * workers)
     monkeypatch.setattr(idlecheck, "count_processes", lambda *a: [])
     monkeypatch.setattr(idlecheck, "owner_message_answered", lambda *a: True)
@@ -120,7 +120,7 @@ def test_budget_note(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     now = [0.0]
     instance = adapter(["good", "good"], clock=lambda: now[0])
     setup_board(monkeypatch, ["good", "good"], clock=lambda: now[0])
-    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *a: instance)
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *a, **kw: instance)
     board_fields = instance.board.fields.copy()
     instance.board.fields.clear()
 
@@ -245,3 +245,23 @@ def test_policy_lock_wait_is_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     answer, blocked = idlecheck.apply_policy(result, {"mode": "block"}, tmp_path, 10000, True, 8.0)
     assert waits == pytest.approx([0.3])
     assert not blocked and "DEGRADED" in answer["systemMessage"]
+
+
+def test_idle_passes_configured_statuses(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    setup_board(monkeypatch, [])
+    captured: list[tuple[str, ...]] = []
+    instance = adapter([])
+
+    def make_adapter(*args: Any, **kwargs: Any) -> ready.ProjectBoardAdapter:
+        captured.append(kwargs["statuses"])
+        return instance
+
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", make_adapter)
+    env = {
+        "HOME": str(tmp_path),
+        "SAFO_IDLE_LOG": str(tmp_path / "log"),
+        "SAFO_IDLE_MODE": "block",
+        "SAFO_READY_STATUSES": "Next,Backlog",
+    }
+    idlecheck.main_with(io.StringIO("{}"), io.StringIO(), env, runner=cast(idlecheck.Runner, lambda *a, **k: None))
+    assert captured == [("Backlog", "Next")]

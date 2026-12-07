@@ -153,3 +153,5 @@ The ready reader uses filtered REST listings with a 12-call cap and a six-second
 The board reader requests pages of 25 using `status:Next` and `status:"In progress" has:agent`.
 The second query excludes stale progress cards without an Agent; the alarm does not depend on those cards.
 Incomplete page diagnostics classify failures as `too-large`, `malformed`, `http-error`, `shape` or `internal`.
+
+Board reads list each configured ready status and count distinct non-empty agent names on in-progress cards. Pull request cards are eligible like issues; draft and unsupported cards are reported unreadable. Status names accept letters, digits, spaces, dashes and underscores; double dashes and other characters are refused. The read has a shared twelve-call limit and a five-page limit per query.

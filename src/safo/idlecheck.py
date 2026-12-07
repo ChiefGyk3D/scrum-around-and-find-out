@@ -1009,6 +1009,7 @@ def decide(
                 else ProjectBoardAdapter(
                     boardmap.load(boardmap.map_path(env)),
                     boardmap.gh_transport(env, run=runner, gh=find_gh(env, home_ok=True)),
+                    statuses=tuple(sorted(statuses)),
                 )
             )
             return collect(adapter, statuses, Path(denied) if denied else None)

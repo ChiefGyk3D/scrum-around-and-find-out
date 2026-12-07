@@ -273,7 +273,7 @@ def test_malformed_board_title_degrades(monkeypatch: pytest.MonkeyPatch, tmp_pat
     result = ready.collect(instance, {"Next"})
     assert result.unreadable == 1 and len(result.items) == 1
     setup_board(monkeypatch, ["good"])
-    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *args: instance)
+    monkeypatch.setattr(ready, "ProjectBoardAdapter", lambda *args, **kwargs: instance)
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
     answer, decision, _ = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
     assert decision == "degraded" and "DEGRADED" in str(answer)

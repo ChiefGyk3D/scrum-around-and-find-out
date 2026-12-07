@@ -104,9 +104,15 @@ class ProjectBoardAdapter:
         transport: boardmap.Transport,
         budget_seconds: float = 6.0,
         clock: Callable[[], float] = time.monotonic,
+        statuses: tuple[str, ...] = ("Next",),
     ):
         if not 0 < budget_seconds <= 8.0:
             raise ConfigError("ready read budget must be positive and at most 8 seconds")
+        if len(statuses) > 10:
+            raise ConfigError("ready statuses exceed the REST call cap")
+        if any(not re.fullmatch(r"[A-Za-z0-9 _-]+", status) or "--" in status for status in statuses):
+            raise ConfigError("invalid ready status")
+        self.statuses = tuple(dict.fromkeys(statuses))
         self.budget_seconds = budget_seconds
         self.clock = clock
         self.board = board
@@ -139,8 +145,13 @@ class ProjectBoardAdapter:
                     cards.learn_fields(board, self.transport, missing)
                 calls = 1 if missing else 0
                 ids = "&".join(f"fields[]={board.fields[name].id}" for name in names)
-                for status in ("Next", "In progress"):
-                    query = "status:Next" if status == "Next" else 'status:"In progress" has:agent'
+                queries = [(status, False) for status in self.statuses] + [("In progress", True)]
+                for status, worker_query in queries:
+                    query = (
+                        'status:"In progress" has:agent'
+                        if worker_query
+                        else (f'status:"{status}"' if " " in status else f"status:{status}")
+                    )
                     path = f"{board.project}/items?per_page={PAGE_SIZE}&{ids}&q={quote(query, safe='')}"
                     seen: set[str] = set()
                     for page in range(5):
@@ -182,7 +193,7 @@ class ProjectBoardAdapter:
                             try:
                                 if (
                                     not isinstance(entry, dict)
-                                    or entry.get("content_type") != "Issue"
+                                    or entry.get("content_type") not in ("Issue", "PullRequest")
                                     or entry.get("archived_at") is not None
                                 ):
                                     raise ConfigError("invalid card")
@@ -229,8 +240,8 @@ class ProjectBoardAdapter:
                                     raise ConfigError("invalid status")
                                 agent = values["Agent"]
                                 with lock:
-                                    if status == "In progress" and agent:
-                                        running.add(ident)
+                                    if worker_query and agent:
+                                        running.add(agent)
                                     items.append(
                                         {
                                             "id": ident,
@@ -386,6 +397,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    statuses = {x.strip() for x in ctx.env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
     path = ctx.env.get("SAFO_READY_FILE")
     adapter: Adapter
     if path:
@@ -393,8 +405,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     else:
         board = boardmap.load(boardmap.map_path(ctx.env))
         transport = boardmap.gh_transport(ctx.env, run=ctx.run, gh=find_gh(ctx.env, home_ok=True))
-        adapter = ProjectBoardAdapter(board, transport)
-    statuses = {x.strip() for x in ctx.env.get("SAFO_READY_STATUSES", "Next").split(",") if x.strip()}
+        adapter = ProjectBoardAdapter(board, transport, statuses=tuple(sorted(statuses)))
     blocked = ctx.env.get("SAFO_OWNER_BLOCKED_FILE")
     result = collect(adapter, statuses, Path(blocked) if blocked else None)
     if result.truncated or result.unreadable:

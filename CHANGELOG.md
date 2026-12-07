@@ -1,4 +1,5 @@
 # Changelog
+- Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
 - Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
 
 

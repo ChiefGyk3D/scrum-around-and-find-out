@@ -2,7 +2,10 @@
 import json
 from typing import Any
 
+import pytest
+
 from safo import boardmap, ready
+from safo.errors import ConfigError
 
 
 def card(number: int) -> dict[str, Any]:
@@ -14,10 +17,12 @@ def card(number: int) -> dict[str, Any]:
     }
 
 
-def adapter(transport: boardmap.Transport) -> ready.ProjectBoardAdapter:
+def adapter(transport: boardmap.Transport, statuses: tuple[str, ...] = ("Next",)) -> ready.ProjectBoardAdapter:
     fields = {name: boardmap.Field(n) for n, name in enumerate(("Status", "Priority", "Agent"), 1)}
     return ready.ProjectBoardAdapter(
-        boardmap.BoardMap("users/o/projectsV2/1", fields, {f"o/r#{n}": n for n in range(1, 701)}), transport
+        boardmap.BoardMap("users/o/projectsV2/1", fields, {f"o/r#{n}": n for n in range(1, 701)}),
+        transport,
+        statuses=statuses,
     )
 
 
@@ -64,7 +69,7 @@ def test_filtered_agents_and_bounded_pages() -> None:
         return boardmap.Reply(True, json.dumps(rows).encode())
 
     result = adapter(transport).read()
-    assert result["workers"] == 3 and result["items"][0]["id"] == "o/r#1"
+    assert result["workers"] == 1 and result["items"][0]["id"] == "o/r#1"
     assert len(calls) <= 12 and not result["unreadable"]
 
 
@@ -74,3 +79,70 @@ def test_oversize_page_reason() -> None:
 
     result = adapter(transport).read()
     assert result["truncated"] and result["reason"] == "too-large"
+
+
+def test_configured_statuses_listed() -> None:
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        if "has%3Aagent" in path:
+            rows: list[dict[str, Any]] = []
+        else:
+            status = "Backlog" if "Backlog" in path else "Next"
+            row = card(2 if status == "Backlog" else 1)
+            row["fields"][0]["value"] = status
+            rows = [row]
+        return boardmap.Reply(True, json.dumps(rows).encode())
+
+    result = ready.collect(adapter(transport, ("Next", "Backlog")), {"Next", "Backlog"})
+    assert {x.ident for x in result.items} == {"o/r#1", "o/r#2"}
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("status", ['Next" has:agent', "Next --bad", "Next:bad"])
+def test_invalid_status_rejected(status: str) -> None:
+    with pytest.raises(ConfigError):
+        adapter(lambda *_: boardmap.Reply(True, b"[]"), (status,))
+
+
+def test_too_many_statuses_rejected() -> None:
+    with pytest.raises(ConfigError):
+        adapter(lambda *_: boardmap.Reply(True, b"[]"), tuple(f"S{n}" for n in range(12)))
+
+
+def test_pull_request_and_draft() -> None:
+    pr, draft = card(1), card(2)
+    pr["content_type"] = "PullRequest"
+    draft["content_type"] = "DraftIssue"
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        return boardmap.Reply(True, json.dumps([] if "has%3Aagent" in path else [pr, draft]).encode())
+
+    result = adapter(transport).read()
+    assert [x["id"] for x in result["items"]] == ["o/r#1"]
+    assert result["unreadable"] == 1
+
+
+def test_distinct_running_agents() -> None:
+    rows = [card(n) for n in range(1, 4)]
+    for row, agent in zip(rows, ("alpha", "alpha", "beta"), strict=True):
+        row["fields"][0]["value"] = "In progress"
+        row["fields"][2]["value"] = agent
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        return boardmap.Reply(True, json.dumps(rows if "has%3Aagent" in path else []).encode())
+
+    assert adapter(transport).read()["workers"] == 2
+
+
+def test_call_cap_across_statuses() -> None:
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        next_url = f"https://api.github.com/users/o/projectsV2/1/items?page={len(calls)}"
+        return boardmap.Reply(True, b"[]", headers={"Link": f'<{next_url}>; rel="next"'})
+
+    result = adapter(transport, ("Next", "Backlog", "Planned")).read()
+    assert len(calls) == 12 and result["truncated"]
