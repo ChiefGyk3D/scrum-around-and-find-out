@@ -20,6 +20,10 @@ from safo.credentials import find_executable
 from safo.ready import Item, Result
 
 
+def quarantined(state: Path) -> list[Path]:
+    return sorted(state.glob("idlealarm.json.bad.*"))
+
+
 def result(*ids: str) -> Result:
     return Result(tuple(Item(x, 1, "SECRET TITLE", "") for x in ids), 0, "")
 
@@ -318,12 +322,13 @@ def test_duplicate_state_keys_degrade_silently(tmp_path: Any, monkeypatch: Any, 
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("notified"))
     assert idlealarm.check(env, 2000) == "no ready cards"
-    quarantined = state / "idlealarm.json.bad"
-    assert quarantined.read_text() == original
+    files = quarantined(state)
+    assert len(files) == 1
+    assert files[0].read_text() == original
     assert json.loads(state_file.read_text()) == {"version": 1, "status": "quiet"}
     assert idlealarm.check(env, 2001) == "no ready cards"
-    assert list(state.glob("idlealarm.json.bad*")) == [quarantined]
-    assert quarantined.read_text() == original
+    assert quarantined(state) == files
+    assert files[0].read_text() == original
     assert not (state / "idlealarm.log").exists()
     assert capsys.readouterr() == ("", "")
 
@@ -553,13 +558,20 @@ def test_corrupt_state_recovers_without_repeat(tmp_path: Path, monkeypatch: Any)
 
     monkeypatch.setattr(idlealarm, "notify", record_notification)
     assert idlealarm.check(env, 1000) == "transcript fresh"
-    assert (state / "idlealarm.json.bad").read_text() == '{"status": 7}'
+    files = quarantined(state)
+    assert len(files) == 1
+    assert files[0].read_text() == '{"status": 7}'
+    first = state / "idlealarm.json.bad.20000101000000.1"
+    files[0].rename(first)
     assert idlealarm.check(env, 2000) == "alarm"
     assert idlealarm.check(env, 2001) == "already alerted"
     assert len(sent) == 1
     path.write_text('{"status": 8}')
     assert idlealarm.check(env, 2002) == "alarm"
-    assert (state / "idlealarm.json.bad").read_text() == '{"status": 8}'
+    files = quarantined(state)
+    assert len(files) == 2
+    assert first.read_text() == '{"status": 7}'
+    assert files[1].read_text() == '{"status": 8}'
     assert idlealarm.check(env, 2003) == "already alerted"
     assert len(sent) == 2
 
@@ -652,7 +664,9 @@ def test_invalid_versioned_state_recovers(tmp_path: Path, monkeypatch: Any, chan
 
     monkeypatch.setattr(idlealarm, "notify", record)
     assert idlealarm.check(env, 1000) == "transcript fresh"
-    assert json.loads((state / "idlealarm.json.bad").read_text()) == data
+    files = quarantined(state)
+    assert len(files) == 1
+    assert json.loads(files[0].read_text()) == data
     assert json.loads(path.read_text()) == {"version": 1, "status": "quiet"}
     assert idlealarm.check(env, 2000) == "alarm"
     assert idlealarm.check(env, 2001) == "already alerted"
@@ -724,51 +738,37 @@ def test_quarantine_obstructed_target(tmp_path: Path, monkeypatch: pytest.Monkey
     env = {"SAFO_IDLEALARM_STATE_DIR": str(state)}
     assert idlealarm.check(env, 1000) == "no ready cards"
     assert json.loads(live.read_text())["status"] == "quiet"
-    quarantines = [p for p in state.glob("idlealarm.json.bad*") if p.is_file() and not p.is_symlink()]
-    assert any(p.read_text() == '{"status": 7}' for p in quarantines)
+    files = quarantined(state)
+    assert len(files) == 1
+    assert files[0].read_text() == '{"status": 7}'
     assert outside.read_text() == "keep"
     if kind == "nonempty-dir":
         assert (target / "keep").read_text() == "keep"
 
 
-def test_exhausted_quarantine_is_silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
-    import argparse
-    import datetime
-
-    from safo.context import LocalContext
-
+def test_quarantine_rotation_preserves_unrelated_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     live = state / "idlealarm.json"
     live.write_text('{"status": 7}')
     live.chmod(0o600)
-    target = state / "idlealarm.json.bad"
-    target.mkdir()
-    (target / "keep").write_text("keep")
-    for index in range(1, 101):
-        (state / f"idlealarm.json.bad.{index}").mkdir()
+    existing = [state / f"idlealarm.json.bad.2020010100000{index}.{index}" for index in range(3)]
+    for path in existing:
+        path.write_text(path.name)
+    unrelated = state / "idlealarm.json.bad.keepme"
+    unrelated.write_text("keep")
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
-    original = idlealarm.read_state
-    calls = 0
-
-    def read_once(dfd: int) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        return original(dfd)
-
-    monkeypatch.setattr(idlealarm, "read_state", read_once)
-    output = io.StringIO()
-    ctx = LocalContext(output, {"SAFO_IDLEALARM_STATE_DIR": str(state)}, datetime.datetime.now())
-    args = argparse.Namespace(idlealarm_action="check", dry_run=False)
-    for _ in range(2):
-        assert idlealarm.run(ctx, args) == 0
-        assert calls == 1
-        calls = 0
-    assert output.getvalue() == ""
+    assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(state)}, 1000) == "no ready cards"
+    assert not existing[0].exists()
+    assert all(path.read_text() == path.name for path in existing[1:])
+    assert unrelated.read_text() == "keep"
+    recovered = [path for path in quarantined(state) if path != unrelated]
+    assert len(recovered) == 3
+    assert [path.read_text() for path in recovered if path not in existing] == ['{"status": 7}']
+    assert json.loads(live.read_text())["status"] == "quiet"
     assert capsys.readouterr() == ("", "")
-    log = state / "idlealarm.log"
-    assert not log.exists() or len(log.read_text().splitlines()) <= 1
-    assert live.read_text() == '{"status": 7}'
 
 
 def test_diagnostics_share_hourly_limit(tmp_path: Any, monkeypatch: Any) -> None:
@@ -824,12 +824,12 @@ def test_corrupt_decoding_recovers_once(
     env = {"HOME": str(tmp_path), "SAFO_IDLEALARM_STATE_DIR": str(state)}
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     assert idlealarm.check(env, 2000) == "no ready cards"
-    quarantines = list(state.glob("idlealarm.json.bad.*"))
+    quarantines = quarantined(state)
     assert len(quarantines) == 1
     assert quarantines[0].read_bytes() == content
     assert json.loads(path.read_text()) == {"version": 1, "status": "quiet"}
     assert idlealarm.check(env, 2001) == "no ready cards"
-    assert list(state.glob("idlealarm.json.bad.*")) == quarantines
+    assert quarantined(state) == quarantines
     assert not (state / "idlealarm.log").exists()
     assert capsys.readouterr() == ("", "")
 
@@ -924,12 +924,12 @@ def test_future_diagnostic_is_quarantined(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     env = {"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}
     assert idlealarm.check(env, 2000) == "no ready cards"
-    quarantines = list(tmp_path.glob("idlealarm.json.bad.*"))
+    quarantines = quarantined(tmp_path)
     assert len(quarantines) == 1
     assert json.loads(quarantines[0].read_text()) == record
     assert json.loads(state.read_text()) == {"version": 1, "status": "quiet"}
     assert idlealarm.check(env, 2001) == "no ready cards"
-    assert list(tmp_path.glob("idlealarm.json.bad.*")) == quarantines
+    assert quarantined(tmp_path) == quarantines
 
 
 def test_default_state_directory(tmp_path: Path) -> None:
@@ -994,4 +994,4 @@ def test_oversize_state_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
     assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, 2000) == "no ready cards"
     assert json.loads(path.read_text())["status"] == "quiet"
-    assert len(list(tmp_path.glob("idlealarm.json.bad.*"))) == 1
+    assert len(quarantined(tmp_path)) == 1

@@ -4,7 +4,7 @@
 
 - Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
 - Fix (#900): isolate the idle alarm unit verification executable from the test home.
-- Fix (#900): stop silently when all numbered idle alarm quarantine slots are obstructed.
+- Fix (#900): retain three timestamped idle alarm quarantine entries and preserve unrelated files.
 - Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.
 - Fix (#900): share the hourly diagnostic limit, keep the startup deadline silent, and exclude global help and version requests.
 - Fix (#900): recover invalid idle alarm state when its quarantine target is obstructed.
