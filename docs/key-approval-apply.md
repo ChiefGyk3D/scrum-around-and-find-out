@@ -83,7 +83,7 @@ Agents never run these steps. The owner can create or replace the policy after c
 sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
 sudo mkdir -p /etc/safo
 sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
-{"version":1,"method_floor":"key","gated_models":["sonnet"]}
+{"version":1,"method_floor":"key","gated_models":["opus"]}
 EOF
 sudo chmod 644 /etc/safo/approval-policy.json
 sudo chown root:root /etc/safo/approval-policy.json
