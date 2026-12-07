@@ -264,19 +264,12 @@ def test_local_ready_workers_are_reconciled(
 
 @pytest.mark.parametrize("title", [None, 42, "", "x" * 301])
 def test_malformed_board_title_degrades(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, title: object) -> None:
-    from safo import boardmap, ready
+    from _board_fake import BoardFake
+    from safo import ready
     from test_idle_ready_848 import adapter, setup_board
 
     instance = adapter(["good", "good"])
-    original = instance.transport
-
-    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
-        if path == "repos/o/r/issues/1":
-            payload = {} if title is None else {"title": title}
-            return boardmap.Reply(True, json.dumps(payload).encode())
-        return original(method, path, body)
-
-    instance.transport = transport
+    instance.transport = BoardFake(instance.board, [{"number": 1, "title": title}, {"number": 2}])
     result = ready.collect(instance, {"Next"})
     assert result.unreadable == 1 and len(result.items) == 1
     setup_board(monkeypatch, ["good"])

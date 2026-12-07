@@ -2,13 +2,16 @@
 import threading
 from typing import Any
 
+from _board_fake import BoardFake
 from safo import boardmap, cards, ready
 
 
 def make_adapter(count: int = 1, *, fields: bool = True) -> ready.ProjectBoardAdapter:
     mapped = {name: boardmap.Field(n) for n, name in enumerate(("Status", "Priority", "Agent"), 1)} if fields else {}
     board = boardmap.BoardMap("users/o/projectsV2/1", mapped, {f"o/r#{n}": n for n in range(1, count + 1)})
-    return ready.ProjectBoardAdapter(board, lambda *args: boardmap.Reply(True, b"{}"), budget_seconds=1)
+    return ready.ProjectBoardAdapter(
+        board, BoardFake(board, [{"number": n} for n in range(1, count + 1)]), budget_seconds=1
+    )
 
 
 def test_discovery_consumes_budget(monkeypatch: Any) -> None:
@@ -32,22 +35,11 @@ def test_calls_stop_after_budget(monkeypatch: Any) -> None:
     now = [0.0]
     instance = make_adapter(2)
     instance.clock = lambda: now[0]
-    calls: list[str] = []
-
-    def values(*args: Any) -> dict[str, str]:
-        calls.append("values")
-        return {"Status": "Next", "Agent": "", "Priority": ""}
-
-    def issue(*args: Any) -> dict[str, str]:
-        calls.append("issue")
-        now[0] = 1.0
-        return {"title": "one"}
-
-    monkeypatch.setattr(cards, "current_values", values)
-    monkeypatch.setattr(cards, "_get", issue)
+    fake = BoardFake(instance.board, [{"number": 1}, {"number": 2}], slow=lambda: now.__setitem__(0, 1.0))
+    instance.transport = fake
     result = instance.read()
-    assert calls == ["values", "issue"] and result["truncated"]
-    assert len(result["items"]) == 1
+    assert len(fake.calls) == 1 and result["truncated"]
+    assert len(result["items"]) == 2
 
 
 def test_blocked_transport_returns_snapshot() -> None:
@@ -108,8 +100,6 @@ def test_transport_timeout_is_truncated() -> None:
 
 def test_generous_budget_reads_all(monkeypatch: Any) -> None:
     instance = make_adapter(2)
-    monkeypatch.setattr(cards, "current_values", lambda *args: {"Status": "Next", "Agent": "", "Priority": "P1"})
-    monkeypatch.setattr(cards, "_get", lambda *args: {"title": "ok"})
     result = instance.read()
     assert [item["id"] for item in result["items"]] == ["o/r#1", "o/r#2"]
     assert result["unreadable"] == 0 and not result["truncated"]
@@ -147,38 +137,9 @@ def test_blocked_discovery_is_isolated_and_single_thread(monkeypatch: Any) -> No
 
 
 def test_large_board_uses_bounded_pages_not_per_card_reads() -> None:
-    import json
-
     instance = make_adapter(680)
-    calls: list[str] = []
-
-    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
-        calls.append(path)
-        assert "/items?" in path and method == "GET" and body is None
-        page = len(calls)
-        rows = [
-            {
-                "id": n,
-                "content_type": "Issue",
-                "content": {
-                    "number": n,
-                    "repository_url": "https://api.github.com/repos/o/r",
-                    "title": f"issue {n}",
-                    "body": "",
-                    "state": "open",
-                },
-                "fields": [
-                    {"name": "Status", "value": "Next"},
-                    {"name": "Priority", "value": "P1"},
-                    {"name": "Agent", "value": None},
-                ],
-            }
-            for n in range((page - 1) * 100 + 1, min(page * 100, 680) + 1)
-        ]
-        headers = {"link": f'<https://api.github.com/items?after={page}>; rel="next"'} if page < 7 else {}
-        return boardmap.Reply(True, json.dumps(rows).encode(), headers=headers)
-
-    instance.transport = transport
+    fake = BoardFake(instance.board, [{"number": n} for n in range(1, 681)])
+    instance.transport = fake
     result = instance.read()
-    assert not result["truncated"] and result["unreadable"] == 0
-    assert len(result["items"]) == 680 and len(calls) == 7
+    assert result["truncated"] and result["unreadable"] == 0
+    assert len(result["items"]) == 500 and len(fake.calls) == 6

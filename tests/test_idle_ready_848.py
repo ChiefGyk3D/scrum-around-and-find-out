@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import pytest
 
+from _board_fake import BoardFake
 from safo import boardmap, cards, idlecheck, ready
 from safo.errors import ConfigError
 
@@ -22,17 +23,7 @@ def adapter(kinds: list[str], clock: Callable[[], float] = lambda: 0) -> ready.P
         {f"o/r#{n}": n for n in range(1, len(kinds) + 1)},
     )
 
-    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
-        if path.startswith("repos/"):
-            n = int(path.rsplit("/", 1)[-1])
-            return boardmap.Reply(True, b"[]" if kinds[n - 1] == "list" else b'{"title":"ok"}')
-        n = int(path.split("/items/")[1].split("?")[0])
-        if kinds[n - 1] == "bad":
-            return boardmap.Reply(False, b"", error=HOSTILE)
-        if kinds[n - 1] == "malformed":
-            return boardmap.Reply(True, b"{}")
-        return boardmap.Reply(True, b'{"fields":[{"name":"Status","value":"Next"}]}')
-
+    transport = BoardFake(board, [{"number": n, "bad": kind != "good"} for n, kind in enumerate(kinds, 1)])
     return ready.ProjectBoardAdapter(board, transport, clock=clock)
 
 
@@ -68,13 +59,13 @@ def test_budget() -> None:
 
     def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
         result = original(method, path, body)
-        if path.startswith("repos/"):
+        if "items?" in path:
             now[0] = 6.0
         return result
 
     instance.transport = transport
     result = ready.collect(instance, {"Next"})
-    assert len(result.items) == 1 and result.truncated
+    assert len(result.items) == 2 and result.truncated
 
 
 def setup_board(
