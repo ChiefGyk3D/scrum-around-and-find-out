@@ -671,7 +671,9 @@ def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker
     state_folder(_private_home).mkdir(parents=True, exist_ok=True)
     degrade_everything(_private_home, agents, clock, monkeypatch)
     out = Stream()
-    mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents))
+    # explicit model: a model-less fork is potentially gated, and whether its approval check finishes in the
+    # remaining budget would make this test depend on machine speed
+    mod.run_guard(context(_private_home, dispatch(model="sonnet"), out), namespace(agents))
     [row] = lines(out.buffered)
     text = row["hookSpecificOutput"]["additionalContext"]
     shown = json.loads(text[text.index("{") :])["diagnostic"]
@@ -686,7 +688,9 @@ def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
     out = Stream(flush_fails=True)
     # a brief that names nothing Gemini-related: with the budget gone the Gemini rules deny any brief they cannot check
     # (by design), and a denial that cannot be delivered exits 2, which is not what this test is about
-    event = dispatch(model=None, prompt="Summarise it.")
+    # explicit model: a model-less fork is potentially gated, and whether its approval check finishes in the
+    # remaining budget would make this test depend on machine speed
+    event = dispatch(model="sonnet", prompt="Summarise it.")
     assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_NOT_DELIVERED
     assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
 
