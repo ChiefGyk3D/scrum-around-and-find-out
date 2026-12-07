@@ -106,3 +106,49 @@ def test_invalid_policy_dispatch_matrix(
     event["tool_name"] = tool
     verdict = hooks.check_dispatch(doc, event, False)
     assert hooks.decide(verdict, mode) == ("allow" if model == "sonnet" else "deny")
+
+
+def test_watchdog_prefix_classification() -> None:
+    from safo.modes import hooks as guard
+
+    assert guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"opus"}}')
+    assert not guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}')
+    assert not guard.watchdog_potential(b'{"tool_name":"Bash"}')
+    assert guard.watchdog_potential(b"{")
+
+
+@pytest.mark.parametrize(
+    ("tool", "model", "denied"), [("Agent", "opus", True), ("Agent", "sonnet", False), ("Bash", "opus", False)]
+)
+def test_watchdog_stalled_guard(tool: str, model: str, denied: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import io
+    import json
+    import threading
+    import time
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    release = threading.Event()
+    exited = threading.Event()
+    out = io.StringIO()
+    ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC))
+    run = guard.Run(raw_prefix=json.dumps({"tool_name": tool, "tool_input": {"model": model}}).encode())
+    monkeypatch.setattr(guard, "GUARD_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(guard, "hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(guard, "guard", lambda *args: release.wait(0.7))
+    worker = threading.Thread(target=guard.run_guard, args=(ctx, argparse.Namespace()), kwargs={"run": run})
+    worker.start()
+    try:
+        if denied:
+            assert exited.wait(0.5)
+            assert len(out.getvalue().splitlines()) == 1
+            assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+        else:
+            time.sleep(0.15)
+            assert out.getvalue() == ""
+    finally:
+        release.set()
+        worker.join(1)

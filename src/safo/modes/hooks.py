@@ -31,7 +31,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
 from types import SimpleNamespace
@@ -449,6 +449,8 @@ class Run:
     capture_tool: str = ""
     capture_verdict: str = "allow"
     capture_rule: str = ""
+    decision_lock: Any = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -490,8 +492,17 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
     standard error and never changes flags on a shared file description."""
     text = output.line(json.dumps(data)) + "\n"
-    run.attempted = True
-    run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+    with run.decision_lock:
+        if run.attempted:
+            return False
+        run.attempted = True
+        run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+        run.decided.set()
+    return write_decision(ctx, run, text)
+
+
+def write_decision(ctx: LocalContext, run: Run, text: str) -> bool:
+    """Write an already claimed decision with the existing deadline."""
     left = (run.decide_by - time.monotonic()) if run.decide_by is not None else APPEND_LOCK_TIMEOUT + 1.0
     if left <= 0:
         run.expired = True
@@ -1656,6 +1667,50 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
         guardcapture.FAILURES.add()
 
 
+def watchdog_potential(prefix: bytes) -> bool:
+    """Classify only a complete, strictly decoded bounded event; ambiguity is gated."""
+    try:
+        payload = loads(prefix[:4096])
+        if not isinstance(payload, dict):
+            return True
+        tool = payload.get("tool_name")
+        if isinstance(tool, str) and tool not in AGENT_TOOLS:
+            return False
+        if tool not in AGENT_TOOLS:
+            return True
+        tool_input = payload.get("tool_input")
+        model = tool_input.get("model") if isinstance(tool_input, dict) else None
+        return not isinstance(model, str) or not dispatch_hooks.is_clearly_ungated(model)
+    except (ValueError, UnicodeError):
+        return True
+
+
+def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
+    """Enforce the whole-run deadline without consulting policy or storage."""
+    decide_by = run.decide_by if run.decide_by is not None else begun
+    wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
+
+    def watch() -> None:
+        if run.decided.wait(max(0.0, wake - time.monotonic())) or not watchdog_potential(run.raw_prefix):
+            return
+        verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+        data = json.loads(guard_output("deny", verdict))
+        acquired = run.decision_lock.acquire(timeout=0.2)
+        try:
+            if run.attempted:
+                return
+            run.attempted = True
+            run.deny = True
+            run.decided.set()
+        finally:
+            if acquired:
+                run.decision_lock.release()
+        write_decision(ctx, run, output.line(json.dumps(data)) + "\n")
+        hard_exit(EXIT_BLOCK)
+
+    threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
+
+
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
     begun = time.monotonic() if begun is None else begun
     run = run or Run()
@@ -1664,6 +1719,7 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
     code = ""
     deny = ""
     check_ms: int | None = None
+    start_watchdog(ctx, run, begun)
     try:
         guard(ctx, args, begun, run)
     except ApprovalUnavailable:
@@ -1710,6 +1766,7 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
             except Exception:
                 run.failed = True
     capture_after_verdict(ctx, args, run)
+    run.decided.set()
     return exit_code(run)
 
 
