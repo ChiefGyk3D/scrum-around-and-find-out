@@ -790,6 +790,29 @@ def test_malformed_event_with_configured_key_and_no_enrollment(tmp_path: Path, m
     assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+def test_configured_key_imports_precede_bounded_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    imported: set[str] = set()
+    original_import = builtins.__import__
+
+    def track_import(name: str, *args: object, **kwargs: object) -> object:
+        imported.add(name)
+        return original_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    observed: list[tuple[set[str], float]] = []
+
+    def bounded(work: object, timeout: float) -> tuple[bool, bool]:
+        observed.append((imported.copy(), timeout))
+        return True, False
+
+    monkeypatch.setattr(builtins, "__import__", track_import)
+    monkeypatch.setattr(guard_defaults, "run_bounded", bounded)
+    assert guard_defaults.failsafe_configured_key({}) is False
+    assert observed and {"yaml", "safo.agentsfile", "safo.localfiles", "safo.schema"} <= observed[0][0]
+    assert observed[0][1] == 2.0
+
+
 def test_configured_key_read_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(guard_defaults, "run_bounded", lambda *args, **kwargs: (False, None))
     assert guard_defaults.failsafe_configured_key({}) is True
@@ -809,7 +832,7 @@ def test_malformed_event_config_read_timeout_denies(tmp_path: Path, monkeypatch:
     original = guard_defaults.run_bounded
 
     def timeout_config(*args: Any, **kwargs: Any) -> Any:
-        if len(args) == 2 and args[1] == 0.5:
+        if len(args) == 2:
             return False, None
         return original(*args, **kwargs)
 

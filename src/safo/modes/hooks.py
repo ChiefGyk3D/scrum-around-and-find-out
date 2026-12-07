@@ -110,6 +110,7 @@ if TYPE_CHECKING:  # imported only where needed: the guard's entry never loads a
 
 LOOKUP_RESERVE_SECONDS = 2.0  # a re-probe leaves at least this much of the hook's budget for the issue lookup
 MIN_REPROBE_TIMEOUT_SECONDS = 0.5  # below this per request a re-probe is skipped, not attempted
+FAILSAFE_CONFIG_SECONDS = 2.0  # bounded configuration read on the degraded path
 LOG_MARGIN_SECONDS = 1.0  # the log wait ends this long before the host's timeout
 MIN_LOG_WAIT_SECONDS = 0.05  # with less than this left before that, the append is skipped, never stretched past it
 LOG_FAILED_NAME = "log-failed"  # presence marker: the last best-effort log write failed; the next guard run reports it
@@ -333,37 +334,37 @@ def failsafe_configured_key(env: Mapping[str, str]) -> bool:
     A timeout fails closed.
     """
 
-    def read() -> bool:
+    try:
         import yaml
 
         from safo.agentsfile import merge
         from safo.localfiles import agents_path, local_path
         from safo.schema import _safe_load
 
-        ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
-        args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
+        def read() -> bool:
+            ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
+            args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
 
-        def parse(path: Path) -> Any:
-            text = bounded_read(path, 65_536).decode("utf-8")
-            for event in yaml.parse(text):
-                if isinstance(event, yaml.events.AliasEvent) or (
-                    isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
-                ):
-                    raise ValueError("unsupported YAML")
-            return _safe_load(text, "agents file")
+            def parse(path: Path) -> Any:
+                text = bounded_read(path, 65_536).decode("utf-8")
+                for event in yaml.parse(text):
+                    if isinstance(event, yaml.events.AliasEvent) or (
+                        isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
+                    ):
+                        raise ValueError("unsupported YAML")
+                return _safe_load(text, "agents file")
 
-        data = parse(agents_path(ctx, args))
-        local = local_path(ctx, args)
-        if os.path.lexists(local):
-            data = merge(data, parse(local))
-        return (
-            isinstance(data, dict)
-            and isinstance(data.get("hooks"), dict)
-            and data["hooks"].get("approval_method") == "key"
-        )
+            data = parse(agents_path(ctx, args))
+            local = local_path(ctx, args)
+            if os.path.lexists(local):
+                data = merge(data, parse(local))
+            return (
+                isinstance(data, dict)
+                and isinstance(data.get("hooks"), dict)
+                and data["hooks"].get("approval_method") == "key"
+            )
 
-    try:
-        done, result = run_bounded(read, 0.5)
+        done, result = run_bounded(read, FAILSAFE_CONFIG_SECONDS)
         return not done or result is True
     except Exception:
         return False
