@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Fix (#919): reject incomplete ready results instead of printing a clean-looking response.
+
 - Fix (#914): restrict local usage audit group write access to private primary groups.
 
 - Fix (#914): validate log directories and timestamps, handle outcome rows, and use the audit date.

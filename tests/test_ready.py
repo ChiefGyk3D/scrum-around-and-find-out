@@ -130,3 +130,19 @@ def test_queue_source_adapter_gives_a_result_or_none_when_workers_are_unknown() 
     assert result.state_hash == ready.state_hash(list(refs), 3) and scan.skipped == 1
     unknown, _ = ready.QueueSourceAdapter(lambda: ready.QueueScan(None, refs)).result()
     assert unknown is None  # never a decision on a guess
+
+
+@pytest.mark.parametrize("status", [{"truncated": True}, {"unreadable": 1}])
+def test_command_rejects_incomplete_ready_data(tmp_path: Path, status: dict[str, object]) -> None:
+    import datetime as dt
+    import io
+
+    from safo.context import LocalContext
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], **status}))
+    out = io.StringIO()
+    ctx = LocalContext(out=out, env={"SAFO_READY_FILE": str(source)}, now=dt.datetime(2026, 1, 1))
+    with pytest.raises(ConfigError, match="incomplete ready data"):
+        ready.run(ctx, type("A", (), {"json": True})())
+    assert out.getvalue() == ""

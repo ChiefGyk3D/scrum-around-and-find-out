@@ -5,7 +5,7 @@ also returns titles, the running-worker count and a stable state hash. Ready ite
 (`Next` by default), no `Blocked by` line, no Blocked status, no running-agent assignment and no entry in the
 owner-blocked file. Ordering is priority, issue number, then id. The production adapter uses bounded REST reads and the
 persisted item map. It never lists the project through GraphQL. `SAFO_READY_FILE` selects the local-file adapter used by
-tests. An unreadable source exits 2.
+tests. An unreadable or incomplete source exits 2 without printing a partial result.
 
 The owner-blocked file is UTF-8 text with one `owner/repo#N` per line. Blank lines and lines beginning with `#` are
 ignored. Configure it with `SAFO_OWNER_BLOCKED_FILE`.
@@ -26,7 +26,7 @@ A registry entry without a pid cannot be confirmed on its own; it is reported as
 | ready statuses | `SAFO_READY_STATUSES` | `Next` |
 
 The hook message holds only the ready count and the first issue key (`owner/repo#N`) plus fixed words; titles and card
-text never reach it. `safo ready` skips a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
+text never reach it. `safo ready` rejects a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
 value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB bounded reader, and prints through the
 log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
 
