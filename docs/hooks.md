@@ -634,12 +634,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   took; a short count is written again from where it stopped, and no progress, or a return that is not a count, is a
   failure), then it is flushed. If that fails (a closed or broken pipe) nothing else is done: no log append, no second
   line, no diagnostic, because once any byte of a decision was attempted nothing else is ever written to standard
-  output. The guard's decision path writes NOTHING to standard error (a stderr write cannot be made safe against a
-  second writer sharing the pipe, and it was advisory; the exit code and the next dispatch's notice carry the
-  information). The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
+  output. For an undelivered denial, the guard attempts a fixed warning on standard error; errors there cannot prevent blocking. The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
   misconfiguration, written once at import. The tests that run the guard as a real process use `posix_spawn` (POSIX
   only); none of them needs `/proc`. The exit code says what was lost: a denial that could not be delivered exits 2, which Claude Code reads as "block this call" (so it
-  never fails open); any other undelivered line exits 1, a non-blocking error. This is the one case where the guard
+  never fails open); an undelivered non-denial exits 0 for a known non-agent tool and 1 otherwise, both non-blocking. This is the one case where the guard
   exits 2. That the host treats exit 2 as a block and exit 1 as non-blocking is the host's documented hook contract,
   not verified by a test here. A failure in the diagnostic path is caught and becomes the same exit code.
 - The invariant, true by construction because the guard is a short-lived PROCESS: a thread cannot be cancelled, so
@@ -650,7 +648,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   - The decision is written and flushed by a thread that the main thread waits for until `decide_by` (see the clock
     above). A reader that keeps a full pipe open and never drains it
     cannot hold the decision back: at the deadline the line counts as undelivered and the process ends with exit 2
-    for a denial (the host then relies on exit 2) or exit 1 otherwise. Flags on the shared file description are never
+    for a denial (the host then relies on exit 2), 0 for a known non-agent tool, or 1 otherwise. Flags on the shared file description are never
     changed. A write that returns a short count is written again until complete; no progress is a failure.
   - If a PRE-decision worker overran (config load, state and mode reads, the re-probe), the verdict is computed from
     what is available, the line goes out, and the process ends at once: no audit or decision write is attempted in

@@ -469,8 +469,8 @@ def exit_code(run: Run) -> int:
     if not run.failed:
         return EXIT_OK
     if run.deny:
-        return EXIT_BLOCK if watchdog_potential(run.raw_prefix) else EXIT_OK
-    return EXIT_NOT_DELIVERED
+        return EXIT_BLOCK
+    return EXIT_NOT_DELIVERED if watchdog_potential(run.raw_prefix) else EXIT_OK
 
 
 def write_all(stream: Any, text: str) -> bool:

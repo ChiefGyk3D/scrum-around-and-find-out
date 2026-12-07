@@ -634,7 +634,7 @@ def test_failed_decision_delivery_blocks_only_potential_dispatches(monkeypatch: 
 
         def decide(ctx: LocalContext, args: argparse.Namespace, begun: float, run: guard.Run, tool: str = tool) -> None:
             run.raw_prefix = json.dumps({"tool_name": tool}).encode()
-            guard.emit(ctx, run, {"hookSpecificOutput": {"permissionDecision": "deny"}})
+            guard.emit(ctx, run, {"hookSpecificOutput": {"permissionDecision": "allow" if tool == "Bash" else "deny"}})
 
         monkeypatch.setattr(guard, "guard", decide)
         assert guard.run_guard(ctx, argparse.Namespace()) == expected
@@ -669,3 +669,10 @@ def test_watchdog_failed_delivery_exits_blocked(monkeypatch: pytest.MonkeyPatch)
     assert finished.wait(0.8)
     assert exits == [2]
     assert err.getvalue() == "safo guard: decision could not be written, blocked\n"
+
+
+def test_undelivered_computed_bash_denial_blocks() -> None:
+    from safo.modes import hooks as guard
+
+    run = guard.Run(failed=True, deny=True, raw_prefix=b'{"tool_name":"Bash"}')
+    assert guard.exit_code(run) == guard.EXIT_BLOCK
