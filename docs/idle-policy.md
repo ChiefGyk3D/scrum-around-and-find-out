@@ -155,3 +155,5 @@ The second query excludes stale progress cards without an Agent; the alarm does 
 Incomplete page diagnostics classify failures as `too-large`, `malformed`, `http-error`, `shape` or `internal`.
 
 Board reads list each configured ready status and count distinct non-empty agent names on in-progress cards. Pull request cards are eligible like issues; draft and unsupported cards are reported unreadable. Status names accept letters, digits, spaces, dashes and underscores; double dashes and other characters are refused. The read has a shared twelve-call limit and a five-page limit per query.
+
+Descriptor leak checks compare test-owned targets and allow a bounded settling period after a timed-out write.

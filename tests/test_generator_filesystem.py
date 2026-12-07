@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 import safo.harness_tree as ht
+from fd_assertions import descriptor_targets, descriptors_settle
 from gendata import scratch, snapshot
 from safo.errors import SafoError
 
@@ -327,10 +328,6 @@ def test_a_scan_of_a_missing_tree_is_empty_and_of_a_file_is_a_problem(tmp_path: 
 # -- bounds, races and the writer's details --------------------------------------------------------------------------
 
 
-def open_fds() -> int:
-    return len(os.listdir("/proc/self/fd"))
-
-
 class FakeEntry:
     def __init__(self, name: str, mode: int) -> None:
         self.name = name
@@ -433,10 +430,10 @@ def test_the_output_directory_that_cannot_be_opened_is_a_problem_naming_why(tmp_
 def test_opening_a_missing_directory_without_create_neither_succeeds_nor_creates_it(tmp_path: Path) -> None:
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        before = open_fds()
+        before = descriptor_targets()
         with pytest.raises(FileNotFoundError):
             ht._open_dir(fd, "a/b", False)
-        assert open_fds() == before, "the failed walk closes the descriptors it opened"
+        assert descriptors_settle(before, tmp_path), "the failed walk closes the descriptors it opened"
         assert not (tmp_path / "a").exists()
         sub = ht._open_dir(fd, "a/b", True)
         os.close(sub)
@@ -516,7 +513,7 @@ def test_no_descriptor_is_leaked_by_a_scan_a_check_a_write_or_a_failure(
 ) -> None:
     script, out = scratch(tmp_path, monkeypatch)
     gc.collect()  # a descriptor an earlier test left to the collector must not close in the middle of this one
-    before = open_fds()
+    before = descriptor_targets()
     assert script.main(["--write"]) == 0
     assert script.main(["--check"]) == 0
     (out / "claude" / "stray.md").write_bytes((out / "codex" / "codex.prompt.md").read_bytes())
@@ -528,7 +525,7 @@ def test_no_descriptor_is_leaked_by_a_scan_a_check_a_write_or_a_failure(
     with bounded():
         assert script.main(["--write"]) == 1
         assert script.main(["--check"]) == 1
-    assert open_fds() == before
+    assert descriptors_settle(before, tmp_path)
 
 
 def test_the_changes_are_printed_one_per_line(

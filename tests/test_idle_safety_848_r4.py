@@ -10,6 +10,7 @@ from typing import IO, Any, cast
 
 import pytest
 
+from fd_assertions import descriptor_targets, descriptors_settle
 from safo import idlecheck
 from safo.ready import Item, Result
 from test_idle_ready_848 import setup_board
@@ -92,7 +93,7 @@ def test_timed_out_policy_does_not_publish_or_leak(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(idlecheck, "write_private", stall)
     result = Result((Item("o/r#1", 1, "title", "P1"),), 0, "hash")
-    before = len(os.listdir("/proc/self/fd"))
+    before = descriptor_targets()
     try:
         decision, blocked = idlecheck.apply_policy(
             result, {"mode": "block"}, tmp_path, time.time(), True, time.monotonic() + 0.7
@@ -105,7 +106,7 @@ def test_timed_out_policy_does_not_publish_or_leak(monkeypatch: pytest.MonkeyPat
     assert guard is not None
     os.close(guard)
     assert not (tmp_path / "idle-policy.json").exists()
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert descriptors_settle(before, tmp_path)
 
 
 def test_repeated_timed_out_policy_releases_workers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -277,3 +278,9 @@ def test_malformed_board_title_degrades(monkeypatch: pytest.MonkeyPatch, tmp_pat
     env = {"HOME": str(tmp_path), "SAFO_IDLE_LOG": str(tmp_path / "log"), "SAFO_IDLE_MODE": "block"}
     answer, decision, _ = idlecheck.decide({}, env, cast(idlecheck.Runner, None), 10000)
     assert decision == "degraded" and "DEGRADED" in str(answer)
+
+
+def test_descriptor_comparison_detects_persistent_leak(tmp_path: Path) -> None:
+    before = descriptor_targets()
+    with (tmp_path / "leak").open("w"):
+        assert not descriptors_settle(before, tmp_path)

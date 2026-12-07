@@ -13,6 +13,8 @@
 
 ## Unreleased
 
+- Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
+
 - Fix (#919): read ready work through filtered REST listings with a 12-call cap and a six-second deadline, without GraphQL budget.
 
 - Fix (#919): report incomplete ready read classes and return failure for alarm check errors.
