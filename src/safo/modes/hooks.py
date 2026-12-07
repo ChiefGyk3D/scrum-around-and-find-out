@@ -328,7 +328,10 @@ def read_event(source: EventStream, until: float | None = None, run: Run | None 
 
 
 def failsafe_configured_key(env: Mapping[str, str]) -> bool:
-    """Read only a small configuration under a separate short wall-clock budget."""
+    """Read only a small configuration under a separate short wall-clock budget.
+
+    A timeout fails closed.
+    """
 
     def read() -> bool:
         import yaml
@@ -361,7 +364,7 @@ def failsafe_configured_key(env: Mapping[str, str]) -> bool:
 
     try:
         done, result = run_bounded(read, 0.5)
-        return done and result is True
+        return not done or result is True
     except Exception:
         return False
 

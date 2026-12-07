@@ -79,6 +79,8 @@ independent trusted monotonic store; do not claim this design prevents it.
 
 In key mode, missing and unknown models are denied even when the guard is set to warn, without creating a challenge. A key approval cannot match an unknown model, regardless of the brief digest; specify a recognized model instead.
 
+For a malformed dispatch event, a timed-out approval configuration read denies the dispatch.
+
 ## Refusals
 
 All messages are plain and omit signature material. A token may still authorize

@@ -788,3 +788,31 @@ def test_malformed_event_with_configured_key_and_no_enrollment(tmp_path: Path, m
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     _, output, _ = run_hook("guard", "--agents", str(path), home=tmp_path, stdin='{"tool_name":"Agent",')
     assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_configured_key_read_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(guard_defaults, "run_bounded", lambda *args, **kwargs: (False, None))
+    assert guard_defaults.failsafe_configured_key({}) is True
+
+
+def test_malformed_event_config_read_timeout_denies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from typing import Any
+
+    from hooksdata import agents_file
+    from hooksdata import hooks as run_hook
+
+    path = agents_file(tmp_path / "agents.yaml")
+    path.write_text(path.read_text().replace("hooks:\n", "hooks:\n  approval_method: token\n"))
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    original = guard_defaults.run_bounded
+
+    def timeout_config(*args: Any, **kwargs: Any) -> Any:
+        if len(args) == 2 and args[1] == 0.5:
+            return False, None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(guard_defaults, "run_bounded", timeout_config)
+    _, output, _ = run_hook("guard", "--agents", str(path), home=tmp_path, stdin='{"tool_name":"Agent",')
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
