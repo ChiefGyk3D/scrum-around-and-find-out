@@ -339,6 +339,8 @@ def parse_signers(text: str, *, enroll_namespace: str = NAMESPACE) -> list[Enrol
     for label in flags:
         if label not in known:
             raise RefusedError("a safo directive names a label that is not enrolled")
+    if enroll_namespace == MODEL_APPROVAL_NAMESPACE and any("require-pin" not in flags.get(k.label, ()) for k in keys):
+        raise RefusedError("model approval keys require a require-pin directive")
     return [
         dataclasses.replace(
             k,

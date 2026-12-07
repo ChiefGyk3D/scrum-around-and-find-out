@@ -684,7 +684,7 @@ def test_purpose_bound_rosters(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Non
     model = "safo-model-approval-v1"
     broker_line = signers_line("yubikey-a", rig.a.with_suffix(".pub"))
     model_line = broker_line.replace(NAMESPACE, model)
-    rig.set_signers(model_line)
+    rig.set_signers("# safo: yubikey-a require-pin", model_line)
     with refused("namespace"):
         geminisign.load_roster(rig.trust())
     assert len(geminisign.load_roster(rig.trust(), enroll_namespace=model).keys) == 1
@@ -706,7 +706,20 @@ def test_model_signature_uses_model_roster_and_unknown_purpose_refused(
 ) -> None:
     monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
     model = "safo-model-approval-v1"
-    rig.set_signers(signers_line("yubikey-a", rig.a.with_suffix(".pub")).replace(NAMESPACE, model))
+    rig.set_signers(
+        "# safo: yubikey-a require-pin", signers_line("yubikey-a", rig.a.with_suffix(".pub")).replace(NAMESPACE, model)
+    )
     assert geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace=model), namespace=model).label == "yubikey-a"
     with refused("namespace"):
         geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace="unknown"), namespace="unknown")
+
+
+def test_model_roster_requires_pin_directive() -> None:
+    _, b64 = fake_sk_key()
+    line = f'owner namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" sk-ssh-ed25519@openssh.com {b64}'
+    with refused("require-pin"):
+        geminisign.parse_signers(line, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    keys = geminisign.parse_signers(
+        "# safo: owner require-pin\n" + line, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+    )
+    assert keys[0].require_pin

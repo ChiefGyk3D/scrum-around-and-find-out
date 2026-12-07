@@ -4,7 +4,7 @@ Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list`, then starts `safo approve CHALLENGE_ID` at a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenges expire after 15 minutes. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` at a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenges expire after 15 minutes. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File
@@ -121,3 +121,9 @@ approval lifetime. The owner must compare the challenge digest prefix in the ter
 denial message before approving. Software keys are refused.
 
 If recording consumption fails, the dispatch is denied. The marker may already exist, so the approval is spent and a fresh approval is needed. Key approval blocks in warn mode too; token approval keeps warn mode behavior. When an approval check is unavailable, potentially gated dispatches are denied.
+
+A terminal check (`isatty`) does not authenticate the owner. Hardware touch and checking the displayed digest provide
+that boundary. A wall-clock rollback can revalidate an unexpired approval only if replay state is also reset. A
+same-user replacement of the whole state tree defeats replay history. Without the root-owned policy file, a same-user
+attacker can switch the method or un-gate a model. The policy file is the control; installing it is the owner’s step
+and agents never do it. Closing these remaining items needs a privileged component such as a central broker (SAFO #294).

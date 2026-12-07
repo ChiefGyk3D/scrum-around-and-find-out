@@ -322,7 +322,7 @@ class Store:
                         namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
                         now=now,
                     )
-                    if verified.hardware and verified.user_present is True:
+                    if verified.hardware and verified.user_present is True and verified.user_verified is True:
                         found.append(Approval(name, record, verified.label))
                 except (OSError, ValueError, UnicodeError, gemini.RefusedError):
                     continue

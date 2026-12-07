@@ -46,7 +46,7 @@ def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         }
     )
     monkeypatch.setattr(
-        geminisign, "verify", lambda *args, **kwargs: geminisign.Verified("key", "fp", "sk", True, True, False)
+        geminisign, "verify", lambda *args, **kwargs: geminisign.Verified("key", "fp", "sk", True, True, True)
     )
     store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
     ident = store.put(payload, "signature")
@@ -87,6 +87,8 @@ def test_store_refuses_untrusted_and_unsafe_entries(tmp_path: Path, monkeypatch:
     )
     assert store.find_valid("model-a", "a" * 64, now) is None
     monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
+    assert store.find_valid("model-a", "a" * 64, now) is None
+    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, True))
     os.link(tmp_path / ident, tmp_path / "linked")
     assert store.find_valid("model-a", "a" * 64, now) is None
 
@@ -118,7 +120,7 @@ def test_store_expiry_corruption_revocation_and_race(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(geminisign, "verify", revoked)
     assert store.find_valid("model-a", "a" * 64, now) is None
-    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
+    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, True))
     assert store.find_valid("model-a", "a" * 64, now + dt.timedelta(minutes=15)) is None
     approval = store.find_valid("model-a", "a" * 64, now)
     assert approval is not None
@@ -156,11 +158,14 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     )
     challenge = store.challenge("model-a", "issue: example\nhello\x00world", now)
     assert "\\u0000" in challenge.excerpt
-    assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now) == 0
-    assert challenge.id in out.getvalue()
+    assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now + dt.timedelta(minutes=2)) == 0
+    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:12]} 2 minutes"
+    out.seek(0)
+    out.truncate()
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0
     assert not signed
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=Terminal("y\nbrief\n"), now=now) == 0
+    assert challenge.excerpt in out.getvalue() and challenge.issue in out.getvalue()
     record = keyapproval.parse(signed[0][1].decode("ascii"))
     assert record.reason_sha256 == hashlib.sha256(b"brief").hexdigest()
     assert record.brief_digest == challenge.brief_digest
@@ -188,7 +193,7 @@ def test_replay_refused_after_marker_deleted_and_record_restored(
             "nonce": "c" * 32,
         }
     )
-    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, False))
+    monkeypatch.setattr(geminisign, "verify", lambda *a, **k: geminisign.Verified("k", "f", "sk", True, True, True))
     store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
     ident = store.put(payload, "signature")
     saved = (tmp_path / ident).read_bytes()

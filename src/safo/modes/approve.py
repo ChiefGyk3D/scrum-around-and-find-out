@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from safo import geminisign, keyapproval
+from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
@@ -37,7 +38,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     challenges = store.challenges(now)
     if args.list:
         for item in challenges:
-            ctx.say(f"{item.id} {item.model} {item.brief_digest[:12]} {item.excerpt} {item.issue}")
+            created = parse_stamp(item.created)
+            if created is None:
+                continue
+            age = int((now - created).total_seconds() // 60)
+            ctx.say(f"{item.id} {item.model} {item.brief_digest[:12]} {age} minutes")
         return 0
     try:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin

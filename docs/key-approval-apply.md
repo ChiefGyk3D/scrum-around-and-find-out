@@ -27,7 +27,7 @@ These are owner-operated steps. They modify the trust files and the guard config
    sudo cat /etc/safo/model-allowed-signers /etc/safo/model-revoked-signers
    ```
 
-   Enroll a second key with its own unique label and a second namespace-restricted public key line in the same roster. To revoke one key while retaining the other, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
+   Each enrolled key must have its own `require-pin` directive. Enroll a second key with its own unique label and a second namespace-restricted public key line in the same roster. To revoke one key while retaining the other, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
    revocation file is valid; a missing or unreadable file refuses key approval.
 
 3. Once the key is enrolled and tested, back up the guard configuration.
@@ -67,7 +67,8 @@ These are owner-operated steps. They modify the trust files and the guard config
    safo approve CHALLENGE_ID
    ```
 
-   Enter the PIN and touch the key when prompted. The command prints an identifier, model and expiry, not the reason.
+   The list shows only the ID, model, digest prefix and age. The confirmation shows the excerpt and issue line; compare
+   the digest prefix with the denial, confirm and type a reason. Enter the PIN and touch the key when prompted. The command prints an identifier, model and expiry, not the reason.
    The signed canonical text binds the model, expiry, nonce and reason digest, with a maximum 15-minute lifetime. One
    matching gated dispatch consumes it; it is bound to the exact brief. Verification or storage failure refuses
    key approval for gated models. Ungated work is unaffected, and the token remains available if enabled.
