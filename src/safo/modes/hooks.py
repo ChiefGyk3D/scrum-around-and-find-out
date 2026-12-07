@@ -1674,13 +1674,7 @@ def watchdog_potential(prefix: bytes) -> bool:
         if not isinstance(payload, dict):
             return True
         tool = payload.get("tool_name")
-        if isinstance(tool, str) and tool not in AGENT_TOOLS:
-            return False
-        if tool not in AGENT_TOOLS:
-            return True
-        tool_input = payload.get("tool_input")
-        model = tool_input.get("model") if isinstance(tool_input, dict) else None
-        return not isinstance(model, str) or not dispatch_hooks.is_clearly_ungated(model)
+        return not isinstance(tool, str) or tool in AGENT_TOOLS
     except (ValueError, UnicodeError):
         return True
 

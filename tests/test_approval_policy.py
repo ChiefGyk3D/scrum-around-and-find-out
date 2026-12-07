@@ -112,13 +112,13 @@ def test_watchdog_prefix_classification() -> None:
     from safo.modes import hooks as guard
 
     assert guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"opus"}}')
-    assert not guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}')
+    assert guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}')
     assert not guard.watchdog_potential(b'{"tool_name":"Bash"}')
     assert guard.watchdog_potential(b"{")
 
 
 @pytest.mark.parametrize(
-    ("tool", "model", "denied"), [("Agent", "opus", True), ("Agent", "sonnet", False), ("Bash", "opus", False)]
+    ("tool", "model", "denied"), [("Agent", "opus", True), ("Agent", "sonnet", True), ("Bash", "opus", False)]
 )
 def test_watchdog_stalled_guard(tool: str, model: str, denied: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
@@ -152,3 +152,58 @@ def test_watchdog_stalled_guard(tool: str, model: str, denied: bool, monkeypatch
     finally:
         release.set()
         worker.join(1)
+
+
+def test_watchdog_stalled_sonnet_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import io
+    import json
+    import threading
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    policy = tmp_path / "policy"
+    policy.write_text('{"version":1,"method_floor":"key","gated_models":["sonnet"]}')
+    release = threading.Event()
+    entered = threading.Event()
+    exited = threading.Event()
+    out = io.StringIO()
+    ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC))
+    run = guard.Run(raw_prefix=b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}')
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", policy)
+
+    def stalled_read(path: Path, uid: int, what: str) -> bytes:
+        entered.set()
+        release.wait(1)
+        return path.read_bytes()
+
+    monkeypatch.setattr(geminisign, "read_trust_file", stalled_read)
+    monkeypatch.setattr(guard, "GUARD_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(guard, "hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(guard, "guard", lambda *args: hooks.approval_policy())
+    worker = threading.Thread(target=guard.run_guard, args=(ctx, argparse.Namespace()), kwargs={"run": run})
+    worker.start()
+    try:
+        assert entered.wait(0.5)
+        assert exited.wait(0.5)
+        assert len(out.getvalue().splitlines()) == 1
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+    finally:
+        release.set()
+        worker.join(1)
+
+
+def test_watchdog_fast_sonnet_has_one_decision(tmp_path: Path) -> None:
+    import json
+    import time
+
+    from hooksdata import agents_file, dispatch
+    from hooksdata import hooks as run_hook
+
+    agents = agents_file(tmp_path / "agents.yaml")
+    _, output, _ = run_hook("guard", "--agents", str(agents), home=tmp_path, stdin=dispatch("sonnet"))
+    time.sleep(0.1)
+    assert len(output.splitlines()) == 1
+    assert json.loads(output)["hookSpecificOutput"].get("permissionDecision") != "deny"

@@ -148,4 +148,4 @@ With a valid or absent policy, token mode preserves the original dispatch rules 
 
 For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
 
-A whole-run watchdog denies potentially gated dispatches if policy or roster reads stall, including in token mode; a stalled filesystem therefore produces a denial before the host kills the hook. Clearly ungated models and other tools are not denied by the watchdog. Per-call time bounds remain in place.
+A whole-run watchdog fires only when no decision is reached by its deadline. A stalled filesystem or policy read denies all Agent and Task dispatches until it clears, including in token mode; other tools receive nothing from the watchdog. Per-call time bounds remain in place.
