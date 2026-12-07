@@ -717,3 +717,5 @@ Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the r
   `safo hooks status` reports the installed form (new, legacy, mixed, absent) and takes `--settings`.
 - Lines `safo hooks guard ...` already installed keep the frozen legacy routing. Re-installing the live hook is a
   separate, explicit step after the release.
+
+- Ready board reads use bounded filtered REST listings for queued and running work.

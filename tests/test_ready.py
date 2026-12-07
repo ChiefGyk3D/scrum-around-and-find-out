@@ -40,13 +40,7 @@ def test_transport_never_uses_graphql() -> None:
     def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
         calls.append(path)
         assert "graphql" not in path.lower()
-        if path.startswith("repos/"):
-            return boardmap.Reply(True, b'{"title":"one","body":""}')
-        return boardmap.Reply(
-            True,
-            b'{"fields":[{"name":"Status","value":"Next"},{"name":"Priority","value":"P1"},'
-            b'{"name":"Agent","value":null}]}',
-        )
+        return _board_transport("Next", None)(method, path, body)
 
     board = boardmap.BoardMap(
         "users/o/projectsV2/1",
@@ -60,14 +54,20 @@ def test_transport_never_uses_graphql() -> None:
 
 def _board_transport(status: str, agent: str | None) -> boardmap.Transport:
     def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
-        if path.startswith("repos/"):
-            return boardmap.Reply(True, b'{"title":"one","body":""}')
+        if "In%20progress" in path:
+            return boardmap.Reply(True, b"[]")
         fields = [
-            {"name": "Status", "value": status},
-            {"name": "Priority", "value": "P1"},
-            {"name": "Agent", "value": agent},
+            {"id": 1, "value": {"name": {"raw": status}}},
+            {"id": 2, "value": {"name": "P1"}},
+            {"id": 3, "value": agent},
         ]
-        return boardmap.Reply(True, json.dumps({"fields": fields}).encode())
+        card = {
+            "content_type": "Issue",
+            "archived_at": None,
+            "content": {"number": 1, "title": "one", "body": "", "repository": {"full_name": "o/r"}},
+            "fields": fields,
+        }
+        return boardmap.Reply(True, json.dumps([card]).encode())
 
     return transport
 
@@ -192,3 +192,22 @@ def test_ready_json_truncated_exits_with_diagnostic(tmp_path: Path) -> None:
     assert code != 0
     assert "truncated" in err.getvalue()
     assert not out.getvalue()
+
+
+def test_filtered_listing_rejects_archived_card() -> None:
+    board = boardmap.BoardMap(
+        "users/o/projectsV2/1",
+        {name: boardmap.Field(number) for number, name in enumerate(("Status", "Priority", "Agent"), 1)},
+        {},
+    )
+    card = {
+        "content_type": "Issue",
+        "archived_at": "yesterday",
+        "content": {"number": 1, "title": "one", "repository": {"full_name": "o/r"}},
+        "fields": [{"id": 1, "value": {"name": "Next"}}],
+    }
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        return boardmap.Reply(True, json.dumps([] if "In%20progress" in path else [card]).encode())
+
+    assert ready.ProjectBoardAdapter(board, transport).read()["unreadable"] > 0
