@@ -182,7 +182,7 @@ def quarantine(dfd: int) -> None:
     entries = sorted(name for name in os.listdir(dfd) if pattern.fullmatch(name))
     for name in entries[: max(0, len(entries) - 2)]:
         os.unlink(name, dir_fd=dfd)
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d%H%M%S")
     name = f"idlealarm.json.bad.{stamp}.{os.getpid()}"
     os.replace("idlealarm.json", name, src_dir_fd=dfd, dst_dir_fd=dfd)
 
