@@ -5,7 +5,7 @@ also returns titles, the running-worker count and a stable state hash. Ready ite
 (`Next` by default), no `Blocked by` line, no Blocked status, no running-agent assignment and no entry in the
 owner-blocked file. Ordering is priority, issue number, then id. The production adapter uses bounded REST reads and the
 persisted item map. It never lists the project through GraphQL. `SAFO_READY_FILE` selects the local-file adapter used by
-tests. An unreadable source exits 2.
+tests. An unreadable or incomplete source exits 2 without printing a partial result.
 
 The owner-blocked file is UTF-8 text with one `owner/repo#N` per line. Blank lines and lines beginning with `#` are
 ignored. Configure it with `SAFO_OWNER_BLOCKED_FILE`.
@@ -26,7 +26,7 @@ A registry entry without a pid cannot be confirmed on its own; it is reported as
 | ready statuses | `SAFO_READY_STATUSES` | `Next` |
 
 The hook message holds only the ready count and the first issue key (`owner/repo#N`) plus fixed words; titles and card
-text never reach it. `safo ready` skips a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
+text never reach it. `safo ready` rejects a row whose id is not an `owner/repo#N` key, treats any card with an `Agent`
 value as assigned whatever its status, reads a `SAFO_READY_FILE` through a 1 MiB bounded reader, and prints through the
 log sanitizer (`--json` writes `::` as an escaped colon, still valid JSON).
 
@@ -143,3 +143,17 @@ F13 log ordering (#848): A block is logged before its policy state is published.
 Board cards with missing, empty, non-string or over-300-character titles, or invalid required fields, count as unreadable and cannot cause a block.
 
 Before notification, the alarm durably records an attempt with a unique identifier. An interrupted claim suppresses repeat notifications until the Ready set or transcript changes. A process death between claim and send can lose a notification; the durable alarm log line is written before the claim. Malformed, truncated, invalidly encoded, or overly nested state is quarantined and replaced.
+
+The shared board reader rejects GraphQL and non-read requests before transport.
+
+Incomplete ready reads exit non-zero and identify the unreadable or truncated result. Alarm check failures also exit non-zero and record a diagnostic.
+
+The ready reader uses filtered REST listings with a 12-call cap and a six-second deadline. It uses no GraphQL budget.
+
+The board reader requests pages of 25 using `status:Next` and `status:"In progress" has:agent`.
+The second query excludes stale progress cards without an Agent; the alarm does not depend on those cards.
+Incomplete page diagnostics classify failures as `too-large`, `malformed`, `http-error`, `shape` or `internal`.
+
+Board reads list each configured ready status and count distinct non-empty agent names on in-progress cards. Pull request cards are eligible like issues; draft and unsupported cards are reported unreadable. Status names accept letters, digits, spaces, dashes and underscores; double dashes and other characters are refused. The read has a shared twelve-call limit and a five-page limit per query.
+
+Descriptor leak checks compare test-owned targets and allow a bounded settling period after a timed-out write.

@@ -242,7 +242,7 @@ def test_threshold_boundaries(tmp_path: Any, monkeypatch: Any, minutes: int) -> 
     assert idlealarm.check(env, minutes * 60 + 1) == "alarm"
 
 
-def test_board_failure_exit_zero_silent(tmp_path: Any, monkeypatch: Any) -> None:
+def test_board_failure_exit_nonzero_silent(tmp_path: Any, monkeypatch: Any) -> None:
     from safo.cli import _run
 
     def fail(ctx: Any) -> None:
@@ -251,7 +251,7 @@ def test_board_failure_exit_zero_silent(tmp_path: Any, monkeypatch: Any) -> None
     monkeypatch.setattr(idlealarm, "read_ready", fail)
     monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("sent"))
     out = io.StringIO()
-    assert _run(["idlealarm", "check"], env={"HOME": str(tmp_path)}, out=out) == 0
+    assert _run(["idlealarm", "check"], env={"HOME": str(tmp_path)}, out=out) == 1
     assert out.getvalue() == ""
 
 
@@ -605,10 +605,10 @@ def test_missing_configuration_cli_rate_limit_boundary(tmp_path: Any, monkeypatc
     monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result("a/b#1"))
     for now in (2000, 2001, 5599):
         monkeypatch.setattr(time, "time", lambda now=now: now)
-        assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 0
+        assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 1
     assert (state / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"]
     monkeypatch.setattr(time, "time", lambda: 5600)
-    assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 0
+    assert _run(["idlealarm", "check"], env=env, out=io.StringIO()) == 1
     assert (state / "idlealarm.log").read_text().splitlines() == ["idle alarm check failed"] * 2
 
 
@@ -1135,3 +1135,18 @@ def test_relative_state_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     for home in ("relative-home", ""):
         assert idlealarm.check({"HOME": home, "XDG_STATE_HOME": "relative"}, 2000) == "error"
     assert not (tmp_path / "relative-home").exists()
+
+
+def test_check_command_exit_reflects_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime
+    import io
+
+    from safo.context import LocalContext
+
+    ctx = LocalContext(io.StringIO(), {}, datetime.datetime.now())
+    args = argparse.Namespace(idlealarm_action="check", dry_run=False)
+    monkeypatch.setattr(idlealarm, "check", lambda *args, **kwargs: "error")
+    assert idlealarm.run(ctx, args) != 0
+    monkeypatch.setattr(idlealarm, "check", lambda *args, **kwargs: "no ready cards")
+    assert idlealarm.run(ctx, args) == 0

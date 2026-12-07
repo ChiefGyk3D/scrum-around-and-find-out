@@ -23,6 +23,7 @@ from urllib.parse import quote
 import pytest
 
 from fakeollama import FakeOllama
+from fd_assertions import descriptor_targets, descriptors_settle
 from hooksdata import agents_file
 from safo import activity
 
@@ -1347,9 +1348,9 @@ def test_watch_stops_at_once_when_a_signal_lands_while_a_frame_is_drawn(box: Box
 
 
 def test_events_restore_handlers_and_close_the_pipe_when_config_loading_raises(
-    box: Box, monkeypatch: pytest.MonkeyPatch
+    box: Box, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    before_fds = len(list(Path("/proc/self/fd").iterdir()))
+    before_fds = descriptor_targets()
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     created: list[activity.StopFlag] = []
 
@@ -1367,7 +1368,7 @@ def test_events_restore_handlers_and_close_the_pipe_when_config_loading_raises(
         with pytest.raises(RuntimeError, match="bad config"):
             activity.mode_events("codex", box.vars, io.StringIO())
         assert {sig: signal.getsignal(sig) for sig in previous} == previous
-        assert len(list(Path("/proc/self/fd").iterdir())) == before_fds
+        assert descriptors_settle(before_fds, tmp_path)
         assert len(created) == 1
         for fd in (created[0]._read, created[0]._write):
             with pytest.raises(OSError, match="Bad file descriptor"):

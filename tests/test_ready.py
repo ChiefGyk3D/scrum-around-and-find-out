@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import boardmap, ready
+from safo import boardmap, cards, ready
 from safo.errors import ConfigError
 
 
@@ -40,13 +40,7 @@ def test_transport_never_uses_graphql() -> None:
     def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
         calls.append(path)
         assert "graphql" not in path.lower()
-        if path.startswith("repos/"):
-            return boardmap.Reply(True, b'{"title":"one","body":""}')
-        return boardmap.Reply(
-            True,
-            b'{"fields":[{"name":"Status","value":"Next"},{"name":"Priority","value":"P1"},'
-            b'{"name":"Agent","value":null}]}',
-        )
+        return _board_transport("Next", None)(method, path, body)
 
     board = boardmap.BoardMap(
         "users/o/projectsV2/1",
@@ -60,14 +54,20 @@ def test_transport_never_uses_graphql() -> None:
 
 def _board_transport(status: str, agent: str | None) -> boardmap.Transport:
     def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
-        if path.startswith("repos/"):
-            return boardmap.Reply(True, b'{"title":"one","body":""}')
+        if "In%20progress" in path:
+            return boardmap.Reply(True, b"[]")
         fields = [
-            {"name": "Status", "value": status},
-            {"name": "Priority", "value": "P1"},
-            {"name": "Agent", "value": agent},
+            {"id": 1, "value": {"name": {"raw": status}}},
+            {"id": 2, "value": {"name": "P1"}},
+            {"id": 3, "value": agent},
         ]
-        return boardmap.Reply(True, json.dumps({"fields": fields}).encode())
+        card = {
+            "content_type": "Issue",
+            "archived_at": None,
+            "content": {"number": 1, "title": "one", "body": "", "repository": {"full_name": "o/r"}},
+            "fields": fields,
+        }
+        return boardmap.Reply(True, json.dumps([card]).encode())
 
     return transport
 
@@ -130,3 +130,84 @@ def test_queue_source_adapter_gives_a_result_or_none_when_workers_are_unknown() 
     assert result.state_hash == ready.state_hash(list(refs), 3) and scan.skipped == 1
     unknown, _ = ready.QueueSourceAdapter(lambda: ready.QueueScan(None, refs)).result()
     assert unknown is None  # never a decision on a guess
+
+
+@pytest.mark.parametrize("status", [{"truncated": True}, {"unreadable": 1}])
+def test_command_rejects_incomplete_ready_data(tmp_path: Path, status: dict[str, object]) -> None:
+    import datetime as dt
+    import io
+
+    from safo.context import LocalContext
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], **status}))
+    out = io.StringIO()
+    ctx = LocalContext(out=out, env={"SAFO_READY_FILE": str(source)}, now=dt.datetime(2026, 1, 1))
+    with pytest.raises(ConfigError, match="incomplete ready data"):
+        ready.run(ctx, type("A", (), {"json": True})())
+    assert out.getvalue() == ""
+
+
+def test_board_adapter_refuses_graphql_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        return boardmap.Reply(True, b"[]")
+
+    def discover(board: boardmap.BoardMap, guarded: boardmap.Transport, names: object) -> None:
+        guarded("POST", "graphql", "{}")
+
+    monkeypatch.setattr(cards, "learn_fields", discover)
+    board = boardmap.BoardMap("users/o/projectsV2/1", {}, {})
+    result = ready.ProjectBoardAdapter(board, transport).read()
+    assert result["unreadable"] > 0 and result["truncated"] is True
+    assert calls == []
+
+
+@pytest.mark.parametrize("status, reason", [({"truncated": True}, "truncated"), ({"unreadable": 1}, "unreadable")])
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_incomplete_reason_is_visible(tmp_path: Path, status: dict[str, object], reason: str, json_mode: bool) -> None:
+    import datetime as dt
+    import io
+
+    from safo.context import LocalContext
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], **status}))
+    ctx = LocalContext(out=io.StringIO(), env={"SAFO_READY_FILE": str(source)}, now=dt.datetime(2026, 1, 1))
+    with pytest.raises(ConfigError, match=reason):
+        ready.run(ctx, type("A", (), {"json": json_mode})())
+
+
+def test_ready_json_truncated_exits_with_diagnostic(tmp_path: Path) -> None:
+    import io
+
+    from safo.cli import _run
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], "truncated": True}))
+    out, err = io.StringIO(), io.StringIO()
+    code = _run(["ready", "--json"], env={"SAFO_READY_FILE": str(source)}, out=out, err=err)
+    assert code != 0
+    assert "truncated" in err.getvalue()
+    assert not out.getvalue()
+
+
+def test_filtered_listing_rejects_archived_card() -> None:
+    board = boardmap.BoardMap(
+        "users/o/projectsV2/1",
+        {name: boardmap.Field(number) for number, name in enumerate(("Status", "Priority", "Agent"), 1)},
+        {},
+    )
+    card = {
+        "content_type": "Issue",
+        "archived_at": "yesterday",
+        "content": {"number": 1, "title": "one", "repository": {"full_name": "o/r"}},
+        "fields": [{"id": 1, "value": {"name": "Next"}}],
+    }
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        return boardmap.Reply(True, json.dumps([] if "In%20progress" in path else [card]).encode())
+
+    assert ready.ProjectBoardAdapter(board, transport).read()["unreadable"] > 0

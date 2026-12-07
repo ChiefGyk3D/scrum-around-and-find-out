@@ -1,5 +1,10 @@
 # Changelog
+- Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
+- Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
 
+
+
+- Guard the ready board reader against GraphQL and non-read requests.
 - Fix (#913): normalize policy model names, record approval methods only for gated dispatches, and enforce configured key mode on malformed events. Document root-owned policy setup.
 
 - Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.
@@ -7,6 +12,14 @@
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+
+- Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
+
+- Fix (#919): read ready work through filtered REST listings with a 12-call cap and a six-second deadline, without GraphQL budget.
+
+- Fix (#919): report incomplete ready read classes and return failure for alarm check errors.
+
+- Fix (#919): reject incomplete ready results instead of printing a clean-looking response.
 
 - Fix (#914): restrict local usage audit group write access to private primary groups.
 
@@ -711,3 +724,5 @@ Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the r
   `safo hooks status` reports the installed form (new, legacy, mixed, absent) and takes `--settings`.
 - Lines `safo hooks guard ...` already installed keep the frozen legacy routing. Re-installing the live hook is a
   separate, explicit step after the release.
+
+- Ready board reads use bounded filtered REST listings for queued and running work.
