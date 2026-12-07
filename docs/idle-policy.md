@@ -147,3 +147,5 @@ Before notification, the alarm durably records an attempt with a unique identifi
 The shared board reader rejects GraphQL and non-read requests before transport.
 
 Incomplete ready reads exit non-zero and identify the unreadable or truncated result. Alarm check failures also exit non-zero and record a diagnostic.
+
+The ready reader uses filtered REST listings with a 12-call cap and a six-second deadline. It uses no GraphQL budget.

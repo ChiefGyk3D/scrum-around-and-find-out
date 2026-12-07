@@ -171,6 +171,9 @@ class ProjectBoardAdapter:
                                 if not isinstance(content, dict) or not isinstance(fields, list):
                                     raise ConfigError("invalid card")
                                 number, title = content.get("number"), content.get("title")
+                                body = content.get("body")
+                                if body is not None and not isinstance(body, str):
+                                    raise ConfigError("invalid issue body")
                                 repo = content.get("repository")
                                 full = repo.get("full_name") if isinstance(repo, dict) else None
                                 if not isinstance(full, str):
@@ -213,7 +216,7 @@ class ProjectBoardAdapter:
                                             "id": ident,
                                             "number": number,
                                             "title": title,
-                                            "body": content.get("body") or "",
+                                            "body": body or "",
                                             "status": status,
                                             "priority": values["Priority"] or "",
                                             "agent_running": bool(agent),
