@@ -95,7 +95,7 @@ def test_transport_timeout_is_truncated() -> None:
 
     instance.transport = fail
     result = instance.read()
-    assert result["truncated"] and result["unreadable"] == 1
+    assert result["truncated"] and result["unreadable"] == 2
 
 
 def test_generous_budget_reads_all(monkeypatch: Any) -> None:
@@ -142,4 +142,4 @@ def test_large_board_uses_bounded_pages_not_per_card_reads() -> None:
     instance.transport = fake
     result = instance.read()
     assert result["truncated"] and result["unreadable"] == 0
-    assert len(result["items"]) == 500 and len(fake.calls) == 6
+    assert len(result["items"]) == 125 and len(fake.calls) == 6

@@ -149,3 +149,7 @@ The shared board reader rejects GraphQL and non-read requests before transport.
 Incomplete ready reads exit non-zero and identify the unreadable or truncated result. Alarm check failures also exit non-zero and record a diagnostic.
 
 The ready reader uses filtered REST listings with a 12-call cap and a six-second deadline. It uses no GraphQL budget.
+
+The board reader requests pages of 25 using `status:Next` and `status:"In progress" has:agent`.
+The second query excludes stale progress cards without an Agent; the alarm does not depend on those cards.
+Incomplete page diagnostics classify failures as `too-large`, `malformed`, `http-error`, `shape` or `internal`.

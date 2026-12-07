@@ -43,3 +43,34 @@ def test_invalid_body_is_unreadable() -> None:
         return boardmap.Reply(True, json.dumps([] if "In%20progress" in path else [row]).encode())
 
     assert adapter(transport).read()["unreadable"] == 1
+
+
+def test_filtered_agents_and_bounded_pages() -> None:
+    calls: list[str] = []
+
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        calls.append(path)
+        assert "per_page=25" in path
+        if "In%20progress" in path:
+            assert "has%3Aagent" in path
+            rows = [card(n) for n in range(10, 14)]
+            for row in rows:
+                row["fields"][0]["value"] = "In progress"
+                row["fields"][2]["value"] = "same-agent"
+                row["content"]["body"] = "x" * 10000
+            rows[-1]["fields"][2]["value"] = ""
+        else:
+            rows = [card(1)]
+        return boardmap.Reply(True, json.dumps(rows).encode())
+
+    result = adapter(transport).read()
+    assert result["workers"] == 3 and result["items"][0]["id"] == "o/r#1"
+    assert len(calls) <= 12 and not result["unreadable"]
+
+
+def test_oversize_page_reason() -> None:
+    def transport(method: str, path: str, body: str | None) -> boardmap.Reply:
+        return boardmap.Reply(True, b" " * (1048576 + 1))
+
+    result = adapter(transport).read()
+    assert result["truncated"] and result["reason"] == "too-large"

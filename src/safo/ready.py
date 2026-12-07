@@ -23,6 +23,7 @@ from safo.credentials import find_gh
 from safo.errors import EXIT_OK, ConfigError
 from safo.modes import LocalMode, register_local
 
+PAGE_SIZE = 25  # Keep listing pages below the bounded JSON limit in normal use.
 MAX_TITLE_CHARS = 300
 BLOCKED_BY = re.compile(r"(?im)^\s*blocked by\s*:?\s+\S+")
 
@@ -42,6 +43,7 @@ class Result:
     state_hash: str
     unreadable: int = 0
     truncated: bool = False
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,11 +126,12 @@ class ProjectBoardAdapter:
         board = copy.deepcopy(self.board)
         items: list[dict[str, Any]] = []
         running: set[str] = set()
+        reason = ""
         unreadable = 0
         truncated = False
 
         def read_board() -> None:
-            nonlocal unreadable, truncated
+            nonlocal unreadable, truncated, reason
             try:
                 names = ["Status", "Priority", "Agent"]
                 missing = [name for name in names if name not in board.fields]
@@ -137,8 +140,8 @@ class ProjectBoardAdapter:
                 calls = 1 if missing else 0
                 ids = "&".join(f"fields[]={board.fields[name].id}" for name in names)
                 for status in ("Next", "In progress"):
-                    query = "status:" + (status if status == "Next" else f'"{status}"')
-                    path = f"{board.project}/items?per_page=100&{ids}&q={quote(query, safe='')}"
+                    query = "status:Next" if status == "Next" else 'status:"In progress" has:agent'
+                    path = f"{board.project}/items?per_page={PAGE_SIZE}&{ids}&q={quote(query, safe='')}"
                     seen: set[str] = set()
                     for page in range(5):
                         if calls >= 12 or self.clock() - start >= self.budget_seconds:
@@ -147,16 +150,33 @@ class ProjectBoardAdapter:
                             break
                         if path in seen:
                             unreadable += 1
+                            reason = reason or "shape"
                             break
                         seen.add(path)
-                        reply = self.transport("GET", path, None)
+                        try:
+                            reply = self.transport("GET", path, None)
+                        except (OSError, TimeoutError):
+                            unreadable += 1
+                            truncated = True
+                            reason = reason or "http-error"
+                            break
                         calls += 1
                         if not reply.ok:
                             unreadable += 1
+                            truncated = True
+                            reason = reason or "http-error"
                             break
-                        listing = loads(reply.body)
+                        try:
+                            listing = loads(reply.body)
+                        except (ValueError, UnicodeError):
+                            unreadable += 1
+                            truncated = True
+                            reason = reason or ("too-large" if len(reply.body) > MAX_BYTES else "malformed")
+                            break
                         if not isinstance(listing, list):
                             unreadable += 1
+                            truncated = True
+                            reason = reason or "shape"
                             break
                         for entry in listing:
                             try:
@@ -210,7 +230,7 @@ class ProjectBoardAdapter:
                                 agent = values["Agent"]
                                 with lock:
                                     if status == "In progress" and agent:
-                                        running.add(agent)
+                                        running.add(ident)
                                     items.append(
                                         {
                                             "id": ident,
@@ -225,20 +245,24 @@ class ProjectBoardAdapter:
                             except (ConfigError, TypeError, ValueError):
                                 with lock:
                                     unreadable += 1
+                                    reason = reason or "shape"
                         link = next((v for k, v in reply.headers.items() if k.lower() == "link"), None)
                         if link is None:
-                            if len(listing) == 100:
+                            if len(listing) == PAGE_SIZE:
                                 unreadable += 1
+                                reason = reason or "shape"
                             break
                         links = re.findall(r'<([^>]+)>\s*;\s*rel="([^"]+)"', link)
                         if not links or ",".join(f'<{u}>; rel="{rel}"' for u, rel in links).replace(
                             " ", ""
                         ) != link.replace(" ", ""):
                             unreadable += 1
+                            reason = reason or "shape"
                             break
                         next_links = [u for u, rel in links if rel == "next"]
                         if len(next_links) > 1:
                             unreadable += 1
+                            reason = reason or "shape"
                             break
                         if not next_links:
                             break
@@ -250,6 +274,7 @@ class ProjectBoardAdapter:
                             or not parsed.query
                         ):
                             unreadable += 1
+                            reason = reason or "shape"
                             break
                         path = parsed.path.lstrip("/") + "?" + parsed.query
                         if page == 4:
@@ -259,6 +284,7 @@ class ProjectBoardAdapter:
                 with lock:
                     unreadable += 1
                     truncated = True
+                    reason = reason or "internal"
 
         with self._read_lock:
             if self._thread is not None and self._thread.is_alive():
@@ -280,6 +306,7 @@ class ProjectBoardAdapter:
                 "items": [item.copy() for item in items],
                 "unreadable": unreadable + int(timed_out and not truncated),
                 "truncated": truncated or timed_out,
+                "reason": reason,
             }
 
 
@@ -315,6 +342,9 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
         or not isinstance(truncated, bool)
     ):
         raise ConfigError("ready source has invalid read status")
+    reason = data.get("reason", "")
+    if reason not in ("", "too-large", "malformed", "http-error", "shape", "internal"):
+        raise ConfigError("ready source has invalid reason")
     denied = blocked_ids(owner_blocked)
     items: list[Item] = []
     for row in raw:
@@ -343,7 +373,12 @@ def collect(adapter: Adapter, statuses: set[str], owner_blocked: Path | None = N
             continue
         items.append(Item(ident, number, title, str(row.get("priority", ""))))
     items.sort(key=lambda x: (x.priority, x.number, x.ident))
-    return Result(tuple(items), workers, state_hash([x.ident for x in items], workers), unreadable, truncated)
+    return Result(tuple(items), workers, state_hash([x.ident for x in items], workers), unreadable, truncated, reason)
+
+
+def incomplete_message(result: Result) -> str:
+    status = "truncated" if result.truncated else "unreadable"
+    return f"incomplete ready data: {status}" + (f" ({result.reason})" if result.reason else "")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -363,7 +398,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     blocked = ctx.env.get("SAFO_OWNER_BLOCKED_FILE")
     result = collect(adapter, statuses, Path(blocked) if blocked else None)
     if result.truncated or result.unreadable:
-        raise ConfigError("incomplete ready data: " + ("truncated" if result.truncated else "unreadable"))
+        raise ConfigError(incomplete_message(result))
     if args.json:
         document = json.dumps(
             {

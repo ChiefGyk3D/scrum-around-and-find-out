@@ -1,4 +1,6 @@
 # Changelog
+- Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
+
 
 
 - Guard the ready board reader against GraphQL and non-read requests.

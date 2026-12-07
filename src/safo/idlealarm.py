@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from safo import boardmap
+from safo import boardmap, ready
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.credentials import find_executable, find_gh
@@ -357,6 +357,10 @@ def notify(text: str, env: Mapping[str, str]) -> bool:
         return False
 
 
+class IncompleteReady(Exception):
+    """A bounded board read could not establish readiness."""
+
+
 def diagnostic(dfd: int, state: dict[str, Any] | None, now: float, text: str) -> dict[str, Any]:
     if state is None:
         try:
@@ -399,7 +403,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             invalid_threshold = True
         result = read_ready(ctx)
         if result.truncated or result.unreadable:
-            raise OSError("incomplete ready data")
+            raise IncompleteReady(ready.incomplete_message(result))
         stamp = newest(Path(env["SAFO_IDLEALARM_TRANSCRIPTS"]), deadline) if result.items else 0
         if result.items and (stamp <= 0 or stamp / 1e9 > now + 300):
             raise OSError("invalid transcript timestamp")
@@ -531,6 +535,8 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                 message = (
                     "transcript scan budget exhausted: 1"
                     if isinstance(error, ScanBudget)
+                    else str(error)
+                    if isinstance(error, IncompleteReady)
                     else "idle alarm check failed"
                 )
                 diagnostic(dfd, diagnostic_state, now, message)

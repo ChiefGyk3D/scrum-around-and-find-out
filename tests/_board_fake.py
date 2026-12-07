@@ -29,7 +29,8 @@ class BoardFake:
         parsed = urlsplit(path)
         assert parsed.path == f"{self.board.project}/items"
         query = parse_qs(parsed.query)
-        status = query["q"][0].removeprefix("status:").strip('"')
+        search = query["q"][0]
+        status = search.removeprefix("status:").removesuffix(" has:agent").strip('"')
         assert status in ("Next", "In progress")
         page = int(query.get("page", ["1"])[0])
         size = int(query["per_page"][0])
@@ -41,6 +42,8 @@ class BoardFake:
         if self.failure == "malformed":
             return boardmap.Reply(True, b"{}")
         selected = [card for card in self.cards if card.get("status", "Next") == status]
+        if "has:agent" in search:
+            selected = [card for card in selected if card.get("agent")]
         rows = []
         for card in selected[(page - 1) * size : page * size]:
             number = card["number"]
