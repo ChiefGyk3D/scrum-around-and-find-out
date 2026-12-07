@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -120,7 +121,16 @@ class Store:
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             self._check(fd, True)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise StoreUnavailable("approval store unavailable") from None
+                    time.sleep(min(0.01, remaining))
             yield fd
         finally:
             os.close(fd)

@@ -333,3 +333,84 @@ def test_token_mode_preserves_original_rules(
     assert expected_reason in " ".join(verdict.reasons)
     assert hooks.decide(verdict, "warn") == "warn"
     assert hooks.decide(verdict, "block") == "deny"
+
+
+def test_store_lock_contention_is_bounded(tmp_path: Path) -> None:
+    import fcntl
+    import os
+    import threading
+
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    result: list[object] = []
+
+    def attempt() -> None:
+        try:
+            keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+        except Exception as exc:
+            result.append(exc)
+
+    thread = threading.Thread(target=attempt, daemon=True)
+    thread.start()
+    thread.join(3)
+    blocked = thread.is_alive()
+    os.close(fd)
+    thread.join(3)
+    assert not blocked
+    assert len(result) == 1 and isinstance(result[0], keyapproval.StoreUnavailable)
+    with store._directory():
+        pass
+
+
+@pytest.mark.parametrize(
+    "tool,method,floor,expected",
+    [
+        (b'"tool_name":"Agent"', "key", "none", True),
+        (b'"tool_name":"Task"', "key", "none", True),
+        (b'"other":"Agent"', "key", "none", True),
+        (b'"tool_name":"Bash"', "key", "none", False),
+        (b'"tool_name":"Agent"', "token", "none", False),
+        (b'"tool_name":"Agent"', "token", "invalid", True),
+    ],
+)
+def test_oversize_gate(tool: bytes, method: str, floor: str, expected: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import hooks as mode_hooks
+
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+    monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
+    assert mode_hooks.oversize_gate(b"{" + tool, {"HOME": "/"}) is expected
+
+
+@pytest.mark.parametrize(
+    "tool,method,floor,denied",
+    [
+        ("Agent", "key", "none", True),
+        ("Task", "key", "none", True),
+        (None, "key", "none", True),
+        ("Bash", "key", "none", False),
+        ("Agent", "token", "none", False),
+        ("Agent", "token", "invalid", True),
+    ],
+)
+def test_oversize_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str | None, method: str, floor: str, denied: bool
+) -> None:
+    import json
+
+    from hooksdata import hooks as run_hook
+    from safo.bounded import MAX_BYTES
+    from safo.modes import hooks as mode_hooks
+
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+    monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
+    event = json.dumps({**({"tool_name": tool} if tool else {}), "padding": "x" * (MAX_BYTES + 1)})
+    code, output, _ = run_hook("guard", home=tmp_path, stdin=event)
+    assert code == 0
+    assert (json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny") is denied

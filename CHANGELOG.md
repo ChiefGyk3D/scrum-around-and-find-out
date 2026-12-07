@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Fix (#913): deny oversized dispatch events when key approval may be required.
+
+- Fix (#913): bound approval store lock waits so contention cannot stall the guard indefinitely.
+
 - Fix (#913): consistently deny potentially gated dispatches when the approval policy is invalid.
 
 - Fix (#913): deny unknown models in key mode even when the guard is set to warn.

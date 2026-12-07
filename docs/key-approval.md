@@ -92,6 +92,8 @@ gated dispatch when no enabled alternative succeeds.
 | Replayed | Approval was already used; request a fresh approval. |
 | Wrong model | Approval is for another model; request a fresh approval. |
 | Revoked key | Approval key is revoked; use an enrolled key. |
+| Oversized dispatch | A dispatch or unknown tool is denied when key enforcement applies; other tools retain the degraded behavior. |
+| Contended store lock | Approval state is unavailable after a bounded wait; no key approval was accepted. |
 | Unreadable state | Approval state is unavailable; no key approval was accepted. |
 | Verifier timeout | Approval verification timed out; no key approval was accepted. |
 

@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
@@ -191,7 +191,11 @@ class GeminiEventDeny(Exception):
 
 
 class OversizeEvent(ValueError):
-    """The hook event is over the size cap and was read to the end without a marker: logged as `input-oversize`."""
+    """The event exceeds the cap; retain only its bounded prefix."""
+
+    def __init__(self, prefix: bytes = b"") -> None:
+        super().__init__("oversized event")
+        self.prefix = prefix[:4096]
 
 
 def _json_unescape(m: re.Match[str]) -> str:
@@ -317,6 +321,61 @@ def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, 
     return b"".join(chunks), total > MAX_BYTES
 
 
+def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
+    """Conservatively classify an oversized event using only its bounded prefix."""
+    prefix = prefix[:4096]
+    depth = 0
+    index = 0
+    tool: str | None = None
+    while index < len(prefix):
+        byte = prefix[index]
+        if byte in (123, 91):
+            depth += 1
+        elif byte in (125, 93):
+            depth -= 1
+        elif byte == 34:
+            start = index
+            index += 1
+            while index < len(prefix):
+                if prefix[index] == 92:
+                    index += 2
+                    continue
+                if prefix[index] == 34:
+                    break
+                index += 1
+            if index >= len(prefix):
+                break
+            if depth == 1 and prefix[start : index + 1] == b'"tool_name"':
+                pos = index + 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                if pos >= len(prefix) or prefix[pos] != 58:
+                    return True
+                pos += 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(prefix[pos:].decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    break
+                if not isinstance(value, str) or tool is not None:
+                    tool = None
+                    break
+                tool = value
+        index += 1
+    if tool is not None and tool not in AGENT_TOOLS:
+        return False
+    try:
+        floor, _ = dispatch_hooks.approval_policy()
+        ctx = LocalContext(io.StringIO(), env, dt.datetime.now())
+        args = SimpleNamespace(agents="", agents_local="")
+        doc = load_agents_for(ctx, cast("argparse.Namespace", args))
+        method = dispatch_hooks.effective_method(doc.hooks, dispatch_hooks.enrolled_key_count())
+        return floor in ("key", "invalid") or method == "key"
+    except Exception:
+        return True
+
+
 def scan_event(source: EventStream | None, prefix: bytes) -> str:
     """Check `prefix` and, for an oversized event (`source` given), the rest of the stream up to HARD_LIMIT_BYTES and
     DRAIN_SECONDS. Returns "marker", "clean" (the whole stream was scanned), "limit" (it is longer than the hard limit)
@@ -352,7 +411,7 @@ def event_input(ctx: LocalContext) -> dict[str, Any]:
     """
     raw, oversize = read_event(EventStream(ctx))
     if oversize:
-        raise OversizeEvent("oversized event")
+        raise OversizeEvent(raw[:4096])
     payload = loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("invalid event")
@@ -1281,7 +1340,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     try:
         raw, oversize = read_event(source, deadline)
         if oversize:
-            raise OversizeEvent("oversized event")
+            raise OversizeEvent(raw[:4096])
         payload = loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("invalid event")
@@ -1599,8 +1658,29 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
         code, deny, check_ms = err.code, err.reason, err.check_ms
     except TimeoutError:
         code = "timeout"
-    except OversizeEvent:
-        code = "input-oversize"
+    except OversizeEvent as err:
+        env = dict(ctx.env)
+        if getattr(args, "agents", ""):
+            env["SAFO_AGENTS"] = args.agents
+        if getattr(args, "agents_local", ""):
+            env["SAFO_AGENTS_LOCAL"] = args.agents_local
+        if oversize_gate(err.prefix, env):
+            try:
+                verdict = Verdict(
+                    ("approval-unavailable",),
+                    ("the event is too large to check against the approval gate",),
+                    "",
+                    False,
+                    False,
+                )
+                record = log_record(
+                    ctx.now.strftime("%Y-%m-%dT%H:%M:%S"), "deny", read_mode(ctx.env), verdict, False, "degraded"
+                )
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
+        else:
+            code = "input-oversize"
     except (ValueError, UnicodeError):
         code = "input-parse"
     except Exception:
