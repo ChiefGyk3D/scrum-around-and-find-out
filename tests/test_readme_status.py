@@ -40,7 +40,7 @@ def test_hardware_key_approval_is_in_the_status() -> None:
     rows = [(piece, state) for piece, state in status.rows if "hardware-key approval" in piece]
     assert len(rows) == 1
     piece, state = rows[0]
-    assert all(term in piece for term in ("gated model tiers", "token", "either/or", "docs/key-approval.md"))
+    assert all(term in piece for term in ("gated model tiers", "either a key or a token", "docs/key-approval.md"))
     assert "Built for #913" in state and "unreleased (after v0.2.0)" in state
 
 
