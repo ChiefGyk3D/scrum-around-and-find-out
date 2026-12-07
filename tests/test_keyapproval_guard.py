@@ -187,7 +187,10 @@ def test_approval_failure_classification(model: str, expected: bool, monkeypatch
     assert mode_hooks.approval_may_be_required({"model": model}, agents_with()) is expected
 
 
-@pytest.mark.parametrize("model,denied", [("opus", True), ("sonnet", False), (None, True)])
+@pytest.mark.parametrize(
+    "model,denied",
+    [("opus", True), ("sonnet", False), (None, True), ("claude-opus-5-5", True), ("claude-haiku-5-5", False)],
+)
 def test_corrupt_config_guard(tmp_path: object, model: str | None, denied: bool) -> None:
     import json
     from pathlib import Path
@@ -207,6 +210,8 @@ def test_corrupt_config_guard(tmp_path: object, model: str | None, denied: bool)
     assert (data.get("permissionDecision") == "deny") is denied
     if denied:
         assert read_log(home)[-1]["rules"] == ["approval-unavailable"]
+    else:
+        assert "SAFO routing guard degraded" in output
 
 
 def test_timeout_guard_denies_opus(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:

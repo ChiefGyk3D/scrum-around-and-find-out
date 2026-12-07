@@ -883,18 +883,17 @@ class ApprovalUnavailable(Exception):
 def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None) -> bool:
     raw = tool_input.get("model")
     model = raw.strip().lower() if isinstance(raw, str) else ""
-    if not model or model == "opus" or model.startswith("claude-opus-"):
+    if not model or model == "opus" or model.startswith("claude-opus"):
         return True
     try:
         floor, models = dispatch_hooks.approval_policy()
-        if floor == "invalid" or model in models:
+        if floor != "invalid" and model in models:
             return True
     except Exception:
-        return True
-    if doc is None:
-        return model not in ("sonnet", "haiku")
-    agents = dispatch_hooks.known_agents(doc, model)
-    return not agents or any(agent.approval_required for agent in agents)
+        # An unreadable policy cannot name additional gated models.
+        models = frozenset()
+    clearly_ungated = model in ("sonnet", "haiku") or model.startswith(("claude-sonnet", "claude-haiku"))
+    return not clearly_ungated
 
 
 def load_or_degrade(

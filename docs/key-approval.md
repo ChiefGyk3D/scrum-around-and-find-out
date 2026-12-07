@@ -17,6 +17,12 @@ owner tricked into touching the key.
 
 The command stores approvals under the SAFO state directory in `model-approvals`. The signed record binds the digest of the exact brief and model.
 
+When configuration or dispatch checks fail, potentially gated models are denied. Missing, inherited, unknown and Opus models are potentially gated; a readable root policy can gate additional models. Sonnet and Haiku names retain the visible degraded allow unless that policy gates them.
+
+## Change log
+
+- Narrowed unavailable-approval denials to potentially gated models; clearly ungated models keep the degraded allow.
+
 ## Signed record and verifier
 
 Use the existing canonical JSON function: sorted keys, no whitespace and ASCII
