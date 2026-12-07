@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Fix (#913): preserve the degraded diagnostic when the agents configuration is unreadable and neither enrollment nor policy requires key approval.
+
 - Fix (#913): deny unreadable dispatch events when key approval may be required.
 
 - Fix (#913): deny oversized dispatch events when key approval may be required.

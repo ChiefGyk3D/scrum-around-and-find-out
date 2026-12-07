@@ -369,11 +369,8 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str]) -> str | None:
         return None
     try:
         floor, _ = dispatch_hooks.approval_policy()
-        ctx = LocalContext(io.StringIO(), env, dt.datetime.now())
-        args = SimpleNamespace(agents="", agents_local="")
-        doc = load_agents_for(ctx, cast("argparse.Namespace", args))
-        method = dispatch_hooks.effective_method(doc.hooks, dispatch_hooks.enrolled_key_count())
-        if floor not in ("key", "invalid") and method != "key":
+        count = dispatch_hooks.enrolled_key_count()
+        if floor not in ("key", "invalid") and count == 0:
             return None
     except Exception:
         return "the event cannot be checked against the approval gate"

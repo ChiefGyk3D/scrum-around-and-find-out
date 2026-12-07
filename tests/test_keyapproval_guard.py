@@ -364,6 +364,21 @@ def test_store_lock_contention_is_bounded(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "count,floor,denied", [(0, "none", False), (1, "none", True), (0, "key", True), (0, "invalid", True)]
+)
+def test_failsafe_unreadable_agents(count: int, floor: str, denied: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import hooks as mode_hooks
+
+    def unreadable(*args: object) -> None:
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(mode_hooks, "load_agents_for", unreadable)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: count)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
+    assert (mode_hooks.failsafe_deny(b'{"tool_name":"Agent"}', {}) is not None) is denied
+
+
+@pytest.mark.parametrize(
     "tool,method,floor,expected",
     [
         (b'"tool_name":"Agent"', "key", "none", True),
@@ -380,7 +395,7 @@ def test_oversize_gate(tool: bytes, method: str, floor: str, expected: bool, mon
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
     monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
-    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 1 if method == "key" else 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
     assert mode_hooks.oversize_gate(b"{" + tool, {"HOME": "/"}) is expected
 
@@ -408,7 +423,7 @@ def test_oversize_guard(
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
     monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
-    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 1 if method == "key" else 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
     event = json.dumps({**({"tool_name": tool} if tool else {}), "padding": "x" * (MAX_BYTES + 1)})
     code, output, _ = run_hook("guard", home=tmp_path, stdin=event)
@@ -433,7 +448,7 @@ def test_malformed_event_failsafe(
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
     monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
-    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 1 if method == "key" else 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     event: dict[str, object] = {
         "tool_name": tool,
