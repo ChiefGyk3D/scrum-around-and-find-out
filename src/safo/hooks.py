@@ -94,7 +94,7 @@ RULES = (
 )
 # These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
 # is blocked and not noted (#200, #195).
-ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL)
+ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
 # These never deny, block mode included: they warn until a week of measurements says otherwise (#353).
 WARN_ONLY = (RESEARCH_ROUTE, RESEARCH_LADDER)
 NO_SEARCH_TYPES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber")  # named in the message only
@@ -718,6 +718,12 @@ def check_dispatch(
             "proof of approval: "
             f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
         )
+    if method == "token" and any(a.approval_required for a in agents) and not token:
+        rules.append(APPROVAL)
+        reasons.append(
+            f"model {model} needs the maintainer's recorded OK: add the approval token from agents.yaml "
+            f"(hooks.approval_token) to the brief, with his reason, only once he has said yes; {APPROVAL_NOTE}"
+        )
     approval_method = None
     approval_signer = None
     replay_refused = False
@@ -784,10 +790,7 @@ def check_dispatch(
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
     gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
-    if potential and policy_state == "invalid":
-        rules.insert(0, APPROVAL)
-        reasons.append("approval policy is unavailable or invalid; approval is required")
-    elif gated:
+    if gated and method == "key" and policy_state != "invalid":
         brief_digest = keyapproval.digest(raw.lower(), prompt)
         signer = None
         if not rules and method == "key":
@@ -835,14 +838,14 @@ def check_dispatch(
     if method == "token" and token:
         approval_method = "token"
     warn_deny, warn_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "warn")
-    block_deny, block_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "block")
-    if block_reason == "approval-required" and APPROVAL not in rules:
-        rules.insert(0, APPROVAL)
-        reasons.append(
-            "a model that may be gated needs an explicit model and a key approval"
-            if method == "key"
-            else "a model that may be gated needs approval"
-        )
+    block_deny, _block_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "block")
+    if warn_reason == "approval-unavailable":
+        rules.append("approval-unavailable")
+        reasons.append("approval policy is unavailable or invalid; approval is required")
+    elif method == "key" and warn_reason == "approval-required":
+        rules.append("approval-required")
+        if APPROVAL not in rules:
+            reasons.append("a model that may be gated needs an explicit model and a key approval")
     return Verdict(
         tuple(rules),
         tuple(reasons),
@@ -917,14 +920,7 @@ def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[
 
 def decide(verdict: Verdict, mode: str) -> str:
     """allow when nothing is wrong; otherwise deny in block mode and warn (allow, but say so) in warn mode."""
-    if verdict.gate_evaluated:
-        if verdict.gate_warn_deny if mode == "warn" else verdict.gate_block_deny:
-            return "deny"
-        rules = tuple(rule for rule in verdict.rules if rule not in (APPROVAL, UNKNOWN_MODEL, NO_MODEL))
-        if not rules:
-            return "warn" if mode == "warn" and verdict.gate_block_deny else "allow"
-    else:
-        rules = verdict.rules
+    rules = verdict.rules
     if not rules:
         return "allow"
     if any(rule in ALWAYS_BLOCK for rule in rules):

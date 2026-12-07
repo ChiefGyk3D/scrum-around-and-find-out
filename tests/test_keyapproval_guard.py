@@ -311,3 +311,25 @@ def test_potentially_gated_matrix(
     if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
         assert "a model that may be gated needs an explicit model and a key approval" in verdict.reasons
         assert not list(Path(str(tmp_path)).rglob("challenge*"))
+
+
+@pytest.mark.parametrize(
+    "event,expected_rules,expected_reason",
+    [
+        ({}, (hooks.NO_MODEL,), "no explicit `model` (set one: sonnet by default, haiku for mechanical work)"),
+        ({"model": "invented"}, (hooks.UNKNOWN_MODEL,), "unknown-model:"),
+        ({"model": "opus"}, (hooks.APPROVAL,), "with his reason, only once he has said yes"),
+    ],
+)
+def test_token_mode_preserves_original_rules(
+    event: dict[str, str], expected_rules: tuple[str, ...], expected_reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="token"))
+    verdict = hooks.check_dispatch(doc, event, False)
+    assert verdict.rules == expected_rules
+    assert expected_reason in " ".join(verdict.reasons)
+    assert hooks.decide(verdict, "warn") == "warn"
+    assert hooks.decide(verdict, "block") == "deny"
