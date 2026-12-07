@@ -35,6 +35,15 @@ def test_the_readme_is_what_the_data_file_renders() -> None:
     assert splice(readme, status) == readme
 
 
+def test_hardware_key_approval_is_in_the_status() -> None:
+    status = load_status(ROOT / "docs" / "status.yml")
+    rows = [(piece, state) for piece, state in status.rows if "hardware-key approval" in piece]
+    assert len(rows) == 1
+    piece, state = rows[0]
+    assert all(term in piece for term in ("gated model tiers", "token", "either/or", "docs/key-approval.md"))
+    assert "Built for #913" in state and "unreleased (after v0.2.0)" in state
+
+
 def test_the_check_bites_on_a_hand_edit_of_either_side() -> None:
     status = load_status(ROOT / "docs" / "status.yml")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
