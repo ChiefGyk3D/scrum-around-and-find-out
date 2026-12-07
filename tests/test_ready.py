@@ -178,3 +178,17 @@ def test_incomplete_reason_is_visible(tmp_path: Path, status: dict[str, object],
     ctx = LocalContext(out=io.StringIO(), env={"SAFO_READY_FILE": str(source)}, now=dt.datetime(2026, 1, 1))
     with pytest.raises(ConfigError, match=reason):
         ready.run(ctx, type("A", (), {"json": json_mode})())
+
+
+def test_ready_json_truncated_exits_with_diagnostic(tmp_path: Path) -> None:
+    import io
+
+    from safo.cli import _run
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], "truncated": True}))
+    out, err = io.StringIO(), io.StringIO()
+    code = _run(["ready", "--json"], env={"SAFO_READY_FILE": str(source)}, out=out, err=err)
+    assert code != 0
+    assert "truncated" in err.getvalue()
+    assert not out.getvalue()
