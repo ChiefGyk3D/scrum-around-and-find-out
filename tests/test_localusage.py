@@ -72,7 +72,7 @@ def test_bad_logs_fail_closed(tmp_path: Path) -> None:
         path.write_text(content)
         assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
     path.write_text("")
-    path.chmod(0o620)
+    path.chmod(0o602)
     assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
     path.chmod(0o600)
     link = tmp_path / "link"
@@ -195,9 +195,43 @@ def test_parent_directory_safety(tmp_path: Path) -> None:
     env["SAFO_LOCAL_CALLS_LOG"] = str(alias / "calls")
     assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
     env["SAFO_LOCAL_CALLS_LOG"] = str(private / "calls")
-    private.chmod(0o720)
+    env["HOME"] = str(tmp_path)
+    private.chmod(0o702)
     assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
     private.chmod(0o700)
+
+
+def test_private_group_and_sticky_ancestor(tmp_path: Path) -> None:
+    tmp_path.chmod(0o1777)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    directory = home / "logs"
+    directory.mkdir()
+    env = records(directory, [], [write()] * 10)
+    env["HOME"] = str(home)
+    directory.chmod(0o775)
+    Path(env["SAFO_LOCAL_CALLS_LOG"]).chmod(0o664)
+    assert local_usage(env, TODAY)[0]
+
+
+def test_other_group_writable_parent_rejected(tmp_path: Path) -> None:
+    groups = [group for group in os.getgroups() if group != os.getgid()]
+    if not groups:
+        pytest.skip("no supplementary group distinct from the primary group")
+    home = tmp_path / "home"
+    home.mkdir()
+    directory = home / "logs"
+    directory.mkdir()
+    env = records(directory, [], [write()] * 10)
+    env["HOME"] = str(home)
+    try:
+        os.chown(directory, -1, groups[0])
+    except OSError as exc:
+        if exc.errno in (1, 22):
+            pytest.skip("supplementary group cannot be assigned in this environment")
+        raise
+    directory.chmod(0o775)
+    assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
 
 
 @pytest.mark.parametrize(

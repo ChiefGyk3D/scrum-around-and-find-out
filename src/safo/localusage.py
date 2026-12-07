@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Count attributable local calls and lead text decisions without exposing records."""
+"""Count calls and decisions without exposing records; trust root or user directories through home.
+
+Below home, trust user-owned entries writable only by the user or primary group;
+shared primary groups are equally trusted.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +29,14 @@ _WRITES = frozenset(
 )
 
 
+def _safe_user_entry(info: os.stat_result) -> bool:
+    return (
+        info.st_uid == os.getuid()
+        and not info.st_mode & 0o002
+        and not (info.st_mode & 0o020 and info.st_gid != os.getgid())
+    )
+
+
 def _read(
     path: Path, home: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool, bool]]
 ) -> tuple[Counter[dt.date], Counter[dt.date]]:
@@ -37,36 +49,26 @@ def _read(
     try:
         for index, name in enumerate(parts[:-1]):
             info = os.fstat(dfd)
-            allowed = (
-                (0, os.getuid())
-                if path.parts[: index + 1] == home.parts[: index + 1] and index < len(home.parts)
-                else (os.getuid(),)
-            )
-            if info.st_uid not in allowed or info.st_mode & 0o022:
+            above_home = index < len(home.parts) and path.parts[: index + 1] == home.parts[: index + 1]
+            if above_home:
+                if info.st_uid not in (0, os.getuid()):
+                    raise ValueError("unsafe directory")
+            elif not _safe_user_entry(info):
                 raise ValueError("unsafe directory")
             next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
             os.close(dfd)
             dfd = next_fd
         info = os.fstat(dfd)
         index = len(parts) - 1
-        allowed = (
-            (0, os.getuid())
-            if path.parts[: index + 1] == home.parts[: index + 1] and index < len(home.parts)
-            else (os.getuid(),)
-        )
-        if info.st_uid not in allowed or info.st_mode & 0o022:
+        above_home = index < len(home.parts) and path.parts[: index + 1] == home.parts[: index + 1]
+        if (above_home and info.st_uid not in (0, os.getuid())) or (not above_home and not _safe_user_entry(info)):
             raise ValueError("unsafe directory")
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     finally:
         os.close(dfd)
     try:
         info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
-            or info.st_size > _LIMIT
-        ):
+        if not stat.S_ISREG(info.st_mode) or not _safe_user_entry(info) or info.st_size > _LIMIT:
             raise ValueError("unsafe log")
         counts: Counter[dt.date] = Counter()
         unattributed: Counter[dt.date] = Counter()
