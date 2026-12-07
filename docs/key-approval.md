@@ -138,6 +138,8 @@ same-user replacement of the whole state tree defeats replay history. Without th
 attacker can switch the method or un-gate a model. The policy file is the control; installing it is the owner’s step
 and agents never do it. Closing these remaining items needs a privileged component such as a central broker (SAFO #294).
 
+When an event fails before a decision, the guard checks its first 4096 bytes. An Agent or Task event, or one whose tool cannot be identified, is denied if key enforcement applies, the policy is invalid, or enforcement cannot be determined. Clearly identified other tools retain their diagnostic; token mode with a valid or absent policy retains its diagnostic.
+
 For a potentially gated dispatch, an invalid policy always denies. With an absent or valid policy, key mode allows only a matching key approval and otherwise denies in both modes; token mode allows a matching token and otherwise warns in warn mode or denies in block mode. Dispatches that are not potentially gated are unaffected by this approval gate.
 
 With a valid or absent policy, token mode preserves the original dispatch rules and reasons. An invalid policy adds `approval-unavailable`; key mode adds `approval-required` when no key approval is consumed. Both rules block in warn and block modes.

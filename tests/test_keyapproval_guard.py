@@ -414,3 +414,55 @@ def test_oversize_guard(
     code, output, _ = run_hook("guard", home=tmp_path, stdin=event)
     assert code == 0
     assert (json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny") is denied
+
+
+@pytest.mark.parametrize("method", ["key", "token"])
+@pytest.mark.parametrize("tool", ["Agent", "Task", "Bash", "unknown"])
+@pytest.mark.parametrize(
+    "malformation",
+    ["missing_session", "wrong_session", "list_input", "string_input", "number_model", "duplicate", "deep"],
+)
+def test_malformed_event_failsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, tool: str, malformation: str
+) -> None:
+    import json
+
+    from hooksdata import hooks as run_hook
+    from safo.modes import hooks as mode_hooks
+
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+    monkeypatch.setattr(mode_hooks, "load_agents_for", lambda *args: doc)
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    event: dict[str, object] = {
+        "tool_name": tool,
+        "hook_event_name": "PreToolUse",
+        "session_id": "session",
+        "tool_input": {"model": "opus"},
+    }
+    if malformation == "missing_session":
+        del event["session_id"]
+    elif malformation == "wrong_session":
+        event["session_id"] = 3
+    elif malformation == "list_input":
+        event["tool_input"] = []
+    elif malformation == "string_input":
+        event["tool_input"] = "bad"
+    elif malformation == "number_model":
+        event["tool_input"] = {"model": 3}
+    if tool == "unknown":
+        del event["tool_name"]
+    raw = json.dumps(event)
+    if malformation == "duplicate":
+        raw = raw[:-1] + ', "duplicate": 1, "duplicate": 2}'
+    elif malformation == "deep":
+        raw = raw[:-1] + ', "nested": ' + "[" * 100 + "0" + "]" * 100 + "}"
+    _, output, _ = run_hook("guard", home=tmp_path, stdin=raw)
+    denied = json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny"
+    if method == "token" and malformation != "number_model":
+        monkeypatch.setattr(mode_hooks, "failsafe_deny", lambda *args: None)
+        _, baseline, _ = run_hook("guard", home=tmp_path, stdin=raw)
+        assert output == baseline
+    if malformation != "number_model" or tool in ("Agent", "Task"):
+        assert denied is (method == "key" and tool in ("Agent", "Task", "unknown"))

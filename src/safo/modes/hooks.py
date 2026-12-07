@@ -301,7 +301,7 @@ class EventScan:
         )
 
 
-def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, bool]:
+def read_event(source: EventStream, until: float | None = None, run: Run | None = None) -> tuple[bytes, bool]:
     """(the event as read, whether it is over the cap). At most MAX_BYTES + 1 bytes are kept; EventTimeout when the
     event stalls for STDIN_TIMEOUT_SECONDS, or sooner at the monotonic time `until` (the guard's shared clock)."""
     deadline = time.monotonic() + STDIN_TIMEOUT_SECONDS if source.fd is not None else 0.0
@@ -317,12 +317,14 @@ def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, 
         if not chunk:
             break
         chunks.append(chunk)
+        if run is not None:
+            run.raw_prefix = (run.raw_prefix + chunk)[:4096]
         total += len(chunk)
     return b"".join(chunks), total > MAX_BYTES
 
 
-def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
-    """Conservatively classify an oversized event using only its bounded prefix."""
+def failsafe_deny(prefix: bytes, env: Mapping[str, str]) -> str | None:
+    """Conservatively classify an unreadable event using only its bounded prefix."""
     prefix = prefix[:4096]
     depth = 0
     index = 0
@@ -350,7 +352,7 @@ def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
                 while pos < len(prefix) and prefix[pos] in b" \t\r\n":
                     pos += 1
                 if pos >= len(prefix) or prefix[pos] != 58:
-                    return True
+                    break
                 pos += 1
                 while pos < len(prefix) and prefix[pos] in b" \t\r\n":
                     pos += 1
@@ -364,16 +366,23 @@ def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
                 tool = value
         index += 1
     if tool is not None and tool not in AGENT_TOOLS:
-        return False
+        return None
     try:
         floor, _ = dispatch_hooks.approval_policy()
         ctx = LocalContext(io.StringIO(), env, dt.datetime.now())
         args = SimpleNamespace(agents="", agents_local="")
         doc = load_agents_for(ctx, cast("argparse.Namespace", args))
         method = dispatch_hooks.effective_method(doc.hooks, dispatch_hooks.enrolled_key_count())
-        return floor in ("key", "invalid") or method == "key"
+        if floor not in ("key", "invalid") and method != "key":
+            return None
     except Exception:
-        return True
+        return "the event cannot be checked against the approval gate"
+    return "the event cannot be checked against the approval gate"
+
+
+def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
+    """Compatibility predicate for the bounded event check."""
+    return failsafe_deny(prefix, env) is not None
 
 
 def scan_event(source: EventStream | None, prefix: bytes) -> str:
@@ -438,6 +447,7 @@ class Run:
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
+    raw_prefix: bytes = b""
     capture_text: str = ""  # Bash command only; never copied from the environment
     capture_tool: str = ""
     capture_verdict: str = "allow"
@@ -1338,7 +1348,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     source = EventStream(ctx)
     raw = b""
     try:
-        raw, oversize = read_event(source, deadline)
+        raw, oversize = read_event(source, deadline, run)
         if oversize:
             raise OversizeEvent(raw[:4096])
         payload = loads(raw)
@@ -1658,33 +1668,28 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
         code, deny, check_ms = err.code, err.reason, err.check_ms
     except TimeoutError:
         code = "timeout"
-    except OversizeEvent as err:
+    except OversizeEvent:
+        code = "input-oversize"
+    except (ValueError, UnicodeError):
+        code = "input-parse"
+    except (Exception, KeyboardInterrupt, SystemExit):
+        code = "unexpected"
+    if code and not deny and not run.attempted:
         env = dict(ctx.env)
         if getattr(args, "agents", ""):
             env["SAFO_AGENTS"] = args.agents
         if getattr(args, "agents_local", ""):
             env["SAFO_AGENTS_LOCAL"] = args.agents_local
-        if oversize_gate(err.prefix, env):
+        reason = failsafe_deny(run.raw_prefix, env)
+        if reason:
             try:
-                verdict = Verdict(
-                    ("approval-unavailable",),
-                    ("the event is too large to check against the approval gate",),
-                    "",
-                    False,
-                    False,
-                )
+                verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)
                 record = log_record(
                     ctx.now.strftime("%Y-%m-%dT%H:%M:%S"), "deny", read_mode(ctx.env), verdict, False, "degraded"
                 )
                 emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
             except Exception:
                 run.failed = True
-        else:
-            code = "input-oversize"
-    except (ValueError, UnicodeError):
-        code = "input-parse"
-    except Exception:
-        code = "unexpected"
     if code and not run.attempted:  # once any byte of a decision was attempted, nothing else is ever written
         if run.deny:
             run.failed = True  # a denial was computed but cannot be delivered: block on the exit code, say nothing else

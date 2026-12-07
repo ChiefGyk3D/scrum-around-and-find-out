@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Fix (#913): deny unreadable dispatch events when key approval may be required.
+
 - Fix (#913): deny oversized dispatch events when key approval may be required.
 
 - Fix (#913): bound approval store lock waits so contention cannot stall the guard indefinitely.
