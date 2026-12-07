@@ -515,6 +515,9 @@ class Verdict:
     policy_invalid: bool = False
     replay_refused: bool = False
     key_approval_blocking: bool = False
+    gate_warn_deny: bool = False
+    gate_block_deny: bool = False
+    gate_evaluated: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -648,6 +651,19 @@ def potentially_gated(
     return not (model in ("sonnet", "haiku") or model.startswith(("claude-sonnet", "claude-haiku")))
 
 
+def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
+    """Decide the approval gate independently of other dispatch rules."""
+    if not potential:
+        return False, ""
+    if policy_state == "invalid":
+        return True, "approval-unavailable"
+    if approval == method:
+        return False, ""
+    if method == "key" or mode == "block":
+        return True, "approval-required"
+    return False, ""
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -676,6 +692,8 @@ def check_dispatch(
     count = enrolled_key_count()
     method = effective_method(hooks, count)
     floor, policy_models = approval_policy()
+    policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
+    potential = potentially_gated(tool_input, doc, (floor, policy_models))
     downgrade_blocked = floor == "key" and method == "token"
     if downgrade_blocked:
         method = "key"
@@ -687,7 +705,7 @@ def check_dispatch(
     rules: list[str] = []
     reasons: list[str] = []
     # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = method == "token" and hooks.approval_token.lower() in lowered
+    token = method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
         reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
@@ -766,8 +784,7 @@ def check_dispatch(
         rules.append(rule)
         reasons.append(f"{rule}: {why}")
     gated = any(a.approval_required for a in agents) or raw.lower() in policy_models
-    potential = potentially_gated(tool_input, doc, (floor, policy_models))
-    if gated and floor == "invalid":
+    if potential and policy_state == "invalid":
         rules.insert(0, APPROVAL)
         reasons.append("approval policy is unavailable or invalid; approval is required")
     elif gated:
@@ -815,9 +832,17 @@ def check_dispatch(
                 except Exception:
                     message += " Approval state is unavailable."
             reasons.append(message)
-    if method == "key" and potential and approval_method != "key" and APPROVAL not in rules:
+    if method == "token" and token:
+        approval_method = "token"
+    warn_deny, warn_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "warn")
+    block_deny, block_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "block")
+    if block_reason == "approval-required" and APPROVAL not in rules:
         rules.insert(0, APPROVAL)
-        reasons.append("a model that may be gated needs an explicit model and a key approval")
+        reasons.append(
+            "a model that may be gated needs an explicit model and a key approval"
+            if method == "key"
+            else "a model that may be gated needs approval"
+        )
     return Verdict(
         tuple(rules),
         tuple(reasons),
@@ -833,9 +858,12 @@ def check_dispatch(
         approval_signer,
         downgrade_blocked,
         weaker_than_enrolled,
-        gated and floor == "invalid",
+        warn_reason == "approval-unavailable",
         replay_refused,
-        method == "key" and potential,
+        method == "key" and warn_reason == "approval-required",
+        warn_deny,
+        block_deny,
+        True,
     )
 
 
@@ -889,17 +917,19 @@ def research_findings(hooks: Hooks, prompt: str, subagent_type: object) -> list[
 
 def decide(verdict: Verdict, mode: str) -> str:
     """allow when nothing is wrong; otherwise deny in block mode and warn (allow, but say so) in warn mode."""
-    if not verdict.rules:
+    if verdict.gate_evaluated:
+        if verdict.gate_warn_deny if mode == "warn" else verdict.gate_block_deny:
+            return "deny"
+        rules = tuple(rule for rule in verdict.rules if rule not in (APPROVAL, UNKNOWN_MODEL, NO_MODEL))
+        if not rules:
+            return "warn" if mode == "warn" and verdict.gate_block_deny else "allow"
+    else:
+        rules = verdict.rules
+    if not rules:
         return "allow"
-    if (
-        verdict.policy_invalid
-        or (
-            verdict.key_approval_blocking and any(rule in verdict.rules for rule in (APPROVAL, UNKNOWN_MODEL, NO_MODEL))
-        )
-        or any(rule in ALWAYS_BLOCK for rule in verdict.rules)
-    ):
+    if any(rule in ALWAYS_BLOCK for rule in rules):
         return "deny"
-    if all(rule in WARN_ONLY for rule in verdict.rules):
+    if all(rule in WARN_ONLY for rule in rules):
         return "warn"
     return "deny" if mode == "block" else "warn"
 

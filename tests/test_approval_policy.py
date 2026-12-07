@@ -59,3 +59,50 @@ def test_log_omits_false_approval_flags() -> None:
     assert "downgrade_blocked" not in row
     assert "weaker_than_enrolled" not in row
     assert guardlog.valid_record(row)
+
+
+@pytest.mark.parametrize("potential", [False, True])
+@pytest.mark.parametrize("method", ["key", "token"])
+@pytest.mark.parametrize("policy", ["absent", "valid", "invalid"])
+@pytest.mark.parametrize("approval", ["none", "key", "token"])
+@pytest.mark.parametrize("mode", ["warn", "block"])
+def test_gate_outcome_table(potential: bool, method: str, policy: str, approval: str, mode: str) -> None:
+    table = {
+        (False, False, False): (False, ""),
+        (False, False, True): (False, ""),
+        (False, True, False): (False, ""),
+        (False, True, True): (False, ""),
+        (True, True, False): (True, "approval-unavailable"),
+        (True, True, True): (True, "approval-unavailable"),
+        (True, False, True): (False, ""),
+        (True, False, False): (True, "approval-required") if method == "key" or mode == "block" else (False, ""),
+    }
+    assert (
+        hooks.gate_outcome(potential, method, policy, approval, mode)
+        == table[potential, policy == "invalid", approval == method]
+    )
+
+
+@pytest.mark.parametrize("method", ["key", "token"])
+@pytest.mark.parametrize("model", ["opus", "invented", "none", "fork", "inherit", "sonnet"])
+@pytest.mark.parametrize("tool", ["Agent", "Task"])
+@pytest.mark.parametrize("mode", ["warn", "block"])
+@pytest.mark.parametrize("token", [False, True])
+def test_invalid_policy_dispatch_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, model: str, tool: str, mode: str, token: bool
+) -> None:
+    path = tmp_path / "policy"
+    path.write_text('{"version":1,"version":1}')
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", path)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
+    event = {"prompt": "local-llm: n/a - code" + (" OPUS-APPROVED" if token else "")}
+    if model == "fork":
+        event["subagent_type"] = "fork"
+    elif model != "none":
+        event["model"] = model
+    event["tool_name"] = tool
+    verdict = hooks.check_dispatch(doc, event, False)
+    assert hooks.decide(verdict, mode) == ("allow" if model == "sonnet" else "deny")

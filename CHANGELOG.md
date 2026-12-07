@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Fix (#913): consistently deny potentially gated dispatches when the approval policy is invalid.
+
 - Fix (#913): deny unknown models in key mode even when the guard is set to warn.
 
 - Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure.
