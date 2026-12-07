@@ -133,3 +133,19 @@ def test_legacy_invalid_fields_fail_closed(tmp_path: Path) -> None:
         [],
         ["local-first-usage: ok (counts only)"],
     )
+
+
+def test_calls_without_status_are_legacy(tmp_path: Path) -> None:
+    timestamp = "2026-12-06T12:00:00"
+    assert local_usage(records(tmp_path, [{"ts": timestamp, "task": "example"}], [{"ts": timestamp}]), TODAY) == (
+        [],
+        ["local-first-usage: ok (counts only)"],
+    )
+    assert local_usage(records(tmp_path, [{"ts": timestamp, "caller": "lead"}], [write()] * 10), TODAY) == (
+        [f"LOCALFIRST {DAY}: 10 lead text writes and no lead llm-local calls"],
+        [],
+    )
+    assert local_usage(records(tmp_path, [{"ts": timestamp, "status": None}], []), TODAY) == (
+        [],
+        ["local-first-usage: no data"],
+    )

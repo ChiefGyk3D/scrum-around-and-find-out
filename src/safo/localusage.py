@@ -74,11 +74,11 @@ def _local_day(timestamp: Any) -> dt.date:
 
 
 def _call(row: dict[str, Any]) -> tuple[dt.date, bool]:
-    timestamp, caller, status = row["ts"], row.get("caller"), row["status"]
+    timestamp, caller, status = row["ts"], row.get("caller"), row.get("status")
     if (
         not isinstance(timestamp, str)
         or (caller is not None and not isinstance(caller, str))
-        or not isinstance(status, str)
+        or ("status" in row and not isinstance(status, str))
     ):
         raise ValueError("invalid call")
     return _local_day(timestamp), caller == "lead" and status == "ok"

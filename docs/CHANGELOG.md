@@ -1,4 +1,4 @@
-- Recognize older local usage records while preserving counts-only reporting.
+- Recognize older local usage records, including calls without a status, while preserving counts-only reporting.
 - Isolate in-process guard tests from watchdog timing while retaining deadline coverage.
 - Link approval guidance and the changelog from the documentation indexes.
 - Restore blocking exit status for every undelivered computed denial.
