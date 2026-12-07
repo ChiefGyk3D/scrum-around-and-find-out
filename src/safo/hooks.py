@@ -530,7 +530,7 @@ class Verdict:
         return len(self.pace_override) if self.pace_override is not None else None
 
 
-FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9][0-9a-z.-]*")  # claude-opus-5-5: a full id of a named family
+FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*")  # claude-opus-5-5: a full id of a named family
 APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
@@ -655,11 +655,14 @@ def potentially_gated(
     """Conservatively classify dispatches whose effective model may require approval."""
     raw = tool_input.get("model")
     model = raw.strip().lower() if isinstance(raw, str) else ""
-    if not model or model == "opus" or model.startswith("claude-opus"):
+    if model in policy[1]:
         return True
-    if model in policy[1] or (doc is not None and any(a.approval_required for a in known_agents(doc, model))):
-        return True
-    return not isinstance(raw, str) or not is_clearly_ungated(raw)
+    if doc is None:
+        return not is_clearly_ungated(model)
+    agents = known_agents(doc, model) if model else []
+    if agents:
+        return any(agent.approval_required for agent in agents)
+    return model not in ("sonnet", "haiku")
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -697,9 +700,7 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    unknown = (
-        bool(raw) and (not agents or (not is_clearly_ungated(raw) and not any(a.approval_required for a in agents)))
-    ) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()

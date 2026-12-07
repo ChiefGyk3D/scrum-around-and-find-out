@@ -568,3 +568,22 @@ def test_parse_failure_bash_prefix(
     monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
     _, output, _ = run_hook("guard", home=tmp_path, stdin=raw.decode())
     assert (json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny") is denied
+
+
+def test_config_controls_opus_and_policy_can_add_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = agents_with()
+    doc = replace(
+        doc,
+        agents=tuple(
+            replace(agent, approval_required=False) if agent.model == "opus" else agent for agent in doc.agents
+        ),
+        hooks=replace(doc.hooks, approval_method="key"),
+    )
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
+    event = {"model": "opus", "prompt": "local-llm: n/a - code"}
+    assert not hooks.potentially_gated(event, doc, ("none", frozenset()))
+    assert hooks.decide(hooks.check_dispatch(doc, event, False), "block") == "allow"
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"opus"})))
+    assert hooks.potentially_gated(event, doc, ("key", frozenset({"opus"})))
+    assert hooks.decide(hooks.check_dispatch(doc, event, False), "block") == "deny"
