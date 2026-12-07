@@ -676,3 +676,69 @@ def test_undelivered_computed_bash_denial_blocks() -> None:
 
     run = guard.Run(failed=True, deny=True, raw_prefix=b'{"tool_name":"Bash"}')
     assert guard.exit_code(run) == guard.EXIT_BLOCK
+
+
+def test_watchdog_loses_emission_race(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import io
+    import threading
+    import time
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    out, err = io.StringIO(), io.StringIO()
+    ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC), err=err)
+    run = guard.Run(decide_by=time.monotonic() + 0.2, raw_prefix=b"{}")
+    finished = threading.Event()
+    exits: list[int] = []
+
+    def claim(prefix: bytes) -> bool:
+        run.attempted = True
+        return True
+
+    monkeypatch.setattr(guard, "watchdog_potential", claim)
+    monkeypatch.setattr(guard, "hard_exit", exits.append)
+    original_emit = guard.emit
+
+    def emit(*args: object, **kwargs: object) -> object:
+        try:
+            return original_emit(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(guard, "emit", emit)
+    guard.start_watchdog(ctx, run, time.monotonic())
+    assert finished.wait(0.8)
+    # Join the watchdog so its post-emit exit path has completed.
+    for thread in threading.enumerate():
+        if thread.name == "safo-guard-watchdog":
+            thread.join(0.8)
+    assert exits == []
+    assert out.getvalue() == err.getvalue() == ""
+
+
+def test_watchdog_delivered_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import io
+    import threading
+    import time
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    out = io.StringIO()
+    ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC), err=io.StringIO())
+    run = guard.Run(decide_by=time.monotonic() + 0.2, raw_prefix=b'{"tool_name":"Agent"}')
+    finished = threading.Event()
+    exits: list[int] = []
+
+    def stop(code: int) -> None:
+        exits.append(code)
+        finished.set()
+
+    monkeypatch.setattr(guard, "hard_exit", stop)
+    guard.start_watchdog(ctx, run, time.monotonic())
+    assert finished.wait(0.8)
+    assert exits == [0]
+    assert '"deny"' in out.getvalue()

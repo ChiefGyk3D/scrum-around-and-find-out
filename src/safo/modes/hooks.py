@@ -34,6 +34,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
 from types import SimpleNamespace
@@ -486,7 +487,16 @@ def write_all(stream: Any, text: str) -> bool:
     return True
 
 
-def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
+class EmitResult(Enum):
+    DELIVERED = auto()
+    LOST_RACE = auto()
+    FAILED = auto()
+
+    def __bool__(self) -> bool:
+        return self is EmitResult.DELIVERED
+
+
+def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
     """Write the whole line and flush it, in a worker thread that the main thread waits for until `decide_by` (and never
     past run.limit). A reader that never drains a full pipe cannot hold the decision past the host's timeout: at the
     deadline the line counts as undelivered, and the entry ends the process with the exit code of an undelivered
@@ -498,11 +508,11 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     text = output.line(json.dumps(data)) + "\n"
     with run.decision_lock:
         if run.attempted:
-            return False
+            return EmitResult.LOST_RACE
         run.attempted = True
         run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
         run.decided.set()
-    return write_decision(ctx, run, text)
+    return EmitResult.DELIVERED if write_decision(ctx, run, text) else EmitResult.FAILED
 
 
 def write_decision(ctx: LocalContext, run: Run, text: str) -> bool:
@@ -1693,10 +1703,12 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
             return
         verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
         data = json.loads(guard_output("deny", verdict))
-        delivered = emit(ctx, run, data)
-        if not delivered:
+        result = emit(ctx, run, data)
+        if result is EmitResult.LOST_RACE:
+            return
+        if result is EmitResult.FAILED:
             delivery_warning(ctx)
-        hard_exit(0 if delivered else EXIT_BLOCK)
+        hard_exit(0 if result is EmitResult.DELIVERED else EXIT_BLOCK)
 
     threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
 

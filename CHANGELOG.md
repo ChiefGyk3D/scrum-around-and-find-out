@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- Fix (#913): avoid blocking when the watchdog loses the decision emission race.
+
 - Fix (#913): block potentially gated dispatches when a guard decision cannot be delivered; document the process signal limit.
 
 - Fix (#913): deny all Agent and Task dispatches when policy or filesystem reads stall past the watchdog deadline.
