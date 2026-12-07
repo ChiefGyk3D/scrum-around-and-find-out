@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from safo.context import Context
@@ -14,6 +13,7 @@ from safo.errors import EXIT_DRIFT, EXIT_OK, EXIT_UNKNOWN, ConfigError, Malforme
 from safo.gate import gate_findings
 from safo.items import ItemState, collect_work, list_board_items
 from safo.live import LiveBoard, LiveField, load_live
+from safo.localusage import local_usage as local_usage
 from safo.mergeability import read_mergeability
 from safo.modes import Mode, register
 from safo.plan import build_plan
@@ -130,11 +130,6 @@ def check_tracking(ctx: Context, board: Board, live: LiveBoard, items: list[Item
     out.drift += drift
     out.unknown += unknown
     out.notes += notes
-
-
-def local_usage(env: Mapping[str, str]) -> tuple[list[str], list[str]]:
-    """The available telemetry cannot attribute lead writes or calls."""
-    return [], ["local-first-usage: no data"]
 
 
 def run(ctx: Context, args: argparse.Namespace) -> int:

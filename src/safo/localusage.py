@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Count attributable local calls and lead text decisions without exposing records."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import stat
+from collections import Counter
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from safo import bounded
+
+_LIMIT = 64 * 1024 * 1024
+_WRITES = frozenset(
+    f"gh {subject} {action}"
+    for subject, actions in {
+        "issue": ("create", "comment", "edit"),
+        "pr": ("create", "comment", "edit", "review"),
+    }.items()
+    for action in actions
+)
+
+
+def _read(path: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool]]) -> Counter[dt.date]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or info.st_size > _LIMIT
+        ):
+            raise ValueError("unsafe log")
+        counts: Counter[dt.date] = Counter()
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            consumed = 0
+            while consumed < _LIMIT:
+                line = handle.readline(_LIMIT - consumed)
+                if not line:
+                    break
+                consumed += len(line)
+                if not line.endswith(b"\n"):
+                    raise ValueError("incomplete line")
+                row = bounded.loads(line, _LIMIT)
+                if not isinstance(row, dict):
+                    raise ValueError("invalid row")
+                day, include = parse(row)
+                if include:
+                    counts[day] += 1
+            # A file that grew or changed during the read cannot be trusted.
+            after = os.fstat(fd)
+            if consumed != after.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ):
+                raise ValueError("changed log")
+        return counts
+    finally:
+        os.close(fd)
+
+
+def _call(row: dict[str, Any]) -> tuple[dt.date, bool]:
+    timestamp, caller, status = row["ts"], row["caller"], row["status"]
+    if (
+        not isinstance(timestamp, str)
+        or (caller is not None and not isinstance(caller, str))
+        or not isinstance(status, str)
+    ):
+        raise ValueError("invalid call")
+    local = dt.datetime.fromisoformat(timestamp)
+    if local.tzinfo is not None:
+        raise ValueError("expected local time")
+    return local.astimezone(dt.UTC).date(), caller == "lead" and status == "ok"
+
+
+def _decision(row: dict[str, Any]) -> tuple[dt.date, bool]:
+    epoch, decision, kind, sidechain = row["epoch"], row["decision"], row["kind"], row["sidechain"]
+    if (
+        isinstance(epoch, bool)
+        or not isinstance(epoch, int | float)
+        or not isinstance(decision, str)
+        or not isinstance(kind, str)
+        or not isinstance(sidechain, bool)
+    ):
+        raise ValueError("invalid decision")
+    day = dt.datetime.fromtimestamp(epoch, dt.UTC).date()
+    return day, decision in ("allow", "warn") and kind in _WRITES and not sidechain
+
+
+def local_usage(env: Mapping[str, str], today: dt.date | None = None) -> tuple[list[str], list[str]]:
+    """Report daily counts, or no data if either input cannot be trusted."""
+    try:
+        home = Path(env["HOME"])
+        calls = _read(Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))), _call)
+        writes = _read(
+            Path(env.get("SAFO_TEXT_GUARD_LOG", str(home / ".local/state/lead-text-guard/log.jsonl"))), _decision
+        )
+        current = today if today is not None else dt.datetime.now(dt.UTC).date()
+        drift = [
+            f"LOCALFIRST {day.isoformat()}: {count} lead text writes and no lead llm-local calls"
+            for day, count in sorted(writes.items())
+            if current - dt.timedelta(days=13) <= day <= current and count >= 10 and not calls[day]
+        ]
+        return drift, [] if drift else ["local-first-usage: ok (counts only)"]
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return [], ["local-first-usage: no data"]
