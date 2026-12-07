@@ -295,7 +295,9 @@ class Store:
         finally:
             os.close(file)
 
-    def find_valid(self, model: str, brief_digest: str, now: dt.datetime) -> Approval | None:
+    def find_valid(
+        self, model: str, brief_digest: str, now: dt.datetime, *, deadline: float | None = None
+    ) -> Approval | None:
         self.last_replay_skipped = False
         found: list[Approval] = []
         with self._directory() as fd, self._child(fd) as consumed:
@@ -304,6 +306,8 @@ class Store:
             except ValueError:
                 raise StoreUnavailable("approval store unavailable") from None
             for name in os.listdir(fd):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise StoreUnavailable("approval store unavailable")
                 if _NONCE.fullmatch(name) is None:
                     continue
                 try:
@@ -331,11 +335,16 @@ class Store:
                         signature,
                         namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
                         now=now,
+                        **({"deadline": deadline} if deadline is not None else {}),
                     )
                     if verified.hardware and verified.user_present is True and verified.user_verified is True:
                         found.append(Approval(name, record, verified.label))
                 except (OSError, ValueError, UnicodeError, gemini.RefusedError):
+                    if deadline is not None and time.monotonic() >= deadline - 0.2:
+                        raise StoreUnavailable("approval store unavailable") from None
                     continue
+        if deadline is not None and time.monotonic() >= deadline:
+            raise StoreUnavailable("approval store unavailable")
         return max(found, key=lambda item: (item.record.created, item.id), default=None)
 
     def consume(self, ident: str) -> bool:

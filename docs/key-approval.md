@@ -145,3 +145,5 @@ If the agents configuration cannot be read, its explicit key method cannot be ho
 For a potentially gated dispatch, an invalid policy always denies. With an absent or valid policy, key mode allows only a matching key approval and otherwise denies in both modes; token mode allows a matching token and otherwise warns in warn mode or denies in block mode. Dispatches that are not potentially gated are unaffected by this approval gate.
 
 With a valid or absent policy, token mode preserves the original dispatch rules and reasons. An invalid policy adds `approval-unavailable`; key mode adds `approval-required` when no key approval is consumed. Both rules block in warn and block modes.
+
+For potentially gated dispatches, signature verification shares a deadline within the guard budget. A stalled verifier is stopped and the dispatch is denied when the approval check cannot finish in time.

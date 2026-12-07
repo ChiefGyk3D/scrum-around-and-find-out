@@ -723,3 +723,61 @@ def test_model_roster_requires_pin_directive() -> None:
         "# safo: owner require-pin\n" + line, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
     )
     assert keys[0].require_pin
+
+
+def test_verifier_expired_deadline_never_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("expired verifier spawned")
+
+    monkeypatch.setattr(geminisign.subprocess, "Popen", forbidden)
+    with pytest.raises(geminisign.RefusedError):
+        geminisign._ssh_keygen_verify(
+            "/unused",
+            "line",
+            b"payload",
+            "armor",
+            "namespace",
+            "label",
+            dt.datetime.now(dt.UTC),
+            deadline=time.monotonic() - 1,
+        )
+
+
+def test_verifier_timeout_kills_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    killed: list[tuple[int, int]] = []
+
+    class Stalled:
+        pid = 43210
+        returncode = None
+
+        def communicate(self, payload: bytes, timeout: float) -> tuple[bytes, bytes]:
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired("verifier", timeout)
+
+        def wait(self, timeout: float) -> int:
+            return 0
+
+    def spawn(*args: object, **kwargs: Any) -> Stalled:
+        assert kwargs["start_new_session"] is True
+        return Stalled()
+
+    monkeypatch.setattr(geminisign.subprocess, "Popen", spawn)
+    monkeypatch.setattr(geminisign.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    started = time.monotonic()
+    with pytest.raises(RefusedError):
+        geminisign._ssh_keygen_verify(
+            "/unused",
+            "line",
+            b"payload",
+            "armor",
+            "namespace",
+            "label",
+            dt.datetime.now(dt.UTC),
+            deadline=started + 0.25,
+        )
+    assert time.monotonic() - started < 1.5
+    assert killed == [(43210, __import__("signal").SIGKILL)]

@@ -587,3 +587,29 @@ def test_config_controls_opus_and_policy_can_add_it(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"opus"})))
     assert hooks.potentially_gated(event, doc, ("key", frozenset({"opus"})))
     assert hooks.decide(hooks.check_dispatch(doc, event, False), "block") == "deny"
+
+
+def test_stalled_approval_check_denies_within_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import time
+
+    from hooksdata import agents_file, dispatch
+    from hooksdata import hooks as run_hook
+    from safo.modes import hooks as mode_hooks
+
+    called: list[bool] = []
+
+    def stalled(*args: object, **kwargs: object) -> object:
+        called.append(True)
+        time.sleep(4)
+        return None
+
+    monkeypatch.setattr(mode_hooks, "check_dispatch", stalled)
+    monkeypatch.setattr(mode_hooks, "GUARD_TIMEOUT_SECONDS", 4.0)
+    agents = agents_file(tmp_path / "agents.yaml")
+    started = time.monotonic()
+    code, output, _ = run_hook("guard", "--agents", str(agents), home=tmp_path, stdin=dispatch("opus"))
+    assert time.monotonic() - started < 3
+    assert called
+    assert code == 0
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"

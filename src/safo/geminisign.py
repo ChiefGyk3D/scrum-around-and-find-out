@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -27,8 +28,10 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -514,15 +517,26 @@ def _sealed(data: bytes) -> int:
 
 
 def _ssh_keygen_verify(
-    exe: str, line: str, payload: bytes, armor: str, namespace: str, label: str, now: dt.datetime
+    exe: str,
+    line: str,
+    payload: bytes,
+    armor: str,
+    namespace: str,
+    label: str,
+    now: dt.datetime,
+    *,
+    deadline: float | None = None,
 ) -> str | None:
     """The cryptographic check, by OpenSSH itself, against ONE allowed-signers line built here from the key that was
     already looked up. The line and the signature are sealed in memory before ssh-keygen starts and reach it as
     /dev/fd paths; the message is on its standard input. Returns the key fingerprint OpenSSH says it verified (for the
     caller to compare with the key it looked up), or None when the signature does not verify."""
+    remaining = 20.0 if deadline is None else deadline - time.monotonic()
+    if remaining < 0.2:
+        raise RefusedError("ssh-keygen could not verify the signature")
     fds = [_sealed((line + "\n").encode()), _sealed(armor.encode())]
     try:
-        done = subprocess.run(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
+        child = subprocess.Popen(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
             [
                 exe,
                 "-Y",
@@ -537,20 +551,28 @@ def _ssh_keygen_verify(
                 "-s",
                 f"/dev/fd/{fds[1]}",
             ],
-            input=payload,
-            capture_output=True,
-            check=False,
-            timeout=20,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env={"PATH": "/usr/bin:/bin"},
             pass_fds=tuple(fds),
+            start_new_session=True,
         )
+        try:
+            stdout, _ = child.communicate(payload, timeout=max(0.05, min(20.0, remaining)))
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=0.2)
+            raise
     except (OSError, subprocess.TimeoutExpired):
         raise RefusedError("ssh-keygen could not verify the signature") from None
     finally:
         for fd in fds:
             os.close(fd)
-    found = _GOOD.fullmatch(done.stdout)
-    if done.returncode != 0 or found is None:
+    found = _GOOD.fullmatch(stdout)
+    if child.returncode != 0 or found is None:
         return None
     if found.group(1).decode() != namespace or found.group(2).decode() != label:
         raise RefusedError("ssh-keygen verified a signature that does not match the one that was checked")
@@ -558,7 +580,13 @@ def _ssh_keygen_verify(
 
 
 def verify(
-    trust: Trust, payload: bytes, armor: str, *, namespace: str = NAMESPACE, now: dt.datetime | None = None
+    trust: Trust,
+    payload: bytes,
+    armor: str,
+    *,
+    namespace: str = NAMESPACE,
+    now: dt.datetime | None = None,
+    deadline: float | None = None,
 ) -> Verified:
     """Who signed `payload`, or why nobody who counts did. Every refusal is a RefusedError."""
     if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE):
@@ -590,7 +618,11 @@ def verify(
         if when is not None:  # OpenSSH enforces the window too, against the time it is told (below)
             options += f',{name}="{when:%Y%m%d%H%M%S}Z"'
     line = f"{key.label} {options} {key.key_type} {key.b64}"
-    named = _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now)
+    named = (
+        _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now, deadline=deadline)
+        if deadline is not None
+        else _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now)
+    )
     if named is None:
         raise RefusedError("the approval's signature does not verify")
     if named != key.fingerprint:

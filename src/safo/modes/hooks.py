@@ -1461,16 +1461,30 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         return bound
 
     try:
-        verdict = check_dispatch(
-            doc,
-            payload["tool_input"],
-            reachable,
-            resolve,
-            repo,
-            approval_check=approval_checker(ctx),
-            terms=private_terms_provider,
-            deadline=deadline,
-        )
+
+        def check() -> Verdict:
+            return check_dispatch(
+                doc,
+                payload["tool_input"],
+                reachable,
+                resolve,
+                repo,
+                approval_check=approval_checker(ctx),
+                terms=private_terms_provider,
+                deadline=min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)),
+            )
+
+        if approval_may_be_required(payload["tool_input"], doc):
+            done, result = run_bounded(
+                check,
+                max(0.0, min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)) - time.monotonic()),
+                run,
+            )
+            if not done or result is None:
+                raise ApprovalUnavailable
+            verdict = result
+        else:
+            verdict = check()
     except Exception:
         if approval_may_be_required(payload["tool_input"], doc):
             raise ApprovalUnavailable from None

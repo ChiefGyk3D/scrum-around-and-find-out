@@ -617,7 +617,7 @@ def effective_method(hooks: Hooks, roster_state: int | None) -> str:
     return hooks.approval_method or ("key" if roster_state is None or roster_state > 0 else "token")
 
 
-def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bool]:
+def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | None = None) -> tuple[str | None, bool]:
     """Verify and consume an available approval, failing closed on errors."""
     try:
         base = os.environ.get("XDG_STATE_HOME", "")
@@ -628,7 +628,11 @@ def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bo
             Path("/etc/safo/model-allowed-signers"),
             Path("/etc/safo/model-revoked-signers"),
         )
-        approval = store.find_valid(model, brief_digest, dt.datetime.now(dt.UTC))
+        approval = store.find_valid(
+            model, brief_digest, dt.datetime.now(dt.UTC), **({"deadline": deadline} if deadline is not None else {})
+        )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise keyapproval.StoreUnavailable("approval store unavailable")
         if approval is not None and not store.consume(approval.id):
             raise keyapproval.StoreUnavailable("recording failed")
         return (approval.signer if approval is not None else None, store.last_replay_skipped)
@@ -809,7 +813,11 @@ def check_dispatch(
         signer = None
         if not rules and method == "key":
             try:
-                result = _consume_key_approval(raw.lower(), brief_digest)
+                result = (
+                    _consume_key_approval(raw.lower(), brief_digest, deadline=deadline)
+                    if deadline is not None
+                    else _consume_key_approval(raw.lower(), brief_digest)
+                )
                 if isinstance(result, tuple):
                     signer, replay_refused = result
                 else:
