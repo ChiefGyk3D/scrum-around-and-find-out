@@ -588,7 +588,7 @@ def approval_policy() -> tuple[str, frozenset[str]]:
             or any(not isinstance(x, str) or not x.strip() for x in data["gated_models"])
         ):
             raise ValueError
-        return "key", frozenset(x.lower() for x in data["gated_models"])
+        return "key", frozenset(x.strip().lower() for x in data["gated_models"])
     except geminisign.MissingTrustFile:
         return "none", frozenset()
     except (OSError, ValueError, UnicodeError, gemini.RefusedError):
@@ -880,7 +880,7 @@ def check_dispatch(
                 except Exception:
                     message += " Approval state is unavailable."
             reasons.append(message)
-    if method == "token" and token:
+    if potential and method == "token" and token:
         approval_method = "token"
     warn_deny, warn_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "warn")
     block_deny, _block_reason = gate_outcome(potential, method, policy_state, approval_method or "none", "block")

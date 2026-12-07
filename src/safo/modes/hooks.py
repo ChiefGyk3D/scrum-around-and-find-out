@@ -327,6 +327,45 @@ def read_event(source: EventStream, until: float | None = None, run: Run | None 
     return b"".join(chunks), total > MAX_BYTES
 
 
+def failsafe_configured_key(env: Mapping[str, str]) -> bool:
+    """Read only a small configuration under a separate short wall-clock budget."""
+
+    def read() -> bool:
+        import yaml
+
+        from safo.agentsfile import merge
+        from safo.localfiles import agents_path, local_path
+        from safo.schema import _safe_load
+
+        ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
+        args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
+
+        def parse(path: Path) -> Any:
+            text = bounded_read(path, 65_536).decode("utf-8")
+            for event in yaml.parse(text):
+                if isinstance(event, yaml.events.AliasEvent) or (
+                    isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
+                ):
+                    raise ValueError("unsupported YAML")
+            return _safe_load(text, "agents file")
+
+        data = parse(agents_path(ctx, args))
+        local = local_path(ctx, args)
+        if os.path.lexists(local):
+            data = merge(data, parse(local))
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("hooks"), dict)
+            and data["hooks"].get("approval_method") == "key"
+        )
+
+    try:
+        done, result = run_bounded(read, 0.5)
+        return done and result is True
+    except Exception:
+        return False
+
+
 def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False) -> str | None:
     """Conservatively classify an unreadable event using only its bounded prefix."""
     prefix = prefix[:4096]
@@ -374,7 +413,7 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool 
     try:
         floor, _ = dispatch_hooks.approval_policy()
         count = dispatch_hooks.enrolled_key_count()
-        if floor not in ("key", "invalid") and count == 0:
+        if floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
             return None
     except Exception:
         return "the event cannot be checked against the approval gate"

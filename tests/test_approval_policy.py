@@ -232,3 +232,11 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+def test_policy_strips_gated_model_whitespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "policy"
+    path.write_text('{"version":1,"method_floor":"key","gated_models":[" sonnet "]}')
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", path)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    assert hooks.APPROVAL in hooks.check_dispatch(agents_with(), {"model": "sonnet"}, False).rules

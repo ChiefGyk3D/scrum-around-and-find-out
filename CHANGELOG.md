@@ -1,5 +1,7 @@
 # Changelog
 
+- Fix (#913): normalize policy model names, record approval methods only for gated dispatches, and enforce configured key mode on malformed events. Document root-owned policy setup.
+
 - Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.
 
 - Model approvals select either token or key and record the key signer label.

@@ -767,3 +767,24 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+def test_ungated_token_does_not_record_approval_method() -> None:
+    verdict = hooks.check_dispatch(agents_with(), {"model": "sonnet", "prompt": "OPUS-APPROVED"}, False)
+    assert "method" not in hooks.log_record("2026-01-01T00:00:00", "allow", "block", verdict, False)
+
+
+def test_malformed_event_with_configured_key_and_no_enrollment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from hooksdata import agents_file
+    from hooksdata import hooks as run_hook
+
+    path = agents_file(tmp_path / "agents.yaml")
+    content = path.read_text()
+    path.write_text(content.replace("hooks:\n", "hooks:\n  approval_method: key\n"))
+    assert "approval_method: key" in path.read_text()
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    _, output, _ = run_hook("guard", "--agents", str(path), home=tmp_path, stdin='{"tool_name":"Agent",')
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"

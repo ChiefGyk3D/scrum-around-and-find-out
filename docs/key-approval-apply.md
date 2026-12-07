@@ -74,10 +74,28 @@ These are owner-operated steps. They modify the trust files and the guard config
    key approval for gated models. Ungated work is unaffected, and the token remains available if enabled.
 
 
+## Optional root-owned policy
+
+The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
+Agents never run these steps. The owner can create or replace the policy after choosing the additional models:
+
+```sh
+sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
+sudo mkdir -p /etc/safo
+sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
+{"version":1,"method_floor":"key","gated_models":["sonnet"]}
+EOF
+sudo chmod 644 /etc/safo/approval-policy.json
+sudo chown root:root /etc/safo/approval-policy.json
+sudo cat /etc/safo/approval-policy.json
+```
+
+The version must be 1, the method floor must be `key`, and gated models must be a list of nonempty model names.
+
+
 ## Residual risks
 
 A same-user attacker who can edit the SAFO configuration or the gated-agent definitions can weaken the gate. The
-guarantee depends on guard files being protected by the hooks and by file ownership. A root-owned policy source is
-future work and remains an open item. Deleting a consumed marker can permit replay only for the same brief within the
+guarantee depends on guard files being protected by the hooks and by file ownership. The optional root-owned policy source protects its configured floor and additional models. Deleting a consumed marker can permit replay only for the same brief within the
 approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
 denial message before approving. Software keys are refused.
