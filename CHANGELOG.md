@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
+
 - Fix (#911): move the bounded Bash outage reminder after the decision checks; denied calls carry no reminder.
 
 - Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.

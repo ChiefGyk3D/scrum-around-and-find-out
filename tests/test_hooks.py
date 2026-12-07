@@ -2385,7 +2385,12 @@ def test_a_wrapper_of_any_other_shape_is_not_taken_for_the_guard(command: str) -
 
 
 @pytest.mark.parametrize("tool", ["Agent", "Task", "Bash"])
-def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, agents: Path, tool: str) -> None:
+def test_not_seen_reminder_repeats_and_stops_on_recovery(
+    _private_home: Path, agents: Path, tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 30.0)
     event = json.loads(dispatch(prompt="local-llm: n/a - code work"))
     event["tool_name"] = tool
     if tool == "Bash":
@@ -2402,6 +2407,30 @@ def test_not_seen_reminder_repeats_and_stops_on_recovery(_private_home: Path, ag
     set_probe(_private_home, reachable=True)
     output = guard(_private_home, agents, payload)[1]
     assert "NOT SEEN" not in output
+
+
+def test_bash_zero_reminder_budget_allows_silently(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    calls: list[str] = []
+    original = mode.run_bounded
+
+    def tracked(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn.__name__ == "lookup":
+            calls.append("lookup")
+        return original(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(mode, "run_bounded", tracked)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "true"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    code, output, _ = guard(_private_home, agents, json.dumps(event))
+    assert code == 0 and output == ""
+    assert calls == []
 
 
 def test_denied_bash_vendor_call_has_no_outage_reminder(

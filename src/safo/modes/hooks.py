@@ -115,7 +115,7 @@ CONFIG_TIMEOUT_NOTICE = "budget exceeded: configuration load timed out, rules di
 NOTICES_SKIPPED = "notices skipped: state folder slow"  # fixed text: learning it needs no filesystem call
 MODE_SLOW_NOTICE = "state folder slow: mode file skipped"  # the mode read did not finish: fail closed (block)
 STATE_SLOW_NOTICE = "state folder slow: probe state skipped"  # a pre-decision state operation did not finish
-OUTAGE_REMINDER_BUDGET_SECONDS = 0.3  # optional Bash lookup must leave the decision checks time to run
+OUTAGE_REMINDER_BUDGET_SECONDS = 1.5  # cap the optional lookup after the Bash decision checks
 NOTICE_IO_CAP_SECONDS = 1.0  # first-notice flag and marker inspection together get at most this long before the emit
 MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; at the cap nothing more is moved aside
 SIDE_PREFIX = ".log-failed.junk."
@@ -1275,17 +1275,19 @@ def quiet_outage_reminder(
     """Return a reminder only when the optional reads confirm a fresh outage."""
 
     def lookup() -> str:
+        folder = state_dir(ctx.env)
+        if folder is None:
+            return ""
         doc = load_agents_for(ctx, args)
         if doc is None:
             return ""
-        folder = state_dir(ctx.env)
-        path = state_path(folder, session_id(payload), doc) if folder else None
+        path = state_path(folder, session_id(payload), doc)
         state = read_state(path)
         return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
 
     remaining = deadline - time.monotonic()
-    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, remaining) / 4)
-    if remaining < 0.05:
+    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, remaining) / 3)
+    if budget <= 0 or remaining - budget < 0.1:
         return ""
     try:
         done, note = run_bounded(lookup, budget, run)
