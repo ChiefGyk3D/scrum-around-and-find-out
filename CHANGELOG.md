@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Fix (#919): report incomplete ready read classes and return failure for alarm check errors.
+
 - Fix (#919): reject incomplete ready results instead of printing a clean-looking response.
 
 - Fix (#914): restrict local usage audit group write access to private primary groups.

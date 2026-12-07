@@ -281,7 +281,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     blocked = ctx.env.get("SAFO_OWNER_BLOCKED_FILE")
     result = collect(adapter, statuses, Path(blocked) if blocked else None)
     if result.truncated or result.unreadable:
-        raise ConfigError("incomplete ready data")
+        raise ConfigError("incomplete ready data: " + ("truncated" if result.truncated else "unreadable"))
     if args.json:
         document = json.dumps(
             {

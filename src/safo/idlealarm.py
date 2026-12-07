@@ -553,7 +553,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     decision = check(ctx.env, time.time(), dry=dry, ctx=ctx)
     if dry:
         ctx.say(decision)
-    return 0
+    return 1 if decision == "error" else 0
 
 
 register_local(LocalMode("idlealarm", "check the out-of-session idle alarm", add_arguments, run))

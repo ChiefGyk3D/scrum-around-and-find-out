@@ -163,3 +163,18 @@ def test_board_adapter_refuses_graphql_before_transport(monkeypatch: pytest.Monk
     result = ready.ProjectBoardAdapter(board, transport).read()
     assert result["unreadable"] > 0 and result["truncated"] is True
     assert calls == []
+
+
+@pytest.mark.parametrize("status, reason", [({"truncated": True}, "truncated"), ({"unreadable": 1}, "unreadable")])
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_incomplete_reason_is_visible(tmp_path: Path, status: dict[str, object], reason: str, json_mode: bool) -> None:
+    import datetime as dt
+    import io
+
+    from safo.context import LocalContext
+
+    source = tmp_path / "source"
+    source.write_text(json.dumps({"workers": 0, "items": [], **status}))
+    ctx = LocalContext(out=io.StringIO(), env={"SAFO_READY_FILE": str(source)}, now=dt.datetime(2026, 1, 1))
+    with pytest.raises(ConfigError, match=reason):
+        ready.run(ctx, type("A", (), {"json": json_mode})())
