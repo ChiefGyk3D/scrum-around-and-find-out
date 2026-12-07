@@ -234,10 +234,11 @@ def read_until(fd: int, stop: float, first_line: bool = False) -> bytes:
 def test_a_loader_that_wedges_for_any_reason_still_prints_a_decision_inside_the_budget_in_a_real_process(
     _private_home: Path, agents: Path, tmp_path: Path, payload: str
 ) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     fifo = tmp_path / "agents.fifo"
     os.mkfifo(fifo)
     body = tmp_path / "payload.json"
-    body.write_text(dispatch(model=None) if payload == "agent" else bash("sleep 60"))
+    body.write_text(dispatch(model="sonnet") if payload == "agent" else bash("sleep 60"))
     set_mode(_private_home, "block")
     pid, fd = spawn("synthetic-wedge", _private_home, agents, fifo, body)
     try:
@@ -262,10 +263,11 @@ def test_a_fifo_as_the_agents_file_is_refused_at_once_by_the_production_loader_n
 ) -> None:
     """The REAL loader (no patch): it opens with O_NONBLOCK and refuses a non-regular file, so a planted FIFO is an
     immediate degraded allow, not a hang and not even a timeout."""
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     fifo = tmp_path / "agents.fifo"
     os.mkfifo(fifo)
     body = tmp_path / "payload.json"
-    body.write_text(dispatch(model=None))
+    body.write_text(dispatch(model="sonnet"))
     set_mode(_private_home, "block")
     pid, fd = spawn("real-loader", _private_home, fifo, fifo, body)
     try:
@@ -2610,7 +2612,10 @@ def test_dropping_every_explicit_argument_when_one_word_is_malformed_is_caught(
 def test_a_real_process_with_a_corrupted_front_and_a_full_stderr_pipe_denies_promptly(
     _private_home: Path, strict_only: Path, argv: list[str]
 ) -> None:
-    result, untouched = run_entry(_private_home, fill(argv, strict_only), payload=dispatch(model=None))
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
+    result, untouched = run_entry(
+        _private_home, fill(argv, strict_only), payload=dispatch(model="sonnet" if argv[-1] == "--agents=" else None)
+    )
     assert not result.killed and untouched, "argparse would have written usage to the blocked stderr"
     [row] = lines(result.raw.decode())
     if argv[-1] == "--agents=":

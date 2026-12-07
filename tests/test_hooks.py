@@ -1144,11 +1144,12 @@ def test_wrong_types_in_the_input_are_treated_as_a_missing_model_and_brief(_priv
 def test_a_broken_agents_file_fails_open_in_block_mode_and_is_logged_as_an_error(
     _private_home: Path, tmp_path: Path, broken: str
 ) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     set_mode(_private_home, "block")
     path = tmp_path / "agents.yaml"
     if broken == "garbage":
         path.write_text("a: [unclosed\n")
-    code, out, err = guard(_private_home, path, dispatch(model=None))
+    code, out, err = guard(_private_home, path, dispatch(model="sonnet"))
     assert code == 0 and "SAFO routing guard degraded" in out and err == ""
     assert read_log(_private_home)[0]["decision"] == "error"
 
@@ -2063,10 +2064,11 @@ def test_the_guard_does_not_open_any_file_in_the_working_directory(
 
 
 def test_the_guard_refuses_an_agents_file_inside_the_workspace_under_actions(_private_home: Path, agents: Path) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     code, out, _ = guard(
         _private_home,
         agents,
-        dispatch(model=None),
+        dispatch(model="sonnet"),
         env={"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(agents.parent)},
     )
     assert code == 0 and "degraded" in out and read_log(_private_home)[-1]["diagnostic"] == "config"
