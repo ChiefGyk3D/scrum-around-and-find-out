@@ -64,31 +64,41 @@ def _read(path: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool]]) -
         os.close(fd)
 
 
+def _local_day(timestamp: Any) -> dt.date:
+    if not isinstance(timestamp, str):
+        raise ValueError("invalid timestamp")
+    local = dt.datetime.fromisoformat(timestamp)
+    if local.tzinfo is not None:
+        raise ValueError("expected local time")
+    return local.astimezone(dt.UTC).date()
+
+
 def _call(row: dict[str, Any]) -> tuple[dt.date, bool]:
-    timestamp, caller, status = row["ts"], row["caller"], row["status"]
+    timestamp, caller, status = row["ts"], row.get("caller"), row["status"]
     if (
         not isinstance(timestamp, str)
         or (caller is not None and not isinstance(caller, str))
         or not isinstance(status, str)
     ):
         raise ValueError("invalid call")
-    local = dt.datetime.fromisoformat(timestamp)
-    if local.tzinfo is not None:
-        raise ValueError("expected local time")
-    return local.astimezone(dt.UTC).date(), caller == "lead" and status == "ok"
+    return _local_day(timestamp), caller == "lead" and status == "ok"
 
 
 def _decision(row: dict[str, Any]) -> tuple[dt.date, bool]:
-    epoch, decision, kind, sidechain = row["epoch"], row["decision"], row["kind"], row["sidechain"]
+    decision, kind, sidechain = row.get("decision"), row.get("kind"), row.get("sidechain", False)
     if (
-        isinstance(epoch, bool)
-        or not isinstance(epoch, int | float)
-        or not isinstance(decision, str)
-        or not isinstance(kind, str)
+        ("decision" in row and not isinstance(decision, str))
+        or ("kind" in row and not isinstance(kind, str))
         or not isinstance(sidechain, bool)
     ):
         raise ValueError("invalid decision")
-    day = dt.datetime.fromtimestamp(epoch, dt.UTC).date()
+    if "epoch" in row:
+        epoch = row["epoch"]
+        if isinstance(epoch, bool) or not isinstance(epoch, int | float):
+            raise ValueError("invalid epoch")
+        day = dt.datetime.fromtimestamp(epoch, dt.UTC).date()
+    else:
+        day = _local_day(row["ts"])
     return day, decision in ("allow", "warn") and kind in _WRITES and not sidechain
 
 

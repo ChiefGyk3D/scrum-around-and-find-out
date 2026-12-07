@@ -81,3 +81,55 @@ def test_output_does_not_include_input(tmp_path: Path) -> None:
     env = records(tmp_path, [], [write(prompt="secret prompt")] * 10)
     output = str(local_usage(env, TODAY))
     assert "secret prompt" not in output and str(tmp_path) not in output
+
+
+def test_legacy_rows_and_local_guard_days(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        time.tzset()
+        legacy_call: dict[str, object] = {"ts": "2026-12-06T22:30:00", "status": "ok"}
+        legacy_write: dict[str, object] = {"ts": "2026-12-06T22:30:00", "decision": "allow", "kind": "gh issue create"}
+        ok: tuple[list[str], list[str]] = ([], ["local-first-usage: ok (counts only)"])
+        assert local_usage(records(tmp_path, [legacy_call], [legacy_write]), TODAY) == ok
+        finding: tuple[list[str], list[str]] = (
+            ["LOCALFIRST 2026-12-07: 10 lead text writes and no lead llm-local calls"],
+            [],
+        )
+        assert local_usage(records(tmp_path, [legacy_call], [legacy_write] * 10), TODAY) == finding
+        assert local_usage(records(tmp_path, [call(timestamp="2026-12-06T22:30:00")], [legacy_write] * 10), TODAY) == ok
+        assert local_usage(records(tmp_path, [], [{**legacy_write, "epoch": 1796558400.0}] * 10), TODAY)[0] == [
+            f"LOCALFIRST {DAY}: 10 lead text writes and no lead llm-local calls"
+        ]
+    finally:
+        if previous is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", previous)
+        time.tzset()
+
+
+def test_legacy_invalid_fields_fail_closed(tmp_path: Path) -> None:
+    no_data: tuple[list[str], list[str]] = ([], ["local-first-usage: no data"])
+    calls: list[dict[str, object]] = [
+        {"status": "ok"},
+        {"ts": 1, "status": "ok"},
+        {"ts": "2026-12-06T12:00:00", "status": "ok", "caller": 1},
+    ]
+    for row in calls:
+        assert local_usage(records(tmp_path, [row], []), TODAY) == no_data
+    writes: list[dict[str, object]] = [
+        {},
+        {"ts": 1},
+        {"ts": "2026-12-06T12:00:00+00:00"},
+        {"epoch": True},
+        {"epoch": 1, "decision": None},
+        {"epoch": 1, "kind": 1},
+        {"epoch": 1, "sidechain": None},
+    ]
+    for row in writes:
+        assert local_usage(records(tmp_path, [], [row]), TODAY) == no_data
+    assert local_usage(records(tmp_path, [call(None)], [{"epoch": 1}]), TODAY) == (
+        [],
+        ["local-first-usage: ok (counts only)"],
+    )

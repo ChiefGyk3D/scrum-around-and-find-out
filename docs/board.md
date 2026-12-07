@@ -63,3 +63,5 @@ merged) are UI-only. List them under `ui_only` in `board.yaml`: `bootstrap` prin
 or description that differs is a **note**, because `safo` cannot change an existing option and would only be nagging.
 
 The `local-first-usage` audit compares daily lead text writes with successful lead local calls over the last 14 UTC days. It flags days with at least 10 writes and no calls, and prints counts only. Set `SAFO_LOCAL_CALLS_LOG` and `SAFO_TEXT_GUARD_LOG` to override the default logs. Missing, unsafe or invalid logs report no data.
+
+Older calls without a caller are not attributed to the lead. Older guard records can use local timestamps when an epoch is absent; missing decision or kind fields do not count as writes.
