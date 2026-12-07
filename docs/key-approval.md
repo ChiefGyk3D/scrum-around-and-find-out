@@ -124,6 +124,8 @@ legitimate refusals; it must not lengthen the signed lifetime.
 
 ## Residual risks
 
+A same-user process can stop or kill the guard with SIGSTOP or SIGKILL. This produces no decision and the host proceeds; the guard cannot close this gap. A host-enforced blocking timeout or a protected component such as the central broker (SAFO #294) is needed.
+
 A same-user attacker who can edit the SAFO configuration or the gated-agent definitions can weaken the gate. The
 guarantee depends on guard files being protected by the hooks and by file ownership. A root-owned policy source is
 future work and remains an open item. Deleting a consumed marker can permit replay only for the same brief within the

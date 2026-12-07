@@ -613,3 +613,59 @@ def test_stalled_approval_check_denies_within_budget(tmp_path: Path, monkeypatch
     assert called
     assert code == 0
     assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_failed_decision_delivery_blocks_only_potential_dispatches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import io
+    import json
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    class Broken(io.StringIO):
+        def write(self, value: str) -> int:
+            raise BrokenPipeError
+
+    for tool, expected in (("Agent", 2), ("Task", 2), ("Bash", 0), ("", 2)):
+        err = io.StringIO()
+        ctx = LocalContext(Broken(), {}, dt.datetime.now(dt.UTC), err=err)
+
+        def decide(ctx: LocalContext, args: argparse.Namespace, begun: float, run: guard.Run, tool: str = tool) -> None:
+            run.raw_prefix = json.dumps({"tool_name": tool}).encode()
+            guard.emit(ctx, run, {"hookSpecificOutput": {"permissionDecision": "deny"}})
+
+        monkeypatch.setattr(guard, "guard", decide)
+        assert guard.run_guard(ctx, argparse.Namespace()) == expected
+        assert err.getvalue() == ("safo guard: decision could not be written, blocked\n" if expected == 2 else "")
+
+
+def test_watchdog_failed_delivery_exits_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import io
+    import threading
+    import time
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    class Broken(io.StringIO):
+        def write(self, value: str) -> int:
+            raise BrokenPipeError
+
+    exits: list[int] = []
+    finished = threading.Event()
+    err = io.StringIO()
+    ctx = LocalContext(Broken(), {}, dt.datetime.now(dt.UTC), err=err)
+    run = guard.Run(decide_by=time.monotonic() + 0.2, raw_prefix=b'{"tool_name":"Agent"}')
+
+    def stop(code: int) -> None:
+        exits.append(code)
+        finished.set()
+
+    monkeypatch.setattr(guard, "hard_exit", stop)
+    guard.start_watchdog(ctx, run, time.monotonic())
+    assert finished.wait(0.8)
+    assert exits == [2]
+    assert err.getvalue() == "safo guard: decision could not be written, blocked\n"

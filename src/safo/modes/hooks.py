@@ -11,6 +11,8 @@
 
 `probe` and `guard` fail open on hook errors. A fixed warning and bounded diagnostic visibly report degradation.
 The guard writes its decision first and persists afterwards (best effort, bounded), so a logging failure cannot lose it.
+Limits: a same-user process that signals the guard (SIGSTOP or SIGKILL) produces no decision; the host then proceeds;
+this is not closed by the guard.
 """
 
 from __future__ import annotations
@@ -466,7 +468,9 @@ def exit_code(run: Run) -> int:
         return EXIT_BLOCK if run.deny else EXIT_OK
     if not run.failed:
         return EXIT_OK
-    return EXIT_BLOCK if run.deny else EXIT_NOT_DELIVERED
+    if run.deny:
+        return EXIT_BLOCK if watchdog_potential(run.raw_prefix) else EXIT_OK
+    return EXIT_NOT_DELIVERED
 
 
 def write_all(stream: Any, text: str) -> bool:
@@ -490,7 +494,7 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     no time to try: nothing is waited for or written (`run.expired`), and the exit code is 2 for a denial and 0
     otherwise (the allow is silent). A failed or short write is the same undelivered decision. After the first attempt
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
-    standard error and never changes flags on a shared file description."""
+    standard error on delivery failure only and never changes flags on a shared file description."""
     text = output.line(json.dumps(data)) + "\n"
     with run.decision_lock:
         if run.attempted:
@@ -1674,7 +1678,7 @@ def watchdog_potential(prefix: bytes) -> bool:
         if not isinstance(payload, dict):
             return True
         tool = payload.get("tool_name")
-        return not isinstance(tool, str) or tool in AGENT_TOOLS
+        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS
     except (ValueError, UnicodeError):
         return True
 
@@ -1689,10 +1693,20 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
             return
         verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
         data = json.loads(guard_output("deny", verdict))
-        if emit(ctx, run, data):
-            hard_exit(0)
+        delivered = emit(ctx, run, data)
+        if not delivered:
+            delivery_warning(ctx)
+        hard_exit(0 if delivered else EXIT_BLOCK)
 
     threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
+
+
+def delivery_warning(ctx: LocalContext) -> None:
+    """Best-effort fixed message; a broken error stream cannot prevent blocking."""
+    with contextlib.suppress(Exception):
+        if ctx.err is not None:
+            ctx.err.write("safo guard: decision could not be written, blocked\n")
+            ctx.err.flush()
 
 
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
@@ -1751,7 +1765,10 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
                 run.failed = True
     capture_after_verdict(ctx, args, run)
     run.decided.set()
-    return exit_code(run)
+    result = exit_code(run)
+    if result == EXIT_BLOCK and (run.failed or run.expired):
+        delivery_warning(ctx)
+    return result
 
 
 process_started: float | None = None
