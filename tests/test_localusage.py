@@ -15,10 +15,29 @@ TODAY = dt.date(2026, 12, 7)
 DAY = "2026-12-06"
 
 
+@pytest.fixture(autouse=True)
+def mapped_system_owners(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model root ownership where the sandbox maps system owners to nobody."""
+    system = {(os.stat(path).st_dev, os.stat(path).st_ino) for path in ("/", "/home")}
+    original = os.fstat
+
+    def fstat(fd: int) -> os.stat_result:
+        result = original(fd)
+        if (result.st_dev, result.st_ino) in system and result.st_uid == 65534:
+            values = list(result)
+            values[4] = 0
+            return os.stat_result(values)
+        return result
+
+    monkeypatch.setattr(os, "fstat", fstat)
+
+
 def records(tmp_path: Path, calls: list[dict[str, object]], writes: list[dict[str, object]]) -> dict[str, str]:
+    tmp_path.chmod(0o700)
     paths = [tmp_path / "calls", tmp_path / "writes"]
     for path, rows in zip(paths, (calls, writes), strict=True):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        os.chmod(path, 0o600)
     return {"HOME": str(tmp_path), "SAFO_LOCAL_CALLS_LOG": str(paths[0]), "SAFO_TEXT_GUARD_LOG": str(paths[1])}
 
 
@@ -164,3 +183,88 @@ def test_unattributable_calls_skip_only_candidate_days(tmp_path: Path) -> None:
     assert str(tmp_path) not in str(output) and "private row text" not in str(output)
     output = local_usage(records(tmp_path, [legacy], writes), TODAY)
     assert len(output[0]) == 1 and output[1] == [note]
+
+
+def test_parent_directory_safety(tmp_path: Path) -> None:
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    env = records(private, [], [write()] * 10)
+    assert local_usage(env, TODAY)[0]
+    alias = tmp_path / "alias"
+    alias.symlink_to(private, target_is_directory=True)
+    env["SAFO_LOCAL_CALLS_LOG"] = str(alias / "calls")
+    assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
+    env["SAFO_LOCAL_CALLS_LOG"] = str(private / "calls")
+    private.chmod(0o720)
+    assert local_usage(env, TODAY) == ([], ["local-first-usage: no data"])
+    private.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    ["2026-12-06", "2026-12-06 12:00:00", "2026-12-06T12:00:00.1", "2026-12-06T12:00:00Z", "2026-12-06T12:00:00+00:00"],
+)
+def test_exact_timestamps(tmp_path: Path, timestamp: str) -> None:
+    no_data: tuple[list[str], list[str]] = ([], ["local-first-usage: no data"])
+    assert local_usage(records(tmp_path, [call(timestamp=timestamp)], []), TODAY) == no_data
+    assert local_usage(records(tmp_path, [], [{"ts": timestamp}]), TODAY) == no_data
+
+
+def test_call_row_kinds(tmp_path: Path) -> None:
+    timestamp = "2026-12-06T12:00:00"
+    outcome: dict[str, object] = {"ts": timestamp, "kind": "outcome"}
+    assert local_usage(records(tmp_path, [outcome], [write()] * 10), TODAY) == (
+        [f"LOCALFIRST {DAY}: 10 lead text writes and no lead llm-local calls"],
+        [],
+    )
+    assert local_usage(records(tmp_path, [{**outcome, "kind": "other"}], []), TODAY) == (
+        [],
+        ["local-first-usage: no data"],
+    )
+    assert local_usage(records(tmp_path, [{**outcome, "kind": 1}], []), TODAY) == ([], ["local-first-usage: no data"])
+    assert local_usage(records(tmp_path, [{**outcome, "kind": None}], [write()] * 10), TODAY) == (
+        [],
+        ["local-first-usage: 1 day(s) skipped, calls before caller attribution"],
+    )
+    assert local_usage(records(tmp_path, [{"kind": "outcome", "ts": "bad"}], []), TODAY) == (
+        [],
+        ["local-first-usage: no data"],
+    )
+
+
+def test_readable_log_file_is_accepted(tmp_path: Path) -> None:
+    env = records(tmp_path, [], [write()] * 10)
+    Path(env["SAFO_LOCAL_CALLS_LOG"]).chmod(0o644)
+    assert local_usage(env, TODAY)[0]
+
+
+def test_audit_uses_context_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from safo.context import Context
+    from safo.modes import audit
+
+    ctx = MagicMock(spec=Context)
+    ctx.client = MagicMock()
+    ctx.today = dt.date(2020, 1, 20)
+    rows: list[dict[str, object]] = [{"ts": "2020-01-10T12:00:00", "decision": "allow", "kind": "gh issue create"}] * 10
+    rows += [{"ts": "2020-01-01T12:00:00", "decision": "allow", "kind": "gh issue create"}] * 10
+    ctx.env = records(tmp_path, [], rows)
+    ctx.board = MagicMock()
+    ctx.board.ui_only = []
+    ctx.board.rules.gate_check = True
+    output = io.StringIO()
+    ctx.say.side_effect = lambda line: print(line, file=output)
+    live = SimpleNamespace(items_total=0, fields=[], views=[])
+    monkeypatch.setattr(audit, "load_live", lambda *_: live)
+    monkeypatch.setattr(audit, "compare_structure", lambda *_: None)
+    monkeypatch.setattr(audit, "list_board_items", lambda *_: [])
+    monkeypatch.setattr(audit, "collect_work", lambda *_: ([], []))
+    monkeypatch.setattr(audit, "build_plan", lambda *_: SimpleNamespace(lines=lambda: [], anomalies=[]))
+    monkeypatch.setattr(audit, "check_tracking", lambda *_: None)
+    audit.run(ctx, argparse.Namespace())
+    assert "LOCALFIRST 2020-01-10" in output.getvalue()
+    assert "LOCALFIRST 2020-01-01" not in output.getvalue()

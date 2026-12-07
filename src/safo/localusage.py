@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import stat
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -25,9 +26,39 @@ _WRITES = frozenset(
 
 
 def _read(
-    path: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool, bool]]
+    path: Path, home: Path, parse: Callable[[dict[str, Any]], tuple[dt.date, bool, bool]]
 ) -> tuple[Counter[dt.date], Counter[dt.date]]:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not path.is_absolute() or not home.is_absolute() or ".." in path.parts or ".." in home.parts:
+        raise ValueError("unsafe path")
+    parts = path.parts[1:]
+    if not parts:
+        raise ValueError("unsafe path")
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for index, name in enumerate(parts[:-1]):
+            info = os.fstat(dfd)
+            allowed = (
+                (0, os.getuid())
+                if path.parts[: index + 1] == home.parts[: index + 1] and index < len(home.parts)
+                else (os.getuid(),)
+            )
+            if info.st_uid not in allowed or info.st_mode & 0o022:
+                raise ValueError("unsafe directory")
+            next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        info = os.fstat(dfd)
+        index = len(parts) - 1
+        allowed = (
+            (0, os.getuid())
+            if path.parts[: index + 1] == home.parts[: index + 1] and index < len(home.parts)
+            else (os.getuid(),)
+        )
+        if info.st_uid not in allowed or info.st_mode & 0o022:
+            raise ValueError("unsafe directory")
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    finally:
+        os.close(dfd)
     try:
         info = os.fstat(fd)
         if (
@@ -70,23 +101,27 @@ def _read(
 
 
 def _local_day(timestamp: Any) -> dt.date:
-    if not isinstance(timestamp, str):
+    if not isinstance(timestamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", timestamp):
         raise ValueError("invalid timestamp")
-    local = dt.datetime.fromisoformat(timestamp)
-    if local.tzinfo is not None:
-        raise ValueError("expected local time")
+    local = dt.datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%S")
     return local.astimezone(dt.UTC).date()
 
 
 def _call(row: dict[str, Any]) -> tuple[dt.date, bool, bool]:
     timestamp, caller, status = row["ts"], row.get("caller"), row.get("status")
+    kind = row.get("kind")
+    if kind not in (None, "call", "outcome"):
+        raise ValueError("invalid kind")
+    day = _local_day(timestamp)
+    if kind == "outcome":
+        return day, False, False
     if (
         not isinstance(timestamp, str)
         or (caller is not None and not isinstance(caller, str))
         or ("status" in row and not isinstance(status, str))
     ):
         raise ValueError("invalid call")
-    return _local_day(timestamp), caller == "lead" and status == "ok", "caller" not in row
+    return day, caller == "lead" and status == "ok", "caller" not in row
 
 
 def _decision(row: dict[str, Any]) -> tuple[dt.date, bool, bool]:
@@ -112,10 +147,10 @@ def local_usage(env: Mapping[str, str], today: dt.date | None = None) -> tuple[l
     try:
         home = Path(env["HOME"])
         calls, unattributed = _read(
-            Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))), _call
+            Path(env.get("SAFO_LOCAL_CALLS_LOG", str(home / ".local/share/llm-local/calls.jsonl"))), home, _call
         )
         writes, _ = _read(
-            Path(env.get("SAFO_TEXT_GUARD_LOG", str(home / ".local/state/lead-text-guard/log.jsonl"))), _decision
+            Path(env.get("SAFO_TEXT_GUARD_LOG", str(home / ".local/state/lead-text-guard/log.jsonl"))), home, _decision
         )
         current = today if today is not None else dt.datetime.now(dt.UTC).date()
         candidates = {

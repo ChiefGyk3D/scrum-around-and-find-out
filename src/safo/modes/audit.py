@@ -156,7 +156,7 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     plan = build_plan(board, items, work, unreachable, ctx.today)
     findings.drift += plan.lines() + plan.anomalies
     check_tracking(ctx, board, live, items, findings)
-    usage_drift, usage_notes = local_usage(ctx.env)
+    usage_drift, usage_notes = local_usage(ctx.env, ctx.today)
     findings.drift += usage_drift
     findings.notes += usage_notes
     ctx.say(

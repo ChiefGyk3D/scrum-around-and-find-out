@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Fix (#914): validate log directories and timestamps, handle outcome rows, and use the audit date.
+
 - Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
 
 - Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
