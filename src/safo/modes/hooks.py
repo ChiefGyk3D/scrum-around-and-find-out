@@ -876,6 +876,27 @@ def load_config(ctx: LocalContext, args: argparse.Namespace, deadline: float, ru
     return doc
 
 
+class ApprovalUnavailable(Exception):
+    """An approval check could not be completed."""
+
+
+def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None) -> bool:
+    raw = tool_input.get("model")
+    model = raw.strip().lower() if isinstance(raw, str) else ""
+    if not model or model == "opus" or model.startswith("claude-opus-"):
+        return True
+    try:
+        floor, models = dispatch_hooks.approval_policy()
+        if floor == "invalid" or model in models:
+            return True
+    except Exception:
+        return True
+    if doc is None:
+        return model not in ("sonnet", "haiku")
+    agents = dispatch_hooks.known_agents(doc, model)
+    return not agents or any(agent.approval_required for agent in agents)
+
+
 def load_or_degrade(
     ctx: LocalContext, args: argparse.Namespace, deadline: float, run: Run, tool_input: dict[str, Any] | None = None
 ) -> AgentsFile | None:
@@ -887,6 +908,8 @@ def load_or_degrade(
         timed_out = True
     except Exception:
         timed_out = False
+    if tool_input is not None and approval_may_be_required(tool_input, None):
+        raise ApprovalUnavailable from None
     reasons = (
         gemini_reasons(ctx, tool_input, time.monotonic() + ISOLATED_CHECK_SECONDS if timed_out else deadline)
         if tool_input is not None
@@ -1392,6 +1415,8 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             deadline=deadline,
         )
     except Exception:
+        if approval_may_be_required(payload["tool_input"], doc):
+            raise ApprovalUnavailable from None
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a
         # failure elsewhere can never cancel a denial: a violation is denied, a clean brief is the degraded allow.
         reasons = gemini_reasons(ctx, payload["tool_input"], time.monotonic() + ISOLATED_CHECK_SECONDS)
@@ -1570,6 +1595,15 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
     check_ms: int | None = None
     try:
         guard(ctx, args, begun, run)
+    except ApprovalUnavailable:
+        if not run.attempted:
+            try:
+                when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
+                verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+                record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "degraded")
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
     except GeminiEventDeny as err:
         code, deny, check_ms = err.code, err.reason, err.check_ms
     except TimeoutError:

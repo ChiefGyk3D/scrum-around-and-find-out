@@ -338,10 +338,7 @@ class Store:
                 os.close(marker)
                 os.fsync(consumed)
                 os.rename(ident, ident, src_dir_fd=fd, dst_dir_fd=consumed)
-                try:
-                    self._used_append(fd, ident)
-                except (OSError, ValueError, UnicodeError):
-                    return True
+                self._used_append(fd, ident)
                 os.fsync(consumed)
                 os.fsync(fd)
                 return True

@@ -141,3 +141,110 @@ def test_replay_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, True))
     verdict = hooks.check_dispatch(doc, {"model": "opus"}, False)
     assert hooks.log_record("2026-01-01T00:00:00", "deny", "block", verdict, False)["replay_refused"] is True
+
+
+def test_warn_mode_blocks_missing_key_but_warns_for_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
+    doc = agents_with()
+    event = {"model": "opus", "prompt": "local-llm: n/a - code"}
+    key_doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    token_doc = replace(doc, hooks=replace(doc.hooks, approval_method="token"))
+    assert hooks.decide(hooks.check_dispatch(key_doc, event, False), "warn") == "deny"
+    assert hooks.decide(hooks.check_dispatch(token_doc, event, False), "warn") == "warn"
+
+
+def test_failed_consumption_denies_with_plain_reason(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    store = keyapproval.Store(Path(str(tmp_path)), Path(str(tmp_path)) / "signers", Path(str(tmp_path)) / "revoked")
+    ident = "a" * 32
+    monkeypatch.setattr(store, "find_valid", lambda *args: SimpleNamespace(id=ident, signer="key"))
+    monkeypatch.setattr(store, "_read", lambda *args: ("record", "signature"))
+    (Path(str(tmp_path)) / ident).write_text("record")
+
+    def fail(*args: object) -> None:
+        raise OSError("failed")
+
+    monkeypatch.setattr(store, "_used_append", fail)
+    monkeypatch.setattr(keyapproval, "Store", lambda *args: store)
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
+    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
+    assert hooks.decide(verdict, "block") == "deny"
+    assert "the approval could not be recorded" in verdict.reasons
+    assert not store.consume(ident)
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [("opus", True), ("OPUS", True), ("claude-opus-test", True), ("", True), ("sonnet", False), ("mystery", True)],
+)
+def test_approval_failure_classification(model: str, expected: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import hooks as mode_hooks
+
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    assert mode_hooks.approval_may_be_required({"model": model}, agents_with()) is expected
+
+
+@pytest.mark.parametrize("model,denied", [("opus", True), ("sonnet", False), (None, True)])
+def test_corrupt_config_guard(tmp_path: object, model: str | None, denied: bool) -> None:
+    import json
+    from pathlib import Path
+
+    from hooksdata import dispatch, read_log, state_folder
+    from hooksdata import hooks as run_hook
+
+    home = Path(str(tmp_path))
+    state_folder(home).mkdir(parents=True, mode=0o700)
+    agents = home / "agents.yaml"
+    agents.write_text("broken: [")
+    agents.chmod(0o600)
+    event = dispatch(model, subagent_type="fork")
+    code, output, _ = run_hook("guard", "--agents", str(agents), home=home, stdin=event)
+    assert code == 0
+    data = json.loads(output)["hookSpecificOutput"]
+    assert (data.get("permissionDecision") == "deny") is denied
+    if denied:
+        assert read_log(home)[-1]["rules"] == ["approval-unavailable"]
+
+
+def test_timeout_guard_denies_opus(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from pathlib import Path
+
+    from hooksdata import dispatch
+    from hooksdata import hooks as run_hook
+    from safo.modes import hooks as mode_hooks
+
+    def timeout(*args: object) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(mode_hooks, "load_config", timeout)
+    home = Path(str(tmp_path))
+    code, output, _ = run_hook("guard", "--agents", str(home / "agents.yaml"), home=home, stdin=dispatch("opus"))
+    assert code == 0
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_policy_model_and_guard_evaluation_error(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from pathlib import Path
+
+    from hooksdata import agents_file, dispatch
+    from hooksdata import hooks as run_hook
+    from safo.modes import hooks as mode_hooks
+
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"sonnet"})))
+    assert mode_hooks.approval_may_be_required({"model": "sonnet"}, None)
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(mode_hooks, "check_dispatch", broken)
+    home = Path(str(tmp_path))
+    agents = agents_file(home / "agents.yaml")
+    code, output, _ = run_hook("guard", "--agents", str(agents), home=home, stdin=dispatch("sonnet"))
+    assert code == 0
+    assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "private detail" not in output

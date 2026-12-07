@@ -514,6 +514,7 @@ class Verdict:
     weaker_than_enrolled: bool = False
     policy_invalid: bool = False
     replay_refused: bool = False
+    key_approval_blocking: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -625,10 +626,9 @@ def _consume_key_approval(model: str, brief_digest: str) -> tuple[str | None, bo
             Path("/etc/safo/model-revoked-signers"),
         )
         approval = store.find_valid(model, brief_digest, dt.datetime.now(dt.UTC))
-        return (
-            approval.signer if approval is not None and store.consume(approval.id) else None,
-            store.last_replay_skipped,
-        )
+        if approval is not None and not store.consume(approval.id):
+            raise keyapproval.StoreUnavailable("recording failed")
+        return (approval.signer if approval is not None else None, store.last_replay_skipped)
     except keyapproval.StoreUnavailable:
         raise
     except Exception:
@@ -691,6 +691,7 @@ def check_dispatch(
     approval_signer = None
     replay_refused = False
     store_unavailable = False
+    recording_failed = False
     if reachable and not local_step and not na:
         rules.append(NO_LOCAL_STEP)
         reasons.append("the local LLM is reachable but the brief names no local step and gives no reason for none")
@@ -765,8 +766,9 @@ def check_dispatch(
                     signer, replay_refused = result
                 else:
                     signer = result
-            except keyapproval.StoreUnavailable:
-                store_unavailable = True
+            except keyapproval.StoreUnavailable as exc:
+                recording_failed = str(exc) == "recording failed"
+                store_unavailable = not recording_failed
         if signer:
             approval_method = "key"
             approval_signer = signer if isinstance(signer, str) else None
@@ -782,7 +784,9 @@ def check_dispatch(
                 message = f"model {model} needs the maintainer's recorded OK."
             if store_unavailable:
                 message = "the approval store is unavailable"
-            if method == "key" and len(rules) == 1 and not store_unavailable:
+            if recording_failed:
+                message = "the approval could not be recorded"
+            if method == "key" and len(rules) == 1 and not store_unavailable and not recording_failed:
                 try:
                     base = os.environ.get("XDG_STATE_HOME", "")
                     if not base or not Path(base).is_absolute():
@@ -814,6 +818,7 @@ def check_dispatch(
         weaker_than_enrolled,
         gated and floor == "invalid",
         replay_refused,
+        gated and method == "key",
     )
 
 
@@ -869,7 +874,11 @@ def decide(verdict: Verdict, mode: str) -> str:
     """allow when nothing is wrong; otherwise deny in block mode and warn (allow, but say so) in warn mode."""
     if not verdict.rules:
         return "allow"
-    if verdict.policy_invalid or any(rule in ALWAYS_BLOCK for rule in verdict.rules):
+    if (
+        verdict.policy_invalid
+        or (APPROVAL in verdict.rules and verdict.key_approval_blocking)
+        or any(rule in ALWAYS_BLOCK for rule in verdict.rules)
+    ):
         return "deny"
     if all(rule in WARN_ONLY for rule in verdict.rules):
         return "warn"

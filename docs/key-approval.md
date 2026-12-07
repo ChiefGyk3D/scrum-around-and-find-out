@@ -119,3 +119,5 @@ guarantee depends on guard files being protected by the hooks and by file owners
 future work and remains an open item. Deleting a consumed marker can permit replay only for the same brief within the
 approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
 denial message before approving. Software keys are refused.
+
+If recording consumption fails, the dispatch is denied. The marker may already exist, so the approval is spent and a fresh approval is needed. Key approval blocks in warn mode too; token approval keeps warn mode behavior. When an approval check is unavailable, potentially gated dispatches are denied.
