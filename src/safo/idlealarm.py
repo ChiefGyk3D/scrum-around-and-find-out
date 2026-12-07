@@ -181,18 +181,34 @@ def quarantine_name() -> str:
     return f"idlealarm.json.bad.{stamp}.{os.getpid()}.{os.urandom(4).hex()}"
 
 
-def quarantine(dfd: int) -> None:
+def quarantine(dfd: int) -> bool:
     """Move state before pruning older matching quarantines."""
     name = quarantine_name()
     pattern = re.compile(r"idlealarm\.json\.bad\.\d{14}\.\d+(?:\.[0-9a-f]{8})?")
     os.replace("idlealarm.json", name, src_dir_fd=dfd, dst_dir_fd=dfd)
-    scan = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dfd)
+    failed = False
+    entries: list[str] = []
     try:
-        entries = sorted(entry for entry in os.listdir(scan) if pattern.fullmatch(entry))
-    finally:
-        os.close(scan)
-    for name in entries[:-3]:
-        os.unlink(name, dir_fd=dfd)
+        scan = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dfd)
+        try:
+            names = os.listdir(scan)
+        finally:
+            os.close(scan)
+        for entry in names:
+            if pattern.fullmatch(entry):
+                try:
+                    if stat.S_ISREG(os.lstat(entry, dir_fd=dfd).st_mode):
+                        entries.append(entry)
+                except OSError:
+                    failed = True
+        for entry in sorted(entries)[:-3]:
+            try:
+                os.unlink(entry, dir_fd=dfd)
+            except OSError:
+                failed = True
+    except OSError:
+        failed = True
+    return failed
 
 
 def publish(dfd: int, value: dict[str, Any]) -> None:
@@ -409,11 +425,14 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                         os.fsync(invalid)
                     finally:
                         os.close(invalid)
-                    quarantine(dfd)
+                    pruning_failed = quarantine(dfd)
                     os.fsync(dfd)
                 state = {}
                 if not dry:
                     publish(dfd, {"version": 1, "status": "quiet"})
+                    if pruning_failed:
+                        with contextlib.suppress(Exception):
+                            diagnostic(dfd, None, now, "quarantine pruning failed")
             if invalid_threshold and not dry:
                 state = diagnostic(dfd, state, now, "invalid threshold; using 20 minutes")
         if not result.items:

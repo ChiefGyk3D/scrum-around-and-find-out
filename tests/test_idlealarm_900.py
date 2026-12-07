@@ -1056,3 +1056,46 @@ def test_claimed_stays_suppressed_after_clock_step(tmp_path: Path, monkeypatch: 
     with pytest.raises(SystemExit):
         idlealarm.check(env, 2000)
     assert idlealarm.check(env, 1900) == "already alerted"
+
+
+def test_quarantine_prunes_regular_files_past_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    obstruction = tmp_path / "idlealarm.json.bad.00000000000000.1.deadbeef"
+    obstruction.mkdir()
+    link = tmp_path / "idlealarm.json.bad.99999999999999.1.deadbeef"
+    link.symlink_to(obstruction)
+    existing = [tmp_path / f"idlealarm.json.bad.2020010100000{i}.1.deadbeef" for i in range(4)]
+    for path in existing:
+        path.write_text("old")
+    live = tmp_path / "idlealarm.json"
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    for now in (1000, 1001):
+        live.write_text('{"status": 7}')
+        live.chmod(0o600)
+        assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, now) == "no ready cards"
+        assert json.loads(live.read_text())["status"] == "quiet"
+        assert obstruction.is_dir()
+        assert link.is_symlink()
+        assert len([path for path in quarantined(tmp_path) if path.is_file()]) == 3
+    assert not existing[0].exists()
+
+
+def test_quarantine_pruning_failure_does_not_block_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for index in range(4):
+        (tmp_path / f"idlealarm.json.bad.2020010100000{index}.1.deadbeef").write_text("old")
+    real_unlink = os.unlink
+
+    def fail_one(path: Any, *args: Any, **kwargs: Any) -> None:
+        if str(path).endswith("0.1.deadbeef"):
+            raise PermissionError("blocked")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_one)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    live = tmp_path / "idlealarm.json"
+    for now in (1000, 1001):
+        live.write_text('{"status": 7}')
+        live.chmod(0o600)
+        assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(tmp_path)}, now) == "no ready cards"
+        assert json.loads(live.read_text())["status"] == "quiet"
+    assert len((tmp_path / "idlealarm.log").read_text().splitlines()) == 1
+    assert not (tmp_path / "idlealarm.json.bad.20200101000001.1.deadbeef").exists()
