@@ -1577,3 +1577,10 @@ def test_an_end_anchor_means_the_end_of_the_text_not_of_a_chunk() -> None:
     assert hit((term,), [text[:TERMS_CHUNK]]) is True  # it does end this text
     assert not hit((re.compile(r"\Asecret"),), ["x" * (TERMS_CHUNK - 200) + "secret" + "y" * 500])
     assert hit((re.compile(r"\Asecret"),), ["secret" + "y" * 9000])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

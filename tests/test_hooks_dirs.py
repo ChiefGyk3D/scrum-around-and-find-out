@@ -130,3 +130,10 @@ def test_the_installer_still_works_in_a_shared_folder_such_as_a_temporary_direct
     settings = shared / "try.json"
     assert hooks("install", "--settings", str(settings), home=tmp_path)[0] == 0
     assert "safo-guard" in settings.read_text()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

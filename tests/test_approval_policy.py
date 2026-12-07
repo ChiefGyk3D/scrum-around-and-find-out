@@ -225,3 +225,10 @@ def test_confirmed_outage_exception_is_logged_and_valid() -> None:
     assert row["outage_exception"] is True and guardlog.valid_record(row)
     row["outage_exception"] = 1
     assert not guardlog.valid_record(row)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

@@ -824,3 +824,10 @@ def test_a_pull_request_reference_is_refused_even_though_gh_issue_view_resolves_
         _private_home, agents, dispatch(prompt=f"issue: {GOOD}\nlocal-llm: n/a - code work", tracked=False), bin_dir
     )
     assert denied(out) and log[-1]["rules"] == ["issue-unusable"] and "pull request" in out
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

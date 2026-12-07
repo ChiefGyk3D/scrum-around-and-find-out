@@ -1,3 +1,4 @@
+- Isolate in-process guard tests from watchdog timing while retaining deadline coverage.
 - Link approval guidance and the changelog from the documentation indexes.
 - Restore blocking exit status for every undelivered computed denial.
 - Restore the original token-mode dispatch rules and reasons while retaining fail-closed key and policy checks.

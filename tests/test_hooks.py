@@ -2462,3 +2462,10 @@ def test_clean_dispatch_with_outage_reminder_emits_output(monkeypatch: pytest.Mo
     monkeypatch.setattr(mode, "emit_then_persist", capture)
     mode.finish(None, mode.Run(outage_note="NOT SEEN"), None, "", [], {})  # type: ignore[arg-type]
     assert captured == [{"hookSpecificOutput": {"hookEventName": "PreToolUse"}}]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

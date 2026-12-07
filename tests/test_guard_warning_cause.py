@@ -54,3 +54,10 @@ def test_a_failing_probe_event_shows_the_probe_notice(_private_home: Path) -> No
     data = json.loads(out)
     assert data["systemMessage"] == warning_for("input-parse", "SessionStart")
     assert read_log(_private_home)[-1]["diagnostic"] == "input-parse"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

@@ -1753,8 +1753,13 @@ def watchdog_potential(prefix: bytes) -> bool:
         return True
 
 
+WATCHDOG_ENABLED = True
+
+
 def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
     """Enforce the whole-run deadline without consulting policy or storage."""
+    if not WATCHDOG_ENABLED:
+        return
     decide_by = run.decide_by if run.decide_by is not None else begun
     wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
 

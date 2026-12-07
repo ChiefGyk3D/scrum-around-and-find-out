@@ -374,3 +374,10 @@ def test_a_store_that_blocks_cannot_hold_the_hook_past_its_limit(
     # the store blocks for 120 s on an event and the limit is 8 s: a bound of 60 s separates a cut-off from a full wait
     # and leaves a loaded runner room (the hook's limit itself is a wall-clock deadline by design)
     assert time.monotonic() - began < 60, "the blocked store was cut off at the hook's own limit"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

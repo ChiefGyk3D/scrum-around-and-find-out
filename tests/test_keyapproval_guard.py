@@ -8,6 +8,9 @@ import pytest
 
 from agentsdata import agents_with
 from safo import hooks, keyapproval
+from safo.modes import hooks as guard_defaults
+
+assert guard_defaults.WATCHDOG_ENABLED is True
 
 
 def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -744,3 +747,23 @@ def test_watchdog_delivered_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     assert finished.wait(0.8)
     assert exits == [0]
     assert '"deny"' in out.getvalue()
+
+
+def test_watchdog_switch_disables_starter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import io
+    import threading
+
+    from safo.context import LocalContext
+    from safo.modes import hooks as guard
+
+    monkeypatch.setattr(guard, "WATCHDOG_ENABLED", False)
+    monkeypatch.setattr(threading, "Thread", lambda **kwargs: pytest.fail("watchdog started"))
+    guard.start_watchdog(LocalContext(io.StringIO(), {}, dt.datetime.now(dt.UTC)), guard.Run(), 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

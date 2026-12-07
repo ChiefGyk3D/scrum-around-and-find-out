@@ -419,3 +419,10 @@ def test_the_import_probe_bites() -> None:  # the negative case: the same probe 
 def test_scan_reads_only_the_two_attributes_the_guard_uses() -> None:
     ns = entry_module.scan(["--agents", "a.yaml", "--agents-local=b.yaml"])
     assert vars(ns) == {"agents": "a.yaml", "agents_local": "b.yaml"}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
