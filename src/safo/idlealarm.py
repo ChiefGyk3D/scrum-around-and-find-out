@@ -52,10 +52,18 @@ def owned(info: os.stat_result) -> bool:
 
 
 def state_dir(env: Mapping[str, str]) -> Path:
-    return Path(
-        env.get("SAFO_IDLEALARM_STATE_DIR")
-        or Path(env.get("XDG_STATE_HOME") or Path(env["HOME"]) / ".local/state") / "safo" / "idlealarm"
-    )
+    override = env.get("SAFO_IDLEALARM_STATE_DIR")
+    if override:
+        return Path(override)
+    xdg = env.get("XDG_STATE_HOME", "")
+    if xdg and Path(xdg).is_absolute():
+        base = Path(xdg)
+    else:
+        home = env.get("HOME", "")
+        if not home or not Path(home).is_absolute():
+            raise ValueError("no absolute state directory")
+        base = Path(home) / ".local/state"
+    return base / "safo" / "idlealarm"
 
 
 def directory(path: Path, *, create: bool = True) -> int:
@@ -374,6 +382,7 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
     deadline = time.monotonic() + SCAN_SECONDS
     dfd = None
     lock = None
+    lock_held = False
     try:
         if ctx is None:
             import datetime
@@ -411,7 +420,11 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
                         continue
                     os.close(existing)
                 lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return "busy"
+                lock_held = True
             try:
                 state = read_state(dfd)
                 if any(state.get(name, 0) > now + 300 for name in ("last_diagnostic", "alert_time", "last_attempt")):
@@ -506,9 +519,11 @@ def check(env: Mapping[str, str], now: float, dry: bool = False, ctx: LocalConte
             with contextlib.suppress(Exception):
                 if dfd is None:
                     dfd = directory(state_dir(env))
-                if lock is None:
-                    lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
+                if not lock_held:
+                    if lock is None:
+                        lock = safe_file(dfd, "idlealarm.lock", os.O_WRONLY | os.O_CREAT)
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_held = True
                 try:
                     diagnostic_state = read_state(dfd)
                 except InvalidSchema:

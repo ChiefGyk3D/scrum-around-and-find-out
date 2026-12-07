@@ -18,6 +18,8 @@
 - Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
 ## Unreleased
 
+- Fix (#900): preserve alarm claims during lock contention and reject relative state homes.
+
 - Fix (#900): keep non-regular entries from obstructing idle alarm quarantine pruning.
 
 - Fix (#900): preserve quarantine evidence on failed moves and silence malformed idle alarm commands.

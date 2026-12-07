@@ -1099,3 +1099,39 @@ def test_quarantine_pruning_failure_does_not_block_recovery(tmp_path: Path, monk
         assert json.loads(live.read_text())["status"] == "quiet"
     assert len((tmp_path / "idlealarm.log").read_text().splitlines()) == 1
     assert not (tmp_path / "idlealarm.json.bad.20200101000001.1.deadbeef").exists()
+
+
+def test_contended_lock_preserves_concurrent_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    claim = (
+        b'{"version":1,"status":"claimed","ready":"'
+        + b"a" * 64
+        + b'","transcript":1,"attempt_id":"'
+        + b"b" * 32
+        + b'","attempts":1,"last_attempt":1000,"observed_monotonic":1}'
+    )
+    (state / "idlealarm.json").write_bytes(claim)
+    (state / "idlealarm.json").chmod(0o600)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    monkeypatch.setattr(idlealarm, "notify", lambda *args: pytest.fail("notified"))
+    with (state / "idlealarm.lock").open("w") as holder:
+        os.chmod(holder.name, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert idlealarm.check({"SAFO_IDLEALARM_STATE_DIR": str(state)}, 2000) == "busy"
+        assert (state / "idlealarm.json").read_bytes() == claim
+        assert not (state / "idlealarm.log").exists()
+
+
+def test_relative_state_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(idlealarm, "read_ready", lambda ctx: result())
+    env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": "relative"}
+    assert idlealarm.check(env, 2000) == "no ready cards"
+    assert (tmp_path / "home/.local/state/safo/idlealarm").is_dir()
+    assert not (tmp_path / "relative").exists()
+    for home in ("relative-home", ""):
+        assert idlealarm.check({"HOME": home, "XDG_STATE_HOME": "relative"}, 2000) == "error"
+    assert not (tmp_path / "relative-home").exists()
