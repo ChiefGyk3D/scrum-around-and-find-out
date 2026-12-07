@@ -324,6 +324,8 @@ def test_clearly_ungated(model: object, expected: bool) -> None:
         ({"model": "claude-haikuevil"}, False),
         ({"model": "claude-sonnet-opus"}, False),
         ({"model": "claude-sonnet-5-5-opus"}, False),
+        ({"model": "claude-haiku-5-5-opus"}, False),
+        ({"model": "claude-opus-sonnet"}, False),
         ({"model": "claude-opus-5-5"}, False),
         ({"model": "opus"}, False),
         ({"model": "sonnet"}, True),
@@ -341,8 +343,6 @@ def test_potentially_gated_matrix(
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
     verdict = hooks.check_dispatch(doc, {**event, "prompt": "local-llm: n/a - code"}, False)
     expected = "allow" if ungated else ("deny" if method == "key" or mode == "block" else "warn")
-    if method == "token" and event.get("model") == "claude-sonnet-5-5-opus":
-        expected = "allow"
     assert hooks.decide(verdict, mode) == expected
     if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
         assert "a model that may be gated needs an explicit model and a key approval" in verdict.reasons
@@ -352,7 +352,15 @@ def test_potentially_gated_matrix(
 @pytest.mark.parametrize("tool", ["Agent", "Task"])
 @pytest.mark.parametrize("mode", ["warn", "block"])
 @pytest.mark.parametrize(
-    "model", ["claude-sonnetevil", "claude-haikuevil", "claude-sonnet-opus", "claude-sonnet-5-5-opus"]
+    "model",
+    [
+        "claude-sonnetevil",
+        "claude-haikuevil",
+        "claude-sonnet-opus",
+        "claude-sonnet-5-5-opus",
+        "claude-haiku-5-5-opus",
+        "claude-opus-sonnet",
+    ],
 )
 def test_near_prefix_guard_event(
     tool: str, mode: str, model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -538,8 +546,25 @@ def test_malformed_event_failsafe(
     _, output, _ = run_hook("guard", home=tmp_path, stdin=raw)
     denied = json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny"
     if method == "token" and malformation != "number_model":
-        monkeypatch.setattr(mode_hooks, "failsafe_deny", lambda *args: None)
+        monkeypatch.setattr(mode_hooks, "failsafe_deny", lambda *args, **kwargs: None)
         _, baseline, _ = run_hook("guard", home=tmp_path, stdin=raw)
         assert output == baseline
     if malformation != "number_model" or tool in ("Agent", "Task"):
-        assert denied is (method == "key" and tool in ("Agent", "Task", "unknown"))
+        assert denied is (method == "key")
+
+
+@pytest.mark.parametrize("floor,count,denied", [("none", 1, True), ("none", 0, False), ("key", 0, True)])
+@pytest.mark.parametrize(
+    "raw", [b'{"tool_name":"Bash", "padding":"' + b"x" * 4100 + b'", "tool_name":"Agent"}', b'{"tool_name":"Bash",']
+)
+def test_parse_failure_bash_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, floor: str, count: int, denied: bool, raw: bytes
+) -> None:
+    import json
+
+    from hooksdata import hooks as run_hook
+
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: count)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
+    _, output, _ = run_hook("guard", home=tmp_path, stdin=raw.decode())
+    assert (json.loads(output)["hookSpecificOutput"].get("permissionDecision") == "deny") is denied

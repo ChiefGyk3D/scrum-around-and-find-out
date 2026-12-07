@@ -323,7 +323,7 @@ def read_event(source: EventStream, until: float | None = None, run: Run | None 
     return b"".join(chunks), total > MAX_BYTES
 
 
-def failsafe_deny(prefix: bytes, env: Mapping[str, str]) -> str | None:
+def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False) -> str | None:
     """Conservatively classify an unreadable event using only its bounded prefix."""
     prefix = prefix[:4096]
     depth = 0
@@ -365,7 +365,7 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str]) -> str | None:
                     break
                 tool = value
         index += 1
-    if tool is not None and tool not in AGENT_TOOLS:
+    if not parse_failure and tool is not None and tool not in AGENT_TOOLS:
         return None
     try:
         floor, _ = dispatch_hooks.approval_policy()
@@ -1677,7 +1677,7 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
             env["SAFO_AGENTS"] = args.agents
         if getattr(args, "agents_local", ""):
             env["SAFO_AGENTS_LOCAL"] = args.agents_local
-        reason = failsafe_deny(run.raw_prefix, env)
+        reason = failsafe_deny(run.raw_prefix, env, parse_failure=code == "input-parse")
         if reason:
             try:
                 verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)

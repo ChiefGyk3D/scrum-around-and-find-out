@@ -138,7 +138,7 @@ same-user replacement of the whole state tree defeats replay history. Without th
 attacker can switch the method or un-gate a model. The policy file is the control; installing it is the owner’s step
 and agents never do it. Closing these remaining items needs a privileged component such as a central broker (SAFO #294).
 
-When an event fails before a decision, the guard checks its first 4096 bytes. An Agent or Task event, or one whose tool cannot be identified, is denied if key enforcement applies, the policy is invalid, or enforcement cannot be determined. Clearly identified other tools retain their diagnostic; token mode with a valid or absent policy retains its diagnostic.
+A malformed event is denied when enforcement applies regardless of its tool prefix; a healthy host does not send malformed events. For oversized events, timeouts and unexpected failures, the guard checks the first 4096 bytes. For oversized events this leaves a residual risk: the host builds the top-level keys while a model controls only the tool input contents. An Agent or Task event, or one whose tool cannot be identified, is denied if key enforcement applies, the policy is invalid, or enforcement cannot be determined. Clearly identified other tools retain their diagnostic; token mode with a valid or absent policy retains its diagnostic.
 
 If the agents configuration cannot be read, its explicit key method cannot be honored; an enrolled key or the root policy keeps enforcement on.
 

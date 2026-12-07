@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- Fix (#913): enforce approval for ambiguous model names and deny malformed events when key enforcement applies.
+
 - Fix (#913): preserve the degraded diagnostic when the agents configuration is unreadable and neither enrollment nor policy requires key approval.
 
 - Fix (#913): deny unreadable dispatch events when key approval may be required.

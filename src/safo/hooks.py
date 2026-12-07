@@ -697,7 +697,9 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    unknown = (
+        bool(raw) and (not agents or (not is_clearly_ungated(raw) and not any(a.approval_required for a in agents)))
+    ) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()
@@ -857,6 +859,14 @@ def check_dispatch(
         rules.append("approval-required")
         if APPROVAL not in rules:
             reasons.append("a model that may be gated needs an explicit model and a key approval")
+    if (
+        block_deny
+        and method == "token"
+        and policy_state != "invalid"
+        and not any(rule in (NO_MODEL, UNKNOWN_MODEL, APPROVAL) for rule in rules)
+    ):
+        rules.append(APPROVAL)
+        reasons.append("a model that may be gated needs approval")
     return Verdict(
         tuple(rules),
         tuple(reasons),
