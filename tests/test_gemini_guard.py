@@ -493,6 +493,14 @@ def test_the_guard_over_the_repos_own_docs_has_a_small_false_positive_ceiling() 
 FALSE_POSITIVE_CEILING = 0
 
 
+def test_generated_status_table_is_not_gemini_material() -> None:
+    from safo.readme_status import load_status, render_table
+
+    root = Path(__file__).parent.parent
+    table = render_table(load_status(root / "docs" / "status.yml"))
+    assert findings(table, accepts()) == []
+
+
 def test_more_than_fifty_commands_fail_closed_on_their_own() -> None:
     line = "safo gemini ask --model m --material public\n"
     assert rules(line * 10 + PUBLIC, accepts()) == []

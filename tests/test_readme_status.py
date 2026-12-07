@@ -37,10 +37,10 @@ def test_the_readme_is_what_the_data_file_renders() -> None:
 
 def test_hardware_key_approval_is_in_the_status() -> None:
     status = load_status(ROOT / "docs" / "status.yml")
-    rows = [(piece, state) for piece, state in status.rows if "hardware-key approval" in piece]
+    rows = [(piece, state) for piece, state in status.rows if "Owner approval for gated model tiers" in piece]
     assert len(rows) == 1
     piece, state = rows[0]
-    assert all(term in piece for term in ("gated model tiers", "either a key or a token", "docs/key-approval.md"))
+    assert all(term in piece for term in ("security key (touch and PIN)", "or the token", "docs/key-approval.md"))
     assert "Built for #913" in state and "unreleased (after v0.2.0)" in state
 
 
