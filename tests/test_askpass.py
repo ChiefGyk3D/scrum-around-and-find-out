@@ -4,6 +4,8 @@
 import io
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -99,3 +101,37 @@ def test_dialog_arguments(backend: str) -> None:
         return subprocess.CompletedProcess(args, 0, "secret\n", "")
 
     assert askpass.run_dialog(backend, title, text, runner) == "secret"
+
+
+def test_askpass_path_checks_location_and_permissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = tmp_path / "python"
+    script = tmp_path / "safo-askpass"
+    monkeypatch.setattr(sys, "executable", str(executable))
+    assert askpass.askpass_path() is None
+    script.write_text("safe", encoding="utf-8")
+    script.chmod(0o755)
+    assert askpass.askpass_path() == str(script)
+    script.chmod(0o775)
+    assert askpass.askpass_path() is None
+    script.chmod(0o757)
+    assert askpass.askpass_path() is None
+    script.unlink()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("safe", encoding="utf-8")
+    script.symlink_to(elsewhere)
+    assert askpass.askpass_path() is None
+
+
+def test_console_script_with_fake_backend(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parent.parent
+    scripts = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
+    assert scripts["safo-askpass"] == "safo.askpass:run"
+    script = tmp_path / "safo-askpass"
+    script.write_text(f"#!{sys.executable}\nfrom safo.askpass import run\nraise SystemExit(run())\n", encoding="utf-8")
+    script.chmod(0o755)
+    backend = tmp_path / "zenity"
+    backend.write_text("#!/bin/sh\nprintf 'fake-answer\\n'\n", encoding="utf-8")
+    backend.chmod(0o755)
+    env = {"PATH": str(tmp_path), "PYTHONPATH": str(root / "src")}
+    result = subprocess.run([str(script), "Enter PIN:"], env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == 0 and result.stdout == "fake-answer\n" and result.stderr == ""

@@ -18,6 +18,7 @@ dependencies = ["PyYAML==6.0.4"]
 passkeys = ["cryptography==50.0.2"]  # Tier 2 passkey approvals only; hash-locked in requirements-passkey.txt
 
 [project.scripts]
+safo-askpass = "safo.askpass:run"
 safo = "safo.cli:run"
 safo-codex-run = "safo.codexrun:run"
 safo-activity = "safo.activity:run"

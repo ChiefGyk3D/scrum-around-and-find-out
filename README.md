@@ -25,6 +25,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 
 | Piece | State |
 |---|---|
+| `safo-askpass` standalone dialog helper (see [`docs/usage.md`](docs/usage.md)) | Built for #940; key approval integration pending |
 | Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh` | Built, merged on `main` |
 | `scripts/impacted-tests.py`: which tests a set of changed files needs for a targeted run, or ALL; CI stays the judge ([`docs/impacted-tests.md`](docs/impacted-tests.md)) | Built, merged on `main` |
 | `safo-remerge` (merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, abort and name the paths for anything else; never pushes; see [`docs/remerge.md`](docs/remerge.md)) | Built for #588 (#596); merged on `main` and unreleased (after v0.2.0) |

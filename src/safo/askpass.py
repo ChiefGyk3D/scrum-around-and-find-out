@@ -12,9 +12,12 @@ using those substrings to classify prompts is an inference.
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, TextIO
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -117,3 +120,22 @@ def main(
         return 1
     stderr.write("SAFO askpass failed.\n")
     return 1
+
+
+def askpass_path() -> str | None:
+    """Find the trusted console script beside this interpreter, never on PATH."""
+    path = Path(sys.executable).absolute().parent / "safo-askpass"
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            return None
+        if not os.access(path, os.X_OK):
+            return None
+    except OSError:
+        return None
+    return str(path)
+
+
+def run() -> int:
+    """Connect the console script to the actual process environment."""
+    return main(sys.argv, os.environ, sys.platform, shutil.which, subprocess.run, sys.stdout, sys.stderr)

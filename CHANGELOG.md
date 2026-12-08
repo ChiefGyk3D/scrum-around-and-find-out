@@ -13,6 +13,8 @@
 
 ## Unreleased
 
+- Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
+
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
 
 - Fix (#919): read ready work through filtered REST listings with a 12-call cap and a six-second deadline, without GraphQL budget.
