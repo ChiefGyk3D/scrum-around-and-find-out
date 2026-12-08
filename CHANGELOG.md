@@ -13,7 +13,7 @@
 
 ## Unreleased
 
-- Add a read-only key gate probe for marker compatibility (#953).
+- Add a read-only key gate probe for marker compatibility with an explicit success output contract (#953).
 
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
 

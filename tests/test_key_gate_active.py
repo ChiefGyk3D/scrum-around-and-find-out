@@ -41,7 +41,7 @@ def test_key_gate_probe(
     monkeypatch.setattr(dispatch_hooks, "enrolled_key_count", lambda: count)
     assert hooks.run_key_gate_active(cast(LocalContext, SimpleNamespace()), argparse.Namespace()) == expected
     out = capsys.readouterr()
-    assert not out.out
+    assert out.out == ("key-gate-active: yes\n" if expected == 0 else "")
     assert bool(out.err) == bool(expected)
     if out.err:
         assert len(out.err.splitlines()) == 1
@@ -74,4 +74,4 @@ def test_probe_does_not_touch_approval_or_log(
     assert hooks.run_key_gate_active(cast(LocalContext, SimpleNamespace()), argparse.Namespace()) == 0
     assert approval.read_text() == "approval"
     assert log.read_text() == "log"
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().out == "key-gate-active: yes\n"
