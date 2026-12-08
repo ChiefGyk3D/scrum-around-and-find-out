@@ -2186,6 +2186,25 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
     return "mixed (both forms; run `safo hooks install` to migrate)" if found else "absent (run `safo hooks install`)"
 
 
+def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
+    """Report whether the installed key gate is active without reading approvals."""
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        if doc.hooks.approval_method != "key":
+            reason = "key method is not configured"
+        elif not installed_form(ctx, args).startswith(("new ", "legacy ", "mixed ")):
+            reason = "dispatch guard is not installed"
+        elif count is None or count <= 0:
+            reason = "key roster is unreadable or empty"
+        else:
+            return 0
+    except Exception:
+        reason = "key gate could not be checked"
+    print(f"key gate inactive: {reason}", file=sys.stderr)
+    return 1
+
+
 def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
@@ -2271,6 +2290,7 @@ ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "stop": run_stop,
     "mode": run_mode,
     "status": run_status,
+    "key-gate-active": run_key_gate_active,
     "capture-status": run_capture_status,
     "capture-wipe": run_capture_wipe,
 }
@@ -2306,6 +2326,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(status)
     status.add_argument("--settings", default="", help="the settings file to inspect (default ~/.claude/settings.json)")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
+    key_gate = sub.add_parser("key-gate-active", help="check whether the key dispatch gate is active")
+    add_agents_arguments(key_gate)
+    key_gate.add_argument("--settings", default="", help="the settings file to inspect")
     capture_status = sub.add_parser("capture-status", help="print capture file, record and byte counts only")
     add_agents_arguments(capture_status)
     capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")
