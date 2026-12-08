@@ -63,8 +63,6 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         hooks.MODEL_REVOKED,
     )
     now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
-    if not args.list:
-        key = _signing_key(ctx, args)
     challenges = store.challenges(now)
     if args.list:
         for item in challenges:
@@ -91,6 +89,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if len(matches) != 1:
         raise ConfigError("challenge not unique or not found; use --list and a longer prefix")
     challenge = matches[0]
+    key = _signing_key(ctx, args)
     excerpt = challenge.excerpt.replace("\\\\n", "\\n").replace("\\n", "\n")
     lines = excerpt.split("\n")
     ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {lines[0]}")

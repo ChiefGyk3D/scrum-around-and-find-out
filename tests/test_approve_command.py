@@ -71,13 +71,17 @@ def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytes
 
     monkeypatch.setattr(geminisign, "sign", sign)
     monkeypatch.setattr(approve, "_clock", lambda: now + dt.timedelta(minutes=10))
-    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": "/key"}
+    env = {"HOME": str(tmp_path)}
     for ident in (first.id, "a" * 11, "f" * 16):
         err = io.StringIO()
         assert (
             cli.main(["approve", ident], env=env, out=Terminal(), err=err, stdin=Terminal("y\nreason\n"), now=now) != 0
         )
         assert "--list" in err.getvalue()
+    key = tmp_path / "key"
+    key.touch(mode=0o600)
+    (tmp_path / "key.pub").touch()
+    env["SAFO_APPROVAL_KEY"] = str(key)
     assert (
         cli.main(
             ["approve", first.brief_digest[:17]],
