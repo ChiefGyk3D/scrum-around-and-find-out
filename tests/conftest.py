@@ -302,6 +302,7 @@ def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     import builtins
     import functools
     import pwd
+    import subprocess
 
     from safo import hooks
 
@@ -329,3 +330,14 @@ def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     ):
         for name in names:
             monkeypatch.setattr(owner, name, guard(getattr(owner, name)))
+
+    original_run = subprocess.run
+
+    def guarded_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(argv, (list, tuple)):
+            for index, arg in enumerate(argv[:-1]):
+                if arg == "-f":
+                    guard(lambda path: None)(argv[index + 1])
+        return original_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", guarded_run)
