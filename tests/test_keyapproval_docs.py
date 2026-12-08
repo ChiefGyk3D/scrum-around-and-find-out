@@ -32,7 +32,7 @@ def test_askpass_documentation_states_current_boundary() -> None:
     root = Path(__file__).resolve().parents[1]
     design = (root / "docs/key-approval.md").read_text()
     guide = (root / "docs/key-approval-apply.md").read_text()
-    assert "not connected to key approval" in design
+    assert "default uses a controlling terminal" in design
     assert "zenity then kdialog" in design
     assert "owner's own command" in design
-    assert "`--gui` is not available" in guide
+    assert "`--no-gui` to require terminal prompts" in guide

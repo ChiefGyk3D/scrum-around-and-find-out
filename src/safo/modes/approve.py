@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import os
 import secrets
 import shutil
 import sys
@@ -34,21 +35,43 @@ _DIALOG_ERROR = "dialog unavailable; run in a terminal or install zenity or kdia
 _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 
 
+def _terminal_available() -> bool:
+    """Check the controlling terminal used by OpenSSH despite piped standard streams."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        try:
+            return os.isatty(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def _signing_environment(
-    env: Mapping[str, str], model: str, digest: str, expiry: str, dialog: bool, *, force: bool = False
+    env: Mapping[str, str], model: str, digest: str, expiry: str, *, gui: bool, no_gui: bool, tty: bool
 ) -> dict[str, str]:
+    # Truth table: both flags -> error; no-gui + tty -> terminal, otherwise error;
+    # neither + tty -> terminal; gui or neither without tty -> dialog only when
+    # helper and backend exist and Linux has a display, otherwise fixed error.
+    if gui and no_gui:
+        raise ConfigError("--gui and --no-gui cannot be combined")
+    dialog = gui or (not no_gui and not tty)
+    if no_gui and not tty:
+        raise ConfigError(_DIALOG_ERROR)
+    result = {name: env[name] for name in ("HOME", "SSH_AUTH_SOCK", "SSH_SK_PROVIDER", "TERM") if name in env}
     if not dialog:
-        return dict(env)
+        return result
     path = askpass.askpass_path()
-    if not path or askpass.choose_backend(sys.platform, shutil.which, False) == "none":
+    if not path or not Path(path).is_absolute() or askpass.choose_backend(sys.platform, shutil.which, False) == "none":
         raise ConfigError(_DIALOG_ERROR)
-    if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
-        raise ConfigError(_DIALOG_ERROR)
-    result = dict(env)
+    if sys.platform.startswith("linux"):
+        if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+            raise ConfigError(_DIALOG_ERROR)
+        result.update({name: env[name] for name in _DISPLAY_ENV if name in env})
     result.update(
         {
             "SSH_ASKPASS": path,
-            "SSH_ASKPASS_REQUIRE": "force" if force else "prefer",
+            "SSH_ASKPASS_REQUIRE": "force" if gui else "prefer",
             "SAFO_ASKPASS_CONTEXT": askpass.prompt_text(model, f"{digest[:12]} {expiry}"),
         }
     )
@@ -129,11 +152,14 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             "nonce": secrets.token_hex(16),
         }
     )
-    # stdin and stdout are pipes in sign; OpenSSH 10.6p2 ssh(1), 2026-12-08, documents prefer and force.
-    if args.no_gui:
-        raise ConfigError(_DIALOG_ERROR)
     sign_env = _signing_environment(
-        ctx.env, challenge.model, challenge.brief_digest, stamp(expiry), True, force=args.gui
+        ctx.env,
+        challenge.model,
+        challenge.brief_digest,
+        stamp(expiry),
+        gui=args.gui,
+        no_gui=args.no_gui,
+        tty=_terminal_available(),
     )
     try:
         signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
