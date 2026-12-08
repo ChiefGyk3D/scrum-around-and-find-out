@@ -58,6 +58,7 @@ def test_expiry_during_signing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
     store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
     monkeypatch.setattr(keyapproval, "digest", lambda model, prompt: "a" * 16 + prompt * 48)
@@ -99,6 +100,7 @@ def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytes
 
 
 def test_record_expiry_uses_shared_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     import json
 
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
