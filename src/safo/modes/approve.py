@@ -31,7 +31,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(parser)
 
 
-_DIALOG_ERROR = "dialog unavailable; run in a terminal or install zenity or kdialog"
+_HELPER_ERROR = "Dialog helper unavailable; run in a terminal with --no-gui."
+_BACKEND_ERROR = "Dialog backend unavailable; install zenity or kdialog, or run in a terminal with --no-gui."
+_DISPLAY_ERROR = "Graphical display unavailable; run in a terminal with --no-gui."
+_TERMINAL_ERROR = "Terminal unavailable; run in a terminal with --no-gui."
+_FLAGS_ERROR = "Choose --gui or --no-gui; run in a terminal with --no-gui."
 _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 
 
@@ -54,19 +58,21 @@ def _signing_environment(
     # neither + tty -> terminal; gui or neither without tty -> dialog only when
     # helper and backend exist and Linux has a display, otherwise fixed error.
     if gui and no_gui:
-        raise ConfigError("--gui and --no-gui cannot be combined")
+        raise ConfigError(_FLAGS_ERROR)
     dialog = gui or (not no_gui and not tty)
     if no_gui and not tty:
-        raise ConfigError(_DIALOG_ERROR)
+        raise ConfigError(_TERMINAL_ERROR)
     result = {name: env[name] for name in ("HOME", "SSH_AUTH_SOCK", "SSH_SK_PROVIDER", "TERM") if name in env}
     if not dialog:
         return result
     path = askpass.askpass_path()
-    if not path or not Path(path).is_absolute() or askpass.choose_backend(sys.platform, shutil.which, False) == "none":
-        raise ConfigError(_DIALOG_ERROR)
+    if not path or not Path(path).is_absolute():
+        raise ConfigError(_HELPER_ERROR)
+    if askpass.choose_backend(sys.platform, shutil.which, False) == "none":
+        raise ConfigError(_BACKEND_ERROR)
     if sys.platform.startswith("linux"):
         if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
-            raise ConfigError(_DIALOG_ERROR)
+            raise ConfigError(_DISPLAY_ERROR)
         result.update({name: env[name] for name in _DISPLAY_ENV if name in env})
     result.update(
         {

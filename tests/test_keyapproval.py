@@ -285,7 +285,15 @@ def test_signing_flag_truth_table(
         with pytest.raises(ConfigError) as error:
             approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
         assert str(error.value) == (
-            "--gui and --no-gui cannot be combined" if gui and no_gui else approve._DIALOG_ERROR
+            approve._FLAGS_ERROR
+            if gui and no_gui
+            else approve._TERMINAL_ERROR
+            if no_gui and not tty
+            else approve._HELPER_ERROR
+            if not helper
+            else approve._BACKEND_ERROR
+            if not backend
+            else approve._DISPLAY_ERROR
         )
         return
     result = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
@@ -310,3 +318,46 @@ def test_signing_flag_truth_table(
     monkeypatch.setattr(geminisign, "ssh_keygen", lambda: "/fake/ssh-keygen")
     monkeypatch.setattr(subprocess, "run", strict_sign)
     assert geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, result).startswith("-----BEGIN")
+
+
+@pytest.mark.parametrize(
+    "gui,no_gui,tty,helper,backend,display,message",
+    [
+        (True, False, False, False, True, True, "Dialog helper unavailable; run in a terminal with --no-gui."),
+        (
+            True,
+            False,
+            False,
+            True,
+            False,
+            True,
+            "Dialog backend unavailable; install zenity or kdialog, or run in a terminal with --no-gui.",
+        ),
+        (True, False, False, True, True, False, "Graphical display unavailable; run in a terminal with --no-gui."),
+        (False, True, False, True, True, True, "Terminal unavailable; run in a terminal with --no-gui."),
+        (True, True, True, True, True, True, "Choose --gui or --no-gui; run in a terminal with --no-gui."),
+    ],
+)
+def test_signing_failure_messages_do_not_start_child(
+    monkeypatch: pytest.MonkeyPatch,
+    gui: bool,
+    no_gui: bool,
+    tty: bool,
+    helper: bool,
+    backend: bool,
+    display: bool,
+    message: str,
+) -> None:
+    import subprocess
+
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper" if helper else None)
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity" if backend else "none")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("child started"))
+    with pytest.raises(ConfigError, match="^" + __import__("re").escape(message) + "$"):
+        env = {"DISPLAY": ":1"} if display else {}
+        sign_env = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
+        geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
