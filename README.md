@@ -25,7 +25,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 
 | Piece | State |
 |---|---|
-| `safo-askpass` dialog helper and `safo approve --gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #940; unreleased |
+| `safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #940; unreleased |
 | Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh` | Built, merged on `main` |
 | `scripts/impacted-tests.py`: which tests a set of changed files needs for a targeted run, or ALL; CI stays the judge ([`docs/impacted-tests.md`](docs/impacted-tests.md)) | Built, merged on `main` |
 | `safo-remerge` (merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, abort and name the paths for anything else; never pushes; see [`docs/remerge.md`](docs/remerge.md)) | Built for #588 (#596); merged on `main` and unreleased (after v0.2.0) |

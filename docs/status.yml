@@ -3,7 +3,7 @@
 checked: '2026-11-29'
 base: 047cee0
 rows:
-- piece: '`safo-askpass` dialog helper and `safo approve --gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md))'
+- piece: '`safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md))'
   state: 'Built for #940; unreleased'
 - piece: Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh`
   state: Built, merged on `main`
