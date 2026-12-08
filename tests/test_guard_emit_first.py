@@ -43,7 +43,7 @@ from meterdata import NOW
 from safo import hooks as core
 from safo.agentsfile import load_agents_merged
 from safo.context import LocalContext
-from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, warning_for
+from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, state_dir, warning_for
 from safo.hooks import append_log, log_record, notice_path, state_path
 from safo.localfiles import load_agents_for
 from safo.modes import hooks as mod
@@ -757,6 +757,33 @@ def test_log_failure_reports_safe_cause_until_append_succeeds(
     assert "PermissionError" in third.buffered and not marker(_private_home).exists()
 
 
+@pytest.mark.parametrize("state_location", ["default", "xdg-home", "outside"])
+def test_log_failure_notice_abbreviates_configured_home(
+    tmp_path: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, state_location: str
+) -> None:
+    home = tmp_path / "configured-home"
+    home.mkdir(mode=0o700)
+    set_probe(home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+    out = Stream()
+    ctx = context(home, dispatch(model=None), out)
+    env = dict(ctx.env)
+    if state_location != "default":
+        env["XDG_STATE_HOME"] = str(home / "custom-state" if state_location == "xdg-home" else tmp_path / "outside")
+    ctx.env = env
+    folder = state_dir(env)
+    assert folder is not None
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    assert mod.write_log_failed(folder, PermissionError(13, "private"))
+    mod.run_guard(ctx, namespace(agents))
+    assert str(home) not in out.buffered
+    assert str(tmp_path) not in out.buffered
+    expected = "~/" if state_location != "outside" else "directory safo/hooks"
+    assert expected in out.buffered
+
+
 def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
     barrier = threading.Barrier(8)
     results: list[bool] = []
@@ -773,7 +800,10 @@ def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
     assert len(results) == 8 and all(results)
     pending = mod.log_failure_pending(tmp_path)
     assert pending is not None and pending[1] is not None
-    assert pending[0] == f"{mod.LOG_FAILED_NOTICE} (PermissionError, EACCES; directory {tmp_path})"
+    assert (
+        pending[0]
+        == f"{mod.LOG_FAILED_NOTICE} (PermissionError, EACCES; directory {tmp_path.parent.name}/{tmp_path.name})"
+    )
     mod.clear_log_failure(tmp_path, pending[1])
     assert mod.log_failure_pending(tmp_path) is None
     assert not list(tmp_path.iterdir())

@@ -661,8 +661,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
     notice or health, never a verdict. That short span, from the overrun to the exit, is the only time a left-behind
     thread can act.
   - Otherwise, after the line is out, the audit and decision writes run in one worker that the main thread waits for
-    until the same deadline: the `.repo` modification time (a hint), the clear of the log-failed marker whose notice
-    was in the line, the claim of the probe notice, the log append, and the recording of a failed append. If it is not
+    until the same deadline: the `.repo` modification time (a hint), the claim of the probe notice, the log append,
+    the clear of the log-failed marker whose notice was in the line after a successful append, and the recording of a
+    failed append. If it is not
     done by the deadline the process ends. What a deadline-driven exit can still allow: a system call already
     entered at the moment of the exit may complete; nothing is started after it. A wedged append therefore leaves no
     log-failed marker, and the next dispatch cannot report it.

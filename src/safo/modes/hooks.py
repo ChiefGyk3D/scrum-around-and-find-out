@@ -839,7 +839,7 @@ def write_log_failed(folder: Path | None, error: Exception | None = None) -> boo
         os.close(dfd)
 
 
-def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
+def log_failure_pending(folder: Path | None, home: Path | None = None) -> tuple[str, Ident | None] | None:
     """READ-ONLY observation of the marker: (notice, identity) or None. A usable marker gives LOG_FAILED_NOTICE; junk at
     its name (directory, FIFO, link, foreign or loose-mode file) gives LOG_MARKER_UNUSABLE. The identity is what was
     observed (from the descriptor, for an opened file). Nothing is changed here, so a worker that is left running cannot
@@ -869,10 +869,13 @@ def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
         notice = LOG_FAILED_NOTICE if sane_marker(info) else LOG_MARKER_UNUSABLE
         match = re.fullmatch(r"[0-9]+ [0-9a-f]{16} ([A-Za-z]{1,40}) ([A-Z0-9]{1,20}|unknown)\n", content)
         if match and folder is not None:
-            home = str(Path.home())
-            location = str(folder)
-            if location == home or location.startswith(home + "/"):
-                location = "~" + location[len(home) :]
+            normalized = Path(os.path.normpath(folder))
+            configured = Path(os.path.normpath(home)) if home is not None else None
+            if configured is not None and configured.is_absolute() and normalized.is_relative_to(configured):
+                relative = normalized.relative_to(configured)
+                location = "~" if relative == Path(".") else f"~/{relative}"
+            else:
+                location = "/".join(normalized.parts[-2:]).lstrip("/")
             notice += f" ({match.group(1)}, {match.group(2)}; directory {location})"
         return notice, marker_ident(info)
     finally:
@@ -1001,7 +1004,7 @@ def bounded_reprobe(
     return (fresh if done else None), not done
 
 
-def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run) -> Seen:
+def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run, home: Path | None = None) -> Seen:
     """The two state-folder operations that sit between a computed decision and its emit, under a bound: the
     first-notice flag (only when the probe is not healthy) and the marker inspection. Neither may hold a deny back
     past NOTICE_IO_CAP_SECONDS (and not past the hard limit; nothing at all once decide_by has passed). If they do
@@ -1011,7 +1014,7 @@ def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run:
 
     def work() -> Seen:
         first = bool(wants_first and (path is None or notice_unclaimed(path)))
-        return Seen(first, log_failure_pending(folder))
+        return Seen(first, log_failure_pending(folder, home))
 
     done, result = run_bounded(work, budget, run)
     return result if done and result is not None else Seen(skipped=True)
@@ -1641,7 +1644,13 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     run.deny = decision == "deny"  # known from here on: an unexpected failure before the emit must still block
     # One visible notice per session for a probe that cannot be trusted; every dispatch is still logged with its health.
     # No state I/O at all after a slow state folder.
-    seen = Seen() if slow else read_notices(folder, path, health != "healthy", run)
+    seen = (
+        Seen()
+        if slow
+        else read_notices(
+            folder, path, health != "healthy", run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None
+        )
+    )
     marker = seen.marker
     # Every applicable notice goes in the line, highest priority first; the marker is cleared only once its notice is
     # in a delivered line, so a higher-priority notice never consumes it.
@@ -1741,7 +1750,11 @@ def lead_wait(
     run.capture_verdict = decision
     run.capture_rule = LEAD_WAITS
     run.deny = decision == "deny"
-    seen = Seen() if slow else read_notices(folder, path, False, run)  # bounded; none after a slow state folder
+    seen = (
+        Seen()
+        if slow
+        else read_notices(folder, path, False, run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None)
+    )  # bounded; none after a slow state folder
     marker = seen.marker
     notices: list[tuple[str, str]] = []
     if mode_state == "slow":
