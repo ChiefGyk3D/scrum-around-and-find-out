@@ -1,4 +1,6 @@
 # Changelog
+- Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
+- Fix (#947): validate the approval key before asking for confirmation or a reason.
 - Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
 - Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
 
