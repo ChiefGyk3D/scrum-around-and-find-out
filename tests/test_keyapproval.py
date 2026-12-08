@@ -152,8 +152,10 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(geminisign, "sign", sign)
     from safo.modes import approve
 
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper")
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity")
     monkeypatch.setattr(approve, "_clock", lambda: dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC))
-    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
+    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key"), "DISPLAY": ":0"}
     now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
     out, err = Terminal(), io.StringIO()
     store = keyapproval.Store(
@@ -261,3 +263,33 @@ def test_challenge_digest_collisions_preserved(tmp_path: Path, monkeypatch: pyte
     second = store.challenge("model-a", "c", now)
     assert len(first.id) == 16
     assert {item.brief_digest for item in store.challenges(now)} == {first.brief_digest, second.brief_digest}
+
+
+def test_signing_environment_terminal_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr("sys.platform", "linux")
+    env = {"DISPLAY": ":0", "SECRET": "private"}
+    assert approve._signing_environment(env, "model", "a" * 64, "2026-12-08T00:00:00Z", False) == env
+
+
+def test_signing_environment_dialog_and_missing_requirements(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper")
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity")
+    env = {"DISPLAY": ":0"}
+    result = approve._signing_environment(env, "bad\nmodel", "a" * 64, "expiry", True, force=True)
+    assert result["SSH_ASKPASS_REQUIRE"] == "force"
+    assert result["SAFO_ASKPASS_CONTEXT"] == "bad model | aaaaaaaaaaaa expiry"
+    with pytest.raises(ConfigError, match="dialog unavailable"):
+        approve._signing_environment({}, "m", "a" * 64, "expiry", True)
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: None)
+    with pytest.raises(ConfigError, match="dialog unavailable"):
+        approve._signing_environment(env, "m", "a" * 64, "expiry", True)
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper")
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "none")
+    with pytest.raises(ConfigError, match="dialog unavailable"):
+        approve._signing_environment(env, "m", "a" * 64, "expiry", True)

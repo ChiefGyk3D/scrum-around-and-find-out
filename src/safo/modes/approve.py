@@ -7,10 +7,12 @@ import argparse
 import datetime as dt
 import hashlib
 import secrets
+import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
-from safo import geminisign, keyapproval
+from safo import askpass, geminisign, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -22,7 +24,35 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--key", default="")
+    gui = parser.add_mutually_exclusive_group()
+    gui.add_argument("--gui", action="store_true")
+    gui.add_argument("--no-gui", action="store_true")
     add_agents_arguments(parser)
+
+
+_DIALOG_ERROR = "dialog unavailable; run in a terminal or install zenity or kdialog"
+_DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+
+
+def _signing_environment(
+    env: Mapping[str, str], model: str, digest: str, expiry: str, dialog: bool, *, force: bool = False
+) -> dict[str, str]:
+    if not dialog:
+        return dict(env)
+    path = askpass.askpass_path()
+    if not path or askpass.choose_backend(sys.platform, shutil.which, False) == "none":
+        raise ConfigError(_DIALOG_ERROR)
+    if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        raise ConfigError(_DIALOG_ERROR)
+    result = dict(env)
+    result.update(
+        {
+            "SSH_ASKPASS": path,
+            "SSH_ASKPASS_REQUIRE": "force" if force else "prefer",
+            "SAFO_ASKPASS_CONTEXT": askpass.prompt_text(model, f"{digest[:12]} {expiry}"),
+        }
+    )
+    return result
 
 
 def _clock() -> dt.datetime:
@@ -99,8 +129,14 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             "nonce": secrets.token_hex(16),
         }
     )
+    # stdin and stdout are pipes in sign; OpenSSH 10.6p2 ssh(1), 2026-12-08, documents prefer and force.
+    if args.no_gui:
+        raise ConfigError(_DIALOG_ERROR)
+    sign_env = _signing_environment(
+        ctx.env, challenge.model, challenge.brief_digest, stamp(expiry), True, force=args.gui
+    )
     try:
-        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, ctx.env)
+        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
         after = _clock()
         if not now <= after < expiry:
             raise ConfigError("challenge expired during signing")

@@ -62,6 +62,10 @@ _SIGNING_ENV = (
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "TERM",
+    "SAFO_ASKPASS_CONTEXT",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
 )
 _SSH_KEYGEN = ("/usr/bin/ssh-keygen", "/bin/ssh-keygen", "/usr/local/bin/ssh-keygen")
 
