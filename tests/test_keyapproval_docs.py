@@ -26,3 +26,13 @@ def test_key_approval_guidance_and_residual_risks() -> None:
     assert "token pass is the weaker method" in guide
     assert "enrolled and tested" in guide
     assert "forged token" in design
+
+
+def test_askpass_documentation_states_current_boundary() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/key-approval.md").read_text()
+    guide = (root / "docs/key-approval-apply.md").read_text()
+    assert "not connected to key approval" in design
+    assert "zenity then kdialog" in design
+    assert "owner's own command" in design
+    assert "`--gui` is not available" in guide

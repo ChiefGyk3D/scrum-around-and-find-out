@@ -23,6 +23,10 @@ When the agents configuration is loaded, its approval settings decide which know
 
 - Narrowed unavailable-approval denials to potentially gated models; clearly ungated models keep the degraded allow.
 
+## Prompt helper
+
+The standalone `safo-askpass` helper is not connected to key approval. It displays the prompt and supplied context in bounded text; the owner must read both before entering a secret because a same-user process can request a prompt. The helper should run only from the owner's own command. On Linux it selects zenity then kdialog, falling back to a terminal when available. macOS uses its native dialog, then a terminal. Windows support is second class and best effort through PowerShell; it may be unavailable.
+
 ## Signed record and verifier
 
 Use the existing canonical JSON function: sorted keys, no whitespace and ASCII

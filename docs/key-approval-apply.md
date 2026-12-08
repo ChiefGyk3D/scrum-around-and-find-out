@@ -74,6 +74,10 @@ These are owner-operated steps. They modify the trust files and the guard config
    key approval for gated models. Ungated work is unaffected, and the token remains available if enabled.
 
 
+## Graphical prompts
+
+`--gui` is not available in the current approval command. Continue using the terminal flow above. The standalone helper is not yet wired into it. On Linux, install zenity or kdialog for graphical helper prompts; macOS needs no extra dialog package. Windows support through PowerShell is best effort and may not work in every environment.
+
 ## Optional root-owned policy
 
 The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
