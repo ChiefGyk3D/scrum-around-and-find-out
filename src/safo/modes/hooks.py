@@ -2199,11 +2199,11 @@ def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
         elif count is None or count <= 0:
             reason = "key roster is unreadable or empty"
         else:
-            print("key-gate-active: yes")
+            output.write(sys.stdout, "key-gate-active: yes")
             return 0
     except Exception:
         reason = "key gate could not be checked"
-    print(f"key gate inactive: {reason}", file=sys.stderr)
+    output.write(sys.stderr, f"key gate inactive: {reason}")
     return 1
 
 

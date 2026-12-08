@@ -10,8 +10,30 @@ from typing import cast
 import pytest
 
 from safo import hooks as dispatch_hooks
+from safo import output
 from safo.context import LocalContext
 from safo.modes import hooks
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_probe_routes_through_output(monkeypatch: pytest.MonkeyPatch, active: bool) -> None:
+    import sys
+
+    calls: list[tuple[object, str]] = []
+    monkeypatch.setattr(output, "write", lambda stream, text: calls.append((stream, text)))
+    monkeypatch.setattr(
+        hooks, "load_agents_for", lambda *_: SimpleNamespace(hooks=SimpleNamespace(approval_method="key"))
+    )
+    monkeypatch.setattr(hooks, "installed_form", lambda *_: "new (safo-guard)")
+    monkeypatch.setattr(dispatch_hooks, "enrolled_key_count", lambda: 1 if active else 0)
+    assert hooks.run_key_gate_active(cast(LocalContext, SimpleNamespace()), argparse.Namespace()) == (
+        0 if active else 1
+    )
+    assert calls == [
+        (sys.stdout, "key-gate-active: yes")
+        if active
+        else (sys.stderr, "key gate inactive: key roster is unreadable or empty")
+    ]
 
 
 @pytest.mark.parametrize(
