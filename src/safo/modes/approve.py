@@ -45,7 +45,7 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
             or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
             or not info.st_mode & stat.S_IRUSR
-            or not Path(key + ".pub").is_file()
+            or (not key.endswith(".pub") and not Path(key + ".pub").is_file())
         ):
             raise ValueError
     except (OSError, ValueError):
@@ -107,7 +107,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     created = parse_stamp(challenge.created)
     if created is None or not created <= now < created + dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES):
         raise ConfigError("challenge expired")
-    expiry = min(now + dt.timedelta(minutes=15), created + dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES))
+    lifetime = dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES)
+    expiry = min(now + lifetime, created + lifetime)
 
     def stamp(value: dt.datetime) -> str:
         return value.isoformat(timespec="seconds").replace("+00:00", "Z")

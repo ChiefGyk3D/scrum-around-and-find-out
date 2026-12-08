@@ -96,3 +96,36 @@ def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytes
     record = keyapproval.parse(signed[0].decode())
     assert record.created == now + dt.timedelta(minutes=10)
     assert record.expires_at == now + dt.timedelta(minutes=15)
+
+
+def test_record_expiry_uses_shared_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
+    challenge = store.challenge("model-a", "brief", now)
+    key = tmp_path / "key"
+    key.touch(mode=0o600)
+    (tmp_path / "key.pub").touch()
+    signed: list[bytes] = []
+    monkeypatch.setattr(keyapproval, "CHALLENGE_LIFE_MINUTES", 30)
+    monkeypatch.setattr(approve, "_clock", lambda: now)
+
+    def sign(key: str, payload: bytes, *args: object) -> str:
+        signed.append(payload)
+        return "signature"
+
+    monkeypatch.setattr(geminisign, "sign", sign)
+    monkeypatch.setattr(keyapproval.Store, "put", lambda self, payload, signature: "id")
+    assert (
+        cli.main(
+            ["approve", challenge.brief_digest[:16]],
+            env={"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(key)},
+            out=Terminal(),
+            err=io.StringIO(),
+            stdin=Terminal("y\nreason\n"),
+            now=now,
+        )
+        == 0
+    )
+    assert json.loads(signed[0])["expires_at"] == (now + dt.timedelta(minutes=30)).isoformat().replace("+00:00", "Z")

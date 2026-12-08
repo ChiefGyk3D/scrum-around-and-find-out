@@ -337,3 +337,28 @@ def test_approve_list_without_key(tmp_path: Path) -> None:
     from safo import cli
 
     assert cli.main(["approve", "--list"], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=io.StringIO()) == 0
+
+
+def test_public_signing_key_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import io
+    import os
+
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    public = tmp_path / "key.pub"
+    public.touch(mode=0o600)
+    ctx = LocalContext(io.StringIO(), {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(key=str(public), agents="", agents_local="")
+    assert approve._signing_key(ctx, args) == str(public)
+    for invalid in ("relative.pub", str(tmp_path / "missing.pub"), str(tmp_path)):
+        args.key = invalid
+        with pytest.raises(ConfigError):
+            approve._signing_key(ctx, args)
+    args.key = str(public)
+    monkeypatch.setattr(os, "getuid", lambda: public.stat().st_uid + 1)
+    with pytest.raises(ConfigError):
+        approve._signing_key(ctx, args)
