@@ -361,3 +361,24 @@ def test_signing_failure_messages_do_not_start_child(
         env = {"DISPLAY": ":1"} if display else {}
         sign_env = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
         geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+
+
+def test_approve_real_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from safo import cli
+
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text("#!/bin/sh\nexit 99\n")
+    fake.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(SystemExit) as conflict:
+        cli.main(["approve", "--gui", "--no-gui"])
+    assert conflict.value.code != 0
+    assert "Choose --gui or --no-gui; run in a terminal with --no-gui." in capsys.readouterr().err
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(["approve", "--help"])
+    assert help_exit.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--gui" in help_text and "force the dialog" in help_text
+    assert "--no-gui" in help_text and "require terminal prompts" in help_text

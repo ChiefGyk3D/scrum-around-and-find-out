@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Show the signing prompt options in approval help and reject conflicting options with a fixed message.
+
 - Add graphical signing prompts for model approval, document `--gui` and `--no-gui` failures, and provide a harmless askpass self-test.
 
 - Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.

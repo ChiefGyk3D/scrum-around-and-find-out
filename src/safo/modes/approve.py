@@ -26,8 +26,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--key", default="")
     gui = parser.add_mutually_exclusive_group()
-    gui.add_argument("--gui", action="store_true")
-    gui.add_argument("--no-gui", action="store_true")
+    gui.add_argument("--gui", action="store_true", help="force the dialog")
+    gui.add_argument("--no-gui", action="store_true", help="require terminal prompts")
     add_agents_arguments(parser)
 
 
