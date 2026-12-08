@@ -860,7 +860,7 @@ def check_dispatch(
                 f"(hooks.approval_token) to the brief only once he has said yes; {APPROVAL_NOTE}"
             )
             if method == "key":
-                message = f"model {model} needs the maintainer's recorded OK."
+                message = "Approval is required."
             if store_unavailable:
                 message = "the approval store is unavailable"
             if recording_failed:
@@ -876,7 +876,12 @@ def check_dispatch(
                         Path("/etc/safo/model-revoked-signers"),
                     )
                     challenge = store.challenge(raw.lower(), prompt, dt.datetime.now(dt.UTC))
-                    message += f" Challenge {challenge.id}: run 'safo approve {challenge.id}' at a terminal."
+                    message += (
+                        f" Challenge {challenge.id}: run safo approve CHALLENGE_ID in a real terminal window; "
+                        "the assistant session interactive ! command has no terminal for PIN and touch. "
+                        "Set the key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file. "
+                        f"A challenge lasts {keyapproval.CHALLENGE_LIFE_MINUTES} minutes."
+                    )
                 except Exception:
                     message += " Approval state is unavailable."
             reasons.append(message)

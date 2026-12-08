@@ -153,14 +153,16 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     from safo.modes import approve
 
     monkeypatch.setattr(approve, "_clock", lambda: dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC))
+    (tmp_path / "key").touch()
+    (tmp_path / "key.pub").touch()
     env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
     now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
     out, err = Terminal(), io.StringIO()
     store = keyapproval.Store(
         tmp_path / ".local/state/safo/model-approvals", tmp_path / "signers", tmp_path / "revoked"
     )
-    challenge = store.challenge("model-a", "issue: example\nhello\x00world", now)
-    assert "\\u0000" in challenge.excerpt
+    challenge = store.challenge("model-a", "issue: example\nhello\\nworld\x1b\r", now)
+    assert "\\u001b" in challenge.excerpt
     assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now + dt.timedelta(minutes=2)) == 0
     assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 2 minutes"
     out.seek(0)
@@ -168,7 +170,8 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0
     assert not signed
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=Terminal("y\nbrief\n"), now=now) == 0
-    assert challenge.excerpt in out.getvalue() and challenge.issue in out.getvalue()
+    assert "issue: example\n    hello\n    world\\u001b\\r" in out.getvalue()
+    assert challenge.issue in out.getvalue()
     record = keyapproval.parse(signed[0][1].decode("ascii"))
     assert record.reason_sha256 == hashlib.sha256(b"brief").hexdigest()
     assert record.brief_digest == challenge.brief_digest
@@ -261,3 +264,76 @@ def test_challenge_digest_collisions_preserved(tmp_path: Path, monkeypatch: pyte
     second = store.challenge("model-a", "c", now)
     assert len(first.id) == 16
     assert {item.brief_digest for item in store.challenges(now)} == {first.brief_digest, second.brief_digest}
+
+
+def test_approve_missing_key_before_prompt(tmp_path: Path) -> None:
+    import datetime as dt
+    import io
+
+    from safo import cli
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self, *args: object, **kwargs: object) -> str:  # type: ignore[override]
+            raise AssertionError("prompt called before key validation")
+
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    store = keyapproval.Store(
+        tmp_path / ".local/state/safo/model-approvals", tmp_path / "signers", tmp_path / "revoked"
+    )
+    challenge = store.challenge("model-a", "issue: example", now)
+    out, err = Terminal(), io.StringIO()
+    assert (
+        cli.main(["approve", challenge.id], env={"HOME": str(tmp_path)}, out=out, err=err, stdin=Terminal(), now=now)
+        != 0
+    )
+    assert "--key" in err.getvalue() and "SAFO_APPROVAL_KEY" in err.getvalue()
+    assert "hooks.approval_key_file" in err.getvalue()
+    assert "Approve this dispatch?" not in out.getvalue()
+
+
+def test_approval_key_sources_and_invalid_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import io
+    from dataclasses import replace
+
+    from agentsdata import agents_with
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+    from safo.modes.approve import _signing_key
+
+    keys = [tmp_path / name for name in ("first", "second", "third")]
+    for key in keys:
+        key.touch()
+        Path(str(key) + ".pub").touch()
+    config = tmp_path / "agents.yaml"
+    config.touch()
+    doc = agents_with()
+    doc = replace(doc, hooks=replace(doc.hooks, approval_key_file=str(keys[2])))
+    monkeypatch.setattr(approve, "load_agents_for", lambda ctx, args: doc)
+    args = argparse.Namespace(key=str(keys[0]), agents=str(config), agents_local="")
+    ctx = LocalContext(
+        io.StringIO(), {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(keys[1])}, dt.datetime.now(dt.UTC)
+    )
+    assert _signing_key(ctx, args) == str(keys[0])
+    args.key = ""
+    assert _signing_key(ctx, args) == str(keys[1])
+    ctx = LocalContext(io.StringIO(), {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC))
+    assert _signing_key(ctx, args) == str(keys[2])
+    for invalid in ("relative", str(tmp_path / "missing"), str(tmp_path), str(tmp_path / "no-public")):
+        (tmp_path / "no-public").touch()
+        args.key = invalid
+        with pytest.raises(ConfigError, match=r"--key.*SAFO_APPROVAL_KEY.*hooks\.approval_key_file"):
+            _signing_key(ctx, args)
+
+
+def test_approve_list_without_key(tmp_path: Path) -> None:
+    import io
+
+    from safo import cli
+
+    assert cli.main(["approve", "--list"], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=io.StringIO()) == 0

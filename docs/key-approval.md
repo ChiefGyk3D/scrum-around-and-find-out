@@ -152,3 +152,5 @@ With a valid or absent policy, token mode preserves the original dispatch rules 
 For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
 
 A whole-run watchdog fires only when no decision is reached by its deadline. A stalled filesystem or policy read denies all Agent and Task dispatches until it clears, including in token mode; the watchdog flushes the denial and exits with status 0 after delivery. If another thread already claimed the decision, the watchdog leaves delivery and exit to that thread. Other tools receive nothing from the watchdog. Per-call time bounds remain in place.
+
+The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.approval_key_file`. The `safo approve --list` command needs no key.
