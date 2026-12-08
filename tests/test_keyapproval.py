@@ -302,11 +302,13 @@ def test_signing_flag_truth_table(
         expected.update(
             {
                 "SSH_ASKPASS": "/trusted/helper",
-                "SSH_ASKPASS_REQUIRE": "force" if gui else "prefer",
+                "SSH_ASKPASS_REQUIRE": "force",
                 "SAFO_ASKPASS_CONTEXT": "model | aaaaaaaaaaaa expiry",
                 "DISPLAY": ":1",
             }
         )
+    else:
+        expected["SSH_ASKPASS_REQUIRE"] = "never"
     assert result == expected
     import subprocess
 
@@ -382,3 +384,63 @@ def test_approve_real_cli_flags(
     help_text = capsys.readouterr().out
     assert "--gui" in help_text and "force the dialog" in help_text
     assert "--no-gui" in help_text and "require terminal prompts" in help_text
+
+
+@pytest.mark.parametrize("dialog", [False, True])
+def test_real_signing_prompt_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dialog: bool) -> None:
+    import os
+    import select
+    import subprocess
+    import time
+
+    pty = pytest.importorskip("pty")
+    if not Path("/usr/bin/ssh-keygen").is_file():
+        pytest.skip("system signing tool unavailable")
+    from safo import askpass
+    from safo.modes import approve
+
+    key = tmp_path / "key"
+    subprocess.run(  # noqa: S603 - fixed system tool and temporary key
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "test-passphrase", "-f", str(key)], check=True
+    )
+    called = tmp_path / "called"
+    helper = tmp_path / "helper"
+    helper.write_text(f"#!/bin/sh\nprintf called > '{called}'\nprintf 'test-passphrase\\n'\n")
+    helper.chmod(0o700)
+    monkeypatch.setattr(askpass, "askpass_path", lambda: str(helper))
+    monkeypatch.setattr(askpass, "choose_backend", lambda *args: "zenity")
+    env = {"HOME": str(tmp_path), "DISPLAY": ":1", "SSH_ASKPASS": str(helper), "TERM": "xterm"}
+    sign_env = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=dialog, no_gui=False, tty=True)
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            geminisign.sign(str(key), b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except Exception:
+            os._exit(1)
+        os._exit(0)
+    output = b""
+    deadline = time.monotonic() + 10
+    status = None
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    data = b""
+                output += data
+                if b"Enter passphrase" in data:
+                    os.write(master, b"test-passphrase\n")
+            done, value = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = value
+                break
+        if status is None:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+    finally:
+        os.close(master)
+    assert status == 0, output
+    assert called.exists() is dialog
+    assert (b"Enter passphrase" in output) is not dialog

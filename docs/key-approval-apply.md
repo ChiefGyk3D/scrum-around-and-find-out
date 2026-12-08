@@ -118,3 +118,5 @@ A same-user attacker who can edit the SAFO configuration or the gated-agent defi
 guarantee depends on guard files being protected by the hooks and by file ownership. The optional root-owned policy source protects its configured floor and additional models. Deleting a consumed marker can permit replay only for the same brief within the
 approval lifetime. The owner must compare the challenge digest prefix in the terminal with the one in the session's
 denial message before approving. Software keys are refused.
+
+A Qt display error followed by `incorrect passphrase supplied` can result when piped signing input makes OpenSSH select askpass despite a controlling terminal. SAFO now forces terminal prompting with `SSH_ASKPASS_REQUIRE=never` and removes `SSH_ASKPASS` in that case.

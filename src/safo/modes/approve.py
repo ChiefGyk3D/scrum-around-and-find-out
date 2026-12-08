@@ -64,6 +64,7 @@ def _signing_environment(
         raise ConfigError(_TERMINAL_ERROR)
     result = {name: env[name] for name in ("HOME", "SSH_AUTH_SOCK", "SSH_SK_PROVIDER", "TERM") if name in env}
     if not dialog:
+        result["SSH_ASKPASS_REQUIRE"] = "never"
         return result
     path = askpass.askpass_path()
     if not path or not Path(path).is_absolute():
@@ -77,7 +78,7 @@ def _signing_environment(
     result.update(
         {
             "SSH_ASKPASS": path,
-            "SSH_ASKPASS_REQUIRE": "force" if gui else "prefer",
+            "SSH_ASKPASS_REQUIRE": "force",
             "SAFO_ASKPASS_CONTEXT": askpass.prompt_text(model, f"{digest[:12]} {expiry}"),
         }
     )
