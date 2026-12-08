@@ -626,8 +626,8 @@ def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | No
             base = str(Path.home() / ".local" / "state")
         store = keyapproval.Store(
             Path(base) / "safo" / "model-approvals",
-            Path("/etc/safo/model-allowed-signers"),
-            Path("/etc/safo/model-revoked-signers"),
+            MODEL_SIGNERS,
+            MODEL_REVOKED,
         )
         approval = store.find_valid(
             model, brief_digest, dt.datetime.now(dt.UTC), **({"deadline": deadline} if deadline is not None else {})
@@ -872,8 +872,8 @@ def check_dispatch(
                         base = str(Path.home() / ".local" / "state")
                     store = keyapproval.Store(
                         Path(base) / "safo" / "model-approvals",
-                        Path("/etc/safo/model-allowed-signers"),
-                        Path("/etc/safo/model-revoked-signers"),
+                        MODEL_SIGNERS,
+                        MODEL_REVOKED,
                     )
                     challenge = store.challenge(raw.lower(), prompt, dt.datetime.now(dt.UTC))
                     message += (
