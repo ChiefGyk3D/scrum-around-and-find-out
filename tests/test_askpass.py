@@ -135,3 +135,14 @@ def test_console_script_with_fake_backend(tmp_path: Path) -> None:
     env = {"PATH": str(tmp_path), "PYTHONPATH": str(root / "src")}
     result = subprocess.run([str(script), "Enter PIN:"], env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert result.returncode == 0 and result.stdout == "fake-answer\n" and result.stderr == ""
+
+
+@pytest.mark.parametrize(("returncode", "expected", "status"), [(0, "ok\n", 0), (1, "cancelled\n", 1)])
+def test_selftest_never_prints_dialog_answer(returncode: int, expected: str, status: int) -> None:
+    def runner(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "SAFO test" in args
+        return subprocess.CompletedProcess(args, returncode, "private input\n", "")
+
+    out, err = io.StringIO(), io.StringIO()
+    assert askpass.main(["askpass", "--selftest"], {}, "linux", lambda n: n, runner, out, err) == status
+    assert out.getvalue() == expected and err.getvalue() == ""

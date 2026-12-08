@@ -25,7 +25,7 @@ When the agents configuration is loaded, its approval settings decide which know
 
 ## Prompt helper
 
-The standalone `safo-askpass` helper is not connected to key approval. It displays the prompt and supplied context in bounded text; the owner must read both before entering a secret because a same-user process can request a prompt. The helper should run only from the owner's own command. On Linux it selects zenity then kdialog, falling back to a terminal when available. macOS uses its native dialog, then a terminal. Windows support is second class and best effort through PowerShell; it may be unavailable.
+The `safo-askpass` helper supplies hidden PIN and passphrase prompts during key approval. Its dialog shows the prompt, model, brief digest prefix and expiry. It displays the prompt and supplied context in bounded text; the owner must read both before entering a secret because a same-user process can request a prompt. The helper should run only from the owner's own command. On Linux it selects zenity then kdialog, falling back to a terminal when available. macOS uses its native dialog, then a terminal. Windows support is second class and best effort through PowerShell; it may be unavailable.
 
 ## Signed record and verifier
 
@@ -156,3 +156,5 @@ With a valid or absent policy, token mode preserves the original dispatch rules 
 For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
 
 A whole-run watchdog fires only when no decision is reached by its deadline. A stalled filesystem or policy read denies all Agent and Task dispatches until it clears, including in token mode; the watchdog flushes the denial and exits with status 0 after delivery. If another thread already claimed the decision, the watchdog leaves delivery and exit to that thread. Other tools receive nothing from the watchdog. Per-call time bounds remain in place.
+
+During signing SAFO sets `SSH_ASKPASS` to the checked helper, `SSH_ASKPASS_REQUIRE` to `prefer` (or `force` with `--gui`), and `SAFO_ASKPASS_CONTEXT` to the model, digest prefix and expiry. If a dialog is unavailable, approval fails with “dialog unavailable; run in a terminal or install zenity or kdialog”. Cancellation or helper failure reports “SAFO askpass failed.” Signing and verification failures refuse gated approval; ungated work remains available.

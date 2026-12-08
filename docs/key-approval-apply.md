@@ -76,7 +76,11 @@ These are owner-operated steps. They modify the trust files and the guard config
 
 ## Graphical prompts
 
-`--gui` is not available in the current approval command. Continue using the terminal flow above. The standalone helper is not yet wired into it. On Linux, install zenity or kdialog for graphical helper prompts; macOS needs no extra dialog package. Windows support through PowerShell is best effort and may not work in every environment.
+The approval command uses the helper for signing prompts. Use `safo approve --gui CHALLENGE_ID` to force graphical askpass selection when OpenSSH would otherwise prefer another input; without it SAFO requests `prefer`. `--no-gui` currently refuses approval because signing needs the helper. Confirmation and the reason stay in the terminal. Read the dialog prompt and context before entering a PIN or passphrase.
+
+On Linux, install zenity or kdialog using your distribution package manager and start a graphical session; SAFO checks for zenity first. macOS uses its native dialog without an extra package. Windows support is second class and best effort: make PowerShell available, start an interactive session, and test the helper; it may be unavailable.
+
+To test the dialog without signing or approving anything, run `safo-askpass --selftest` from your own terminal. The dialog is labelled as a test; enter no secret. It prints only `ok` or `cancelled`.
 
 ## Optional root-owned policy
 

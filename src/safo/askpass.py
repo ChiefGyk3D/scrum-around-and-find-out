@@ -108,6 +108,11 @@ def main(
     """Implement the OpenSSH askpass output contract."""
     try:
         raw = argv[1]
+        if raw == "--selftest":
+            backend = choose_backend(platform, which, sys.stdin.isatty())
+            answer = run_dialog(backend, "SAFO test", "Test dialog; enter no secret.", runner)
+            stdout.write("ok\n" if answer is not None else "cancelled\n")
+            return 0 if answer is not None else 1
         backend = choose_backend(platform, which, sys.stdin.isatty())
         answer = run_dialog(
             backend, f"SAFO {_kind(raw)}", prompt_text(raw, environ.get("SAFO_ASKPASS_CONTEXT", "")), runner

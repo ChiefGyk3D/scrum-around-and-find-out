@@ -14,6 +14,8 @@
 
 ## Unreleased
 
+- Add graphical signing prompts for model approval and a harmless askpass self-test.
+
 - Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
 
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
