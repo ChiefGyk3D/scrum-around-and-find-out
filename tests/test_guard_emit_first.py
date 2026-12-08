@@ -2807,10 +2807,10 @@ def test_the_whole_guard_exits_two_at_once_when_the_notice_read_blocks_after_dec
     monkeypatch.setattr(mod, "budget_points", lambda begun: (begun + 7.0, begun + 8.0, begun + 9.0))
     real_notices = mod.read_notices
 
-    def late(folder: Any, path: Any, wants_first: bool, run: Any) -> Any:
+    def late(folder: Any, path: Any, wants_first: bool, run: Any, home: Any = None) -> Any:
         assert run.deny, "the denial is computed before the notices are read"
         run.decide_by = time.monotonic() - 0.001  # time passed while the verdict was computed
-        return real_notices(folder, path, wants_first, run)
+        return real_notices(folder, path, wants_first, run, home)
 
     monkeypatch.setattr(mod, "read_notices", late)
     out = Stream()
