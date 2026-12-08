@@ -1,5 +1,6 @@
 - Accept private primary-group writable log directories while rejecting unsafe entries.
 - Recognize older local usage records, including calls without a status, while preserving counts-only reporting.
+- Isolate key approval tests from machine trust and key paths.
 - Isolate in-process guard tests from watchdog timing while retaining deadline coverage.
 - Link approval guidance and the changelog from the documentation indexes.
 - Restore blocking exit status for every undelivered computed denial.
