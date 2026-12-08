@@ -1,4 +1,5 @@
 - Accept private primary-group writable log directories while rejecting unsafe entries.
+- Correct CLI routing for the key gate probe.
 - Recognize older local usage records, including calls without a status, while preserving counts-only reporting.
 - Isolate key approval tests from machine trust and key paths.
 - Isolate in-process guard tests from watchdog timing while retaining deadline coverage.
