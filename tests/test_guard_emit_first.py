@@ -677,7 +677,8 @@ def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker
     [row] = lines(out.buffered)
     text = row["hookSpecificOutput"]["additionalContext"]
     shown = json.loads(text[text.index("{") :])["diagnostic"]
-    assert shown.split("; ") == ["mode", mod.LOG_FAILED_NOTICE, mod.BUDGET_NOTICE, "reprobe-skipped"]
+    assert shown.startswith(f"mode; {mod.LOG_FAILED_NOTICE}")
+    assert shown.endswith(f"; {mod.BUDGET_NOTICE}; reprobe-skipped")
 
 
 def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
@@ -771,7 +772,8 @@ def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
         thread.join(timeout=5)
     assert len(results) == 8 and all(results)
     pending = mod.log_failure_pending(tmp_path)
-    assert pending is not None and "PermissionError" in pending[0] and pending[1] is not None
+    assert pending is not None and pending[1] is not None
+    assert pending[0] == f"{mod.LOG_FAILED_NOTICE} (PermissionError, EACCES; directory {tmp_path})"
     mod.clear_log_failure(tmp_path, pending[1])
     assert mod.log_failure_pending(tmp_path) is None
     assert not list(tmp_path.iterdir())
