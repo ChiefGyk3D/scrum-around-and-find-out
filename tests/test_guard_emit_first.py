@@ -43,7 +43,7 @@ from meterdata import NOW
 from safo import hooks as core
 from safo.agentsfile import load_agents_merged
 from safo.context import LocalContext
-from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, warning_for
+from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, state_dir, warning_for
 from safo.hooks import append_log, log_record, notice_path, state_path
 from safo.localfiles import load_agents_for
 from safo.modes import hooks as mod
@@ -677,7 +677,8 @@ def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker
     [row] = lines(out.buffered)
     text = row["hookSpecificOutput"]["additionalContext"]
     shown = json.loads(text[text.index("{") :])["diagnostic"]
-    assert shown.split("; ") == ["mode", mod.LOG_FAILED_NOTICE, mod.BUDGET_NOTICE, "reprobe-skipped"]
+    assert shown.startswith(f"mode; {mod.LOG_FAILED_NOTICE}")
+    assert shown.endswith(f"; {mod.BUDGET_NOTICE}; reprobe-skipped")
 
 
 def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
@@ -723,6 +724,89 @@ def test_the_next_dispatch_says_the_previous_log_write_failed_once(
     third = Stream()
     mod.run_guard(context(_private_home, dispatch(model=None), third), namespace(agents))
     assert mod.LOG_FAILED_NOTICE not in third.buffered
+
+
+def test_log_failure_reports_safe_cause_until_append_succeeds(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_probe(_private_home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+
+    calls = 0
+    marker_during_append: list[bool] = []
+
+    def fail(*a: Any, **k: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            marker_during_append.append(marker(_private_home).exists())
+        raise PermissionError(13, "secret brief must not appear")
+
+    monkeypatch.setattr(mod, "append_log", fail)
+    assert mod.run_guard(context(_private_home, dispatch(model=None), Stream()), namespace(agents)) == 0
+    second = Stream()
+    assert mod.run_guard(context(_private_home, dispatch(model=None), second), namespace(agents)) == 0
+    assert "PermissionError" in second.buffered and "EACCES" in second.buffered
+    assert "secret brief" not in second.buffered
+    assert marker(_private_home).exists() and marker_during_append == [True]
+    monkeypatch.setattr(mod, "append_log", lambda *a, **k: None)
+    third = Stream()
+    mod.run_guard(context(_private_home, dispatch(model=None), third), namespace(agents))
+    assert "PermissionError" in third.buffered and not marker(_private_home).exists()
+
+
+@pytest.mark.parametrize("state_location", ["default", "xdg-home", "outside"])
+def test_log_failure_notice_abbreviates_configured_home(
+    tmp_path: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, state_location: str
+) -> None:
+    home = tmp_path / "configured-home"
+    home.mkdir(mode=0o700)
+    set_probe(home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+    out = Stream()
+    ctx = context(home, dispatch(model=None), out)
+    env = dict(ctx.env)
+    if state_location != "default":
+        env["XDG_STATE_HOME"] = str(home / "custom-state" if state_location == "xdg-home" else tmp_path / "outside")
+    ctx.env = env
+    folder = state_dir(env)
+    assert folder is not None
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    assert mod.write_log_failed(folder, PermissionError(13, "private"))
+    mod.run_guard(ctx, namespace(agents))
+    assert str(home) not in out.buffered
+    assert str(tmp_path) not in out.buffered
+    expected = "~/" if state_location != "outside" else "directory safo/hooks"
+    assert expected in out.buffered
+
+
+def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
+    barrier = threading.Barrier(8)
+    results: list[bool] = []
+
+    def writer() -> None:
+        barrier.wait(timeout=5)
+        results.append(mod.write_log_failed(tmp_path, PermissionError(13, "private")))
+
+    threads = [threading.Thread(target=writer) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(results) == 8 and all(results)
+    pending = mod.log_failure_pending(tmp_path)
+    assert pending is not None and pending[1] is not None
+    assert (
+        pending[0]
+        == f"{mod.LOG_FAILED_NOTICE} (PermissionError, EACCES; directory {tmp_path.parent.name}/{tmp_path.name})"
+    )
+    mod.clear_log_failure(tmp_path, pending[1])
+    assert mod.log_failure_pending(tmp_path) is None
+    assert not list(tmp_path.iterdir())
 
 
 def test_an_exception_after_the_decision_was_attempted_adds_no_diagnostic_line(
@@ -1691,7 +1775,7 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
         mode="seam",
         block=block,
         fail=fail,
-        extra_env={"SAFO_CHILD_WITNESS": str(witness)},
+        extra_env={"SAFO_CHILD_WITNESS": str(witness), "SAFO_CHILD_APPEND_SUCCESS": "1" if step == "clear" else ""},
     )
     [row] = rows
     assert denied(row), "the decision was delivered before the blocked step"
@@ -1699,6 +1783,8 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
     # the step really was reached (and was then blocked for good): the test is not passing because it never ran
     reached = {"quarantine": "append_log", "marker-write": "write_log_failed"}.get(step, block.split(".")[1])
     assert (witness / reached).exists(), f"{reached} was never entered: nothing was blocked"
+    if step == "clear":
+        assert (witness / "append_log").exists(), "the successful append must precede clearing"
     release_and_compare(folder, tmp_path)
 
 
@@ -2721,10 +2807,10 @@ def test_the_whole_guard_exits_two_at_once_when_the_notice_read_blocks_after_dec
     monkeypatch.setattr(mod, "budget_points", lambda begun: (begun + 7.0, begun + 8.0, begun + 9.0))
     real_notices = mod.read_notices
 
-    def late(folder: Any, path: Any, wants_first: bool, run: Any) -> Any:
+    def late(folder: Any, path: Any, wants_first: bool, run: Any, home: Any = None) -> Any:
         assert run.deny, "the denial is computed before the notices are read"
         run.decide_by = time.monotonic() - 0.001  # time passed while the verdict was computed
-        return real_notices(folder, path, wants_first, run)
+        return real_notices(folder, path, wants_first, run, home)
 
     monkeypatch.setattr(mod, "read_notices", late)
     out = Stream()

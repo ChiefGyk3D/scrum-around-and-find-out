@@ -20,6 +20,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime as dt
+import errno
 import io
 import json
 import math
@@ -644,7 +645,8 @@ def emit_then_persist(
     - if a pre-decision worker overran and was left running (`run.overran`), the process ENDS at once through hard_exit:
       nothing more is started, so the left-behind worker cannot resume and write anything;
     - otherwise the audit and decision writes (refresh the binding's age, clear the marker whose notice was in the
-      line, claim the probe notice, append the log, record a failed append) run in ONE worker that the main thread waits
+      line after a successful append, claim the probe notice, append the log, record a failed append) run in ONE worker
+      that the main thread waits
       for only until just past the hard limit; if it is not done by then the process ENDS through hard_exit. A call
       that is blocked then can never resume, and none is started after the exit. The append waits no longer than the
       setting and never past `run.hard`. A failed or skipped append leaves a marker that the next guard run reports; it
@@ -659,9 +661,6 @@ def emit_then_persist(
         if refresh is not None:  # keep the binding out of the prune: a hint
             with contextlib.suppress(Exception):
                 refresh_bound_repo(refresh)
-        if delivered and clear_marker is not None:  # its notice was in the delivered line
-            with contextlib.suppress(Exception):
-                clear_log_failure(folder, clear_marker)
         if delivered and claim is not None:  # the probe notice was in the delivered line
             with contextlib.suppress(Exception):
                 claim_notice(claim)
@@ -672,9 +671,12 @@ def emit_then_persist(
             if wait < MIN_LOG_WAIT_SECONDS:
                 raise TimeoutError("out of time")
             append_log(folder / guardlog.LOG_NAME, record, lock_timeout=wait)
-        except Exception:
+            if delivered and clear_marker is not None:
+                with contextlib.suppress(Exception):
+                    clear_log_failure(folder, clear_marker)
+        except Exception as exc:
             with contextlib.suppress(Exception):
-                write_log_failed(folder)
+                write_log_failed(folder, exc)
         if after_emit is not None:  # last and optional: the audit writes come first; this never changes the line
             with contextlib.suppress(Exception):
                 after_emit()
@@ -795,7 +797,7 @@ def marker_present(dfd: int) -> bool:
         return False
 
 
-def write_log_failed(folder: Path | None) -> bool:
+def write_log_failed(folder: Path | None, error: Exception | None = None) -> bool:
     """Record a failure. The first install is an atomic rename of a fresh file (new token, new inode) over the marker,
     so every failure has its own identity and an older run's clear cannot erase it. The marker name itself is never
     opened for writing. If the rename fails because something (a directory) is in the way, only that observed blocker is
@@ -811,7 +813,11 @@ def write_log_failed(folder: Path | None) -> bool:
             temp = f".{LOG_FAILED_NAME}.{os.urandom(6).hex()}"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
             try:
-                os.write(fd, f"{os.getpid()} {os.urandom(8).hex()}\n".encode())
+                kind = type(error).__name__ if type(error).__module__ == "builtins" else "Exception"
+                number = error.errno if isinstance(error, OSError) else None
+                code = errno.errorcode.get(number, "unknown") if type(number) is int else "unknown"
+                detail = f" {kind} {code}" if error is not None else ""
+                os.write(fd, f"{os.getpid()} {os.urandom(8).hex()}{detail}\n".encode())
             finally:
                 os.close(fd)
             if attempt:  # the retry never overwrites: a newer marker wins; no hard links: not recorded
@@ -833,7 +839,7 @@ def write_log_failed(folder: Path | None) -> bool:
         os.close(dfd)
 
 
-def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
+def log_failure_pending(folder: Path | None, home: Path | None = None) -> tuple[str, Ident | None] | None:
     """READ-ONLY observation of the marker: (notice, identity) or None. A usable marker gives LOG_FAILED_NOTICE; junk at
     its name (directory, FIFO, link, foreign or loose-mode file) gives LOG_MARKER_UNUSABLE. The identity is what was
     observed (from the descriptor, for an opened file). Nothing is changed here, so a worker that is left running cannot
@@ -854,12 +860,24 @@ def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
             fd = -1  # a link, or something that cannot be opened: judged by lstat below
         try:
             info = os.fstat(fd) if fd >= 0 else os.lstat(LOG_FAILED_NAME, dir_fd=dfd)
+            content = os.read(fd, 256).decode("ascii", errors="replace") if fd >= 0 and sane_marker(info) else ""
         except OSError:
             return None
         finally:
             if fd >= 0:
                 os.close(fd)
-        return (LOG_FAILED_NOTICE if sane_marker(info) else LOG_MARKER_UNUSABLE, marker_ident(info))
+        notice = LOG_FAILED_NOTICE if sane_marker(info) else LOG_MARKER_UNUSABLE
+        match = re.fullmatch(r"[0-9]+ [0-9a-f]{16} ([A-Za-z]{1,40}) ([A-Z0-9]{1,20}|unknown)\n", content)
+        if match and folder is not None:
+            normalized = Path(os.path.normpath(folder))
+            configured = Path(os.path.normpath(home)) if home is not None else None
+            if configured is not None and configured.is_absolute() and normalized.is_relative_to(configured):
+                relative = normalized.relative_to(configured)
+                location = "~" if relative == Path(".") else f"~/{relative}"
+            else:
+                location = "/".join(normalized.parts[-2:]).lstrip("/")
+            notice += f" ({match.group(1)}, {match.group(2)}; directory {location})"
+        return notice, marker_ident(info)
     finally:
         os.close(dfd)
 
@@ -986,7 +1004,7 @@ def bounded_reprobe(
     return (fresh if done else None), not done
 
 
-def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run) -> Seen:
+def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run, home: Path | None = None) -> Seen:
     """The two state-folder operations that sit between a computed decision and its emit, under a bound: the
     first-notice flag (only when the probe is not healthy) and the marker inspection. Neither may hold a deny back
     past NOTICE_IO_CAP_SECONDS (and not past the hard limit; nothing at all once decide_by has passed). If they do
@@ -996,7 +1014,7 @@ def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run:
 
     def work() -> Seen:
         first = bool(wants_first and (path is None or notice_unclaimed(path)))
-        return Seen(first, log_failure_pending(folder))
+        return Seen(first, log_failure_pending(folder, home))
 
     done, result = run_bounded(work, budget, run)
     return result if done and result is not None else Seen(skipped=True)
@@ -1627,7 +1645,13 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     run.deny = decision == "deny"  # known from here on: an unexpected failure before the emit must still block
     # One visible notice per session for a probe that cannot be trusted; every dispatch is still logged with its health.
     # No state I/O at all after a slow state folder.
-    seen = Seen() if slow else read_notices(folder, path, health != "healthy", run)
+    seen = (
+        Seen()
+        if slow
+        else read_notices(
+            folder, path, health != "healthy", run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None
+        )
+    )
     marker = seen.marker
     # Every applicable notice goes in the line, highest priority first; the marker is cleared only once its notice is
     # in a delivered line, so a higher-priority notice never consumes it.
@@ -1727,7 +1751,11 @@ def lead_wait(
     run.capture_verdict = decision
     run.capture_rule = LEAD_WAITS
     run.deny = decision == "deny"
-    seen = Seen() if slow else read_notices(folder, path, False, run)  # bounded; none after a slow state folder
+    seen = (
+        Seen()
+        if slow
+        else read_notices(folder, path, False, run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None)
+    )  # bounded; none after a slow state folder
     marker = seen.marker
     notices: list[tuple[str, str]] = []
     if mode_state == "slow":
