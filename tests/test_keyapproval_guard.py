@@ -86,7 +86,20 @@ def test_denial_writes_escaped_challenge(tmp_path: object, monkeypatch: pytest.M
     verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": prompt}, False)
     ident = keyapproval.digest("opus", prompt)[:12]
     assert hooks.APPROVAL in verdict.rules
-    assert ident in " ".join(verdict.reasons)
+    message = " ".join(verdict.reasons)
+    assert ident in message
+    for fact in (
+        "safo approve CHALLENGE_ID",
+        "--key",
+        "SAFO_APPROVAL_KEY",
+        "hooks.approval_key_file",
+        "real terminal",
+        "interactive !",
+        "PIN and touch",
+        f"{keyapproval.CHALLENGE_LIFE_MINUTES} minutes",
+    ):
+        assert fact in message
+    assert "issue: example" not in message
     store = keyapproval.Store(path / "safo/model-approvals", path / "signers", path / "revoked")
     import datetime as dt
 
