@@ -36,3 +36,24 @@ def test_askpass_documentation_states_current_boundary() -> None:
     assert "zenity then kdialog" in design
     assert "owner's own command" in design
     assert "`--no-gui` to require terminal prompts" in guide
+
+
+def test_graphical_flags_and_failures_match_implementation() -> None:
+    from safo.modes import approve
+
+    root = Path(__file__).resolve().parents[1]
+    guide = (root / "docs/key-approval-apply.md").read_text()
+    source = (root / "src/safo/modes/approve.py").read_text()
+    for flag in ("--gui", "--no-gui"):
+        assert f'"{flag}"' in source
+        assert f"`{flag}`" in guide
+    for message in (
+        approve._HELPER_ERROR,
+        approve._BACKEND_ERROR,
+        approve._DISPLAY_ERROR,
+        approve._TERMINAL_ERROR,
+        approve._FLAGS_ERROR,
+        "SAFO askpass failed.",
+    ):
+        assert message in guide
+    assert '"SAFO askpass failed.\\n"' in (root / "src/safo/askpass.py").read_text()

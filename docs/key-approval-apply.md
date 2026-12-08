@@ -78,9 +78,20 @@ These are owner-operated steps. They modify the trust files and the guard config
 
 The approval command uses terminal signing prompts when a controlling terminal is available. Use `--gui` to force the dialog, or `--no-gui` to require terminal prompts. Without a controlling terminal, the default uses the dialog if available. Confirmation and the reason stay in the terminal. Read the dialog prompt and context before entering a PIN or passphrase.
 
-On Linux, install zenity or kdialog using your distribution package manager and start a graphical session; SAFO checks for zenity first. macOS uses its native dialog without an extra package. Windows support is second class and best effort: make PowerShell available, start an interactive session, and test the helper; it may be unavailable.
+With neither flag, a controlling terminal selects terminal prompts; without one, a usable dialog is required. `--gui` requires a usable dialog even with a terminal. `--no-gui` requires a controlling terminal. The flags cannot be combined; a missing required path fails closed.
+
+On Linux, install the `zenity` or `kdialog` package using your distribution package manager and start a graphical session; SAFO checks for zenity first. macOS uses its native dialog without an extra package. Windows support is second class and best effort: make PowerShell available, start an interactive session, and test the helper; it may be unavailable.
 
 To test the dialog without signing or approving anything, run `safo-askpass --selftest` from your own terminal. The dialog is labelled as a test; enter no secret. It prints only `ok` or `cancelled`.
+
+Failures use these fixed messages and refuse approval:
+
+- `Dialog helper unavailable; run in a terminal with --no-gui.`: the checked helper is missing or unusable.
+- `Dialog backend unavailable; install zenity or kdialog, or run in a terminal with --no-gui.`: no supported dialog backend was found.
+- `Graphical display unavailable; run in a terminal with --no-gui.`: the graphical display is unavailable.
+- `Terminal unavailable; run in a terminal with --no-gui.`: a required controlling terminal is unavailable.
+- `Choose --gui or --no-gui; run in a terminal with --no-gui.`: both flags were selected.
+- `SAFO askpass failed.`: the helper was cancelled or failed.
 
 ## Optional root-owned policy
 
