@@ -726,3 +726,5 @@ Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the r
   separate, explicit step after the release.
 
 - Ready board reads use bounded filtered REST listings for queued and running work.
+
+- Add a standalone hidden-input askpass dialog helper for future key approval integration.
