@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Add a read-only key gate probe for marker compatibility with an explicit success output contract (#953).
+
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
 
 - Fix (#919): read ready work through filtered REST listings with a 12-call cap and a six-second deadline, without GraphQL budget.
