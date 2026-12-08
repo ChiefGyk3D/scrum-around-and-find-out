@@ -75,3 +75,81 @@ def test_probe_does_not_touch_approval_or_log(
     assert approval.read_text() == "approval"
     assert log.read_text() == "log"
     assert capsys.readouterr().out == "key-gate-active: yes\n"
+
+
+@pytest.mark.parametrize("case", ["active", "token", "no_guard", "empty", "unreadable"])
+def test_real_cli_key_gate(tmp_path: object, case: str) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from geminidata import fake_sk_key
+    from hooksdata import agents_file
+    from safo import geminisign
+
+    root = Path(str(tmp_path))
+    agents = agents_file(root / "agents", approval_method="token" if case == "token" else "key")
+    settings = root / "settings"
+    settings.write_text(
+        json.dumps(dispatch_hooks.merge_settings({}, "safo hooks probe", "safo-guard")[0] if case != "no_guard" else {})
+    )
+    signers = root / "signers"
+    revoked = root / "revoked"
+    revoked.write_text("")
+    _, key = fake_sk_key()
+    signers.write_text(
+        "invalid\n"
+        if case == "unreadable"
+        else ""
+        if case == "empty"
+        else f'# safo: owner require-pin\nowner namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+        f"sk-ssh-ed25519@openssh.com {key}\n"
+    )
+    (root / "sitecustomize.py").write_text(
+        "import os\nfrom pathlib import Path\nfrom safo import hooks, geminisign\n"
+        "hooks.MODEL_SIGNERS = Path(os.environ['HOME']) / 'signers'\n"
+        "hooks.MODEL_REVOKED = Path(os.environ['HOME']) / 'revoked'\n"
+        "hooks.APPROVAL_POLICY_PATH = Path(os.environ['HOME']) / 'policy'\n"
+        "from safo import agentsfile\n"
+        "agentsfile.read_trusted_regular_file = lambda p, limit: Path(p).read_bytes()\n"
+        "geminisign.read_trust_file = lambda p, uid, what: Path(p).read_bytes()\n"
+        "original = geminisign.Trust\n"
+        "geminisign.Trust = lambda *a, **kw: original(*a, uid=os.getuid(), **kw)\n"
+    )
+    env = {"HOME": str(root), "PATH": os.environ.get("PATH", ""), "PYTHONPATH": f"{root}{os.pathsep}src"}
+    result = subprocess.run(  # noqa: S603 - the interpreter and arguments are controlled by the test
+        [
+            sys.executable,
+            "-m",
+            "safo",
+            "hooks",
+            "key-gate-active",
+            "--agents",
+            str(agents),
+            "--settings",
+            str(settings),
+        ],
+        env=env,
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if case == "active" else 1)
+    assert result.stdout == ("key-gate-active: yes\n" if case == "active" else "")
+    assert result.stderr == (
+        ""
+        if case == "active"
+        else {
+            "token": "key gate inactive: key method is not configured\n",
+            "no_guard": "key gate inactive: dispatch guard is not installed\n",
+            "empty": "key gate inactive: key roster is unreadable or empty\n",
+            "unreadable": "key gate inactive: key roster is unreadable or empty\n",
+        }[case]
+    )
+
+
+def test_old_guard_line_still_routes() -> None:
+    assert hooks.guard_words(["hooks", "guard", "--agents", "example"]) == ["--agents", "example"]

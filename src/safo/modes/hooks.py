@@ -1129,6 +1129,7 @@ TOP_LEVEL_COMMANDS = (
     "validate",
 )
 HOOKS_SUBCOMMANDS = (
+    "key-gate-active",
     "install",
     "probe",
     "stop",
