@@ -285,3 +285,47 @@ def pytest_terminal_summary(terminalreporter: Any) -> None:
         terminalreporter.write_sep(
             "=", f"{skipped} test(s) skipped: {sshkeygen_gate.REASON} (marker {sshkeygen_gate.MARKER})"
         )
+
+
+@pytest.fixture(autouse=True)
+def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep approval tests away from machine trust and key files."""
+    if not (
+        request.node.name
+        and (
+            request.path.name.startswith("test_keyapproval")
+            or request.path.name.startswith("test_askpass")
+            or request.path.name == "test_approve_command.py"
+        )
+    ):
+        return
+    import builtins
+    import functools
+    import pwd
+
+    from safo import hooks
+
+    real_home = pwd.getpwuid(os.getuid()).pw_dir
+    forbidden = ("/etc/safo", os.path.join(real_home, ".ssh", "safo-model-approval"))
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
+
+    def guard(func: Any) -> Any:
+        @functools.wraps(func)
+        def checked(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(path, (str, bytes, os.PathLike)):
+                value = os.path.abspath(os.fsdecode(path))
+                if any(value == prefix or value.startswith(prefix + os.sep) for prefix in forbidden):
+                    raise AssertionError(f"real approval path accessed: {value}")
+            return func(path, *args, **kwargs)
+
+        return checked
+
+    for owner, names in (
+        (builtins, ("open",)),
+        (os, ("stat", "lstat", "scandir", "listdir", "open")),
+        (Path, ("open", "stat", "lstat", "iterdir", "read_text", "read_bytes", "write_text", "write_bytes")),
+    ):
+        for name in names:
+            monkeypatch.setattr(owner, name, guard(getattr(owner, name)))

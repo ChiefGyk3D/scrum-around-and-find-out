@@ -10,7 +10,7 @@ import secrets
 import sys
 from pathlib import Path
 
-from safo import geminisign, keyapproval
+from safo import geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -35,8 +35,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         base = str(ctx.home / ".local" / "state")
     store = keyapproval.Store(
         Path(base) / "safo" / "model-approvals",
-        Path("/etc/safo/model-allowed-signers"),
-        Path("/etc/safo/model-revoked-signers"),
+        hooks.MODEL_SIGNERS,
+        hooks.MODEL_REVOKED,
     )
     now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
     challenges = store.challenges(now)

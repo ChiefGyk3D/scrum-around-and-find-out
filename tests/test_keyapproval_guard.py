@@ -839,3 +839,8 @@ def test_malformed_event_config_read_timeout_denies(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(guard_defaults, "run_bounded", timeout_config)
     _, output, _ = run_hook("guard", "--agents", str(path), home=tmp_path, stdin='{"tool_name":"Agent",')
     assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_real_approval_paths_are_guarded() -> None:
+    with pytest.raises(AssertionError, match="model-allowed-signers"):
+        Path("/etc/safo/model-allowed-signers").stat()
