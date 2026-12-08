@@ -19,6 +19,7 @@ from pathlib import Path
 from safo import bounded, gemini, geminisign
 from safo.broker.records import parse_stamp
 
+CHALLENGE_LIFE_MINUTES = 15
 USED_LOG = "used-nonces"
 USED_LOG_CAP = 1_048_576
 MAX_RECORD_BYTES = 4096
@@ -183,7 +184,7 @@ class Store:
                         continue
                     challenge = Challenge(**obj)
                     created = parse_stamp(challenge.created)
-                    if created is None or not created <= now < created + dt.timedelta(minutes=15):
+                    if created is None or not created <= now < created + dt.timedelta(minutes=CHALLENGE_LIFE_MINUTES):
                         os.unlink(name, dir_fd=pending)
                         continue
                     if (

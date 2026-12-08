@@ -4,6 +4,8 @@
 - Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
 
 - Key approval selects terminal or dialog signing prompts according to the GUI flags.
+- Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
+- Fix (#947): validate the approval key before asking for confirmation or a reason.
 - Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
 - Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
 
@@ -23,6 +25,7 @@
 - Add graphical signing prompts for model approval, document `--gui` and `--no-gui` failures, and provide a harmless askpass self-test.
 
 - Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
+- Add a read-only key gate probe for marker compatibility with an explicit success output contract (#953).
 
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
 

@@ -9,11 +9,12 @@ import hashlib
 import os
 import secrets
 import shutil
+import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from safo import askpass, geminisign, keyapproval
+from safo import askpass, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -89,14 +90,36 @@ def _clock() -> dt.datetime:
     return dt.datetime.now(dt.UTC).replace(microsecond=0)
 
 
+def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
+    message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
+    key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
+    if not key and agents_path(ctx, args).is_file():
+        key = load_agents_for(ctx, args).hooks.approval_key_file
+    try:
+        path = Path(key)
+        info = path.stat()
+        if (
+            not key
+            or not path.is_absolute()
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or not info.st_mode & stat.S_IRUSR
+            or (not key.endswith(".pub") and not Path(key + ".pub").is_file())
+        ):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ConfigError(message) from None
+    return key
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():
         base = str(ctx.home / ".local" / "state")
     store = keyapproval.Store(
         Path(base) / "safo" / "model-approvals",
-        Path("/etc/safo/model-allowed-signers"),
-        Path("/etc/safo/model-revoked-signers"),
+        hooks.MODEL_SIGNERS,
+        hooks.MODEL_REVOKED,
     )
     now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
     challenges = store.challenges(now)
@@ -125,7 +148,13 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if len(matches) != 1:
         raise ConfigError("challenge not unique or not found; use --list and a longer prefix")
     challenge = matches[0]
-    ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {challenge.excerpt} {challenge.issue}")
+    key = _signing_key(ctx, args)
+    excerpt = challenge.excerpt.replace("\\\\n", "\\n").replace("\\n", "\n")
+    lines = excerpt.split("\n")
+    ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {lines[0]}")
+    for line in lines[1:]:
+        ctx.say(f"    {line}")
+    ctx.say(challenge.issue)
     ctx.say("Approve this dispatch? [y/N]")
     if stream.readline().strip().lower() != "y":
         raise ConfigError("model approval declined")
@@ -133,16 +162,12 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     reason = stream.readline().strip()
     if not reason:
         raise ConfigError("a nonempty reason is required")
-    key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
-    if not key and agents_path(ctx, args).is_file():
-        key = load_agents_for(ctx, args).hooks.approval_key_file
-    if not key.startswith("/") or "\x00" in key:
-        raise ConfigError("signing key must be an absolute path")
     now = _clock()
     created = parse_stamp(challenge.created)
-    if created is None or not created <= now < created + dt.timedelta(minutes=15):
+    if created is None or not created <= now < created + dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES):
         raise ConfigError("challenge expired")
-    expiry = min(now + dt.timedelta(minutes=15), created + dt.timedelta(minutes=15))
+    lifetime = dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES)
+    expiry = min(now + lifetime, created + lifetime)
 
     def stamp(value: dt.datetime) -> str:
         return value.isoformat(timespec="seconds").replace("+00:00", "Z")
