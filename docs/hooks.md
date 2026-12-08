@@ -704,7 +704,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
 - Because the decision is printed before the log is touched, a failed or skipped log write can no longer appear in the
   same JSON line. Persistence is best effort and catches any exception (not only I/O errors). It is reported by a small
   marker file (`log-failed` in the state folder) that the NEXT guard run reads and reports as
-  `previous log write failed` in its own line (log diagnostic `log-write`). The marker is opened relative to a
+  `previous log write failed` in its own line (log diagnostic `log-write`), with the error class, errno name and
+  log directory when available. The home directory is abbreviated; exception messages and log contents are not saved.
+  The marker remains until a later append succeeds and its notice has been delivered. The marker is opened relative to a
   descriptor of the state folder (checked on the descriptor: ours, not writable by others), never blocks, never follows
   a link, and must be a regular file of ours. The first install of a failure is an atomic rename of a fresh file (new
   inode, new token) over the marker, so every failure has its own identity. A run records the identity it read (device,

@@ -725,6 +725,58 @@ def test_the_next_dispatch_says_the_previous_log_write_failed_once(
     assert mod.LOG_FAILED_NOTICE not in third.buffered
 
 
+def test_log_failure_reports_safe_cause_until_append_succeeds(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_probe(_private_home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+
+    calls = 0
+    marker_during_append: list[bool] = []
+
+    def fail(*a: Any, **k: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            marker_during_append.append(marker(_private_home).exists())
+        raise PermissionError(13, "secret brief must not appear")
+
+    monkeypatch.setattr(mod, "append_log", fail)
+    assert mod.run_guard(context(_private_home, dispatch(model=None), Stream()), namespace(agents)) == 0
+    second = Stream()
+    assert mod.run_guard(context(_private_home, dispatch(model=None), second), namespace(agents)) == 0
+    assert "PermissionError" in second.buffered and "EACCES" in second.buffered
+    assert "secret brief" not in second.buffered
+    assert marker(_private_home).exists() and marker_during_append == [True]
+    monkeypatch.setattr(mod, "append_log", lambda *a, **k: None)
+    third = Stream()
+    mod.run_guard(context(_private_home, dispatch(model=None), third), namespace(agents))
+    assert "PermissionError" in third.buffered and not marker(_private_home).exists()
+
+
+def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
+    barrier = threading.Barrier(8)
+    results: list[bool] = []
+
+    def writer() -> None:
+        barrier.wait(timeout=5)
+        results.append(mod.write_log_failed(tmp_path, PermissionError(13, "private")))
+
+    threads = [threading.Thread(target=writer) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(results) == 8 and all(results)
+    pending = mod.log_failure_pending(tmp_path)
+    assert pending is not None and "PermissionError" in pending[0] and pending[1] is not None
+    mod.clear_log_failure(tmp_path, pending[1])
+    assert mod.log_failure_pending(tmp_path) is None
+    assert not list(tmp_path.iterdir())
+
+
 def test_an_exception_after_the_decision_was_attempted_adds_no_diagnostic_line(
     _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
