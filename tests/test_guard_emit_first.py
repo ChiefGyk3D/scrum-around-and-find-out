@@ -1743,7 +1743,7 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
         mode="seam",
         block=block,
         fail=fail,
-        extra_env={"SAFO_CHILD_WITNESS": str(witness)},
+        extra_env={"SAFO_CHILD_WITNESS": str(witness), "SAFO_CHILD_APPEND_SUCCESS": "1" if step == "clear" else ""},
     )
     [row] = rows
     assert denied(row), "the decision was delivered before the blocked step"
@@ -1751,6 +1751,8 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
     # the step really was reached (and was then blocked for good): the test is not passing because it never ran
     reached = {"quarantine": "append_log", "marker-write": "write_log_failed"}.get(step, block.split(".")[1])
     assert (witness / reached).exists(), f"{reached} was never entered: nothing was blocked"
+    if step == "clear":
+        assert (witness / "append_log").exists(), "the successful append must precede clearing"
     release_and_compare(folder, tmp_path)
 
 

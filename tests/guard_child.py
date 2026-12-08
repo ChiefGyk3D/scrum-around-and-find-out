@@ -157,6 +157,10 @@ for target in filter(None, os.environ.get("SAFO_CHILD_BLOCK", "").split(",")):
 for target in filter(None, os.environ.get("SAFO_CHILD_FAIL", "").split(",")):
     owner, name = target.split(".", 1)
     TARGETS[owner].__dict__[name] = fails
+if os.environ.get("SAFO_CHILD_APPEND_SUCCESS"):
+    mod.__dict__["append_log"] = lambda *a, **k: None
+    load_agents = importlib.import_module("safo.agentsfile").load_agents_merged
+    mod.__dict__["load_agents_for"] = lambda *a: load_agents(Path(agents), None, trusted=False)
 WITNESS = os.environ.get("SAFO_CHILD_WITNESS", "")
 POST_DELIVERY_STEPS = ("refresh_bound_repo", "clear_log_failure", "claim_notice", "append_log", "write_log_failed")
 
