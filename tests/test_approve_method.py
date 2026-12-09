@@ -619,7 +619,45 @@ def test_method_final_window_preserves_concurrent_edit(tmp_path: Path, monkeypat
     assert not list(tmp_path.glob(".safo-method-*"))
 
 
-def test_method_exchange_unavailable_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("error", [38, 22, 95])
+def test_method_exchange_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow: bool, error: int) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = "version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_text(original)
+
+    def unavailable(dirfd: int, source: str, target: str) -> None:
+        raise OSError(error, "unavailable")
+
+    monkeypatch.setattr(approve, "_method_exchange", unavailable)
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["approve", "method", "key", "--file", str(base)]
+    if allow:
+        argv.append("--allow-unlocked-replace")
+    code = cli.main(argv, env={"HOME": str(tmp_path)}, out=out, err=err)
+    if allow:
+        assert code == 0
+        assert "a concurrent edit in the last instant could be lost" in out.getvalue()
+        assert "approval_method: key" in base.read_text()
+    else:
+        assert code != 0
+        assert (
+            "atomic exchange is not available here; edit the file by hand: see docs/key-approval.md" in err.getvalue()
+        )
+        assert base.read_text() == original
+    assert not list(tmp_path.glob(".safo-method-*"))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_method_absent_final_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool, concurrent: bool
+) -> None:
     import errno
 
     from safo.modes import approve
@@ -628,18 +666,31 @@ def test_method_exchange_unavailable_falls_back(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     base = tmp_path / "agents.yaml"
-    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    overlay = tmp_path / "agents.local.yaml"
+    if concurrent:
+        monkeypatch.setattr(approve, "_before_method_exchange", lambda: overlay.write_text("concurrent\n"))
+    if fallback:
 
-    def unavailable(dirfd: int, source: str, target: str) -> None:
-        raise OSError(errno.ENOSYS, "unavailable")
+        def unavailable(dirfd: int, source: str, target: str) -> None:
+            raise OSError(errno.ENOSYS, "unavailable")
 
-    monkeypatch.setattr(approve, "_method_exchange", unavailable)
-    out, err = io.StringIO(), io.StringIO()
-    assert (
-        cli.main(["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=out, err=err) == 0
+        monkeypatch.setattr(approve, "_method_noreplace", unavailable, raising=False)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--agents", str(base), "--agents-local", str(overlay)],
+        env={"HOME": str(tmp_path)},
+        out=io.StringIO(),
+        err=err,
     )
-    assert "atomic exchange unavailable; a concurrent edit in the last instant could be lost" in out.getvalue()
-    assert "approval_method: key" in base.read_text()
+    if concurrent:
+        assert code != 0
+        assert "configuration changed while editing; nothing was written" in err.getvalue()
+        assert overlay.read_text() == "concurrent\n"
+    else:
+        assert code == 0
+        assert "approval_method: key" in overlay.read_text()
+        assert stat.S_IMODE(overlay.stat().st_mode) == 0o600
     assert not list(tmp_path.glob(".safo-method-*"))
 
 

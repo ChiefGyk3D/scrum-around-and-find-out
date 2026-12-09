@@ -2,7 +2,7 @@
 - Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
 - Sync configuration and backup directories during method updates where supported (#943).
 - Lock the configuration directory during method edits and refuse directory replacement (#943).
-- Detect last-instant concurrent method edits using atomic exchange, with a warned fallback (#943).
+- Protect new method overlays from concurrent creation and fail closed when atomic exchange is unavailable, with an explicit warned override (#943).
 - Refuse approval method changes when the configuration changes during editing (#943).
 - Refuse method edits when configuration identity changes or the backup directory is unsafe (#943).
 

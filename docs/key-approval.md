@@ -263,4 +263,4 @@ Method edits check the configuration file and its parent for identity changes be
 
 Method edits take an advisory lock and check the original digest immediately before replacement. On a failed read-back, they restore the backup only if the live file still matches the attempted update; otherwise they leave the concurrent change in place. The backup directory must be a real directory owned by the current user with mode 0700, and the exclusive backup is checked against the original digest.
 
-Existing method files use an atomic exchange to detect a concurrent edit, falling back to replacement with a warning when exchange is unavailable.
+Existing method files use an atomic exchange to detect a concurrent edit. If exchange is unavailable, the command fails closed; use `--allow-unlocked-replace` to explicitly permit replacement with a warning that a concurrent edit could be lost.

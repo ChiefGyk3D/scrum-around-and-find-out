@@ -101,6 +101,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label", default=None)
     parser.add_argument("--check", nargs="?", const="__method_check__", default="")
     parser.add_argument("--accept-weaker", action="store_true")
+    parser.add_argument("--allow-unlocked-replace", action="store_true")
     parser.add_argument("--file", default="")
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
@@ -877,6 +878,9 @@ def _method_identity(path: Path) -> tuple[tuple[int, int], tuple[int, int] | Non
 _METHOD_DIRFDS: ContextVar[dict[Path, int] | None] = ContextVar("method_dirfds", default=None)
 
 
+_METHOD_ALLOW_UNLOCKED: ContextVar[bool] = ContextVar("method_allow_unlocked", default=False)
+
+
 _METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=print)
 
 
@@ -884,7 +888,7 @@ def _before_method_exchange() -> None:
     """Test seam immediately before the exchange."""
 
 
-def _method_exchange(dirfd: int, source: str, target: str) -> None:
+def _method_rename(dirfd: int, source: str, target: str, flag: int) -> None:
     if sys.platform != "linux":
         raise OSError(errno.ENOSYS, "exchange unavailable")
     libc = ctypes.CDLL(None, use_errno=True)
@@ -894,9 +898,17 @@ def _method_exchange(dirfd: int, source: str, target: str) -> None:
         raise OSError(errno.ENOSYS, "exchange unavailable") from None
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if rename(dirfd, os.fsencode(source), dirfd, os.fsencode(target), 2) != 0:
+    if rename(dirfd, os.fsencode(source), dirfd, os.fsencode(target), flag) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
+
+
+def _method_exchange(dirfd: int, source: str, target: str) -> None:
+    _method_rename(dirfd, source, target, 2)
+
+
+def _method_noreplace(dirfd: int, source: str, target: str) -> None:
+    _method_rename(dirfd, source, target, 1)
 
 
 def _sync_method_directory(fd: int) -> None:
@@ -938,7 +950,21 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         identity = _METHOD_IDENTITY.get()
         if identity is not None and _method_identity(path) != identity:
             raise ConfigError("configuration path changed while editing; nothing was written")
-        if identity is None or identity[1] is None or expected is None:
+        if identity is not None and identity[1] is None:
+            _before_method_exchange()
+            _check_method_directory(path.parent, dirfd)
+            try:
+                try:
+                    _method_noreplace(dirfd, Path(name).name, path.name)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+                        raise
+                    os.link(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    os.unlink(Path(name).name, dir_fd=dirfd)
+            except FileExistsError:
+                raise ConfigError("configuration changed while editing; nothing was written") from None
+            _sync_method_directory(dirfd)
+        elif identity is None or expected is None:
             _check_method_directory(path.parent, dirfd)
             os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
             _sync_method_directory(dirfd)
@@ -952,11 +978,13 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             try:
                 _method_exchange(dirfd, Path(name).name, path.name)
             except OSError as exc:
-                if exc.errno not in (errno.ENOSYS, errno.EINVAL):
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
                     raise
-                _METHOD_WARNING.get()(
-                    "atomic exchange unavailable; a concurrent edit in the last instant could be lost"
-                )
+                if not _METHOD_ALLOW_UNLOCKED.get():
+                    raise ConfigError(
+                        "atomic exchange is not available here; edit the file by hand: see docs/key-approval.md"
+                    ) from None
+                _METHOD_WARNING.get()("a concurrent edit in the last instant could be lost")
                 os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
                 _sync_method_directory(dirfd)
             else:
@@ -1147,11 +1175,13 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         try:
             token = _METHOD_IDENTITY.set(identity)
             warning_token = _METHOD_WARNING.set(ctx.say)
+            unlocked_token = _METHOD_ALLOW_UNLOCKED.set(args.allow_unlocked_replace)
             try:
                 _atomic_method_write(target, updated, mode, original_digest)
             finally:
                 _METHOD_IDENTITY.reset(token)
                 _METHOD_WARNING.reset(warning_token)
+                _METHOD_ALLOW_UNLOCKED.reset(unlocked_token)
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
                 raise OSError("read-back mismatch")
         except OSError:

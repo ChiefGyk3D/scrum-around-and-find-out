@@ -52,7 +52,7 @@ safo approve --list
 safo approve CHALLENGE_ID
 safo approve setup  # choose a method and enroll keys interactively
 safo approve doctor
-safo approve method [key|token] [--check] [--accept-weaker]  # report, preview or select the approval method
+safo approve method [key|token] [--check] [--accept-weaker] [--allow-unlocked-replace]  # report, preview or select the approval method
 safo approve keys list
 safo approve keys add --bootstrap --label first  # initial enrollment when the trust directory is absent or empty
 safo approve keys add --label replacement
