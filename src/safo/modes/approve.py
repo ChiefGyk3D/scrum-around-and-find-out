@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import fcntl
 import hashlib
 import os
 import re
@@ -16,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -872,7 +875,43 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             os.unlink(name)
 
 
+METHOD_LOCK_TIMEOUT = 10.0
+
+
 def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if (
+        args.key_command is None
+        or args.check
+        or (not args.file and (ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL")))
+        or (args.file and not Path(args.file).is_absolute())
+    ):
+        return _method_locked(ctx, args)
+    if args.file:
+        directories = {Path(args.file).parent}
+    else:
+        base, local = agents_path(ctx, args), local_path(ctx, args)
+        directories = {base.parent, local.parent}
+    try:
+        with ExitStack() as stack:
+            deadline = time.monotonic() + METHOD_LOCK_TIMEOUT
+            for directory in sorted(directories):
+                # The lock file stays in place: a stale file does not hold a flock.
+                fd = os.open(directory / ".method.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+                stack.callback(os.close, fd)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise ConfigError("another edit is in progress") from None
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            return _method_locked(ctx, args)
+    except OSError:
+        raise ConfigError("cannot lock method configuration") from None
+
+
+def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
     value = args.key_command
     overridden = bool(ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL"))
     if value is not None and overridden and not args.file:
@@ -963,11 +1002,20 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
                 raise OSError("read-back mismatch")
         except OSError:
+            written_digest = hashlib.sha256(updated).digest()
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    live_digest = hashlib.sha256(stream.read()).digest()
+            except OSError:
+                live_digest = None
+            if live_digest != written_digest:
+                raise ConfigError(f"method update failed; live file left alone; backup: {shown_backup}") from None
             if existed:
-                _atomic_method_write(target, original, mode)
+                _atomic_method_write(target, original, mode, written_digest)
                 if target.read_bytes() != original:
                     raise ConfigError("method update and restoration failed") from None
-            elif target.exists():
+            else:
                 target.unlink()
             raise ConfigError("method update failed; original restored") from None
     except OSError:

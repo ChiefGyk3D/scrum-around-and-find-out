@@ -1,5 +1,7 @@
 # Changelog
 - Refuse approval method changes when the configuration changes during editing (#943).
+
+- Method edits now serialize and preserve concurrent changes if verification fails (#943).
 - Enroll and verify a usable approval key before recording the key method in guided setup (#943).
 
 - Fix (#943): refuse ambiguous environment overrides when selecting an approval method and allow an explicit file.

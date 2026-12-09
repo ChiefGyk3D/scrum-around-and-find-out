@@ -76,7 +76,9 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     def corrupt(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
         nonlocal calls
         calls += 1
-        real_write(path, b"bad" if calls == 1 else content, mode, expected)
+        real_write(path, content, mode, expected)
+        if calls == 1:
+            raise OSError("read-back failed")
 
     monkeypatch.setattr(approve, "_atomic_method_write", corrupt)
     code = cli.main(
@@ -321,3 +323,109 @@ def test_method_refuses_symlink_before_replace(tmp_path: Path, monkeypatch: pyte
     assert code != 0
     assert "configuration changed while editing; nothing was written" in err.getvalue()
     assert base.is_symlink() and other.read_text() == "untouched"
+
+
+def test_method_lock_timeout_and_stale_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+    import os
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(approve, "METHOD_LOCK_TIMEOUT", 0.05, raising=False)
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    lock = tmp_path / ".method.lock"
+    lock.touch()
+    fd = os.open(lock, os.O_WRONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    err = io.StringIO()
+    argv = ["approve", "method", "key", "--file", str(base)]
+    try:
+        assert cli.main(argv, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err) != 0
+        assert "another edit is in progress" in err.getvalue()
+    finally:
+        os.close(fd)
+    assert cli.main(argv, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=io.StringIO()) == 0
+
+
+def test_method_restore_preserves_concurrent_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    real_write = approve._atomic_method_write
+    concurrent = b"another edit\n"
+
+    calls = 0
+
+    def race(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+        nonlocal calls
+        calls += 1
+        real_write(path, content, mode, expected)
+        path.write_bytes(concurrent)
+
+    monkeypatch.setattr(approve, "_atomic_method_write", race)
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.main(["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=out, err=err) != 0
+    )
+    assert base.read_bytes() == concurrent and calls == 1
+    assert "backup: ~/safo-config-backup/" in out.getvalue() + err.getvalue()
+
+
+def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    entered, release = threading.Event(), threading.Event()
+    real_write = approve._atomic_method_write
+    calls = 0
+
+    def slow(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(2)
+        real_write(path, content, mode, expected)
+
+    monkeypatch.setattr(approve, "_atomic_method_write", slow)
+    results: list[int] = []
+
+    def run(value: str) -> None:
+        results.append(
+            cli.main(
+                ["approve", "method", value, "--file", str(base)],
+                env={"HOME": str(tmp_path)},
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+        )
+
+    first = threading.Thread(target=run, args=("key",))
+    second = threading.Thread(target=run, args=("token",))
+    first.start()
+    assert entered.wait(2)
+    second.start()
+    time.sleep(0.1)
+    assert calls == 1
+    release.set()
+    first.join(2)
+    second.join(2)
+    assert not first.is_alive() and not second.is_alive()
+    assert results == [0, 0]
+    assert base.read_text().count("approval_method: token") == 1
