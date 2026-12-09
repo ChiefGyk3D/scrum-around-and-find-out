@@ -1,4 +1,5 @@
 # Changelog
+- Clarify verified method backups and the warned override when atomic exchange is unavailable (#943).
 - Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
 - Sync configuration and backup directories during method updates where supported (#943).
 - Lock the configuration directory during method edits and refuse directory replacement (#943).

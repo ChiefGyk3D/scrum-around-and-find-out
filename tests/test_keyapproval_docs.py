@@ -190,3 +190,22 @@ def test_method_edit_safety_is_documented() -> None:
     text = (Path(__file__).resolve().parents[1] / "docs/key-approval.md").read_text()
     for phrase in ("digest immediately before replacement", "only if the live file still matches", "mode 0700"):
         assert phrase in text
+
+
+def test_method_fallback_documented_and_commands_parse() -> None:
+    import shlex
+
+    from safo.cli import build_parser
+
+    root = Path(__file__).resolve().parents[1]
+    for name in ("usage.md", "wiki-key-management.md"):
+        text = (root / "docs" / name).read_text()
+        assert "safo approve method key --allow-unlocked-replace" in text
+        assert "fails closed" in text
+        assert "concurrent edit could be lost" in text
+        parser, _ = build_parser()
+        command = text.split("`safo approve method key --allow-unlocked-replace`", 1)
+        assert len(command) == 2
+        documented = text[len(command[0]) + 1 :].split("`", 1)[0]
+        parser.parse_args(shlex.split(documented)[1:])
+    assert "digest-verified backup" in (root / "docs/key-approval.md").read_text()

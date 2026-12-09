@@ -740,3 +740,68 @@ def test_method_syncs_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert config_sync in events[events.index(backup_sync) + 1 :]
     assert config_sync in events[events.index(exchange_event) + 1 :]
     assert events.count(config_sync) >= 3
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_method_concurrent_unlocked_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow: bool) -> None:
+    import errno
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    concurrent = b"third party edit\n"
+
+    def unavailable(dirfd: int, source: str, target: str) -> None:
+        base.write_bytes(concurrent)
+        raise OSError(errno.ENOSYS, "unavailable")
+
+    monkeypatch.setattr(approve, "_method_exchange", unavailable)
+    out, err = io.StringIO(), io.StringIO()
+    args = ["approve", "method", "key", "--file", str(base)]
+    if allow:
+        args.append("--allow-unlocked-replace")
+    code = cli.main(args, env={"HOME": str(tmp_path)}, out=out, err=err)
+    if allow:
+        assert code == 0
+        assert "a concurrent edit in the last instant could be lost" in out.getvalue()
+        assert base.read_bytes() != concurrent
+    else:
+        assert code != 0
+        assert base.read_bytes() == concurrent
+
+
+def test_method_failed_rollback_keeps_displaced_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    first, second = b"first third-party edit\n", b"second third-party edit\n"
+    monkeypatch.setattr(approve, "_before_method_exchange", lambda: base.write_bytes(first))
+    exchange = approve._method_exchange
+    calls = 0
+
+    def race(dirfd: int, source: str, target: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            base.write_bytes(second)
+            raise OSError("rollback failed")
+        exchange(dirfd, source, target)
+
+    monkeypatch.setattr(approve, "_method_exchange", race)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    assert code != 0
+    assert "rollback failed" in err.getvalue()
+    assert base.read_bytes() == second
+    (temp,) = tmp_path.glob(".safo-method-*")
+    assert temp.read_bytes() == first
