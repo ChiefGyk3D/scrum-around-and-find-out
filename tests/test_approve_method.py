@@ -554,3 +554,47 @@ def test_method_refuses_corrupt_backup(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert "backup verification failed" in err.getvalue()
     assert base.read_bytes() == original
+
+
+def test_method_final_window_preserves_concurrent_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    concurrent = b"concurrent edit\n"
+    monkeypatch.setattr(approve, "_before_method_exchange", lambda: base.write_bytes(concurrent), raising=False)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    assert code != 0
+    assert "configuration changed while editing; nothing was written" in err.getvalue()
+    assert base.read_bytes() == concurrent
+    assert not list(tmp_path.glob(".safo-method-*"))
+
+
+def test_method_exchange_unavailable_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+
+    def unavailable(dirfd: int, source: str, target: str) -> None:
+        raise OSError(errno.ENOSYS, "unavailable")
+
+    monkeypatch.setattr(approve, "_method_exchange", unavailable)
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.main(["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=out, err=err) == 0
+    )
+    assert "atomic exchange unavailable; a concurrent edit in the last instant could be lost" in out.getvalue()
+    assert "approval_method: key" in base.read_text()
+    assert not list(tmp_path.glob(".safo-method-*"))

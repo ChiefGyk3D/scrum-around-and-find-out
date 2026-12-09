@@ -261,3 +261,5 @@ Method edits use an advisory lock and preserve a concurrent change if verificati
 Method edits check the configuration file and its parent for identity changes before replacement. The backup directory must be a private directory owned by the current user; each exclusive backup is checked against the original digest.
 
 Method edits take an advisory lock and check the original digest immediately before replacement. On a failed read-back, they restore the backup only if the live file still matches the attempted update; otherwise they leave the concurrent change in place. The backup directory must be a real directory owned by the current user with mode 0700, and the exclusive backup is checked against the original digest.
+
+Existing method files use an atomic exchange to detect a concurrent edit, falling back to replacement with a warning when exchange is unavailable.

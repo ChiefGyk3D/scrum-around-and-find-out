@@ -1,4 +1,5 @@
 # Changelog
+- Detect last-instant concurrent method edits using atomic exchange, with a warned fallback (#943).
 - Refuse approval method changes when the configuration changes during editing (#943).
 - Refuse method edits when configuration identity changes or the backup directory is unsafe (#943).
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import os
@@ -18,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -872,8 +874,31 @@ def _method_identity(path: Path) -> tuple[tuple[int, int], tuple[int, int] | Non
         raise ConfigError("configuration path changed while editing; nothing was written") from None
 
 
+_METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=print)
+
+
+def _before_method_exchange() -> None:
+    """Test seam immediately before the exchange."""
+
+
+def _method_exchange(dirfd: int, source: str, target: str) -> None:
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "exchange unavailable")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, "exchange unavailable") from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(dirfd, os.fsencode(source), dirfd, os.fsencode(target), 2) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
     fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
+    preserve_temp = False
     try:
         with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), mode)
@@ -897,9 +922,44 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         identity = _METHOD_IDENTITY.get()
         if identity is not None and _method_identity(path) != identity:
             raise ConfigError("configuration path changed while editing; nothing was written")
-        os.replace(name, path)
+        if identity is None or identity[1] is None or expected is None:
+            os.replace(name, path)
+        else:
+            dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                parent = os.fstat(dirfd)
+                if (parent.st_dev, parent.st_ino) != identity[0]:
+                    raise ConfigError("configuration path changed while editing; nothing was written")
+                _before_method_exchange()
+                try:
+                    _method_exchange(dirfd, Path(name).name, path.name)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EINVAL):
+                        raise
+                    _METHOD_WARNING.get()(
+                        "atomic exchange unavailable; a concurrent edit in the last instant could be lost"
+                    )
+                    os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                else:
+                    try:
+                        old_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+                        with os.fdopen(old_fd, "rb") as old:
+                            matches = hashlib.sha256(old.read()).digest() == expected
+                    except OSError:
+                        matches = False
+                    if not matches:
+                        try:
+                            _method_exchange(dirfd, Path(name).name, path.name)
+                        except OSError:
+                            preserve_temp = True
+                            raise ConfigError(
+                                "configuration rollback failed; concurrent content retained in temporary file"
+                            ) from None
+                        raise ConfigError("configuration changed while editing; nothing was written")
+            finally:
+                os.close(dirfd)
     finally:
-        if os.path.exists(name):
+        if not preserve_temp and os.path.exists(name):
             os.unlink(name)
 
 
@@ -1040,10 +1100,12 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"backup: {shown_backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
         try:
             token = _METHOD_IDENTITY.set(identity)
+            warning_token = _METHOD_WARNING.set(ctx.say)
             try:
                 _atomic_method_write(target, updated, mode, original_digest)
             finally:
                 _METHOD_IDENTITY.reset(token)
+                _METHOD_WARNING.reset(warning_token)
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
                 raise OSError("read-back mismatch")
         except OSError:
