@@ -2,14 +2,13 @@
 """Removal requires revocation and restores failed roster writes."""
 
 import io
-import os
-import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from safo import cli, geminisign, hooks
+from safo.modes import approve
 
 
 @pytest.fixture
@@ -30,38 +29,48 @@ def setup_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[gemin
 
 
 def test_remove_script_restores_and_preserves_other_lines(
-    tmp_path: Path, setup_roster: tuple[geminisign.Enrolled, Path, bytes]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_roster: tuple[geminisign.Enrolled, Path, bytes]
 ) -> None:
     _, roster, original = setup_roster
-    fake = tmp_path / "sudo"
-    fake.write_text(
-        '#!/bin/sh\ncase "$1" in sha256sum|cp|sh) ;; *) exit 99 ;; esac\n'
-        'if [ "$1" = sha256sum ] && [ -e "$MARKER" ]; then printf broken >> "$2"; fi\n'
-        'if [ "$1" = sh ]; then : > "$MARKER"; fi\nexec "$@"\n'
-    )
-    fake.chmod(0o700)
+    monkeypatch.setattr(approve, "_guard_lockout", lambda *args: None)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    scripts: list[str] = []
+    fail = True
+
+    def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+        import re
+
+        assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
+        scripts.append(input)
+        script = input
+        if fail:
+            script = re.sub(
+                r"( = )[0-9a-f]{64}( ] \|\| \{ echo 'read-back failed')", r"\g<1>" + "0" * 64 + r"\g<2>", script
+            )
+            assert script != input
+        process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
+        process.communicate(script.encode(), timeout=10)
+        return subprocess.CompletedProcess(argv, process.returncode)
+
+    monkeypatch.setattr(subprocess, "run", run)
     for fail in (True, False):
-        out = io.StringIO()
-        assert (
-            cli.main(["approve", "keys", "remove", "one"], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO()) == 0
+        out, err = Terminal(), io.StringIO()
+        code = cli.main(
+            ["approve", "keys", "remove", "one"], env={"HOME": str(tmp_path)}, stdin=Terminal("yes\n"), out=out, err=err
         )
-        script = sorted(
-            (tmp_path / ".local/state/safo").glob("key-remove-one-*.sh"), key=lambda p: p.stat().st_mtime_ns
-        )[-1]
-        assert stat.S_IMODE(script.stat().st_mode) == 0o700 and f"bash {script}" in out.getvalue()
-        if not fail:
-            fake.write_text('#!/bin/sh\ncase "$1" in sha256sum|cp|sh) exec "$@" ;; *) exit 99 ;; esac\n')
-        process = subprocess.Popen(  # noqa: S603
-            ["bash", str(script)],  # noqa: S607
-            env={"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "MARKER": str(tmp_path / "marker")},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        process.communicate(timeout=10)
-        assert (process.returncode != 0) == fail
-        assert roster.read_bytes() == (
-            original if fail else original.replace(b'one namespaces="test" sk-ssh-ed25519@openssh.com a2V5\n', b"")
-        )
+        assert (code != 0) == fail, err.getvalue()
+        assert scripts[-1] in out.getvalue()
+        if fail:
+            assert roster.read_bytes() == original
+        else:
+            assert roster.read_bytes() == original.replace(
+                b'one namespaces="test" sk-ssh-ed25519@openssh.com a2V5\n', b""
+            )
 
 
 def test_remove_requires_revoked_and_known(

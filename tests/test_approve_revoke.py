@@ -3,8 +3,6 @@
 
 import argparse
 import io
-import os
-import stat
 import subprocess
 from pathlib import Path
 
@@ -50,39 +48,42 @@ def test_revoke_script_and_rollback(
             True,
         ),
     )
-    out, err = io.StringIO(), io.StringIO()
-    assert cli.main(["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, out=out, err=err) == 0
-    script = next((tmp_path / ".local/state/safo").glob("key-revoke-one-*.sh"))
-    assert stat.S_IMODE(script.stat().st_mode) == 0o700
-    assert f"bash {script}" in out.getvalue()
-    assert "sk-ssh-ed25519@openssh.com a2V5" in script.read_text()
-    fake = tmp_path / "sudo"
-    fake.write_text(
-        '#!/bin/sh\ncase "$1" in sha256sum|cp|sh) ;; *) exit 99 ;; esac\n'
-        'if [ "$1" = sha256sum ] && [ -e "$MARKER" ]; then printf broken >> "$2"; fi\n'
-        'if [ "$1" = sh ]; then : > "$MARKER"; fi\nexec "$@"\n'
-    )
-    fake.chmod(0o700)
-    process = subprocess.Popen(  # noqa: S603
-        ["bash", str(script)],  # noqa: S607
-        env={"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "MARKER": str(tmp_path / "marker")},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    process.communicate(timeout=10)
-    assert process.returncode != 0 and revoked.read_text() == "# existing\n"
-    assert cli.main(["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err) == 0
-    script = next(p for p in (tmp_path / ".local/state/safo").glob("key-revoke-one-*.sh") if p != script)
-    fake.write_text('#!/bin/sh\ncase "$1" in sha256sum|cp|sh) exec "$@" ;; *) exit 99 ;; esac\n')
-    process = subprocess.Popen(  # noqa: S603
-        ["bash", str(script)],  # noqa: S607
-        env={"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    process.communicate(timeout=10)
-    assert process.returncode == 0
-    assert revoked.read_text() == "# existing\nsk-ssh-ed25519@openssh.com a2V5\n"
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    scripts: list[str] = []
+    fail = True
+
+    def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+        import re
+
+        assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
+        scripts.append(input)
+        script = input
+        if fail:
+            script = re.sub(
+                r"( = )[0-9a-f]{64}( ] \|\| \{ echo 'read-back failed')", r"\g<1>" + "0" * 64 + r"\g<2>", script
+            )
+            assert script != input
+        process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
+        process.communicate(script.encode(), timeout=10)
+        return subprocess.CompletedProcess(argv, process.returncode)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for fail in (True, False):
+        out, err = Terminal(), io.StringIO()
+        code = cli.main(
+            ["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, stdin=Terminal("yes\n"), out=out, err=err
+        )
+        assert (code != 0) == fail, err.getvalue()
+        assert scripts[-1] in out.getvalue()
+        if fail:
+            assert revoked.read_bytes() == b"# existing\n"
+        else:
+            assert revoked.read_bytes() == b"# existing\nsk-ssh-ed25519@openssh.com a2V5\n"
 
 
 @pytest.mark.parametrize("label,revoked", [("missing", False), ("one", True)])
