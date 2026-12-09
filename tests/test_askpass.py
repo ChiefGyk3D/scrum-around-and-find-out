@@ -2,6 +2,7 @@
 """Tests for the askpass dialog boundary."""
 
 import io
+import stat
 import subprocess
 import sys
 import tomllib
@@ -125,12 +126,15 @@ def test_askpass_path_checks_location_and_permissions(tmp_path: Path, monkeypatc
     monkeypatch.setattr(sys, "executable", str(executable))
     assert askpass.askpass_path() is None
     script.write_text("safe", encoding="utf-8")
-    script.chmod(0o755)
+    script.chmod(0o700)
     assert askpass.askpass_path() == str(script)
-    script.chmod(0o775)
-    assert askpass.askpass_path() is None
-    script.chmod(0o757)
-    assert askpass.askpass_path() is None
+    info = script.lstat()
+    for bit in (stat.S_IWGRP, stat.S_IWOTH):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                Path, "lstat", lambda self, bit=bit: SimpleNamespace(st_mode=info.st_mode | bit, st_uid=info.st_uid)
+            )
+            assert askpass.askpass_path() is None
     script.unlink()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_text("safe", encoding="utf-8")
@@ -141,12 +145,15 @@ def test_askpass_path_checks_location_and_permissions(tmp_path: Path, monkeypatc
 def test_askpass_path_without_getuid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = tmp_path / "safo-askpass"
     script.write_text("safe", encoding="utf-8")
-    script.chmod(0o755)
+    script.chmod(0o700)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(askpass, "os", SimpleNamespace(access=lambda *_: True, X_OK=1))
     assert askpass.askpass_path() == str(script)
-    script.chmod(0o775)
+    info = script.lstat()
+    monkeypatch.setattr(
+        Path, "lstat", lambda self: SimpleNamespace(st_mode=info.st_mode | stat.S_IWGRP, st_uid=info.st_uid)
+    )
     assert askpass.askpass_path() is None
 
 
@@ -156,10 +163,10 @@ def test_console_script_with_fake_backend(tmp_path: Path) -> None:
     assert scripts["safo-askpass"] == "safo.askpass:run"
     script = tmp_path / "safo-askpass"
     script.write_text(f"#!{sys.executable}\nfrom safo.askpass import run\nraise SystemExit(run())\n", encoding="utf-8")
-    script.chmod(0o755)
+    script.chmod(0o700)
     backend = tmp_path / "zenity"
     backend.write_text("#!/bin/sh\nprintf 'fake-answer\\n'\n", encoding="utf-8")
-    backend.chmod(0o755)
+    backend.chmod(0o700)
     env = {"PATH": str(tmp_path), "PYTHONPATH": str(root / "src")}
     result = subprocess.run([str(script), "Enter PIN:"], env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert result.returncode == 0 and result.stdout == "fake-answer\n" and result.stderr == ""

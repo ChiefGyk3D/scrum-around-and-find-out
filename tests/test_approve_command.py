@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -154,13 +155,12 @@ def test_terminal_streams_without_controlling_terminal_use_dialog(
     def no_controlling_terminal(
         path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
-        *,
-        dir_fd: int | None = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> int:
         if path == "/dev/tty":
             raise OSError("no controlling terminal")
-        return original_open(path, flags, mode, dir_fd=dir_fd)
+        return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", no_controlling_terminal)
     monkeypatch.setattr(askpass, "askpass_path", lambda: "/helper")
@@ -181,3 +181,13 @@ def test_terminal_streams_without_controlling_terminal_use_dialog(
     )
     assert environments[0]["SSH_ASKPASS_REQUIRE"] == "force"
     assert environments[0]["SSH_ASKPASS"] == "/helper"
+
+
+def test_terminal_wrapper_has_no_mode_default() -> None:
+    import ast
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    wrapper = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "no_controlling_terminal"
+    )
+    assert not wrapper.args.defaults
