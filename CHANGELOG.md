@@ -20,6 +20,7 @@
 - Add method reporting and guarded configuration changes (#943).
 - Surface the key recovery guide in doctor and usage documentation (#942).
 - Document owner-operated key approval recovery and isolated rehearsal (#942).
+- Correct the key approval setup rehearsal to use an isolated home and an explicit method target (#943).
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
 
 - Add read-only key readiness diagnostics with `safo approve doctor`.

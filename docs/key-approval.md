@@ -23,9 +23,10 @@ Select a different method later with `safo approve method`. A downgrade from key
 
 Rehearsal checklist:
 
-- Point `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL` at copies of the agents files.
-- The trust directory has no environment override, so a bootstrap rehearsal needs a throwaway Linux user or a container (unverified).
-- Run the setup in the isolated environment, inspect readiness, then re-run it and check that completed steps are skipped.
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file PATH` with an absolute path to an existing copy.
 
 
 Issue #913 · Challenge-response binding for gated dispatches.

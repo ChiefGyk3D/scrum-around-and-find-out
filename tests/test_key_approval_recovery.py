@@ -48,3 +48,13 @@ def test_recovery_identifies_effective_method_file() -> None:
     assert "$HOME/.config/safo/agents.yaml" in text
     assert "$HOME/.config/safo/agents.local.yaml" in text
     assert "SAFO_AGENTS_LOCAL" in text and "SAFO_AGENTS" in text
+
+
+def test_setup_rehearsal_uses_isolated_home() -> None:
+    for name in ("key-approval-apply.md", "key-approval.md", "usage.md", "wiki-key-management.md"):
+        text = (ROOT / "docs" / name).read_text()
+        checklist = text.split("Rehearsal checklist:", 1)[1].split("\n\n", 2)[1]
+        assert "isolated HOME" in checklist
+        assert "safo approve method key --file PATH" in checklist
+        assert "guard's own configuration" in checklist
+        assert "unverified" in checklist
