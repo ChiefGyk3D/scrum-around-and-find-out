@@ -169,7 +169,8 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
 
 
 _PASSWORDLESS = (
-    "sudo runs without a password here; any program running as you can then change the key files as root, "
+    "sudo runs the key update shell without a password here; "
+    "any program running as you can then change the key files as root, "
     "so the key gate protects nothing. Require a password for sudo (see docs/key-approval.md) or pass "
     "--accept-passwordless-sudo and type: passwordless sudo accepted"
 )
@@ -180,7 +181,7 @@ def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
         return
     try:
         result = subprocess.run(
-            ["sudo", "-k", "-n", "true"],  # noqa: S607
+            ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"],  # noqa: S607
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -268,8 +269,13 @@ def _trust_update_script(target: Path, before: str, encoded: str, after: str, ba
         f"check_path {shlex.quote(str(path))} {'d' if directory else 'f'}" for path, directory in components
     )
     return f"""#!/bin/sh
-set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+IFS=' \t\n'
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH
 umask 077
+unalias -a 2>/dev/null || :
+set -eu
 owner={TRUST_OWNER_UID}
 check_path() {{
     [ ! -L "$1" ] && [ "-$2" = -d ] && [ -d "$1" ] ||

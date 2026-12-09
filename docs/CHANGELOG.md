@@ -1,3 +1,4 @@
+- Check the exact key update command for passwordless sudo and reset the root script environment (#941).
 - Refuse key management changes when either trust path has unsafe components.
 - Validate key roster changes before generating the update script, and remove the matching PIN directive with its key.
 - Preserve and verify trust file mode and owner during key changes and rollback (#941).

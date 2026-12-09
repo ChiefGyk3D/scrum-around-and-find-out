@@ -156,3 +156,36 @@ def test_script_rejects_metadata_mismatch(tmp_path: Path, monkeypatch: pytest.Mo
     assert "read-back mode mismatch" in result.stderr
     assert target.stat().st_mode & 0o777 == 0o644
     assert target.read_bytes() == b"before"
+
+
+def test_script_ignores_hostile_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    trust = tmp_path / "trust"
+    trust.mkdir(mode=0o700)
+    target = trust / "signers"
+    target.write_bytes(b"before")
+    (trust / "revoked").write_bytes(b"")
+    hostile = tmp_path / "bin"
+    hostile.mkdir(mode=0o700)
+    marker = tmp_path / "marker"
+    for name in ("sha256sum", "mv", "stat", "flock"):
+        fake = hostile / name
+        fake.write_text(f"#!/bin/sh\nprintf attacked > '{marker}'\nexit 1\n")
+        fake.chmod(0o700)
+    env_file = tmp_path / "env"
+    env_file.write_text(f"printf attacked > '{marker}'\n")
+    script = script_for(tmp_path, monkeypatch)
+    result = subprocess.run(
+        ["/bin/sh"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": str(hostile), "ENV": str(env_file), "IFS": "/"},
+    )
+    assert not marker.exists()
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == b"after"
+    assert next(line for line in script.splitlines() if line and not line.startswith("#")) == (
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+    )

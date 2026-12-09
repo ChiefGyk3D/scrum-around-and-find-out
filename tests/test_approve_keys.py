@@ -180,12 +180,13 @@ def test_sudo_preflight_refuses_passwordless(monkeypatch: pytest.MonkeyPatch) ->
     from safo.modes import approve
 
     def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert argv == ["sudo", "-k", "-n", "true"]
+        assert argv == ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"]
+        assert argv[:1] + argv[3:] == ["sudo", "--", "/bin/sh", "-s", "--"]
         return subprocess.CompletedProcess(argv, 0, stderr="")
 
     monkeypatch.setattr(subprocess, "run", probe)
     ctx = LocalContext(env={}, out=io.StringIO(), err=io.StringIO(), now=dt.datetime.now(dt.UTC))
-    with pytest.raises(ConfigError, match="sudo runs without a password"):
+    with pytest.raises(ConfigError, match="sudo runs the key update shell without a password"):
         approve._sudo_preflight(ctx, argparse.Namespace(print_script=False, accept_passwordless_sudo=False))
 
 
@@ -212,7 +213,7 @@ def test_sudo_preflight_cases(monkeypatch: pytest.MonkeyPatch, outcome: str) -> 
             return len(text)
 
     def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert argv == ["sudo", "-k", "-n", "true"]
+        assert argv == ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"]
         assert kwargs == {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
@@ -267,15 +268,15 @@ def test_preflight_precedes_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        assert argv == ["sudo", "-k", "-n", "true"]
+        assert argv == ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"]
         return subprocess.CompletedProcess(argv, 0, stderr="")
 
     monkeypatch.setattr(subprocess, "run", probe)
     args = ["approve", "keys", command] + ([] if command == "add" else ["one"])
     err = io.StringIO()
     assert cli.main(args, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err) != 0
-    assert "sudo runs without a password" in err.getvalue()
-    assert calls == [["sudo", "-k", "-n", "true"]]
+    assert "sudo runs the key update shell without a password" in err.getvalue()
+    assert calls == [["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"]]
 
 
 def test_add_probes_before_key_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +292,7 @@ def test_add_probes_before_key_generation(tmp_path: Path, monkeypatch: pytest.Mo
 
     def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        if argv == ["sudo", "-k", "-n", "true"]:
+        if argv == ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"]:
             return subprocess.CompletedProcess(argv, 1, stderr="a password is required")
         assert argv[0] == "ssh-keygen"
         return subprocess.CompletedProcess(argv, 1)
@@ -368,3 +369,37 @@ def test_trust_path_accepts_safe_tree(tmp_path: Path) -> None:
     path.write_text("")
     path.chmod(0o644)
     assert approve.trust_path_problem(path, os.getuid(), tmp_path) is None
+
+
+def test_probe_matches_actual_mutation_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import subprocess
+
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if len(calls) == 1:
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["stdout"] == subprocess.DEVNULL
+            assert kwargs["timeout"] == 5
+            return subprocess.CompletedProcess(argv, 1, stderr="a password is required")
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    ctx = LocalContext(env={}, stdin=Terminal("yes\n"), out=Terminal(), err=Terminal(), now=dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(print_script=False, accept_passwordless_sudo=False)
+    approve._sudo_preflight(ctx, args)
+    with pytest.raises(ConfigError, match="key change failed"):
+        approve._apply_script(ctx, args, "script", tmp_path / "target", "backup", "label", "fingerprint", "digest")
+    assert calls[0] == [*calls[1][:1], "-k", "-n", *calls[1][1:]]
