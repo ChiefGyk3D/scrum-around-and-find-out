@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Protect roster comment privacy in the model approval key list and show a validated enrollment date (#941).
+
 - Document `safo approve keys list` for reading the key roster (#941).
 - Document `safo approve keys add` for enrolling replacement and spare keys (#941).
 - Document `safo approve keys revoke` for disabling lost keys (#941).

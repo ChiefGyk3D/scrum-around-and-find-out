@@ -66,7 +66,14 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert stat.S_IMODE(script.stat().st_mode) == 0o700
     contents = script.read_text()
     assert "sudo cp -p" in contents and "read-back" in contents and "restore" in contents
-    assert "# safo: backup require-pin" in contents and "backup enrolled " in contents
+    assert "# safo: backup require-pin" in contents and " enrolled " in contents
+    addition = contents.split("printf %s '", 1)[1].split("' | sudo", 1)[0]
+    keys = tuple(geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE))
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster(keys, frozenset(), True))
+    listed = io.StringIO()
+    assert cli.main(["approve", "keys", "list"], env={"HOME": str(tmp_path)}, out=listed) == 0
+    date = approve._clock().date().isoformat()
+    assert listed.getvalue() == f"LABEL FINGERPRINT STATE ENROLLED\nbackup {keys[0].fingerprint} active {date}\n"
     assert "passphrase" not in contents and "PIN" not in contents
     fake = tmp_path / "sudo"
     fake.write_text(
@@ -148,10 +155,10 @@ def test_add_rejects_duplicate_fingerprint(tmp_path: Path, monkeypatch: pytest.M
 @pytest.mark.parametrize(
     "present,pin,comment,success",
     [
-        (True, True, "new enrolled 2026-12-08", True),
-        (False, True, "new enrolled 2026-12-08", False),
-        (True, False, "new enrolled 2026-12-08", False),
-        (True, True, "new enrolled invalid", False),
+        (True, True, "enrolled 2026-12-08", True),
+        (False, True, "enrolled 2026-12-08", False),
+        (True, False, "enrolled 2026-12-08", False),
+        (True, True, "enrolled invalid", False),
     ],
 )
 def test_check_enrollment(

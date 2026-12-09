@@ -8,6 +8,7 @@ import base64
 import datetime as dt
 import hashlib
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -103,6 +104,17 @@ def _clock() -> dt.datetime:
     return dt.datetime.now(dt.UTC).replace(microsecond=0)
 
 
+def _enrollment_date(comment: str) -> str:
+    match = re.fullmatch(r"enrolled ([0-9]{4}-[0-9]{2}-[0-9]{2})", comment)
+    if match:
+        try:
+            dt.date.fromisoformat(match.group(1))
+            return match.group(1)
+        except ValueError:
+            pass
+    return "unknown"
+
+
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
     key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
@@ -156,7 +168,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         date = _clock().date().isoformat()
         addition = (
             f'# safo: {label} require-pin\n{label} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
-            f"{parts[0]} {parts[1]} {label} enrolled {date}\n"
+            f"{parts[0]} {parts[1]} enrolled {date}\n"
         )
         parsed = geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)[0]
         if any(key.blob == parsed.blob for key in roster.keys):
@@ -372,22 +384,17 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 found = next((k for k in roster.keys if k.label == args.check), None)
                 if found is None or not found.require_pin:
                     raise ConfigError("enrollment not found")
-                try:
-                    prefix = f"{found.label} enrolled "
-                    if not found.comment.startswith(prefix):
-                        raise ValueError
-                    dt.date.fromisoformat(found.comment[len(prefix) :])
-                except ValueError:
-                    raise ConfigError("enrollment date missing") from None
-                ctx.say(f"{found.label} {found.fingerprint} enrolled {found.comment[len(prefix) :]}")
+                date = _enrollment_date(found.comment)
+                if date == "unknown":
+                    raise ConfigError("enrollment date missing")
+                ctx.say(f"{found.label} {found.fingerprint} enrolled {date}")
                 return 0
             return _add_key(ctx, args, roster)
         if args.label or args.key or args.check:
             raise ConfigError("use approve keys list")
+        ctx.say("LABEL FINGERPRINT STATE ENROLLED")
         for enrolled in roster.keys:
-            comment = enrolled.comment
-            if not comment or not comment.isprintable() or "/" in comment or "\\" in comment:
-                comment = "unknown"
+            comment = _enrollment_date(enrolled.comment)
             ctx.say(
                 f"{enrolled.label} {enrolled.fingerprint} "
                 f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
