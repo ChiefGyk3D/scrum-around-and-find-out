@@ -229,3 +229,9 @@ def test_the_plan_home_guard_catches_every_path_ending() -> None:
         assert plan_home_findings(text), text
     for text in ("cd /home/user", 'cd "/home/someone"', "~/.config and ~user/x", "/home/user/src"):
         assert plan_home_findings(text) == [], text
+
+
+def test_recovery_vendor_url_is_allowed_only_on_its_page() -> None:
+    url = "https://docs.yubico.com/hardware/yubikey/yk-tech-manual/yk5-apps-fido.html"
+    assert findings(url, "docs/key-approval-recovery.md") == []
+    assert findings(url, "docs/other.md")

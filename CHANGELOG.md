@@ -1,4 +1,5 @@
 # Changelog
+- Document owner-operated key approval recovery and isolated rehearsal (#942).
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
 
 - Add read-only key readiness diagnostics with `safo approve doctor`.

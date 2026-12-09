@@ -47,6 +47,7 @@
 - [Key approval](key-approval.md)
 - [Key approval rollout](key-approval-apply.md)
 - [Key management](wiki-key-management.md)
+- [Key approval recovery](key-approval-recovery.md)
 - [Changelog](CHANGELOG.md)
 - [Guard command capture](guard-capture.md)
 - [Decode guard flow design](decode-guard-flow.md)

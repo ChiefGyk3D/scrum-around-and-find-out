@@ -185,6 +185,7 @@ def findings(text: str, name: str = "") -> list[str]:
         if (
             host not in ALLOWED_HOSTS
             and host not in DOCUMENT_KEYS
+            and not (name == "docs/key-approval-recovery.md" and host in {"docs.yubico.com", "yk5-apps-fido.html"})
             and not (name in BROKER_DOCS and host in BROKER_DOC_NAMES)
             and host.rsplit(".", 1)[-1] not in FILE_SUFFIXES
         ):
