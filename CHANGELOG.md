@@ -1,4 +1,5 @@
 # Changelog
+- Explain a possible wrong physical key after an invalid-format signing error and list enrolled labels in doctor (#975).
 - Show expired challenge diagnostics and pending time, and allow selecting the newest pending challenge (#976).
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 

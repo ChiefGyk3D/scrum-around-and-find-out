@@ -269,3 +269,12 @@ def test_doctor_method_source(layout: dict[str, object], monkeypatch: pytest.Mon
     assert "source: ~/.config/safo/agents.yaml" in _doctor_run(layout)[1]
     base.write_text("{}\n")
     assert "source: default" in _doctor_run(layout)[1]
+
+
+def test_doctor_explains_physical_token_mapping(layout: dict[str, object]) -> None:
+    code, output = _doctor_run(layout)
+    assert code == 0
+    assert "local public handle found: key1" in output and "local public handle found: key2" in output
+    assert "cannot see which physical token holds which key" in output
+    assert "sign test per key with one token attached" in output
+    assert "user@host" not in output

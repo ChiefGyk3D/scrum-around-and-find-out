@@ -219,7 +219,7 @@ See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
 
 The signing tool's error output remains visible, including its touch prompt. After a failed attempt, the command reports whether the challenge can be retried or needs replacing.
 
-- An invalid-format error has an unverified cause. Retry once, try another USB port, and leave only one security key connected.
+- **Couldn't sign message: invalid format** after a touch prompt can mean the attached YubiKey did not create the selected key file. Unplug other keys, attach the one that created the roster key, and retry. Run `safo approve doctor` to list enrolled labels. Doctor cannot identify the physical token for a key; run a sign test per key with one token attached.
 - A device-not-found error calls for connecting the key.
 - A user-presence or timeout error means the key was not touched in time.
 - An incorrect or invalid PIN means the PIN was not accepted.

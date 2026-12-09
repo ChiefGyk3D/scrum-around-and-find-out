@@ -628,6 +628,10 @@ def verify(
     return Verified(key.label, key.fingerprint, key.key_type, key.hardware, present, verified)
 
 
+class WrongSecurityKey(RefusedError):
+    """The touched token may not hold the requested key."""
+
+
 def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
@@ -679,6 +683,12 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         text = b"\n".join(
             line for line in bytes(tail).lower().splitlines() if not line.startswith(b"confirm user presence for key")
         )
+        if b"invalid format" in text and b"confirm user presence for key" in bytes(tail).lower():
+            raise WrongSecurityKey(
+                "ssh-keygen did not sign; no approval was written; the attached YubiKey may not be the one "
+                "that holds this key file; unplug other keys, attach the one that created this key, and try again; "
+                "run safo approve doctor for the enrolled keys"
+            )
         if b"invalid format" in text:
             message = (
                 "ssh-keygen reported an invalid-format error while signing; this is not a SAFO failure "

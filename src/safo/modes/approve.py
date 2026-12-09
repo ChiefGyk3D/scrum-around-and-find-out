@@ -607,6 +607,9 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
         else:
             report("OK", "multiple usable keys")
+        report(
+            "OK", "doctor cannot see which physical token holds which key; sign test per key with one token attached"
+        )
         for key in roster.keys:
             if not roster.is_revoked(key):
                 report(
@@ -871,7 +874,20 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     try:
         try:
             signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
-        except gemini.RefusedError:
+        except gemini.RefusedError as failure:
+            if isinstance(failure, geminisign.WrongSecurityKey):
+                try:
+                    public = Path(key if key.endswith(".pub") else key + ".pub").read_text(encoding="ascii").split()
+                    blob = base64.b64decode(public[1], validate=True)
+                    roster = geminisign.load_roster(
+                        geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                        enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+                    )
+                    labels = [item.label for item in roster.keys if item.blob == blob]
+                    label = labels[0] if len(labels) == 1 else "this key"
+                except (OSError, UnicodeError, ValueError, IndexError, gemini.RefusedError):
+                    label = "this key"
+                failure.args = (str(failure).replace("created this key,", f"created {label},"),)
             after_failure = _clock()
             if challenge in store.challenges(after_failure):
                 minutes = max(1, int((created + lifetime - after_failure).total_seconds() // 60))

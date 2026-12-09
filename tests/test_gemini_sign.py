@@ -770,3 +770,26 @@ def test_verifier_timeout_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatc
     assert time.monotonic() - started < 1.5
     assert len(timeouts) == 1
     assert 0.2 <= timeouts[0] <= 0.5
+
+
+def test_wrong_physical_token_sign_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "Confirm user presence for key ED25519-SK SHA256:abc" '
+        '"ssh_sk_sign: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" '
+        '"sshsk_sign: sk_sign failed with code -1" "Couldn\047t sign message: invalid format" >&2\nexit 255\n'
+    )
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="attached YubiKey may not be the one"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+
+
+def test_unrelated_sign_failure_keeps_generic_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign; no approval was written; ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
