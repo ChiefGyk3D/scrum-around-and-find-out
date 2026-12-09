@@ -97,7 +97,14 @@ def test_key_changes_do_not_write_script_files(
     encoded = base64.b64encode(blob).decode()
     key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", blob, encoded, "SHA256:test")
     signers, revoked = tmp_path / "signers", tmp_path / "revoked"
-    signers.write_text(f'one namespaces="test" {key.key_type} {encoded}\n')
+    signers.write_text(
+        ""
+        if command == "add"
+        else (
+            f'# safo: one require-pin\none namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+            f"{key.key_type} {encoded}\n"
+        )
+    )
     revoked.write_text("")
     handle = tmp_path / "handle"
     handle.write_text("handle")

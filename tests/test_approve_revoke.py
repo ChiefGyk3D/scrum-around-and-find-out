@@ -21,7 +21,14 @@ def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def setup_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[geminisign.Enrolled, Path]:
-    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "SHA256:test")
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"sk-ssh-ed25519@openssh.com") + field(b"x" * 32) + field(b"ssh:test")
+    encoded = base64.b64encode(blob).decode()
+    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", blob, encoded, geminisign.fingerprint_of(blob))
     revoked = tmp_path / "revoked"
     revoked.write_text("# existing\n")
     monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
@@ -89,7 +96,8 @@ def test_revoke_script_and_rollback(
         if fail:
             assert revoked.read_bytes() == b"# existing\n"
         else:
-            assert revoked.read_bytes() == b"# existing\nsk-ssh-ed25519@openssh.com a2V5\n"
+            assert revoked.read_bytes() == f"# existing\n{key.key_type} {key.b64}\n".encode()
+            assert key.blob in geminisign.parse_revoked(revoked.read_text())[0]
 
 
 @pytest.mark.parametrize("label,revoked", [("missing", False), ("one", True)])
@@ -232,7 +240,7 @@ def test_print_script_never_creates_a_file(
     )
     import base64
 
-    assert base64.b64encode(revoked.read_bytes() + b"sk-ssh-ed25519@openssh.com a2V5\n").decode() in out.getvalue()
+    assert base64.b64encode(revoked.read_bytes() + f"{key.key_type} {key.b64}\n".encode()).decode() in out.getvalue()
     assert set(tmp_path.rglob("*")) == before
 
 
@@ -265,7 +273,7 @@ def test_revoke_pipe_confirmation_and_readback(
     def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
         assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
         calls.append(input)
-        revoked.write_text("# existing\nsk-ssh-ed25519@openssh.com a2V5\n")
+        revoked.write_text(f"# existing\n{key.key_type} {key.b64}\n")
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", run)

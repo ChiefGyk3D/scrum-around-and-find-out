@@ -317,13 +317,17 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
         if original and not original.endswith(b"\n"):
             raise ConfigError("roster must end with a newline")
+        updated = original + addition.encode("ascii")
+        geminisign.parse_signers(
+            updated.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
         before = hashlib.sha256(original).hexdigest()
-        after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
         backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
         content = _trust_update_script(
             hooks.MODEL_SIGNERS,
             before,
-            base64.b64encode(original + addition.encode("ascii")).decode("ascii"),
+            base64.b64encode(updated).decode("ascii"),
             after,
             Path(backup_path),
             hooks.MODEL_SIGNERS.parent / ".keys.lock",
@@ -392,13 +396,15 @@ def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
         if original and not original.endswith(b"\n"):
             raise ValueError
         addition = f"{key.key_type} {key.b64}\n"
+        updated = original + addition.encode("ascii")
+        geminisign.parse_revoked(updated.decode("utf-8", "replace"))
         before = hashlib.sha256(original).hexdigest()
-        after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
         backup_path = str(hooks.MODEL_REVOKED.parent / "backups")
         content = _trust_update_script(
             hooks.MODEL_REVOKED,
             before,
-            base64.b64encode(original + addition.encode("ascii")).decode("ascii"),
+            base64.b64encode(updated).decode("ascii"),
             after,
             Path(backup_path),
             hooks.MODEL_REVOKED.parent / ".keys.lock",
@@ -412,10 +418,24 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
     try:
         original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
         lines = original.splitlines(keepends=True)
-        matches = [line for line in lines if line.split()[:1] == [key.label.encode("ascii")]]
+        original_keys = geminisign.parse_signers(
+            original.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
+        matches = [i for i, line in enumerate(lines) if line.split()[:1] == [key.label.encode("ascii")]]
         if len(matches) != 1:
             raise ValueError
-        updated = b"".join(line for line in lines if line is not matches[0])
+        index = matches[0]
+        removed = {index}
+        if index:
+            directive = geminisign._DIRECTIVE.fullmatch(lines[index - 1].decode("utf-8", "replace").strip())
+            if directive and directive.group(1) == key.label and directive.group(2) == "require-pin":
+                removed.add(index - 1)
+        updated = b"".join(line for i, line in enumerate(lines) if i not in removed)
+        remaining = geminisign.parse_signers(
+            updated.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
+        if remaining != [item for item in original_keys if item.label != key.label]:
+            raise ValueError
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(updated).hexdigest()
         backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")

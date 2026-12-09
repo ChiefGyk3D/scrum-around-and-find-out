@@ -19,11 +19,19 @@ def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def setup_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[geminisign.Enrolled, Path, bytes]:
-    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "SHA256:test")
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"sk-ssh-ed25519@openssh.com") + field(b"x" * 32) + field(b"ssh:test")
+    encoded = base64.b64encode(blob).decode()
+    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", blob, encoded, geminisign.fingerprint_of(blob))
     roster = tmp_path / "roster"
     original = (
-        b'# comment\n# safo: one require-pin\none namespaces="test" sk-ssh-ed25519@openssh.com a2V5\nother untouched\n'
-    )
+        f'# comment\n# safo: one require-pin\none namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+        f"{key.key_type} {encoded}\n# other untouched\n"
+    ).encode()
     roster.write_bytes(original)
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
     monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
@@ -74,9 +82,7 @@ def test_remove_script_restores_and_preserves_other_lines(
         if fail:
             assert roster.read_bytes() == original
         else:
-            assert roster.read_bytes() == original.replace(
-                b'one namespaces="test" sk-ssh-ed25519@openssh.com a2V5\n', b""
-            )
+            assert roster.read_bytes() == b"# comment\n# other untouched\n"
 
 
 def test_remove_requires_revoked_and_known(
@@ -147,3 +153,58 @@ def test_atomic_script_precondition_and_kill(tmp_path: Path) -> None:
         process.wait(timeout=15)
     assert sorted(process.returncode for process in processes) == [0, 1]
     assert target.read_bytes() == (b"first\n" if processes[0].returncode == 0 else b"second\n")
+
+
+@pytest.mark.parametrize("label", ["one", "two"])
+def test_remove_real_roster_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str) -> None:
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    kind = "sk-ssh-ed25519@openssh.com"
+
+    def entry(name: str, byte: bytes) -> str:
+        blob = field(kind.encode()) + field(byte * 32) + field(b"ssh:test")
+        return (
+            f'# safo: {name} require-pin   \n{name} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+            f"{kind} {base64.b64encode(blob).decode()} enrolled 2026-12-08\n"
+        )
+
+    signers, revoked = tmp_path / "signers", tmp_path / "revoked"
+    signers.write_text(entry("one", b"x") + entry("two", b"y"))
+    keys = geminisign.parse_signers(signers.read_text(), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    key = next(k for k in keys if k.label == label)
+    revoked.write_text(f"{kind} {key.b64}\n")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+        process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE)
+        process.communicate(input.replace('chown root:root "$temp"', ":").encode(), timeout=20)
+        return subprocess.CompletedProcess(argv, process.returncode)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "keys", "remove", label],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal("yes\n"),
+            out=Terminal(),
+            err=err,
+        )
+        == 0
+    ), err.getvalue()
+    result = geminisign.load_roster(
+        geminisign.Trust(signers, revoked, uid=__import__("os").getuid()),
+        enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+    )
+    assert {k.label for k in result.keys} == ({"one", "two"} - {label})
+    assert f"# safo: {label} require-pin" not in signers.read_text()

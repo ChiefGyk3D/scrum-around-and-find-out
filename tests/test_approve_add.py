@@ -58,6 +58,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     handle.write_text("handle")
     Path(str(handle) + ".pub").write_text(public)
     scripts: list[str] = []
+    fail = True
 
     def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
         assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
@@ -68,7 +69,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         broken = re.sub(r"( = )[0-9a-f]{64}( ] \|\| \{ echo 'read-back failed')", r"\g<1>" + "0" * 64 + r"\g<2>", input)
         assert broken != input
         process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
-        process.communicate(broken.replace('chown root:root "$temp"', ":").encode(), timeout=20)
+        process.communicate((broken if fail else input).replace('chown root:root "$temp"', ":").encode(), timeout=20)
         return subprocess.CompletedProcess(argv, process.returncode)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -87,6 +88,21 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert len(scripts) == 1 and scripts[0] in out.getvalue()
     assert base64.b64encode(b"# existing\n# safo: backup require-pin").decode()[:20] in scripts[0]
     assert "passphrase" not in scripts[0] and "PIN" not in scripts[0]
+    fail = False
+    assert (
+        cli.main(
+            ["approve", "keys", "add", "--label", "backup", "--key", str(handle)],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal("yes\n"),
+            out=Terminal(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert [
+        key.label
+        for key in geminisign.parse_signers(roster.read_text(), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    ] == ["backup"]
 
 
 def test_add_rejects_existing_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
