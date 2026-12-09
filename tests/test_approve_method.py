@@ -843,3 +843,48 @@ def test_method_reconciliation_keeps_foreign_edits(
         assert str(temps[0]) in err.getvalue()
     else:
         assert base.read_bytes() == second or any(temp.read_bytes() == second for temp in temps)
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "hardlink", "regular", "normal"])
+def test_method_temp_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str) -> None:
+    import os
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "config"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    inode = 0
+
+    def swap() -> None:
+        nonlocal inode
+        temp = next(tmp_path.glob(".safo-method-*"))
+        inode = temp.stat().st_ino
+        if replacement == "normal":
+            return
+        other = tmp_path / "other"
+        if replacement == "hardlink":
+            os.link(temp, other)
+        else:
+            other.write_bytes(temp.read_bytes())
+            temp.unlink()
+            if replacement == "symlink":
+                temp.symlink_to(other)
+            else:
+                temp.write_bytes(other.read_bytes())
+
+    monkeypatch.setattr(approve, "_before_method_exchange", swap)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    if replacement == "normal":
+        assert code == 0, err.getvalue()
+        assert base.lstat().st_ino == inode
+    else:
+        assert code != 0
+        assert "temporary file changed while editing; nothing was written" in err.getvalue()
+        assert base.read_bytes() == original and not base.is_symlink()

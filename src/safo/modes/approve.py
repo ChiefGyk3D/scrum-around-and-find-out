@@ -933,6 +933,24 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         with os.fdopen(temp_fd, "rb") as temp:
             return hashlib.sha256(temp.read()).digest()
 
+    def is_own_file(filename: str) -> bool:
+        try:
+            opened = os.fstat(fd)
+            named = os.stat(filename, dir_fd=dirfd, follow_symlinks=False)
+            return (
+                stat.S_ISREG(named.st_mode)
+                and (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino)
+                and named.st_nlink == 1
+            )
+        except OSError:
+            return False
+
+    def check_temp() -> None:
+        nonlocal preserve_temp
+        if not is_own_file(Path(name).name):
+            preserve_temp = True
+            raise ConfigError("temporary file changed while editing; nothing was written")
+
     def kept_message() -> str:
         shown = str(name)
         home = str(Path.home())
@@ -941,7 +959,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         return f"concurrent edits could not be reconciled; the other copy was kept at {shown}"
 
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             if dirfd is None:
                 dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             _sync_method_directory(dirfd)
@@ -954,8 +972,8 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             raise ConfigError("configuration path changed while editing; nothing was written")
         if expected is not None:
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, "rb") as current:
+                current_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(current_fd, "rb") as current:
                     actual = hashlib.sha256(current.read()).digest()
             except FileNotFoundError:
                 actual = b""
@@ -969,6 +987,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         if identity is not None and identity[1] is None:
             _before_method_exchange()
             _check_method_directory(path.parent, dirfd)
+            check_temp()
             try:
                 try:
                     _method_noreplace(dirfd, Path(name).name, path.name)
@@ -991,6 +1010,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                 raise ConfigError("configuration path changed while editing; nothing was written")
             _before_method_exchange()
             _check_method_directory(path.parent, dirfd)
+            check_temp()
             try:
                 _method_exchange(dirfd, Path(name).name, path.name)
             except OSError as exc:
@@ -1006,12 +1026,23 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             else:
                 _sync_method_directory(dirfd)
                 try:
-                    matches = temp_digest() == expected
+                    live_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+                    with os.fdopen(live_fd, "rb") as live:
+                        live_digest = hashlib.sha256(live.read()).digest()
+                    matches = (
+                        temp_digest() == expected
+                        and is_own_file(path.name)
+                        and live_digest == hashlib.sha256(content).digest()
+                    )
                 except OSError:
                     matches = False
                 if not matches:
                     for _ in range(3):
                         try:
+                            temp_stat = os.stat(Path(name).name, dir_fd=dirfd, follow_symlinks=False)
+                            opened = os.fstat(fd)
+                            if (temp_stat.st_dev, temp_stat.st_ino) == (opened.st_dev, opened.st_ino):
+                                check_temp()
                             _method_exchange(dirfd, Path(name).name, path.name)
                             _sync_method_directory(dirfd)
                             if temp_digest() in known_digests:
@@ -1040,6 +1071,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                     if dirfd is not None:
                         _sync_method_directory(dirfd)
         finally:
+            os.close(fd)
             if own_dirfd and dirfd is not None:
                 os.close(dirfd)
 
@@ -1186,7 +1218,7 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
         backup = backup_dir / f"{target.name}.{stamp}"
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(original)
             stream.flush()

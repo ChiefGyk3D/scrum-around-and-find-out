@@ -1,4 +1,6 @@
 # Changelog
+
+- Bind method edits to the open temporary file and verify its identity after exchange (#943).
 - Preserve other writers’ changes during bounded method edit reconciliation (#943).
 - Clarify verified method backups and the warned override when atomic exchange is unavailable (#943).
 - Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
