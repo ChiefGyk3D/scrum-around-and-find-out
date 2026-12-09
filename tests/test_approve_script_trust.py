@@ -97,3 +97,62 @@ def test_accepted_trust_path_matches_realpath(tmp_path: Path) -> None:
         if approve.trust_path_problem(path, os.getuid(), tmp_path) is None:
             assert os.path.realpath(path) == str(path)
     assert approve.trust_path_problem(actual / "signers", os.getuid(), tmp_path) is None
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o600])
+@pytest.mark.parametrize("failure", [False, True])
+def test_script_preserves_original_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, failure: bool
+) -> None:
+    from safo import geminisign
+
+    tmp_path.chmod(0o700)
+    trust = tmp_path / "trust"
+    trust.mkdir(mode=0o700)
+    target = trust / "signers"
+    target.write_bytes(b"before")
+    target.chmod(mode)
+    (trust / "revoked").write_bytes(b"")
+    original_owner = (target.stat().st_uid, target.stat().st_gid)
+    script = script_for(tmp_path, monkeypatch)
+    if failure:
+        script = script.replace("replaced=1\n", 'replaced=1\nprintf corrupt > "$roster"\n')
+    result = run_script(script)
+    assert result.returncode == int(failure), result.stderr
+    assert target.stat().st_mode & 0o777 == mode
+    assert (target.stat().st_uid, target.stat().st_gid) == original_owner
+    # The sandbox maps the root-owned ancestors to an overflow UID.
+    real_stat = os.stat
+    root_uid = real_stat("/").st_uid
+
+    def mapped_stat(
+        path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        info = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if info.st_uid == root_uid and root_uid != os.getuid():
+            values = list(info)
+            values[4] = 0
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(os, "stat", mapped_stat)
+    assert geminisign.read_trust_file(target, os.getuid(), "trust file") == (b"before" if failure else b"after")
+
+
+def test_script_rejects_metadata_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    trust = tmp_path / "trust"
+    trust.mkdir(mode=0o700)
+    target = trust / "signers"
+    target.write_bytes(b"before")
+    target.chmod(0o644)
+    (trust / "revoked").write_bytes(b"")
+    script = script_for(tmp_path, monkeypatch).replace("replaced=1\n", 'replaced=1\nchmod 0600 "$roster"\n')
+    result = run_script(script)
+    assert result.returncode == 1
+    assert "read-back mode mismatch" in result.stderr
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert target.read_bytes() == b"before"

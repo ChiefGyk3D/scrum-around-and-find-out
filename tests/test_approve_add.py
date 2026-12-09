@@ -3,6 +3,7 @@
 
 import io
 import secrets
+import stat
 import subprocess
 from pathlib import Path
 
@@ -67,6 +68,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     public = "sk-ssh-ed25519@openssh.com " + base64.b64encode(blob).decode() + " ignored\n"
     roster = tmp_path / "roster"
     roster.write_text("# existing\n")
+    roster.chmod(0o644)
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((), frozenset(), True))
@@ -100,6 +102,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         err=err,
     )
     assert code != 0 and "key change failed" in err.getvalue()
+    assert stat.S_IMODE(roster.stat().st_mode) == 0o644
     assert roster.read_text() == "# existing\n"
     assert "enrolling an existing key handle: its creation was not observed" in out.getvalue()
     assert "SHA256:" in out.getvalue()
@@ -117,6 +120,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         )
         == 0
     )
+    assert stat.S_IMODE(roster.stat().st_mode) == 0o644
     assert [
         key.label
         for key in geminisign.parse_signers(roster.read_text(), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)

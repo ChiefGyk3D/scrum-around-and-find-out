@@ -2,6 +2,7 @@
 """Removal requires revocation and restores failed roster writes."""
 
 import io
+import stat
 import subprocess
 from pathlib import Path
 
@@ -63,6 +64,7 @@ def test_remove_script_restores_and_preserves_other_lines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_roster: tuple[geminisign.Enrolled, Path, bytes]
 ) -> None:
     _, roster, original = setup_roster
+    roster.chmod(0o644)
     monkeypatch.setattr(approve, "_guard_lockout", lambda *args: None)
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
 
@@ -96,6 +98,7 @@ def test_remove_script_restores_and_preserves_other_lines(
         )
         assert (code != 0) == fail, err.getvalue()
         assert scripts[-1] in out.getvalue()
+        assert stat.S_IMODE(roster.stat().st_mode) == 0o644
         if fail:
             assert roster.read_bytes() == original
         else:

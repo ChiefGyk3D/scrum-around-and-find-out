@@ -3,6 +3,7 @@
 
 import argparse
 import io
+import stat
 import subprocess
 from pathlib import Path
 
@@ -58,6 +59,7 @@ def test_revoke_script_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
 ) -> None:
     key, revoked = setup_keys
+    revoked.chmod(0o644)
     monkeypatch.setattr(
         geminisign,
         "load_roster",
@@ -110,6 +112,7 @@ def test_revoke_script_and_rollback(
         )
         assert (code != 0) == fail, err.getvalue()
         assert scripts[-1] in out.getvalue()
+        assert stat.S_IMODE(revoked.stat().st_mode) == 0o644
         if fail:
             assert revoked.read_bytes() == b"# existing\n"
         else:

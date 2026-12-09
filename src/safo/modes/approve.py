@@ -297,6 +297,8 @@ else
 fi
 exec 9<"$lock"
 flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
+orig_mode=$(stat -c %a "$roster") || {{ echo 'original mode read failed' >&2; exit 1; }}
+orig_own=$(stat -c %u:%g "$roster") || {{ echo 'original owner read failed' >&2; exit 1; }}
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'trust file changed; stop' >&2; exit 1; }}
 if [ ! -e "$backup_dir" ]; then
     mkdir -m 0700 "$backup_dir" || {{ echo 'backup directory creation failed' >&2; exit 1; }}
@@ -311,8 +313,11 @@ cleanup() {{
     trap - EXIT
     if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
         restore=$(mktemp "${{roster}}.restore.XXXXXX") || exit 1
-        if cp -p -- "$backup" "$restore" && mv -f -- "$restore" "$roster"; then
-            [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || echo 'restore verification failed' >&2
+        if cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
+            {{ [ "$(id -u)" != 0 ] || chown "$orig_own" "$restore"; }} && mv -f -- "$restore" "$roster"; then
+            [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || echo 'restore digest mismatch' >&2
+            [ "$(stat -c %a "$roster")" = "$orig_mode" ] || echo 'restore mode mismatch' >&2
+            [ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || echo 'restore owner mismatch' >&2
         else
             echo 'restore failed' >&2
             rm -f -- "$restore"
@@ -324,12 +329,14 @@ cleanup() {{
 trap cleanup EXIT
 temp=$(mktemp "${{roster}}.new.XXXXXX")
 printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
-chmod 0644 "$temp"
-chown root:root "$temp"
+chmod "$orig_mode" "$temp"
+if [ "$(id -u)" = 0 ]; then chown "$orig_own" "$temp"; fi
 [ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
 sync
 mv -f -- "$temp" "$roster"
 replaced=1
+[ "$(stat -c %a "$roster")" = "$orig_mode" ] || {{ echo 'read-back mode mismatch' >&2; exit 1; }}
+[ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || {{ echo 'read-back owner mismatch' >&2; exit 1; }}
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 echo 'read-back verified'
 """
