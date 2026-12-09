@@ -1,5 +1,7 @@
 # Changelog
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
+- Approval method selection uses the local overlay beside the selected base configuration.
+
 - Add method reporting and guarded configuration changes (#943).
 - Surface the key recovery guide in doctor and usage documentation (#942).
 - Document owner-operated key approval recovery and isolated rehearsal (#942).

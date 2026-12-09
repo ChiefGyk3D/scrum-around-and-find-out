@@ -22,7 +22,7 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 safo approve --list
 safo approve CHALLENGE_ID
 safo approve doctor
-safo approve method [key|token] [--check] [--accept-weaker]
+safo approve method [key|token] [--check] [--accept-weaker]  # report, preview or select the approval method
 safo approve keys list
 safo approve keys add --label replacement
 safo approve keys add --check replacement

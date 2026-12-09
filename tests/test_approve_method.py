@@ -2,6 +2,7 @@
 """Method selection uses the effective configuration."""
 
 import io
+import stat
 from pathlib import Path
 
 import pytest
@@ -81,3 +82,93 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         err=io.StringIO(),
     )
     assert code != 0 and base.read_bytes() == original and calls == 2
+
+
+def test_method_default_overlay_is_adjacent_to_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    config = tmp_path / "config"
+    config.mkdir()
+    base = config / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key"], env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)}, out=out, err=err
+    )
+    assert code == 0, err.getvalue()
+    overlay = config / "agents.local.yaml"
+    assert overlay.read_text() == "hooks:\n  approval_method: key\n"
+    assert stat.S_IMODE(overlay.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("answer,expected", [("wrong\n", 2), ("use the weaker token method\n", 0)])
+def test_method_terminal_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, expected: int
+) -> None:
+    import builtins
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 1)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: key\n"
+    base.write_bytes(original)
+    real_open = builtins.open
+
+    def terminal_open(path: object, *args: object, **kwargs: object) -> object:
+        if path == "/dev/tty":
+
+            class Terminal(io.StringIO):
+                def readline(self, *args: int) -> str:
+                    return answer
+
+            return Terminal()
+        return real_open(path, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(builtins, "open", terminal_open)
+    code = cli.main(
+        ["approve", "method", "token", "--accept-weaker"],
+        env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert code == expected
+    assert base.read_bytes() == (original.replace(b"method: key", b"method: token") if expected == 0 else original)
+
+
+def test_method_reports_and_rejects_invalid_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_bytes(b"version: 1\nagents: {}\nshapes: {}\n")
+    env = {"HOME": str(tmp_path), "SAFO_AGENTS": str(base)}
+    out = io.StringIO()
+    assert cli.main(["approve", "method"], env=env, out=out, err=io.StringIO()) == 0
+    assert "effective method: token; source: default" in out.getvalue()
+    original = b"version: [broken\n"
+    base.write_bytes(original)
+    assert cli.main(["approve", "method", "key"], env=env, out=io.StringIO(), err=io.StringIO()) != 0
+    assert base.read_bytes() == original
+
+
+def test_method_adds_to_empty_hooks_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    overlay = tmp_path / "agents.local.yaml"
+    overlay.write_text("hooks: {} # preserve\n")
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "key"],
+            env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
+            out=io.StringIO(),
+            err=err,
+        )
+        == 0
+    ), err.getvalue()
+    assert "# preserve" in overlay.read_text()

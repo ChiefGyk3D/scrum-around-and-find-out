@@ -677,6 +677,10 @@ def _method_text(original: bytes, value: str) -> bytes:
     text = original.decode("utf-8")
     lines = text.splitlines(keepends=True)
     newline = "\r\n" if "\r\n" in text else "\n"
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"hooks:\s*\{\s*\}\s*(?:#[^\r\n]*)?(?:\r?\n)?", line):
+            lines[i] = re.sub(r"\{\s*\}", "{approval_method: " + value + "}", line, count=1)
+            return "".join(lines).encode("utf-8")
     sections = [i for i, line in enumerate(lines) if re.fullmatch(r"hooks:\s*(?:#[^\r\n]*)?(?:\r?\n)?", line)]
     if len(sections) > 1:
         raise ConfigError("ambiguous hooks mapping")
