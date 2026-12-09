@@ -8,8 +8,10 @@ import datetime as dt
 import hashlib
 import os
 import secrets
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,8 +26,14 @@ from safo.modes import LocalMode, register_local
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
-    parser.add_argument("key_command", nargs="?", choices=("list",))
+    parser.add_argument(
+        "key_command",
+        nargs="?",
+        choices=("list", "add"),
+    )
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--label", default="")
+    parser.add_argument("--check", default="")
     parser.add_argument("--key", default="")
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
@@ -114,9 +122,83 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     return key
 
 
+def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
+    label = args.label or "key-" + secrets.token_hex(4)
+    if not geminisign.LABEL.fullmatch(label):
+        raise ConfigError("invalid key label")
+    if any(key.label == label for key in roster.keys):
+        raise ConfigError("duplicate label")
+    if ctx.dry_run or not _terminal_available():
+        raise ConfigError("key enrollment requires a real terminal")
+    path = (
+        Path(args.key)
+        if args.key
+        else ctx.home / ".ssh" / ("safo-model-approval-" + label + "-" + secrets.token_hex(4))
+    )
+    if not path.is_absolute() or os.path.lexists(path) or os.path.lexists(str(path) + ".pub"):
+        raise ConfigError("key handle path must be absolute and unused")
+    env = _signing_environment(ctx.env, "", "", "", gui=False, no_gui=True, tty=True)
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
+            env=env,
+            check=False,
+        )
+        if result.returncode:
+            raise ConfigError("key enrollment failed")
+        public = Path(str(path) + ".pub").read_text(encoding="ascii")
+        parts = public.split()
+        if len(public.splitlines()) != 1 or len(parts) < 2 or parts[0] != "sk-ssh-ed25519@openssh.com":
+            raise ConfigError("enrollment did not produce an ed25519 security key")
+        date = _clock().date().isoformat()
+        addition = (
+            f'# safo: {label} require-pin\n{label} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+            f"{parts[0]} {parts[1]} {label} enrolled {date}\n"
+        )
+        parsed = geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)[0]
+        if any(key.blob == parsed.blob for key in roster.keys):
+            raise ConfigError("duplicate fingerprint")
+        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        if original and not original.endswith(b"\n"):
+            raise ConfigError("roster must end with a newline")
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
+        base = ctx.env.get("XDG_STATE_HOME", "")
+        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
+        directory = state / "safo"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        script = directory / f"key-enroll-{label}-{secrets.token_hex(4)}.sh"
+        target = shlex.quote(str(hooks.MODEL_SIGNERS))
+        backup = shlex.quote(str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8))
+        quoted_addition = shlex.quote(addition)
+        content = f"""#!/usr/bin/env bash
+set -euo pipefail
+roster={target}
+backup={backup}
+[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
+[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
+sudo cp -p -- "$roster" "$backup"
+restore() {{ sudo cp -p -- "$backup" "$roster"; }}
+trap 'restore' EXIT
+printf %s {quoted_addition} | sudo sh -c 'cat >> "$1"' sh "$roster"
+[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+trap - EXIT
+echo 'roster read-back verified'
+"""
+        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(content)
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key enrollment could not be prepared") from None
+    ctx.say(f"{label} {parsed.fingerprint}")
+    ctx.say(f"Review {script}")
+    ctx.say(f"bash {shlex.quote(str(script))}")
+    return 0
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "keys":
-        if args.key_command != "list" or args.list or args.key or args.gui or args.no_gui:
+        if args.key_command not in ("list", "add") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
         try:
             roster = geminisign.load_roster(
@@ -125,6 +207,25 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
         except (gemini.RefusedError, OSError, ValueError):
             raise ConfigError("model key roster unavailable") from None
+        if args.key_command == "add":
+            if args.check:
+                if args.label or args.key:
+                    raise ConfigError("check cannot be combined with label or key")
+                found = next((k for k in roster.keys if k.label == args.check), None)
+                if found is None or not found.require_pin:
+                    raise ConfigError("enrollment not found")
+                try:
+                    prefix = f"{found.label} enrolled "
+                    if not found.comment.startswith(prefix):
+                        raise ValueError
+                    dt.date.fromisoformat(found.comment[len(prefix) :])
+                except ValueError:
+                    raise ConfigError("enrollment date missing") from None
+                ctx.say(f"{found.label} {found.fingerprint} enrolled {found.comment[len(prefix) :]}")
+                return 0
+            return _add_key(ctx, args, roster)
+        if args.label or args.key or args.check:
+            raise ConfigError("use approve keys list")
         for enrolled in roster.keys:
             comment = enrolled.comment
             if not comment or not comment.isprintable() or "/" in comment or "\\" in comment:
@@ -134,7 +235,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
             )
         return 0
-    if args.key_command:
+    if args.key_command or args.label or args.check:
         raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():

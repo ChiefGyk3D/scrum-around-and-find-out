@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Prepare reviewed roster scripts for adding hardware approval keys (#941).
+
 - List enrolled model approval keys and their revocation state without changing the roster (#941).
 
 - Document the standalone prompt helper and its current approval integration boundary.
