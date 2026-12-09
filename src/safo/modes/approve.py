@@ -29,8 +29,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "key_command",
         nargs="?",
-        choices=("list", "add"),
+        choices=("list", "add", "revoke"),
     )
+    parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--label", default="")
     parser.add_argument("--check", default="")
@@ -196,9 +197,54 @@ echo 'roster read-back verified'
     return 0
 
 
+def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
+    """Placeholder for the lockout policy in the next implementation step."""
+    return False
+
+
+def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
+    try:
+        original = geminisign.read_trust_file(hooks.MODEL_REVOKED, 0, "revocation list")
+        if original and not original.endswith(b"\n"):
+            raise ValueError
+        addition = f"{key.key_type} {key.b64}\n"
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
+        base = ctx.env.get("XDG_STATE_HOME", "")
+        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
+        directory = state / "safo"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        script = directory / f"key-revoke-{key.label}-{secrets.token_hex(4)}.sh"
+        target = shlex.quote(str(hooks.MODEL_REVOKED))
+        backup = shlex.quote(str(hooks.MODEL_REVOKED) + ".backup-" + secrets.token_hex(8))
+        quoted_addition = shlex.quote(addition)
+        content = f"""#!/usr/bin/env bash
+set -euo pipefail
+revoked={target}
+backup={backup}
+[ "$(sudo sha256sum "$revoked" | cut -d' ' -f1)" = {before} ] || {{ echo 'revocation list changed; stop' >&2; exit 1; }}
+[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
+sudo cp -p -- "$revoked" "$backup"
+restore() {{ sudo cp -p -- "$backup" "$revoked"; }}
+trap 'restore' EXIT
+printf %s {quoted_addition} | sudo sh -c 'cat >> "$1"' sh "$revoked"
+[ "$(sudo sha256sum "$revoked" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+trap - EXIT
+echo 'revocation read-back verified'
+"""
+        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(content)
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key revocation could not be prepared") from None
+    ctx.say(f"Review {script}")
+    ctx.say(f"bash {shlex.quote(str(script))}")
+    return 0
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "keys":
-        if args.key_command not in ("list", "add") or args.list or args.gui or args.no_gui:
+        if args.key_command not in ("list", "add", "revoke") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
         try:
             roster = geminisign.load_roster(
@@ -207,6 +253,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
         except (gemini.RefusedError, OSError, ValueError):
             raise ConfigError("model key roster unavailable") from None
+        if args.key_command == "revoke":
+            if args.label or args.key or (args.check and args.key_label):
+                raise ConfigError("use approve keys revoke LABEL or --check LABEL")
+            label = args.check or args.key_label
+            found = next((k for k in roster.keys if k.label == label), None)
+            if args.check:
+                if found is None or not roster.is_revoked(found):
+                    raise ConfigError("revocation not found")
+                ctx.say(f"{found.label} {found.fingerprint} revoked")
+                return 0
+            if found is None or roster.is_revoked(found):
+                raise ConfigError("active key not found")
+            if lockout_blocks(roster, found):
+                raise ConfigError("revocation would lock out the owner")
+            return _revoke_key(ctx, found)
+        if args.key_label:
+            raise ConfigError("use approve keys list")
         if args.key_command == "add":
             if args.check:
                 if args.label or args.key:
@@ -235,7 +298,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
             )
         return 0
-    if args.key_command or args.label or args.check:
+    if args.key_command or args.key_label or args.label or args.check:
         raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():

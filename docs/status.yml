@@ -3,6 +3,8 @@
 checked: '2026-11-29'
 base: 047cee0
 rows:
+- piece: `safo approve keys revoke` prepares a reviewed revocation script with rollback and a check command
+  state: 'Built for #941 step 3A; last-key lockout guard pending'
 - piece: '`safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md))'
   state: 'Built for #940; unreleased'
 - piece: Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh`
