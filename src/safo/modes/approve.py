@@ -15,12 +15,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
 from safo import askpass, gemini, geminisign, hooks, keyapproval
-from safo.agentsfile import approval_method_source
+from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -61,12 +62,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "key_command",
         nargs="?",
-        choices=("list", "add", "revoke", "remove"),
+        choices=("list", "add", "revoke", "remove", "key", "token"),
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--label", default=None)
-    parser.add_argument("--check", default="")
+    parser.add_argument("--check", nargs="?", const="__method_check__", default="")
+    parser.add_argument("--accept-weaker", action="store_true")
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default="")
@@ -671,8 +673,127 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     return int(failed)
 
 
+def _method_text(original: bytes, value: str) -> bytes:
+    text = original.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    sections = [i for i, line in enumerate(lines) if re.fullmatch(r"hooks:\s*(?:#[^\r\n]*)?(?:\r?\n)?", line)]
+    if len(sections) > 1:
+        raise ConfigError("ambiguous hooks mapping")
+    if sections:
+        start = sections[0]
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^[^\s#]", lines[i])), len(lines))
+        matches = [i for i in range(start + 1, end) if re.match(r"^  approval_method\s*:", lines[i])]
+        if len(matches) > 1:
+            raise ConfigError("ambiguous approval method")
+        if matches:
+            i = matches[0]
+            match = re.fullmatch(r"(  approval_method\s*:\s*)([^#\r\n]*?)(\s*(?:#[^\r\n]*)?)(\r?\n)?", lines[i])
+            if not match:
+                raise ConfigError("unsupported approval method format")
+            lines[i] = match.group(1) + value + match.group(3) + (match.group(4) or "")
+        else:
+            if not lines[start].endswith("\n"):
+                lines[start] += newline
+            lines.insert(start + 1, f"  approval_method: {value}{newline}")
+    else:
+        if text and not text.endswith("\n"):
+            text += newline
+        return (text + f"hooks:{newline}  approval_method: {value}{newline}").encode("utf-8")
+    return "".join(lines).encode("utf-8")
+
+
+def _atomic_method_write(path: Path, content: bytes, mode: int) -> None:
+    fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
+    base, local = agents_path(ctx, args), local_path(ctx, args)
+    config = load_agents_for(ctx, args).hooks
+    source = approval_method_source(base, local)
+    count = hooks.enrolled_key_count()
+    current = hooks.effective_method(config, count)
+    value = args.key_command
+    if args.key_label or args.check not in ("", "__method_check__"):
+        raise ConfigError("use approve method [key|token] [--check]")
+    if value is None:
+        ctx.say(f"effective method: {current}; source: {source if source else 'default'}")
+        return 0
+    if value not in ("key", "token"):
+        raise ConfigError("use approve method [key|token] [--check]")
+    target = source or local
+    original = target.read_bytes() if target.exists() else b""
+    updated = _method_text(original, value)
+    result, _ = load_with_base(base, local, candidate=(target, updated))
+    if result.hooks.approval_method != value:
+        raise ConfigError("requested method is not effective")
+    floor, _ = hooks.approval_policy()
+    if floor == "invalid":
+        raise ConfigError("policy unavailable; see docs/key-approval-recovery.md")
+    if value == "token" and floor == "key":
+        raise ConfigError("key policy floor cannot be overridden; see docs/key-approval-recovery.md")
+    ctx.say(f"file: {target}; old value: {config.approval_method or 'default'}; new value: {value}")
+    if args.check:
+        return 0
+    if value == "token" and current == "key" and (count is None or count > 0):
+        if not args.accept_weaker:
+            raise ConfigError("use --accept-weaker and confirm on the controlling terminal")
+        try:
+            with open("/dev/tty", "r+", encoding="utf-8") as terminal:
+                terminal.write("Type use the weaker token method: ")
+                terminal.flush()
+                if terminal.readline().rstrip("\n") != "use the weaker token method":
+                    raise ConfigError("weaker method declined")
+        except OSError:
+            raise ConfigError("controlling terminal required") from None
+    if value == "key" and not count:
+        ctx.say("no usable key is enrolled yet: approvals will be denied until you enroll one; run safo approve setup")
+    existed = target.exists()
+    mode = stat.S_IMODE(target.stat().st_mode) if existed else 0o600
+    backup_dir = ctx.home / "safo-config-backup"
+    try:
+        backup_dir.mkdir(mode=0o700, exist_ok=True)
+        if stat.S_IMODE(backup_dir.stat().st_mode) != 0o700 or backup_dir.is_symlink():
+            raise ConfigError("unsafe backup directory")
+        stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = backup_dir / f"{target.name}.{stamp}"
+        with backup.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        ctx.say(f"backup: {backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
+        try:
+            _atomic_method_write(target, updated, mode)
+            if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
+                raise OSError("read-back mismatch")
+        except OSError:
+            if existed:
+                _atomic_method_write(target, original, mode)
+                if target.read_bytes() != original:
+                    raise ConfigError("method update and restoration failed") from None
+            elif target.exists():
+                target.unlink()
+            raise ConfigError("method update failed; original restored") from None
+    except OSError:
+        raise ConfigError("method update or backup failed") from None
+    return 0
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "method":
+        return _method(ctx, args)
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":

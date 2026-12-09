@@ -844,15 +844,31 @@ def load_agents_merged(path: str | Path, local: str | Path | None, *, trusted: b
     return load_with_base(path, local, trusted=trusted)[0]
 
 
-def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool = True) -> tuple[AgentsFile, Any]:
+def load_with_base(
+    path: str | Path,
+    local: str | Path | None,
+    *,
+    trusted: bool = True,
+    candidate: tuple[Path, bytes] | None = None,
+) -> tuple[AgentsFile, Any]:
     """The merged document, and the base file's own data (never the merge) for `config:` evidence pointers."""
     base = Path(path)
-    base_data = _read_yaml(base, trusted=trusted)
+    base_data = _read_yaml(
+        base, trusted=trusted, raw_override=candidate[1] if candidate and candidate[0] == base else None
+    )
     data = base_data
     source = str(base)
     # a trusted overlay that is there in any form (a dangling link too) is read, and refused if it fails the checks
-    if local is not None and (os.path.lexists(local) if trusted else Path(local).exists()):
-        over = _read_yaml(Path(local), trusted=trusted, local=True)
+    if local is not None and (
+        (candidate is not None and candidate[0] == Path(local))
+        or (os.path.lexists(local) if trusted else Path(local).exists())
+    ):
+        over = _read_yaml(
+            Path(local),
+            trusted=trusted,
+            local=True,
+            raw_override=candidate[1] if candidate and candidate[0] == Path(local) else None,
+        )
         if isinstance(over, dict) and ("promotion" in over or _carries_profile(over)):
             raise ConfigError(f"{Path(local).name}: {LOCAL_FORBIDDEN}")
         data = merge(base_data, over)
@@ -872,11 +888,15 @@ def approval_method_source(path: Path, local: Path) -> Path | None:
     return None
 
 
-def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False) -> Any:
+def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False, raw_override: bytes | None = None) -> Any:
     try:
         from safo.guardlog import bounded_read
 
-        if trusted:
+        if raw_override is not None:
+            raw = raw_override
+            if len(raw) > 1_048_576:
+                raise ConfigError("agents file exceeds maximum size")
+        elif trusted:
             # one checked open (no link, regular file, ours, not group- or world-writable, size cap); the bytes parsed
             # are the bytes of that descriptor, and nothing looks at the path again
             try:

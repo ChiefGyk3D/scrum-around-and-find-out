@@ -214,3 +214,5 @@ Run `safo approve doctor` to check key readiness, trust paths, policy and local 
 ## Recovery
 
 See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+Use `safo approve method` to report the effective method and its source. Set `key` or `token` to update the winning configuration, or use `--check` to preview. Switching from key to token with enrolled keys requires `--accept-weaker` and the exact terminal confirmation; a key policy floor cannot be overridden. The command saves a digest-labeled backup and verifies the atomic replacement. See the recovery guide for policy recovery.
