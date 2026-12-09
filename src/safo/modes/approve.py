@@ -924,6 +924,22 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
     dirfd = (_METHOD_DIRFDS.get() or {}).get(path.parent)
     own_dirfd = dirfd is None
     preserve_temp = False
+    known_digests = {hashlib.sha256(content).digest()}
+    if expected is not None:
+        known_digests.add(expected)
+
+    def temp_digest() -> bytes:
+        temp_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+        with os.fdopen(temp_fd, "rb") as temp:
+            return hashlib.sha256(temp.read()).digest()
+
+    def kept_message() -> str:
+        shown = str(name)
+        home = str(Path.home())
+        if shown.startswith(home + "/"):
+            shown = "~" + shown[len(home) :]
+        return f"concurrent edits could not be reconciled; the other copy was kept at {shown}"
+
     try:
         with os.fdopen(fd, "wb") as stream:
             if dirfd is None:
@@ -990,27 +1006,39 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             else:
                 _sync_method_directory(dirfd)
                 try:
-                    old_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
-                    with os.fdopen(old_fd, "rb") as old:
-                        matches = hashlib.sha256(old.read()).digest() == expected
+                    matches = temp_digest() == expected
                 except OSError:
                     matches = False
                 if not matches:
-                    try:
-                        _method_exchange(dirfd, Path(name).name, path.name)
-                        _sync_method_directory(dirfd)
-                    except OSError:
+                    for _ in range(3):
+                        try:
+                            _method_exchange(dirfd, Path(name).name, path.name)
+                            _sync_method_directory(dirfd)
+                            if temp_digest() in known_digests:
+                                break
+                        except OSError:
+                            preserve_temp = True
+                            raise ConfigError("configuration rollback failed; " + kept_message()) from None
+                    else:
                         preserve_temp = True
-                        raise ConfigError(
-                            "configuration rollback failed; concurrent content retained in temporary file"
-                        ) from None
+                        raise ConfigError(kept_message())
                     raise ConfigError("configuration changed while editing; nothing was written")
+
     finally:
         try:
-            if not preserve_temp and os.path.exists(name):
-                os.unlink(name)
-                if dirfd is not None:
-                    _sync_method_directory(dirfd)
+            if not preserve_temp:
+                try:
+                    digest = temp_digest()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise ConfigError(kept_message()) from None
+                else:
+                    if digest not in known_digests:
+                        raise ConfigError(kept_message())
+                    os.unlink(Path(name).name, dir_fd=dirfd)
+                    if dirfd is not None:
+                        _sync_method_directory(dirfd)
         finally:
             if own_dirfd and dirfd is not None:
                 os.close(dirfd)

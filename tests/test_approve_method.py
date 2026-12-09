@@ -805,3 +805,41 @@ def test_method_failed_rollback_keeps_displaced_data(tmp_path: Path, monkeypatch
     assert base.read_bytes() == second
     (temp,) = tmp_path.glob(".safo-method-*")
     assert temp.read_bytes() == first
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_method_reconciliation_keeps_foreign_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    first, second = b"first foreign edit\n", b"second foreign edit\n"
+    monkeypatch.setattr(approve, "_before_method_exchange", lambda: base.write_bytes(first))
+    exchange = approve._method_exchange
+    calls = 0
+
+    def race(dirfd: int, source: str, target: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2 or (persistent and calls > 2):
+            base.write_bytes(second)
+        exchange(dirfd, source, target)
+
+    monkeypatch.setattr(approve, "_method_exchange", race)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    assert code != 0
+    temps = list(tmp_path.glob(".safo-method-*"))
+    if persistent:
+        assert "concurrent edits could not be reconciled; the other copy was kept at " in err.getvalue()
+        assert len(temps) == 1 and temps[0].read_bytes() == second
+        assert str(temps[0]) in err.getvalue()
+    else:
+        assert base.read_bytes() == second or any(temp.read_bytes() == second for temp in temps)

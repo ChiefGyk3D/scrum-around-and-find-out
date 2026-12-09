@@ -1,4 +1,5 @@
 # Changelog
+- Preserve other writers’ changes during bounded method edit reconciliation (#943).
 - Clarify verified method backups and the warned override when atomic exchange is unavailable (#943).
 - Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
 - Sync configuration and backup directories during method updates where supported (#943).
