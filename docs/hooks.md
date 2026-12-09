@@ -662,8 +662,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
     notice or health, never a verdict. That short span, from the overrun to the exit, is the only time a left-behind
     thread can act.
   - Otherwise, after the line is out, the audit and decision writes run in one worker that the main thread waits for
-    until the same deadline: the `.repo` modification time (a hint), the clear of the log-failed marker whose notice
-    was in the line, the claim of the probe notice, the log append, and the recording of a failed append. If it is not
+    until the same deadline: the `.repo` modification time (a hint), the claim of the probe notice, the log append,
+    the clear of the log-failed marker whose notice was in the line after a successful append, and the recording of a
+    failed append. If it is not
     done by the deadline the process ends. What a deadline-driven exit can still allow: a system call already
     entered at the moment of the exit may complete; nothing is started after it. A wedged append therefore leaves no
     log-failed marker, and the next dispatch cannot report it.
@@ -705,7 +706,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
 - Because the decision is printed before the log is touched, a failed or skipped log write can no longer appear in the
   same JSON line. Persistence is best effort and catches any exception (not only I/O errors). It is reported by a small
   marker file (`log-failed` in the state folder) that the NEXT guard run reads and reports as
-  `previous log write failed` in its own line (log diagnostic `log-write`). The marker is opened relative to a
+  `previous log write failed` in its own line (log diagnostic `log-write`), with the error class, errno name and
+  log directory when available. The home directory is abbreviated; exception messages and log contents are not saved.
+  The marker remains until a later append succeeds and its notice has been delivered. The marker is opened relative to a
   descriptor of the state folder (checked on the descriptor: ours, not writable by others), never blocks, never follows
   a link, and must be a regular file of ours. The first install of a failure is an atomic rename of a fresh file (new
   inode, new token) over the marker, so every failure has its own identity. A run records the identity it read (device,
