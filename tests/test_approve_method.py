@@ -979,3 +979,77 @@ def test_method_directory_sync_failure_keeps_live(
     )
     assert not touched
     assert list((tmp_path / "safo-config-backup").iterdir())
+
+
+def test_method_unguarded_replace_refused(tmp_path: Path) -> None:
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    target = tmp_path / "config"
+    target.write_bytes(b"original")
+    with pytest.raises(ConfigError, match="internal error: unguarded replace refused"):
+        approve._atomic_method_write(target, b"replacement", 0o600)
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("scenario", ["normal", "readback", "sync", "concurrent"])
+def test_method_never_replaces_live_without_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    import os
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    target = tmp_path / "config"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    target.write_bytes(original)
+    replace = os.replace
+    destinations: list[str] = []
+
+    def record(src: object, dst: object, *args: object, **kwargs: object) -> None:
+        destinations.append(str(dst))
+        replace(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "replace", record)
+    if scenario == "readback":
+        write = approve._atomic_method_write
+        calls = 0
+
+        def fail_readback(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+            nonlocal calls
+            calls += 1
+            write(path, content, mode, expected)
+            if calls == 1:
+                raise OSError("read-back failed")
+
+        monkeypatch.setattr(approve, "_atomic_method_write", fail_readback)
+    elif scenario == "sync":
+        sync = approve._sync_method_directory
+        calls = 0
+
+        def fail_sync(fd: int) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("sync failed")
+            sync(fd)
+
+        monkeypatch.setattr(approve, "_sync_method_directory", fail_sync)
+    elif scenario == "concurrent":
+        monkeypatch.setattr(approve, "_before_method_exchange", lambda: target.write_bytes(b"concurrent"))
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(target)],
+        env={"HOME": str(tmp_path)},
+        out=io.StringIO(),
+        err=err,
+    )
+    assert (code == 0) == (scenario == "normal"), err.getvalue()
+    assert all(Path(destination).name.startswith(".safo-method-") for destination in destinations)
+    if scenario == "readback":
+        assert target.read_bytes() == original
+    if scenario == "concurrent":
+        assert target.read_bytes() == b"concurrent"

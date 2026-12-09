@@ -1,4 +1,5 @@
 # Changelog
+- Refuse unguarded method replacements when identity or digest is missing (#943).
 - Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).
 
 - Bind method edits to the open temporary file and verify its identity after exchange (#943).

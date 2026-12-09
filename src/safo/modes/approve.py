@@ -1012,9 +1012,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                 raise ConfigError("configuration changed while editing; nothing was written") from None
             sync_written()
         elif identity is None or expected is None:
-            _check_method_directory(path.parent, dirfd)
-            os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-            sync_written()
+            raise ConfigError("internal error: unguarded replace refused")
         else:
             dirfd = (_METHOD_DIRFDS.get() or {})[path.parent]
             parent = os.fstat(dirfd)

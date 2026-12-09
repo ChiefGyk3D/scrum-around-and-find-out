@@ -265,4 +265,6 @@ Method edits take an advisory lock and check the original digest immediately bef
 
 Existing method files use an atomic exchange to detect a concurrent edit. Before exchange, the temporary name must still identify the open regular file with one link; after exchange, the live name and content are verified against that file. Reconciliation makes at most three further exchanges; if edits continue, both copies are kept and the other copy’s location is reported. If exchange is unavailable, the command fails closed; use `--allow-unlocked-replace` to explicitly permit replacement with a warning that a concurrent edit could be lost.
 
+An internal method write without the identity and digest needed to guard an existing configuration is refused.
+
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
