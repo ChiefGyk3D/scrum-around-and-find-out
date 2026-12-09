@@ -40,3 +40,11 @@ def test_recovery_vendor_quote_and_no_retry_number() -> None:
         r"\s+(?:wrong\s+)?(?:PIN\s+)?(?:attempts|retries)",
         text,
     )
+
+
+def test_recovery_identifies_effective_method_file() -> None:
+    text = PAGE.read_text()
+    assert "grep -n approval_method" in text
+    assert "$HOME/.config/safo/agents.yaml" in text
+    assert "$HOME/.config/safo/agents.local.yaml" in text
+    assert "SAFO_AGENTS_LOCAL" in text and "SAFO_AGENTS" in text

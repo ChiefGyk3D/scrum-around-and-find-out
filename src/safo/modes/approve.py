@@ -20,10 +20,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from safo import askpass, gemini, geminisign, hooks, keyapproval
+from safo.agentsfile import approval_method_source
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
-from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
+from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, local_path
 from safo.modes import LocalMode, register_local
 
 TRUST_OWNER_UID = 0
@@ -574,29 +575,37 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         except (OSError, ValueError, gemini.RefusedError):
             report("FAIL", "roster unavailable")
     if roster is not None:
-        usable = [
-            key
-            for key in roster.keys
-            if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None)
-        ]
-        if not usable:
-            report("FAIL", "no usable keys")
-        elif len(usable) == 1:
-            report(
-                "WARN",
-                "only one usable key: a lost, reset or blocked key locks approvals; "
-                "enroll a second key on a DIFFERENT physical device; see docs/key-approval-recovery.md",
-            )
-        else:
-            report("OK", "multiple usable keys")
         blobs = set()
-        for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub"):
+        paths = list((ctx.home / ".ssh").glob("safo-model-approval*.pub"))
+        try:
+            configured_key = ctx.env.get("SAFO_APPROVAL_KEY", "") or load_agents_for(ctx, args).hooks.approval_key_file
+            if configured_key:
+                paths.append(Path(configured_key if configured_key.endswith(".pub") else configured_key + ".pub"))
+        except (OSError, ValueError, ConfigError):
+            pass
+        for path in paths:
             try:
                 parts = path.read_text(encoding="ascii").split()
                 if len(parts) >= 2:
                     blobs.add(base64.b64decode(parts[1], validate=True))
             except (OSError, ValueError, UnicodeError):
                 continue
+        usable = [
+            key
+            for key in roster.keys
+            if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
+        ]
+        if not usable:
+            report("FAIL", "no usable key has a local handle on this machine: nothing can sign here")
+        elif len(usable) == 1:
+            report(
+                "WARN",
+                "only one usable key: usable and present on this machine; "
+                "a lost, reset or blocked key locks approvals; "
+                "enroll a second key on a DIFFERENT physical device; see docs/key-approval-recovery.md",
+            )
+        else:
+            report("OK", "multiple usable keys")
         for key in roster.keys:
             if not roster.is_revoked(key):
                 report(
@@ -607,9 +616,18 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         config = load_agents_for(ctx, args).hooks
         count = hooks.enrolled_key_count()
         method = hooks.effective_method(config, count)
+        source = approval_method_source(agents_path(ctx, args), local_path(ctx, args))
+        if source is None:
+            source_name = "default"
+        else:
+            try:
+                source_name = "~/" + str(source.relative_to(ctx.home))
+            except ValueError:
+                source_name = f"external file ({source.name})"
         report(
             "WARN" if method == "token" and count and count > 0 else "OK",
-            f"configured method: {config.approval_method or 'automatic'}; effective method: {method}"
+            f"configured method: {config.approval_method or 'automatic'}; source: {source_name}; "
+            f"effective method: {method}"
             + ("; weaker_than_enrolled" if method == "token" and count and count > 0 else ""),
         )
     except (OSError, ValueError, ConfigError):

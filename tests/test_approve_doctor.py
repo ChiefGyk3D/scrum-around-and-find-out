@@ -134,7 +134,10 @@ def test_doctor_failures_and_privacy(layout: dict[str, object]) -> None:
 def test_doctor_roster_failures(layout: dict[str, object]) -> None:
     signers = layout["signers"]
     assert isinstance(signers, Path)
-    for contents, expected in (("", "no usable keys"), ("bad\n", "roster missing or malformed")):
+    for contents, expected in (
+        ("", "no usable key has a local handle on this machine: nothing can sign here"),
+        ("bad\n", "roster missing or malformed"),
+    ):
         signers.write_text(contents)
         code, output = _doctor_run(layout)
         assert code != 0 and f"FAIL {expected}" in output
@@ -149,12 +152,9 @@ def test_doctor_one_usable_and_missing_handle(layout: dict[str, object]) -> None
     signers.write_text(rows[0])
     (ssh / "safo-model-approval-1.pub").unlink()
     code, output = _doctor_run(layout)
-    assert code == 0
-    assert (
-        "WARN only one usable key: a lost, reset or blocked key locks approvals; "
-        "enroll a second key on a DIFFERENT physical device" in output
-    )
-    assert "docs/key-approval-recovery.md" in output and "WARN local public handle missing: key1" in output
+    assert code == 1
+    assert "no usable key has a local handle on this machine" in output
+    assert "WARN local public handle missing: key1" in output
 
 
 @pytest.mark.parametrize("option", ['valid-before="20000101Z"', 'valid-after="20990101Z"'])
@@ -223,3 +223,49 @@ def test_doctor_read_only_and_parser(layout: dict[str, object]) -> None:
     approve.add_arguments(parser)
     assert parser.parse_args(["abc123def456abc1"]).challenge == "abc123def456abc1"
     assert parser.parse_args(["doctor"]).challenge == "doctor"
+
+
+def test_doctor_local_readiness(layout: dict[str, object]) -> None:
+    ssh, home = layout["ssh"], layout["home"]
+    assert isinstance(ssh, Path) and isinstance(home, Path)
+    first, second = ssh / "safo-model-approval-1.pub", ssh / "safo-model-approval-2.pub"
+    first_data, second_data = first.read_text(), second.read_text()
+    first.unlink()
+    second.unlink()
+    code, output = _doctor_run(layout)
+    assert code == 1 and "no usable key has a local handle on this machine: nothing can sign here" in output
+    first.write_text(first_data)
+    code, output = _doctor_run(layout)
+    assert code == 0 and "only one usable key" in output and "usable and present on this machine" in output
+    second.write_text(second_data)
+    code, output = _doctor_run(layout)
+    assert code == 0 and "OK multiple usable keys" in output
+    second.unlink()
+    selected = home / "external-key.pub"
+    selected.write_text(second_data)
+    out = io.StringIO()
+    code = cli.main(
+        ["approve", "doctor"],
+        env={"HOME": str(home), "PATH": "/fake", "SAFO_APPROVAL_KEY": str(selected)},
+        out=out,
+        err=io.StringIO(),
+    )
+    assert code == 0 and "OK multiple usable keys" in out.getvalue()
+
+
+def test_doctor_method_source(layout: dict[str, object], monkeypatch: pytest.MonkeyPatch) -> None:
+    import safo.agentsfile as agentsfile
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    home = layout["home"]
+    assert isinstance(home, Path)
+    directory = home / ".config" / "safo"
+    directory.mkdir(parents=True)
+    base, overlay = directory / "agents.yaml", directory / "agents.local.yaml"
+    base.write_text("hooks:\n  approval_method: key\n")
+    overlay.write_text("hooks:\n  approval_method: token\n")
+    assert "source: ~/.config/safo/agents.local.yaml" in _doctor_run(layout)[1]
+    overlay.write_text("{}\n")
+    assert "source: ~/.config/safo/agents.yaml" in _doctor_run(layout)[1]
+    base.write_text("{}\n")
+    assert "source: default" in _doctor_run(layout)[1]

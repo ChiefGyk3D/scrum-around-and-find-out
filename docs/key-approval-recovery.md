@@ -43,17 +43,31 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
 
    Expected: the backup content is printed and the original is absent, or the command reports that no policy floor exists. Do not continue if a disabled copy already exists; inspect it first.
 
-2. Back up the agents file, then the owner edits the existing `hooks` mapping to set `approval_method: token`; do not add a second mapping. Review the diff and read back the edited file.
+2. Find the effective method. The base defaults to the first file below and the local overlay to the second; an overlay method wins. `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`, or the corresponding CLI options, override these paths. If overrides are in use, inspect those paths instead. A missing file can make grep report an error; inspect the other result and use doctor to confirm the source.
 
    ```sh
-   mkdir -p "$HOME/safo-recovery-backup"
-   test ! -e "$HOME/safo-recovery-backup/agents.yaml" && cp -p "$HOME/.config/safo/agents.yaml" "$HOME/safo-recovery-backup/agents.yaml"
-   ${EDITOR:-vi} "$HOME/.config/safo/agents.yaml"
-   diff -u "$HOME/safo-recovery-backup/agents.yaml" "$HOME/.config/safo/agents.yaml"
-   cat "$HOME/.config/safo/agents.yaml"
+   grep -n approval_method "$HOME/.config/safo/agents.yaml" "$HOME/.config/safo/agents.local.yaml"
+   safo approve doctor
    ```
 
-   Expected: the diff shows the intended method change (diff exits 1 when files differ), and the read-back shows token under the existing mapping. If a prior backup exists, inspect it before continuing.
+   Back up the file defining the effective method; if both define it, back up both. Set the shell variables below to the actual paths before running them. Run the backup commands once for each file being backed up; choose a distinct backup name for each. Then select the effective file and its backup in the variables before editing.
+
+   ```sh
+   file="$HOME/.config/safo/agents.yaml"
+   backup="$HOME/safo-recovery-backup/agents.yaml"
+   mkdir -p "$HOME/safo-recovery-backup"
+   test ! -e "$backup" && cp -p "$file" "$backup" && cmp "$file" "$backup"
+   ```
+
+   Edit the existing `hooks` mapping to set `approval_method: token`; do not add a second mapping. Review the diff and read-back.
+
+   ```sh
+   ${EDITOR:-vi} "$file"
+   diff -u "$backup" "$file"
+   cat "$file"
+   ```
+
+   Expected: the diff shows the intended method change (diff exits 1 when files differ), and the read-back shows token under the existing mapping. If neither file defines the method, back up the base and add it to its existing mapping. If a prior backup exists, inspect it before continuing.
 
 3. Use the configured approval token only as needed, with the owner's recorded approval and reason in the dispatch brief. Expected: token approval permits the intended gated dispatch under the existing guard rules.
 
@@ -67,16 +81,16 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
 
    Expected: both new labels appear. An empty or fully revoked roster does not require an existing usable key to add; the trust files must exist and pass the normal safety checks, and the new label and fingerprint must be distinct. Use separate physical devices.
 
-5. The owner edits the existing method back to `key`, reviews the diff and reads it back. Then, if step 1 moved a policy, restore it and compare it to the backup.
+5. Restore the same file from its backup and read it back. If both files were backed up, restore and read back each with its corresponding variables. Then, if step 1 moved a policy, restore it and compare it to the backup.
 
    ```sh
-   ${EDITOR:-vi} "$HOME/.config/safo/agents.yaml"
-   diff -u "$HOME/safo-recovery-backup/agents.yaml" "$HOME/.config/safo/agents.yaml"
-   cat "$HOME/.config/safo/agents.yaml"
+   cp -p "$backup" "$file"
+   cmp "$backup" "$file"
+   cat "$file"
    sudo sh -c 'set -eu; p=/etc/safo/approval-policy.json; if [ -e "/etc/safo/recovery-disabled" ]; then test ! -e "$p"; cmp "/etc/safo/recovery-disabled" "/etc/safo/recovery-backup"; mv "/etc/safo/recovery-disabled" "$p"; cmp "$p" "/etc/safo/recovery-backup"; cat "$p"; else echo "No policy was moved; inspect if unexpected"; fi'
    ```
 
-   Expected: the configuration shows key; the restored policy matches its backup and is printed, or the command reports no policy was moved. Stop and investigate any unexpected result.
+   Expected: each restored file matches its backup; the restored policy matches its backup and is printed, or the command reports no policy was moved. Stop and investigate any unexpected result.
 
 6. Check readiness and review approvals made during the token window.
 
