@@ -2220,7 +2220,13 @@ def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
     try:
         doc = load_agents_for(ctx, args)
         count = dispatch_hooks.enrolled_key_count()
-        if doc.hooks.approval_method != "key":
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        floor, _models = dispatch_hooks.approval_policy()
+        if floor == "key" and method == "token":
+            method = "key"
+        if floor == "invalid":
+            reason = "approval policy is invalid"
+        elif method != "key":
             reason = "key method is not configured"
         elif not installed_form(ctx, args).startswith(("new ", "legacy ", "mixed ")):
             reason = "dispatch guard is not installed"
