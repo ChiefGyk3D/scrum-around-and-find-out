@@ -1005,11 +1005,15 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say("A typed word an agent could also type if it learns it; it proves nothing about who typed it.")
         ctx.say("To switch later, run safo approve setup.")
     else:
-        if not os.path.lexists(hooks.MODEL_SIGNERS):
-            result = _setup_add(ctx, options, True)
+        if not count:
+            result = _setup_add(ctx, options, not os.path.lexists(hooks.MODEL_SIGNERS))
             if result:
                 return result
-            count = 1
+        _, count = _setup_state(ctx, options)
+        if count is None:
+            raise ConfigError("roster unavailable; resolve doctor failures before setup")
+        if not count:
+            raise ConfigError("no usable key enrolled; approval method was not changed")
         if method != "key":
             result = _method(ctx, options)
             if result:
