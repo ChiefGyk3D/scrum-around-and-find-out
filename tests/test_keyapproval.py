@@ -166,7 +166,7 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     challenge = store.challenge("model-a", "issue: example\nhello\\nworld\x1b\r", now)
     assert "\\u001b" in challenge.excerpt
     assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now + dt.timedelta(minutes=2)) == 0
-    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 2 minutes"
+    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 13 min left"
     out.seek(0)
     out.truncate()
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0

@@ -164,11 +164,12 @@ class Store:
         finally:
             os.close(file)
 
-    def challenges(self, now: dt.datetime) -> list[Challenge]:
+    def challenge_records(self, prefix: str = "") -> list[Challenge]:
+        """Read validated challenge records without changing the store."""
         result: list[Challenge] = []
         with self._directory() as fd, self._child(fd, "pending") as pending:
             for name in os.listdir(pending):
-                if re.fullmatch(r"[0-9a-f]{64}", name) is None:
+                if re.fullmatch(r"[0-9a-f]{64}", name) is None or not name.startswith(prefix):
                     continue
                 try:
                     file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
@@ -183,10 +184,6 @@ class Store:
                     if any(type(v) is not str for v in obj.values()):
                         continue
                     challenge = Challenge(**obj)
-                    created = parse_stamp(challenge.created)
-                    if created is None or not created <= now < created + dt.timedelta(minutes=CHALLENGE_LIFE_MINUTES):
-                        os.unlink(name, dir_fd=pending)
-                        continue
                     if (
                         _HEX.fullmatch(challenge.brief_digest)
                         and challenge.brief_digest == name
@@ -197,8 +194,15 @@ class Store:
                         result.append(challenge)
                 except (OSError, ValueError, UnicodeError, TypeError):
                     continue
-            os.fsync(pending)
         return result
+
+    def challenges(self, now: dt.datetime) -> list[Challenge]:
+        return [
+            item
+            for item in self.challenge_records()
+            if (created := parse_stamp(item.created)) is not None
+            and created <= now < created + dt.timedelta(minutes=CHALLENGE_LIFE_MINUTES)
+        ]
 
     def challenge(self, model: str, prompt: str, now: dt.datetime) -> Challenge:
         brief_digest = digest(model, prompt)

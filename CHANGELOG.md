@@ -1,4 +1,5 @@
 # Changelog
+- Show expired challenge diagnostics and pending time, and allow selecting the newest pending challenge (#976).
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 
 - Show signing failure diagnostics and challenge retry time while preserving the touch prompt.

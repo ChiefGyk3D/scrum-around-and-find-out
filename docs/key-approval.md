@@ -225,3 +225,5 @@ The signing tool's error output remains visible, including its touch prompt. Aft
 - An incorrect or invalid PIN means the PIN was not accepted.
 - A blocked PIN calls for the recovery guidance in [key approval recovery](key-approval-recovery.md).
 - Other errors retain the generic signing failure message.
+
+The approval list shows pending time remaining and up to three recently expired challenges. An expired ID reports its elapsed time. Use `safo approve --latest` to select the newest pending challenge when its creation time is unambiguous; confirmation and a reason remain required.
