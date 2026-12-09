@@ -71,3 +71,43 @@ def test_askpass_changelog_entries_are_unreleased() -> None:
     ):
         assert text.count(entry) == 1
         assert entry in unreleased
+
+
+def test_supported_platform_tables() -> None:
+    import datetime
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    platforms = (
+        "Linux desktop with a terminal",
+        "Linux desktop dialog with `--gui`",
+        "Linux without a display",
+        "macOS terminal",
+        "macOS dialog",
+        "Windows",
+    )
+    for path in (root / "docs/key-approval.md", root / "docs/wiki-key-management.md"):
+        text = path.read_text()
+        section = text.split("## Supported platforms\n", 1)[1].split("\n## ", 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith("| ")]
+        cells = [[cell.strip() for cell in row.strip("|").split("|")] for row in rows]
+        assert cells[0] == [
+            "Platform",
+            "Passphrase and PIN prompt",
+            "Confirmation and reason",
+            "Status",
+            "How verified",
+        ]
+        assert len(cells) == 8
+        assert tuple(row[0] for row in cells[2:]) == platforms
+        for index, row in enumerate(cells[2:]):
+            assert len(row) == 5
+            status = row[3]
+            if index == 0:
+                assert status == "verified 2026-12-08, OpenSSH 10.x, hardware key, terminal prompts"
+            else:
+                assert status == "unverified"
+            if status.startswith("verified"):
+                date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", status)
+                assert date is not None
+                datetime.date.fromisoformat(date.group())
