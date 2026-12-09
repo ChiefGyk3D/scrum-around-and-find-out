@@ -1,9 +1,4 @@
-- Document the standalone prompt helper and its current approval integration boundary.
 # Changelog
-
-- Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
-
-- Key approval selects terminal or dialog signing prompts according to the GUI flags.
 - Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
 - Fix (#947): validate the approval key before asking for confirmation or a reason.
 - Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
@@ -19,6 +14,14 @@
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+
+- Document the standalone prompt helper and its current approval integration boundary.
+
+- Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
+
+- Key approval selects terminal or dialog signing prompts according to the GUI flags.
+
+- Add a standalone hidden-input askpass dialog helper for future key approval integration.
 
 - Show the signing prompt options in approval help and reject conflicting options with a fixed message.
 
@@ -740,5 +743,3 @@ Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the r
   separate, explicit step after the release.
 
 - Ready board reads use bounded filtered REST listings for queued and running work.
-
-- Add a standalone hidden-input askpass dialog helper for future key approval integration.
