@@ -321,7 +321,7 @@ def test_method_refuses_symlink_before_replace(tmp_path: Path, monkeypatch: pyte
         ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
     )
     assert code != 0
-    assert "configuration changed while editing; nothing was written" in err.getvalue()
+    assert "configuration path changed while editing; nothing was written" in err.getvalue()
     assert base.is_symlink() and other.read_text() == "untouched"
 
 
@@ -429,3 +429,128 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert not first.is_alive() and not second.is_alive()
     assert results == [0, 0]
     assert base.read_text().count("approval_method: token") == 1
+
+
+def test_method_refuses_swapped_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    directory = tmp_path / "config"
+    directory.mkdir()
+    base = directory / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    real_write = approve._atomic_method_write
+
+    def swap(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+        directory.rename(tmp_path / "old-config")
+        directory.mkdir()
+        base.write_bytes(original)
+        real_write(path, content, mode, expected)
+
+    monkeypatch.setattr(approve, "_atomic_method_write", swap)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+        )
+        != 0
+    )
+    assert "configuration path changed while editing; nothing was written" in err.getvalue()
+    assert base.read_bytes() == original
+
+
+@pytest.mark.parametrize("defect", ["mode", "owner", "link"])
+def test_method_refuses_unsafe_backup_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    import os
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    backup = tmp_path / "safo-config-backup"
+    if defect == "link":
+        backup.symlink_to(tmp_path, target_is_directory=True)
+    else:
+        backup.mkdir(mode=0o700)
+        if defect == "mode":
+            backup.chmod(0o755)
+        else:
+            monkeypatch.setattr(os, "getuid", lambda: backup.lstat().st_uid + 1)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+        )
+        != 0
+    )
+    assert "unsafe backup directory" in err.getvalue()
+    assert base.read_bytes() == original
+
+
+def test_method_refuses_backup_collision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    backup = tmp_path / "safo-config-backup"
+    backup.mkdir(mode=0o700)
+    real_datetime = dt.datetime
+
+    class Clock:
+        UTC = dt.UTC
+
+        class datetime:
+            @staticmethod
+            def now(tz: object) -> object:
+                return real_datetime(2020, 1, 1, tzinfo=dt.UTC)
+
+    monkeypatch.setattr(approve, "dt", Clock)
+    collision = backup / "agents.yaml.20200101T000000000000Z"
+    collision.write_bytes(b"untouched")
+    assert (
+        cli.main(
+            ["approve", "method", "key", "--file", str(base)],
+            env={"HOME": str(tmp_path)},
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        != 0
+    )
+    assert base.read_bytes() == original and collision.read_bytes() == b"untouched"
+
+
+def test_method_refuses_corrupt_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    read_bytes = Path.read_bytes
+
+    def corrupt(path: Path) -> bytes:
+        if path.parent.name == "safo-config-backup":
+            return b"corrupt"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", corrupt)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+        )
+        != 0
+    )
+    assert "backup verification failed" in err.getvalue()
+    assert base.read_bytes() == original

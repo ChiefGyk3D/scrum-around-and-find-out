@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
@@ -850,6 +851,27 @@ def _method_text(original: bytes, value: str) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
+_METHOD_IDENTITY: ContextVar[tuple[tuple[int, int], tuple[int, int] | None] | None] = ContextVar(
+    "method_identity", default=None
+)
+
+
+def _method_identity(path: Path) -> tuple[tuple[int, int], tuple[int, int] | None]:
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode):
+            raise OSError
+        try:
+            target = path.lstat()
+        except FileNotFoundError:
+            return (parent.st_dev, parent.st_ino), None
+        if not stat.S_ISREG(target.st_mode):
+            raise OSError
+        return (parent.st_dev, parent.st_ino), (target.st_dev, target.st_ino)
+    except OSError:
+        raise ConfigError("configuration path changed while editing; nothing was written") from None
+
+
 def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
     fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
     try:
@@ -858,6 +880,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        identity = _METHOD_IDENTITY.get()
+        if identity is not None and _method_identity(path) != identity:
+            raise ConfigError("configuration path changed while editing; nothing was written")
         if expected is not None:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -869,6 +894,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                 raise ConfigError("configuration changed while editing; nothing was written") from None
             if actual != expected:
                 raise ConfigError("configuration changed while editing; nothing was written")
+        identity = _METHOD_IDENTITY.get()
+        if identity is not None and _method_identity(path) != identity:
+            raise ConfigError("configuration path changed while editing; nothing was written")
         os.replace(name, path)
     finally:
         if os.path.exists(name):
@@ -933,6 +961,7 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
             base, local = target_file, target_file.with_name("agents.local.yaml")
     else:
         base, local = agents_path(ctx, args), local_path(ctx, args)
+    identities = {path: _method_identity(path) for path in (base, local)} if value is not None else {}
     config = load_with_base(base, local)[0].hooks
     source = approval_method_source(base, local)
     count = hooks.enrolled_key_count()
@@ -950,7 +979,10 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
     if value not in ("key", "token"):
         raise ConfigError("use approve method [key|token] [--check]")
     target = target_file if args.file else source or local
-    originally_exists = target.exists()
+    identity = identities[target]
+    if _method_identity(target) != identity:
+        raise ConfigError("configuration path changed while editing; nothing was written")
+    originally_exists = identity[1] is not None
     original = target.read_bytes() if originally_exists else b""
     original_digest = hashlib.sha256(original).digest() if originally_exists else b""
     updated = _method_text(original, value)
@@ -985,20 +1017,33 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
     mode = stat.S_IMODE(target.stat().st_mode) if existed else 0o600
     backup_dir = ctx.home / "safo-config-backup"
     try:
-        backup_dir.mkdir(mode=0o700, exist_ok=True)
-        if stat.S_IMODE(backup_dir.stat().st_mode) != 0o700 or backup_dir.is_symlink():
+        with suppress(FileExistsError):
+            os.mkdir(backup_dir, 0o700)
+        backup_info = backup_dir.lstat()
+        if (
+            not stat.S_ISDIR(backup_info.st_mode)
+            or backup_info.st_uid != os.getuid()
+            or stat.S_IMODE(backup_info.st_mode) != 0o700
+        ):
             raise ConfigError("unsafe backup directory")
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
         backup = backup_dir / f"{target.name}.{stamp}"
-        with backup.open("xb") as stream:
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())
+        if hashlib.sha256(backup.read_bytes()).digest() != hashlib.sha256(original).digest():
+            raise ConfigError("backup verification failed; nothing was written")
         shown_backup = str(backup).replace(str(ctx.home) + "/", "~/")
         ctx.say(f"backup: {shown_backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
         try:
-            _atomic_method_write(target, updated, mode, original_digest)
+            token = _METHOD_IDENTITY.set(identity)
+            try:
+                _atomic_method_write(target, updated, mode, original_digest)
+            finally:
+                _METHOD_IDENTITY.reset(token)
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
                 raise OSError("read-back mismatch")
         except OSError:
