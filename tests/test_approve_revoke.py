@@ -28,7 +28,13 @@ def test_revoke_script_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
 ) -> None:
     key, revoked = setup_keys
-    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
+    monkeypatch.setattr(
+        geminisign,
+        "load_roster",
+        lambda *a, **kw: geminisign.Roster(
+            (key, geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")), frozenset(), True
+        ),
+    )
     out, err = io.StringIO(), io.StringIO()
     assert cli.main(["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, out=out, err=err) == 0
     script = next((tmp_path / ".local/state/safo").glob("key-revoke-one-*.sh"))
@@ -89,7 +95,7 @@ def test_check_and_future_lockout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
 ) -> None:
     key, _ = setup_keys
-    assert not approve.lockout_blocks(geminisign.Roster((key,), frozenset(), True), key)
+    assert approve.lockout_blocks(geminisign.Roster((key,), frozenset(), True), key)
     for revoked in (False, True):
         monkeypatch.setattr(
             geminisign,
@@ -105,3 +111,65 @@ def test_check_and_future_lockout(
         assert (code == 0) == revoked
         if revoked:
             assert "revoked" in out.getvalue()
+
+
+def test_last_key_lockout_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
+) -> None:
+    key, _ = setup_keys
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
+    err = io.StringIO()
+    assert cli.main(["approve", "keys", "revoke", "one"], env={"HOME": str(tmp_path)}, err=err) != 0
+    assert "no key can approve" in err.getvalue()
+
+
+@pytest.mark.parametrize(
+    "command,revoked,other,method,flag,answer,terminal,allowed",
+    [
+        ("revoke", False, False, "token", False, "", False, True),
+        ("revoke", False, False, "key", True, "wrong", True, False),
+        ("revoke", False, False, "key", True, "lock out all keys", True, True),
+        ("revoke", False, False, "key", True, "lock out all keys", False, False),
+        ("revoke", False, True, "key", False, "", False, True),
+        ("remove", True, False, "key", False, "", False, False),
+        ("remove", True, True, "key", False, "", False, True),
+        ("remove", True, False, "token", False, "", False, True),
+    ],
+)
+def test_lockout_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup_keys: tuple[geminisign.Enrolled, Path],
+    command: str,
+    revoked: bool,
+    other: bool,
+    method: str,
+    flag: bool,
+    answer: str,
+    terminal: bool,
+    allowed: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    key, _ = setup_keys
+    second = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    roster = geminisign.Roster(
+        (key, second) if other else (key,), frozenset({key.fingerprint}) if revoked else frozenset(), True
+    )
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: roster)
+    config = tmp_path / "config"
+    config.touch()
+    monkeypatch.setattr(approve, "agents_path", lambda *a: config)
+    monkeypatch.setattr(
+        approve, "load_agents_for", lambda *a: SimpleNamespace(hooks=SimpleNamespace(approval_method=method))
+    )
+    monkeypatch.setattr(approve, "_revoke_key", lambda *a: 0)
+    monkeypatch.setattr(approve, "_remove_key", lambda *a: 0)
+
+    class Stream(io.StringIO):
+        def isatty(self) -> bool:
+            return terminal
+
+    args = ["approve", "keys", command, "one"] + (["--i-understand-lockout"] if flag else [])
+    code = cli.main(args, env={"HOME": str(tmp_path)}, stdin=Stream(answer + "\n"), out=Stream(), err=io.StringIO())
+    assert (code == 0) == allowed

@@ -1,3 +1,4 @@
+- Guard against removing or revoking the last active approval key without token mode or terminal confirmation.
 - Prepare reviewed removal of revoked model keys with backup and read-back verification.
 - Prepare reviewed model key revocations with backup and read-back verification.
 - Clarify dialog selection when terminal streams have no controlling terminal.

@@ -21,7 +21,7 @@ from safo import askpass, gemini, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
-from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
+from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, local_path
 from safo.modes import LocalMode, register_local
 
 
@@ -37,6 +37,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label", default="")
     parser.add_argument("--check", default="")
     parser.add_argument("--key", default="")
+    parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
     gui.add_argument("--no-gui", action="store_true", help="require terminal prompts")
@@ -199,8 +200,42 @@ echo 'roster read-back verified'
 
 
 def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
-    """Placeholder for the lockout policy in the next implementation step."""
-    return False
+    """Whether removing or revoking this key leaves no active key."""
+    return not any(k != key and not roster.is_revoked(k) for k in roster.keys)
+
+
+def _guard_lockout(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster, key: geminisign.Enrolled
+) -> None:
+    if not lockout_blocks(roster, key):
+        return
+    method = None
+    if (
+        os.path.lexists(agents_path(ctx, args))
+        or os.path.lexists(local_path(ctx, args))
+        or args.agents
+        or args.agents_local
+        or ctx.env.get("SAFO_AGENTS")
+        or ctx.env.get("SAFO_AGENTS_LOCAL")
+    ):
+        method = load_agents_for(ctx, args).hooks.approval_method
+    active_hardware = sum(k.hardware and not roster.is_revoked(k) for k in roster.keys)
+    if method == "token" or (method is None and not active_hardware):
+        return
+    if args.i_understand_lockout:
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        try:
+            terminal = stream.isatty() and ctx.out.isatty()
+        except (AttributeError, OSError, ValueError):
+            terminal = False
+        if terminal:
+            ctx.say("Type lock out all keys to confirm:")
+            if stream.readline().rstrip("\n") == "lock out all keys":
+                return
+    raise ConfigError(
+        "no key can approve gated models until another key is added or the token method is enabled; "
+        "see docs/key-approval.md for recovery"
+    )
 
 
 def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
@@ -312,6 +347,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 raise ConfigError("key not found")
             if not roster.is_revoked(found):
                 raise ConfigError("revoke first")
+            _guard_lockout(ctx, args, roster, found)
             return _remove_key(ctx, found)
         if args.key_command == "revoke":
             if args.label or args.key or (args.check and args.key_label):
@@ -325,8 +361,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 return 0
             if found is None or roster.is_revoked(found):
                 raise ConfigError("active key not found")
-            if lockout_blocks(roster, found):
-                raise ConfigError("revocation would lock out the owner")
+            _guard_lockout(ctx, args, roster, found)
             return _revoke_key(ctx, found)
         if args.key_label:
             raise ConfigError("use approve keys list")

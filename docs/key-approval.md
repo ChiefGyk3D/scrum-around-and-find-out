@@ -162,3 +162,5 @@ When the dialog is selected for signing SAFO sets `SSH_ASKPASS` to the checked h
 The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.approval_key_file`. Supply an absolute private key path with its adjacent public key, or an absolute public key path when the private key is available through the agent. The selected file must be a readable regular file owned by the current user. Listing and resolving challenge prefixes need no key; a unique challenge requires a valid key before the confirmation prompt.
 
 Approval tests isolate trust paths and reject access to machine trust and key locations.
+
+Removing or revoking a key is refused if no active key would remain while key approval is selected. Enable token approval or add another key to recover. To deliberately proceed, pass `--i-understand-lockout` and type `lock out all keys` at a terminal; input and output must both be terminals. When the method is omitted, the existing enrollment-sensitive default applies.
