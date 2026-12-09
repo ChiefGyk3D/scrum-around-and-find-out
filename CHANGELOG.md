@@ -16,6 +16,11 @@
 
 ## Unreleased
 
+- Document `safo approve keys list` for reading the key roster (#941).
+- Document `safo approve keys add` for enrolling replacement and spare keys (#941).
+- Document `safo approve keys revoke` for disabling lost keys (#941).
+- Document `safo approve keys remove` for removing revoked entries (#941).
+
 - Prepare reviewed roster scripts for adding hardware approval keys (#941).
 
 - List enrolled model approval keys and their revocation state without changing the roster (#941).

@@ -71,3 +71,19 @@ def test_askpass_changelog_entries_are_unreleased() -> None:
     ):
         assert text.count(entry) == 1
         assert entry in unreleased
+
+
+def test_key_management_examples_parse() -> None:
+    import re
+    import shlex
+
+    from safo.cli import build_parser
+
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "docs/wiki-key-management.md").read_text()
+    commands = re.findall(r"^safo approve keys .+$", text, re.MULTILINE)
+    assert commands
+    parser, _ = build_parser()
+    for command in commands:
+        parser.parse_args(shlex.split(command)[1:])
+    assert {shlex.split(command)[3] for command in commands} == {"list", "add", "revoke", "remove"}

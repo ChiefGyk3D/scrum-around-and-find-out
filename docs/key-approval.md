@@ -164,3 +164,7 @@ The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.
 Approval tests isolate trust paths and reject access to machine trust and key locations.
 
 Removing or revoking a key is refused if no active key would remain while key approval is selected. Enable token approval or add another key to recover. To deliberately proceed, pass `--i-understand-lockout` and type `lock out all keys` at a terminal; input and output must both be terminals. When the method is omitted, the existing enrollment-sensitive default applies.
+
+## Key management
+
+Use `safo approve keys list` to inspect the roster, `safo approve keys add` to enroll a key, `safo approve keys revoke` to disable one, and `safo approve keys remove` to remove a revoked entry. Enroll at least two keys and keep the spare elsewhere. For a lost or stolen key, revoke first, remove second, add a replacement third, then list the keys to read them back. Review and run each generated script in a real terminal because sudo may need one. The scripts back up the changed trust file and attempt restoration on failure; see [key management](wiki-key-management.md) for each rollback and the lockout procedure.

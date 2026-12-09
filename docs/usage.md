@@ -22,13 +22,15 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 safo approve --list
 safo approve CHALLENGE_ID
 safo approve keys list
+safo approve keys add --label replacement
+safo approve keys add --check replacement
 safo approve keys revoke LABEL
 safo approve keys revoke --check LABEL
 safo approve keys remove LABEL
 safo approve keys remove --check LABEL
 ```
 
-Review and run the printed command to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review and run the printed removal command; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last-key lockout guard is not yet implemented.
+Review and run the printed command to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review and run the printed removal command; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last active key cannot be revoked or removed in key mode unless `--i-understand-lockout` is supplied and `lock out all keys` is entered with terminal input and output. Enroll at least two keys and keep the spare elsewhere. For a lost key, revoke it, remove it, add a replacement, then list the keys to read them back. Run each reviewed generated script in a real terminal because sudo may need one. See [key management](wiki-key-management.md) for rollback and recovery.
 
 The pending list shows the ID, model, digest prefix and age. The read-only key list shows each label, fingerprint, revocation state and roster comment (or unknown). The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
 prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
