@@ -218,3 +218,10 @@ See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
 Use `safo approve method` to report the effective method and its source. Set `key` or `token` to update the winning configuration, or use `--check` to preview. Switching from key to token with enrolled keys requires `--accept-weaker` and the exact terminal confirmation; a key policy floor cannot be overridden. The command saves a digest-labeled backup and verifies the atomic replacement. See the recovery guide for policy recovery.
 
 When no file sets the method, the command creates the local overlay beside the selected base file. An explicit local override takes precedence. Existing comments and line endings are retained.
+
+For initial enrollment on a machine without a trust roster or revocation list,
+run `safo approve keys add --bootstrap`. The trust directory must be absent or
+empty, and its parent path must have safe ownership and permissions. The command
+creates both trust files and verifies them after enrollment. Use `--label` and
+`--key` to choose a label and handle; `--print-script` requires an existing
+handle. Later enrollments use `safo approve keys add` without bootstrap.

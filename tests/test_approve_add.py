@@ -152,7 +152,7 @@ def test_add_rejects_wrong_key_type(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     def fake(argv: list[str], **kwargs: object) -> object:
         from subprocess import CompletedProcess
 
-        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(handle)]
+        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(handle)]
         Path(str(handle) + ".pub").write_text("ssh-ed25519 a2V5\n")
         return CompletedProcess(argv, 0)
 
@@ -183,7 +183,7 @@ def test_add_rejects_duplicate_fingerprint(tmp_path: Path, monkeypatch: pytest.M
     handle = tmp_path / "handle"
 
     def fake(argv: list[str], **kwargs: object) -> CompletedProcess[str]:
-        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(handle)]
+        assert argv == ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(handle)]
         Path(str(handle) + ".pub").write_text(f"sk-ssh-ed25519@openssh.com {encoded}\n")
         return CompletedProcess(argv, 0)
 
@@ -403,3 +403,127 @@ def test_add_missing_roster_points_to_bootstrap(tmp_path: Path, monkeypatch: pyt
     code = cli.main(["approve", "keys", "add"], env={"HOME": str(tmp_path)}, out=out, err=err)
     assert code != 0
     assert "--bootstrap" in err.getvalue()
+
+
+def test_bootstrap_refuses_existing_revocation_list(tmp_path: Path) -> None:
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir()
+    revoked = directory / "model-revoked-signers"
+    revoked.write_text("")
+    assert approve.bootstrap_problem(directory, directory / "model-allowed-signers", revoked, os.getuid(), tmp_path)
+
+
+def test_bootstrap_script_success_and_refusal(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    data = b"sample roster\n"
+    digest = hashlib.sha256(data).hexdigest()
+    script = approve._bootstrap_script(directory, base64.b64encode(data).decode(), digest, os.getuid(), tmp_path)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode == 0
+    assert (directory / "model-allowed-signers").read_bytes() == data
+    assert (directory / "model-revoked-signers").read_bytes() == b""
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+
+
+@pytest.mark.parametrize("condition", ["roster", "revoked", "dangling", "nonempty", "writable", "symlink"])
+def test_bootstrap_preconditions(tmp_path: Path, condition: str) -> None:
+    import os
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    directory = parent / "trust"
+    if condition in ("roster", "revoked", "dangling", "nonempty"):
+        directory.mkdir()
+        name = "model-revoked-signers" if condition == "revoked" else "model-allowed-signers"
+        target = directory / ("other" if condition == "nonempty" else name)
+        if condition == "dangling":
+            target.symlink_to(directory / "missing")
+        else:
+            target.write_text("")
+    elif condition == "writable":
+        parent.chmod(0o700 | stat.S_IWGRP)
+    else:
+        parent.rename(tmp_path / "actual")
+        parent.symlink_to(tmp_path / "actual", target_is_directory=True)
+    assert approve.bootstrap_problem(
+        directory, directory / "model-allowed-signers", directory / "model-revoked-signers", os.getuid(), tmp_path
+    )
+
+
+def test_bootstrap_cli_and_following_add(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import os
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    directory = tmp_path / "trust"
+    signers = directory / "model-allowed-signers"
+    revoked = directory / "model-revoked-signers"
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    kind = "sk-ssh-ed25519@openssh.com"
+    count = 0
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal count
+        if argv[0] == "ssh-keygen":
+            count += 1
+            handle = Path(argv[-1])
+            handle.write_text("handle")
+            blob = field(kind.encode()) + field(bytes([count]) * 32) + field(b"ssh:test")
+            Path(str(handle) + ".pub").write_text(f"{kind} {base64.b64encode(blob).decode()}\n")
+            return subprocess.CompletedProcess(argv, 0)
+        process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
+        process.communicate(str(kwargs["input"]).encode(), timeout=20)
+        return subprocess.CompletedProcess(argv, process.returncode)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    env = {"HOME": str(tmp_path)}
+    for label, extra in (("first", ["--bootstrap"]), ("second", [])):
+        err = io.StringIO()
+        assert (
+            cli.main(
+                ["approve", "keys", "add", "--label", label, "--key", str(tmp_path / label), *extra],
+                env=env,
+                stdin=Terminal("yes\n"),
+                out=Terminal(),
+                err=err,
+            )
+            == 0
+        ), err.getvalue()
+    keys = geminisign.parse_signers(signers.read_text(), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    assert [key.label for key in keys] == ["first", "second"]
+    out = io.StringIO()
+    assert cli.main(["approve", "keys", "list"], env=env, out=out, err=io.StringIO()) == 0
+    assert "first" in out.getvalue()
+    assert revoked.read_bytes() == b""
+    assert stat.S_IMODE(directory.stat().st_mode) == (
+        stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+    )
+    assert signers.stat().st_uid == revoked.stat().st_uid == os.getuid()
+
+
+def test_bootstrap_existing_directory_survives_failure(tmp_path: Path) -> None:
+    import base64
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir(mode=0o700)
+    script = approve._bootstrap_script(directory, base64.b64encode(b"data").decode(), "0" * 64, os.getuid(), tmp_path)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    assert directory.is_dir() and not list(directory.iterdir())
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700

@@ -32,8 +32,8 @@ TRUST_OWNER_UID = 0
 TRUST_WALK_ROOT = Path("/")
 
 
-def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
-    """Check each lexical component of a trust path without following links."""
+def _path_problem(path: Path, owner_uid: int, walk_root: Path, *, directory: bool) -> str | None:
+    """Check each lexical component without following links."""
     if not path.is_absolute() or not walk_root.is_absolute() or ".." in path.parts or ".." in walk_root.parts:
         return f"invalid trust path: {path}"
     try:
@@ -50,10 +50,36 @@ def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: 
             return f"cannot inspect trust path component: {component}"
         if stat.S_ISLNK(info.st_mode):
             return f"symlink in trust path: {component}"
-        if not (stat.S_ISREG(info.st_mode) if component == path else stat.S_ISDIR(info.st_mode)):
+        if not (stat.S_ISREG(info.st_mode) if component == path and not directory else stat.S_ISDIR(info.st_mode)):
             return f"wrong type in trust path: {component}"
         if info.st_uid != owner_uid or info.st_mode & 0o022:
             return f"unsafe ownership or permissions in trust path: {component}"
+    return None
+
+
+def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
+    """Check a trust file and its ancestors without following links."""
+    return _path_problem(path, owner_uid, walk_root, directory=False)
+
+
+def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: int, walk_root: Path) -> str | None:
+    """Require an absent or empty safe trust directory and absent trust files."""
+    if roster.parent != trust_dir or revoked.parent != trust_dir:
+        return "trust files must share the trust directory"
+    problem = _path_problem(trust_dir.parent, owner_uid, walk_root, directory=True)
+    if problem:
+        return problem
+    if os.path.lexists(roster) or os.path.lexists(revoked):
+        return "trust files already exist"
+    if os.path.lexists(trust_dir):
+        problem = _path_problem(trust_dir, owner_uid, walk_root, directory=True)
+        if problem:
+            return problem
+        try:
+            if any(trust_dir.iterdir()):
+                return "trust directory is not empty"
+        except OSError:
+            return "cannot inspect trust directory"
     return None
 
 
@@ -70,6 +96,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--check", nargs="?", const="__method_check__", default="")
     parser.add_argument("--accept-weaker", action="store_true")
     parser.add_argument("--print-script", action="store_true")
+    parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default="")
     parser.add_argument("--i-understand-lockout", action="store_true")
@@ -351,6 +378,89 @@ echo 'read-back verified'
 """
 
 
+def _bootstrap_script(trust_dir: Path, roster_b64: str, roster_digest: str, owner_uid: int, walk_root: Path) -> str:
+    """Build the privileged initial trust-store transaction."""
+    return f"""PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH 2>/dev/null || :
+unalias -a 2>/dev/null || :
+umask 077
+set -eu
+dir={shlex.quote(str(trust_dir))}
+parent=$(dirname -- "$dir")
+roster="$dir/model-allowed-signers"
+revoked="$dir/model-revoked-signers"
+owner={owner_uid}
+walk={shlex.quote(str(walk_root))}
+check_dir() {{
+  [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %u "$1")" = "$owner" ] &&
+    [ $(( 0$(stat -c %a "$1") & 022 )) -eq 0 ]
+}}
+check_dir "$walk"
+relative=${{parent#"$walk"}}
+if [ "$walk" = / ]; then relative=${{parent#/}}
+else
+  [ "$parent" = "$walk" ] || [ "$relative" != "$parent" ]
+  relative=${{relative#/}}
+fi
+current=$walk
+while [ -n "$relative" ]; do
+  part=${{relative%%/*}}
+  if [ "$relative" = "$part" ]; then relative=''; else relative=${{relative#*/}}; fi
+  current=${{current%/}}/$part
+  check_dir "$current"
+done
+[ ! -e "$roster" ] && [ ! -L "$roster" ]
+[ ! -e "$revoked" ] && [ ! -L "$revoked" ]
+created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''
+cleanup() {{
+  status=$?
+  trap - EXIT
+  rm -f -- "$tmp_r" "$tmp_v" 2>/dev/null || :
+  if [ "$status" -ne 0 ]; then
+    if [ "$made_roster" = 1 ] && [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]; then
+      rm -f -- "$roster"
+    fi
+    if [ "$made_rev" = 1 ] &&
+      [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
+    then
+      rm -f -- "$revoked"
+    fi
+    if [ "$created_dir" = 1 ]; then rmdir -- "$dir" 2>/dev/null || :
+    elif [ -n "$orig_mode" ]; then chmod "$orig_mode" "$dir" || :; fi
+  fi
+  exit "$status"
+}}
+trap cleanup EXIT
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+  check_dir "$dir"
+  [ -z "$(ls -A -- "$dir")" ]
+  orig_mode=$(stat -c %a "$dir")
+  chmod 0755 "$dir"
+else
+  mkdir -m 0755 -- "$dir"; created_dir=1
+  if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$dir"; fi
+fi
+command -v flock >/dev/null 2>&1
+exec 9<"$dir"
+flock -x -w 10 9
+[ -z "$(ls -A -- "$dir")" ]
+tmp_r=$(mktemp "$dir/.roster.new.XXXXXX"); printf %s {shlex.quote(roster_b64)} | base64 -d > "$tmp_r"
+chmod 0644 "$tmp_r"; if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_r"; fi
+[ "$(sha256sum "$tmp_r" | cut -d' ' -f1)" = "{roster_digest}" ]
+tmp_v=$(mktemp "$dir/.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
+if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_v"; fi
+mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
+mv -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
+[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
+[ "$(stat -c '%u %a' "$roster")" = "$owner 644" ]
+[ "$(stat -c '%u %a' "$revoked")" = "$owner 644" ]
+[ "$(stat -c '%u %a' "$dir")" = "$owner 755" ]
+echo 'bootstrap read-back verified'
+"""
+
+
 def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
     label = args.label if args.label is not None else "key-" + secrets.token_hex(4)
     if not geminisign.LABEL.fullmatch(label):
@@ -380,7 +490,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
     try:
         if not existing:
             result = subprocess.run(  # noqa: S603
-                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
+                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(path)],  # noqa: S607
                 env=env,
                 check=False,
             )
@@ -398,7 +508,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         parsed = geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)[0]
         if any(key.blob == parsed.blob for key in roster.keys):
             raise ConfigError("duplicate fingerprint")
-        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        original = b"" if args.bootstrap else geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
         if original and not original.endswith(b"\n"):
             raise ConfigError("roster must end with a newline")
         updated = original + addition.encode("ascii")
@@ -408,19 +518,40 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(updated).hexdigest()
         backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
-        content = _trust_update_script(
-            hooks.MODEL_SIGNERS,
-            before,
-            base64.b64encode(updated).decode("ascii"),
-            after,
-            Path(backup_path),
-            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        content = (
+            _bootstrap_script(
+                hooks.MODEL_SIGNERS.parent,
+                base64.b64encode(updated).decode("ascii"),
+                after,
+                TRUST_OWNER_UID,
+                TRUST_WALK_ROOT,
+            )
+            if args.bootstrap
+            else _trust_update_script(
+                hooks.MODEL_SIGNERS,
+                before,
+                base64.b64encode(updated).decode("ascii"),
+                after,
+                Path(backup_path),
+                hooks.MODEL_SIGNERS.parent / ".keys.lock",
+            )
         )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key enrollment could not be prepared") from None
     if existing and not args.print_script:
         ctx.say(f"enrolling an existing key handle: its creation was not observed; {parsed.fingerprint}")
-    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+    apply_result = _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+    if args.bootstrap and not args.print_script:
+        try:
+            roster_bytes = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+            revoked_bytes = geminisign.read_trust_file(hooks.MODEL_REVOKED, 0, "revocation list")
+            geminisign.parse_signers(roster_bytes.decode("utf-8"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+            if revoked_bytes:
+                raise ValueError("revocation list not empty")
+        except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+            raise ConfigError("bootstrap read-back failed") from None
+        ctx.say("bootstrap roster and empty revocation list verified")
+    return apply_result
 
 
 def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled | None) -> bool:
@@ -803,18 +934,30 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "keys":
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
-        if args.key_command in ("add", "revoke", "remove"):
-            for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
-                problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
-                if problem:
-                    raise ConfigError(problem)
-        try:
-            roster = geminisign.load_roster(
-                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
-                enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        if args.bootstrap and args.key_command != "add":
+            raise ConfigError("bootstrap is only for keys add")
+        if args.bootstrap:
+            problem = bootstrap_problem(
+                hooks.MODEL_SIGNERS.parent, hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED, TRUST_OWNER_UID, TRUST_WALK_ROOT
             )
-        except (gemini.RefusedError, OSError, ValueError):
-            raise ConfigError("model key roster unavailable") from None
+            if problem:
+                raise ConfigError(problem)
+            roster = geminisign.Roster((), frozenset(), True)
+        else:
+            if args.key_command == "add" and not os.path.lexists(hooks.MODEL_SIGNERS):
+                raise ConfigError("model key roster unavailable; use --bootstrap for initial enrollment")
+            if args.key_command in ("add", "revoke", "remove"):
+                for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+                    problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+                    if problem:
+                        raise ConfigError(problem)
+            try:
+                roster = geminisign.load_roster(
+                    geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                    enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+                )
+            except (gemini.RefusedError, OSError, ValueError):
+                raise ConfigError("model key roster unavailable") from None
         if args.key_command == "remove":
             if args.label or args.key or (args.check and args.key_label):
                 raise ConfigError("use approve keys remove LABEL or --check LABEL")

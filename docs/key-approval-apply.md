@@ -138,3 +138,9 @@ Use `--print-script` to review without applying. For add, pass `--key PATH` for 
 Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).
 
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
+
+Initial enrollment uses `safo approve keys add --bootstrap`. It requires an
+absent or empty trust directory and refuses existing trust files, including
+links. The generated script checks the parent path, creates the roster and an
+empty revocation list, and checks their contents and permissions. On failure it
+removes files it created and preserves a pre-existing empty directory.
