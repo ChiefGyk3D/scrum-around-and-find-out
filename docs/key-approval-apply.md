@@ -26,7 +26,7 @@ Rehearsal checklist:
 - Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
 - For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
 - Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
-- To edit an explicit target instead, run `safo approve method key --file PATH` with an absolute path to an existing copy.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
 
 
 The manual procedure below is the fallback; its scripts remain available. These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.

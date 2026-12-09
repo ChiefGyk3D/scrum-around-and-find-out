@@ -55,6 +55,6 @@ def test_setup_rehearsal_uses_isolated_home() -> None:
         text = (ROOT / "docs" / name).read_text()
         checklist = text.split("Rehearsal checklist:", 1)[1].split("\n\n", 2)[1]
         assert "isolated HOME" in checklist
-        assert "safo approve method key --file PATH" in checklist
+        assert "safo approve method key --file /path/to/agents.yaml" in checklist
         assert "guard's own configuration" in checklist
         assert "unverified" in checklist

@@ -178,7 +178,8 @@ def test_guided_setup_commands_and_explanations() -> None:
     parser, _ = build_parser()
     for name in ("key-approval.md", "key-approval-apply.md", "usage.md", "wiki-key-management.md"):
         section = (root / "docs" / name).read_text().split("## Guided setup", 1)[1].split("## ", 1)[0]
-        for command in re.findall(r"safo approve [a-z -]+", section):
+        for command in re.findall(r"`(safo approve [^`]+)`|^(safo approve .+)$", section, re.MULTILINE):
+            command = next(part for part in command if part)
             parser.parse_args(shlex.split(command.strip())[1:])
         for command, explanation in SETUP_TERMINAL_GUIDE:
             assert command in section

@@ -1,4 +1,5 @@
 # Changelog
+- Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
 - Sync configuration and backup directories during method updates where supported (#943).
 - Lock the configuration directory during method edits and refuse directory replacement (#943).
 - Detect last-instant concurrent method edits using atomic exchange, with a warned fallback (#943).
