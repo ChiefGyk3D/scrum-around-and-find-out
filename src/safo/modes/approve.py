@@ -251,20 +251,58 @@ def _apply_script(
 
 def _trust_update_script(target: Path, before: str, encoded: str, after: str, backup_dir: Path, lock_path: Path) -> str:
     """Build a locked, atomic trust-file replacement with verified rollback."""
+    root = TRUST_WALK_ROOT
+    paths = (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED, target)
+    components: list[tuple[Path, bool]] = [(root, True)]
+    for path in paths:
+        if not path.is_absolute() or not root.is_absolute() or ".." in path.parts or ".." in root.parts:
+            raise ValueError("invalid trust path")
+        relative = path.relative_to(root)
+        current = root
+        for part in relative.parts:
+            current = current / part
+            item = (current, current != path)
+            if item not in components:
+                components.append(item)
+    checks = "\n".join(
+        f"check_path {shlex.quote(str(path))} {'d' if directory else 'f'}" for path, directory in components
+    )
     return f"""#!/bin/sh
 set -eu
 umask 077
+owner={TRUST_OWNER_UID}
+check_path() {{
+    [ ! -L "$1" ] && [ "-$2" = -d ] && [ -d "$1" ] ||
+        {{ [ ! -L "$1" ] && [ "-$2" = -f ] && [ -f "$1" ]; }} ||
+        {{ echo 'unsafe trust path' >&2; exit 1; }}
+    info=$(stat -c '%u %a' "$1") || {{ echo 'unsafe trust path' >&2; exit 1; }}
+    set -- $info
+    [ "$1" = "$owner" ] && [ $((0$2 & 022)) -eq 0 ] || {{ echo 'unsafe trust path' >&2; exit 1; }}
+}}
+{checks}
 roster={shlex.quote(str(target))}
 backup_dir={shlex.quote(str(backup_dir))}
 lock={shlex.quote(str(lock_path))}
 command -v flock >/dev/null 2>&1 || {{ echo 'flock unavailable' >&2; exit 1; }}
-exec 9>"$lock"
-chmod 0600 "$lock"
+if [ -e "$backup_dir" ] || [ -L "$backup_dir" ]; then
+    [ ! -L "$backup_dir" ] && [ -d "$backup_dir" ] &&
+        [ "$(stat -c '%u %a' "$backup_dir")" = "$owner 700" ] ||
+        {{ echo 'unsafe backup directory' >&2; exit 1; }}
+fi
+if [ -e "$lock" ] || [ -L "$lock" ]; then
+    [ ! -L "$lock" ] && [ -f "$lock" ] && [ "$(stat -c '%u' "$lock")" = "$owner" ] ||
+        {{ echo 'unsafe lock' >&2; exit 1; }}
+else
+    (set -C; : > "$lock") || {{ echo 'lock creation failed' >&2; exit 1; }}
+fi
+exec 9<"$lock"
 flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'trust file changed; stop' >&2; exit 1; }}
-mkdir -p -m 0700 -- "$backup_dir"
-backup="$backup_dir/$(date -u +%Y%m%dT%H%M%S)-{secrets.token_hex(8)}"
-cp -p -- "$roster" "$backup"
+if [ ! -e "$backup_dir" ]; then
+    mkdir -m 0700 "$backup_dir" || {{ echo 'backup directory creation failed' >&2; exit 1; }}
+fi
+backup=$(mktemp "$backup_dir/model-allowed-signers.XXXXXX") || {{ echo 'backup creation failed' >&2; exit 1; }}
+cat "$roster" > "$backup"
 [ "$(sha256sum "$backup" | cut -d' ' -f1)" = {before} ] || {{ echo 'backup failed' >&2; exit 1; }}
 temp=''
 replaced=0
