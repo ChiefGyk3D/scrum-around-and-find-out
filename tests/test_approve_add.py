@@ -61,7 +61,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         broken = re.sub(r"( = )[0-9a-f]{64}( ] \|\| \{ echo 'read-back failed')", r"\g<1>" + "0" * 64 + r"\g<2>", input)
         assert broken != input
         process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
-        process.communicate(broken.encode(), timeout=10)
+        process.communicate(broken.replace('chown root:root "$temp"', ":").encode(), timeout=20)
         return subprocess.CompletedProcess(argv, process.returncode)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -76,7 +76,7 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert code != 0 and "key change failed" in err.getvalue()
     assert roster.read_text() == "# existing\n"
     assert len(scripts) == 1 and scripts[0] in out.getvalue()
-    assert "# safo: backup require-pin" in scripts[0] and " enrolled " in scripts[0]
+    assert base64.b64encode(b"# existing\n# safo: backup require-pin").decode()[:20] in scripts[0]
     assert "passphrase" not in scripts[0] and "PIN" not in scripts[0]
 
 

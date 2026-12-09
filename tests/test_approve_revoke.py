@@ -69,7 +69,7 @@ def test_revoke_script_and_rollback(
             )
             assert script != input
         process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
-        process.communicate(script.encode(), timeout=10)
+        process.communicate(script.replace('chown root:root "$temp"', ":").encode(), timeout=20)
         return subprocess.CompletedProcess(argv, process.returncode)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -202,7 +202,7 @@ def test_lockout_policy(
 def test_print_script_never_creates_a_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
 ) -> None:
-    key, _ = setup_keys
+    key, revoked = setup_keys
     other = geminisign.Enrolled(
         "two",
         key.key_type,
@@ -224,7 +224,9 @@ def test_print_script_never_creates_a_file(
         )
         == 0
     )
-    assert "sk-ssh-ed25519@openssh.com a2V5" in out.getvalue()
+    import base64
+
+    assert base64.b64encode(revoked.read_bytes() + b"sk-ssh-ed25519@openssh.com a2V5\n").decode() in out.getvalue()
     assert set(tmp_path.rglob("*")) == before
 
 

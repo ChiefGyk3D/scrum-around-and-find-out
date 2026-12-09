@@ -54,7 +54,7 @@ def test_remove_script_restores_and_preserves_other_lines(
             )
             assert script != input
         process = subprocess.Popen(["/bin/sh", "-s", "--"], stdin=subprocess.PIPE)
-        process.communicate(script.encode(), timeout=10)
+        process.communicate(script.replace('chown root:root "$temp"', ":").encode(), timeout=20)
         return subprocess.CompletedProcess(argv, process.returncode)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -100,3 +100,44 @@ def test_remove_check(
         )
         == 0
     )
+
+
+def test_atomic_script_precondition_and_kill(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import shutil
+
+    if not shutil.which("flock"):
+        pytest.skip("flock is unavailable")
+    target = tmp_path / "roster"
+    original = b"original\n"
+    target.write_bytes(original)
+    before = hashlib.sha256(original).hexdigest()
+    scripts = []
+    for updated in (b"first\n", b"second\n"):
+        scripts.append(
+            approve._trust_update_script(
+                target,
+                before,
+                base64.b64encode(updated).decode(),
+                hashlib.sha256(updated).hexdigest(),
+                tmp_path / "backups",
+                tmp_path / ".lock",
+            )
+        )
+    assert '> "$roster"' not in scripts[0] and '>> "$roster"' not in scripts[0]
+    scripts = [script.replace('chown root:root "$temp"', ":") for script in scripts]
+    killed = scripts[0].replace('mv -f -- "$temp" "$roster"', "kill -KILL $$")
+    assert killed != scripts[0]
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE)
+    process.communicate(killed.encode(), timeout=15)
+    assert process.returncode != 0 and target.read_bytes() == original
+    processes = [subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE) for _ in scripts]
+    for process, script in zip(processes, scripts, strict=True):
+        assert process.stdin is not None
+        process.stdin.write(script.encode())
+        process.stdin.close()
+    for process in processes:
+        process.wait(timeout=15)
+    assert sorted(process.returncode for process in processes) == [0, 1]
+    assert target.read_bytes() == (b"first\n" if processes[0].returncode == 0 else b"second\n")

@@ -179,6 +179,54 @@ def _apply_script(
     return 0
 
 
+def _trust_update_script(target: Path, before: str, encoded: str, after: str, backup_dir: Path, lock_path: Path) -> str:
+    """Build a locked, atomic trust-file replacement with verified rollback."""
+    return f"""#!/bin/sh
+set -eu
+umask 077
+roster={shlex.quote(str(target))}
+backup_dir={shlex.quote(str(backup_dir))}
+lock={shlex.quote(str(lock_path))}
+command -v flock >/dev/null 2>&1 || {{ echo 'flock unavailable' >&2; exit 1; }}
+exec 9>"$lock"
+chmod 0600 "$lock"
+flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'trust file changed; stop' >&2; exit 1; }}
+mkdir -p -m 0700 -- "$backup_dir"
+backup="$backup_dir/$(date -u +%Y%m%dT%H%M%S)-{secrets.token_hex(8)}"
+cp -p -- "$roster" "$backup"
+[ "$(sha256sum "$backup" | cut -d' ' -f1)" = {before} ] || {{ echo 'backup failed' >&2; exit 1; }}
+temp=''
+replaced=0
+cleanup() {{
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
+        restore=$(mktemp "${{roster}}.restore.XXXXXX") || exit 1
+        if cp -p -- "$backup" "$restore" && mv -f -- "$restore" "$roster"; then
+            [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || echo 'restore verification failed' >&2
+        else
+            echo 'restore failed' >&2
+            rm -f -- "$restore"
+        fi
+    fi
+    [ -z "$temp" ] || rm -f -- "$temp"
+    exit "$status"
+}}
+trap cleanup EXIT
+temp=$(mktemp "${{roster}}.new.XXXXXX")
+printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
+chmod 0644 "$temp"
+chown root:root "$temp"
+[ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
+sync
+mv -f -- "$temp" "$roster"
+replaced=1
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+echo 'read-back verified'
+"""
+
+
 def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
     label = args.label or "key-" + secrets.token_hex(4)
     if not geminisign.LABEL.fullmatch(label):
@@ -229,24 +277,15 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
             raise ConfigError("roster must end with a newline")
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
-        target = shlex.quote(str(hooks.MODEL_SIGNERS))
-        backup_path = str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8)
-        backup = shlex.quote(backup_path)
-        quoted_addition = shlex.quote(addition)
-        content = f"""#!/bin/sh
-set -eu
-roster={target}
-backup={backup}
-[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
-[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-cp -p -- "$roster" "$backup"
-restore() {{ cp -p -- "$backup" "$roster"; }}
-trap 'restore' EXIT
-printf %s {quoted_addition} | sh -c 'cat >> "$1"' sh "$roster"
-[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
-trap - EXIT
-echo 'roster read-back verified'
-"""
+        backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_SIGNERS,
+            before,
+            base64.b64encode(original + addition.encode("ascii")).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key enrollment could not be prepared") from None
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
@@ -311,24 +350,15 @@ def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
         addition = f"{key.key_type} {key.b64}\n"
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
-        target = shlex.quote(str(hooks.MODEL_REVOKED))
-        backup_path = str(hooks.MODEL_REVOKED) + ".backup-" + secrets.token_hex(8)
-        backup = shlex.quote(backup_path)
-        quoted_addition = shlex.quote(addition)
-        content = f"""#!/bin/sh
-set -eu
-revoked={target}
-backup={backup}
-[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = {before} ] || {{ echo 'revocation list changed; stop' >&2; exit 1; }}
-[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-cp -p -- "$revoked" "$backup"
-restore() {{ cp -p -- "$backup" "$revoked"; }}
-trap 'restore' EXIT
-printf %s {quoted_addition} | sh -c 'cat >> "$1"' sh "$revoked"
-[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
-trap - EXIT
-echo 'revocation read-back verified'
-"""
+        backup_path = str(hooks.MODEL_REVOKED.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_REVOKED,
+            before,
+            base64.b64encode(original + addition.encode("ascii")).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_REVOKED.parent / ".keys.lock",
+        )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key revocation could not be prepared") from None
     return _apply_script(ctx, args, content, hooks.MODEL_REVOKED, backup_path, key.label, key.fingerprint, after)
@@ -344,24 +374,15 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
         updated = b"".join(line for line in lines if line is not matches[0])
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(updated).hexdigest()
-        encoded = base64.b64encode(updated).decode("ascii")
-        target = shlex.quote(str(hooks.MODEL_SIGNERS))
-        backup_path = str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8)
-        backup = shlex.quote(backup_path)
-        content = f"""#!/bin/sh
-set -eu
-roster={target}
-backup={backup}
-[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
-[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-cp -p -- "$roster" "$backup"
-restore() {{ cp -p -- "$backup" "$roster"; }}
-trap 'restore' EXIT
-printf %s {shlex.quote(encoded)} | sh -c 'base64 -d > "$1"' sh "$roster"
-[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
-trap - EXIT
-echo 'roster read-back verified'
-"""
+        backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_SIGNERS,
+            before,
+            base64.b64encode(updated).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key removal could not be prepared") from None
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
