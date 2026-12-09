@@ -228,3 +228,53 @@ def test_remove_real_roster_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     assert {k.label for k in result.keys} == ({"one", "two"} - {label})
     assert f"# safo: {label} require-pin" not in signers.read_text()
+
+
+@pytest.mark.parametrize("separator", ["\n", "# unrelated\n", "# far\n\n# further\n"])
+def test_remove_scattered_and_duplicate_directives_real_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    kind = "sk-ssh-ed25519@openssh.com"
+
+    def entry(label: str, byte: bytes) -> str:
+        blob = field(kind.encode()) + field(byte * 32) + field(b"ssh:test")
+        return f'{label} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" {kind} {base64.b64encode(blob).decode()}\n'
+
+    signers, revoked = tmp_path / "signers", tmp_path / "revoked"
+    original = (
+        " #  safo: one require-pin  \n"
+        + separator
+        + "# safo: one require-pin\n"
+        + separator
+        + "# safo: one-more require-pin\n"
+        + entry("one-more", b"y")
+        + entry("one", b"x")
+    )
+    signers.write_text(original)
+    keys = geminisign.parse_signers(original, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    revoked.write_text(f"{kind} {next(k.b64 for k in keys if k.label == 'one')}\n")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.main(["approve", "keys", "remove", "one", "--print-script"], env={"HOME": str(tmp_path)}, out=out, err=err)
+        == 0
+    ), err.getvalue()
+    import re
+
+    encoded = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", out.getvalue())
+    assert encoded
+    updated = base64.b64decode(encoded.group(1)).decode()
+    assert updated == separator + separator + "# safo: one-more require-pin\n" + entry("one-more", b"y")
+    signers.write_text(updated)
+    roster = geminisign.load_roster(
+        geminisign.Trust(signers, revoked, uid=__import__("os").getuid()),
+        enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+    )
+    assert [k.label for k in roster.keys] == ["one-more"]

@@ -18,6 +18,8 @@
 
 ## Unreleased
 
+- Print enrollment scripts only for existing handles and remove scattered PIN directives with revoked keys (#941).
+
 - Document the stricter key-management trust path and digest-checked backup (#941).
 
 - Serialize key trust changes with a digest precondition, digest-checked backups and atomic replacement (#941).

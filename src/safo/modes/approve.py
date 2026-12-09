@@ -369,7 +369,9 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
     if not path.is_absolute():
         raise ConfigError("key handle path must be absolute")
     existing = path.is_file() and Path(str(path) + ".pub").is_file()
-    if not existing and (args.print_script or os.path.lexists(path) or os.path.lexists(str(path) + ".pub")):
+    if args.print_script and (not args.key or not existing):
+        raise ConfigError("print-script needs an existing handle (create one first with keys add)")
+    if not existing and (os.path.lexists(path) or os.path.lexists(str(path) + ".pub")):
         raise ConfigError("key handle path must be absolute and unused")
     env = _signing_environment(ctx.env, "", "", "", gui=False, no_gui=True, tty=True)
     try:
@@ -505,10 +507,10 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
             raise ValueError
         index = matches[0]
         removed = {index}
-        if index:
-            directive = geminisign._DIRECTIVE.fullmatch(lines[index - 1].decode("utf-8", "replace").strip())
+        for i, line in enumerate(lines):
+            directive = geminisign._DIRECTIVE.fullmatch(line.decode("utf-8", "replace").strip())
             if directive and directive.group(1) == key.label and directive.group(2) == "require-pin":
-                removed.add(index - 1)
+                removed.add(i)
         updated = b"".join(line for i, line in enumerate(lines) if i not in removed)
         remaining = geminisign.parse_signers(
             updated.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE

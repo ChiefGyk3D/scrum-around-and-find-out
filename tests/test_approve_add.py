@@ -322,3 +322,75 @@ def test_reenrolled_fingerprint_remains_revoked_in_verifier(tmp_path: Path, monk
     )
     with pytest.raises(gemini.RefusedError, match="revoked"):
         geminisign.verify(geminisign.Trust(signers, revoked), b"brief", "signature", namespace=namespace)
+
+
+def test_print_add_requires_existing_handle_and_never_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    kind = "sk-ssh-ed25519@openssh.com"
+    blob = field(kind.encode()) + field(b"x" * 32) + field(b"ssh:test")
+    handle = tmp_path / "handle"
+    handle.write_text("handle")
+    Path(str(handle) + ".pub").write_text(f"{kind} {base64.b64encode(blob).decode()}\n")
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    out, err = io.StringIO(), io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "keys", "add", "--label", "new", "--key", str(handle), "--print-script"],
+            env={"HOME": str(tmp_path)},
+            out=out,
+            err=err,
+        )
+        == 0
+    )
+    assert "#!/bin/sh" in out.getvalue()
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "keys", "add", "--label", "new", "--print-script"],
+            env={"HOME": str(tmp_path)},
+            out=io.StringIO(),
+            err=err,
+        )
+        != 0
+    )
+    assert "print-script needs an existing handle" in err.getvalue()
+
+
+def test_add_new_handle_generates_and_prepares_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    kind = "sk-ssh-ed25519@openssh.com"
+    blob = field(kind.encode()) + field(b"x" * 32) + field(b"ssh:test")
+    handle = tmp_path / "handle"
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        handle.write_text("handle")
+        Path(str(handle) + ".pub").write_text(f"{kind} {base64.b64encode(blob).decode()}\n")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    monkeypatch.setattr(approve, "_apply_script", lambda *args: 0)
+    assert (
+        cli.main(
+            ["approve", "keys", "add", "--label", "new", "--key", str(handle)],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal(),
+            out=Terminal(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert len(calls) == 1 and calls[0][0] == "ssh-keygen"
