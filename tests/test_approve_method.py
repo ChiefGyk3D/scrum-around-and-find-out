@@ -641,3 +641,51 @@ def test_method_exchange_unavailable_falls_back(tmp_path: Path, monkeypatch: pyt
     assert "atomic exchange unavailable; a concurrent edit in the last instant could be lost" in out.getvalue()
     assert "approval_method: key" in base.read_text()
     assert not list(tmp_path.glob(".safo-method-*"))
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_method_syncs_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsupported: bool) -> None:
+    import errno
+    import os
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    base = config_dir / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    events: list[tuple[str, int, int]] = []
+    real_exchange = approve._method_exchange
+
+    def sync(fd: int) -> None:
+        info = os.fstat(fd)
+        events.append(("sync", info.st_dev, info.st_ino))
+        if unsupported and stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.EINVAL, "unsupported")
+
+    def exchange(dirfd: int, source: str, target: str) -> None:
+        info = os.fstat(dirfd)
+        events.append(("exchange", info.st_dev, info.st_ino))
+        real_exchange(dirfd, source, target)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(approve, "_method_exchange", exchange)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+        )
+        == 0
+    ), err.getvalue()
+    config = config_dir.stat()
+    backup = (tmp_path / "safo-config-backup").stat()
+    config_sync = ("sync", config.st_dev, config.st_ino)
+    backup_sync = ("sync", backup.st_dev, backup.st_ino)
+    exchange_event = ("exchange", config.st_dev, config.st_ino)
+    assert backup_sync in events
+    assert config_sync in events[events.index(backup_sync) + 1 :]
+    assert config_sync in events[events.index(exchange_event) + 1 :]
+    assert events.count(config_sync) >= 3

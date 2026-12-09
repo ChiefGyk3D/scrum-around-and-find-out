@@ -899,11 +899,24 @@ def _method_exchange(dirfd: int, source: str, target: str) -> None:
         raise OSError(error, os.strerror(error))
 
 
+def _sync_method_directory(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+
+
 def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
     fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
+    dirfd = (_METHOD_DIRFDS.get() or {}).get(path.parent)
+    own_dirfd = dirfd is None
     preserve_temp = False
     try:
         with os.fdopen(fd, "wb") as stream:
+            if dirfd is None:
+                dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            _sync_method_directory(dirfd)
             os.fchmod(stream.fileno(), mode)
             stream.write(content)
             stream.flush()
@@ -926,13 +939,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         if identity is not None and _method_identity(path) != identity:
             raise ConfigError("configuration path changed while editing; nothing was written")
         if identity is None or identity[1] is None or expected is None:
-            dirfd = (_METHOD_DIRFDS.get() or {}).get(path.parent)
-            if dirfd is None:
-                os.replace(name, path)
-            else:
-                _check_method_directory(path.parent, dirfd)
-                os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-                os.fsync(dirfd)
+            _check_method_directory(path.parent, dirfd)
+            os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+            _sync_method_directory(dirfd)
         else:
             dirfd = (_METHOD_DIRFDS.get() or {})[path.parent]
             parent = os.fstat(dirfd)
@@ -949,7 +958,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                     "atomic exchange unavailable; a concurrent edit in the last instant could be lost"
                 )
                 os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                _sync_method_directory(dirfd)
             else:
+                _sync_method_directory(dirfd)
                 try:
                     old_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
                     with os.fdopen(old_fd, "rb") as old:
@@ -959,16 +970,22 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                 if not matches:
                     try:
                         _method_exchange(dirfd, Path(name).name, path.name)
+                        _sync_method_directory(dirfd)
                     except OSError:
                         preserve_temp = True
                         raise ConfigError(
                             "configuration rollback failed; concurrent content retained in temporary file"
                         ) from None
                     raise ConfigError("configuration changed while editing; nothing was written")
-            os.fsync(dirfd)
     finally:
-        if not preserve_temp and os.path.exists(name):
-            os.unlink(name)
+        try:
+            if not preserve_temp and os.path.exists(name):
+                os.unlink(name)
+                if dirfd is not None:
+                    _sync_method_directory(dirfd)
+        finally:
+            if own_dirfd and dirfd is not None:
+                os.close(dirfd)
 
 
 def _check_method_directory(directory: Path, fd: int) -> None:
@@ -1118,6 +1135,11 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())
+        backup_fd = os.open(backup_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _sync_method_directory(backup_fd)
+        finally:
+            os.close(backup_fd)
         if hashlib.sha256(backup.read_bytes()).digest() != hashlib.sha256(original).digest():
             raise ConfigError("backup verification failed; nothing was written")
         shown_backup = str(backup).replace(str(ctx.home) + "/", "~/")
@@ -1148,6 +1170,7 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
                     raise ConfigError("method update and restoration failed") from None
             else:
                 target.unlink()
+                _sync_method_directory((_METHOD_DIRFDS.get() or {})[target.parent])
             raise ConfigError("method update failed; original restored") from None
     except OSError:
         raise ConfigError("method update or backup failed") from None
