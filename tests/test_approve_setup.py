@@ -36,7 +36,7 @@ def test_setup_fresh_key_and_warning(tmp_path: Path, monkeypatch: pytest.MonkeyP
         approve, "_setup_add", lambda ctx, args, bootstrap: record(calls, "bootstrap" if bootstrap else "add", 0)
     )
     assert approve._setup(ctx, argparse.Namespace()) == 0
-    assert calls == ["doctor", "method:key", "bootstrap", "add", "doctor"]
+    assert calls == ["doctor", "bootstrap", "method:key", "add", "doctor"]
     assert "ONE key" in output.getvalue() and "DIFFERENT physical device" in output.getvalue()
     assert "stored apart" in output.getvalue()
     assert "secret-value-123" not in output.getvalue()
@@ -70,7 +70,7 @@ def test_setup_decline_spare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(approve, "_method", lambda ctx, args: record(calls, "method", 0))
     monkeypatch.setattr(approve, "_setup_add", lambda ctx, args, bootstrap: record(calls, "bootstrap", 0))
     assert approve._setup(ctx, argparse.Namespace()) == 0
-    assert calls == ["doctor", "method", "bootstrap", "doctor"]
+    assert calls == ["doctor", "bootstrap", "method", "doctor"]
     assert "ONE key" in output.getvalue() and "stored apart" in output.getvalue()
 
 
@@ -87,8 +87,8 @@ def test_setup_nonterminal_is_read_only(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(approve, "_setup_add", lambda *args: pytest.fail("add called"))
     assert approve._setup(ctx, argparse.Namespace()) == 0
     commands = [
-        "safo approve method key",
         "safo approve keys add --bootstrap",
+        "safo approve method key",
         "safo approve keys add",
         "safo approve doctor",
     ]

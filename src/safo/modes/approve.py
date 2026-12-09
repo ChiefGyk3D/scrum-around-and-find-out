@@ -934,8 +934,8 @@ def _setup_add(ctx: LocalContext, args: argparse.Namespace, bootstrap: bool) -> 
 
 
 SETUP_TERMINAL_GUIDE = (
-    ("safo approve method key", "Select hardware-key approval."),
     ("safo approve keys add --bootstrap", "Enroll the first key in a new roster."),
+    ("safo approve method key", "Select hardware-key approval."),
     ("safo approve keys add", "Enroll a spare on a different physical device."),
     ("safo approve doctor", "Check readiness."),
 )
@@ -988,9 +988,10 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ConfigError("choose key or token")
         options.key_command = choice or "key"
         options.accept_weaker = True
-        result = _method(ctx, options)
-        if result:
-            return result
+        if options.key_command == "token":
+            result = _method(ctx, options)
+            if result:
+                return result
     if options.key_command == "token":
         ctx.say("A typed word an agent could also type if it learns it; it proves nothing about who typed it.")
         ctx.say("To switch later, run safo approve setup.")
@@ -1000,6 +1001,10 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             if result:
                 return result
             count = 1
+        if method != "key":
+            result = _method(ctx, options)
+            if result:
+                return result
         if count < 2:
             ctx.say(
                 "With ONE key a lost, reset or blocked key locks approvals. "
