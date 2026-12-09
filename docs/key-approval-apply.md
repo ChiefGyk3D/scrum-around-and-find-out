@@ -125,10 +125,12 @@ The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.
 
 ## Add another key
 
-Run `safo approve keys add --label backup` in a terminal, review the generated script, and run its printed command. The script backs up the roster and restores it if read-back fails. Run `safo approve keys add --check backup` afterwards. The roster enforces PIN verification; enrollment cannot prove the handle creation setting.
+Run `safo approve keys add --label backup` in a terminal, review the displayed script, and type yes to apply it. The script backs up the roster and restores it if read-back fails. Run `safo approve keys add --check backup` afterwards. The roster enforces PIN verification; enrollment cannot prove the handle creation setting.
 
 ## Lost or stolen key
 
-Use `safo approve keys list` to inspect the roster. Revoke the lost key with `safo approve keys revoke LABEL`, then remove it with `safo approve keys remove LABEL`, add a replacement with `safo approve keys add --label replacement`, and run `safo approve keys list` to read it back. Review and run each printed script in a real terminal because sudo may need one; run the corresponding check after each change. Each script backs up its affected trust file and attempts restoration on failure. For later rollback and its consequences, see [key management](wiki-key-management.md).
+Use `safo approve keys list` to inspect the roster. Revoke the lost key with `safo approve keys revoke LABEL`, then remove it with `safo approve keys remove LABEL`, add a replacement with `safo approve keys add --label replacement`, and run `safo approve keys list` to read it back. Review each displayed script in a real terminal and type yes to apply it; run the corresponding check after each change. Each script backs up its affected trust file and attempts restoration on failure. For later rollback and its consequences, see [key management](wiki-key-management.md).
 
 The last active key is protected in key mode. Add another key or enable token approval to avoid lockout; a root policy can require key approval. To proceed deliberately, use `--i-understand-lockout` and type `lock out all keys` with terminal input and output.
+
+Use `--print-script` to review without applying. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.

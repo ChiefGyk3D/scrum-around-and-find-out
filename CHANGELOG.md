@@ -23,7 +23,7 @@
 - Document `safo approve keys revoke` for disabling lost keys (#941).
 - Document `safo approve keys remove` for removing revoked entries (#941).
 
-- Prepare reviewed roster scripts for adding hardware approval keys (#941).
+- Review key changes in the terminal and pass scripts directly to sudo without creating a swappable script file (#941).
 
 - List enrolled model approval keys and their revocation state without changing the roster (#941).
 

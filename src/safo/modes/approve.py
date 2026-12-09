@@ -37,6 +37,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--label", default="")
     parser.add_argument("--check", default="")
+    parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--key", default="")
     parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
@@ -137,30 +138,79 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     return key
 
 
+def _apply_script(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    content: str,
+    target: Path,
+    backup: str,
+    label: str,
+    fingerprint: str,
+    expected: str,
+) -> int:
+    if args.print_script:
+        ctx.out.write(content)
+        return 0
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if ctx.dry_run or not terminal:
+        raise ConfigError("key changes require terminal input and output")
+    ctx.say(f"Change {label} {fingerprint} in {target}; backup: {backup}")
+    ctx.out.write(content)
+    ctx.out.flush()
+    ctx.say("Type yes to apply:")
+    ctx.out.flush()
+    if stream.readline().rstrip("\n") != "yes":
+        raise ConfigError("key change declined")
+    try:
+        result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607
+        if result.returncode:
+            raise ConfigError("key change failed")
+        actual = geminisign.read_trust_file(target, 0, "trust file")
+        if hashlib.sha256(actual).hexdigest() != expected:
+            raise ConfigError("key change read-back failed")
+    except (OSError, gemini.RefusedError):
+        raise ConfigError("key change read-back failed") from None
+    ctx.say(f"{label} {fingerprint} read-back verified")
+    return 0
+
+
 def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
     label = args.label or "key-" + secrets.token_hex(4)
     if not geminisign.LABEL.fullmatch(label):
         raise ConfigError("invalid key label")
     if any(key.label == label for key in roster.keys):
         raise ConfigError("duplicate label")
-    if ctx.dry_run or not _terminal_available():
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if ctx.dry_run or (not args.print_script and not terminal):
         raise ConfigError("key enrollment requires a real terminal")
     path = (
         Path(args.key)
         if args.key
         else ctx.home / ".ssh" / ("safo-model-approval-" + label + "-" + secrets.token_hex(4))
     )
-    if not path.is_absolute() or os.path.lexists(path) or os.path.lexists(str(path) + ".pub"):
+    if not path.is_absolute():
+        raise ConfigError("key handle path must be absolute")
+    existing = path.is_file() and Path(str(path) + ".pub").is_file()
+    if not existing and (args.print_script or os.path.lexists(path) or os.path.lexists(str(path) + ".pub")):
         raise ConfigError("key handle path must be absolute and unused")
     env = _signing_environment(ctx.env, "", "", "", gui=False, no_gui=True, tty=True)
     try:
-        result = subprocess.run(  # noqa: S603
-            ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
-            env=env,
-            check=False,
-        )
-        if result.returncode:
-            raise ConfigError("key enrollment failed")
+        if not existing:
+            result = subprocess.run(  # noqa: S603
+                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
+                env=env,
+                check=False,
+            )
+            if result.returncode:
+                raise ConfigError("key enrollment failed")
         public = Path(str(path) + ".pub").read_text(encoding="ascii")
         parts = public.split()
         if len(public.splitlines()) != 1 or len(parts) < 2 or parts[0] != "sk-ssh-ed25519@openssh.com":
@@ -178,37 +228,27 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
             raise ConfigError("roster must end with a newline")
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
-        base = ctx.env.get("XDG_STATE_HOME", "")
-        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
-        directory = state / "safo"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        script = directory / f"key-enroll-{label}-{secrets.token_hex(4)}.sh"
         target = shlex.quote(str(hooks.MODEL_SIGNERS))
-        backup = shlex.quote(str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8))
+        backup_path = str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8)
+        backup = shlex.quote(backup_path)
         quoted_addition = shlex.quote(addition)
-        content = f"""#!/usr/bin/env bash
-set -euo pipefail
+        content = f"""#!/bin/sh
+set -eu
 roster={target}
 backup={backup}
-[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
 [ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-sudo cp -p -- "$roster" "$backup"
-restore() {{ sudo cp -p -- "$backup" "$roster"; }}
+cp -p -- "$roster" "$backup"
+restore() {{ cp -p -- "$backup" "$roster"; }}
 trap 'restore' EXIT
-printf %s {quoted_addition} | sudo sh -c 'cat >> "$1"' sh "$roster"
-[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+printf %s {quoted_addition} | sh -c 'cat >> "$1"' sh "$roster"
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 trap - EXIT
 echo 'roster read-back verified'
 """
-        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(content)
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key enrollment could not be prepared") from None
-    ctx.say(f"{label} {parsed.fingerprint}")
-    ctx.say(f"Review {script}")
-    ctx.say(f"bash {shlex.quote(str(script))}")
-    return 0
+    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
 
 
 def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
@@ -250,7 +290,7 @@ def _guard_lockout(
     )
 
 
-def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
+def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Namespace) -> int:
     try:
         original = geminisign.read_trust_file(hooks.MODEL_REVOKED, 0, "revocation list")
         if original and not original.endswith(b"\n"):
@@ -258,39 +298,30 @@ def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
         addition = f"{key.key_type} {key.b64}\n"
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(original + addition.encode("ascii")).hexdigest()
-        base = ctx.env.get("XDG_STATE_HOME", "")
-        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
-        directory = state / "safo"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        script = directory / f"key-revoke-{key.label}-{secrets.token_hex(4)}.sh"
         target = shlex.quote(str(hooks.MODEL_REVOKED))
-        backup = shlex.quote(str(hooks.MODEL_REVOKED) + ".backup-" + secrets.token_hex(8))
+        backup_path = str(hooks.MODEL_REVOKED) + ".backup-" + secrets.token_hex(8)
+        backup = shlex.quote(backup_path)
         quoted_addition = shlex.quote(addition)
-        content = f"""#!/usr/bin/env bash
-set -euo pipefail
+        content = f"""#!/bin/sh
+set -eu
 revoked={target}
 backup={backup}
-[ "$(sudo sha256sum "$revoked" | cut -d' ' -f1)" = {before} ] || {{ echo 'revocation list changed; stop' >&2; exit 1; }}
+[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = {before} ] || {{ echo 'revocation list changed; stop' >&2; exit 1; }}
 [ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-sudo cp -p -- "$revoked" "$backup"
-restore() {{ sudo cp -p -- "$backup" "$revoked"; }}
+cp -p -- "$revoked" "$backup"
+restore() {{ cp -p -- "$backup" "$revoked"; }}
 trap 'restore' EXIT
-printf %s {quoted_addition} | sudo sh -c 'cat >> "$1"' sh "$revoked"
-[ "$(sudo sha256sum "$revoked" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+printf %s {quoted_addition} | sh -c 'cat >> "$1"' sh "$revoked"
+[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 trap - EXIT
 echo 'revocation read-back verified'
 """
-        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(content)
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key revocation could not be prepared") from None
-    ctx.say(f"Review {script}")
-    ctx.say(f"bash {shlex.quote(str(script))}")
-    return 0
+    return _apply_script(ctx, args, content, hooks.MODEL_REVOKED, backup_path, key.label, key.fingerprint, after)
 
 
-def _remove_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
+def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Namespace) -> int:
     try:
         original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
         lines = original.splitlines(keepends=True)
@@ -301,35 +332,26 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(updated).hexdigest()
         encoded = base64.b64encode(updated).decode("ascii")
-        base = ctx.env.get("XDG_STATE_HOME", "")
-        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
-        directory = state / "safo"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        script = directory / f"key-remove-{key.label}-{secrets.token_hex(4)}.sh"
         target = shlex.quote(str(hooks.MODEL_SIGNERS))
-        backup = shlex.quote(str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8))
-        content = f"""#!/usr/bin/env bash
-set -euo pipefail
+        backup_path = str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8)
+        backup = shlex.quote(backup_path)
+        content = f"""#!/bin/sh
+set -eu
 roster={target}
 backup={backup}
-[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
 [ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
-sudo cp -p -- "$roster" "$backup"
-restore() {{ sudo cp -p -- "$backup" "$roster"; }}
+cp -p -- "$roster" "$backup"
+restore() {{ cp -p -- "$backup" "$roster"; }}
 trap 'restore' EXIT
-printf %s {shlex.quote(encoded)} | sudo sh -c 'base64 -d > "$1"' sh "$roster"
-[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+printf %s {shlex.quote(encoded)} | sh -c 'base64 -d > "$1"' sh "$roster"
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 trap - EXIT
 echo 'roster read-back verified'
 """
-        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(content)
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key removal could not be prepared") from None
-    ctx.say(f"Review {script}")
-    ctx.say(f"bash {shlex.quote(str(script))}")
-    return 0
+    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -360,7 +382,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             if not roster.is_revoked(found):
                 raise ConfigError("revoke first")
             _guard_lockout(ctx, args, roster, found)
-            return _remove_key(ctx, found)
+            return _remove_key(ctx, found, args)
         if args.key_command == "revoke":
             if args.label or args.key or (args.check and args.key_label):
                 raise ConfigError("use approve keys revoke LABEL or --check LABEL")
@@ -374,7 +396,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             if found is None or roster.is_revoked(found):
                 raise ConfigError("active key not found")
             _guard_lockout(ctx, args, roster, found)
-            return _revoke_key(ctx, found)
+            return _revoke_key(ctx, found, args)
         if args.key_label:
             raise ConfigError("use approve keys list")
         if args.key_command == "add":
@@ -400,7 +422,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
             )
         return 0
-    if args.key_command or args.key_label or args.label or args.check:
+    if args.key_command or args.key_label or args.label or args.check or args.print_script:
         raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():

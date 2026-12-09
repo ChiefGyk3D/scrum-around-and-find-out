@@ -173,3 +173,70 @@ def test_lockout_policy(
     args = ["approve", "keys", command, "one"] + (["--i-understand-lockout"] if flag else [])
     code = cli.main(args, env={"HOME": str(tmp_path)}, stdin=Stream(answer + "\n"), out=Stream(), err=io.StringIO())
     assert (code == 0) == allowed
+
+
+def test_print_script_never_creates_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
+) -> None:
+    key, _ = setup_keys
+    other = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key, other), frozenset(), True))
+    before = set(tmp_path.rglob("*"))
+    out = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "keys", "revoke", "one", "--print-script"],
+            env={"HOME": str(tmp_path)},
+            out=out,
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert "sk-ssh-ed25519@openssh.com a2V5" in out.getvalue()
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    "answer,terminal,success",
+    [("yes\n", True, True), ("no\n", True, False), ("\n", True, False), ("yes\n", False, False)],
+)
+def test_revoke_pipe_confirmation_and_readback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup_keys: tuple[geminisign.Enrolled, Path],
+    answer: str,
+    terminal: bool,
+    success: bool,
+) -> None:
+    key, revoked = setup_keys
+    other = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key, other), frozenset(), True))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: terminal)
+    calls: list[str] = []
+
+    def run(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+        assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
+        calls.append(input)
+        revoked.write_text("# existing\nsk-ssh-ed25519@openssh.com a2V5\n")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return terminal
+
+    out = Terminal()
+    before = set(tmp_path.rglob("*"))
+    code = cli.main(
+        ["approve", "keys", "revoke", "one"],
+        env={"HOME": str(tmp_path)},
+        stdin=Terminal(answer),
+        out=out,
+        err=io.StringIO(),
+    )
+    assert (code == 0) == success
+    assert bool(calls) == success
+    if calls:
+        assert calls[0] in out.getvalue()
+    assert set(tmp_path.rglob("*")) == before

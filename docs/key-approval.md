@@ -167,4 +167,6 @@ Removing or revoking a key is refused if no active key would remain while key ap
 
 ## Key management
 
-Use `safo approve keys list` to inspect the roster, `safo approve keys add` to enroll a key, `safo approve keys revoke` to disable one, and `safo approve keys remove` to remove a revoked entry. Enroll at least two keys and keep the spare elsewhere. For a lost or stolen key, revoke first, remove second, add a replacement third, then list the keys to read them back. Review and run each generated script in a real terminal because sudo may need one. The scripts back up the changed trust file and attempt restoration on failure; see [key management](wiki-key-management.md) for each rollback and the lockout procedure.
+Use `safo approve keys list` to inspect the roster, `safo approve keys add` to enroll a key, `safo approve keys revoke` to disable one, and `safo approve keys remove` to remove a revoked entry. Enroll at least two keys and keep the spare elsewhere. For a lost or stolen key, revoke first, remove second, add a replacement third, then list the keys to read them back. Review the displayed script in a real terminal and type yes to apply it. The scripts back up the changed trust file and attempt restoration on failure; see [key management](wiki-key-management.md) for each rollback and the lockout procedure.
+
+Use `--print-script` to review without applying. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
