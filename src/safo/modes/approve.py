@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import os
@@ -29,7 +30,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "key_command",
         nargs="?",
-        choices=("list", "add", "revoke"),
+        choices=("list", "add", "revoke", "remove"),
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
@@ -242,9 +243,51 @@ echo 'revocation read-back verified'
     return 0
 
 
+def _remove_key(ctx: LocalContext, key: geminisign.Enrolled) -> int:
+    try:
+        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        lines = original.splitlines(keepends=True)
+        matches = [line for line in lines if line.split()[:1] == [key.label.encode("ascii")]]
+        if len(matches) != 1:
+            raise ValueError
+        updated = b"".join(line for line in lines if line is not matches[0])
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
+        encoded = base64.b64encode(updated).decode("ascii")
+        base = ctx.env.get("XDG_STATE_HOME", "")
+        state = Path(base) if base and Path(base).is_absolute() else ctx.home / ".local" / "state"
+        directory = state / "safo"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        script = directory / f"key-remove-{key.label}-{secrets.token_hex(4)}.sh"
+        target = shlex.quote(str(hooks.MODEL_SIGNERS))
+        backup = shlex.quote(str(hooks.MODEL_SIGNERS) + ".backup-" + secrets.token_hex(8))
+        content = f"""#!/usr/bin/env bash
+set -euo pipefail
+roster={target}
+backup={backup}
+[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'roster changed; stop' >&2; exit 1; }}
+[ ! -e "$backup" ] || {{ echo 'backup exists; stop' >&2; exit 1; }}
+sudo cp -p -- "$roster" "$backup"
+restore() {{ sudo cp -p -- "$backup" "$roster"; }}
+trap 'restore' EXIT
+printf %s {shlex.quote(encoded)} | sudo sh -c 'base64 -d > "$1"' sh "$roster"
+[ "$(sudo sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+trap - EXIT
+echo 'roster read-back verified'
+"""
+        fd = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(content)
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key removal could not be prepared") from None
+    ctx.say(f"Review {script}")
+    ctx.say(f"bash {shlex.quote(str(script))}")
+    return 0
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "keys":
-        if args.key_command not in ("list", "add", "revoke") or args.list or args.gui or args.no_gui:
+        if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
         try:
             roster = geminisign.load_roster(
@@ -253,6 +296,23 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
         except (gemini.RefusedError, OSError, ValueError):
             raise ConfigError("model key roster unavailable") from None
+        if args.key_command == "remove":
+            if args.label or args.key or (args.check and args.key_label):
+                raise ConfigError("use approve keys remove LABEL or --check LABEL")
+            label = args.check or args.key_label or ""
+            if not geminisign.LABEL.fullmatch(label):
+                raise ConfigError("invalid key label")
+            found = next((k for k in roster.keys if k.label == label), None)
+            if args.check:
+                if found is not None:
+                    raise ConfigError("key still present")
+                ctx.say(f"{label} removed")
+                return 0
+            if found is None:
+                raise ConfigError("key not found")
+            if not roster.is_revoked(found):
+                raise ConfigError("revoke first")
+            return _remove_key(ctx, found)
         if args.key_command == "revoke":
             if args.label or args.key or (args.check and args.key_label):
                 raise ConfigError("use approve keys revoke LABEL or --check LABEL")

@@ -24,9 +24,11 @@ safo approve CHALLENGE_ID
 safo approve keys list
 safo approve keys revoke LABEL
 safo approve keys revoke --check LABEL
+safo approve keys remove LABEL
+safo approve keys remove --check LABEL
 ```
 
-Review and run the printed command to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. The last-key lockout guard is not yet implemented.
+Review and run the printed command to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review and run the printed removal command; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last-key lockout guard is not yet implemented.
 
 The pending list shows the ID, model, digest prefix and age. The read-only key list shows each label, fingerprint, revocation state and roster comment (or unknown). The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
 prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
