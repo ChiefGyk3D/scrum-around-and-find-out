@@ -1,3 +1,4 @@
+- Refuse empty or whitespace-only key approval dialog answers.
 - Accept private primary-group writable log directories while rejecting unsafe entries.
 - Correct CLI routing for the key gate probe.
 - Recognize older local usage records, including calls without a status, while preserving counts-only reporting.

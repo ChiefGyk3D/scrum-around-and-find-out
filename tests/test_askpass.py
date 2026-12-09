@@ -81,6 +81,21 @@ def test_failure_is_closed(failure: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["zenity", "kdialog", "osascript", "powershell", "tty"])
+@pytest.mark.parametrize("failure", ["empty", "whitespace", "cancel"])
+def test_blank_or_cancelled_dialog_fails_closed(backend: str, failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(askpass, "choose_backend", lambda *args: backend)
+
+    def runner(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        answer = {"empty": "", "whitespace": " \t\n", "cancel": "secret"}[failure]
+        return subprocess.CompletedProcess(args, 1 if failure == "cancel" else 0, answer, "secret")
+
+    out, err = io.StringIO(), io.StringIO()
+    assert askpass.main(["askpass", "Enter PIN:"], {}, "linux", lambda n: n, runner, out, err) == 1
+    assert out.getvalue() == ""
+    assert "secret" not in err.getvalue()
+
+
+@pytest.mark.parametrize("backend", ["zenity", "kdialog", "osascript", "powershell", "tty"])
 def test_dialog_arguments(backend: str) -> None:
     title, text = "Title", '" ` $(unsafe)'
     expected = {

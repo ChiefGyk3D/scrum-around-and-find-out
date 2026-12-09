@@ -117,7 +117,7 @@ def main(
         answer = run_dialog(
             backend, f"SAFO {_kind(raw)}", prompt_text(raw, environ.get("SAFO_ASKPASS_CONTEXT", "")), runner
         )
-        if answer is not None and "\n" not in answer and "\r" not in answer:
+        if answer is not None and answer.strip() and "\n" not in answer and "\r" not in answer:
             stdout.write(answer + "\n")
             return 0
     except (Exception, KeyboardInterrupt):
