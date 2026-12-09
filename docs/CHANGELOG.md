@@ -1,3 +1,4 @@
+- Guard streaming signing in approval tests against real key paths.
 - Check the exact key update command for passwordless sudo and reset the root script environment (#941).
 - Refuse key management changes when either trust path has unsafe components.
 - Validate key roster changes before generating the update script, and remove the matching PIN directive with its key.
