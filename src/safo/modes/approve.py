@@ -847,7 +847,7 @@ def _method_text(original: bytes, value: str) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
-def _atomic_method_write(path: Path, content: bytes, mode: int) -> None:
+def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
     fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -855,6 +855,17 @@ def _atomic_method_write(path: Path, content: bytes, mode: int) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected is not None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as current:
+                    actual = hashlib.sha256(current.read()).digest()
+            except FileNotFoundError:
+                actual = b""
+            except OSError:
+                raise ConfigError("configuration changed while editing; nothing was written") from None
+            if actual != expected:
+                raise ConfigError("configuration changed while editing; nothing was written")
         os.replace(name, path)
     finally:
         if os.path.exists(name):
@@ -900,7 +911,9 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
     if value not in ("key", "token"):
         raise ConfigError("use approve method [key|token] [--check]")
     target = target_file if args.file else source or local
-    original = target.read_bytes() if target.exists() else b""
+    originally_exists = target.exists()
+    original = target.read_bytes() if originally_exists else b""
+    original_digest = hashlib.sha256(original).digest() if originally_exists else b""
     updated = _method_text(original, value)
     result, _ = load_with_base(base, local, candidate=(target, updated))
     if result.hooks.approval_method != value:
@@ -946,7 +959,7 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
         shown_backup = str(backup).replace(str(ctx.home) + "/", "~/")
         ctx.say(f"backup: {shown_backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
         try:
-            _atomic_method_write(target, updated, mode)
+            _atomic_method_write(target, updated, mode, original_digest)
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
                 raise OSError("read-back mismatch")
         except OSError:

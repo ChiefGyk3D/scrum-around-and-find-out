@@ -73,10 +73,10 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     real_write = approve._atomic_method_write
     calls = 0
 
-    def corrupt(path: Path, content: bytes, mode: int) -> None:
+    def corrupt(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
         nonlocal calls
         calls += 1
-        real_write(path, b"bad" if calls == 1 else content, mode)
+        real_write(path, b"bad" if calls == 1 else content, mode, expected)
 
     monkeypatch.setattr(approve, "_atomic_method_write", corrupt)
     code = cli.main(
@@ -265,9 +265,9 @@ def test_method_refuses_change_before_replace(tmp_path: Path, monkeypatch: pytes
     concurrent = b"concurrent change\n"
     real_write = approve._atomic_method_write
 
-    def race(path: Path, content: bytes, mode: int) -> None:
+    def race(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
         path.write_bytes(concurrent)
-        real_write(path, content, mode)
+        real_write(path, content, mode, expected)
 
     monkeypatch.setattr(approve, "_atomic_method_write", race)
     code = cli.main(
@@ -278,3 +278,46 @@ def test_method_refuses_change_before_replace(tmp_path: Path, monkeypatch: pytes
     )
     assert code != 0
     assert base.read_bytes() == concurrent
+
+
+def test_method_unchanged_file_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)],
+        env={"HOME": str(tmp_path)},
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert code == 0
+    assert "approval_method: key" in base.read_text()
+
+
+def test_method_refuses_symlink_before_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    other = tmp_path / "other"
+    other.write_text("untouched")
+    real_write = approve._atomic_method_write
+
+    def race(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+        path.unlink()
+        path.symlink_to(other)
+        real_write(path, content, mode, expected)
+
+    monkeypatch.setattr(approve, "_atomic_method_write", race)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    assert code != 0
+    assert "configuration changed while editing; nothing was written" in err.getvalue()
+    assert base.is_symlink() and other.read_text() == "untouched"
