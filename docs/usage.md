@@ -21,6 +21,7 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 ```sh
 safo approve --list
 safo approve CHALLENGE_ID
+safo approve setup  # choose a method and enroll keys interactively
 safo approve doctor
 safo approve method [key|token] [--check] [--accept-weaker]  # report, preview or select the approval method
 safo approve keys list
@@ -290,3 +291,5 @@ Run `safo approve doctor` to inspect key readiness, policy, recovery guidance an
 ## Recovery
 
 See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+Run `safo approve setup` at a terminal to choose the approval method and enroll security keys. The wizard recommends a spare on a different physical device stored apart and finishes with the readiness checks. The token method is weaker: a typed word does not identify who entered it.

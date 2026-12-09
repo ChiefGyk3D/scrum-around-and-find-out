@@ -1,4 +1,5 @@
 # Changelog
+- Add an interactive approval setup wizard with spare-key guidance (#943).
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 
 - Add initial key enrollment with a guarded bootstrap transaction.

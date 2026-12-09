@@ -925,8 +925,86 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
     return 0
 
 
+def _setup_add(ctx: LocalContext, args: argparse.Namespace, bootstrap: bool) -> int:
+    options = argparse.Namespace(**vars(args))
+    options.challenge = "keys"
+    options.key_command = "add"
+    options.bootstrap = bootstrap
+    return run(ctx, options)
+
+
+def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if ctx.dry_run or not terminal:
+        raise ConfigError("setup requires terminal input and output")
+    parser = argparse.ArgumentParser(add_help=False)
+    add_arguments(parser)
+    options = parser.parse_args([])
+    for name in ("agents", "agents_local"):
+        setattr(options, name, getattr(args, name, ""))
+    ctx.say("Current approval readiness:")
+    _doctor(ctx, options)
+    ctx.say("Choose an approval method:")
+    ctx.say("token: a typed word; the weakest method, a forged token can pass when it is enabled")
+    ctx.say("key: a hardware security key needs your PIN and a touch; recommended")
+    ctx.say("Method [key/token] (enter for key):")
+    choice = stream.readline().strip().lower()
+    if choice not in ("", "key", "token"):
+        raise ConfigError("choose key or token")
+    options.key_command = choice or "key"
+    options.accept_weaker = True
+    result = _method(ctx, options)
+    if result:
+        return result
+    if options.key_command == "token":
+        ctx.say("A typed word an agent could also type if it learns it; it proves nothing about who typed it.")
+        ctx.say("To switch later, run safo approve setup.")
+    else:
+        if not os.path.lexists(hooks.MODEL_SIGNERS):
+            result = _setup_add(ctx, options, True)
+            if result:
+                return result
+        ctx.say(
+            "With ONE key a lost, reset or blocked key locks approvals. "
+            "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+        )
+        while True:
+            ctx.say("Enroll another key now? [yes/no] (enter for no):")
+            answer = stream.readline().strip().lower()
+            if answer in ("", "no", "n"):
+                break
+            if answer not in ("yes", "y"):
+                raise ConfigError("choose yes or no")
+            result = _setup_add(ctx, options, False)
+            if result:
+                return result
+    return _doctor(ctx, options)
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "setup":
+        if (
+            args.key_command
+            or args.key_label
+            or args.list
+            or args.label
+            or args.check
+            or args.accept_weaker
+            or args.print_script
+            or args.bootstrap
+            or args.accept_passwordless_sudo
+            or args.key
+            or args.i_understand_lockout
+            or args.gui
+            or args.no_gui
+        ):
+            raise ConfigError("use approve setup without options")
+        return _setup(ctx, args)
     if args.challenge == "method":
         return _method(ctx, args)
     if args.challenge == "doctor":
