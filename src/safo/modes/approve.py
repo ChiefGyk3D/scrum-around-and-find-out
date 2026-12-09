@@ -833,7 +833,19 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         tty=_terminal_available(),
     )
     try:
-        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        try:
+            signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except gemini.RefusedError:
+            after_failure = _clock()
+            if challenge in store.challenges(after_failure):
+                minutes = max(1, int((created + lifetime - after_failure).total_seconds() // 60))
+                ctx.say(
+                    f"challenge {challenge.id[:8]} is still valid for {minutes} minutes: "
+                    "run the same command again to retry"
+                )
+            else:
+                ctx.say(f"challenge {challenge.id[:8]} has expired: ask for a new one")
+            raise
         after = _clock()
         if not now <= after < expiry:
             raise ConfigError("challenge expired during signing")

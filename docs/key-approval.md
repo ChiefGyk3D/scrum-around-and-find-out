@@ -214,3 +214,14 @@ Run `safo approve doctor` to check key readiness, trust paths, policy and local 
 ## Recovery
 
 See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+### Signing failures
+
+The signing tool's error output remains visible, including its touch prompt. After a failed attempt, the command reports whether the challenge can be retried or needs replacing.
+
+- An invalid-format error has an unverified cause. Retry once, try another USB port, and leave only one security key connected.
+- A device-not-found error calls for connecting the key.
+- A user-presence or timeout error means the key was not touched in time.
+- An incorrect or invalid PIN means the PIN was not accepted.
+- A blocked PIN calls for the recovery guidance in [key approval recovery](key-approval-recovery.md).
+- Other errors retain the generic signing failure message.
