@@ -248,3 +248,29 @@ def test_method_explicit_file_and_paths(tmp_path: Path, monkeypatch: pytest.Monk
         assert (
             cli.main(["approve", "method", "key", "--file", path], env=env, out=io.StringIO(), err=io.StringIO()) != 0
         )
+
+
+def test_method_refuses_change_before_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    concurrent = b"concurrent change\n"
+    real_write = approve._atomic_method_write
+
+    def race(path: Path, content: bytes, mode: int) -> None:
+        path.write_bytes(concurrent)
+        real_write(path, content, mode)
+
+    monkeypatch.setattr(approve, "_atomic_method_write", race)
+    code = cli.main(
+        ["approve", "method", "key", "--agents", str(base), "--agents-local", str(tmp_path / "local")],
+        env={"HOME": str(tmp_path)},
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert code != 0
+    assert base.read_bytes() == concurrent
