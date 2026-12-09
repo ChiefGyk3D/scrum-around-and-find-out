@@ -87,3 +87,18 @@ def test_key_management_examples_parse() -> None:
     for command in commands:
         parser.parse_args(shlex.split(command)[1:])
     assert {shlex.split(command)[3] for command in commands} == {"list", "add", "revoke", "remove"}
+
+
+def test_key_management_trust_path_rule_is_documented() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for name in ("key-approval.md", "key-approval-apply.md"):
+        text = (root / "docs" / name).read_text()
+        for phrase in (
+            "every component from the filesystem root to the trust directory",
+            "stricter than the verifier's own trust-path rule",
+            "without sudo",
+            "message names the component",
+            "digest of the copy against the digest of the roster",
+            "random name",
+        ):
+            assert phrase in text

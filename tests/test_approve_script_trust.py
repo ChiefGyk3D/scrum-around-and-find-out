@@ -84,3 +84,16 @@ def test_script_random_backup_and_plain_paths(tmp_path: Path, monkeypatch: pytes
         assert result.returncode == 0, result.stderr
     assert outside.read_bytes() == b"untouched"
     assert len([p for p in backups.iterdir() if not p.is_symlink()]) == 2
+
+
+def test_accepted_trust_path_matches_realpath(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    actual = tmp_path / "actual"
+    actual.mkdir(mode=0o700)
+    (actual / "signers").write_bytes(b"before")
+    link = tmp_path / "link"
+    link.symlink_to(actual, target_is_directory=True)
+    for path in (actual / "signers", link / "signers"):
+        if approve.trust_path_problem(path, os.getuid(), tmp_path) is None:
+            assert os.path.realpath(path) == str(path)
+    assert approve.trust_path_problem(actual / "signers", os.getuid(), tmp_path) is None

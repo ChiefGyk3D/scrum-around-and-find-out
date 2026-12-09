@@ -17,7 +17,9 @@
 
 ## Unreleased
 
-- Serialize key trust changes with a digest precondition, verified backups and atomic replacement (#941).
+- Document the stricter key-management trust path and digest-checked backup (#941).
+
+- Serialize key trust changes with a digest precondition, digest-checked backups and atomic replacement (#941).
 
 - Protect roster comment privacy in the model approval key list and show a validated enrollment date (#941).
 
