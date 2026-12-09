@@ -3,6 +3,8 @@
 checked: '2026-11-29'
 base: 047cee0
 rows:
+- piece: 'key doctor and recovery guide'
+  state: 'Built for #942; unreleased'
 - piece: 'Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md))'
   state: 'Built for #941; unreleased'
 - piece: '`safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md))'

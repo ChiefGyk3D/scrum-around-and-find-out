@@ -29,7 +29,7 @@ The `safo-askpass` helper supplies hidden PIN and passphrase prompts during key 
 
 ## Supported platforms
 
-Confirmation and reason require terminal input and output on every platform.
+Confirmation and reason require terminal input and output on every platform. The macOS and Windows rows remain unverified.
 
 | Platform | Passphrase and PIN prompt | Confirmation and reason | Status | How verified |
 | --- | --- | --- | --- | --- |
@@ -205,6 +205,12 @@ Before preparing a key change or printing its script, the command checks both tr
 
 Use `--print-script` to review without applying. For add, pass `--key PATH` for an existing handle and its public key; print-only enrollment never creates a handle or contacts the hardware. Create a handle first with `keys add` if needed. Removal also removes every PIN directive for the removed label. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
 
-Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-recovery.md).
 
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
+
+Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It identifies the configured method source and counts usable roster keys with local public handles; no local usable handle is a failure. It reports warnings without failing and returns nonzero for failures.
+
+## Recovery
+
+See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.

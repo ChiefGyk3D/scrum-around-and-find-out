@@ -45,6 +45,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Key approval](key-approval.md): approval for gated model tiers.
 - [Key approval rollout](key-approval-apply.md): applying the policy.
 - [Key management](wiki-key-management.md): enrolling, revoking and recovering hardware keys.
+- [Key approval recovery](key-approval-recovery.md): lost keys and recovery.
 - [Changelog](CHANGELOG.md): changes by release.
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.

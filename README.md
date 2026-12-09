@@ -25,6 +25,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 
 | Piece | State |
 |---|---|
+| key doctor and recovery guide | Built for #942; unreleased |
 | Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #941; unreleased |
 | `safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #940; unreleased |
 | Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh` | Built, merged on `main` |
@@ -107,7 +108,7 @@ and the implementation plan is split into seven pull-request groups, listed on t
 | `profiles verify` | Resolves every evidence pointer of the agent profiles in `agents.yaml` and prints each claim beside what it cites; checks CODEOWNERS covers the files the profiles are made from. Read-only |
 | `protection --repo OWNER/NAME` | Reads the default branch's protection back with GET requests only and exits 0 only when code-owner review, the `CI green` check, an up-to-date branch, administrators, no bypass, no force push or deletion and CODEOWNERS coverage (owners GitHub accepts, `board.yaml`, CODEOWNERS itself, and every existing or future file under `.github/workflows/`) all hold. Exit 1 names each condition that does not; exit 2 when a response cannot be read. A `CI green` check not pinned to an app prints a NOTE; `--require-app-id` makes the pin a condition. See [Adoption](docs/adoption.md) |
 | `hooks` | Makes Claude Code enforce `agents.yaml`: a session probe of the local model and a guard on every Agent dispatch (an explicit model, the approval token for Opus, a named local step). `install`, `mode`, `status`, `probe`, `guard`, `key-gate-active`; the installed guard hook is the `safo-guard` entry point ([`docs/hooks.md`](docs/hooks.md)) |
-| `approve` | In key mode, a denial names a challenge ID: use `safo approve --list`, then `safo approve CHALLENGE_ID`; inspect enrolled keys with `safo approve keys list` and prepare another with `safo approve keys add` and type a reason; use `--gui` to force a signing dialog or `--no-gui` to require terminal signing prompts; token mode uses the existing token. See [`docs/usage.md`](docs/usage.md) |
+| `approve` | In key mode, a denial names a challenge ID: use `safo approve --list`, then `safo approve CHALLENGE_ID`; check readiness with `safo approve doctor`, inspect enrolled keys with `safo approve keys list` and prepare another with `safo approve keys add` and type a reason; use `--gui` to force a signing dialog or `--no-gui` to require terminal signing prompts; token mode uses the existing token. See [`docs/usage.md`](docs/usage.md) |
 | `gemini` | `quota`, `ask`, `keys`, and the broker entries `paid` and `paid-dryrun`: a Gemini client that cannot spend money on its own: free-tier calls for public material follow the maintainer's own rate limits from a local ledger, a 429 stops the job and never falls through to a billed call, and a billed call goes only through the broker with its own single-use approval signed by a hardware security key; `keys` lists and checks the enrolled keys. The free key is read by name from the secret store at call time. Read-only unless you ask; see [`docs/gemini.md`](docs/gemini.md) |
 | `ratebudget` | The shared GitHub API budget and who spent it, from the `ghw` ledger; the same as the `safo-ratebudget` script. See [`docs/ratebudget.md`](docs/ratebudget.md) |
 | `card` | Edits one project card with one REST PATCH from a persisted map of ids and never lists the board; the same as the `safo-card` script. See [`docs/ratebudget.md`](docs/ratebudget.md) |
@@ -271,6 +272,7 @@ replaced are gone.
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys
+- [Key approval recovery](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-recovery): recover lost keys and access
 - [Changelog](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/CHANGELOG): changes by release
 - [Shared venv](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Shared-venv): `safo-shared-venv`, one read-only, hash-locked venv per lockfile shared by every agent, with its trust boundary.
 - [Brief scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Brief-scan): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.

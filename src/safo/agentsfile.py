@@ -860,6 +860,18 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     return parse_agents(data, source, base_dir=base.parent), base_data
 
 
+def approval_method_source(path: Path, local: Path) -> Path | None:
+    """Identify the winning explicit method using the same trusted YAML reader as the merge."""
+    for candidate, is_local in ((local, True), (path, False)):
+        if not os.path.lexists(candidate):
+            continue
+        data = _read_yaml(candidate, trusted=True, local=is_local)
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks, dict) and "approval_method" in hooks:
+            return candidate
+    return None
+
+
 def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False) -> Any:
     try:
         from safo.guardlog import bounded_read
