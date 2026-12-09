@@ -124,11 +124,10 @@ Failures use these fixed messages and refuse approval:
 ## Step 3: Optional root-owned policy
 
 The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script backs up an existing policy, writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not verify the status or automatically restore the policy on failure.
+Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script requires an existing nonempty signer roster, backs up an existing policy (overwriting the named backup), writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not create the policy directory. It does not verify the status or automatically restore the policy on failure.
 
 ```sh
 sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
-sudo mkdir -p /etc/safo
 sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
 {"version":1,"method_floor":"key","gated_models":["opus"]}
 EOF

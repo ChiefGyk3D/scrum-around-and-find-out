@@ -183,3 +183,9 @@ def test_guided_setup_commands_and_explanations() -> None:
         for command, explanation in SETUP_TERMINAL_GUIDE:
             assert command in section
             assert explanation in section
+
+
+def test_method_edit_safety_is_documented() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/key-approval.md").read_text()
+    for phrase in ("digest immediately before replacement", "only if the live file still matches", "mode 0700"):
+        assert phrase in text
