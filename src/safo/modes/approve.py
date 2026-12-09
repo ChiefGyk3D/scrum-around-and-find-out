@@ -1591,10 +1591,34 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             ctx.say("key policy floor is already set; no change")
             return 0
         before = hashlib.sha256(target.read_bytes()).hexdigest() if floor == "key" else None
-        if not args.print_script:
-            ctx.say("not implemented in this slice")
-            return 2
-        ctx.out.write(_floor_script(target, before, models))
+        content = _floor_script(target, before, models)
+        if args.print_script:
+            ctx.out.write(content)
+            return 0
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        try:
+            terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+        except (AttributeError, OSError, ValueError):
+            terminal = False
+        if ctx.dry_run or not terminal:
+            raise ConfigError("policy changes require terminal input and output")
+        ctx.say(f"Create key policy floor in {target}")
+        ctx.out.write(content)
+        ctx.out.flush()
+        ctx.say("Type yes to apply:")
+        ctx.out.flush()
+        if stream.readline().rstrip("\n") != "yes":
+            raise ConfigError("policy change declined")
+        _sudo_preflight(ctx, args)
+        try:
+            result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607
+        except OSError:
+            raise ConfigError("policy change failed") from None
+        if result.returncode:
+            raise ConfigError("policy change failed")
+        if hooks.approval_policy() != ("key", models):
+            raise ConfigError("policy read-back failed")
+        ctx.say("key policy floor read-back verified")
         return 0
     if args.challenge == "setup":
         if (

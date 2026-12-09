@@ -124,20 +124,16 @@ Failures use these fixed messages and refuse approval:
 
 ## Step 3: Optional root-owned policy
 
-The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script requires an existing nonempty signer roster, backs up an existing policy (overwriting the named backup), writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not create the policy directory. It does not verify the status or automatically restore the policy on failure.
+The optional policy requires key approval as a floor that user configuration cannot weaken.
+Enroll and test a key first. The owner can create the floor in a terminal:
 
 ```sh
-sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
-sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
-{"version":1,"method_floor":"key","gated_models":["opus"]}
-EOF
-sudo chmod 644 /etc/safo/approval-policy.json
-sudo chown root:root /etc/safo/approval-policy.json
-sudo cat /etc/safo/approval-policy.json
+safo approve policy --floor key
 ```
 
-The version must be 1, the method floor must be `key`, and gated models must be a list of nonempty model names.
+The command displays the transaction and asks for confirmation before the sudo preflight and apply. The policy directory must already exist with root ownership and mode 755. The transaction checks that the policy is still absent, creates it atomically, verifies its contents and metadata, and removes it if its read-back fails. The command then checks the policy again using the policy reader. An existing key floor is left unchanged; an invalid policy is refused. Use `--print-script` to review the transaction without applying it.
+
+Change note (#973): the owner can apply the initial key floor from the terminal with a guarded transaction.
 
 
 ## Residual risks
