@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from safo import askpass, geminisign, hooks, keyapproval
+from safo import askpass, gemini, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -24,6 +24,7 @@ from safo.modes import LocalMode, register_local
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
+    parser.add_argument("key_command", nargs="?", choices=("list",))
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--key", default="")
     gui = parser.add_mutually_exclusive_group()
@@ -114,6 +115,27 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.challenge == "keys":
+        if args.key_command != "list" or args.list or args.key or args.gui or args.no_gui:
+            raise ConfigError("use approve keys list")
+        try:
+            roster = geminisign.load_roster(
+                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+            )
+        except (gemini.RefusedError, OSError, ValueError):
+            raise ConfigError("model key roster unavailable") from None
+        for enrolled in roster.keys:
+            comment = enrolled.comment
+            if not comment or not comment.isprintable() or "/" in comment or "\\" in comment:
+                comment = "unknown"
+            ctx.say(
+                f"{enrolled.label} {enrolled.fingerprint} "
+                f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
+            )
+        return 0
+    if args.key_command:
+        raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():
         base = str(ctx.home / ".local" / "state")

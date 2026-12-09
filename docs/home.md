@@ -85,3 +85,5 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 
 The source of these pages is the `docs/` directory of the repository. The wiki is a generated mirror: edit the
 files, not the wiki.
+
+- Model approval key listings are available with `safo approve keys list`; see [usage](usage.md).

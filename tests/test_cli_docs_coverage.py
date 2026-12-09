@@ -49,3 +49,7 @@ def test_the_check_bites() -> None:
 def test_wait_ci_is_never_called_a_subcommand() -> None:
     assert "wait-ci" not in set(load_all())
     assert "safo wait-ci" not in corpus()
+
+
+def test_model_key_list_is_documented() -> None:
+    assert "safo approve keys list" in corpus()

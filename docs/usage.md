@@ -21,9 +21,10 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 ```sh
 safo approve --list
 safo approve CHALLENGE_ID
+safo approve keys list
 ```
 
-The list shows the ID, model, digest prefix and age. The confirmation shows the excerpt and issue; compare the digest
+The pending list shows the ID, model, digest prefix and age. The read-only key list shows each label, fingerprint, revocation state and roster comment (or unknown). The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
 prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
 up to 15 minutes and permits one matching dispatch of the exact brief. Token mode uses the existing token instead.
 

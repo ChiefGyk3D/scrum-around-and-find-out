@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- List enrolled model approval keys and their revocation state without changing the roster (#941).
+
 - Document the standalone prompt helper and its current approval integration boundary.
 
 - Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
