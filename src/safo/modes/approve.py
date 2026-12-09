@@ -951,6 +951,18 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
             preserve_temp = True
             raise ConfigError("temporary file changed while editing; nothing was written")
 
+    def sync_written() -> None:
+        if dirfd is None:
+            raise ConfigError("configuration directory unavailable")
+        try:
+            _sync_method_directory(dirfd)
+        except OSError as exc:
+            shown = str(path).replace(str(Path.home()) + "/", "~/")
+            raise ConfigError(
+                f"{shown}: written, but syncing the directory failed "
+                f"({errno.errorcode.get(exc.errno or 0, str(exc.errno))}); the file is in place, check it"
+            ) from None
+
     def kept_message() -> str:
         shown = str(name)
         home = str(Path.home())
@@ -998,11 +1010,11 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                     os.unlink(Path(name).name, dir_fd=dirfd)
             except FileExistsError:
                 raise ConfigError("configuration changed while editing; nothing was written") from None
-            _sync_method_directory(dirfd)
+            sync_written()
         elif identity is None or expected is None:
             _check_method_directory(path.parent, dirfd)
             os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-            _sync_method_directory(dirfd)
+            sync_written()
         else:
             dirfd = (_METHOD_DIRFDS.get() or {})[path.parent]
             parent = os.fstat(dirfd)
@@ -1022,9 +1034,8 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                     ) from None
                 _METHOD_WARNING.get()("a concurrent edit in the last instant could be lost")
                 os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-                _sync_method_directory(dirfd)
+                sync_written()
             else:
-                _sync_method_directory(dirfd)
                 try:
                     live_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
                     with os.fdopen(live_fd, "rb") as live:
@@ -1054,6 +1065,7 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                         preserve_temp = True
                         raise ConfigError(kept_message())
                     raise ConfigError("configuration changed while editing; nothing was written")
+                sync_written()
 
     finally:
         try:
@@ -1069,7 +1081,11 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                         raise ConfigError(kept_message())
                     os.unlink(Path(name).name, dir_fd=dirfd)
                     if dirfd is not None:
-                        _sync_method_directory(dirfd)
+                        if sys.exc_info()[0] is not None:
+                            with suppress(OSError):
+                                _sync_method_directory(dirfd)
+                        else:
+                            sync_written()
         finally:
             os.close(fd)
             if own_dirfd and dirfd is not None:
@@ -1255,12 +1271,15 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
             if live_digest != written_digest:
                 raise ConfigError(f"method update failed; live file left alone; backup: {shown_backup}") from None
             if existed:
-                _atomic_method_write(target, original, mode, written_digest)
+                restore_identity = _METHOD_IDENTITY.set(_method_identity(target))
+                try:
+                    _atomic_method_write(target, original, mode, written_digest)
+                finally:
+                    _METHOD_IDENTITY.reset(restore_identity)
                 if target.read_bytes() != original:
                     raise ConfigError("method update and restoration failed") from None
             else:
-                target.unlink()
-                _sync_method_directory((_METHOD_DIRFDS.get() or {})[target.parent])
+                raise ConfigError(f"method update failed; live file left alone; backup: {shown_backup}") from None
             raise ConfigError("method update failed; original restored") from None
     except OSError:
         raise ConfigError("method update or backup failed") from None

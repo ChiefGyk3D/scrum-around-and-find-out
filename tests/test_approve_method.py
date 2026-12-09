@@ -62,6 +62,8 @@ def test_method_edits_and_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
     from safo.modes import approve
 
     monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
@@ -71,6 +73,14 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token # keep\n"
     base.write_bytes(original)
     real_write = approve._atomic_method_write
+    real_replace = os.replace
+    replacements: list[str] = []
+
+    def record_replace(src: object, dst: object, *args: object, **kwargs: object) -> None:
+        replacements.append(str(dst))
+        real_replace(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "replace", record_replace)
     calls = 0
 
     def corrupt(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
@@ -88,6 +98,7 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         err=io.StringIO(),
     )
     assert code != 0 and base.read_bytes() == original and calls == 2
+    assert base.name not in replacements and str(base) not in replacements
 
 
 def test_method_default_overlay_is_adjacent_to_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -888,3 +899,83 @@ def test_method_temp_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, r
         assert code != 0
         assert "temporary file changed while editing; nothing was written" in err.getvalue()
         assert base.read_bytes() == original and not base.is_symlink()
+
+
+@pytest.mark.parametrize("new", [False, True])
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_method_directory_sync_failure_keeps_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new: bool, concurrent: bool
+) -> None:
+    import errno
+    import os
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "base"
+    target = tmp_path / "overlay" if new else base
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n" + ("" if new else "hooks:\n  approval_method: token\n"))
+    real_sync = approve._sync_method_directory
+    real_replace, real_unlink = os.replace, os.unlink
+    swapped = False
+    touched: list[str] = []
+    real_exchange, real_noreplace = approve._method_exchange, approve._method_noreplace
+
+    def exchange(fd: int, source: str, dest: str) -> None:
+        nonlocal swapped
+        real_exchange(fd, source, dest)
+        swapped = True
+
+    def noreplace(fd: int, source: str, dest: str) -> None:
+        nonlocal swapped
+        real_noreplace(fd, source, dest)
+        swapped = True
+
+    def sync(fd: int) -> None:
+        nonlocal swapped
+        if swapped:
+            swapped = False
+            if concurrent:
+                other = tmp_path / "other"
+                other.write_text("third writer\n")
+                real_replace(other, target)
+            raise OSError(errno.EIO, "failure")
+        real_sync(fd)
+
+    def replace(src: object, dst: object, *args: object, **kwargs: object) -> None:
+        if str(dst) == target.name or str(dst) == str(target):
+            touched.append("replace")
+        real_replace(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+
+    def unlink(path: object, *args: object, **kwargs: object) -> None:
+        if str(path) == target.name or str(path) == str(target):
+            touched.append("unlink")
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(approve, "_method_exchange", exchange)
+    monkeypatch.setattr(approve, "_method_noreplace", noreplace)
+    monkeypatch.setattr(approve, "_sync_method_directory", sync)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "unlink", unlink)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--agents", str(base), "--agents-local", str(tmp_path / "overlay")],
+        env={"HOME": str(tmp_path)},
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code != 0
+    assert "written, but syncing the directory failed (EIO); the file is in place, check it" in err.getvalue()
+    assert target.read_text() == (
+        "third writer\n"
+        if concurrent
+        else (
+            "hooks:\n  approval_method: key\n"
+            if new
+            else "version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: key\n"
+        )
+    )
+    assert not touched
+    assert list((tmp_path / "safo-config-backup").iterdir())

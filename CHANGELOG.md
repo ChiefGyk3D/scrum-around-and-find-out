@@ -1,4 +1,5 @@
 # Changelog
+- Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).
 
 - Bind method edits to the open temporary file and verify its identity after exchange (#943).
 - Preserve other writers’ changes during bounded method edit reconciliation (#943).
