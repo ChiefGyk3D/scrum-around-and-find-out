@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Revocation scripts are reviewed and restore failed writes."""
 
+import argparse
 import io
 import os
 import stat
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from safo import cli, geminisign, hooks
+from safo.context import LocalContext
 from safo.modes import approve
 
 
@@ -32,7 +34,20 @@ def test_revoke_script_and_rollback(
         geminisign,
         "load_roster",
         lambda *a, **kw: geminisign.Roster(
-            (key, geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")), frozenset(), True
+            (
+                key,
+                geminisign.Enrolled(
+                    "two",
+                    key.key_type,
+                    b"other",
+                    "b3RoZXI=",
+                    "SHA256:other",
+                    require_pin=True,
+                    options='namespaces="safo-model-approval-v1"',
+                ),
+            ),
+            frozenset(),
+            True,
         ),
     )
     out, err = io.StringIO(), io.StringIO()
@@ -152,7 +167,15 @@ def test_lockout_policy(
     from types import SimpleNamespace
 
     key, _ = setup_keys
-    second = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    second = geminisign.Enrolled(
+        "two",
+        key.key_type,
+        b"other",
+        "b3RoZXI=",
+        "SHA256:other",
+        require_pin=True,
+        options='namespaces="safo-model-approval-v1"',
+    )
     roster = geminisign.Roster(
         (key, second) if other else (key,), frozenset({key.fingerprint}) if revoked else frozenset(), True
     )
@@ -179,7 +202,15 @@ def test_print_script_never_creates_a_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path]
 ) -> None:
     key, _ = setup_keys
-    other = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    other = geminisign.Enrolled(
+        "two",
+        key.key_type,
+        b"other",
+        "b3RoZXI=",
+        "SHA256:other",
+        require_pin=True,
+        options='namespaces="safo-model-approval-v1"',
+    )
     monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key, other), frozenset(), True))
     before = set(tmp_path.rglob("*"))
     out = io.StringIO()
@@ -209,7 +240,15 @@ def test_revoke_pipe_confirmation_and_readback(
     success: bool,
 ) -> None:
     key, revoked = setup_keys
-    other = geminisign.Enrolled("two", key.key_type, b"other", "b3RoZXI=", "SHA256:other")
+    other = geminisign.Enrolled(
+        "two",
+        key.key_type,
+        b"other",
+        "b3RoZXI=",
+        "SHA256:other",
+        require_pin=True,
+        options='namespaces="safo-model-approval-v1"',
+    )
     monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key, other), frozenset(), True))
     monkeypatch.setattr(approve, "_terminal_available", lambda: terminal)
     calls: list[str] = []
@@ -240,3 +279,64 @@ def test_revoke_pipe_confirmation_and_readback(
     if calls:
         assert calls[0] in out.getvalue()
     assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("case", ["expired", "future", "software", "pin", "namespace", "valid"])
+def test_lockout_counts_only_current_approval_keys(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    from dataclasses import replace
+
+    now = dt.datetime(2026, 12, 8, tzinfo=dt.UTC)
+    monkeypatch.setattr(approve, "_clock", lambda: now)
+    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"one", "", "one")
+    second = geminisign.Enrolled(
+        "two",
+        key.key_type,
+        b"two",
+        "",
+        "two",
+        require_pin=True,
+        options='namespaces="safo-model-approval-v1"',
+    )
+    changes: dict[str, dict[str, object]] = {
+        "expired": {"valid_before": now - dt.timedelta(seconds=1)},
+        "future": {"valid_after": now + dt.timedelta(seconds=1)},
+        "software": {"key_type": "ssh-ed25519"},
+        "pin": {"require_pin": False},
+        "namespace": {"options": 'namespaces="git"'},
+        "valid": {},
+    }
+    from typing import Any
+
+    updates: dict[str, Any] = changes[case]
+    second = replace(second, **updates)
+    assert approve.lockout_blocks(geminisign.Roster((key, second), frozenset(), True), key) == (case != "valid")
+
+
+@pytest.mark.parametrize("override", ["env", "cli", "unreadable", "policy"])
+def test_lockout_token_requires_authoritative_config_and_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path], override: str
+) -> None:
+    from types import SimpleNamespace
+
+    key, _ = setup_keys
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key" if override == "policy" else "none", frozenset()))
+    monkeypatch.setattr(approve, "_revoke_key", lambda *a: 0)
+    config = tmp_path / "token"
+    config.write_text("hooks:\n  approval_method: token\n")
+
+    def load(ctx: LocalContext, args: argparse.Namespace) -> object:
+        if override == "unreadable":
+            raise OSError("unreadable")
+        method = "token" if override == "policy" or args.agents or ctx.env.get("SAFO_AGENTS") else "key"
+        return SimpleNamespace(hooks=SimpleNamespace(approval_method=method))
+
+    monkeypatch.setattr(approve, "load_agents_for", load)
+    env = {"HOME": str(tmp_path)}
+    args = ["approve", "keys", "revoke", "one"]
+    if override == "env":
+        env["SAFO_AGENTS"] = str(config)
+    if override == "cli":
+        args += ["--agents", str(config)]
+    assert cli.main(args, env=env, out=io.StringIO(), err=io.StringIO()) != 0

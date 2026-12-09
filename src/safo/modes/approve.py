@@ -16,13 +16,14 @@ import stat
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from safo import askpass, gemini, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
-from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, local_path
+from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
 from safo.modes import LocalMode, register_local
 
 
@@ -252,8 +253,23 @@ echo 'roster read-back verified'
 
 
 def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
-    """Whether removing or revoking this key leaves no active key."""
-    return not any(k != key and not roster.is_revoked(k) for k in roster.keys)
+    """Whether removing or revoking this key leaves no usable approval key."""
+    now = _clock()
+    for candidate in roster.keys:
+        if (
+            candidate == key
+            or roster.is_revoked(candidate)
+            or candidate.key_type != "sk-ssh-ed25519@openssh.com"
+            or not candidate.require_pin
+            or geminisign._window_problem(candidate, now) is not None
+        ):
+            continue
+        try:
+            geminisign._check_options(candidate.options, 0, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        except gemini.RefusedError:
+            continue
+        return False
+    return True
 
 
 def _guard_lockout(
@@ -261,19 +277,16 @@ def _guard_lockout(
 ) -> None:
     if not lockout_blocks(roster, key):
         return
-    method = None
-    if (
-        os.path.lexists(agents_path(ctx, args))
-        or os.path.lexists(local_path(ctx, args))
-        or args.agents
-        or args.agents_local
-        or ctx.env.get("SAFO_AGENTS")
-        or ctx.env.get("SAFO_AGENTS_LOCAL")
-    ):
-        method = load_agents_for(ctx, args).hooks.approval_method
-    active_hardware = sum(k.hardware and not roster.is_revoked(k) for k in roster.keys)
-    if method == "token" or (method is None and not active_hardware):
-        return
+    try:
+        env = {k: v for k, v in ctx.env.items() if k not in ("SAFO_AGENTS", "SAFO_AGENTS_LOCAL")}
+        authoritative = replace(ctx, env=env)
+        defaults = argparse.Namespace(agents="", agents_local="")
+        method = load_agents_for(authoritative, defaults).hooks.approval_method
+        floor, _ = hooks.approval_policy()
+        if method == "token" and floor == "none":
+            return
+    except (OSError, ValueError, ConfigError):
+        pass
     if args.i_understand_lockout:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
         try:
