@@ -874,6 +874,9 @@ def _method_identity(path: Path) -> tuple[tuple[int, int], tuple[int, int] | Non
         raise ConfigError("configuration path changed while editing; nothing was written") from None
 
 
+_METHOD_DIRFDS: ContextVar[dict[Path, int] | None] = ContextVar("method_dirfds", default=None)
+
+
 _METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=print)
 
 
@@ -923,44 +926,59 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         if identity is not None and _method_identity(path) != identity:
             raise ConfigError("configuration path changed while editing; nothing was written")
         if identity is None or identity[1] is None or expected is None:
-            os.replace(name, path)
+            dirfd = (_METHOD_DIRFDS.get() or {}).get(path.parent)
+            if dirfd is None:
+                os.replace(name, path)
+            else:
+                _check_method_directory(path.parent, dirfd)
+                os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                os.fsync(dirfd)
         else:
-            dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            dirfd = (_METHOD_DIRFDS.get() or {})[path.parent]
+            parent = os.fstat(dirfd)
+            if (parent.st_dev, parent.st_ino) != identity[0]:
+                raise ConfigError("configuration path changed while editing; nothing was written")
+            _before_method_exchange()
+            _check_method_directory(path.parent, dirfd)
             try:
-                parent = os.fstat(dirfd)
-                if (parent.st_dev, parent.st_ino) != identity[0]:
-                    raise ConfigError("configuration path changed while editing; nothing was written")
-                _before_method_exchange()
+                _method_exchange(dirfd, Path(name).name, path.name)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL):
+                    raise
+                _METHOD_WARNING.get()(
+                    "atomic exchange unavailable; a concurrent edit in the last instant could be lost"
+                )
+                os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+            else:
                 try:
-                    _method_exchange(dirfd, Path(name).name, path.name)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOSYS, errno.EINVAL):
-                        raise
-                    _METHOD_WARNING.get()(
-                        "atomic exchange unavailable; a concurrent edit in the last instant could be lost"
-                    )
-                    os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-                else:
+                    old_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+                    with os.fdopen(old_fd, "rb") as old:
+                        matches = hashlib.sha256(old.read()).digest() == expected
+                except OSError:
+                    matches = False
+                if not matches:
                     try:
-                        old_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
-                        with os.fdopen(old_fd, "rb") as old:
-                            matches = hashlib.sha256(old.read()).digest() == expected
+                        _method_exchange(dirfd, Path(name).name, path.name)
                     except OSError:
-                        matches = False
-                    if not matches:
-                        try:
-                            _method_exchange(dirfd, Path(name).name, path.name)
-                        except OSError:
-                            preserve_temp = True
-                            raise ConfigError(
-                                "configuration rollback failed; concurrent content retained in temporary file"
-                            ) from None
-                        raise ConfigError("configuration changed while editing; nothing was written")
-            finally:
-                os.close(dirfd)
+                        preserve_temp = True
+                        raise ConfigError(
+                            "configuration rollback failed; concurrent content retained in temporary file"
+                        ) from None
+                    raise ConfigError("configuration changed while editing; nothing was written")
+            os.fsync(dirfd)
     finally:
         if not preserve_temp and os.path.exists(name):
             os.unlink(name)
+
+
+def _check_method_directory(directory: Path, fd: int) -> None:
+    try:
+        opened = os.fstat(fd)
+        current = directory.lstat()
+        if not stat.S_ISDIR(current.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            raise OSError
+    except OSError:
+        raise ConfigError("configuration path changed while editing; nothing was written") from None
 
 
 METHOD_LOCK_TIMEOUT = 10.0
@@ -982,9 +1000,9 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
     try:
         with ExitStack() as stack:
             deadline = time.monotonic() + METHOD_LOCK_TIMEOUT
+            dirfds = {}
             for directory in sorted(directories):
-                # The lock file stays in place: a stale file does not hold a flock.
-                fd = os.open(directory / ".method.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 stack.callback(os.close, fd)
                 while True:
                     try:
@@ -994,7 +1012,13 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
                         if time.monotonic() >= deadline:
                             raise ConfigError("another edit is in progress") from None
                         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            return _method_locked(ctx, args)
+                _check_method_directory(directory, fd)
+                dirfds[directory] = fd
+            token = _METHOD_DIRFDS.set(dirfds)
+            try:
+                return _method_locked(ctx, args)
+            finally:
+                _METHOD_DIRFDS.reset(token)
     except OSError:
         raise ConfigError("cannot lock method configuration") from None
 

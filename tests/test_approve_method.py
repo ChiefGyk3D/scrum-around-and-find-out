@@ -337,9 +337,7 @@ def test_method_lock_timeout_and_stale_file(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(approve, "METHOD_LOCK_TIMEOUT", 0.05, raising=False)
     base = tmp_path / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
-    lock = tmp_path / ".method.lock"
-    lock.touch()
-    fd = os.open(lock, os.O_WRONLY)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     fcntl.flock(fd, fcntl.LOCK_EX)
     err = io.StringIO()
     argv = ["approve", "method", "key", "--file", str(base)]
@@ -349,6 +347,7 @@ def test_method_lock_timeout_and_stale_file(tmp_path: Path, monkeypatch: pytest.
     finally:
         os.close(fd)
     assert cli.main(argv, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=io.StringIO()) == 0
+    assert ".method.lock" not in {item.name for item in tmp_path.iterdir()}
 
 
 def test_method_restore_preserves_concurrent_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -381,7 +380,7 @@ def test_method_restore_preserves_concurrent_change(tmp_path: Path, monkeypatch:
 
 
 def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import threading
+    import multiprocessing
     import time
 
     from safo.modes import approve
@@ -391,23 +390,22 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     base = tmp_path / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
-    entered, release = threading.Event(), threading.Event()
+    mp = multiprocessing.get_context("fork")
+    barrier = mp.Barrier(2)
+    release = mp.Event()
+    results = mp.Queue()
     real_write = approve._atomic_method_write
-    calls = 0
 
     def slow(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            entered.set()
-            assert release.wait(2)
+        if content.endswith(b"approval_method: key\n"):
+            barrier.wait(timeout=3)
+            assert release.wait(3)
         real_write(path, content, mode, expected)
 
     monkeypatch.setattr(approve, "_atomic_method_write", slow)
-    results: list[int] = []
 
     def run(value: str) -> None:
-        results.append(
+        results.put(
             cli.main(
                 ["approve", "method", value, "--file", str(base)],
                 env={"HOME": str(tmp_path)},
@@ -416,19 +414,20 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             )
         )
 
-    first = threading.Thread(target=run, args=("key",))
-    second = threading.Thread(target=run, args=("token",))
+    first = mp.Process(target=run, args=("key",))
+    second = mp.Process(target=run, args=("token",))
     first.start()
-    assert entered.wait(2)
+    barrier.wait(timeout=3)
     second.start()
-    time.sleep(0.1)
-    assert calls == 1
+    time.sleep(0.15)
+    assert second.is_alive()
     release.set()
-    first.join(2)
-    second.join(2)
-    assert not first.is_alive() and not second.is_alive()
-    assert results == [0, 0]
+    first.join(4)
+    second.join(4)
+    assert first.exitcode == second.exitcode == 0
+    assert sorted([results.get(timeout=1), results.get(timeout=1)]) == [0, 0]
     assert base.read_text().count("approval_method: token") == 1
+    assert ".method.lock" not in {item.name for item in tmp_path.iterdir()}
 
 
 def test_method_refuses_swapped_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,6 +459,50 @@ def test_method_refuses_swapped_parent(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert "configuration path changed while editing; nothing was written" in err.getvalue()
     assert base.read_bytes() == original
+
+
+def test_method_process_swaps_locked_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import multiprocessing
+
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    directory = tmp_path / "config"
+    directory.mkdir()
+    base = directory / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    mp = multiprocessing.get_context("fork")
+    barrier = mp.Barrier(2)
+    swapped = mp.Event()
+
+    def swap() -> None:
+        barrier.wait(timeout=3)
+        directory.rename(tmp_path / "old-config")
+        directory.mkdir()
+        base.write_bytes(original)
+        swapped.set()
+
+    def before_exchange() -> None:
+        barrier.wait(timeout=3)
+        assert swapped.wait(3)
+
+    monkeypatch.setattr(approve, "_before_method_exchange", before_exchange)
+    process = mp.Process(target=swap)
+    process.start()
+    err = io.StringIO()
+    result = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    process.join(4)
+    assert process.exitcode == 0
+    assert result != 0
+    assert "configuration path changed while editing; nothing was written" in err.getvalue()
+    assert base.read_bytes() == original
+    assert ".method.lock" not in {item.name for item in directory.iterdir()}
+    assert ".method.lock" not in {item.name for item in (tmp_path / "old-config").iterdir()}
 
 
 @pytest.mark.parametrize("defect", ["mode", "owner", "link"])
