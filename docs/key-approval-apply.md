@@ -76,9 +76,9 @@ These are owner-operated steps. They modify the trust files and the guard config
 
 ## Graphical prompts
 
-The approval command uses terminal signing prompts when a controlling terminal is available. Use `--gui` to force the dialog, or `--no-gui` to require terminal prompts. Without a controlling terminal, the default uses the dialog if available. Confirmation and the reason stay in the terminal. Read the dialog prompt and context before entering a PIN or passphrase.
+The approval command uses terminal signing prompts when a controlling terminal is available. Use `--gui` to force the dialog, or `--no-gui` to require terminal prompts. When input and output are terminals but there is no controlling terminal, the default uses the dialog if available. Confirmation and the reason stay in the terminal. Read the dialog prompt and context before entering a PIN or passphrase.
 
-With neither flag, a controlling terminal selects terminal prompts; without one, a usable dialog is required. `--gui` requires a usable dialog even with a terminal. `--no-gui` requires a controlling terminal. The flags cannot be combined; a missing required path fails closed.
+With neither flag, a controlling terminal selects terminal prompts; without one, a usable dialog is required, provided input and output are terminals. `--gui` requires a usable dialog even with a terminal. `--no-gui` requires a controlling terminal. The flags cannot be combined; a missing required path fails closed.
 
 On Linux, install the `zenity` or `kdialog` package using your distribution package manager and start a graphical session; SAFO checks for zenity first. macOS uses its native dialog without an extra package. Windows support is second class and best effort: make PowerShell available, start an interactive session, and test the helper; it may be unavailable.
 

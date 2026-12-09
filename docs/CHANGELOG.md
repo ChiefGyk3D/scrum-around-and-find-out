@@ -1,3 +1,4 @@
+- Clarify dialog selection when terminal streams have no controlling terminal.
 - Refuse empty or whitespace-only key approval dialog answers.
 - Accept private primary-group writable log directories while rejecting unsafe entries.
 - Correct CLI routing for the key gate probe.

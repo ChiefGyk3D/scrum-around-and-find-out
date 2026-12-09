@@ -3,11 +3,12 @@
 
 import datetime as dt
 import io
+import os
 from pathlib import Path
 
 import pytest
 
-from safo import cli, geminisign, keyapproval
+from safo import askpass, cli, geminisign, keyapproval
 from safo.modes import approve
 
 
@@ -131,3 +132,52 @@ def test_record_expiry_uses_shared_lifetime(tmp_path: Path, monkeypatch: pytest.
         == 0
     )
     assert json.loads(signed[0])["expires_at"] == (now + dt.timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+
+
+def test_terminal_streams_without_controlling_terminal_use_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
+    challenge = store.challenge("model-a", "brief", now)
+    key = tmp_path / "key"
+    key.touch(mode=0o600)
+    (tmp_path / "key.pub").touch()
+    environments: list[dict[str, str]] = []
+
+    def sign(key: str, payload: bytes, namespace: str, env: dict[str, str]) -> str:
+        environments.append(env)
+        return "signature"
+
+    original_open = os.open
+
+    def no_controlling_terminal(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == "/dev/tty":
+            raise OSError("no controlling terminal")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", no_controlling_terminal)
+    monkeypatch.setattr(askpass, "askpass_path", lambda: "/helper")
+    monkeypatch.setattr(askpass, "choose_backend", lambda *args: "zenity")
+    monkeypatch.setattr(approve, "_clock", lambda: now)
+    monkeypatch.setattr(geminisign, "sign", sign)
+    monkeypatch.setattr(keyapproval.Store, "put", lambda self, payload, signature: "id")
+    assert (
+        cli.main(
+            ["approve", challenge.brief_digest[:16]],
+            env={"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(key), "DISPLAY": ":0"},
+            out=Terminal(),
+            err=io.StringIO(),
+            stdin=Terminal("y\nreason\n"),
+            now=now,
+        )
+        == 0
+    )
+    assert environments[0]["SSH_ASKPASS_REQUIRE"] == "force"
+    assert environments[0]["SSH_ASKPASS"] == "/helper"

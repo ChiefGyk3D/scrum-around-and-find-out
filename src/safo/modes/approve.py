@@ -56,8 +56,9 @@ def _signing_environment(
     env: Mapping[str, str], model: str, digest: str, expiry: str, *, gui: bool, no_gui: bool, tty: bool
 ) -> dict[str, str]:
     # Truth table: both flags -> error; no-gui + tty -> terminal, otherwise error;
-    # neither + tty -> terminal; gui or neither without tty -> dialog only when
-    # helper and backend exist and Linux has a display, otherwise fixed error.
+    # neither + tty -> terminal; --gui or neither without a controlling terminal
+    # -> dialog when helper and backend exist and Linux has a display. Approval
+    # separately requires terminal input and output for confirmation and reason.
     if gui and no_gui:
         raise ConfigError(_FLAGS_ERROR)
     dialog = gui or (not no_gui and not tty)
