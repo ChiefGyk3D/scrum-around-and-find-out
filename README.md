@@ -25,7 +25,8 @@ Checked 2026-11-29 against `main` at 047cee0.
 
 | Piece | State |
 |---|---|
-| Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md) and the [recovery guide](docs/key-approval-recovery.md)) | Built for #941; unreleased |
+| key doctor and recovery guide | Built for #942; unreleased |
+| Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #941; unreleased |
 | `safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md)) | Built for #940; unreleased |
 | Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh` | Built, merged on `main` |
 | `scripts/impacted-tests.py`: which tests a set of changed files needs for a targeted run, or ALL; CI stays the judge ([`docs/impacted-tests.md`](docs/impacted-tests.md)) | Built, merged on `main` |

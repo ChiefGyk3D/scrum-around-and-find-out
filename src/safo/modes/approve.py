@@ -546,7 +546,7 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     for name, path in (("roster", hooks.MODEL_SIGNERS), ("revocation list", hooks.MODEL_REVOKED)):
         problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
         if problem:
-            report("FAIL", f"{name} trust path: {problem}")
+            report("FAIL", f"{name} trust path: {problem.replace(str(ctx.home), chr(126))}")
             safe = False
         else:
             report("OK", f"{name} trust path")
