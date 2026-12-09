@@ -152,10 +152,12 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(geminisign, "sign", sign)
     from safo.modes import approve
 
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper")
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity")
     monkeypatch.setattr(approve, "_clock", lambda: dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC))
     (tmp_path / "key").touch()
     (tmp_path / "key.pub").touch()
-    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")}
+    env = {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key"), "DISPLAY": ":0"}
     now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
     out, err = Terminal(), io.StringIO()
     store = keyapproval.Store(
@@ -264,6 +266,187 @@ def test_challenge_digest_collisions_preserved(tmp_path: Path, monkeypatch: pyte
     second = store.challenge("model-a", "c", now)
     assert len(first.id) == 16
     assert {item.brief_digest for item in store.challenges(now)} == {first.brief_digest, second.brief_digest}
+
+
+@pytest.mark.parametrize(
+    "gui,no_gui,tty,helper,backend,display", list(__import__("itertools").product((False, True), repeat=6))
+)
+def test_signing_flag_truth_table(
+    monkeypatch: pytest.MonkeyPatch, gui: bool, no_gui: bool, tty: bool, helper: bool, backend: bool, display: bool
+) -> None:
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper" if helper else None)
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity" if backend else "none")
+    env = {"HOME": "/home/test", "SECRET": "private", "SSH_ASKPASS": "/evil", "DISPLAY": ":1" if display else ""}
+    # Both flags fail; no-gui needs tty; default uses tty first; dialog needs helper, backend and display.
+    dialog = gui or (not no_gui and not tty)
+    fails = (gui and no_gui) or (no_gui and not tty) or (dialog and not (helper and backend and display))
+    if fails:
+        with pytest.raises(ConfigError) as error:
+            approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
+        assert str(error.value) == (
+            approve._FLAGS_ERROR
+            if gui and no_gui
+            else approve._TERMINAL_ERROR
+            if no_gui and not tty
+            else approve._HELPER_ERROR
+            if not helper
+            else approve._BACKEND_ERROR
+            if not backend
+            else approve._DISPLAY_ERROR
+        )
+        return
+    result = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
+    expected = {"HOME": "/home/test"}
+    if dialog:
+        expected.update(
+            {
+                "SSH_ASKPASS": "/trusted/helper",
+                "SSH_ASKPASS_REQUIRE": "force",
+                "SAFO_ASKPASS_CONTEXT": "model | aaaaaaaaaaaa expiry",
+                "DISPLAY": ":1",
+            }
+        )
+    else:
+        expected["SSH_ASKPASS_REQUIRE"] = "never"
+    assert result == expected
+    import subprocess
+
+    def strict_sign(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert args == ["/fake/ssh-keygen", "-Y", "sign", "-f", "/key", "-n", geminisign.MODEL_APPROVAL_NAMESPACE]
+        assert kwargs["env"] == {**expected, "PATH": "/usr/bin:/bin"}
+        return subprocess.CompletedProcess(args, 0, b"-----BEGIN SSH SIGNATURE-----\n")
+
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: "/fake/ssh-keygen")
+    monkeypatch.setattr(subprocess, "run", strict_sign)
+    assert geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, result).startswith("-----BEGIN")
+
+
+@pytest.mark.parametrize(
+    "gui,no_gui,tty,helper,backend,display,message",
+    [
+        (True, False, False, False, True, True, "Dialog helper unavailable; run in a terminal with --no-gui."),
+        (
+            True,
+            False,
+            False,
+            True,
+            False,
+            True,
+            "Dialog backend unavailable; install zenity or kdialog, or run in a terminal with --no-gui.",
+        ),
+        (True, False, False, True, True, False, "Graphical display unavailable; run in a terminal with --no-gui."),
+        (False, True, False, True, True, True, "Terminal unavailable; run in a terminal with --no-gui."),
+        (True, True, True, True, True, True, "Choose --gui or --no-gui; run in a terminal with --no-gui."),
+    ],
+)
+def test_signing_failure_messages_do_not_start_child(
+    monkeypatch: pytest.MonkeyPatch,
+    gui: bool,
+    no_gui: bool,
+    tty: bool,
+    helper: bool,
+    backend: bool,
+    display: bool,
+    message: str,
+) -> None:
+    import subprocess
+
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("safo.askpass.askpass_path", lambda: "/trusted/helper" if helper else None)
+    monkeypatch.setattr("safo.askpass.choose_backend", lambda *args: "zenity" if backend else "none")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("child started"))
+    with pytest.raises(ConfigError, match="^" + __import__("re").escape(message) + "$"):
+        env = {"DISPLAY": ":1"} if display else {}
+        sign_env = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=gui, no_gui=no_gui, tty=tty)
+        geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+
+
+def test_approve_real_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from safo import cli
+
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text("#!/bin/sh\nexit 99\n")
+    fake.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(SystemExit) as conflict:
+        cli.main(["approve", "--gui", "--no-gui"])
+    assert conflict.value.code != 0
+    assert "Choose --gui or --no-gui; run in a terminal with --no-gui." in capsys.readouterr().err
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(["approve", "--help"])
+    assert help_exit.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--gui" in help_text and "force the dialog" in help_text
+    assert "--no-gui" in help_text and "require terminal prompts" in help_text
+
+
+@pytest.mark.parametrize("dialog", [False, True])
+def test_real_signing_prompt_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dialog: bool) -> None:
+    import os
+    import select
+    import subprocess
+    import time
+
+    pty = pytest.importorskip("pty")
+    if not Path("/usr/bin/ssh-keygen").is_file():
+        pytest.skip("system signing tool unavailable")
+    from safo import askpass
+    from safo.modes import approve
+
+    key = tmp_path / "key"
+    subprocess.run(  # noqa: S603 - fixed system tool and temporary key
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "test-passphrase", "-f", str(key)], check=True
+    )
+    called = tmp_path / "called"
+    helper = tmp_path / "helper"
+    helper.write_text(f"#!/bin/sh\nprintf called > '{called}'\nprintf 'test-passphrase\\n'\n")
+    helper.chmod(0o700)
+    monkeypatch.setattr(askpass, "askpass_path", lambda: str(helper))
+    monkeypatch.setattr(askpass, "choose_backend", lambda *args: "zenity")
+    env = {"HOME": str(tmp_path), "DISPLAY": ":1", "SSH_ASKPASS": str(helper), "TERM": "xterm"}
+    sign_env = approve._signing_environment(env, "model", "a" * 64, "expiry", gui=dialog, no_gui=False, tty=True)
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            geminisign.sign(str(key), b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except Exception:
+            os._exit(1)
+        os._exit(0)
+    output = b""
+    deadline = time.monotonic() + 10
+    status = None
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    data = b""
+                output += data
+                if b"Enter passphrase" in data:
+                    os.write(master, b"test-passphrase\n")
+            done, value = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = value
+                break
+        if status is None:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+    finally:
+        os.close(master)
+    assert status == 0, output
+    assert called.exists() is dialog
+    assert (b"Enter passphrase" in output) is not dialog
 
 
 def test_approve_missing_key_before_prompt(tmp_path: Path) -> None:

@@ -23,6 +23,10 @@ When the agents configuration is loaded, its approval settings decide which know
 
 - Narrowed unavailable-approval denials to potentially gated models; clearly ungated models keep the degraded allow.
 
+## Prompt helper
+
+The `safo-askpass` helper supplies hidden PIN and passphrase prompts during key approval. Its dialog shows the prompt, model, brief digest prefix and expiry. It displays the prompt and supplied context in bounded text; the owner must read both before entering a secret because a same-user process can request a prompt. The helper should run only from the owner's own command. On Linux it selects zenity then kdialog, falling back to a terminal when available. macOS uses its native dialog, then a terminal. Windows support is second class and best effort through PowerShell; it may be unavailable.
+
 ## Signed record and verifier
 
 Use the existing canonical JSON function: sorted keys, no whitespace and ASCII
@@ -152,6 +156,8 @@ With a valid or absent policy, token mode preserves the original dispatch rules 
 For potentially gated dispatches, signature verification shares a deadline within the guard budget. The verifier timeout is capped by the remaining budget; a timeout denies the dispatch.
 
 A whole-run watchdog fires only when no decision is reached by its deadline. A stalled filesystem or policy read denies all Agent and Task dispatches until it clears, including in token mode; the watchdog flushes the denial and exits with status 0 after delivery. If another thread already claimed the decision, the watchdog leaves delivery and exit to that thread. Other tools receive nothing from the watchdog. Per-call time bounds remain in place.
+
+When the dialog is selected for signing SAFO sets `SSH_ASKPASS` to the checked helper, `SSH_ASKPASS_REQUIRE` to `force`, and `SAFO_ASKPASS_CONTEXT` to the model, digest prefix and expiry. Confirmation and the reason remain in the terminal. With a controlling terminal, SAFO sets `SSH_ASKPASS_REQUIRE=never` and removes `SSH_ASKPASS`, keeping the prompt on the terminal. Previously, piped signing input could trigger a Qt error followed by `incorrect passphrase supplied`: OpenSSH selected askpass even with a controlling terminal. With terminal input and output, the default uses a controlling terminal when available and otherwise selects the dialog; `--gui` forces the dialog and `--no-gui` requires a controlling terminal. If the required prompt path is unavailable, approval gives a fixed message identifying the cause and how to proceed in a terminal or install a dialog backend. Cancellation, an empty or whitespace-only answer, or helper failure reports “SAFO askpass failed.” Signing and verification failures refuse gated approval; ungated work remains available.
 
 The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.approval_key_file`. Supply an absolute private key path with its adjacent public key, or an absolute public key path when the private key is available through the agent. The selected file must be a readable regular file owned by the current user. Listing and resolving challenge prefixes need no key; a unique challenge requires a valid key before the confirmation prompt.
 

@@ -77,6 +77,11 @@ class HookSafeParser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
         if HookSafeParser.idle_errors:
             raise SystemExit(0)
+        if message in (
+            "argument --no-gui: not allowed with argument --gui",
+            "argument --gui: not allowed with argument --no-gui",
+        ):
+            message = "Choose --gui or --no-gui; run in a terminal with --no-gui."
         super().error(message)
 
     def _print_message(self, message: str, file: Any = None) -> None:

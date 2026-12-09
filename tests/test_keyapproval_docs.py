@@ -26,3 +26,48 @@ def test_key_approval_guidance_and_residual_risks() -> None:
     assert "token pass is the weaker method" in guide
     assert "enrolled and tested" in guide
     assert "forged token" in design
+
+
+def test_askpass_documentation_states_current_boundary() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/key-approval.md").read_text()
+    guide = (root / "docs/key-approval-apply.md").read_text()
+    assert "default uses a controlling terminal" in design
+    assert "zenity then kdialog" in design
+    assert "owner's own command" in design
+    assert "`--no-gui` to require terminal prompts" in guide
+
+
+def test_graphical_flags_and_failures_match_implementation() -> None:
+    from safo.modes import approve
+
+    root = Path(__file__).resolve().parents[1]
+    guide = (root / "docs/key-approval-apply.md").read_text()
+    source = (root / "src/safo/modes/approve.py").read_text()
+    for flag in ("--gui", "--no-gui"):
+        assert f'"{flag}"' in source
+        assert f"`{flag}`" in guide
+    for message in (
+        approve._HELPER_ERROR,
+        approve._BACKEND_ERROR,
+        approve._DISPLAY_ERROR,
+        approve._TERMINAL_ERROR,
+        approve._FLAGS_ERROR,
+        "SAFO askpass failed.",
+    ):
+        assert message in guide
+    assert '"SAFO askpass failed.\\n"' in (root / "src/safo/askpass.py").read_text()
+
+
+def test_askpass_changelog_entries_are_unreleased() -> None:
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "CHANGELOG.md").read_text()
+    unreleased = text.split("## Unreleased\n", 1)[1].split("\n## ", 1)[0]
+    for entry in (
+        "Document the standalone prompt helper and its current approval integration boundary.",
+        "Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.",
+        "Key approval selects terminal or dialog signing prompts according to the GUI flags.",
+        "Add a standalone hidden-input askpass dialog helper for future key approval integration.",
+    ):
+        assert text.count(entry) == 1
+        assert entry in unreleased

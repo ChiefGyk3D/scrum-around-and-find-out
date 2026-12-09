@@ -8,11 +8,13 @@ import datetime as dt
 import hashlib
 import os
 import secrets
+import shutil
 import stat
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
-from safo import geminisign, hooks, keyapproval
+from safo import askpass, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -24,7 +26,65 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--key", default="")
+    gui = parser.add_mutually_exclusive_group()
+    gui.add_argument("--gui", action="store_true", help="force the dialog")
+    gui.add_argument("--no-gui", action="store_true", help="require terminal prompts")
     add_agents_arguments(parser)
+
+
+_HELPER_ERROR = "Dialog helper unavailable; run in a terminal with --no-gui."
+_BACKEND_ERROR = "Dialog backend unavailable; install zenity or kdialog, or run in a terminal with --no-gui."
+_DISPLAY_ERROR = "Graphical display unavailable; run in a terminal with --no-gui."
+_TERMINAL_ERROR = "Terminal unavailable; run in a terminal with --no-gui."
+_FLAGS_ERROR = "Choose --gui or --no-gui; run in a terminal with --no-gui."
+_DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+
+
+def _terminal_available() -> bool:
+    """Check the controlling terminal used by OpenSSH despite piped standard streams."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        try:
+            return os.isatty(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _signing_environment(
+    env: Mapping[str, str], model: str, digest: str, expiry: str, *, gui: bool, no_gui: bool, tty: bool
+) -> dict[str, str]:
+    # Truth table: both flags -> error; no-gui + tty -> terminal, otherwise error;
+    # neither + tty -> terminal; --gui or neither without a controlling terminal
+    # -> dialog when helper and backend exist and Linux has a display. Approval
+    # separately requires terminal input and output for confirmation and reason.
+    if gui and no_gui:
+        raise ConfigError(_FLAGS_ERROR)
+    dialog = gui or (not no_gui and not tty)
+    if no_gui and not tty:
+        raise ConfigError(_TERMINAL_ERROR)
+    result = {name: env[name] for name in ("HOME", "SSH_AUTH_SOCK", "SSH_SK_PROVIDER", "TERM") if name in env}
+    if not dialog:
+        result["SSH_ASKPASS_REQUIRE"] = "never"
+        return result
+    path = askpass.askpass_path()
+    if not path or not Path(path).is_absolute():
+        raise ConfigError(_HELPER_ERROR)
+    if askpass.choose_backend(sys.platform, shutil.which, False) == "none":
+        raise ConfigError(_BACKEND_ERROR)
+    if sys.platform.startswith("linux"):
+        if not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+            raise ConfigError(_DISPLAY_ERROR)
+        result.update({name: env[name] for name in _DISPLAY_ENV if name in env})
+    result.update(
+        {
+            "SSH_ASKPASS": path,
+            "SSH_ASKPASS_REQUIRE": "force",
+            "SAFO_ASKPASS_CONTEXT": askpass.prompt_text(model, f"{digest[:12]} {expiry}"),
+        }
+    )
+    return result
 
 
 def _clock() -> dt.datetime:
@@ -125,8 +185,17 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             "nonce": secrets.token_hex(16),
         }
     )
+    sign_env = _signing_environment(
+        ctx.env,
+        challenge.model,
+        challenge.brief_digest,
+        stamp(expiry),
+        gui=args.gui,
+        no_gui=args.no_gui,
+        tty=_terminal_available(),
+    )
     try:
-        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, ctx.env)
+        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
         after = _clock()
         if not now <= after < expiry:
             raise ConfigError("challenge expired during signing")

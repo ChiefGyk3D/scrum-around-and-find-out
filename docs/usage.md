@@ -259,3 +259,12 @@ a rule. The guard is a speed bump and an audit trail, not a security boundary: w
 the token is not proof of approval (see [safo hooks](hooks.md) for the details and the known limits).
 It logs the decision, the model and the rules broken, never the brief, and a hook that hits an error of its own lets the
 dispatch through, because a broken guard that blocks work is worse than none.
+
+The `safo-askpass` helper supplies key approval signing prompts; `safo-askpass --selftest` tests its dialog without signing. Its resolver checks the executable beside the interpreter for ownership and write permissions, and never searches the caller’s path.
+On 2026-12-08 the installed ssh manual, OpenSSH_10.6p2 Debian-1~bpo13+1,
+OpenSSL 3.5.10 1 Dec 2026, documented askpass selection: never disables it,
+prefer favors it over the terminal, and force uses it for passphrases regardless
+of DISPLAY. The installed key generator manual describes passphrases; its binary
+contains PIN and passphrase prompt strings. Classification from those strings is
+inferred. Linux prefers zenity then kdialog, macOS uses osascript, and supported
+systems fall back to a terminal; Windows uses PowerShell on a best-effort basis.

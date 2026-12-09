@@ -30,7 +30,7 @@ def missing_commands(names: set[str], text: str) -> set[str]:
 
 def test_every_console_script_is_documented() -> None:
     scripts = entry_points()
-    assert {"safo", "safo-pace", "safo-wait-ci", "safo-codex-run", "safo-eval-canary"} <= scripts
+    assert {"safo-askpass", "safo", "safo-pace", "safo-wait-ci", "safo-codex-run", "safo-eval-canary"} <= scripts
     assert missing_commands(scripts, corpus()) == set()
 
 

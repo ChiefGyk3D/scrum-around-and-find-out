@@ -3,11 +3,13 @@
 
 import datetime as dt
 import io
+import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from safo import cli, geminisign, keyapproval
+from safo import askpass, cli, geminisign, keyapproval
 from safo.modes import approve
 
 
@@ -58,6 +60,7 @@ def test_expiry_during_signing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
     store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
     monkeypatch.setattr(keyapproval, "digest", lambda model, prompt: "a" * 16 + prompt * 48)
@@ -99,6 +102,7 @@ def test_prefix_resolution_and_fresh_lifetime(tmp_path: Path, monkeypatch: pytes
 
 
 def test_record_expiry_uses_shared_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     import json
 
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
@@ -129,3 +133,61 @@ def test_record_expiry_uses_shared_lifetime(tmp_path: Path, monkeypatch: pytest.
         == 0
     )
     assert json.loads(signed[0])["expires_at"] == (now + dt.timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+
+
+def test_terminal_streams_without_controlling_terminal_use_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
+    challenge = store.challenge("model-a", "brief", now)
+    key = tmp_path / "key"
+    key.touch(mode=0o600)
+    (tmp_path / "key.pub").touch()
+    environments: list[dict[str, str]] = []
+
+    def sign(key: str, payload: bytes, namespace: str, env: dict[str, str]) -> str:
+        environments.append(env)
+        return "signature"
+
+    original_open = os.open
+
+    def no_controlling_terminal(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        *args: Any,
+        **kwargs: Any,
+    ) -> int:
+        if path == "/dev/tty":
+            raise OSError("no controlling terminal")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", no_controlling_terminal)
+    monkeypatch.setattr(askpass, "askpass_path", lambda: "/helper")
+    monkeypatch.setattr(askpass, "choose_backend", lambda *args: "zenity")
+    monkeypatch.setattr(approve, "_clock", lambda: now)
+    monkeypatch.setattr(geminisign, "sign", sign)
+    monkeypatch.setattr(keyapproval.Store, "put", lambda self, payload, signature: "id")
+    assert (
+        cli.main(
+            ["approve", challenge.brief_digest[:16]],
+            env={"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(key), "DISPLAY": ":0"},
+            out=Terminal(),
+            err=io.StringIO(),
+            stdin=Terminal("y\nreason\n"),
+            now=now,
+        )
+        == 0
+    )
+    assert environments[0]["SSH_ASKPASS_REQUIRE"] == "force"
+    assert environments[0]["SSH_ASKPASS"] == "/helper"
+
+
+def test_terminal_wrapper_has_no_mode_default() -> None:
+    import ast
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    wrapper = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "no_controlling_terminal"
+    )
+    assert not wrapper.args.defaults

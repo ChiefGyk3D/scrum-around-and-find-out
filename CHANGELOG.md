@@ -16,6 +16,19 @@
 
 ## Unreleased
 
+- Document the standalone prompt helper and its current approval integration boundary.
+
+- Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
+
+- Key approval selects terminal or dialog signing prompts according to the GUI flags.
+
+- Add a standalone hidden-input askpass dialog helper for future key approval integration.
+
+- Show the signing prompt options in approval help and reject conflicting options with a fixed message.
+
+- Add graphical signing prompts for model approval, document `--gui` and `--no-gui` failures, and provide a harmless askpass self-test.
+
+- Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
 - Add a read-only key gate probe for marker compatibility with an explicit success output contract (#953).
 
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
