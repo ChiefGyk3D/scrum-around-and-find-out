@@ -104,10 +104,33 @@ def test_supported_platform_tables() -> None:
             assert len(row) == 5
             status = row[3]
             if index == 0:
-                assert status == "verified 2026-12-08, OpenSSH 10.x, hardware key, terminal prompts"
+                assert status == "verified 2026-12-08, OpenSSH_10.6p2, hardware key, terminal prompts"
             else:
                 assert status == "unverified"
             if status.startswith("verified"):
+                assert re.search(r"\bOpenSSH_\d+\.\d+p\d+\b", status)
                 date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", status)
                 assert date is not None
                 datetime.date.fromisoformat(date.group())
+
+
+def test_platform_checklist_safo_commands_parse() -> None:
+    import shlex
+
+    import pytest
+
+    from safo.cli import build_parser
+
+    text = (Path(__file__).resolve().parents[1] / "docs/key-approval.md").read_text()
+    checklist = text.split("### How to verify a platform\n", 1)[1].split("\n## ", 1)[0]
+    block = checklist.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    commands = [shlex.split(line) for line in block.splitlines() if line.startswith("safo ")]
+    assert commands
+    for command in commands:
+        parser, _ = build_parser()
+        if "--help" in command:
+            with pytest.raises(SystemExit) as exc:
+                parser.parse_args(command[1:])
+            assert exc.value.code == 0
+        else:
+            parser.parse_args(command[1:])
