@@ -1581,14 +1581,19 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "policy":
         if args.floor != "key" or args.key_command or args.key_label:
             raise ConfigError("use approve policy --floor key")
-        if not args.print_script:
-            ctx.say("not implemented in this slice")
-            return 2
+        if not args.print_script and (ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL")):
+            raise ConfigError("agents cannot apply approval policy")
         target = Path(hooks.APPROVAL_POLICY_PATH)
         floor, models = hooks.approval_policy()
         if floor == "invalid":
             raise ConfigError("invalid approval policy")
+        if floor == "key" and not args.print_script:
+            ctx.say("key policy floor is already set; no change")
+            return 0
         before = hashlib.sha256(target.read_bytes()).hexdigest() if floor == "key" else None
+        if not args.print_script:
+            ctx.say("not implemented in this slice")
+            return 2
         ctx.out.write(_floor_script(target, before, models))
         return 0
     if args.challenge == "setup":

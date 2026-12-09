@@ -36,7 +36,28 @@ def test_policy_rejects_other_floor() -> None:
     assert exc.value.code == 2
 
 
-def test_policy_without_print_is_stub() -> None:
+class Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_policy_refuses_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", str(tmp_path / "policy"))
+    err = io.StringIO()
+    result = cli.main(
+        ["approve", "policy", "--floor", "key"],
+        env={"HOME": str(tmp_path), "SAFO_AGENTS": "1"},
+        stdin=Terminal("yes\n"),
+        out=Terminal(),
+        err=err,
+    )
+    assert result != 0
+    assert "agent" in err.getvalue().lower()
+
+
+def test_policy_existing_floor_is_noop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
     out = io.StringIO()
-    assert cli.main(["approve", "policy", "--floor", "key"], out=out, err=io.StringIO()) == 2
-    assert "not implemented in this slice" in out.getvalue()
+    result = cli.main(["approve", "policy", "--floor", "key"], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO())
+    assert result == 0
+    assert "already" in out.getvalue().lower()
