@@ -5,7 +5,7 @@ The phrase `use the weaker token method` and the terminal requirement are accide
 
 ## Guided setup
 
-Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public handle before recording the key method. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public key and a usable private handle file before recording the key method; an explicitly configured public path can be used with an agent. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
 
 ```
 safo approve keys add --bootstrap
@@ -238,7 +238,7 @@ Key changes rely on the sudo password and typed confirmation; the hardware key d
 
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
 
-Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It identifies the configured method source and counts usable roster keys with local public handles; no local usable handle is a failure. It reports warnings without failing and returns nonzero for failures.
+Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It identifies the configured method source and counts usable roster keys with local private handles and matching public keys (or an explicitly configured agent-backed public path); no local usable handle is a failure. It reports warnings without failing and returns nonzero for failures.
 
 ## Recovery
 

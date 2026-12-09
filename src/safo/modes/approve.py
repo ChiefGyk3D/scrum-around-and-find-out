@@ -184,25 +184,30 @@ def _enrollment_date(comment: str) -> str:
     return "unknown"
 
 
+def _usable_signing_path(key: str) -> bool:
+    """Apply the signing path rules, including agent-backed public paths."""
+    try:
+        path = Path(key)
+        info = path.lstat()
+        return bool(
+            key
+            and path.is_absolute()
+            and stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_mode & stat.S_IRUSR
+            and (key.endswith(".pub") or Path(key + ".pub").is_file())
+        )
+    except OSError:
+        return False
+
+
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
     key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
     if not key and agents_path(ctx, args).is_file():
         key = load_agents_for(ctx, args).hooks.approval_key_file
-    try:
-        path = Path(key)
-        info = path.stat()
-        if (
-            not key
-            or not path.is_absolute()
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or not info.st_mode & stat.S_IRUSR
-            or (not key.endswith(".pub") and not Path(key + ".pub").is_file())
-        ):
-            raise ValueError
-    except (OSError, ValueError):
-        raise ConfigError(message) from None
+    if not _usable_signing_path(key):
+        raise ConfigError(message)
     return key
 
 
@@ -684,15 +689,24 @@ def usable_local_keys(
     ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
 ) -> tuple[list[geminisign.Enrolled], set[bytes]]:
     blobs = set()
-    paths = list((ctx.home / ".ssh").glob("safo-model-approval*.pub"))
+    paths = [str(path)[:-4] for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub")]
     try:
-        configured_key = ctx.env.get("SAFO_APPROVAL_KEY", "") or load_agents_for(ctx, args).hooks.approval_key_file
+        configured_key = (
+            getattr(args, "key", "")
+            or ctx.env.get("SAFO_APPROVAL_KEY", "")
+            or load_agents_for(ctx, args).hooks.approval_key_file
+        )
         if configured_key:
-            paths.append(Path(configured_key if configured_key.endswith(".pub") else configured_key + ".pub"))
+            paths.append(configured_key)
     except (OSError, ValueError, ConfigError):
         pass
-    for path in paths:
+    for key_path in paths:
+        if not _usable_signing_path(key_path):
+            continue
+        path = Path(key_path if key_path.endswith(".pub") else key_path + ".pub")
         try:
+            if not path.is_file():
+                continue
             parts = path.read_text(encoding="ascii").split()
             if len(parts) >= 2:
                 blobs.add(base64.b64decode(parts[1], validate=True))
@@ -763,7 +777,12 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
             if not roster.is_revoked(key):
                 report(
                     "OK" if key.blob in blobs else "WARN",
-                    f"local public handle {'found' if key.blob in blobs else 'missing'}: {key.label}",
+                    f"local public handle found: {key.label}"
+                    if key.blob in blobs
+                    else (
+                        "local handle missing or unusable; possible cause: public key found but "
+                        f"the private handle file is missing: {key.label}"
+                    ),
                 )
     count = None
     try:

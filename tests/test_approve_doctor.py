@@ -33,6 +33,7 @@ def test_doctor_healthy_and_missing_key(tmp_path: Path, monkeypatch: pytest.Monk
             f'# safo: key{n} require-pin\nkey{n} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
             f"sk-ssh-ed25519@openssh.com {encoded} user@host\n"
         )
+        (ssh / f"safo-model-approval-{n}").write_text("handle")
         (ssh / f"safo-model-approval-{n}.pub").write_text(f"sk-ssh-ed25519@openssh.com {encoded} user@host\n")
     signers.write_text("".join(lines))
     revoked.write_text("")
@@ -92,6 +93,7 @@ def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]
             f'# safo: key{number} require-pin\nkey{number} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
             f"sk-ssh-ed25519@openssh.com {encoded} user@host\n"
         )
+        (ssh / f"safo-model-approval-{number}").write_text("handle")
         (ssh / f"safo-model-approval-{number}.pub").write_text(f"sk-ssh-ed25519@openssh.com {encoded}\n")
     signers.write_text("".join(rows))
     revoked.write_text("")
@@ -154,7 +156,7 @@ def test_doctor_one_usable_and_missing_handle(layout: dict[str, object]) -> None
     code, output = _doctor_run(layout)
     assert code == 1
     assert "no usable key has a local handle on this machine" in output
-    assert "WARN local public handle missing: key1" in output
+    assert "WARN local handle missing or unusable" in output
 
 
 @pytest.mark.parametrize("option", ['valid-before="20000101Z"', 'valid-after="20990101Z"'])

@@ -171,7 +171,21 @@ def test_setup_enrollment_failure_preserves_config(
     assert config.read_bytes() == original
 
 
-@pytest.mark.parametrize("layout", ["missing", "mismatch", "matching", "configured"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "missing",
+        "mismatch",
+        "matching",
+        "configured",
+        "both",
+        "symlink",
+        "unreadable",
+        "owner",
+        "config_file",
+        "agent_pub",
+    ],
+)
 def test_setup_existing_roster_without_local_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
 ) -> None:
@@ -216,19 +230,40 @@ def test_setup_existing_roster_without_local_handle(
         ssh = tmp_path / ".ssh"
         ssh.mkdir(mode=0o700)
         handle = ssh / "safo-model-approval.pub"
-        if layout == "configured":
+        if layout in ("configured", "config_file", "agent_pub"):
             handle = tmp_path / "chosen.pub"
-            env["SAFO_APPROVAL_KEY"] = str(tmp_path / "chosen")
+            if layout == "config_file":
+                original = original.replace(
+                    b"  approval_method: token\n",
+                    f"  approval_method: token\n  approval_key_file: {tmp_path / 'chosen'}\n".encode(),
+                )
+                config.write_bytes(original)
+            else:
+                env["SAFO_APPROVAL_KEY"] = str(handle if layout == "agent_pub" else tmp_path / "chosen")
         handle.write_text(f"{kind} {base64.b64encode(b'wrong').decode() if layout == 'mismatch' else encoded}\n")
+        if layout in ("both", "mismatch", "symlink", "unreadable", "owner"):
+            private = handle.with_suffix("")
+            if layout == "symlink":
+                target = tmp_path / "target"
+                target.write_text("handle")
+                private.symlink_to(target)
+            else:
+                private.write_text("handle")
+            if layout == "unreadable":
+                private.chmod(0o200)
+            if layout == "owner":
+                monkeypatch.setattr(os, "getuid", lambda: os.stat(private).st_uid + 1)
     output = Terminal()
     ctx = LocalContext(output, env, dt.datetime.now(dt.UTC), stdin=Terminal("key\nno\n"))
     args = argparse.Namespace(agents=str(config), agents_local=str(tmp_path / "local"))
-    expected = int(layout in ("matching", "configured"))
+    expected = int(layout in ("both", "agent_pub"))
     assert approve._setup_state(ctx, args)[1] == expected
     doctor_output = Terminal()
     doctor_ctx = LocalContext(doctor_output, env, dt.datetime.now(dt.UTC))
     approve._doctor(doctor_ctx, args)
     assert ("only one usable key" in doctor_output.getvalue()) == bool(expected)
+    if layout == "matching":
+        assert "public key found but the private handle file is missing" in doctor_output.getvalue()
     if not expected:
         assert approve._setup(ctx, args) == 7
         assert config.read_bytes() == original
