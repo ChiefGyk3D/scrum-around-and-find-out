@@ -87,7 +87,7 @@ def test_dialog_arguments(backend: str) -> None:
         "zenity": ["zenity", "--entry", "--hide-text", "--title", title, "--text", text],
         "kdialog": ["kdialog", "--title", title, "--password", text],
         "osascript": ["osascript", "-e", askpass._APPLE, title, text],
-        "powershell": ["powershell", "-NoProfile", "-NonInteractive", "-Command", askpass._WINDOWS],
+        "powershell": ["powershell", "-NoProfile", "-Command", askpass._WINDOWS],
         "tty": [sys.executable, "-c", "import getpass; print(getpass.getpass())"],
     }
 

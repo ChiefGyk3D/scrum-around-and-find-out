@@ -79,7 +79,7 @@ def run_dialog(backend: str, title: str, text: str, runner: Runner) -> str | Non
     elif backend == "osascript":
         args = ["osascript", "-e", _APPLE, title, text]
     elif backend == "powershell":
-        args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS]
+        args = ["powershell", "-NoProfile", "-Command", _WINDOWS]
         env = dict(os.environ)
         env["SAFO_DIALOG_TEXT"] = f"{title}: {text}"
     elif backend == "tty":
