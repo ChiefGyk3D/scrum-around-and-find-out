@@ -325,4 +325,4 @@ See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
 
 Run `safo approve setup` at a terminal to choose the approval method and enroll security keys. The wizard recommends a spare on a different physical device stored apart and finishes with the readiness checks. The token method is weaker: a typed word does not identify who entered it.
 
-The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. An overlay is checked with its adjacent base; preview with `--check`.
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.

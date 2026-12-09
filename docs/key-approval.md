@@ -255,7 +255,7 @@ creates both trust files and verifies them after enrollment. Use `--label` and
 `--key` to choose a label and handle; `--print-script` requires an existing
 handle. Later enrollments use `safo approve keys add` without bootstrap.
 
-The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. An overlay is checked with its adjacent base; preview with `--check`.
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.
 
 Method edits lock the configuration directory and preserve a concurrent change if verification fails, reporting the backup location.
 

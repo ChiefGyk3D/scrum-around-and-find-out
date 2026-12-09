@@ -25,7 +25,7 @@
 
 - Add initial key enrollment with a guarded bootstrap transaction.
 - Verify bootstrap rollback and clarify recovery for an absent roster.
-- Approval method selection uses the local overlay beside the selected base configuration.
+- Approval method selection uses the local override file in the home config directory.
 
 - Add method reporting and guarded configuration changes (#943).
 - Surface the key recovery guide in doctor and usage documentation (#942).

@@ -80,7 +80,7 @@ def agents_path(ctx: LocalContext, args: argparse.Namespace) -> Path:
 
 def local_path(ctx: LocalContext, args: argparse.Namespace) -> Path:
     given = args.agents_local or ctx.env.get("SAFO_AGENTS_LOCAL", "")
-    path = Path(given) if given else agents_path(ctx, args).parent / "agents.local.yaml"
+    path = Path(given) if given else ctx.home / ".config" / "safo" / "agents.local.yaml"
     return refuse_workspace(path, ctx.env, "the local agents file", explicit=bool(given))
 
 

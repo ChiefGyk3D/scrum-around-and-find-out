@@ -101,18 +101,19 @@ def test_method_readback_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert base.name not in replacements and str(base) not in replacements
 
 
-def test_method_default_overlay_is_adjacent_to_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_method_default_overlay_is_in_home_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     config = tmp_path / "config"
     config.mkdir()
+    (tmp_path / ".config" / "safo").mkdir(parents=True)
     base = config / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\n")
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(["approve", "method", "key", "--agents", str(base)], env={"HOME": str(tmp_path)}, out=out, err=err)
     assert code == 0, err.getvalue()
-    overlay = config / "agents.local.yaml"
+    overlay = tmp_path / ".config" / "safo" / "agents.local.yaml"
     assert overlay.read_text() == "hooks:\n  approval_method: key\n"
     assert stat.S_IMODE(overlay.stat().st_mode) == 0o600
 
@@ -134,8 +135,20 @@ def test_method_terminal_confirmation(
     def terminal_open(path: object, *args: object, **kwargs: object) -> object:
         if path == "/dev/tty":
 
-            class Terminal(io.StringIO):
-                def readline(self, *args: int) -> str:
+            class Terminal:
+                def __enter__(self) -> "Terminal":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    pass
+
+                def write(self, text: str) -> int:
+                    return len(text)
+
+                def flush(self) -> None:
+                    pass
+
+                def readline(self) -> str:
                     return answer
 
             return Terminal()
@@ -177,7 +190,8 @@ def test_method_adds_to_empty_hooks_mapping(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     base = tmp_path / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\n")
-    overlay = tmp_path / "agents.local.yaml"
+    overlay = tmp_path / ".config" / "safo" / "agents.local.yaml"
+    overlay.parent.mkdir(parents=True)
     overlay.write_text("hooks: {} # preserve\n")
     err = io.StringIO()
     assert (
