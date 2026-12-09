@@ -1,3 +1,4 @@
+- Refuse key management changes when either trust path has unsafe components.
 - Validate key roster changes before generating the update script, and remove the matching PIN directive with its key.
 - Guard against removing or revoking the last active approval key without token mode or terminal confirmation.
 - Prepare reviewed removal of revoked model keys with backup and read-back verification.

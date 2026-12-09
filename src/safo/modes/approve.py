@@ -26,6 +26,34 @@ from safo.errors import ConfigError
 from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
 from safo.modes import LocalMode, register_local
 
+TRUST_OWNER_UID = 0
+TRUST_WALK_ROOT = Path("/")
+
+
+def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
+    """Check each lexical component of a trust path without following links."""
+    if not path.is_absolute() or not walk_root.is_absolute() or ".." in path.parts or ".." in walk_root.parts:
+        return f"invalid trust path: {path}"
+    try:
+        relative = path.relative_to(walk_root)
+    except ValueError:
+        return f"trust path outside walk root: {path}"
+    components = [walk_root]
+    for part in relative.parts:
+        components.append(components[-1] / part)
+    for component in components:
+        try:
+            info = os.lstat(component)
+        except OSError:
+            return f"cannot inspect trust path component: {component}"
+        if stat.S_ISLNK(info.st_mode):
+            return f"symlink in trust path: {component}"
+        if not (stat.S_ISREG(info.st_mode) if component == path else stat.S_ISDIR(info.st_mode)):
+            return f"wrong type in trust path: {component}"
+        if info.st_uid != owner_uid or info.st_mode & 0o022:
+            return f"unsafe ownership or permissions in trust path: {component}"
+    return None
+
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
@@ -456,6 +484,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "keys":
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
+        if args.key_command in ("add", "revoke", "remove"):
+            for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+                problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+                if problem:
+                    raise ConfigError(problem)
         try:
             roster = geminisign.load_roster(
                 geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),

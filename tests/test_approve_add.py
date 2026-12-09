@@ -18,6 +18,23 @@ class Terminal(io.StringIO):
 
 
 @pytest.fixture(autouse=True)
+def _trust_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from safo.modes import approve
+
+    tmp_path.chmod(0o700)
+    signers = tmp_path / "safe-signers"
+    revoked = tmp_path / "safe-revoked"
+    signers.write_text("")
+    revoked.write_text("")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests isolate key handling from the separately tested sudo probe."""
     monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
@@ -33,6 +50,7 @@ def test_add_duplicate_label_refused(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected keygen"))
+    (tmp_path / "signers").write_text("")
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "signers")
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(["approve", "keys", "add", "--label", "existing"], env={"HOME": str(tmp_path)}, out=out, err=err)

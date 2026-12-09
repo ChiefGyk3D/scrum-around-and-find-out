@@ -3,6 +3,7 @@
 
 import base64
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,23 @@ def _key(byte: int) -> tuple[str, str]:
 
     blob = field(b"ssh-ed25519") + field(bytes([byte]) * 32)
     return base64.b64encode(blob).decode(), geminisign.fingerprint_of(blob)
+
+
+@pytest.fixture(autouse=True)
+def _trust_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from safo.modes import approve
+
+    tmp_path.chmod(0o700)
+    signers = tmp_path / "safe-signers"
+    revoked = tmp_path / "safe-revoked"
+    signers.write_text("")
+    revoked.write_text("")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
 
 
 def test_keys_list_and_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,3 +306,65 @@ def test_add_probes_before_key_generation(tmp_path: Path, monkeypatch: pytest.Mo
         != 0
     )
     assert [argv[0] for argv in calls] == ["sudo", "ssh-keygen"]
+
+
+@pytest.mark.parametrize("case", ["group", "world", "ancestor", "roster", "revoked", "directory", "owner"])
+def test_trust_path_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from safo.modes import approve
+
+    directory = tmp_path / "trust"
+    directory.mkdir(mode=0o700)
+    signers = directory / "signers"
+    revoked = directory / "revoked"
+    signers.write_text("")
+    revoked.write_text("")
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid(), raising=False)
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path, raising=False)
+    offending = directory
+    if case == "group":
+        directory.chmod(0o775)
+    elif case == "world":
+        directory.chmod(0o757)
+    elif case == "ancestor":
+        link = tmp_path / "link"
+        link.symlink_to(directory, target_is_directory=True)
+        signers = link / "signers"
+        offending = link
+    elif case in ("roster", "revoked"):
+        offending = signers if case == "roster" else revoked
+        offending.unlink()
+        offending.symlink_to(tmp_path / "target")
+    elif case == "directory":
+        signers.unlink()
+        signers.mkdir()
+        offending = signers
+    else:
+        monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid() + 1)
+        offending = tmp_path
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(geminisign, "load_roster", lambda *args, **kwargs: pytest.fail("loaded unsafe roster"))
+    for command in ("add", "revoke", "remove"):
+        for script in (False, True):
+            args = ["approve", "keys", command] + ([] if command == "add" else ["one"])
+            if script:
+                args.append("--print-script")
+            err = io.StringIO()
+            assert cli.main(args, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err) != 0
+            assert str(offending) in err.getvalue()
+    path = revoked if case == "revoked" else signers
+    problem = approve.trust_path_problem(path, approve.TRUST_OWNER_UID, approve.TRUST_WALK_ROOT)
+    assert problem is not None and str(offending) in problem
+
+
+def test_trust_path_accepts_safe_tree(tmp_path: Path) -> None:
+    import os
+
+    from safo.modes import approve
+
+    directory = tmp_path / "trust"
+    directory.mkdir(mode=0o755)
+    path = directory / "signers"
+    path.write_text("")
+    path.chmod(0o644)
+    assert approve.trust_path_problem(path, os.getuid(), tmp_path) is None

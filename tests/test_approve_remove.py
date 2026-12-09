@@ -12,6 +12,23 @@ from safo.modes import approve
 
 
 @pytest.fixture(autouse=True)
+def _trust_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from safo.modes import approve
+
+    tmp_path.chmod(0o700)
+    signers = tmp_path / "safe-signers"
+    revoked = tmp_path / "safe-revoked"
+    signers.write_text("")
+    revoked.write_text("")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests isolate key handling from the separately tested sudo probe."""
     monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
