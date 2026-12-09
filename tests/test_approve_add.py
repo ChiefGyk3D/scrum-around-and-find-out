@@ -18,6 +18,12 @@ class Terminal(io.StringIO):
 
 
 @pytest.fixture(autouse=True)
+def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests isolate key handling from the separately tested sudo probe."""
+    monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
+
+
+@pytest.fixture(autouse=True)
 def _forbid_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected subprocess"))
 
@@ -76,6 +82,8 @@ def test_add_and_script_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     )
     assert code != 0 and "key change failed" in err.getvalue()
     assert roster.read_text() == "# existing\n"
+    assert "enrolling an existing key handle: its creation was not observed" in out.getvalue()
+    assert "SHA256:" in out.getvalue()
     assert len(scripts) == 1 and scripts[0] in out.getvalue()
     assert base64.b64encode(b"# existing\n# safo: backup require-pin").decode()[:20] in scripts[0]
     assert "passphrase" not in scripts[0] and "PIN" not in scripts[0]

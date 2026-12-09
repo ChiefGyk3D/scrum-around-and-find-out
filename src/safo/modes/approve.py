@@ -39,6 +39,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label", default=None)
     parser.add_argument("--check", default="")
     parser.add_argument("--print-script", action="store_true")
+    parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default="")
     parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
@@ -137,6 +138,47 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     except (OSError, ValueError):
         raise ConfigError(message) from None
     return key
+
+
+_PASSWORDLESS = (
+    "sudo runs without a password here; any program running as you can then change the key files as root, "
+    "so the key gate protects nothing. Require a password for sudo (see docs/key-approval.md) or pass "
+    "--accept-passwordless-sudo and type: passwordless sudo accepted"
+)
+
+
+def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
+    if args.print_script:
+        return
+    try:
+        result = subprocess.run(
+            ["sudo", "-k", "-n", "true"],  # noqa: S607
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ConfigError("sudo preflight timed out") from None
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise ConfigError("sudo preflight could not run") from None
+    if result.returncode != 0:
+        if result.returncode > 0 and "a password is required" in (result.stderr or ""):
+            return
+        raise ConfigError("sudo preflight failed")
+    if not args.accept_passwordless_sudo:
+        raise ConfigError(_PASSWORDLESS)
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as terminal:
+            terminal.write("Type passwordless sudo accepted to confirm: ")
+            terminal.flush()
+            if terminal.readline().rstrip("\n") == "passwordless sudo accepted":
+                return
+    except OSError:
+        pass
+    raise ConfigError(_PASSWORDLESS)
 
 
 def _apply_script(
@@ -288,6 +330,8 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key enrollment could not be prepared") from None
+    if existing and not args.print_script:
+        ctx.say(f"enrolling an existing key handle: its creation was not observed; {parsed.fingerprint}")
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
 
 
@@ -415,6 +459,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 raise ConfigError("key not found")
             if not roster.is_revoked(found):
                 raise ConfigError("revoke first")
+            _sudo_preflight(ctx, args)
             _guard_lockout(ctx, args, roster, found)
             return _remove_key(ctx, found, args)
         if args.key_command == "revoke":
@@ -429,6 +474,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 return 0
             if found is None or roster.is_revoked(found):
                 raise ConfigError("active key not found")
+            _sudo_preflight(ctx, args)
             _guard_lockout(ctx, args, roster, found)
             return _revoke_key(ctx, found, args)
         if args.key_label:
@@ -445,6 +491,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                     raise ConfigError("enrollment date missing")
                 ctx.say(f"{found.label} {found.fingerprint} enrolled {date}")
                 return 0
+            _sudo_preflight(ctx, args)
             return _add_key(ctx, args, roster)
         if args.label or args.key or args.check:
             raise ConfigError("use approve keys list")

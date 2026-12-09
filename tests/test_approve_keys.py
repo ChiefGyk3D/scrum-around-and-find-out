@@ -107,6 +107,7 @@ def test_key_changes_do_not_write_script_files(
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
     monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
     monkeypatch.setattr(approve, "_guard_lockout", lambda *args: None)
     keys = () if command == "add" else (key,)
     monkeypatch.setattr(
@@ -142,3 +143,141 @@ def test_key_changes_do_not_write_script_files(
     assert len(calls) == (0 if print_script else 1)
     assert "#!/bin/sh" in out.getvalue()
     assert set(tmp_path.rglob("*")) == before
+
+
+def test_sudo_preflight_refuses_passwordless(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import datetime as dt
+    import subprocess
+
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["sudo", "-k", "-n", "true"]
+        return subprocess.CompletedProcess(argv, 0, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    ctx = LocalContext(env={}, out=io.StringIO(), err=io.StringIO(), now=dt.datetime.now(dt.UTC))
+    with pytest.raises(ConfigError, match="sudo runs without a password"):
+        approve._sudo_preflight(ctx, argparse.Namespace(print_script=False, accept_passwordless_sudo=False))
+
+
+@pytest.mark.parametrize(
+    "outcome", ["required", "other", "timeout", "missing", "decode", "accepted", "wrong", "no_terminal", "print"]
+)
+def test_sudo_preflight_cases(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    import argparse
+    import datetime as dt
+    import subprocess
+
+    from safo.context import LocalContext
+    from safo.errors import ConfigError
+    from safo.modes import approve
+
+    class Terminal(io.StringIO):
+        def __enter__(self) -> "Terminal":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def write(self, text: str) -> int:
+            return len(text)
+
+    def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["sudo", "-k", "-n", "true"]
+        assert kwargs == {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "timeout": 5,
+            "check": False,
+        }
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        if outcome == "missing":
+            raise FileNotFoundError
+        if outcome == "decode":
+            raise UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid")
+        if outcome == "print":
+            pytest.fail("probe invoked for print")
+        return subprocess.CompletedProcess(
+            argv,
+            1 if outcome in ("required", "other") else 0,
+            stderr="a password is required" if outcome == "required" else "other",
+        )
+
+    def terminal(*args: object, **kwargs: object) -> Terminal:
+        if outcome == "no_terminal":
+            raise OSError
+        return Terminal("passwordless sudo accepted\n" if outcome == "accepted" else "wrong\n")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr("builtins.open", terminal)
+    ctx = LocalContext(env={}, out=io.StringIO(), err=io.StringIO(), now=dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(
+        print_script=outcome == "print", accept_passwordless_sudo=outcome in ("accepted", "wrong", "no_terminal")
+    )
+    if outcome in ("required", "accepted", "print"):
+        approve._sudo_preflight(ctx, args)
+    else:
+        with pytest.raises(ConfigError):
+            approve._sudo_preflight(ctx, args)
+
+
+@pytest.mark.parametrize("command", ["add", "revoke", "remove"])
+def test_preflight_precedes_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
+    import subprocess
+
+    from safo.modes import approve
+
+    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "SHA256:test")
+    revoked = frozenset({key.fingerprint}) if command == "remove" else frozenset()
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), revoked, True))
+    monkeypatch.setattr(approve, "_trust_update_script", lambda *a: pytest.fail("built before probe"))
+    calls: list[list[str]] = []
+
+    def probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert argv == ["sudo", "-k", "-n", "true"]
+        return subprocess.CompletedProcess(argv, 0, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    args = ["approve", "keys", command] + ([] if command == "add" else ["one"])
+    err = io.StringIO()
+    assert cli.main(args, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err) != 0
+    assert "sudo runs without a password" in err.getvalue()
+    assert calls == [["sudo", "-k", "-n", "true"]]
+
+
+def test_add_probes_before_key_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from safo.modes import approve
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv == ["sudo", "-k", "-n", "true"]:
+            return subprocess.CompletedProcess(argv, 1, stderr="a password is required")
+        assert argv[0] == "ssh-keygen"
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((), frozenset(), True))
+    assert (
+        cli.main(
+            ["approve", "keys", "add"], env={"HOME": str(tmp_path)}, stdin=Terminal(), out=Terminal(), err=io.StringIO()
+        )
+        != 0
+    )
+    assert [argv[0] for argv in calls] == ["sudo", "ssh-keygen"]

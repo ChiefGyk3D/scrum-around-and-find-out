@@ -25,3 +25,5 @@ Listing and checks are read-only. Each generated change script takes a lock, che
 Use `--print-script` to review without applying. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
 
 Labels use lowercase letters, digits, dots, underscores and hyphens, begin with a letter or digit, and have at most 64 characters. An explicitly empty label is refused; omit the option to generate one. Revocation follows the fingerprint even if the key is re-enrolled under another label.
+
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).

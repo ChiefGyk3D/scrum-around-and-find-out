@@ -11,6 +11,12 @@ from safo import cli, geminisign, hooks
 from safo.modes import approve
 
 
+@pytest.fixture(autouse=True)
+def _password_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests isolate key handling from the separately tested sudo probe."""
+    monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
+
+
 @pytest.fixture
 def setup_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[geminisign.Enrolled, Path, bytes]:
     key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "SHA256:test")

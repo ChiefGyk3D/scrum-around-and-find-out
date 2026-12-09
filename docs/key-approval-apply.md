@@ -134,3 +134,5 @@ Use `safo approve keys list` to inspect the roster. Revoke the lost key with `sa
 The last active key is protected in key mode. Add another key or enable token approval to avoid lockout; a root policy can require key approval. To proceed deliberately, use `--i-understand-lockout` and type `lock out all keys` with terminal input and output.
 
 Use `--print-script` to review without applying. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
+
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).

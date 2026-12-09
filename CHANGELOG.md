@@ -27,6 +27,7 @@
 - Document `safo approve keys remove` for removing revoked entries (#941).
 
 - Review key changes in the terminal and pass scripts directly to sudo without creating a swappable script file (#941).
+- Refuse key changes when sudo needs no password unless explicitly confirmed; document the trust boundary (#941).
 
 - List enrolled model approval keys and their revocation state without changing the roster (#941).
 
