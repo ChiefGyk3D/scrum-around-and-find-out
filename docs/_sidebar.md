@@ -46,6 +46,7 @@
 - [Idle policy](idle-policy.md)
 - [Key approval](key-approval.md)
 - [Key approval rollout](key-approval-apply.md)
+- [Key management](wiki-key-management.md)
 - [Changelog](CHANGELOG.md)
 - [Guard command capture](guard-capture.md)
 - [Decode guard flow design](decode-guard-flow.md)

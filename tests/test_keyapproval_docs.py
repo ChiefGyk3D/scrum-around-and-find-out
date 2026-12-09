@@ -103,6 +103,7 @@ def test_key_management_trust_path_rule_is_documented() -> None:
         ):
             assert phrase in text
 
+
 def test_supported_platform_tables() -> None:
     import datetime
     import re
