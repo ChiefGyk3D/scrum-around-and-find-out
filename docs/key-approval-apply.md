@@ -1,6 +1,8 @@
 # Set up model approval with a hardware key
 
 
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the configuration. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+
 ## Guided setup
 
 Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard enrolls the first key before recording the key method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
@@ -119,10 +121,10 @@ Failures use these fixed messages and refuse approval:
 - `Choose --gui or --no-gui; run in a terminal with --no-gui.`: both flags were selected.
 - `SAFO askpass failed.`: the helper was cancelled or failed.
 
-## Optional root-owned policy
+## Step 3: Optional root-owned policy
 
 The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. The owner can create or replace the policy after choosing the additional models:
+Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script backs up an existing policy, writes the default, sets its ownership and permissions, then reads it back and displays approval status.
 
 ```sh
 sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'

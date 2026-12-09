@@ -127,13 +127,16 @@ def test_method_terminal_confirmation(
         return real_open(path, *args, **kwargs)  # type: ignore[call-overload]
 
     monkeypatch.setattr(builtins, "open", terminal_open)
+    out = io.StringIO()
     code = cli.main(
         ["approve", "method", "token", "--accept-weaker"],
         env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
-        out=io.StringIO(),
+        out=out,
         err=io.StringIO(),
     )
     assert code == expected
+    if expected == 0:
+        assert "note: no root policy floor is set;" in out.getvalue()
     assert base.read_bytes() == (original.replace(b"method: key", b"method: token") if expected == 0 else original)
 
 
@@ -182,6 +185,14 @@ def test_method_refuses_environment_override(tmp_path: Path, monkeypatch: pytest
     original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
     base.write_bytes(original)
     err = io.StringIO()
-    assert cli.main(["approve", "method", "key"], env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)}, out=io.StringIO(), err=err) != 0
+    assert (
+        cli.main(
+            ["approve", "method", "key"],
+            env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
+            out=io.StringIO(),
+            err=err,
+        )
+        != 0
+    )
     assert "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set" in err.getvalue()
     assert base.read_bytes() == original

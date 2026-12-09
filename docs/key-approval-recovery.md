@@ -1,5 +1,7 @@
 # Recover model approval access
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the configuration. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
 Keep at least two keys on two DIFFERENT physical devices, stored apart. A loss or reset of one device must not lock you out. Replace the example labels in the commands. Run key changes in a real terminal; review the script and confirm it when prompted.
 
 ## One key lost or stolen

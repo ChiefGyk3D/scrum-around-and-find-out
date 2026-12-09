@@ -667,6 +667,11 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
 
 
+NO_FLOOR_NOTE = (
+    "note: no root policy floor is set; a program running as you can still edit this file; see docs/key-approval.md"
+)
+
+
 def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     failed = False
 
@@ -770,6 +775,8 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         "FAIL" if floor == "invalid" else "OK",
         f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
     )
+    if floor == "none" and count and count > 0:
+        report("WARN", NO_FLOOR_NOTE)
     guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
@@ -891,6 +898,8 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
                     raise ConfigError("weaker method declined")
         except OSError:
             raise ConfigError("controlling terminal required") from None
+    if value == "token" and current == "key" and floor == "none":
+        ctx.say(NO_FLOOR_NOTE)
     if value == "key" and not count:
         ctx.say("no usable key is enrolled yet: approvals will be denied until you enroll one; run safo approve setup")
     existed = target.exists()
@@ -1021,7 +1030,12 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             if result:
                 return result
             count += 1
-    return _doctor(ctx, options)
+    result = _doctor(ctx, options)
+    floor, _ = hooks.approval_policy()
+    if floor == "none":
+        ctx.say(NO_FLOOR_NOTE)
+        ctx.say("To apply the floor, see docs/key-approval-apply.md step 3")
+    return result
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:

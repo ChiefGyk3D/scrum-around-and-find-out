@@ -1,5 +1,7 @@
 # Changelog
 - Enroll the first approval key before recording the key method in guided setup (#943).
+
+- Explain the root policy boundary and warn when enrolled keys lack a policy floor.
 - Add an interactive approval setup wizard with spare-key guidance (#943).
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 

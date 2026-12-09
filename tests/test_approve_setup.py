@@ -112,3 +112,17 @@ def test_setup_rerun_only_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert approve._setup(ctx, argparse.Namespace()) == 0
     assert ("Enroll another key now?" in out.getvalue()) == (count == 1)
     assert calls == ["doctor", "doctor"]
+
+
+def test_setup_reports_absent_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = Terminal()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("token\n"))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: (None, 0))
+    monkeypatch.setattr(approve, "_doctor", lambda *args: 0)
+    monkeypatch.setattr(approve, "_method", lambda *args: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    assert "note: no root policy floor is set;" in out.getvalue()
+    assert "a program running as you can still edit this file" in out.getvalue()
+    assert "see docs/key-approval-apply.md step 3" in out.getvalue()

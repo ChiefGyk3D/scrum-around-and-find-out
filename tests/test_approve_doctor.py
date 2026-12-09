@@ -55,7 +55,7 @@ def test_doctor_healthy_and_missing_key(tmp_path: Path, monkeypatch: pytest.Monk
     before = set(tmp_path.rglob("*"))
     out = io.StringIO()
     assert cli.main(["approve", "doctor"], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO()) == 0, out.getvalue()
-    assert "FAIL" not in out.getvalue() and "WARN" not in out.getvalue()
+    assert "FAIL" not in out.getvalue() and "WARN note: no root policy floor" in out.getvalue()
     assert "user@host" not in out.getvalue()
     assert set(tmp_path.rglob("*")) == before
     revoked.write_text(geminisign.fingerprint_of(base64.b64decode(lines[1].split()[-2])) + "\n")
@@ -211,7 +211,9 @@ def test_doctor_read_only_and_parser(layout: dict[str, object]) -> None:
     assert isinstance(home, Path)
     before = {p: (p.stat().st_mtime_ns, p.stat().st_mode) for p in [home, *home.rglob("*")]}
     code, output = _doctor_run(layout)
-    assert code == 0 and all(line.startswith("OK ") for line in output.splitlines())
+    assert code == 0 and all(
+        line.startswith(("OK ", "WARN note: no root policy floor")) for line in output.splitlines()
+    )
     assert (
         "user@host" not in output
         and str(home) not in output
@@ -269,3 +271,10 @@ def test_doctor_method_source(layout: dict[str, object], monkeypatch: pytest.Mon
     assert "source: ~/.config/safo/agents.yaml" in _doctor_run(layout)[1]
     base.write_text("{}\n")
     assert "source: default" in _doctor_run(layout)[1]
+
+
+def test_doctor_warns_enrolled_without_floor(layout: dict[str, object]) -> None:
+    code, output = _doctor_run(layout)
+    assert code == 0
+    assert "WARN note: no root policy floor is set;" in output
+    assert "a program running as you can still edit this file" in output
