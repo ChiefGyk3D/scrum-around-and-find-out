@@ -1,6 +1,6 @@
 # Set up model approval with a hardware key
 
-These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll a second key for recovery if desired.
+These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.
 
 1. Enroll the attached security key. Choose an absolute path for its local key handle and set a passphrase when prompted.
    This creates a handle and a public key; the signing secret stays on the hardware. Do not overwrite an existing key.
@@ -11,7 +11,7 @@ These are owner-operated steps. They modify the trust files and the guard config
 
 2. Create the trust directory and files as root. If either file already exists, preserve it and append the new signer
    through your normal reviewed root edit; do not overwrite the revocation list. Each signer has a unique lowercase
-   label. The namespace restriction is required. The files must be regular files owned by root, not writable by group
+   label containing only letters, digits, dots, underscores and hyphens, beginning with a letter or digit and at most 64 characters. The namespace restriction is required. The files must be regular files owned by root, not writable by group
    or others, and their parent directories must be owned by root or the current user and not writable by others.
 
    For a first installation, after confirming both files do not exist:
@@ -122,3 +122,19 @@ denial message before approving. Software keys are refused.
 A Qt display error followed by `incorrect passphrase supplied` can result when piped signing input makes OpenSSH select askpass despite a controlling terminal. SAFO now forces terminal prompting with `SSH_ASKPASS_REQUIRE=never` and removes `SSH_ASKPASS` in that case.
 
 The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.approval_key_file`. The `safo approve --list` command needs no key.
+
+## Add another key
+
+Run `safo approve keys add --label backup` in a terminal, review the displayed script, and type yes to apply it. The script backs up the roster and restores it if read-back fails. Run `safo approve keys add --check backup` afterwards. The roster enforces PIN verification; enrollment cannot prove the handle creation setting.
+
+## Lost or stolen key
+
+Use `safo approve keys list` to inspect the roster. Revoke the lost key with `safo approve keys revoke LABEL`, then remove it with `safo approve keys remove LABEL`, add a replacement with `safo approve keys add --label replacement`, and run `safo approve keys list` to read it back. Review each displayed script in a real terminal and type yes to apply it; run the corresponding check after each change. Each script backs up its affected trust file and attempts restoration on failure. For later rollback and its consequences, see [key management](wiki-key-management.md).
+
+The last active key is protected in key mode. Add another key or enable token approval to avoid lockout; a root policy can require key approval. To proceed deliberately, use `--i-understand-lockout` and type `lock out all keys` with terminal input and output.
+
+Use `--print-script` to review without applying. For add, pass `--key PATH` for an existing handle and its public key; print-only enrollment never creates a handle or contacts the hardware. Create a handle first with `keys add` if needed. Removal also removes every PIN directive for the removed label. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
+
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).
+
+For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.

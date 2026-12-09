@@ -93,6 +93,7 @@ class Enrolled:
     options: str = ""
     valid_after: dt.datetime | None = None  # inclusive, UTC
     valid_before: dt.datetime | None = None  # inclusive, UTC
+    comment: str = ""
 
     @property
     def hardware(self) -> bool:
@@ -338,6 +339,7 @@ def parse_signers(text: str, *, enroll_namespace: str = NAMESPACE) -> list[Enrol
                 options=options,
                 valid_after=after,
                 valid_before=before,
+                comment=" ".join(rest[2:]),
             )
         )
     known = {k.label for k in keys}

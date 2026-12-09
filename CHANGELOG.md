@@ -1,5 +1,7 @@
 # Changelog
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
+- Preserve and verify trust file mode and owner during key changes and rollback (#941).
+- Key management refuses explicitly empty labels before generating a key.
 - Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
 - Fix (#947): validate the approval key before asking for confirmation or a reason.
 - Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
@@ -15,6 +17,24 @@
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+
+- Print enrollment scripts only for existing handles and remove scattered PIN directives with revoked keys (#941).
+
+- Document the stricter key-management trust path and digest-checked backup (#941).
+
+- Serialize key trust changes with a digest precondition, digest-checked backups and atomic replacement (#941).
+
+- Protect roster comment privacy in the model approval key list and show a validated enrollment date (#941).
+
+- Document `safo approve keys list` for reading the key roster (#941).
+- Document `safo approve keys add` for enrolling replacement and spare keys (#941).
+- Document `safo approve keys revoke` for disabling lost keys (#941).
+- Document `safo approve keys remove` for removing revoked entries (#941).
+
+- Review key changes in the terminal and pass scripts directly to sudo without creating a swappable script file (#941).
+- Refuse key changes when sudo needs no password unless explicitly confirmed; document the trust boundary (#941).
+
+- List enrolled model approval keys and their revocation state without changing the roster (#941).
 
 - Correct the key approval platform status and verification checklist.
 

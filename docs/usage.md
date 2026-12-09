@@ -21,9 +21,18 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 ```sh
 safo approve --list
 safo approve CHALLENGE_ID
+safo approve keys list
+safo approve keys add --label replacement
+safo approve keys add --check replacement
+safo approve keys revoke LABEL
+safo approve keys revoke --check LABEL
+safo approve keys remove LABEL
+safo approve keys remove --check LABEL
 ```
 
-The list shows the ID, model, digest prefix and age. The confirmation shows the excerpt and issue; compare the digest
+Review the displayed script and type yes to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review the displayed script and type yes; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last active key cannot be revoked or removed in key mode unless `--i-understand-lockout` is supplied and `lock out all keys` is entered with terminal input and output. Enroll at least two keys and keep the spare elsewhere. For a lost key, revoke it, remove it, add a replacement, then list the keys to read them back. Run each change in a real terminal. See [key management](wiki-key-management.md) for rollback and recovery.
+
+The pending list shows the ID, model, digest prefix and age. The read-only key list has columns `LABEL FINGERPRINT STATE ENROLLED`, in that order. The last column shows a valid enrollment date only when the comment exactly matches `enrolled YYYY-MM-DD`; otherwise it shows `unknown`. The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
 prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
 up to 15 minutes and permits one matching dispatch of the exact brief. Token mode uses the existing token instead.
 
@@ -268,3 +277,7 @@ of DISPLAY. The installed key generator manual describes passphrases; its binary
 contains PIN and passphrase prompt strings. Classification from those strings is
 inferred. Linux prefers zenity then kdialog, macOS uses osascript, and supported
 systems fall back to a terminal; Windows uses PowerShell on a best-effort basis.
+
+For key management, use `--print-script` to review without applying. The command displays the script for terminal confirmation and passes it directly to sudo in memory. It locks the update, verifies a backup, replaces the trust file atomically and checks the result after sudo exits. See [key management](wiki-key-management.md) for labels and lockout recovery.
+
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).

@@ -1,3 +1,13 @@
+- Check the exact key update command for passwordless sudo and reset the root script environment (#941).
+- Refuse key management changes when either trust path has unsafe components.
+- Validate key roster changes before generating the update script, and remove the matching PIN directive with its key.
+- Preserve and verify trust file mode and owner during key changes and rollback (#941).
+- Key change scripts recheck trust paths and protect locks and backups before updating.
+- Guard against removing or revoking the last active approval key without token mode or terminal confirmation.
+- Prepare reviewed removal of revoked model keys with backup and read-back verification.
+- Key lockout checks count only usable approval keys and require authoritative token policy.
+
+- Prepare reviewed model key revocations with backup and read-back verification.
 - Clarify dialog selection when terminal streams have no controlling terminal.
 - Refuse empty or whitespace-only key approval dialog answers.
 - Accept private primary-group writable log directories while rejecting unsafe entries.

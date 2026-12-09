@@ -4,28 +4,72 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import os
+import re
 import secrets
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
-from safo import askpass, geminisign, hooks, keyapproval
+from safo import askpass, gemini, geminisign, hooks, keyapproval
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.localfiles import add_agents_arguments, agents_path, load_agents_for
 from safo.modes import LocalMode, register_local
 
+TRUST_OWNER_UID = 0
+TRUST_WALK_ROOT = Path("/")
+
+
+def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
+    """Check each lexical component of a trust path without following links."""
+    if not path.is_absolute() or not walk_root.is_absolute() or ".." in path.parts or ".." in walk_root.parts:
+        return f"invalid trust path: {path}"
+    try:
+        relative = path.relative_to(walk_root)
+    except ValueError:
+        return f"trust path outside walk root: {path}"
+    components = [walk_root]
+    for part in relative.parts:
+        components.append(components[-1] / part)
+    for component in components:
+        try:
+            info = os.lstat(component)
+        except OSError:
+            return f"cannot inspect trust path component: {component}"
+        if stat.S_ISLNK(info.st_mode):
+            return f"symlink in trust path: {component}"
+        if not (stat.S_ISREG(info.st_mode) if component == path else stat.S_ISDIR(info.st_mode)):
+            return f"wrong type in trust path: {component}"
+        if info.st_uid != owner_uid or info.st_mode & 0o022:
+            return f"unsafe ownership or permissions in trust path: {component}"
+    return None
+
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("challenge", nargs="?")
+    parser.add_argument(
+        "key_command",
+        nargs="?",
+        choices=("list", "add", "revoke", "remove"),
+    )
+    parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--label", default=None)
+    parser.add_argument("--check", default="")
+    parser.add_argument("--print-script", action="store_true")
+    parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default="")
+    parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
     gui.add_argument("--no-gui", action="store_true", help="require terminal prompts")
@@ -91,6 +135,17 @@ def _clock() -> dt.datetime:
     return dt.datetime.now(dt.UTC).replace(microsecond=0)
 
 
+def _enrollment_date(comment: str) -> str:
+    match = re.fullmatch(r"enrolled ([0-9]{4}-[0-9]{2}-[0-9]{2})", comment)
+    if match:
+        try:
+            dt.date.fromisoformat(match.group(1))
+            return match.group(1)
+        except ValueError:
+            pass
+    return "unknown"
+
+
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
     key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
@@ -113,7 +168,449 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     return key
 
 
+_PASSWORDLESS = (
+    "sudo runs the key update shell without a password here; "
+    "any program running as you can then change the key files as root, "
+    "so the key gate protects nothing. Require a password for sudo (see docs/key-approval.md) or pass "
+    "--accept-passwordless-sudo and type: passwordless sudo accepted"
+)
+
+
+def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
+    if args.print_script:
+        return
+    try:
+        result = subprocess.run(
+            ["sudo", "-k", "-n", "--", "/bin/sh", "-s", "--"],  # noqa: S607
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ConfigError("sudo preflight timed out") from None
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise ConfigError("sudo preflight could not run") from None
+    if result.returncode != 0:
+        if result.returncode > 0 and "a password is required" in (result.stderr or ""):
+            return
+        raise ConfigError("sudo preflight failed")
+    if not args.accept_passwordless_sudo:
+        raise ConfigError(_PASSWORDLESS)
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as terminal:
+            terminal.write("Type passwordless sudo accepted to confirm: ")
+            terminal.flush()
+            if terminal.readline().rstrip("\n") == "passwordless sudo accepted":
+                return
+    except OSError:
+        pass
+    raise ConfigError(_PASSWORDLESS)
+
+
+def _apply_script(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    content: str,
+    target: Path,
+    backup: str,
+    label: str,
+    fingerprint: str,
+    expected: str,
+) -> int:
+    if args.print_script:
+        ctx.out.write(content)
+        return 0
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if ctx.dry_run or not terminal:
+        raise ConfigError("key changes require terminal input and output")
+    ctx.say(f"Change {label} {fingerprint} in {target}; backup: {backup}")
+    ctx.out.write(content)
+    ctx.out.flush()
+    ctx.say("Type yes to apply:")
+    ctx.out.flush()
+    if stream.readline().rstrip("\n") != "yes":
+        raise ConfigError("key change declined")
+    try:
+        result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607
+        if result.returncode:
+            raise ConfigError("key change failed")
+        actual = geminisign.read_trust_file(target, 0, "trust file")
+        if hashlib.sha256(actual).hexdigest() != expected:
+            raise ConfigError("key change read-back failed")
+    except (OSError, gemini.RefusedError):
+        raise ConfigError("key change read-back failed") from None
+    ctx.say(f"{label} {fingerprint} read-back verified")
+    return 0
+
+
+def _trust_update_script(target: Path, before: str, encoded: str, after: str, backup_dir: Path, lock_path: Path) -> str:
+    """Build a locked, atomic trust-file replacement with verified rollback."""
+    root = TRUST_WALK_ROOT
+    paths = (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED, target)
+    components: list[tuple[Path, bool]] = [(root, True)]
+    for path in paths:
+        if not path.is_absolute() or not root.is_absolute() or ".." in path.parts or ".." in root.parts:
+            raise ValueError("invalid trust path")
+        relative = path.relative_to(root)
+        current = root
+        for part in relative.parts:
+            current = current / part
+            item = (current, current != path)
+            if item not in components:
+                components.append(item)
+    checks = "\n".join(
+        f"check_path {shlex.quote(str(path))} {'d' if directory else 'f'}" for path, directory in components
+    )
+    return f"""#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+IFS=' \t\n'
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH
+umask 077
+unalias -a 2>/dev/null || :
+set -eu
+owner={TRUST_OWNER_UID}
+check_path() {{
+    [ ! -L "$1" ] && [ "-$2" = -d ] && [ -d "$1" ] ||
+        {{ [ ! -L "$1" ] && [ "-$2" = -f ] && [ -f "$1" ]; }} ||
+        {{ echo 'unsafe trust path' >&2; exit 1; }}
+    info=$(stat -c '%u %a' "$1") || {{ echo 'unsafe trust path' >&2; exit 1; }}
+    set -- $info
+    [ "$1" = "$owner" ] && [ $((0$2 & 022)) -eq 0 ] || {{ echo 'unsafe trust path' >&2; exit 1; }}
+}}
+{checks}
+roster={shlex.quote(str(target))}
+backup_dir={shlex.quote(str(backup_dir))}
+lock={shlex.quote(str(lock_path))}
+command -v flock >/dev/null 2>&1 || {{ echo 'flock unavailable' >&2; exit 1; }}
+if [ -e "$backup_dir" ] || [ -L "$backup_dir" ]; then
+    [ ! -L "$backup_dir" ] && [ -d "$backup_dir" ] &&
+        [ "$(stat -c '%u %a' "$backup_dir")" = "$owner 700" ] ||
+        {{ echo 'unsafe backup directory' >&2; exit 1; }}
+fi
+if [ -e "$lock" ] || [ -L "$lock" ]; then
+    [ ! -L "$lock" ] && [ -f "$lock" ] && [ "$(stat -c '%u' "$lock")" = "$owner" ] ||
+        {{ echo 'unsafe lock' >&2; exit 1; }}
+else
+    (set -C; : > "$lock") || {{ echo 'lock creation failed' >&2; exit 1; }}
+fi
+exec 9<"$lock"
+flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
+orig_mode=$(stat -c %a "$roster") || {{ echo 'original mode read failed' >&2; exit 1; }}
+orig_own=$(stat -c %u:%g "$roster") || {{ echo 'original owner read failed' >&2; exit 1; }}
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || {{ echo 'trust file changed; stop' >&2; exit 1; }}
+if [ ! -e "$backup_dir" ]; then
+    mkdir -m 0700 "$backup_dir" || {{ echo 'backup directory creation failed' >&2; exit 1; }}
+fi
+backup=$(mktemp "$backup_dir/model-allowed-signers.XXXXXX") || {{ echo 'backup creation failed' >&2; exit 1; }}
+cat "$roster" > "$backup"
+[ "$(sha256sum "$backup" | cut -d' ' -f1)" = {before} ] || {{ echo 'backup failed' >&2; exit 1; }}
+temp=''
+replaced=0
+cleanup() {{
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
+        restore=$(mktemp "${{roster}}.restore.XXXXXX") || exit 1
+        if cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
+            {{ [ "$(id -u)" != 0 ] || chown "$orig_own" "$restore"; }} && mv -f -- "$restore" "$roster"; then
+            [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {before} ] || echo 'restore digest mismatch' >&2
+            [ "$(stat -c %a "$roster")" = "$orig_mode" ] || echo 'restore mode mismatch' >&2
+            [ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || echo 'restore owner mismatch' >&2
+        else
+            echo 'restore failed' >&2
+            rm -f -- "$restore"
+        fi
+    fi
+    [ -z "$temp" ] || rm -f -- "$temp"
+    exit "$status"
+}}
+trap cleanup EXIT
+temp=$(mktemp "${{roster}}.new.XXXXXX")
+printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
+chmod "$orig_mode" "$temp"
+if [ "$(id -u)" = 0 ]; then chown "$orig_own" "$temp"; fi
+[ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
+sync
+mv -f -- "$temp" "$roster"
+replaced=1
+[ "$(stat -c %a "$roster")" = "$orig_mode" ] || {{ echo 'read-back mode mismatch' >&2; exit 1; }}
+[ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || {{ echo 'read-back owner mismatch' >&2; exit 1; }}
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+echo 'read-back verified'
+"""
+
+
+def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
+    label = args.label if args.label is not None else "key-" + secrets.token_hex(4)
+    if not geminisign.LABEL.fullmatch(label):
+        raise ConfigError("invalid key label")
+    if any(key.label == label for key in roster.keys):
+        raise ConfigError("duplicate label")
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if ctx.dry_run or (not args.print_script and not terminal):
+        raise ConfigError("key enrollment requires a real terminal")
+    path = (
+        Path(args.key)
+        if args.key
+        else ctx.home / ".ssh" / ("safo-model-approval-" + label + "-" + secrets.token_hex(4))
+    )
+    if not path.is_absolute():
+        raise ConfigError("key handle path must be absolute")
+    existing = path.is_file() and Path(str(path) + ".pub").is_file()
+    if args.print_script and (not args.key or not existing):
+        raise ConfigError("print-script needs an existing handle (create one first with keys add)")
+    if not existing and (os.path.lexists(path) or os.path.lexists(str(path) + ".pub")):
+        raise ConfigError("key handle path must be absolute and unused")
+    env = _signing_environment(ctx.env, "", "", "", gui=False, no_gui=True, tty=True)
+    try:
+        if not existing:
+            result = subprocess.run(  # noqa: S603
+                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
+                env=env,
+                check=False,
+            )
+            if result.returncode:
+                raise ConfigError("key enrollment failed")
+        public = Path(str(path) + ".pub").read_text(encoding="ascii")
+        parts = public.split()
+        if len(public.splitlines()) != 1 or len(parts) < 2 or parts[0] != "sk-ssh-ed25519@openssh.com":
+            raise ConfigError("enrollment did not produce an ed25519 security key")
+        date = _clock().date().isoformat()
+        addition = (
+            f'# safo: {label} require-pin\n{label} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+            f"{parts[0]} {parts[1]} enrolled {date}\n"
+        )
+        parsed = geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)[0]
+        if any(key.blob == parsed.blob for key in roster.keys):
+            raise ConfigError("duplicate fingerprint")
+        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        if original and not original.endswith(b"\n"):
+            raise ConfigError("roster must end with a newline")
+        updated = original + addition.encode("ascii")
+        geminisign.parse_signers(
+            updated.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
+        backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_SIGNERS,
+            before,
+            base64.b64encode(updated).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        )
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key enrollment could not be prepared") from None
+    if existing and not args.print_script:
+        ctx.say(f"enrolling an existing key handle: its creation was not observed; {parsed.fingerprint}")
+    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+
+
+def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
+    """Whether removing or revoking this key leaves no usable approval key."""
+    now = _clock()
+    for candidate in roster.keys:
+        if (
+            candidate == key
+            or roster.is_revoked(candidate)
+            or candidate.key_type != "sk-ssh-ed25519@openssh.com"
+            or not candidate.require_pin
+            or geminisign._window_problem(candidate, now) is not None
+        ):
+            continue
+        try:
+            geminisign._check_options(candidate.options, 0, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        except gemini.RefusedError:
+            continue
+        return False
+    return True
+
+
+def _guard_lockout(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster, key: geminisign.Enrolled
+) -> None:
+    if not lockout_blocks(roster, key):
+        return
+    try:
+        env = {k: v for k, v in ctx.env.items() if k not in ("SAFO_AGENTS", "SAFO_AGENTS_LOCAL")}
+        authoritative = replace(ctx, env=env)
+        defaults = argparse.Namespace(agents="", agents_local="")
+        method = load_agents_for(authoritative, defaults).hooks.approval_method
+        floor, _ = hooks.approval_policy()
+        if method == "token" and floor == "none":
+            return
+    except (OSError, ValueError, ConfigError):
+        pass
+    if args.i_understand_lockout:
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        try:
+            terminal = stream.isatty() and ctx.out.isatty()
+        except (AttributeError, OSError, ValueError):
+            terminal = False
+        if terminal:
+            ctx.say("Type lock out all keys to confirm:")
+            if stream.readline().rstrip("\n") == "lock out all keys":
+                return
+    raise ConfigError(
+        "no key can approve gated models until another key is added or the token method is enabled; "
+        "see docs/key-approval.md for recovery"
+    )
+
+
+def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Namespace) -> int:
+    try:
+        original = geminisign.read_trust_file(hooks.MODEL_REVOKED, 0, "revocation list")
+        if original and not original.endswith(b"\n"):
+            raise ValueError
+        addition = f"{key.key_type} {key.b64}\n"
+        updated = original + addition.encode("ascii")
+        geminisign.parse_revoked(updated.decode("utf-8", "replace"))
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
+        backup_path = str(hooks.MODEL_REVOKED.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_REVOKED,
+            before,
+            base64.b64encode(updated).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_REVOKED.parent / ".keys.lock",
+        )
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key revocation could not be prepared") from None
+    return _apply_script(ctx, args, content, hooks.MODEL_REVOKED, backup_path, key.label, key.fingerprint, after)
+
+
+def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Namespace) -> int:
+    try:
+        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        lines = original.splitlines(keepends=True)
+        original_keys = geminisign.parse_signers(
+            original.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
+        matches = [i for i, line in enumerate(lines) if line.split()[:1] == [key.label.encode("ascii")]]
+        if len(matches) != 1:
+            raise ValueError
+        index = matches[0]
+        removed = {index}
+        for i, line in enumerate(lines):
+            directive = geminisign._DIRECTIVE.fullmatch(line.decode("utf-8", "replace").strip())
+            if directive and directive.group(1) == key.label and directive.group(2) == "require-pin":
+                removed.add(i)
+        updated = b"".join(line for i, line in enumerate(lines) if i not in removed)
+        remaining = geminisign.parse_signers(
+            updated.decode("utf-8", "replace"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+        )
+        if remaining != [item for item in original_keys if item.label != key.label]:
+            raise ValueError
+        before = hashlib.sha256(original).hexdigest()
+        after = hashlib.sha256(updated).hexdigest()
+        backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
+        content = _trust_update_script(
+            hooks.MODEL_SIGNERS,
+            before,
+            base64.b64encode(updated).decode("ascii"),
+            after,
+            Path(backup_path),
+            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        )
+    except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+        raise ConfigError("key removal could not be prepared") from None
+    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.challenge == "keys":
+        if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
+            raise ConfigError("use approve keys list")
+        if args.key_command in ("add", "revoke", "remove"):
+            for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+                problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+                if problem:
+                    raise ConfigError(problem)
+        try:
+            roster = geminisign.load_roster(
+                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+            )
+        except (gemini.RefusedError, OSError, ValueError):
+            raise ConfigError("model key roster unavailable") from None
+        if args.key_command == "remove":
+            if args.label or args.key or (args.check and args.key_label):
+                raise ConfigError("use approve keys remove LABEL or --check LABEL")
+            label = args.check or args.key_label or ""
+            if not geminisign.LABEL.fullmatch(label):
+                raise ConfigError("invalid key label")
+            found = next((k for k in roster.keys if k.label == label), None)
+            if args.check:
+                if found is not None:
+                    raise ConfigError("key still present")
+                ctx.say(f"{label} removed")
+                return 0
+            if found is None:
+                raise ConfigError("key not found")
+            if not roster.is_revoked(found):
+                raise ConfigError("revoke first")
+            _sudo_preflight(ctx, args)
+            _guard_lockout(ctx, args, roster, found)
+            return _remove_key(ctx, found, args)
+        if args.key_command == "revoke":
+            if args.label or args.key or (args.check and args.key_label):
+                raise ConfigError("use approve keys revoke LABEL or --check LABEL")
+            label = args.check or args.key_label
+            found = next((k for k in roster.keys if k.label == label), None)
+            if args.check:
+                if found is None or not roster.is_revoked(found):
+                    raise ConfigError("revocation not found")
+                ctx.say(f"{found.label} {found.fingerprint} revoked")
+                return 0
+            if found is None or roster.is_revoked(found):
+                raise ConfigError("active key not found")
+            _sudo_preflight(ctx, args)
+            _guard_lockout(ctx, args, roster, found)
+            return _revoke_key(ctx, found, args)
+        if args.key_label:
+            raise ConfigError("use approve keys list")
+        if args.key_command == "add":
+            if args.check:
+                if args.label or args.key:
+                    raise ConfigError("check cannot be combined with label or key")
+                found = next((k for k in roster.keys if k.label == args.check), None)
+                if found is None or not found.require_pin:
+                    raise ConfigError("enrollment not found")
+                date = _enrollment_date(found.comment)
+                if date == "unknown":
+                    raise ConfigError("enrollment date missing")
+                ctx.say(f"{found.label} {found.fingerprint} enrolled {date}")
+                return 0
+            _sudo_preflight(ctx, args)
+            return _add_key(ctx, args, roster)
+        if args.label or args.key or args.check:
+            raise ConfigError("use approve keys list")
+        ctx.say("LABEL FINGERPRINT STATE ENROLLED")
+        for enrolled in roster.keys:
+            comment = _enrollment_date(enrolled.comment)
+            ctx.say(
+                f"{enrolled.label} {enrolled.fingerprint} "
+                f"{'revoked' if roster.is_revoked(enrolled) else 'active'} {comment}"
+            )
+        return 0
+    if args.key_command or args.key_label or args.label or args.check or args.print_script:
+        raise ConfigError("use approve keys list")
     base = ctx.env.get("XDG_STATE_HOME", "")
     if not base or not Path(base).is_absolute():
         base = str(ctx.home / ".local" / "state")
