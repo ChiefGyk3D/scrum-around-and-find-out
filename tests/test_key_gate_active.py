@@ -15,6 +15,58 @@ from safo.context import LocalContext
 from safo.modes import hooks
 
 
+@pytest.fixture(autouse=True)
+def hermetic_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(dispatch_hooks, "approval_policy", lambda: ("none", frozenset()))
+
+
+@pytest.mark.parametrize(
+    ("method", "count", "floor", "active", "guard_key"),
+    [
+        (None, 1, "none", True, True),
+        (None, 0, "none", False, False),
+        ("token", 1, "none", False, False),
+        ("token", 1, "key", True, True),
+        ("key", 0, "none", False, True),
+        # The guard blocks for a key when the roster is unreadable, but the probe cannot promise a usable key.
+        (None, None, "none", False, True),
+        ("key", 1, "invalid", False, False),
+    ],
+)
+def test_probe_matches_guard_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    method: str | None,
+    count: int | None,
+    floor: str,
+    active: bool,
+    guard_key: bool,
+) -> None:
+    from dataclasses import replace
+
+    from agentsdata import agents_with
+
+    original = agents_with()
+    doc = replace(original, hooks=replace(original.hooks, approval_method=method))
+    monkeypatch.setattr(hooks, "load_agents_for", lambda *_: doc)
+    monkeypatch.setattr(hooks, "installed_form", lambda *_: "new (safo-guard)")
+    monkeypatch.setattr(dispatch_hooks, "enrolled_key_count", lambda: count)
+    monkeypatch.setattr(dispatch_hooks, "approval_policy", lambda: (floor, frozenset()))
+    monkeypatch.setattr(dispatch_hooks, "_consume_key_approval", lambda *args: (None, False))
+    result = hooks.run_key_gate_active(cast(LocalContext, SimpleNamespace()), argparse.Namespace())
+    out = capsys.readouterr()
+    assert result == (0 if active else 1)
+    assert out.out == ("key-gate-active: yes\n" if active else "")
+    if floor == "invalid":
+        assert "invalid" in out.err
+    verdict = dispatch_hooks.check_dispatch(
+        doc, {"model": "opus", "prompt": "OPUS-APPROVED local-llm: n/a - code"}, False
+    )
+    assert (dispatch_hooks.APPROVAL in verdict.rules) == guard_key
+    assert active == (guard_key and count is not None and count > 0 and floor != "invalid")
+
+
 @pytest.mark.parametrize("active", [True, False])
 def test_probe_routes_through_output(monkeypatch: pytest.MonkeyPatch, active: bool) -> None:
     import sys

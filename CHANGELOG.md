@@ -33,7 +33,7 @@
 - Add graphical signing prompts for model approval, document `--gui` and `--no-gui` failures, and provide a harmless askpass self-test.
 
 - Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
-- Add a read-only key gate probe for marker compatibility with an explicit success output contract (#953).
+- Add a read-only key gate probe for marker compatibility that checks the effective key method and has an explicit success output contract (#953).
 
 - Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
 
