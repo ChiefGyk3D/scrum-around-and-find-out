@@ -26,6 +26,10 @@ def test_method_creates_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         err=err,
     )
     assert code == 0, err.getvalue()
+    assert (
+        "note: no root policy floor is set; a program running as you can still edit this file; see docs/key-approval.md"
+        in out.getvalue()
+    )
     assert overlay.read_text() == "hooks:\n  approval_method: key\n"
     assert base.read_text() == "version: 1\nagents: {}\nshapes: {}\n"
 

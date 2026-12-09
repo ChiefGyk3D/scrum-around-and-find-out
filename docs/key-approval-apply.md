@@ -1,7 +1,7 @@
 # Set up model approval with a hardware key
 
 
-The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the configuration. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
 
 ## Guided setup
 
@@ -58,7 +58,7 @@ The manual procedure below is the fallback; its scripts remain available. These 
    Each enrolled key must have its own `require-pin` directive. Enroll a second key with its own unique label and a second namespace-restricted public key line in the same roster. To revoke one key while retaining the other, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
    revocation file is valid; a missing or unreadable file refuses key approval.
 
-3. Once the key is enrolled and tested, back up the guard configuration.
+3. Apply the optional root-owned policy floor using [Step 3: Optional root-owned policy](#step-3-optional-root-owned-policy). Once the key is enrolled and tested, back up the guard configuration.
    Add the
    following under the existing `hooks` mapping, replacing any existing `approval_method` entry; do not create a
    second `hooks` mapping. The token method is the default when the entry is absent.
@@ -124,7 +124,7 @@ Failures use these fixed messages and refuse approval:
 ## Step 3: Optional root-owned policy
 
 The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script backs up an existing policy, writes the default, sets its ownership and permissions, then reads it back and displays approval status.
+Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script backs up an existing policy, writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not verify the status or automatically restore the policy on failure.
 
 ```sh
 sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'

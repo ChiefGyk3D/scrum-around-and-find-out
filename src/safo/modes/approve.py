@@ -751,6 +751,7 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
                     "OK" if key.blob in blobs else "WARN",
                     f"local public handle {'found' if key.blob in blobs else 'missing'}: {key.label}",
                 )
+    count = None
     try:
         config = load_agents_for(ctx, args).hooks
         count = hooks.enrolled_key_count()
@@ -893,6 +894,8 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"effective method: {current}; source: {shown_source}")
         if overridden:
             ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
+        if hooks.approval_policy()[0] == "none":
+            ctx.say(NO_FLOOR_NOTE)
         return 0
     if value not in ("key", "token"):
         raise ConfigError("use approve method [key|token] [--check]")
@@ -922,7 +925,7 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
                     raise ConfigError("weaker method declined")
         except OSError:
             raise ConfigError("controlling terminal required") from None
-    if value == "token" and current == "key" and floor == "none":
+    if floor == "none":
         ctx.say(NO_FLOOR_NOTE)
     if value == "key" and not count:
         ctx.say("no usable key is enrolled yet: approvals will be denied until you enroll one; run safo approve setup")
