@@ -21,6 +21,18 @@ from fakegh import FakeGitHub
 from hooksdata import agents_file, set_mode, set_probe
 from safo.graphql import Client
 
+
+@pytest.fixture
+def no_fd_leak() -> Iterator[None]:
+    """Check that a test releases every descriptor it opens."""
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        pytest.skip("descriptor leak check requires /proc/self/fd")
+    before = len(os.listdir(fd_dir))
+    yield
+    assert len(os.listdir(fd_dir)) == before, "test leaked a file descriptor"
+
+
 _real_connect = socket.socket.connect
 _real_connect_ex = socket.socket.connect_ex
 _real_create_connection = socket.create_connection

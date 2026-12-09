@@ -13,6 +13,8 @@ from safo.context import LocalContext
 from safo.errors import ConfigError
 from safo.modes import approve
 
+pytestmark = pytest.mark.usefixtures("no_fd_leak")
+
 
 class Terminal(io.StringIO):
     def isatty(self) -> bool:

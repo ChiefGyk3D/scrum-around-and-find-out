@@ -1,4 +1,5 @@
 # Changelog
+- Close method backup descriptors after writes, including guided setup (#943).
 - Require a usable local signing handle when setup and doctor count approval keys (#943).
 - Refuse unguarded method replacements when identity or digest is missing (#943).
 - Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).

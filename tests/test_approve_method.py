@@ -9,6 +9,8 @@ import pytest
 
 from safo import agentsfile, cli, hooks
 
+pytestmark = pytest.mark.usefixtures("no_fd_leak")
+
 
 def test_method_creates_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
@@ -416,14 +418,14 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     base = tmp_path / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
     mp = multiprocessing.get_context("fork")
-    barrier = mp.Barrier(2)
+    entered = mp.Event()
     release = mp.Event()
     results = mp.Queue()
     real_write = approve._atomic_method_write
 
     def slow(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
         if content.endswith(b"approval_method: key\n"):
-            barrier.wait(timeout=3)
+            entered.set()
             assert release.wait(3)
         real_write(path, content, mode, expected)
 
@@ -442,7 +444,7 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     first = mp.Process(target=run, args=("key",))
     second = mp.Process(target=run, args=("token",))
     first.start()
-    barrier.wait(timeout=3)
+    assert entered.wait(3)
     second.start()
     time.sleep(0.15)
     assert second.is_alive()
@@ -451,6 +453,10 @@ def test_method_writers_serialize(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     second.join(4)
     assert first.exitcode == second.exitcode == 0
     assert sorted([results.get(timeout=1), results.get(timeout=1)]) == [0, 0]
+    results.close()
+    results.join_thread()
+    first.close()
+    second.close()
     assert base.read_text().count("approval_method: token") == 1
     assert ".method.lock" not in {item.name for item in tmp_path.iterdir()}
 
@@ -500,18 +506,18 @@ def test_method_process_swaps_locked_directory(tmp_path: Path, monkeypatch: pyte
     original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
     base.write_bytes(original)
     mp = multiprocessing.get_context("fork")
-    barrier = mp.Barrier(2)
+    entered = mp.Event()
     swapped = mp.Event()
 
     def swap() -> None:
-        barrier.wait(timeout=3)
+        assert entered.wait(3)
         directory.rename(tmp_path / "old-config")
         directory.mkdir()
         base.write_bytes(original)
         swapped.set()
 
     def before_exchange() -> None:
-        barrier.wait(timeout=3)
+        entered.set()
         assert swapped.wait(3)
 
     monkeypatch.setattr(approve, "_before_method_exchange", before_exchange)
@@ -523,6 +529,7 @@ def test_method_process_swaps_locked_directory(tmp_path: Path, monkeypatch: pyte
     )
     process.join(4)
     assert process.exitcode == 0
+    process.close()
     assert result != 0
     assert "configuration path changed while editing; nothing was written" in err.getvalue()
     assert base.read_bytes() == original

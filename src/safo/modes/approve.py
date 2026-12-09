@@ -1145,7 +1145,8 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
     try:
         with ExitStack() as stack:
             deadline = time.monotonic() + METHOD_LOCK_TIMEOUT
-            dirfds = {}
+            dirfds: dict[Path, int] = {}
+            stack.callback(dirfds.clear)
             for directory in sorted(directories):
                 fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 stack.callback(os.close, fd)
@@ -1258,7 +1259,7 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
         backup = backup_dir / f"{target.name}.{stamp}"
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb", closefd=False) as stream:
+        with os.fdopen(fd, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(original)
             stream.flush()
