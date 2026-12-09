@@ -169,3 +169,70 @@ def test_setup_enrollment_failure_preserves_config(
     with pytest.raises(ConfigError, match=failure):
         approve._setup(ctx, argparse.Namespace())
     assert config.read_bytes() == original
+
+
+@pytest.mark.parametrize("layout", ["missing", "mismatch", "matching", "configured"])
+def test_setup_existing_roster_without_local_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    import base64
+    import os
+
+    from safo import agentsfile, geminisign
+
+    tmp_path.chmod(0o700)
+    kind = "sk-ssh-ed25519@openssh.com"
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(kind.encode()) + field(b"x" * 32) + field(b"ssh:test")
+    encoded = base64.b64encode(blob).decode()
+    roster = tmp_path / "roster"
+    roster.write_text(
+        f'# safo: key1 require-pin\nkey1 namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" {kind} {encoded}\n'
+    )
+    revoked = tmp_path / "revoked"
+    revoked.write_text("")
+    config = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    config.write_bytes(original)
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", revoked)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    def fail_add(ctx: LocalContext, args: argparse.Namespace, bootstrap: bool) -> int:
+        assert not bootstrap
+        assert config.read_bytes() == original
+        return 7
+
+    monkeypatch.setattr(approve, "_setup_add", fail_add)
+    env = {"HOME": str(tmp_path)}
+    if layout != "missing":
+        ssh = tmp_path / ".ssh"
+        ssh.mkdir(mode=0o700)
+        handle = ssh / "safo-model-approval.pub"
+        if layout == "configured":
+            handle = tmp_path / "chosen.pub"
+            env["SAFO_APPROVAL_KEY"] = str(tmp_path / "chosen")
+        handle.write_text(f"{kind} {base64.b64encode(b'wrong').decode() if layout == 'mismatch' else encoded}\n")
+    output = Terminal()
+    ctx = LocalContext(output, env, dt.datetime.now(dt.UTC), stdin=Terminal("key\nno\n"))
+    args = argparse.Namespace(agents=str(config), agents_local=str(tmp_path / "local"))
+    expected = int(layout in ("matching", "configured"))
+    assert approve._setup_state(ctx, args)[1] == expected
+    doctor_output = Terminal()
+    doctor_ctx = LocalContext(doctor_output, env, dt.datetime.now(dt.UTC))
+    approve._doctor(doctor_ctx, args)
+    assert ("only one usable key" in doctor_output.getvalue()) == bool(expected)
+    if not expected:
+        assert approve._setup(ctx, args) == 7
+        assert config.read_bytes() == original
+        assert "Next step: safo approve keys add" in output.getvalue()
+    else:
+        approve._setup(ctx, args)
+        assert b"approval_method: key" in config.read_bytes()

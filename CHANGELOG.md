@@ -52,6 +52,8 @@
 
 ## Unreleased
 
+- Require a usable local key handle before guided setup selects key approval (#943).
+
 - Clarify the method confirmation rail, policy floor and configuration edit recovery.
 - Make guided approval setup safe to rerun and document terminal fallback (#943).
 

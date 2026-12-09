@@ -680,6 +680,32 @@ NO_FLOOR_NOTE = (
 )
 
 
+def usable_local_keys(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
+) -> tuple[list[geminisign.Enrolled], set[bytes]]:
+    blobs = set()
+    paths = list((ctx.home / ".ssh").glob("safo-model-approval*.pub"))
+    try:
+        configured_key = ctx.env.get("SAFO_APPROVAL_KEY", "") or load_agents_for(ctx, args).hooks.approval_key_file
+        if configured_key:
+            paths.append(Path(configured_key if configured_key.endswith(".pub") else configured_key + ".pub"))
+    except (OSError, ValueError, ConfigError):
+        pass
+    for path in paths:
+        try:
+            parts = path.read_text(encoding="ascii").split()
+            if len(parts) >= 2:
+                blobs.add(base64.b64decode(parts[1], validate=True))
+        except (OSError, ValueError, UnicodeError):
+            continue
+    usable = [
+        key
+        for key in roster.keys
+        if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
+    ]
+    return usable, blobs
+
+
 def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     failed = False
 
@@ -721,26 +747,7 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         except (OSError, ValueError, gemini.RefusedError):
             report("FAIL", "roster unavailable")
     if roster is not None:
-        blobs = set()
-        paths = list((ctx.home / ".ssh").glob("safo-model-approval*.pub"))
-        try:
-            configured_key = ctx.env.get("SAFO_APPROVAL_KEY", "") or load_agents_for(ctx, args).hooks.approval_key_file
-            if configured_key:
-                paths.append(Path(configured_key if configured_key.endswith(".pub") else configured_key + ".pub"))
-        except (OSError, ValueError, ConfigError):
-            pass
-        for path in paths:
-            try:
-                parts = path.read_text(encoding="ascii").split()
-                if len(parts) >= 2:
-                    blobs.add(base64.b64decode(parts[1], validate=True))
-            except (OSError, ValueError, UnicodeError):
-                continue
-        usable = [
-            key
-            for key in roster.keys
-            if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
-        ]
+        usable, blobs = usable_local_keys(ctx, args, roster)
         if not usable:
             report("FAIL", "no usable key has a local handle on this machine: nothing can sign here")
         elif len(usable) == 1:
@@ -1307,7 +1314,7 @@ def _setup_state(ctx: LocalContext, args: argparse.Namespace) -> tuple[str | Non
     trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
     try:
         roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
-        return method, sum(geminisign.unusable_reason(key, trust, roster) is None for key in roster.keys)
+        return method, len(usable_local_keys(ctx, args, roster)[0])
     except (OSError, ValueError, gemini.RefusedError):
         return method, None
 
@@ -1331,7 +1338,9 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     for name in ("agents", "agents_local"):
         setattr(options, name, getattr(args, name, ""))
     ctx.say("Current approval readiness:")
-    _doctor(ctx, options)
+    initial_result = _doctor(ctx, options)
+    if initial_result:
+        ctx.say("Readiness failures remain; setup will offer available corrective steps.")
     method, count = _setup_state(ctx, options)
     if count is None:
         raise ConfigError("roster unavailable; resolve doctor failures before setup")
@@ -1356,6 +1365,10 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say("To switch later, run safo approve setup.")
     else:
         if not count:
+            ctx.say(
+                "Next step: safo approve keys add"
+                + (" --bootstrap" if not os.path.lexists(hooks.MODEL_SIGNERS) else "")
+            )
             result = _setup_add(ctx, options, not os.path.lexists(hooks.MODEL_SIGNERS))
             if result:
                 return result
@@ -1363,7 +1376,10 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         if count is None:
             raise ConfigError("roster unavailable; resolve doctor failures before setup")
         if not count:
-            raise ConfigError("no usable key enrolled; approval method was not changed")
+            raise ConfigError(
+                "no usable key has a local handle on this machine: nothing can sign here; "
+                "enroll one with safo approve keys add"
+            )
         if method != "key":
             result = _method(ctx, options)
             if result:
@@ -1385,6 +1401,8 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
                 return result
             count += 1
     result = _doctor(ctx, options)
+    if result:
+        ctx.say("Readiness checks still fail; resolve the FAIL messages above.")
     floor, _ = hooks.approval_policy()
     if floor == "none":
         ctx.say(NO_FLOOR_NOTE)
