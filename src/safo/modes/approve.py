@@ -933,14 +933,39 @@ def _setup_add(ctx: LocalContext, args: argparse.Namespace, bootstrap: bool) -> 
     return run(ctx, options)
 
 
+SETUP_TERMINAL_GUIDE = (
+    ("safo approve method key", "Select hardware-key approval."),
+    ("safo approve keys add --bootstrap", "Enroll the first key in a new roster."),
+    ("safo approve keys add", "Enroll a spare on a different physical device."),
+    ("safo approve doctor", "Check readiness."),
+)
+
+
+def _setup_state(ctx: LocalContext, args: argparse.Namespace) -> tuple[str | None, int | None]:
+    method = load_agents_for(ctx, args).hooks.approval_method
+    if not os.path.lexists(hooks.MODEL_SIGNERS):
+        return method, 0
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    try:
+        roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        return method, sum(geminisign.unusable_reason(key, trust, roster) is None for key in roster.keys)
+    except (OSError, ValueError, gemini.RefusedError):
+        return method, None
+
+
 def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
         terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
     except (AttributeError, OSError, ValueError):
         terminal = False
-    if ctx.dry_run or not terminal:
-        raise ConfigError("setup requires terminal input and output")
+    if not terminal:
+        for command, explanation in SETUP_TERMINAL_GUIDE:
+            ctx.say(command)
+            ctx.say(explanation)
+        return 0
+    if ctx.dry_run:
+        raise ConfigError("setup cannot run in dry-run mode")
     parser = argparse.ArgumentParser(add_help=False)
     add_arguments(parser)
     options = parser.parse_args([])
@@ -948,18 +973,24 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         setattr(options, name, getattr(args, name, ""))
     ctx.say("Current approval readiness:")
     _doctor(ctx, options)
-    ctx.say("Choose an approval method:")
-    ctx.say("token: a typed word; the weakest method, a forged token can pass when it is enabled")
-    ctx.say("key: a hardware security key needs your PIN and a touch; recommended")
-    ctx.say("Method [key/token] (enter for key):")
-    choice = stream.readline().strip().lower()
-    if choice not in ("", "key", "token"):
-        raise ConfigError("choose key or token")
-    options.key_command = choice or "key"
-    options.accept_weaker = True
-    result = _method(ctx, options)
-    if result:
-        return result
+    method, count = _setup_state(ctx, options)
+    if count is None:
+        raise ConfigError("roster unavailable; resolve doctor failures before setup")
+    if method == "key":
+        options.key_command = "key"
+    else:
+        ctx.say("Choose an approval method:")
+        ctx.say("token: a typed word; the weakest method, a forged token can pass when it is enabled")
+        ctx.say("key: a hardware security key needs your PIN and a touch; recommended")
+        ctx.say("Method [key/token] (enter for key):")
+        choice = stream.readline().strip().lower()
+        if choice not in ("", "key", "token"):
+            raise ConfigError("choose key or token")
+        options.key_command = choice or "key"
+        options.accept_weaker = True
+        result = _method(ctx, options)
+        if result:
+            return result
     if options.key_command == "token":
         ctx.say("A typed word an agent could also type if it learns it; it proves nothing about who typed it.")
         ctx.say("To switch later, run safo approve setup.")
@@ -968,11 +999,13 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             result = _setup_add(ctx, options, True)
             if result:
                 return result
-        ctx.say(
-            "With ONE key a lost, reset or blocked key locks approvals. "
-            "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
-        )
-        while True:
+            count = 1
+        if count < 2:
+            ctx.say(
+                "With ONE key a lost, reset or blocked key locks approvals. "
+                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+            )
+        while count < 2:
             ctx.say("Enroll another key now? [yes/no] (enter for no):")
             answer = stream.readline().strip().lower()
             if answer in ("", "no", "n"):
@@ -982,6 +1015,7 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             result = _setup_add(ctx, options, False)
             if result:
                 return result
+            count += 1
     return _doctor(ctx, options)
 
 

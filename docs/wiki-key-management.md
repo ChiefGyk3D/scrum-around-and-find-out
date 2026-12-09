@@ -1,5 +1,31 @@
 # Manage model approval keys
 
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve method key
+safo approve keys add --bootstrap
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Point `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL` at copies of the agents files.
+- The trust directory has no environment override, so a bootstrap rehearsal needs a throwaway Linux user or a container (unverified).
+- Run the setup in the isolated environment, inspect readiness, then re-run it and check that completed steps are skipped.
+
+
 Enroll at least two hardware keys and keep the spare elsewhere. Use `list` to inspect labels, fingerprints and revocation state. Use `add` to enroll a replacement or spare, `revoke` to disable a lost key, and `remove` to remove a revoked key from the roster. Replace the example labels with your own.
 
 The list columns are `LABEL FINGERPRINT STATE ENROLLED`. The last column shows the date only for an exact `enrolled YYYY-MM-DD` comment with a valid calendar date; all other comments show `unknown`.

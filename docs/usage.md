@@ -1,5 +1,31 @@
 # Usage, routing and outcomes
 
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve method key
+safo approve keys add --bootstrap
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Point `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL` at copies of the agents files.
+- The trust directory has no environment override, so a bootstrap rehearsal needs a throwaway Linux user or a container (unverified).
+- Run the setup in the isolated environment, inspect readiness, then re-run it and check that completed steps are skipped.
+
+
 These commands turn "which agent should do this?" from a feeling into a measurement, and `safo hooks` makes Claude Code
 hold the lead to the answer. None of them dispatches anything: the lead reads the answer and decides.
 

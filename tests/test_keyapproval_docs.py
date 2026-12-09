@@ -165,3 +165,21 @@ def test_platform_checklist_safo_commands_parse() -> None:
             assert exc.value.code == 0
         else:
             parser.parse_args(command[1:])
+
+
+def test_guided_setup_commands_and_explanations() -> None:
+    import re
+    import shlex
+
+    from safo.cli import build_parser
+    from safo.modes.approve import SETUP_TERMINAL_GUIDE
+
+    root = Path(__file__).resolve().parents[1]
+    parser, _ = build_parser()
+    for name in ("key-approval.md", "key-approval-apply.md", "usage.md", "wiki-key-management.md"):
+        section = (root / "docs" / name).read_text().split("## Guided setup", 1)[1].split("## ", 1)[0]
+        for command in re.findall(r"safo approve [a-z -]+", section):
+            parser.parse_args(shlex.split(command.strip())[1:])
+        for command, explanation in SETUP_TERMINAL_GUIDE:
+            assert command in section
+            assert explanation in section

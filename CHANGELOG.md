@@ -30,6 +30,7 @@
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+- Make guided approval setup safe to rerun and document terminal fallback (#943).
 
 - Print enrollment scripts only for existing handles and remove scattered PIN directives with revoked keys (#941).
 

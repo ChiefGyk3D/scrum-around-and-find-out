@@ -1,6 +1,32 @@
 # Set up model approval with a hardware key
 
-These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve method key
+safo approve keys add --bootstrap
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Point `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL` at copies of the agents files.
+- The trust directory has no environment override, so a bootstrap rehearsal needs a throwaway Linux user or a container (unverified).
+- Run the setup in the isolated environment, inspect readiness, then re-run it and check that completed steps are skipped.
+
+
+The manual procedure below is the fallback; its scripts remain available. These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.
 
 1. Enroll the attached security key. Choose an absolute path for its local key handle and set a passphrase when prompted.
    This creates a handle and a public key; the signing secret stays on the hardware. Do not overwrite an existing key.

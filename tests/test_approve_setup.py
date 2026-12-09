@@ -28,6 +28,7 @@ def test_setup_fresh_key_and_warning(tmp_path: Path, monkeypatch: pytest.MonkeyP
     ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nyes\nno\n"))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda ctx, args: (None, 0))
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "roster")
     monkeypatch.setattr(approve, "_doctor", lambda ctx, args: record(calls, "doctor", 0))
     monkeypatch.setattr(approve, "_method", lambda ctx, args: record(calls, "method:" + args.key_command, 0))
@@ -46,6 +47,7 @@ def test_setup_token_and_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("token\n"))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda ctx, args: (None, 0))
     monkeypatch.setattr(approve, "_doctor", lambda ctx, args: record(calls, "doctor", 0))
     monkeypatch.setattr(approve, "_method", lambda ctx, args: record(calls, "method:" + args.key_command, 7))
     assert approve._setup(ctx, argparse.Namespace()) == 7
@@ -62,6 +64,7 @@ def test_setup_decline_spare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nno\n"))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda ctx, args: (None, 0))
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", tmp_path / "roster")
     monkeypatch.setattr(approve, "_doctor", lambda ctx, args: record(calls, "doctor", 0))
     monkeypatch.setattr(approve, "_method", lambda ctx, args: record(calls, "method", 0))
@@ -69,3 +72,43 @@ def test_setup_decline_spare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert approve._setup(ctx, argparse.Namespace()) == 0
     assert calls == ["doctor", "method", "bootstrap", "doctor"]
     assert "ONE key" in output.getvalue() and "stored apart" in output.getvalue()
+
+
+def test_setup_nonterminal_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    config = tmp_path / "config"
+    config.write_text("unchanged")
+    before = (set(tmp_path.rglob("*")), hashlib.sha256(config.read_bytes()).digest())
+    out = io.StringIO()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=io.StringIO())
+    monkeypatch.setattr(approve, "_doctor", lambda *args: pytest.fail("doctor called"))
+    monkeypatch.setattr(approve, "_method", lambda *args: pytest.fail("method called"))
+    monkeypatch.setattr(approve, "_setup_add", lambda *args: pytest.fail("add called"))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    commands = [
+        "safo approve method key",
+        "safo approve keys add --bootstrap",
+        "safo approve keys add",
+        "safo approve doctor",
+    ]
+    assert [line for line in out.getvalue().splitlines() if line.startswith("safo approve ")] == commands
+    assert (set(tmp_path.rglob("*")), hashlib.sha256(config.read_bytes()).digest()) == before
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_setup_rerun_only_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    out = Terminal()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("no\n"))
+    roster = tmp_path / "roster"
+    roster.write_text("existing")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda ctx, args: ("key", count))
+    calls: list[str] = []
+    monkeypatch.setattr(approve, "_doctor", lambda *args: record(calls, "doctor", 0))
+    monkeypatch.setattr(approve, "_method", lambda *args: pytest.fail("method called"))
+    monkeypatch.setattr(approve, "_setup_add", lambda *args: pytest.fail("add called"))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    assert ("Enroll another key now?" in out.getvalue()) == (count == 1)
+    assert calls == ["doctor", "doctor"]
