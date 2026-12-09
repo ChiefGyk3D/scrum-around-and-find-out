@@ -24,6 +24,7 @@ safo approve CHALLENGE_ID
 safo approve doctor
 safo approve method [key|token] [--check] [--accept-weaker]  # report, preview or select the approval method
 safo approve keys list
+safo approve keys add --bootstrap --label first  # initial enrollment when the trust directory is absent or empty
 safo approve keys add --label replacement
 safo approve keys add --check replacement
 safo approve keys revoke LABEL

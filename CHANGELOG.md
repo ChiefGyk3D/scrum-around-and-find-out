@@ -2,6 +2,7 @@
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 
 - Add initial key enrollment with a guarded bootstrap transaction.
+- Verify bootstrap rollback and clarify recovery for an absent roster.
 - Approval method selection uses the local overlay beside the selected base configuration.
 
 - Add method reporting and guarded configuration changes (#943).

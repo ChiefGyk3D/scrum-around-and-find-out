@@ -527,3 +527,72 @@ def test_bootstrap_existing_directory_survives_failure(tmp_path: Path) -> None:
     assert process.returncode != 0
     assert directory.is_dir() and not list(directory.iterdir())
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("after_revoked", [False, True])
+def test_bootstrap_rolls_back_written_files(tmp_path: Path, existing: bool, after_revoked: bool) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    if existing:
+        directory.mkdir(mode=0o700)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    marker = "made_rev=1\n" if after_revoked else "made_roster=1\n"
+    assert marker in script
+    script = script.replace(marker, marker + "false\n", 1)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    if existing:
+        assert list(directory.iterdir()) == []
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def test_bootstrap_refusal_preserves_foreign_file(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir()
+    before = sorted(p.name for p in tmp_path.iterdir())
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    marker = "flock -x -w 10 9\n"
+    assert marker in script
+    script = script.replace(marker, marker + 'printf foreign > "$dir/foreign"\n', 1)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert [(p.name, p.read_text()) for p in directory.iterdir()] == [("foreign", "foreign")]
+
+
+def test_bootstrap_failure_before_writes_preserves_parent(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    before = sorted(p.name for p in tmp_path.iterdir())
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    marker = 'check_dir "$walk"\n'
+    assert marker in script
+    script = script.replace(marker, marker + "false\n", 1)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == before

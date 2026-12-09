@@ -71,10 +71,11 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
 
 3. Use the configured approval token only as needed, with the owner's recorded approval and reason in the dispatch brief. Expected: token approval permits the intended gated dispatch under the existing guard rules.
 
-4. Enroll new keys and read back the roster.
+4. If the roster is absent, and the trust directory is absent or empty, enroll the first key with bootstrap. Otherwise use the normal add command. Enroll a second key and read back the roster.
 
    ```sh
-   safo approve keys add --label newkey
+   safo approve keys add --bootstrap --label newkey
+   # For an existing roster instead: safo approve keys add --label newkey
    safo approve keys add --label spare
    safo approve keys list
    ```
