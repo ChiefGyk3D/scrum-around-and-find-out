@@ -93,9 +93,7 @@ def test_method_default_overlay_is_adjacent_to_base(tmp_path: Path, monkeypatch:
     base = config / "agents.yaml"
     base.write_text("version: 1\nagents: {}\nshapes: {}\n")
     out, err = io.StringIO(), io.StringIO()
-    code = cli.main(
-        ["approve", "method", "key"], env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)}, out=out, err=err
-    )
+    code = cli.main(["approve", "method", "key", "--agents", str(base)], env={"HOME": str(tmp_path)}, out=out, err=err)
     assert code == 0, err.getvalue()
     overlay = config / "agents.local.yaml"
     assert overlay.read_text() == "hooks:\n  approval_method: key\n"
@@ -129,7 +127,7 @@ def test_method_terminal_confirmation(
     monkeypatch.setattr(builtins, "open", terminal_open)
     out = io.StringIO()
     code = cli.main(
-        ["approve", "method", "token", "--accept-weaker"],
+        ["approve", "method", "token", "--accept-weaker", "--file", str(base)],
         env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
         out=out,
         err=io.StringIO(),
@@ -167,8 +165,8 @@ def test_method_adds_to_empty_hooks_mapping(tmp_path: Path, monkeypatch: pytest.
     err = io.StringIO()
     assert (
         cli.main(
-            ["approve", "method", "key"],
-            env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)},
+            ["approve", "method", "key", "--agents", str(base)],
+            env={"HOME": str(tmp_path)},
             out=io.StringIO(),
             err=err,
         )
@@ -196,3 +194,57 @@ def test_method_refuses_environment_override(tmp_path: Path, monkeypatch: pytest
     )
     assert "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set" in err.getvalue()
     assert base.read_bytes() == original
+
+
+@pytest.mark.parametrize("names", [("SAFO_AGENTS",), ("SAFO_AGENTS_LOCAL",), ("SAFO_AGENTS", "SAFO_AGENTS_LOCAL")])
+def test_method_override_refusal_and_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    local = tmp_path / "agents.local.yaml"
+    local.write_text("hooks: {}\n")
+    env = {"HOME": str(tmp_path), **{name: str(base if name == "SAFO_AGENTS" else local) for name in names}}
+    before = (base.read_bytes(), local.read_bytes())
+    err = io.StringIO()
+    assert cli.main(["approve", "method", "key"], env=env, out=io.StringIO(), err=err) != 0
+    assert (
+        "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set; the guard reads its own configuration, "
+        "so edit it explicitly: pass --file PATH or unset the variable" in err.getvalue()
+    )
+    assert (base.read_bytes(), local.read_bytes()) == before
+    out = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "method", "--agents", str(base), "--agents-local", str(local)],
+            env=env,
+            out=out,
+            err=io.StringIO(),
+        )
+        == 0
+    )
+    assert "note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set" in out.getvalue()
+
+
+def test_method_explicit_file_and_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    local = tmp_path / "agents.local.yaml"
+    local.write_text("hooks: {}\n")
+    env = {"HOME": str(tmp_path), "SAFO_AGENTS": "/missing"}
+    out, err = io.StringIO(), io.StringIO()
+    assert cli.main(["approve", "method", "key", "--file", str(local)], env=env, out=out, err=err) == 0, err.getvalue()
+    assert "approval_method: key" in local.read_text()
+    assert "file: ~/" in out.getvalue() and "backup: ~/" in out.getvalue()
+    assert str(tmp_path) not in out.getvalue()
+    link = tmp_path / "link"
+    link.symlink_to(base)
+    for path in ("relative", str(link), str(tmp_path / "missing")):
+        assert (
+            cli.main(["approve", "method", "key", "--file", path], env=env, out=io.StringIO(), err=io.StringIO()) != 0
+        )

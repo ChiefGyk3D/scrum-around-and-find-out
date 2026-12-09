@@ -95,6 +95,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label", default=None)
     parser.add_argument("--check", nargs="?", const="__method_check__", default="")
     parser.add_argument("--accept-weaker", action="store_true")
+    parser.add_argument("--file", default="")
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
@@ -860,20 +861,42 @@ def _atomic_method_write(path: Path, content: bytes, mode: int) -> None:
 
 
 def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
-    base, local = agents_path(ctx, args), local_path(ctx, args)
-    config = load_agents_for(ctx, args).hooks
+    value = args.key_command
+    overridden = bool(ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL"))
+    if value is not None and overridden and not args.file:
+        raise ConfigError(
+            "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set; the guard reads its own configuration, "
+            "so edit it explicitly: pass --file PATH or unset the variable"
+        )
+    if args.file:
+        target_file = Path(args.file)
+        try:
+            valid = target_file.is_absolute() and stat.S_ISREG(target_file.lstat().st_mode)
+        except OSError:
+            valid = False
+        if not valid:
+            raise ConfigError("--file must name an absolute path to an existing regular file")
+        if target_file.name == "agents.local.yaml":
+            base, local = target_file.with_name("agents.yaml"), target_file
+        else:
+            base, local = target_file, target_file.with_name("agents.local.yaml")
+    else:
+        base, local = agents_path(ctx, args), local_path(ctx, args)
+    config = load_with_base(base, local)[0].hooks
     source = approval_method_source(base, local)
     count = hooks.enrolled_key_count()
     current = hooks.effective_method(config, count)
-    value = args.key_command
     if args.key_label or args.check not in ("", "__method_check__"):
         raise ConfigError("use approve method [key|token] [--check]")
     if value is None:
-        ctx.say(f"effective method: {current}; source: {source if source else 'default'}")
+        shown_source = str(source).replace(str(ctx.home) + "/", "~/") if source else "default"
+        ctx.say(f"effective method: {current}; source: {shown_source}")
+        if overridden:
+            ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
         return 0
     if value not in ("key", "token"):
         raise ConfigError("use approve method [key|token] [--check]")
-    target = source or local
+    target = target_file if args.file else source or local
     original = target.read_bytes() if target.exists() else b""
     updated = _method_text(original, value)
     result, _ = load_with_base(base, local, candidate=(target, updated))
@@ -884,7 +907,8 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
         raise ConfigError("policy unavailable; see docs/key-approval-recovery.md")
     if value == "token" and floor == "key":
         raise ConfigError("key policy floor cannot be overridden; see docs/key-approval-recovery.md")
-    ctx.say(f"file: {target}; old value: {config.approval_method or 'default'}; new value: {value}")
+    shown_target = str(target).replace(str(ctx.home) + "/", "~/")
+    ctx.say(f"file: {shown_target}; old value: {config.approval_method or 'default'}; new value: {value}")
     if args.check:
         return 0
     if value == "token" and current == "key" and (count is None or count > 0):
@@ -916,7 +940,8 @@ def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())
-        ctx.say(f"backup: {backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
+        shown_backup = str(backup).replace(str(ctx.home) + "/", "~/")
+        ctx.say(f"backup: {shown_backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
         try:
             _atomic_method_write(target, updated, mode)
             if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():

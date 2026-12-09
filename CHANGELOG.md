@@ -1,6 +1,8 @@
 # Changelog
 - Enroll and verify a usable approval key before recording the key method in guided setup (#943).
 
+- Fix (#943): refuse ambiguous environment overrides when selecting an approval method and allow an explicit file.
+
 - Explain the root policy boundary and warn when enrolled keys lack a policy floor.
 - Add an interactive approval setup wizard with spare-key guidance (#943).
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).

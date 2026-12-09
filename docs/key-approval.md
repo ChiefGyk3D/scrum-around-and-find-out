@@ -253,3 +253,5 @@ empty, and its parent path must have safe ownership and permissions. The command
 creates both trust files and verifies them after enrollment. Use `--label` and
 `--key` to choose a label and handle; `--print-script` requires an existing
 handle. Later enrollments use `safo approve keys add` without bootstrap.
+
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. An overlay is checked with its adjacent base; preview with `--check`.
