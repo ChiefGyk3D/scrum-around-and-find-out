@@ -1,5 +1,6 @@
 # Changelog
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
+- Key management refuses explicitly empty labels before generating a key.
 - Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
 - Fix (#947): validate the approval key before asking for confirmation or a reason.
 - Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.

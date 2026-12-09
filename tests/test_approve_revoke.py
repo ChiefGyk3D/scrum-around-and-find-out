@@ -316,28 +316,52 @@ def test_lockout_counts_only_current_approval_keys(case: str, monkeypatch: pytes
     assert approve.lockout_blocks(geminisign.Roster((key, second), frozenset(), True), key) == (case != "valid")
 
 
-@pytest.mark.parametrize("override", ["env", "cli", "unreadable", "policy"])
+@pytest.mark.parametrize("command", ["revoke", "remove"])
+@pytest.mark.parametrize("override", ["env", "env_local", "cli", "cli_local", "unreadable", "policy"])
 def test_lockout_token_requires_authoritative_config_and_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_keys: tuple[geminisign.Enrolled, Path], override: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup_keys: tuple[geminisign.Enrolled, Path],
+    override: str,
+    command: str,
 ) -> None:
     from types import SimpleNamespace
 
     key, _ = setup_keys
-    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
+    monkeypatch.setattr(
+        geminisign,
+        "load_roster",
+        lambda *a, **kw: geminisign.Roster(
+            (key,), frozenset({key.fingerprint}) if command == "remove" else frozenset(), True
+        ),
+    )
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("key" if override == "policy" else "none", frozenset()))
     monkeypatch.setattr(approve, "_revoke_key", lambda *a: 0)
+    monkeypatch.setattr(approve, "_remove_key", lambda *a: 0)
     config = tmp_path / "token"
     config.write_text("hooks:\n  approval_method: token\n")
 
     def load(ctx: LocalContext, args: argparse.Namespace) -> object:
         if override == "unreadable":
             raise OSError("unreadable")
-        method = "token" if override == "policy" or args.agents or ctx.env.get("SAFO_AGENTS") else "key"
+        method = (
+            "token"
+            if override == "policy"
+            or args.agents
+            or args.agents_local
+            or ctx.env.get("SAFO_AGENTS")
+            or ctx.env.get("SAFO_AGENTS_LOCAL")
+            else "key"
+        )
         return SimpleNamespace(hooks=SimpleNamespace(approval_method=method))
 
     monkeypatch.setattr(approve, "load_agents_for", load)
     env = {"HOME": str(tmp_path)}
-    args = ["approve", "keys", "revoke", "one"]
+    args = ["approve", "keys", command, "one"]
+    if override == "env_local":
+        env["SAFO_AGENTS_LOCAL"] = str(config)
+    if override == "cli_local":
+        args += ["--agents-local", str(config)]
     if override == "env":
         env["SAFO_AGENTS"] = str(config)
     if override == "cli":

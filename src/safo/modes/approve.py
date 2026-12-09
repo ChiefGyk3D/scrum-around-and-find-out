@@ -36,7 +36,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--label", default="")
+    parser.add_argument("--label", default=None)
     parser.add_argument("--check", default="")
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--key", default="")
@@ -228,7 +228,7 @@ echo 'read-back verified'
 
 
 def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
-    label = args.label or "key-" + secrets.token_hex(4)
+    label = args.label if args.label is not None else "key-" + secrets.token_hex(4)
     if not geminisign.LABEL.fullmatch(label):
         raise ConfigError("invalid key label")
     if any(key.label == label for key in roster.keys):

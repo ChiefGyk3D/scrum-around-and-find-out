@@ -278,4 +278,4 @@ contains PIN and passphrase prompt strings. Classification from those strings is
 inferred. Linux prefers zenity then kdialog, macOS uses osascript, and supported
 systems fall back to a terminal; Windows uses PowerShell on a best-effort basis.
 
-Use `--print-script` to review without applying. The script is passed directly to sudo and never exists as a file, so it cannot be swapped on disk. The command verifies the resulting trust file after sudo exits.
+For key management, use `--print-script` to review without applying. The command displays the script for terminal confirmation and passes it directly to sudo in memory. It locks the update, verifies a backup, replaces the trust file atomically and checks the result after sudo exits. See [key management](wiki-key-management.md) for labels and lockout recovery.

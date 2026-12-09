@@ -11,7 +11,7 @@ These are owner-operated steps. They modify the trust files and the guard config
 
 2. Create the trust directory and files as root. If either file already exists, preserve it and append the new signer
    through your normal reviewed root edit; do not overwrite the revocation list. Each signer has a unique lowercase
-   label. The namespace restriction is required. The files must be regular files owned by root, not writable by group
+   label containing only letters, digits, dots, underscores and hyphens, beginning with a letter or digit and at most 64 characters. The namespace restriction is required. The files must be regular files owned by root, not writable by group
    or others, and their parent directories must be owned by root or the current user and not writable by others.
 
    For a first installation, after confirming both files do not exist:

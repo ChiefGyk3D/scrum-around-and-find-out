@@ -163,7 +163,7 @@ The signing key is selected in order: `--key`, `SAFO_APPROVAL_KEY`, then `hooks.
 
 Approval tests isolate trust paths and reject access to machine trust and key locations.
 
-Removing or revoking a key requires confirmation if no currently usable approval key would remain, unless the default configuration selects token approval and the root policy permits it. A usable key must be unrevoked, within its validity window, bound to the model approval namespace, and require a PIN. Configuration overrides cannot establish the token exception. Enable token approval or add another key to recover. To deliberately proceed, pass `--i-understand-lockout` and type `lock out all keys` at a terminal; input and output must both be terminals. When the method is omitted, the existing enrollment-sensitive default applies.
+Removing or revoking a key requires confirmation if no currently usable approval key would remain, unless the authoritative configuration explicitly selects token approval and the root policy permits it. An unreadable authoritative configuration fails closed. A usable key must be unrevoked, within its validity window, bound to the model approval namespace, and require a PIN. Configuration overrides cannot establish the token exception. Enable token approval or add another key to recover. To deliberately proceed, pass `--i-understand-lockout` and type `lock out all keys` at a terminal; input and output must both be terminals. When the method is omitted, the existing enrollment-sensitive default applies.
 
 ## Key management
 

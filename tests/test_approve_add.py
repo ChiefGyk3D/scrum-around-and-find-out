@@ -2,6 +2,7 @@
 """Enrollment refuses duplicate labels before invoking external commands."""
 
 import io
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -194,3 +195,84 @@ def test_check_enrollment(
         assert out.getvalue() == f"new {keys[0].fingerprint} enrolled 2026-12-08\n"
     else:
         assert not out.getvalue()
+
+
+def test_explicit_empty_label_refused_before_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((), frozenset(), True))
+    monkeypatch.setattr(secrets, "token_hex", lambda *a: pytest.fail("unexpected generation"))
+    before = set(tmp_path.rglob("*"))
+    err = io.StringIO()
+    assert cli.main(["approve", "keys", "add", "--label", ""], env={"HOME": str(tmp_path)}, err=err) != 0
+    assert "invalid key label" in err.getvalue()
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("command", ["add", "revoke", "remove"])
+@pytest.mark.parametrize("label", ["--force", "-x", "bad\nlabel", "Upper", "a/b", ""])
+def test_invalid_labels_do_not_generate_or_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, label: str
+) -> None:
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((), frozenset(), True))
+    monkeypatch.setattr(secrets, "token_hex", lambda *a: pytest.fail("unexpected generation"))
+    before = set(tmp_path.rglob("*"))
+    args = ["approve", "keys", command]
+    args += ["--label=" + label] if command == "add" else ["--", label]
+    assert cli.main(args, env={"HOME": str(tmp_path)}, out=io.StringIO(), err=io.StringIO()) != 0
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_duplicate_fingerprint_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"sk-ssh-ed25519@openssh.com") + field(b"x" * 32) + field(b"ssh:test")
+    encoded = base64.b64encode(blob).decode()
+    namespace = geminisign.MODEL_APPROVAL_NAMESPACE
+    text = f'# safo: old require-pin\nold namespaces="{namespace}" sk-ssh-ed25519@openssh.com {encoded}\n'
+    key = geminisign.parse_signers(text, enroll_namespace=namespace)[0]
+    monkeypatch.setattr(geminisign, "load_roster", lambda *a, **kw: geminisign.Roster((key,), frozenset(), True))
+    handle = tmp_path / "handle"
+    handle.write_text("handle")
+    Path(str(handle) + ".pub").write_text(f"sk-ssh-ed25519@openssh.com {encoded}\n")
+    before = set(tmp_path.rglob("*"))
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "keys", "add", "--label", "new", "--key", str(handle), "--print-script"],
+            env={"HOME": str(tmp_path)},
+            out=io.StringIO(),
+            err=err,
+        )
+        != 0
+    )
+    assert "duplicate fingerprint" in err.getvalue()
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_reenrolled_fingerprint_remains_revoked_in_verifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    from types import SimpleNamespace
+
+    from safo import gemini
+
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"sk-ssh-ed25519@openssh.com") + field(b"x" * 32) + field(b"ssh:test")
+    encoded = base64.b64encode(blob).decode()
+    namespace = geminisign.MODEL_APPROVAL_NAMESPACE
+    signers = tmp_path / "signers"
+    revoked = tmp_path / "revoked"
+    signers.write_text(f'# safo: new require-pin\nnew namespaces="{namespace}" sk-ssh-ed25519@openssh.com {encoded}\n')
+    revoked.write_text(f"sk-ssh-ed25519@openssh.com {encoded}\n")
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    monkeypatch.setattr(
+        geminisign, "parse_signature", lambda _: SimpleNamespace(namespace=namespace, hashalg="sha256", blob=blob)
+    )
+    monkeypatch.setattr(
+        geminisign, "_ssh_keygen_verify", lambda *a, **kw: pytest.fail("revoked key reached verification")
+    )
+    with pytest.raises(gemini.RefusedError, match="revoked"):
+        geminisign.verify(geminisign.Trust(signers, revoked), b"brief", "signature", namespace=namespace)
