@@ -394,3 +394,12 @@ def test_add_new_handle_generates_and_prepares_update(tmp_path: Path, monkeypatc
         == 0
     )
     assert len(calls) == 1 and calls[0][0] == "ssh-keygen"
+
+
+def test_add_missing_roster_points_to_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    signers = tmp_path / "missing-signers"
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", signers)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(["approve", "keys", "add"], env={"HOME": str(tmp_path)}, out=out, err=err)
+    assert code != 0
+    assert "--bootstrap" in err.getvalue()
