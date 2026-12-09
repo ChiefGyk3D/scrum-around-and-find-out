@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,6 +135,18 @@ def test_askpass_path_checks_location_and_permissions(tmp_path: Path, monkeypatc
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_text("safe", encoding="utf-8")
     script.symlink_to(elsewhere)
+    assert askpass.askpass_path() is None
+
+
+def test_askpass_path_without_getuid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "safo-askpass"
+    script.write_text("safe", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(askpass, "os", SimpleNamespace(access=lambda *_: True, X_OK=1))
+    assert askpass.askpass_path() == str(script)
+    script.chmod(0o775)
     assert askpass.askpass_path() is None
 
 

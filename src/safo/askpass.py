@@ -132,7 +132,12 @@ def askpass_path() -> str | None:
     path = Path(sys.executable).absolute().parent / "safo-askpass"
     try:
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+        getuid = getattr(os, "getuid", None)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or (getuid is not None and info.st_uid not in (0, getuid()))
+            or info.st_mode & 0o022
+        ):
             return None
         if not os.access(path, os.X_OK):
             return None
