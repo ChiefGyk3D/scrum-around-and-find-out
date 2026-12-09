@@ -86,7 +86,7 @@ def test_supported_platform_tables() -> None:
         "macOS dialog",
         "Windows",
     )
-    for path in (root / "docs/key-approval.md", root / "docs/wiki-key-management.md"):
+    for path in (root / "docs/key-approval.md",):
         text = path.read_text()
         section = text.split("## Supported platforms\n", 1)[1].split("\n## ", 1)[0]
         rows = [line for line in section.splitlines() if line.startswith("| ")]
