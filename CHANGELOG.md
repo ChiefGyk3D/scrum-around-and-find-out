@@ -16,6 +16,10 @@
 
 ## Unreleased
 
+- Correct the key approval platform status and verification checklist.
+
+- Document hardware-key prompt support and platform verification.
+
 - Document the standalone prompt helper and its current approval integration boundary.
 
 - Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.

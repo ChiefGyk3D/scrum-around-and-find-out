@@ -27,6 +27,38 @@ When the agents configuration is loaded, its approval settings decide which know
 
 The `safo-askpass` helper supplies hidden PIN and passphrase prompts during key approval. Its dialog shows the prompt, model, brief digest prefix and expiry. It displays the prompt and supplied context in bounded text; the owner must read both before entering a secret because a same-user process can request a prompt. The helper should run only from the owner's own command. On Linux it selects zenity then kdialog, falling back to a terminal when available. macOS uses its native dialog, then a terminal. Windows support is second class and best effort through PowerShell; it may be unavailable.
 
+## Supported platforms
+
+Confirmation and reason require terminal input and output on every platform.
+
+| Platform | Passphrase and PIN prompt | Confirmation and reason | Status | How verified |
+| --- | --- | --- | --- | --- |
+| Linux desktop with a terminal | Terminal; `SSH_ASKPASS_REQUIRE=never` | Terminal | verified 2026-12-08, OpenSSH_10.6p2, hardware key, terminal prompts | Owner recorded a run with a hardware key |
+| Linux desktop dialog with `--gui` | zenity first, then kdialog; needs `DISPLAY` or `WAYLAND_DISPLAY`; any desktop where zenity or kdialog runs | Terminal | unverified | Awaiting a recorded run |
+| Linux without a display | Terminal only; `--gui` reports: Graphical display unavailable; run in a terminal with --no-gui. | Terminal | unverified | Awaiting a recorded run |
+| macOS terminal | Terminal; `SSH_ASKPASS_REQUIRE=never` | Terminal | unverified | Awaiting a recorded run |
+| macOS dialog | osascript | Terminal | unverified | Awaiting a recorded run |
+| Windows | PowerShell dialog backend exists but is untested | The signing flow cannot meet its terminal requirement | unverified | Not expected to work until a Windows terminal check exists |
+
+Security keys require an OpenSSH build with security-key support. Some operating-system builds of OpenSSH lack it; `ssh-keygen -t ed25519-sk` failing with an unsupported-key-type error is the sign (unverified against vendor documentation).
+
+A row becomes verified only after a recorded run with the date.
+
+### How to verify a platform
+
+Run the support probe using a throwaway path in a new empty temporary directory, then inspect the command help and list pending challenges read-only:
+
+```sh
+probe_dir=$(mktemp -d)
+ssh-keygen -t ed25519-sk -f "$probe_dir/probe"
+safo approve --help
+safo approve --list
+```
+
+Key listing arrives with the key management commands.
+
+The probe creates key files in the temporary directory if successful. Record the date, tool and version, hardware key, and prompt path for a completed platform run.
+
 ## Signed record and verifier
 
 Use the existing canonical JSON function: sorted keys, no whitespace and ASCII
