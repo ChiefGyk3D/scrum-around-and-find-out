@@ -20,3 +20,23 @@ def test_policy_print_script_for_new_floor(tmp_path: Path, monkeypatch: pytest.M
     )
     assert result == 0, err.getvalue()
     assert "flock" in out.getvalue()
+
+
+def test_policy_script_transaction() -> None:
+    script = approve._floor_script(Path("/etc/safo/approval-policy.json"), "a" * 64, frozenset({"model"}))
+    for part in ("flock -x", "sha256sum", "policy-backup.XXXXXX", "mv -f --", "read-back failed", "rollback failed"):
+        assert part in script
+    assert "hostname" not in script
+    assert "/home/" not in script
+
+
+def test_policy_rejects_other_floor() -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["approve", "policy", "--floor", "token"], out=io.StringIO(), err=io.StringIO())
+    assert exc.value.code == 2
+
+
+def test_policy_without_print_is_stub() -> None:
+    out = io.StringIO()
+    assert cli.main(["approve", "policy", "--floor", "key"], out=out, err=io.StringIO()) == 2
+    assert "not implemented in this slice" in out.getvalue()

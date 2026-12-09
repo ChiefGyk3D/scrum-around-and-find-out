@@ -270,3 +270,5 @@ Existing method files use an atomic exchange to detect a concurrent edit. Before
 An internal method write without the identity and digest needed to guard an existing configuration is refused.
 
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
+
+The `safo approve policy --floor key --print-script` command prints a review-only policy transaction. Applying it through the command is not implemented yet (#973).

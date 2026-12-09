@@ -10,6 +10,7 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -149,6 +150,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--accept-weaker", action="store_true")
     parser.add_argument("--allow-unlocked-replace", action="store_true")
     parser.add_argument("--file", default="")
+    parser.add_argument("--floor", choices=("key",))
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
@@ -437,6 +439,74 @@ replaced=1
 [ "$(stat -c %a "$roster")" = "$orig_mode" ] || {{ echo 'read-back mode mismatch' >&2; exit 1; }}
 [ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || {{ echo 'read-back owner mismatch' >&2; exit 1; }}
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+echo 'read-back verified'
+"""
+
+
+def _floor_script(target: Path, before: str | None, models: frozenset[str]) -> str:
+    """Build a reviewable policy replacement transaction."""
+    content = (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
+    encoded = base64.b64encode(content).decode()
+    after = hashlib.sha256(content).hexdigest()
+    expected = before or "absent"
+    return f"""#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH
+umask 077
+set -eu
+target={shlex.quote(str(target))}
+directory={shlex.quote(str(target.parent))}
+[ ! -L "$directory" ] && [ -d "$directory" ] &&
+    [ "$(stat -c '%u %a' "$directory")" = '0 755' ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+exec 9<"$directory"
+flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
+expected={expected}
+backup=''
+if [ "$expected" = absent ]; then
+    [ ! -e "$target" ] && [ ! -L "$target" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
+else
+    [ ! -L "$target" ] && [ -f "$target" ] || {{ echo 'unsafe policy' >&2; exit 1; }}
+    orig_mode=$(stat -c %a "$target")
+    orig_owner=$(stat -c %u:%g "$target")
+    [ "$orig_mode" = 644 ] && [ "$orig_owner" = 0:0 ] || {{ echo 'unsafe policy metadata' >&2; exit 1; }}
+    [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
+    backup=$(mktemp "$directory/policy-backup.XXXXXX")
+    cat "$target" > "$backup"
+    [ "$(sha256sum "$backup" | cut -d' ' -f1)" = "$expected" ] || {{ echo 'backup failed' >&2; exit 1; }}
+fi
+temp=''
+replaced=0
+cleanup() {{
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
+        if [ "$expected" = absent ]; then
+            unlink "$target" || echo 'rollback failed' >&2
+        else
+            restore=$(mktemp "$directory/policy-restore.XXXXXX") || {{ echo 'rollback failed' >&2; exit 1; }}
+            if cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
+                chown "$orig_owner" "$restore" && mv -f -- "$restore" "$target" &&
+                [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ]; then
+                :
+            else
+                echo 'rollback failed' >&2
+            fi
+        fi
+    fi
+    [ -z "$temp" ] || [ ! -e "$temp" ] || unlink "$temp"
+    exit "$status"
+}}
+trap cleanup EXIT
+temp=$(mktemp "$directory/policy-new.XXXXXX")
+printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
+chmod 644 "$temp"
+chown 0:0 "$temp"
+[ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
+mv -f -- "$temp" "$target"
+replaced=1
+[ "$(stat -c '%u:%g %a' "$target")" = '0:0 644' ] &&
+    [ "$(sha256sum "$target" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 echo 'read-back verified'
 """
 
@@ -1508,6 +1578,19 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "policy":
+        if args.floor != "key" or args.key_command or args.key_label:
+            raise ConfigError("use approve policy --floor key")
+        if not args.print_script:
+            ctx.say("not implemented in this slice")
+            return 2
+        target = Path(hooks.APPROVAL_POLICY_PATH)
+        floor, models = hooks.approval_policy()
+        if floor == "invalid":
+            raise ConfigError("invalid approval policy")
+        before = hashlib.sha256(target.read_bytes()).hexdigest() if floor == "key" else None
+        ctx.out.write(_floor_script(target, before, models))
+        return 0
     if args.challenge == "setup":
         if (
             args.key_command
