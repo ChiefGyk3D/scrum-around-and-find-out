@@ -172,3 +172,16 @@ def test_method_adds_to_empty_hooks_mapping(tmp_path: Path, monkeypatch: pytest.
         == 0
     ), err.getvalue()
     assert "# preserve" in overlay.read_text()
+
+
+def test_method_refuses_environment_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    original = b"version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n"
+    base.write_bytes(original)
+    err = io.StringIO()
+    assert cli.main(["approve", "method", "key"], env={"HOME": str(tmp_path), "SAFO_AGENTS": str(base)}, out=io.StringIO(), err=err) != 0
+    assert "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set" in err.getvalue()
+    assert base.read_bytes() == original
