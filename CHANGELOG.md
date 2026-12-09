@@ -1,5 +1,8 @@
 # Changelog
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
+
+- Add read-only key readiness diagnostics with `safo approve doctor`.
+
 - Preserve and verify trust file mode and owner during key changes and rollback (#941).
 - Key management refuses explicitly empty labels before generating a key.
 - Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.

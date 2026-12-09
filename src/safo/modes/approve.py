@@ -420,7 +420,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
 
 
-def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled) -> bool:
+def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled | None) -> bool:
     """Whether removing or revoking this key leaves no usable approval key."""
     now = _clock()
     for candidate in roster.keys:
@@ -533,7 +533,128 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
 
 
+def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
+    failed = False
+
+    def report(level: str, message: str) -> None:
+        nonlocal failed
+        failed |= level == "FAIL"
+        ctx.say(f"{level} {message}")
+
+    roster = None
+    safe = True
+    for name, path in (("roster", hooks.MODEL_SIGNERS), ("revocation list", hooks.MODEL_REVOKED)):
+        problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+        if problem:
+            report("FAIL", f"{name} trust path: {problem}")
+            safe = False
+        else:
+            report("OK", f"{name} trust path")
+    for name, path, parser in (
+        (
+            "roster",
+            hooks.MODEL_SIGNERS,
+            lambda text: geminisign.parse_signers(text, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE),
+        ),
+        ("revocation list", hooks.MODEL_REVOKED, geminisign.parse_revoked),
+    ):
+        try:
+            if not path.is_file():
+                raise ValueError
+            parser(path.read_text(encoding="utf-8"))
+            report("OK", f"{name} readable")
+        except (OSError, ValueError, UnicodeError, gemini.RefusedError):
+            report("FAIL", f"{name} missing or malformed")
+    if safe:
+        try:
+            roster = geminisign.load_roster(
+                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+            )
+        except (OSError, ValueError, gemini.RefusedError):
+            report("FAIL", "roster unavailable")
+    if roster is not None:
+        usable = [
+            key
+            for key in roster.keys
+            if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None)
+        ]
+        if not usable:
+            report("FAIL", "no usable keys")
+        elif len(usable) == 1:
+            report(
+                "WARN",
+                "only one usable key: a lost, reset or blocked key locks approvals; "
+                "enroll a second key on a DIFFERENT physical device",
+            )
+        else:
+            report("OK", "multiple usable keys")
+        blobs = set()
+        for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub"):
+            try:
+                parts = path.read_text(encoding="ascii").split()
+                if len(parts) >= 2:
+                    blobs.add(base64.b64decode(parts[1], validate=True))
+            except (OSError, ValueError, UnicodeError):
+                continue
+        for key in roster.keys:
+            if not roster.is_revoked(key):
+                report(
+                    "OK" if key.blob in blobs else "WARN",
+                    f"local public handle {'found' if key.blob in blobs else 'missing'}: {key.label}",
+                )
+    try:
+        config = load_agents_for(ctx, args).hooks
+        count = hooks.enrolled_key_count()
+        method = hooks.effective_method(config, count)
+        report(
+            "WARN" if method == "token" and count and count > 0 else "OK",
+            f"configured method: {config.approval_method or 'automatic'}; effective method: {method}"
+            + ("; weaker_than_enrolled" if method == "token" and count and count > 0 else ""),
+        )
+    except (OSError, ValueError, ConfigError):
+        report("FAIL", "configured method unavailable")
+    floor, _ = hooks.approval_policy()
+    report(
+        "FAIL" if floor == "invalid" else "OK",
+        f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
+    )
+    guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-apply.md"
+    report(
+        "OK" if guide.is_file() else "WARN",
+        "recovery guide found" if guide.is_file() else "recovery guide not found locally",
+    )
+    if not shutil.which("ssh-keygen", path=ctx.env.get("PATH")):
+        report("FAIL", "ssh-keygen unavailable")
+    else:
+        version = "unknown"
+        for command in (["ssh-keygen", "-V"], ["ssh", "-V"]):
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)  # noqa: S603
+                match = re.search(r"OpenSSH_([0-9][0-9.p]*)", (result.stdout or "") + (result.stderr or ""))
+                if match:
+                    version = match.group(1)
+                    break
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                pass
+        report("OK", f"ssh-keygen available; version {version}")
+    try:
+        _sudo_preflight(ctx, argparse.Namespace(print_script=False, accept_passwordless_sudo=False))
+        report("OK", "sudo requires a password")
+    except ConfigError as exc:
+        report(
+            "WARN",
+            "key changes are refused until sudo asks for a password"
+            if str(exc) == _PASSWORDLESS
+            else "sudo probe failed",
+        )
+    return int(failed)
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "doctor":
+        return _doctor(ctx, args)
     if args.challenge == "keys":
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")

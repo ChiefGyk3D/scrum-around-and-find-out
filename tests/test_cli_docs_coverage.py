@@ -52,4 +52,5 @@ def test_wait_ci_is_never_called_a_subcommand() -> None:
 
 
 def test_model_key_list_is_documented() -> None:
+    assert "safo approve doctor" in corpus()
     assert "safo approve keys list" in corpus()
