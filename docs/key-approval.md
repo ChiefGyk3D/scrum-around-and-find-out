@@ -29,7 +29,7 @@ The `safo-askpass` helper supplies hidden PIN and passphrase prompts during key 
 
 ## Supported platforms
 
-Confirmation and reason require terminal input and output on every platform.
+Confirmation and reason require terminal input and output on every platform. The macOS and Windows rows remain unverified.
 
 | Platform | Passphrase and PIN prompt | Confirmation and reason | Status | How verified |
 | --- | --- | --- | --- | --- |
@@ -210,3 +210,7 @@ Key changes rely on the sudo password and typed confirmation; the hardware key d
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
 
 Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It reports warnings without failing and returns nonzero for failures.
+
+## Recovery
+
+See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.

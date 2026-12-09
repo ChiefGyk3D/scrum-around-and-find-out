@@ -1,4 +1,5 @@
 # Changelog
+- Surface the key recovery guide in doctor and usage documentation (#942).
 - Document owner-operated key approval recovery and isolated rehearsal (#942).
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
 

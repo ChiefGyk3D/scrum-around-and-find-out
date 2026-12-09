@@ -61,3 +61,11 @@ def test_doctor_healthy_and_missing_key(tmp_path: Path, monkeypatch: pytest.Monk
     out = io.StringIO()
     assert cli.main(["approve", "doctor"], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO()) == 0, out.getvalue()
     assert "only one usable key" in out.getvalue()
+    assert "physical device; see docs/key-approval-recovery.md" in out.getvalue()
+    original_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: False if path.name == "key-approval-recovery.md" else original_is_file(path)
+    )
+    out = io.StringIO()
+    assert cli.main(["approve", "doctor"], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO()) == 0
+    assert "recovery guide not found locally: docs/key-approval-recovery.md" in out.getvalue()

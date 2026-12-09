@@ -585,7 +585,7 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
             report(
                 "WARN",
                 "only one usable key: a lost, reset or blocked key locks approvals; "
-                "enroll a second key on a DIFFERENT physical device",
+                "enroll a second key on a DIFFERENT physical device; see docs/key-approval-recovery.md",
             )
         else:
             report("OK", "multiple usable keys")
@@ -619,10 +619,12 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         "FAIL" if floor == "invalid" else "OK",
         f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
     )
-    guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-apply.md"
+    guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
-        "recovery guide found" if guide.is_file() else "recovery guide not found locally",
+        "recovery guide found"
+        if guide.is_file()
+        else "recovery guide not found locally: docs/key-approval-recovery.md",
     )
     if not shutil.which("ssh-keygen", path=ctx.env.get("PATH")):
         report("FAIL", "ssh-keygen unavailable")
