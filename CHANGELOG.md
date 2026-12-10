@@ -1,4 +1,5 @@
 # Changelog
+- Design a root-owned approval broker and its trust boundaries (#993).
 - Document the method cleanup trust boundary and the root-owned policy floor, added by a later change (#943).
 - Refuse unsafe ACLs and changed partial revocation lists during bootstrap retry (#943).
 - Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).

@@ -217,3 +217,11 @@ def test_cleanup_policy_floor_is_described_as_future_work() -> None:
         text = (root / path).read_text()
         assert "root-owned policy floor, added by a later change" in text
         assert "safo approve policy --floor key" not in text
+
+
+def test_approval_broker_design_is_registered() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/design/approval-broker.md").read_text()
+    assert len([line for line in design.splitlines() if line.startswith("## ")]) == 10
+    for name in ("docs/home.md", "docs/_sidebar.md", "README.md", "docs/status.yml"):
+        assert "Approval broker" in (root / name).read_text()
