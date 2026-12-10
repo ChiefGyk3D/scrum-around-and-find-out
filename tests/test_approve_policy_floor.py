@@ -205,7 +205,7 @@ def test_policy_script_rollback_and_precondition(tmp_path: Path) -> None:
 
 
 def test_floor_sync_order() -> None:
-    script = approve._floor_script(Path("/policy"), "a" * 64, frozenset())
+    script = approve._floor_script(Path("/policy"), "a" * 64, frozenset()).split("trap cleanup EXIT", 1)[1]
     assert script.index('sync -f "$temp"') < script.index('mv -f -- "$temp" "$target"')
     assert script.index('mv -f -- "$temp" "$target"') < script.index('sync -f "$directory"')
     assert script.index('sync -f "$directory"') < script.index("echo 'read-back verified'")
@@ -230,7 +230,8 @@ def test_floor_sync_failure_rolls_back(tmp_path: Path, failure: str) -> None:
     script = script.replace("'0:0 644'", f"'{owner} 644'")
     command = f'sync -f "${failure}"'
     assert command in script
-    script = script.replace(command, "false", 1)
+    prefix, transaction = script.split("trap cleanup EXIT", 1)
+    script = prefix + "trap cleanup EXIT" + transaction.replace(command, "false", 1)
     result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
     assert result.returncode != 0
     assert "sync failed" in result.stderr
@@ -549,3 +550,35 @@ def test_policy_signing_or_verification_failure_refuses(
     assert ("token unavailable" if failure == "sign" else "signature invalid") in err.getvalue()
     assert "--i-understand-lockout" in err.getvalue()
     assert not (tmp_path / "policy").exists()
+
+
+def test_floor_rollback_sync_order() -> None:
+    script = approve._floor_script(Path("/policy"), "a" * 64, frozenset())
+    rollback = script.split("cleanup() {", 1)[1].split("trap cleanup EXIT", 1)[0]
+    absent, restored = rollback.split("        else\n", 1)
+    assert absent.index('unlink "$target"') < absent.index('sync -f "$directory"')
+    assert restored.index('mv -f -- "$restore" "$target"') < restored.index('sync -f "$target"')
+    assert restored.index('sync -f "$target"') < restored.index('sync -f "$directory"')
+
+
+def test_floor_absent_rollback_and_sync_failure(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    target = tmp_path / "policy"
+    script = approve._floor_script(target, None, frozenset())
+    script = script.replace('[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {os.getuid()} ]')
+    script = script.replace("'0 755'", f"'{os.getuid()} {tmp_path.stat().st_mode & 0o777:o}'")
+    script = script.replace('chown 0:0 "$temp"', ":")
+    script = script.replace("'0:0 644'", f"'{os.getuid()}:{os.getgid()} 644'")
+    script = script.replace("replaced=1\n", 'replaced=1\nprintf corrupt > "$target"\n', 1)
+    marker = tmp_path / "synced"
+    rollback_sync = 'sync -f "$directory"'
+    assert script.count(rollback_sync) >= 2
+    script = script.replace(rollback_sync, f"{rollback_sync} && touch {marker}", 1)
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode != 0 and not target.exists() and marker.exists()
+    marker.unlink()
+    script = script.replace(f"{rollback_sync} && touch {marker}", "false", 1)
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode == 2 and "rollback failed" in result.stderr

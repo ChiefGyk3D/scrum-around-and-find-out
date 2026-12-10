@@ -543,17 +543,21 @@ cleanup() {{
     status=$?
     trap - EXIT
     if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
+        restore=''
+        rollback_failed() {{
+            echo "rollback failed; target: $target; backup: $backup; restore: $restore" >&2
+            exit 2
+        }}
         if [ "$expected" = absent ]; then
-            unlink "$target" || echo 'rollback failed' >&2
+            unlink "$target" && sync -f "$directory" &&
+                [ ! -e "$target" ] && [ ! -L "$target" ] || rollback_failed
         else
-            restore=$(mktemp "$directory/policy-restore.XXXXXX") || {{ echo 'rollback failed' >&2; exit 1; }}
-            if cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
+            restore=$(mktemp "$directory/policy-restore.XXXXXX") || rollback_failed
+            cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
                 chown "$orig_owner" "$restore" && mv -f -- "$restore" "$target" &&
-                [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ]; then
-                :
-            else
-                echo 'rollback failed' >&2
-            fi
+                sync -f "$target" && sync -f "$directory" &&
+                [ ! -L "$target" ] && [ -f "$target" ] &&
+                [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ] || rollback_failed
         fi
     fi
     [ -z "$temp" ] || [ ! -e "$temp" ] || unlink "$temp"

@@ -229,3 +229,19 @@ def test_cleanup_policy_floor_command_is_named() -> None:
         text = (root / path).read_text()
         assert "safo approve policy --floor key" in text
         assert "added by a later change" not in text
+
+
+def test_policy_floor_docs_do_not_claim_apply_unavailable() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for name in (
+        "CHANGELOG.md",
+        "docs/CHANGELOG.md",
+        "docs/key-approval.md",
+        "docs/key-approval-apply.md",
+        "docs/usage.md",
+    ):
+        for line in (root / name).read_text().splitlines():
+            if "policy floor" in line.lower() or "policy transaction" in line.lower():
+                assert "review-only" not in line.lower()
+                assert "cannot be applied" not in line.lower()
+                assert "applying it remains unavailable" not in line.lower()
