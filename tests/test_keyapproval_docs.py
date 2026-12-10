@@ -222,6 +222,11 @@ def test_cleanup_policy_floor_is_described_as_future_work() -> None:
 def test_approval_broker_design_is_registered() -> None:
     root = Path(__file__).resolve().parents[1]
     design = (root / "docs/design/approval-broker.md").read_text()
-    assert len([line for line in design.splitlines() if line.startswith("## ")]) == 10
+    for heading in (
+        "## 11. Route inventory and enforcement matrix",
+        "## 12. Claims that need a prototype or live test",
+    ):
+        assert heading in design
+    assert "safo-broker-approval-v1" in design
     for name in ("docs/home.md", "docs/_sidebar.md", "README.md", "docs/status.yml"):
         assert "Approval broker" in (root / name).read_text()
