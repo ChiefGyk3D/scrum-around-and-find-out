@@ -41,3 +41,102 @@ def read_frame(read: Callable[[int], bytes], *, clock: Callable[[], float] = tim
     if not length:
         raise FrameError("bad_frame")
     return exact(length)
+
+
+class ListenError(ValueError):
+    """A fixed, non-sensitive activation error."""
+
+
+def read_socket_frame(sock: object, *, clock: Callable[[], float] = time.monotonic) -> bytes:
+    """Read a frame with a single deadline across all socket reads."""
+    import socket
+    from typing import cast
+
+    connection = cast(socket.socket, sock)
+    end = clock() + READ_DEADLINE_SECONDS
+
+    def receive(size: int) -> bytes:
+        left = end - clock()
+        if left <= 0:
+            raise FrameError("bad_frame")
+        connection.settimeout(left)
+        try:
+            return connection.recv(size)
+        except TimeoutError:
+            raise FrameError("bad_frame") from None
+
+    return read_frame(receive, clock=clock)
+
+
+def write_reply(sock: object, reply: dict[str, str], *, clock: Callable[[], float] = time.monotonic) -> None:
+    """Write a single line within a whole-write deadline."""
+    import json
+    import socket
+    from typing import cast
+
+    connection = cast(socket.socket, sock)
+    data = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
+    end = clock() + READ_DEADLINE_SECONDS
+    view = memoryview(data)
+    while view:
+        left = end - clock()
+        if left <= 0:
+            raise TimeoutError
+        connection.settimeout(left)
+        count = connection.send(view)
+        if count <= 0:
+            raise OSError("socket closed")
+        view = view[count:]
+
+
+def peer_credentials(sock: object) -> tuple[int, int, int]:
+    """Return kernel-supplied process, user and group identifiers."""
+    import socket
+    from typing import cast
+
+    connection = cast(socket.socket, sock)
+    if connection.family != socket.AF_UNIX:
+        raise OSError("peer is not a unix socket")
+    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+
+
+def adopt_listeners(environ: object, pid: int) -> dict[str, object]:
+    """Adopt exactly the two named activated listening sockets."""
+    import os
+    import socket
+    from collections.abc import MutableMapping
+    from typing import cast
+
+    env = cast(MutableMapping[str, str], environ)
+    given_pid = env.pop("LISTEN_PID", None)
+    count = env.pop("LISTEN_FDS", None)
+    names = env.pop("LISTEN_FDNAMES", None)
+    if given_pid != str(pid):
+        raise ListenError("invalid listener pid")
+    if count != "2":
+        raise ListenError("invalid listener count")
+    if names is None or len(names.split(":")) != 2 or set(names.split(":")) != {"clients", "approver"}:
+        raise ListenError("invalid listener names")
+    result: dict[str, object] = {}
+    opened: list[socket.socket] = []
+    try:
+        for fd, name in enumerate(names.split(":"), 3):
+            try:
+                sock = socket.socket(fileno=fd)
+                opened.append(sock)
+                if (
+                    sock.family != socket.AF_UNIX
+                    or sock.type != socket.SOCK_STREAM
+                    or sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+                ):
+                    raise ListenError("invalid listening socket")
+                os.set_inheritable(fd, False)
+                sock.setblocking(False)
+                result[name] = sock
+            except OSError:
+                raise ListenError("invalid listening socket") from None
+    except BaseException:
+        for sock in opened:
+            sock.detach()
+        raise
+    return result

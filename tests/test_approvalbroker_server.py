@@ -27,3 +27,215 @@ def test_whole_frame_deadline() -> None:
     times = iter([0.0, 0.0, 5.0])
     with pytest.raises(FrameError, match="bad_frame"):
         read_frame(io.BytesIO(b"\0\0\0\1x").read, clock=lambda: next(times))
+
+
+def test_admission_limits_and_window() -> None:
+    from safo.approvalbroker.server import AdmissionControl
+
+    now = [0.0]
+    gate = AdmissionControl(clock=lambda: now[0])
+    for _ in range(8):
+        assert gate.acquire("clients", 1)
+    assert not gate.acquire("clients", 1)
+    for uid in range(2, 5):
+        for _ in range(8):
+            assert gate.acquire("clients", uid)
+    assert not gate.acquire("clients", 5)
+    for _ in range(4):
+        assert gate.acquire("approver", 1)
+    assert not gate.acquire("approver", 1)
+    for _ in range(8):
+        gate.release("clients", 1)
+    assert gate.acquire("clients", 1)
+    assert gate.acquire("clients", 1)
+    gate.release("clients", 1)
+    assert not gate.acquire("clients", 1)
+    now[0] = 60.0
+    assert gate.acquire("clients", 1)
+
+
+def test_socket_deadline_uses_remaining_time() -> None:
+    from safo.approvalbroker.transport import read_socket_frame
+
+    now = [0.0]
+
+    class Drip:
+        def settimeout(self, value: float) -> None:
+            assert value <= 5.0 - now[0]
+
+        def recv(self, count: int) -> bytes:
+            now[0] += 1.0
+            return b"\0" if now[0] < 4 else b"\1"
+
+    with pytest.raises(FrameError, match="bad_frame"):
+        read_socket_frame(Drip(), clock=lambda: now[0])
+
+
+def test_activation_rejects_wrong_pid_and_clears_environment() -> None:
+    from safo.approvalbroker.transport import ListenError, adopt_listeners
+
+    env = {"LISTEN_PID": "2", "LISTEN_FDS": "2", "LISTEN_FDNAMES": "clients:approver"}
+    with pytest.raises(ListenError, match="pid"):
+        adopt_listeners(env, 1)
+    assert not env
+
+
+def test_reply_mapping_and_marker() -> None:
+    import json
+    import socket
+
+    from safo.approvalbroker.server import Server
+    from test_approvalbroker_canonical import valid_request
+
+    try:
+        left, right = socket.socketpair()
+    except OSError:
+        pytest.skip("local sockets unavailable")
+    marker = "UNIQUE_MARKER_996"
+    request = valid_request()
+    request["system"] = marker
+    body = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    try:
+        right.sendall(struct.pack(">I", len(body)) + body)
+    except OSError:
+        left.close()
+        right.close()
+        pytest.skip("local socket traffic unavailable")
+    log = io.StringIO()
+    Server({}, log=log).handle_connection(left, "clients", 1)
+    reply = right.recv(4096)
+    right.close()
+    assert json.loads(reply) == {"status": "refused", "code": "not-implemented"}
+    assert marker not in log.getvalue() and marker.encode() not in reply
+
+
+@pytest.mark.parametrize(
+    ("body", "code"), [(b"{", "bad_json"), (b"{}", "schema"), (struct.pack(">I", 262145), "too_large")]
+)
+def test_refusal_mapping(body: bytes, code: str) -> None:
+    import json
+
+    from safo.approvalbroker.server import Server
+
+    class Connection:
+        def __init__(self) -> None:
+            self.input = io.BytesIO(body if code == "too_large" else struct.pack(">I", len(body)) + body)
+            self.output = b""
+
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def recv(self, size: int) -> bytes:
+            return self.input.read(size)
+
+        def send(self, data: memoryview) -> int:
+            self.output += bytes(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    conn = Connection()
+    Server({}, log=io.StringIO()).handle_connection(conn, "clients", 1)  # type: ignore[arg-type]
+    assert json.loads(conn.output) == {"status": "refused", "code": code}
+
+
+def test_internal_error_does_not_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import safo.approvalbroker.server as server
+
+    class Connection:
+        output = b""
+
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def send(self, data: memoryview) -> int:
+            self.output += bytes(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    def broken(conn: object) -> bytes:
+        raise RuntimeError("UNIQUE_MARKER_996")
+
+    monkeypatch.setattr(server, "read_socket_frame", broken)
+    log = io.StringIO()
+    conn = Connection()
+    server.Server({}, log=log).handle_connection(conn, "clients", 1)  # type: ignore[arg-type]
+    assert json.loads(conn.output) == {"status": "error", "code": "internal"}
+    assert "RuntimeError" in log.getvalue()
+    assert "UNIQUE_MARKER_996" not in log.getvalue()
+
+
+@pytest.mark.parametrize("names", ["clients", "clients:clients", "clients:approver:extra"])
+def test_activation_rejects_names(names: str) -> None:
+    from safo.approvalbroker.transport import ListenError, adopt_listeners
+
+    env = {"LISTEN_PID": "1", "LISTEN_FDS": "2", "LISTEN_FDNAMES": names}
+    with pytest.raises(ListenError, match="names"):
+        adopt_listeners(env, 1)
+    assert not env
+
+
+@pytest.mark.parametrize("fault", ["type", "not_listening"])
+def test_activation_rejects_invalid_socket(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    import socket
+
+    from safo.approvalbroker.transport import ListenError, adopt_listeners
+
+    class FakeSocket:
+        family = socket.AF_UNIX
+        type = socket.SOCK_DGRAM if fault == "type" else socket.SOCK_STREAM
+
+        def getsockopt(self, level: int, option: int) -> int:
+            return 0
+
+        def detach(self) -> int:
+            return 3
+
+    monkeypatch.setattr(socket, "socket", lambda *, fileno: FakeSocket())
+    env = {"LISTEN_PID": "1", "LISTEN_FDS": "2", "LISTEN_FDNAMES": "clients:approver"}
+    with pytest.raises(ListenError, match="socket"):
+        adopt_listeners(env, 1)
+    assert not env
+
+
+def test_valid_and_unknown_key_marker_without_socket() -> None:
+    import json
+
+    from safo.approvalbroker.server import Server
+    from test_approvalbroker_canonical import valid_request
+
+    class Connection:
+        def __init__(self, body: bytes) -> None:
+            self.input = io.BytesIO(struct.pack(">I", len(body)) + body)
+            self.output = b""
+
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def recv(self, size: int) -> bytes:
+            return self.input.read(size)
+
+        def send(self, data: memoryview) -> int:
+            self.output += bytes(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    marker = "UNIQUE_MARKER_996"
+    for unknown in (False, True):
+        request = valid_request()
+        request["system"] = marker
+        if unknown:
+            request["unknown"] = marker
+        body = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+        conn = Connection(body)
+        log = io.StringIO()
+        Server({}, log=log).handle_connection(conn, "clients", 1)  # type: ignore[arg-type]
+        assert json.loads(conn.output) == {"status": "refused", "code": "schema" if unknown else "not-implemented"}
+        assert marker not in log.getvalue() and marker.encode() not in conn.output
