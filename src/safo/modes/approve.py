@@ -890,10 +890,7 @@ NO_FLOOR_NOTE = (
 )
 
 
-def usable_local_keys(
-    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
-) -> tuple[list[geminisign.Enrolled], set[bytes]]:
-    blobs = set()
+def _local_key_paths(ctx: LocalContext, args: argparse.Namespace) -> list[str]:
     paths = [str(path)[:-4] for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub")]
     try:
         configured_key = (
@@ -905,7 +902,14 @@ def usable_local_keys(
             paths.append(configured_key)
     except (OSError, ValueError, ConfigError):
         pass
-    for key_path in paths:
+    return list(dict.fromkeys(paths))
+
+
+def usable_local_keys(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
+) -> tuple[list[geminisign.Enrolled], set[bytes]]:
+    blobs: set[bytes] = set()
+    for key_path in _local_key_paths(ctx, args):
         if not _usable_signing_path(key_path):
             continue
         path = Path(key_path if key_path.endswith(".pub") else key_path + ".pub")
@@ -923,6 +927,39 @@ def usable_local_keys(
         if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
     ]
     return usable, blobs
+
+
+def _floor_readiness_proof(ctx: LocalContext, args: argparse.Namespace) -> None:
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    try:
+        roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        usable, _ = usable_local_keys(ctx, args, roster)
+        allowed = {key.blob for key in usable}
+        path = ""
+        for candidate in _local_key_paths(ctx, args):
+            if not _usable_signing_path(candidate):
+                continue
+            public = Path(candidate if candidate.endswith(".pub") else candidate + ".pub")
+            try:
+                parts = public.read_text(encoding="ascii").split()
+                if len(parts) >= 2 and base64.b64decode(parts[1], validate=True) in allowed:
+                    path = candidate
+                    break
+            except (OSError, ValueError, UnicodeError):
+                continue
+        if not path:
+            raise ConfigError("no enrolled key has a usable local private handle")
+        stamp = _clock().isoformat(timespec="seconds")
+        payload = f"safo policy floor readiness check {secrets.token_hex(16)} {stamp}".encode("ascii")
+        env = _signing_environment(ctx.env, "policy", "readiness", stamp, gui=args.gui, no_gui=args.no_gui, tty=True)
+        ctx.say("Prove key readiness: enter the PIN and touch the enrolled key when prompted.")
+        signature = geminisign.sign(path, payload, geminisign.MODEL_APPROVAL_NAMESPACE, env)
+        geminisign.verify(trust, payload, signature, namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    except (OSError, ValueError, UnicodeError, gemini.RefusedError, ConfigError) as exc:
+        raise ConfigError(
+            f"key readiness proof failed: {exc}; check that the enrolled security key is connected and selected; "
+            "to proceed despite lockout use --i-understand-lockout"
+        ) from None
 
 
 def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -1693,6 +1730,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         if args.print_script:
             ctx.out.write(content)
             return 0
+        if args.check:
+            ctx.say("Key policy floor can be reviewed for installation.")
+            return 0
         if not args.i_understand_lockout:
             _, ready = _setup_state(ctx, args)
             if ready is None:
@@ -1705,7 +1745,11 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         except (AttributeError, OSError, ValueError):
             terminal = False
         if ctx.dry_run or not terminal:
-            raise ConfigError("policy changes require terminal input and output")
+            raise ConfigError(
+                "policy changes require terminal input and output; the lockout override is --i-understand-lockout"
+            )
+        if not args.i_understand_lockout:
+            _floor_readiness_proof(ctx, args)
         ctx.say(f"Create key policy floor in {target}")
         ctx.out.write(content)
         ctx.out.flush()

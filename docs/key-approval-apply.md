@@ -131,7 +131,7 @@ Enroll and test a key first. The owner can create the floor in a terminal:
 safo approve policy --floor key
 ```
 
-The command displays the transaction and asks for confirmation before the sudo preflight and apply. The policy directory must already exist with root ownership and mode 755. The transaction checks that the policy is still absent, creates it atomically, verifies its contents and metadata, and removes it if its read-back fails. The command then checks the policy again using the policy reader. An existing key floor is left unchanged; an invalid policy is refused. Use `--print-script` to review the transaction without applying it.
+Before displaying the transaction, the command asks an enrolled key to sign a fresh readiness message; enter the PIN and touch the key. It verifies the signature against the roster and discards the proof without creating an approval. A failed proof prevents installation; the explicit lockout override requires its typed phrase. The command displays the transaction and asks for confirmation before the sudo preflight and apply. The policy directory must already exist with root ownership and mode 755. The transaction checks that the policy is still absent, creates it atomically, verifies its contents and metadata, and removes it if its read-back fails. The command then checks the policy again using the policy reader. An existing key floor is left unchanged; an invalid policy is refused. Use `--print-script` to review the transaction without applying it.
 
 Change note (#973): the owner can apply the initial key floor from the terminal with a guarded transaction.
 

@@ -85,6 +85,25 @@ def test_policy_apply_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
+    key = tmp_path / "key"
+    key.write_text("handle")
+    (tmp_path / "key.pub").write_text("ssh-key a2V5")
+    enrolled = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "fingerprint")
+    roster = geminisign.Roster((enrolled,), frozenset(), True)
+    monkeypatch.setattr(geminisign, "load_roster", lambda *args, **kwargs: roster)
+    monkeypatch.setattr(approve, "usable_local_keys", lambda *args: ([enrolled], {b"key"}))
+    monkeypatch.setattr(approve, "_local_key_paths", lambda *args: [str(key)])
+    signed: list[bytes] = []
+
+    def sign(path: str, payload: bytes, namespace: str, env: object) -> str:
+        signed.append(payload)
+        return "signature"
+
+    def verify(trust: object, payload: bytes, signature: str, **kwargs: object) -> None:
+        assert signature == "signature" and payload == signed[0]
+
+    monkeypatch.setattr(geminisign, "sign", sign)
+    monkeypatch.setattr(geminisign, "verify", verify)
     calls: list[str] = []
     monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: calls.append("preflight"))
 
@@ -108,11 +127,13 @@ def test_policy_apply_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     )
     assert code == 0, err.getvalue()
     assert calls == ["preflight", "apply"]
+    assert len(signed) == 1 and signed[0].startswith(b"safo policy floor readiness check ")
     assert hooks.approval_policy() == ("key", frozenset())
     assert "verified" in out.getvalue()
 
 
 def test_policy_apply_no_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: pytest.fail("signed without terminal"))
     monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
     err = io.StringIO()
@@ -123,6 +144,7 @@ def test_policy_apply_no_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_policy_apply_preflight_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: None)
     monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     from safo.errors import ConfigError
 
@@ -216,6 +238,7 @@ def test_floor_sync_failure_rolls_back(tmp_path: Path, failure: str) -> None:
 
 
 def test_policy_python_readback_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: None)
     monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     import subprocess
 
@@ -270,6 +293,7 @@ def test_policy_lockout_phrase_required(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_policy_lockout_phrase_proceeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: pytest.fail("signed during override"))
     import subprocess
 
     states = iter([("none", frozenset()), ("key", frozenset())])
@@ -322,6 +346,7 @@ def test_policy_roster_readiness_cases(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(geminisign, "load_roster", load)
     if case == "usable":
         monkeypatch.setattr(approve, "usable_local_keys", lambda *args: ([key], {b"key"}))
+        monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: None)
 
     def stop(*args: object) -> None:
         raise ConfigError("reached preflight")
@@ -429,3 +454,97 @@ def test_floor_script_acl_and_links(tmp_path: Path, case: str) -> None:
         if case == "temporary_link":
             assert "unsafe temporary link count" in result.stderr
         assert target.read_bytes() == original
+
+
+def test_policy_requires_fresh_signing_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.errors import ConfigError
+
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    def fail(*args: object) -> None:
+        raise ConfigError("readiness proof failed")
+
+    monkeypatch.setattr(approve, "_floor_readiness_proof", fail, raising=False)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key"],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal("yes\n"),
+            out=Terminal(),
+            err=err,
+        )
+        != 0
+    )
+    assert "readiness proof failed" in err.getvalue()
+    assert not (tmp_path / "policy").exists()
+
+
+def test_readiness_message_is_not_approval() -> None:
+    from safo import keyapproval
+
+    with pytest.raises((ValueError, TypeError)):
+        keyapproval.parse("safo policy floor readiness check " + "a" * 32 + " 2026-12-10T00:00:00Z")
+
+
+@pytest.mark.parametrize("option", ["--check", "--print-script"])
+def test_policy_preview_never_signs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str) -> None:
+    from safo import geminisign
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("preview attempted signing")
+
+    monkeypatch.setattr(geminisign, "sign", unexpected)
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key", option],
+            env={"HOME": str(tmp_path)},
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize("failure", ["sign", "verify"])
+def test_policy_signing_or_verification_failure_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from safo import gemini, geminisign
+
+    key = tmp_path / "key"
+    key.write_text("handle")
+    (tmp_path / "key.pub").write_text("ssh-key a2V5")
+    enrolled = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "fingerprint")
+    roster = geminisign.Roster((enrolled,), frozenset(), True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(geminisign, "load_roster", lambda *args, **kwargs: roster)
+    monkeypatch.setattr(approve, "usable_local_keys", lambda *args: ([enrolled], {b"key"}))
+    monkeypatch.setattr(approve, "_local_key_paths", lambda *args: [str(key)])
+
+    def sign(*args: object) -> str:
+        if failure == "sign":
+            raise gemini.RefusedError("token unavailable")
+        return "signature"
+
+    def verify(*args: object, **kwargs: object) -> None:
+        raise gemini.RefusedError("signature invalid")
+
+    monkeypatch.setattr(geminisign, "sign", sign)
+    monkeypatch.setattr(geminisign, "verify", verify)
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key"],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal("yes\n"),
+            out=Terminal(),
+            err=err,
+        )
+        != 0
+    )
+    assert ("token unavailable" if failure == "sign" else "signature invalid") in err.getvalue()
+    assert "--i-understand-lockout" in err.getvalue()
+    assert not (tmp_path / "policy").exists()
