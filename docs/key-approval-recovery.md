@@ -1,6 +1,12 @@
 # Recover model approval access
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
 Keep at least two keys on two DIFFERENT physical devices, stored apart. A loss or reset of one device must not lock you out. Replace the example labels in the commands. Run key changes in a real terminal; review the script and confirm it when prompted.
+
+## Interrupted bootstrap cleanup
+
+If bootstrap warns that it left the roster and revocation list, inspect both named paths and their contents before deciding whether to remove them by hand. Check for other links and concurrent writers; preserve any changes that do not belong to the failed bootstrap. Once the owner has verified both files are disposable, remove both together and retry bootstrap. The directory lock coordinates SAFO trust writers, but a non-cooperating root writer can still replace a path between a shell check and unlink; that operation cannot be made atomic by this script.
 
 ## One key lost or stolen
 
@@ -71,10 +77,11 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
 
 3. Use the configured approval token only as needed, with the owner's recorded approval and reason in the dispatch brief. Expected: token approval permits the intended gated dispatch under the existing guard rules.
 
-4. Enroll new keys and read back the roster.
+4. If the roster is absent, and the trust directory is absent or empty, enroll the first key with bootstrap. Otherwise use the normal add command. Enroll a second key and read back the roster.
 
    ```sh
-   safo approve keys add --label newkey
+   safo approve keys add --bootstrap --label newkey
+   # For an existing roster instead: safo approve keys add --label newkey
    safo approve keys add --label spare
    safo approve keys list
    ```
@@ -149,3 +156,9 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
    safo approve keys list
    safo approve doctor
    ```
+
+### Bootstrap partial states
+
+Bootstrap publishes the revocation list first and the roster last. If interrupted between these steps, retry accepts only a safe, empty or comments-only revocation list with no roster. A non-empty or unsafe list requires inspection. After publication begins, a failed bootstrap leaves published paths in place and warns with their names; inspect both before any manual recovery. Before publication, temporary files are removed on failure.
+
+A retry requires basic ACLs on the trust directory and partial revocation list; if ACL inspection fails or an extended ACL exists, inspect and remove the partial revocation list by hand before retrying. All trust writers must take the directory lock. Shell checks cannot fully exclude a root writer that ignores that lock.

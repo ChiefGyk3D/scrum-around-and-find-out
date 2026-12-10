@@ -1,5 +1,36 @@
 # Manage model approval keys
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+
+For an existing method file, the command fails closed if atomic exchange is unavailable. Use `safo approve method key --allow-unlocked-replace` to explicitly permit replacement; it warns that a concurrent edit could be lost.
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard enrolls the first key before recording the key method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve keys add --bootstrap
+safo approve method key
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
+
+
 Enroll at least two hardware keys and keep the spare elsewhere. Use `list` to inspect labels, fingerprints and revocation state. Use `add` to enroll a replacement or spare, `revoke` to disable a lost key, and `remove` to remove a revoked key from the roster. Replace the example labels with your own.
 
 The list columns are `LABEL FINGERPRINT STATE ENROLLED`. The last column shows the date only for an exact `enrolled YYYY-MM-DD` comment with a valid calendar date; all other comments show `unknown`.
