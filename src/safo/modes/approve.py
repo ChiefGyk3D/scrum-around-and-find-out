@@ -1352,6 +1352,11 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"effective method: {current}; source: {shown_source}")
         if overridden:
             ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
+        if count < 2:
+            ctx.say(
+                "With ONE key a lost, reset or blocked key locks approvals. "
+                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+            )
         if hooks.approval_policy()[0] == "none":
             ctx.say(NO_FLOOR_NOTE)
         return 0
@@ -1560,8 +1565,16 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             result = _method(ctx, options)
             if result:
                 return result
+        if count < 2:
+            ctx.say(
+                "With ONE key a lost, reset or blocked key locks approvals. "
+                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+            )
         if hooks.approval_policy()[0] == "none":
-            ctx.say("Apply the key policy floor now? [yes/no] (enter for no):")
+            ctx.say(
+                "Apply the key policy floor now? With one enrolled key a lost or broken key locks approvals. "
+                "[yes/no] (enter for no):"
+            )
             answer = stream.readline().strip().lower()
             if answer in ("yes", "y"):
                 policy_options = argparse.Namespace(**vars(options))
@@ -1575,11 +1588,6 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
                 ctx.say(FLOOR_GUIDANCE)
             else:
                 raise ConfigError("choose yes or no")
-        if count < 2:
-            ctx.say(
-                "With ONE key a lost, reset or blocked key locks approvals. "
-                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
-            )
         while count < 2:
             ctx.say("Enroll another key now? [yes/no] (enter for no):")
             answer = stream.readline().strip().lower()
@@ -1616,6 +1624,12 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         if args.print_script:
             ctx.out.write(content)
             return 0
+        if not args.i_understand_lockout:
+            _, ready = _setup_state(ctx, args)
+            if ready is None:
+                raise ConfigError("approval roster is unreadable")
+            if not ready:
+                raise ConfigError("no enrolled key has a usable local private handle")
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
         try:
             terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
@@ -1630,6 +1644,12 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.out.flush()
         if stream.readline().rstrip("\n") != "yes":
             raise ConfigError("policy change declined")
+        if args.i_understand_lockout:
+            phrase = "every gated dispatch will be denied until root removes the policy"
+            ctx.say(f"Type {phrase} to continue:")
+            ctx.out.flush()
+            if stream.readline().rstrip("\n") != phrase:
+                raise ConfigError("policy change declined")
         _sudo_preflight(ctx, args)
         try:
             result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607

@@ -72,6 +72,7 @@ def test_policy_apply_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", target)
     monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: calls.append("preflight"))
 
@@ -98,6 +99,7 @@ def test_policy_apply_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_policy_apply_no_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
     err = io.StringIO()
     assert (
@@ -107,6 +109,7 @@ def test_policy_apply_no_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_policy_apply_preflight_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     from safo.errors import ConfigError
 
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
@@ -162,6 +165,7 @@ def test_policy_script_rollback_and_precondition(tmp_path: Path) -> None:
 
 
 def test_policy_python_readback_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
     import subprocess
 
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
@@ -180,3 +184,105 @@ def test_policy_python_readback_failure(tmp_path: Path, monkeypatch: pytest.Monk
         != 0
     )
     assert "read-back failed" in err.getvalue()
+
+
+@pytest.mark.parametrize("count", [None, 0])
+def test_policy_refuses_unready_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int | None) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", count))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    out, err = Terminal(), io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key"], env={"HOME": str(tmp_path)}, stdin=Terminal(), out=out, err=err
+        )
+        == 2
+    )
+    assert "roster" in err.getvalue() if count is None else "usable" in err.getvalue()
+    assert "Type yes" not in out.getvalue()
+
+
+def test_policy_lockout_phrase_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 0))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    err = io.StringIO()
+    result = cli.main(
+        ["approve", "policy", "--floor", "key", "--i-understand-lockout"],
+        env={"HOME": str(tmp_path)},
+        stdin=Terminal("yes\nwrong\n"),
+        out=Terminal(),
+        err=err,
+    )
+    assert result == 2
+    assert "declined" in err.getvalue()
+
+
+def test_policy_lockout_phrase_proceeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    states = iter([("none", frozenset()), ("key", frozenset())])
+    monkeypatch.setattr(hooks, "approval_policy", lambda: next(states))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0))
+    phrase = "every gated dispatch will be denied until root removes the policy"
+    err = io.StringIO()
+    assert (
+        cli.main(
+            ["approve", "policy", "--floor", "key", "--i-understand-lockout"],
+            env={"HOME": str(tmp_path)},
+            stdin=Terminal("yes\n" + phrase + "\n"),
+            out=Terminal(),
+            err=err,
+        )
+        == 0
+    ), err.getvalue()
+
+
+@pytest.mark.parametrize("case", ["missing", "unreadable", "empty", "revoked", "no_handle", "usable"])
+def test_policy_roster_readiness_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from types import SimpleNamespace
+
+    from safo import geminisign
+    from safo.errors import ConfigError
+
+    monkeypatch.setattr(
+        approve,
+        "load_agents_for",
+        lambda *args: SimpleNamespace(hooks=SimpleNamespace(approval_method="key", approval_key_file="")),
+    )
+    roster_path = tmp_path / "roster"
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster_path)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    if case != "missing":
+        roster_path.write_text("roster")
+    key = geminisign.Enrolled("one", "sk-ssh-ed25519@openssh.com", b"key", "a2V5", "fingerprint")
+    roster = geminisign.Roster(
+        () if case == "empty" else (key,), frozenset({"fingerprint"}) if case == "revoked" else frozenset(), True
+    )
+
+    def load(*args: object, **kwargs: object) -> geminisign.Roster:
+        if case == "unreadable":
+            raise OSError("unreadable")
+        return roster
+
+    monkeypatch.setattr(geminisign, "load_roster", load)
+    if case == "usable":
+        monkeypatch.setattr(approve, "usable_local_keys", lambda *args: ([key], {b"key"}))
+
+    def stop(*args: object) -> None:
+        raise ConfigError("reached preflight")
+
+    monkeypatch.setattr(approve, "_sudo_preflight", stop)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "policy", "--floor", "key"],
+        env={"HOME": str(tmp_path)},
+        stdin=Terminal("yes\n"),
+        out=Terminal(),
+        err=err,
+    )
+    assert code == 2
+    assert ("reached preflight" in err.getvalue()) == (case == "usable")

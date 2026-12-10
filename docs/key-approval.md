@@ -272,3 +272,5 @@ An internal method write without the identity and digest needed to guard an exis
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
 
 The `safo approve policy --floor key --print-script` command prints a review-only policy transaction. Run `safo approve policy --floor key` to review and apply it.
+
+Applying the key policy floor requires an enrolled key with a usable local private handle. To override this check, pass `--i-understand-lockout` and type the displayed lockout phrase; every gated dispatch may be denied until root removes the policy. Enroll a spare on a separate device before applying the floor.

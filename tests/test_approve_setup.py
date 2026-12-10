@@ -282,6 +282,8 @@ def test_setup_rejects_method_options(tmp_path: Path, options: list[str]) -> Non
     out, err = io.StringIO(), io.StringIO()
     assert cli.main(["approve", "setup", *options], env={"HOME": str(tmp_path)}, out=out, err=err) == 2
     assert "without options" in err.getvalue()
+
+
 @pytest.mark.parametrize("answer", ["yes", "no"])
 def test_setup_floor_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
     out = Terminal()
@@ -309,3 +311,14 @@ def test_setup_floor_already_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(approve, "run", lambda *args: pytest.fail("policy called"))
     assert approve._setup(ctx, argparse.Namespace()) == 0
     assert "Apply the key policy floor" not in out.getvalue()
+
+
+def test_setup_warning_precedes_floor_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = Terminal()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("no\nno\n"))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 1))
+    monkeypatch.setattr(approve, "_doctor", lambda *args: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    assert out.getvalue().index("With ONE key") < out.getvalue().index("Apply the key policy floor")
