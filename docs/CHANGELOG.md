@@ -31,3 +31,5 @@
 - The dispatch guard can consume a single-use signed model approval and records the approval method.
 - Deny malformed dispatch events when the approval configuration read times out.
 - Resolve approval challenge prefixes before checking the signing key, preserving guidance for ambiguous or missing challenges.
+
+- Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.
