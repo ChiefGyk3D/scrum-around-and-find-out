@@ -1,6 +1,35 @@
 # Set up model approval with a hardware key
 
-These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard enrolls the first key and checks that the roster contains a usable key before recording the key method. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve keys add --bootstrap
+safo approve method key
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
+
+
+The manual procedure below is the fallback; its scripts remain available. These are owner-operated steps. They modify the trust files and the guard configuration. The token method is the default if access without the key is needed. The key needs a PIN and a touch; enroll at least two keys and keep the spare elsewhere.
 
 1. Enroll the attached security key. Choose an absolute path for its local key handle and set a passphrase when prompted.
    This creates a handle and a public key; the signing secret stays on the hardware. Do not overwrite an existing key.
@@ -30,7 +59,7 @@ These are owner-operated steps. They modify the trust files and the guard config
    Each enrolled key must have its own `require-pin` directive. Enroll a second key with its own unique label and a second namespace-restricted public key line in the same roster. To revoke one key while retaining the other, add its public key or SHA256 fingerprint to the revocation file with a reviewed root edit. An empty
    revocation file is valid; a missing or unreadable file refuses key approval.
 
-3. Once the key is enrolled and tested, back up the guard configuration.
+3. Apply the optional root-owned policy floor using [Step 3: Optional root-owned policy](#step-3-optional-root-owned-policy). Once the key is enrolled and tested, back up the guard configuration.
    Add the
    following under the existing `hooks` mapping, replacing any existing `approval_method` entry; do not create a
    second `hooks` mapping. The token method is the default when the entry is absent.
@@ -93,14 +122,13 @@ Failures use these fixed messages and refuse approval:
 - `Choose --gui or --no-gui; run in a terminal with --no-gui.`: both flags were selected.
 - `SAFO askpass failed.`: the helper was cancelled or failed.
 
-## Optional root-owned policy
+## Step 3: Optional root-owned policy
 
 The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. The owner can create or replace the policy after choosing the additional models:
+Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script requires an existing nonempty signer roster, backs up an existing policy (overwriting the named backup), writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not create the policy directory. It does not verify the status or automatically restore the policy on failure.
 
 ```sh
 sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
-sudo mkdir -p /etc/safo
 sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
 {"version":1,"method_floor":"key","gated_models":["opus"]}
 EOF
@@ -138,3 +166,9 @@ Use `--print-script` to review without applying. For add, pass `--key PATH` for 
 Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-apply.md).
 
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
+
+Initial enrollment uses `safo approve keys add --bootstrap`. It requires an
+absent or empty trust directory and refuses existing trust files, including
+links. The generated script checks the parent path, creates the roster and an
+empty revocation list, and checks their contents and permissions. On failure it
+removes files it created and preserves a pre-existing empty directory.

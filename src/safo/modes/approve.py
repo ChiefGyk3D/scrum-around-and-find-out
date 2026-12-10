@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import datetime as dt
+import errno
+import fcntl
 import hashlib
 import os
 import re
@@ -15,12 +18,16 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
 from safo import askpass, gemini, geminisign, hooks, keyapproval
-from safo.agentsfile import approval_method_source
+from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -31,8 +38,8 @@ TRUST_OWNER_UID = 0
 TRUST_WALK_ROOT = Path("/")
 
 
-def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
-    """Check each lexical component of a trust path without following links."""
+def _path_problem(path: Path, owner_uid: int, walk_root: Path, *, directory: bool) -> str | None:
+    """Check each lexical component without following links."""
     if not path.is_absolute() or not walk_root.is_absolute() or ".." in path.parts or ".." in walk_root.parts:
         return f"invalid trust path: {path}"
     try:
@@ -49,10 +56,82 @@ def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: 
             return f"cannot inspect trust path component: {component}"
         if stat.S_ISLNK(info.st_mode):
             return f"symlink in trust path: {component}"
-        if not (stat.S_ISREG(info.st_mode) if component == path else stat.S_ISDIR(info.st_mode)):
+        if not (stat.S_ISREG(info.st_mode) if component == path and not directory else stat.S_ISDIR(info.st_mode)):
             return f"wrong type in trust path: {component}"
         if info.st_uid != owner_uid or info.st_mode & 0o022:
             return f"unsafe ownership or permissions in trust path: {component}"
+    return None
+
+
+def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: Path = TRUST_WALK_ROOT) -> str | None:
+    """Check a trust file and its ancestors without following links."""
+    return _path_problem(path, owner_uid, walk_root, directory=False)
+
+
+_ACL_CHECK = r"""
+check_acl() {
+  acl=$(getfacl -p -c -- "$1") || return 1
+  printf "%s\n" "$acl" | LC_ALL=C awk '
+    /^user::[rwx-][rwx-][rwx-]$/ { u++; next }
+    /^group::[rwx-][rwx-][rwx-]$/ { g++; next }
+    /^other::[rwx-][rwx-][rwx-]$/ { o++; next }
+    { exit 1 }
+    END { if (u != 1 || g != 1 || o != 1) exit 1 }'
+}
+"""
+_ACL_ERROR = (
+    "cannot verify basic ACLs; inspect and remove the partial revocation list by hand following "
+    "docs/key-approval-recovery.md"
+)
+
+
+def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: int, walk_root: Path) -> str | None:
+    """Require an absent or empty safe trust directory and absent trust files."""
+    if roster.parent != trust_dir or revoked.parent != trust_dir:
+        return "trust files must share the trust directory"
+    problem = _path_problem(trust_dir.parent, owner_uid, walk_root, directory=True)
+    if problem:
+        return problem
+    if os.path.lexists(roster):
+        return "trust files already exist"
+    if os.path.lexists(revoked):
+        try:
+            check = subprocess.Popen(  # noqa: S603 -- fixed shell and positional path arguments
+                [
+                    "/bin/sh",
+                    "-c",
+                    _ACL_CHECK + '\ncheck_acl "$1" && check_acl "$2"',
+                    "sh",
+                    str(trust_dir),
+                    str(revoked),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if check.wait() != 0:
+                return _ACL_ERROR
+            info = revoked.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != owner_uid
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+                or any(
+                    line.strip() and not line.lstrip().startswith(b"#") for line in revoked.read_bytes().splitlines()
+                )
+            ):
+                return "unsafe or non-empty partial revocation list"
+        except OSError:
+            return "cannot inspect partial revocation list"
+    if os.path.lexists(trust_dir):
+        problem = _path_problem(trust_dir, owner_uid, walk_root, directory=True)
+        if problem:
+            return problem
+        try:
+            if any(path != revoked for path in trust_dir.iterdir()):
+                return "trust directory is not empty"
+        except OSError:
+            return "cannot inspect trust directory"
     return None
 
 
@@ -61,14 +140,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "key_command",
         nargs="?",
-        choices=("list", "add", "revoke", "remove"),
+        choices=("list", "add", "revoke", "remove", "key", "token"),
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--latest", action="store_true")
     parser.add_argument("--label", default=None)
-    parser.add_argument("--check", default="")
+    parser.add_argument("--check", nargs="?", const="__method_check__", default="")
+    parser.add_argument("--accept-weaker", action="store_true")
+    parser.add_argument("--allow-unlocked-replace", action="store_true")
+    parser.add_argument("--file", default="")
     parser.add_argument("--print-script", action="store_true")
+    parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
     parser.add_argument("--key", default="")
     parser.add_argument("--i-understand-lockout", action="store_true")
@@ -148,25 +231,30 @@ def _enrollment_date(comment: str) -> str:
     return "unknown"
 
 
+def _usable_signing_path(key: str) -> bool:
+    """Apply the signing path rules, including agent-backed public paths."""
+    try:
+        path = Path(key)
+        info = path.lstat()
+        return bool(
+            key
+            and path.is_absolute()
+            and stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_mode & stat.S_IRUSR
+            and (key.endswith(".pub") or Path(key + ".pub").is_file())
+        )
+    except OSError:
+        return False
+
+
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
     key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
     if not key and agents_path(ctx, args).is_file():
         key = load_agents_for(ctx, args).hooks.approval_key_file
-    try:
-        path = Path(key)
-        info = path.stat()
-        if (
-            not key
-            or not path.is_absolute()
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or not info.st_mode & stat.S_IRUSR
-            or (not key.endswith(".pub") and not Path(key + ".pub").is_file())
-        ):
-            raise ValueError
-    except (OSError, ValueError):
-        raise ConfigError(message) from None
+    if not _usable_signing_path(key):
+        raise ConfigError(message)
     return key
 
 
@@ -289,6 +377,10 @@ check_path() {{
 }}
 {checks}
 roster={shlex.quote(str(target))}
+trust_dir={shlex.quote(str(target.parent))}
+# Bootstrap and every trust update serialize on the trust directory.
+exec 8<"$trust_dir"
+flock -x -w 10 8 || {{ echo 'directory lock failed' >&2; exit 1; }}
 backup_dir={shlex.quote(str(backup_dir))}
 lock={shlex.quote(str(lock_path))}
 command -v flock >/dev/null 2>&1 || {{ echo 'flock unavailable' >&2; exit 1; }}
@@ -350,6 +442,108 @@ echo 'read-back verified'
 """
 
 
+def _bootstrap_script(trust_dir: Path, roster_b64: str, roster_digest: str, owner_uid: int, walk_root: Path) -> str:
+    """Build the privileged initial trust-store transaction."""
+    return f"""PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH 2>/dev/null || :
+unalias -a 2>/dev/null || :
+umask 077
+set -eu
+dir={shlex.quote(str(trust_dir))}
+parent=$(dirname -- "$dir")
+roster="$dir/model-allowed-signers"
+revoked="$dir/model-revoked-signers"
+owner={owner_uid}
+walk={shlex.quote(str(walk_root))}
+{_ACL_CHECK}
+check_dir() {{
+  [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %u "$1")" = "$owner" ] &&
+    [ $(( 0$(stat -c %a "$1") & 022 )) -eq 0 ]
+}}
+check_dir "$walk"
+relative=${{parent#"$walk"}}
+if [ "$walk" = / ]; then relative=${{parent#/}}
+else
+  [ "$parent" = "$walk" ] || [ "$relative" != "$parent" ]
+  relative=${{relative#/}}
+fi
+current=$walk
+while [ -n "$relative" ]; do
+  part=${{relative%%/*}}
+  if [ "$relative" = "$part" ]; then relative=''; else relative=${{relative#*/}}; fi
+  current=${{current%/}}/$part
+  check_dir "$current"
+done
+[ ! -e "$roster" ] && [ ! -L "$roster" ]
+created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; rev_digest=''
+cleanup() {{
+  status=$?
+  trap - EXIT
+  rm -f -- "$tmp_r" "$tmp_v" 2>/dev/null || :
+  if [ "$status" -ne 0 ]; then
+    if [ "$made_roster" = 1 ] || [ "$made_rev" = 1 ]; then
+      echo "warning: left $roster and $revoked as present; see key approval recovery: bootstrap partial states" >&2
+    fi
+    if [ "$created_dir" = 1 ]; then rmdir -- "$dir" 2>/dev/null || :
+    elif [ -n "$orig_mode" ]; then chmod "$orig_mode" "$dir" || :; fi
+  fi
+  exit "$status"
+}}
+trap cleanup EXIT
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+  check_dir "$dir"
+  orig_mode=$(stat -c %a "$dir")
+  chmod 0755 "$dir"
+else
+  mkdir -m 0755 -- "$dir"; created_dir=1
+  if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$dir"; fi
+fi
+command -v flock >/dev/null 2>&1
+exec 8<"$dir"
+flock -x -w 10 8
+cd /proc/self/fd/8
+[ ! -e "$roster" ] && [ ! -L "$roster" ]
+if [ -e "$revoked" ] || [ -L "$revoked" ]; then
+  [ ! -L "$revoked" ] && [ -f "$revoked" ] &&
+    [ "$(stat -c %u "$revoked")" = "$owner" ] && [ "$(stat -c %h "$revoked")" = 1 ] &&
+    [ $(( 0$(stat -c %a "$revoked") & 022 )) -eq 0 ] &&
+    ! LC_ALL=C grep -q -v '^[[:space:]]*\\(#.*\\)\\?$' "$revoked" ||
+    {{ echo 'unsafe or non-empty partial revocation list' >&2; exit 1; }}
+  check_acl "$dir" && check_acl "$revoked" ||
+    {{ echo {shlex.quote(_ACL_ERROR)} >&2; exit 1; }}
+  rev_identity=$(stat -c '%d %i %h' "$revoked")
+  rev_digest=$(sha256sum "$revoked" | cut -d' ' -f1)
+fi
+[ "$(ls -A -- "$dir")" = "${{rev_digest:+model-revoked-signers}}" ] ||
+  {{ echo 'trust directory is not empty' >&2; exit 1; }}
+tmp_r=$(mktemp "./.roster.new.XXXXXX"); printf %s {shlex.quote(roster_b64)} | base64 -d > "$tmp_r"
+chmod 0644 "$tmp_r"; if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_r"; fi
+[ "$(sha256sum "$tmp_r" | cut -d' ' -f1)" = "{roster_digest}" ]
+tmp_v=$(mktemp "./.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
+if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_v"; fi
+if [ -n "$rev_digest" ]; then
+  [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "$rev_digest" ] ||
+    {{ echo 'partial revocation list changed' >&2; exit 1; }}
+else
+  [ ! -e "$revoked" ] && [ ! -L "$revoked" ]
+fi
+# All trust writers must take the lock; shell cannot exclude a root writer that ignores it.
+if [ -n "$rev_digest" ]; then
+  [ "$(stat -c '%d %i %h' "$revoked")" = "$rev_identity" ] ||
+    {{ echo 'warning: partial revocation list changed; leaving trust files' >&2; exit 1; }}
+fi
+mv -T -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
+mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
+[ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
+[ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
+[ "$(stat -c '%u %a' "$roster")" = "$owner 644" ]
+[ "$(stat -c '%u %a' "$revoked")" = "$owner 644" ]
+[ "$(stat -c '%u %a' "$dir")" = "$owner 755" ]
+echo 'bootstrap read-back verified'
+"""
+
+
 def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster) -> int:
     label = args.label if args.label is not None else "key-" + secrets.token_hex(4)
     if not geminisign.LABEL.fullmatch(label):
@@ -379,7 +573,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
     try:
         if not existing:
             result = subprocess.run(  # noqa: S603
-                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-f", str(path)],  # noqa: S607
+                ["ssh-keygen", "-t", "ed25519-sk", "-O", "verify-required", "-C", "", "-f", str(path)],  # noqa: S607
                 env=env,
                 check=False,
             )
@@ -397,7 +591,7 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         parsed = geminisign.parse_signers(addition, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)[0]
         if any(key.blob == parsed.blob for key in roster.keys):
             raise ConfigError("duplicate fingerprint")
-        original = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+        original = b"" if args.bootstrap else geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
         if original and not original.endswith(b"\n"):
             raise ConfigError("roster must end with a newline")
         updated = original + addition.encode("ascii")
@@ -407,19 +601,40 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         before = hashlib.sha256(original).hexdigest()
         after = hashlib.sha256(updated).hexdigest()
         backup_path = str(hooks.MODEL_SIGNERS.parent / "backups")
-        content = _trust_update_script(
-            hooks.MODEL_SIGNERS,
-            before,
-            base64.b64encode(updated).decode("ascii"),
-            after,
-            Path(backup_path),
-            hooks.MODEL_SIGNERS.parent / ".keys.lock",
+        content = (
+            _bootstrap_script(
+                hooks.MODEL_SIGNERS.parent,
+                base64.b64encode(updated).decode("ascii"),
+                after,
+                TRUST_OWNER_UID,
+                TRUST_WALK_ROOT,
+            )
+            if args.bootstrap
+            else _trust_update_script(
+                hooks.MODEL_SIGNERS,
+                before,
+                base64.b64encode(updated).decode("ascii"),
+                after,
+                Path(backup_path),
+                hooks.MODEL_SIGNERS.parent / ".keys.lock",
+            )
         )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key enrollment could not be prepared") from None
     if existing and not args.print_script:
         ctx.say(f"enrolling an existing key handle: its creation was not observed; {parsed.fingerprint}")
-    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+    apply_result = _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+    if args.bootstrap and not args.print_script:
+        try:
+            roster_bytes = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
+            revoked_bytes = geminisign.read_trust_file(hooks.MODEL_REVOKED, 0, "revocation list")
+            geminisign.parse_signers(roster_bytes.decode("utf-8"), enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+            if revoked_bytes:
+                raise ValueError("revocation list not empty")
+        except (OSError, UnicodeError, ValueError, gemini.RefusedError):
+            raise ConfigError("bootstrap read-back failed") from None
+        ctx.say("bootstrap roster and empty revocation list verified")
+    return apply_result
 
 
 def lockout_blocks(roster: geminisign.Roster, key: geminisign.Enrolled | None) -> bool:
@@ -535,6 +750,46 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
     return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
 
 
+NO_FLOOR_NOTE = (
+    "note: no root policy floor is set; a program running as you can still edit this file; see docs/key-approval.md"
+)
+
+
+def usable_local_keys(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
+) -> tuple[list[geminisign.Enrolled], set[bytes]]:
+    blobs = set()
+    paths = [str(path)[:-4] for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub")]
+    try:
+        configured_key = (
+            getattr(args, "key", "")
+            or ctx.env.get("SAFO_APPROVAL_KEY", "")
+            or load_agents_for(ctx, args).hooks.approval_key_file
+        )
+        if configured_key:
+            paths.append(configured_key)
+    except (OSError, ValueError, ConfigError):
+        pass
+    for key_path in paths:
+        if not _usable_signing_path(key_path):
+            continue
+        path = Path(key_path if key_path.endswith(".pub") else key_path + ".pub")
+        try:
+            if not path.is_file():
+                continue
+            parts = path.read_text(encoding="ascii").split()
+            if len(parts) >= 2:
+                blobs.add(base64.b64decode(parts[1], validate=True))
+        except (OSError, ValueError, UnicodeError):
+            continue
+    usable = [
+        key
+        for key in roster.keys
+        if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
+    ]
+    return usable, blobs
+
+
 def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     failed = False
 
@@ -576,26 +831,7 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         except (OSError, ValueError, gemini.RefusedError):
             report("FAIL", "roster unavailable")
     if roster is not None:
-        blobs = set()
-        paths = list((ctx.home / ".ssh").glob("safo-model-approval*.pub"))
-        try:
-            configured_key = ctx.env.get("SAFO_APPROVAL_KEY", "") or load_agents_for(ctx, args).hooks.approval_key_file
-            if configured_key:
-                paths.append(Path(configured_key if configured_key.endswith(".pub") else configured_key + ".pub"))
-        except (OSError, ValueError, ConfigError):
-            pass
-        for path in paths:
-            try:
-                parts = path.read_text(encoding="ascii").split()
-                if len(parts) >= 2:
-                    blobs.add(base64.b64decode(parts[1], validate=True))
-            except (OSError, ValueError, UnicodeError):
-                continue
-        usable = [
-            key
-            for key in roster.keys
-            if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
-        ]
+        usable, blobs = usable_local_keys(ctx, args, roster)
         if not usable:
             report("FAIL", "no usable key has a local handle on this machine: nothing can sign here")
         elif len(usable) == 1:
@@ -614,8 +850,14 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
             if not roster.is_revoked(key):
                 report(
                     "OK" if key.blob in blobs else "WARN",
-                    f"local public handle {'found' if key.blob in blobs else 'missing'}: {key.label}",
+                    f"local public handle found: {key.label}"
+                    if key.blob in blobs
+                    else (
+                        "local handle missing or unusable; possible cause: public key found but "
+                        f"the private handle file is missing: {key.label}"
+                    ),
                 )
+    count = None
     try:
         config = load_agents_for(ctx, args).hooks
         count = hooks.enrolled_key_count()
@@ -641,6 +883,8 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         "FAIL" if floor == "invalid" else "OK",
         f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
     )
+    if floor == "none" and count and count > 0:
+        report("WARN", NO_FLOOR_NOTE)
     guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
@@ -675,25 +919,650 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
     return int(failed)
 
 
+def _method_text(original: bytes, value: str) -> bytes:
+    text = original.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"hooks:\s*\{\s*\}\s*(?:#[^\r\n]*)?(?:\r?\n)?", line):
+            lines[i] = re.sub(r"\{\s*\}", "{approval_method: " + value + "}", line, count=1)
+            return "".join(lines).encode("utf-8")
+    sections = [i for i, line in enumerate(lines) if re.fullmatch(r"hooks:\s*(?:#[^\r\n]*)?(?:\r?\n)?", line)]
+    if len(sections) > 1:
+        raise ConfigError("ambiguous hooks mapping")
+    if sections:
+        start = sections[0]
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"^[^\s#]", lines[i])), len(lines))
+        matches = [i for i in range(start + 1, end) if re.match(r"^  approval_method\s*:", lines[i])]
+        if len(matches) > 1:
+            raise ConfigError("ambiguous approval method")
+        if matches:
+            i = matches[0]
+            match = re.fullmatch(r"(  approval_method\s*:\s*)([^#\r\n]*?)(\s*(?:#[^\r\n]*)?)(\r?\n)?", lines[i])
+            if not match:
+                raise ConfigError("unsupported approval method format")
+            lines[i] = match.group(1) + value + match.group(3) + (match.group(4) or "")
+        else:
+            if not lines[start].endswith("\n"):
+                lines[start] += newline
+            lines.insert(start + 1, f"  approval_method: {value}{newline}")
+    else:
+        if text and not text.endswith("\n"):
+            text += newline
+        return (text + f"hooks:{newline}  approval_method: {value}{newline}").encode("utf-8")
+    return "".join(lines).encode("utf-8")
+
+
+_METHOD_IDENTITY: ContextVar[tuple[tuple[int, int], tuple[int, int] | None] | None] = ContextVar(
+    "method_identity", default=None
+)
+
+
+def _method_identity(path: Path) -> tuple[tuple[int, int], tuple[int, int] | None]:
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode):
+            raise OSError
+        try:
+            target = path.lstat()
+        except FileNotFoundError:
+            return (parent.st_dev, parent.st_ino), None
+        if not stat.S_ISREG(target.st_mode):
+            raise OSError
+        return (parent.st_dev, parent.st_ino), (target.st_dev, target.st_ino)
+    except OSError:
+        raise ConfigError("configuration path changed while editing; nothing was written") from None
+
+
+_METHOD_DIRFDS: ContextVar[dict[Path, int] | None] = ContextVar("method_dirfds", default=None)
+
+
+_METHOD_ALLOW_UNLOCKED: ContextVar[bool] = ContextVar("method_allow_unlocked", default=False)
+
+
+_METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=lambda message: None)
+
+
+def _before_method_exchange() -> None:
+    """Test seam immediately before the exchange."""
+
+
+def _method_rename(dirfd: int, source: str, target: str, flag: int) -> None:
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "exchange unavailable")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, "exchange unavailable") from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(dirfd, os.fsencode(source), dirfd, os.fsencode(target), flag) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _method_exchange(dirfd: int, source: str, target: str) -> None:
+    _method_rename(dirfd, source, target, 2)
+
+
+def _method_noreplace(dirfd: int, source: str, target: str) -> None:
+    _method_rename(dirfd, source, target, 1)
+
+
+def _sync_method_directory(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+
+
+def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes | None = None) -> None:
+    fd, name = tempfile.mkstemp(prefix=".safo-method-", dir=path.parent)
+    dirfd = (_METHOD_DIRFDS.get() or {}).get(path.parent)
+    own_dirfd = dirfd is None
+    preserve_temp = False
+    known_digests = {hashlib.sha256(content).digest()}
+    if expected is not None:
+        known_digests.add(expected)
+
+    def temp_digest() -> bytes:
+        temp_fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+        with os.fdopen(temp_fd, "rb") as temp:
+            return hashlib.sha256(temp.read()).digest()
+
+    def is_own_file(filename: str) -> bool:
+        try:
+            opened = os.fstat(fd)
+            named = os.stat(filename, dir_fd=dirfd, follow_symlinks=False)
+            return (
+                stat.S_ISREG(named.st_mode)
+                and (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino)
+                and named.st_nlink == 1
+            )
+        except OSError:
+            return False
+
+    def check_temp() -> None:
+        nonlocal preserve_temp
+        if not is_own_file(Path(name).name):
+            preserve_temp = True
+            raise ConfigError("temporary file changed while editing; nothing was written")
+
+    def sync_written() -> None:
+        if dirfd is None:
+            raise ConfigError("configuration directory unavailable")
+        try:
+            _sync_method_directory(dirfd)
+        except OSError as exc:
+            shown = str(path).replace(str(Path.home()) + "/", "~/")
+            raise ConfigError(
+                f"{shown}: written, but syncing the directory failed "
+                f"({errno.errorcode.get(exc.errno or 0, str(exc.errno))}); the file is in place, check it"
+            ) from None
+
+    def kept_message() -> str:
+        shown = str(name)
+        home = str(Path.home())
+        if shown.startswith(home + "/"):
+            shown = "~" + shown[len(home) :]
+        return f"concurrent edits could not be reconciled; the other copy was kept at {shown}"
+
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            if dirfd is None:
+                dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            _sync_method_directory(dirfd)
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        identity = _METHOD_IDENTITY.get()
+        if identity is not None and _method_identity(path) != identity:
+            raise ConfigError("configuration path changed while editing; nothing was written")
+        if expected is not None:
+            try:
+                current_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(current_fd, "rb") as current:
+                    actual = hashlib.sha256(current.read()).digest()
+            except FileNotFoundError:
+                actual = b""
+            except OSError:
+                raise ConfigError("configuration changed while editing; nothing was written") from None
+            if actual != expected:
+                raise ConfigError("configuration changed while editing; nothing was written")
+        identity = _METHOD_IDENTITY.get()
+        if identity is not None and _method_identity(path) != identity:
+            raise ConfigError("configuration path changed while editing; nothing was written")
+        if identity is not None and identity[1] is None:
+            _before_method_exchange()
+            _check_method_directory(path.parent, dirfd)
+            check_temp()
+            try:
+                try:
+                    _method_noreplace(dirfd, Path(name).name, path.name)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+                        raise
+                    os.link(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    os.unlink(Path(name).name, dir_fd=dirfd)
+            except FileExistsError:
+                raise ConfigError("configuration changed while editing; nothing was written") from None
+            sync_written()
+        elif identity is None or expected is None:
+            raise ConfigError("internal error: unguarded replace refused")
+        else:
+            dirfd = (_METHOD_DIRFDS.get() or {})[path.parent]
+            parent = os.fstat(dirfd)
+            if (parent.st_dev, parent.st_ino) != identity[0]:
+                raise ConfigError("configuration path changed while editing; nothing was written")
+            _before_method_exchange()
+            _check_method_directory(path.parent, dirfd)
+            check_temp()
+            try:
+                _method_exchange(dirfd, Path(name).name, path.name)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+                    raise
+                if not _METHOD_ALLOW_UNLOCKED.get():
+                    raise ConfigError(
+                        "atomic exchange is not available here; edit the file by hand: see docs/key-approval.md"
+                    ) from None
+                _METHOD_WARNING.get()("a concurrent edit in the last instant could be lost")
+                os.replace(Path(name).name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                sync_written()
+            else:
+                try:
+                    live_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+                    with os.fdopen(live_fd, "rb") as live:
+                        live_digest = hashlib.sha256(live.read()).digest()
+                    matches = (
+                        temp_digest() == expected
+                        and is_own_file(path.name)
+                        and live_digest == hashlib.sha256(content).digest()
+                    )
+                except OSError:
+                    matches = False
+                if not matches:
+                    for _ in range(3):
+                        try:
+                            temp_stat = os.stat(Path(name).name, dir_fd=dirfd, follow_symlinks=False)
+                            opened = os.fstat(fd)
+                            if (temp_stat.st_dev, temp_stat.st_ino) == (opened.st_dev, opened.st_ino):
+                                check_temp()
+                            _method_exchange(dirfd, Path(name).name, path.name)
+                            _sync_method_directory(dirfd)
+                            if temp_digest() in known_digests:
+                                break
+                        except OSError:
+                            preserve_temp = True
+                            raise ConfigError("configuration rollback failed; " + kept_message()) from None
+                    else:
+                        preserve_temp = True
+                        raise ConfigError(kept_message())
+                    raise ConfigError("configuration changed while editing; nothing was written")
+                sync_written()
+
+    finally:
+        # The owner controls this directory: a writer able to rename entries here
+        # can already delete or overwrite the configuration. After an exchange,
+        # the temporary name holds the displaced original; an identity check
+        # would both reject normal edits and leave a rename race before unlink.
+        # This digest check is a best-effort guard against clobbering an unrelated
+        # file, not a security boundary. The root-owned policy floor, added by a later change,
+        # protects the approval method; the typed phrase is an accident rail.
+        try:
+            if not preserve_temp:
+                try:
+                    digest = temp_digest()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise ConfigError(kept_message()) from None
+                else:
+                    if digest not in known_digests:
+                        raise ConfigError(kept_message())
+                    os.unlink(Path(name).name, dir_fd=dirfd)
+                    if dirfd is not None:
+                        if sys.exc_info()[0] is not None:
+                            with suppress(OSError):
+                                _sync_method_directory(dirfd)
+                        else:
+                            sync_written()
+        finally:
+            os.close(fd)
+            if own_dirfd and dirfd is not None:
+                os.close(dirfd)
+
+
+def _check_method_directory(directory: Path, fd: int) -> None:
+    try:
+        opened = os.fstat(fd)
+        current = directory.lstat()
+        if not stat.S_ISDIR(current.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            raise OSError
+    except OSError:
+        raise ConfigError("configuration path changed while editing; nothing was written") from None
+
+
+METHOD_LOCK_TIMEOUT = 10.0
+
+
+def _method(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if (
+        args.key_command is None
+        or args.check
+        or (not args.file and (ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL")))
+        or (args.file and not Path(args.file).is_absolute())
+    ):
+        return _method_locked(ctx, args)
+    if args.file:
+        directories = {Path(args.file).parent}
+    else:
+        base, local = agents_path(ctx, args), local_path(ctx, args)
+        directories = {base.parent, local.parent}
+    try:
+        with ExitStack() as stack:
+            deadline = time.monotonic() + METHOD_LOCK_TIMEOUT
+            dirfds: dict[Path, int] = {}
+            stack.callback(dirfds.clear)
+            for directory in sorted(directories):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise ConfigError("another edit is in progress") from None
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                _check_method_directory(directory, fd)
+                dirfds[directory] = fd
+            token = _METHOD_DIRFDS.set(dirfds)
+            try:
+                return _method_locked(ctx, args)
+            finally:
+                _METHOD_DIRFDS.reset(token)
+    except OSError:
+        raise ConfigError("cannot lock method configuration") from None
+
+
+def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
+    value = args.key_command
+    overridden = bool(ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL"))
+    if value is not None and overridden and not args.file:
+        raise ConfigError(
+            "SAFO_AGENTS or SAFO_AGENTS_LOCAL is set; the guard reads its own configuration, "
+            "so edit it explicitly: pass --file PATH or unset the variable"
+        )
+    if args.file:
+        target_file = Path(args.file)
+        try:
+            valid = target_file.is_absolute() and stat.S_ISREG(target_file.lstat().st_mode)
+        except OSError:
+            valid = False
+        if not valid:
+            raise ConfigError("--file must name an absolute path to an existing regular file")
+        if target_file.name == "agents.local.yaml":
+            base, local = target_file.with_name("agents.yaml"), target_file
+        else:
+            base, local = target_file, target_file.with_name("agents.local.yaml")
+    else:
+        base, local = agents_path(ctx, args), local_path(ctx, args)
+    identities = {path: _method_identity(path) for path in (base, local)} if value is not None else {}
+    config = load_with_base(base, local)[0].hooks
+    source = approval_method_source(base, local)
+    count = hooks.enrolled_key_count()
+    current = hooks.effective_method(config, count)
+    if args.key_label or args.check not in ("", "__method_check__"):
+        raise ConfigError("use approve method [key|token] [--check]")
+    if value is None:
+        shown_source = str(source).replace(str(ctx.home) + "/", "~/") if source else "default"
+        ctx.say(f"effective method: {current}; source: {shown_source}")
+        if overridden:
+            ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
+        if hooks.approval_policy()[0] == "none":
+            ctx.say(NO_FLOOR_NOTE)
+        return 0
+    if value not in ("key", "token"):
+        raise ConfigError("use approve method [key|token] [--check]")
+    target = target_file if args.file else source or local
+    identity = identities[target]
+    if _method_identity(target) != identity:
+        raise ConfigError("configuration path changed while editing; nothing was written")
+    originally_exists = identity[1] is not None
+    original = target.read_bytes() if originally_exists else b""
+    original_digest = hashlib.sha256(original).digest() if originally_exists else b""
+    updated = _method_text(original, value)
+    result, _ = load_with_base(base, local, candidate=(target, updated))
+    if result.hooks.approval_method != value:
+        raise ConfigError("requested method is not effective")
+    floor, _ = hooks.approval_policy()
+    if floor == "invalid":
+        raise ConfigError("policy unavailable; see docs/key-approval-recovery.md")
+    if value == "token" and floor == "key":
+        raise ConfigError("key policy floor cannot be overridden; see docs/key-approval-recovery.md")
+    shown_target = str(target).replace(str(ctx.home) + "/", "~/")
+    ctx.say(f"file: {shown_target}; old value: {config.approval_method or 'default'}; new value: {value}")
+    if args.check:
+        return 0
+    if value == "token" and current == "key" and (count is None or count > 0):
+        if not args.accept_weaker:
+            raise ConfigError("use --accept-weaker and confirm on the controlling terminal")
+        try:
+            with open("/dev/tty", "r+", encoding="utf-8") as terminal:
+                terminal.write("Type use the weaker token method: ")
+                terminal.flush()
+                if terminal.readline().rstrip("\n") != "use the weaker token method":
+                    raise ConfigError("weaker method declined")
+        except OSError:
+            raise ConfigError("controlling terminal required") from None
+    if floor == "none":
+        ctx.say(NO_FLOOR_NOTE)
+    if value == "key" and not count:
+        ctx.say("no usable key is enrolled yet: approvals will be denied until you enroll one; run safo approve setup")
+    existed = target.exists()
+    mode = stat.S_IMODE(target.stat().st_mode) if existed else 0o600
+    backup_dir = ctx.home / "safo-config-backup"
+    try:
+        with suppress(FileExistsError):
+            os.mkdir(backup_dir, 0o700)
+        backup_info = backup_dir.lstat()
+        if (
+            not stat.S_ISDIR(backup_info.st_mode)
+            or backup_info.st_uid != os.getuid()
+            or stat.S_IMODE(backup_info.st_mode) != 0o700
+        ):
+            raise ConfigError("unsafe backup directory")
+        stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = backup_dir / f"{target.name}.{stamp}"
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        backup_fd = os.open(backup_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _sync_method_directory(backup_fd)
+        finally:
+            os.close(backup_fd)
+        if hashlib.sha256(backup.read_bytes()).digest() != hashlib.sha256(original).digest():
+            raise ConfigError("backup verification failed; nothing was written")
+        shown_backup = str(backup).replace(str(ctx.home) + "/", "~/")
+        ctx.say(f"backup: {shown_backup}; SHA-256: {hashlib.sha256(original).hexdigest()}")
+        try:
+            token = _METHOD_IDENTITY.set(identity)
+            warning_token = _METHOD_WARNING.set(ctx.say)
+            unlocked_token = _METHOD_ALLOW_UNLOCKED.set(args.allow_unlocked_replace)
+            try:
+                _atomic_method_write(target, updated, mode, original_digest)
+            finally:
+                _METHOD_IDENTITY.reset(token)
+                _METHOD_WARNING.reset(warning_token)
+                _METHOD_ALLOW_UNLOCKED.reset(unlocked_token)
+            if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(updated).digest():
+                raise OSError("read-back mismatch")
+        except OSError:
+            written_digest = hashlib.sha256(updated).digest()
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    live_digest = hashlib.sha256(stream.read()).digest()
+            except OSError:
+                live_digest = None
+            if live_digest != written_digest:
+                raise ConfigError(f"method update failed; live file left alone; backup: {shown_backup}") from None
+            if existed:
+                restore_identity = _METHOD_IDENTITY.set(_method_identity(target))
+                try:
+                    _atomic_method_write(target, original, mode, written_digest)
+                finally:
+                    _METHOD_IDENTITY.reset(restore_identity)
+                if target.read_bytes() != original:
+                    raise ConfigError("method update and restoration failed") from None
+            else:
+                raise ConfigError(f"method update failed; live file left alone; backup: {shown_backup}") from None
+            raise ConfigError("method update failed; original restored") from None
+    except OSError:
+        raise ConfigError("method update or backup failed") from None
+    return 0
+
+
+def _setup_add(ctx: LocalContext, args: argparse.Namespace, bootstrap: bool) -> int:
+    options = argparse.Namespace(**vars(args))
+    options.challenge = "keys"
+    options.key_command = "add"
+    options.bootstrap = bootstrap
+    return run(ctx, options)
+
+
+SETUP_TERMINAL_GUIDE = (
+    ("safo approve keys add --bootstrap", "Enroll the first key in a new roster."),
+    ("safo approve method key", "Select hardware-key approval."),
+    ("safo approve keys add", "Enroll a spare on a different physical device."),
+    ("safo approve doctor", "Check readiness."),
+)
+
+
+def _setup_state(ctx: LocalContext, args: argparse.Namespace) -> tuple[str | None, int | None]:
+    method = load_agents_for(ctx, args).hooks.approval_method
+    if not os.path.lexists(hooks.MODEL_SIGNERS):
+        return method, 0
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    try:
+        roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        return method, len(usable_local_keys(ctx, args, roster)[0])
+    except (OSError, ValueError, gemini.RefusedError):
+        return method, None
+
+
+def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
+    stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+    try:
+        terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+    except (AttributeError, OSError, ValueError):
+        terminal = False
+    if not terminal:
+        for command, explanation in SETUP_TERMINAL_GUIDE:
+            ctx.say(command)
+            ctx.say(explanation)
+        return 0
+    if ctx.dry_run:
+        raise ConfigError("setup cannot run in dry-run mode")
+    parser = argparse.ArgumentParser(add_help=False)
+    add_arguments(parser)
+    options = parser.parse_args([])
+    for name in ("agents", "agents_local"):
+        setattr(options, name, getattr(args, name, ""))
+    ctx.say("Current approval readiness:")
+    initial_result = _doctor(ctx, options)
+    if initial_result:
+        ctx.say("Readiness failures remain; setup will offer available corrective steps.")
+    method, count = _setup_state(ctx, options)
+    if count is None:
+        raise ConfigError("roster unavailable; resolve doctor failures before setup")
+    if method == "key":
+        options.key_command = "key"
+    else:
+        ctx.say("Choose an approval method:")
+        ctx.say("token: a typed word; the weakest method, a forged token can pass when it is enabled")
+        ctx.say("key: a hardware security key needs your PIN and a touch; recommended")
+        ctx.say("Method [key/token] (enter for key):")
+        choice = stream.readline().strip().lower()
+        if choice not in ("", "key", "token"):
+            raise ConfigError("choose key or token")
+        options.key_command = choice or "key"
+        options.accept_weaker = True
+        if options.key_command == "token":
+            result = _method(ctx, options)
+            if result:
+                return result
+    if options.key_command == "token":
+        ctx.say("A typed word an agent could also type if it learns it; it proves nothing about who typed it.")
+        ctx.say("To switch later, run safo approve setup.")
+    else:
+        if not count:
+            ctx.say(
+                "Next step: safo approve keys add"
+                + (" --bootstrap" if not os.path.lexists(hooks.MODEL_SIGNERS) else "")
+            )
+            result = _setup_add(ctx, options, not os.path.lexists(hooks.MODEL_SIGNERS))
+            if result:
+                return result
+        _, count = _setup_state(ctx, options)
+        if count is None:
+            raise ConfigError("roster unavailable; resolve doctor failures before setup")
+        if not count:
+            raise ConfigError(
+                "no usable key has a local handle on this machine: nothing can sign here; "
+                "enroll one with safo approve keys add"
+            )
+        if method != "key":
+            result = _method(ctx, options)
+            if result:
+                return result
+        if count < 2:
+            ctx.say(
+                "With ONE key a lost, reset or blocked key locks approvals. "
+                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+            )
+        while count < 2:
+            ctx.say("Enroll another key now? [yes/no] (enter for no):")
+            answer = stream.readline().strip().lower()
+            if answer in ("", "no", "n"):
+                break
+            if answer not in ("yes", "y"):
+                raise ConfigError("choose yes or no")
+            result = _setup_add(ctx, options, False)
+            if result:
+                return result
+            count += 1
+    result = _doctor(ctx, options)
+    if result:
+        ctx.say("Readiness checks still fail; resolve the FAIL messages above.")
+    floor, _ = hooks.approval_policy()
+    if floor == "none":
+        ctx.say(NO_FLOOR_NOTE)
+        ctx.say("To apply the floor, see docs/key-approval-apply.md step 3")
+    return result
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "setup":
+        if (
+            args.key_command
+            or args.key_label
+            or args.list
+            or args.label
+            or args.check
+            or args.accept_weaker
+            or args.file
+            or args.allow_unlocked_replace
+            or args.print_script
+            or args.bootstrap
+            or args.accept_passwordless_sudo
+            or args.key
+            or args.i_understand_lockout
+            or args.gui
+            or args.no_gui
+        ):
+            raise ConfigError("use approve setup without options")
+        return _setup(ctx, args)
+    if args.challenge == "method":
+        return _method(ctx, args)
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
-        if args.key_command in ("add", "revoke", "remove"):
-            for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
-                problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
-                if problem:
-                    raise ConfigError(problem)
-        try:
-            roster = geminisign.load_roster(
-                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
-                enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        if args.bootstrap and args.key_command != "add":
+            raise ConfigError("bootstrap is only for keys add")
+        if args.bootstrap:
+            problem = bootstrap_problem(
+                hooks.MODEL_SIGNERS.parent, hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED, TRUST_OWNER_UID, TRUST_WALK_ROOT
             )
-        except (gemini.RefusedError, OSError, ValueError):
-            raise ConfigError("model key roster unavailable") from None
+            if problem:
+                raise ConfigError(problem)
+            roster = geminisign.Roster((), frozenset(), True)
+        else:
+            if args.key_command == "add" and not os.path.lexists(hooks.MODEL_SIGNERS):
+                raise ConfigError("model key roster unavailable; use --bootstrap for initial enrollment")
+            if args.key_command in ("add", "revoke", "remove"):
+                for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+                    problem = trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+                    if problem:
+                        raise ConfigError(problem)
+            try:
+                roster = geminisign.load_roster(
+                    geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                    enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+                )
+            except (gemini.RefusedError, OSError, ValueError):
+                raise ConfigError("model key roster unavailable") from None
         if args.key_command == "remove":
             if args.label or args.key or (args.check and args.key_label):
                 raise ConfigError("use approve keys remove LABEL or --check LABEL")

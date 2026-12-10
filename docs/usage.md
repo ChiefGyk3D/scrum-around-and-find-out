@@ -1,5 +1,34 @@
 # Usage, routing and outcomes
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public key and a usable private handle file before recording the key method; an explicitly configured public path can be used with an agent. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve keys add --bootstrap
+safo approve method key
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
+
+
 These commands turn "which agent should do this?" from a feeling into a measurement, and `safo hooks` makes Claude Code
 hold the lead to the answer. None of them dispatches anything: the lead reads the answer and decides.
 
@@ -22,8 +51,11 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 safo approve --list
 safo approve CHALLENGE_ID
 safo approve --latest
+safo approve setup  # choose a method and enroll keys interactively
 safo approve doctor
+safo approve method [key|token] [--check] [--accept-weaker] [--allow-unlocked-replace]  # report, preview or select the approval method
 safo approve keys list
+safo approve keys add --bootstrap --label first  # initial enrollment when the trust directory is absent or empty
 safo approve keys add --label replacement
 safo approve keys add --check replacement
 safo approve keys revoke LABEL
@@ -33,6 +65,8 @@ safo approve keys remove --check LABEL
 ```
 
 The list shows pending time remaining and up to three recently expired challenges. `--latest` selects the newest pending challenge when its creation time is unambiguous; review the displayed brief and confirm with a reason. Expired challenges cannot be approved.
+
+For an existing method file, the command fails closed if atomic exchange is unavailable. Use `safo approve method key --allow-unlocked-replace` to explicitly permit replacement; it warns that a concurrent edit could be lost.
 
 Review the displayed script and type yes to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review the displayed script and type yes; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last active key cannot be revoked or removed in key mode unless `--i-understand-lockout` is supplied and `lock out all keys` is entered with terminal input and output. Enroll at least two keys and keep the spare elsewhere. For a lost key, revoke it, remove it, add a replacement, then list the keys to read them back. Run each change in a real terminal. See [key management](wiki-key-management.md) for rollback and recovery.
 
@@ -293,3 +327,7 @@ Run `safo approve doctor` to inspect key readiness, policy, recovery guidance an
 ## Recovery
 
 See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+Run `safo approve setup` at a terminal to choose the approval method and enroll security keys. The wizard recommends a spare on a different physical device stored apart and finishes with the readiness checks. The token method is weaker: a typed word does not identify who entered it.
+
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.

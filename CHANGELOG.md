@@ -6,8 +6,43 @@
 - Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
 
 - Show signing failure diagnostics and challenge retry time while preserving the touch prompt.
+- Document the method cleanup trust boundary and the root-owned policy floor, added by a later change (#943).
+- Refuse unsafe ACLs and changed partial revocation lists during bootstrap retry (#943).
+- Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).
+- Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).
+- Close method backup descriptors after writes, including guided setup (#943).
+- Require a usable local signing handle when setup and doctor count approval keys (#943).
+- Refuse unguarded method replacements when identity or digest is missing (#943).
+- Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).
+
+- Bind method edits to the open temporary file and verify its identity after exchange (#943).
+- Preserve other writers’ changes during bounded method edit reconciliation (#943).
+- Clarify verified method backups and the warned override when atomic exchange is unavailable (#943).
+- Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
+- Sync configuration and backup directories during method updates where supported (#943).
+- Lock the configuration directory during method edits and refuse directory replacement (#943).
+- Protect new method overlays from concurrent creation and fail closed when atomic exchange is unavailable, with an explicit warned override (#943).
+- Refuse approval method changes when the configuration changes during editing (#943).
+- Refuse method edits when configuration identity changes or the backup directory is unsafe (#943).
+
+
+- Method edits now serialize and preserve concurrent changes if verification fails (#943).
+- Enroll and verify a usable approval key before recording the key method in guided setup (#943).
+
+- Fix (#943): refuse ambiguous environment overrides when selecting an approval method and allow an explicit file.
+
+- Explain the root policy boundary and warn when enrolled keys lack a policy floor.
+- Add an interactive approval setup wizard with spare-key guidance (#943).
+- Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
+
+- Add initial key enrollment with a guarded bootstrap transaction.
+- Verify bootstrap rollback and clarify recovery for an absent roster.
+- Approval method selection uses the local override file in the home config directory.
+
+- Add method reporting and guarded configuration changes (#943).
 - Surface the key recovery guide in doctor and usage documentation (#942).
 - Document owner-operated key approval recovery and isolated rehearsal (#942).
+- Correct the key approval setup rehearsal to use an isolated home and an explicit method target (#943).
 - Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
 
 - Add read-only key readiness diagnostics with `safo approve doctor`.
@@ -29,6 +64,11 @@
 - Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+
+- Require a usable local key handle before guided setup selects key approval (#943).
+
+- Clarify the method confirmation rail, policy floor and configuration edit recovery.
+- Make guided approval setup safe to rerun and document terminal fallback (#943).
 
 - Print enrollment scripts only for existing handles and remove scattered PIN directives with revoked keys (#941).
 

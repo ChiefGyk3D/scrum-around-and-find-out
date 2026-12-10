@@ -96,3 +96,13 @@ def test_the_licence_is_apache() -> None:
     assert "Apache License" in (ROOT / "LICENSE").read_text().split("\n", 3)[0]
     assert "Version 2.0" in (ROOT / "LICENSE").read_text()[:200]
     assert (ROOT / "NOTICE").read_text().startswith("Scrum Around and Find Out")
+
+
+def test_no_method_lock_is_tracked() -> None:
+    result = subprocess.run(  # noqa: S603
+        ["git", "-C", str(ROOT), "ls-files"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not [name for name in result.stdout.splitlines() if Path(name).name == ".method.lock"]

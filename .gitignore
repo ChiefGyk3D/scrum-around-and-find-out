@@ -20,3 +20,5 @@ privacy-terms*
 .*.gen_wiki
 .claude/worktrees/
 .digest-test-*/
+
+.method.lock

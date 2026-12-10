@@ -1,5 +1,36 @@
 # Hardware-key model approval design
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+
+## Guided setup
+
+Run `safo approve setup` without options in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public key and a usable private handle file before recording the key method; an explicitly configured public path can be used with an agent. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve keys add --bootstrap
+safo approve method key
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+The configuration directory belongs to the owner's account. A process able to rename files there can already delete or overwrite the configuration. After a successful edit, cleanup checks the displaced copy's digest before removing it; this is a best-effort safeguard for unrelated files, not a security boundary, because a rename can occur between the check and removal. The typed phrase helps prevent accidents. To protect against weakening the approval method, use the root-owned policy floor, added by a later change.
+
+Rehearsal checklist:
+
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
+
+
 Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
@@ -209,11 +240,36 @@ Key changes rely on the sudo password and typed confirmation; the hardware key d
 
 For key management, every component from the filesystem root to the trust directory is a real directory owned by root and not writable by group or others. The roster and revocation list are root-owned regular files; the lock is a root-owned regular file and the backup directory is a root-owned directory. None may be links. This is stricter than the verifier's own trust-path rule: an owner-writable parent lets a same-user program delete or replace the trust files without sudo. On an unusual layout the commands refuse at the preflight, and the message names the component; the later script also refuses unsafe paths. The backup uses a random name and checks the digest of the copy against the digest of the roster.
 
-Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It identifies the configured method source and counts usable roster keys with local public handles; no local usable handle is a failure. It reports warnings without failing and returns nonzero for failures.
+Run `safo approve doctor` to check key readiness, trust paths, policy and local recovery guidance. It identifies the configured method source and counts usable roster keys with local private handles and matching public keys (or an explicitly configured agent-backed public path); no local usable handle is a failure. It reports warnings without failing and returns nonzero for failures.
 
 ## Recovery
 
 See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+Use `safo approve method` to report the effective method and its source. Set `key` or `token` to update the winning configuration, or use `--check` to preview. Switching from key to token with enrolled keys requires `--accept-weaker` and the exact terminal confirmation; a key policy floor cannot be overridden. The command saves a digest-verified backup, prints the original digest, and verifies the atomic replacement. See the recovery guide for policy recovery.
+
+When no file sets the method, the command creates the local overlay beside the selected base file. An explicit local override takes precedence. Existing comments and line endings are retained.
+
+For initial enrollment on a machine without a trust roster or revocation list,
+run `safo approve keys add --bootstrap`. The trust directory must be absent or
+empty, and its parent path must have safe ownership and permissions. The command
+creates both trust files and verifies them after enrollment. Use `--label` and
+`--key` to choose a label and handle; `--print-script` requires an existing
+handle. Later enrollments use `safo approve keys add` without bootstrap.
+
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.
+
+Method edits lock the configuration directory and preserve a concurrent change if verification fails, reporting the backup location.
+
+Method edits check the configuration file and its parent for identity changes before replacement. The backup directory must be a private directory owned by the current user; each exclusive backup is checked against the original digest.
+
+Method edits take an advisory lock and check the original digest immediately before replacement. On a failed read-back, they restore the backup only if the live file still matches the attempted update; otherwise they leave the concurrent change in place. The backup directory must be a real directory owned by the current user with mode 0700, and the exclusive backup is checked against the original digest.
+
+Existing method files use an atomic exchange to detect a concurrent edit. Before exchange, the temporary name must still identify the open regular file with one link; after exchange, the live name and content are verified against that file. Reconciliation makes at most three further exchanges; if edits continue, both copies are kept and the other copy’s location is reported. If exchange is unavailable, the command fails closed; use `--allow-unlocked-replace` to explicitly permit replacement with a warning that a concurrent edit could be lost.
+
+An internal method write without the identity and digest needed to guard an existing configuration is refused.
+
+If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
 
 ### Signing failures
 

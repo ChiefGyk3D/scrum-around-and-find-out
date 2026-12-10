@@ -177,3 +177,54 @@ def test_signing_diagnostic_and_pending_list_documented() -> None:
         assert "catch-all" in text
         assert "`safo approve`" in text
     assert "key-approval.md#signing-failures" in usage
+
+def test_guided_setup_commands_and_explanations() -> None:
+    import re
+    import shlex
+
+    from safo.cli import build_parser
+    from safo.modes.approve import SETUP_TERMINAL_GUIDE
+
+    root = Path(__file__).resolve().parents[1]
+    parser, _ = build_parser()
+    for name in ("key-approval.md", "key-approval-apply.md", "usage.md", "wiki-key-management.md"):
+        section = (root / "docs" / name).read_text().split("## Guided setup", 1)[1].split("## ", 1)[0]
+        for command in re.findall(r"`(safo approve [^`]+)`|^(safo approve .+)$", section, re.MULTILINE):
+            command = next(part for part in command if part)
+            parser.parse_args(shlex.split(command.strip())[1:])
+        for command, explanation in SETUP_TERMINAL_GUIDE:
+            assert command in section
+            assert explanation in section
+
+
+def test_method_edit_safety_is_documented() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/key-approval.md").read_text()
+    for phrase in ("digest immediately before replacement", "only if the live file still matches", "mode 0700"):
+        assert phrase in text
+
+
+def test_method_fallback_documented_and_commands_parse() -> None:
+    import shlex
+
+    from safo.cli import build_parser
+
+    root = Path(__file__).resolve().parents[1]
+    for name in ("usage.md", "wiki-key-management.md"):
+        text = (root / "docs" / name).read_text()
+        assert "safo approve method key --allow-unlocked-replace" in text
+        assert "fails closed" in text
+        assert "concurrent edit could be lost" in text
+        parser, _ = build_parser()
+        command = text.split("`safo approve method key --allow-unlocked-replace`", 1)
+        assert len(command) == 2
+        documented = text[len(command[0]) + 1 :].split("`", 1)[0]
+        parser.parse_args(shlex.split(documented)[1:])
+    assert "digest-verified backup" in (root / "docs/key-approval.md").read_text()
+
+
+def test_cleanup_policy_floor_is_described_as_future_work() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for path in ("docs/key-approval.md", "src/safo/modes/approve.py", "CHANGELOG.md"):
+        text = (root / path).read_text()
+        assert "root-owned policy floor, added by a later change" in text
+        assert "safo approve policy --floor key" not in text
