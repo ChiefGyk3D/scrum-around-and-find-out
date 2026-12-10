@@ -16,15 +16,37 @@ Root, its service and policy, the trusted terminal path, the approver account an
 
 The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
 
-Canonical request encoding is JSON with keys sorted by Unicode code point and no insignificant whitespace. Duplicate keys and unknown fields are rejected. UTF-8 must already be NFC: the service rejects non-NFC input instead of normalizing it. Numbers are integers only, in the inclusive range minus 2 to the 53 through plus 2 to the 53; no floats, no exponents, no leading zeros and no negative zero are permitted. Decimal quantities use integers in a stated unit, such as thousandths, or decimal strings with a field-specific fixed grammar. Clients submit already-canonical bytes; the service rejects anything non-canonical rather than re-canonicalizing. Size accounting uses bytes as received, which equal canonical bytes. The stored bytes are exactly the signed and displayed bytes, with display using the lossless escaped representation.
+Canonical request encoding uses RFC 8785 (JSON Canonicalization Scheme), also called JCS, including its string escaping, nested structure serialization, keys sorted by UTF-16 code units, and absence of insignificant whitespace. The only deviation from JCS is the integers-only rule replacing JCS number handling: integers only in the inclusive range minus 2 to the 53 through plus 2 to the 53, with no floats, no exponents, no leading zeros and no negative zero. Decimal quantities use integers in a stated unit or decimal strings with a field-specific fixed grammar. Creation and expiry timestamps use RFC 3339 UTC with a Z suffix and whole seconds, exactly `YYYY-MM-DDTHH:MM:SSZ`, with valid calendar and time values and no leap seconds.
 
-Encoding test vectors below illustrate individual JSON values, not complete requests.
+The service performs these steps on every submission, in order:
+
+1. Strict JSON parse: reject non-UTF-8, duplicate keys at any depth, lone surrogates and nesting deeper than 16; enforce the integer rule and reject unknown fields.
+2. Validate the decoded Unicode scalar values of every key and string value: the service rejects non-NFC input, control characters other than newline and tab, bidi overrides or isolates, noncharacters, and the fixed deny list U+00AD, U+034F, U+061C, U+180E, U+200B through U+200F, U+202A through U+202E, U+2060 through U+206F, and U+FEFF. Noncharacters are U+FDD0 through U+FDEF and every scalar ending in FFFE or FFFF. Reject rather than normalize.
+3. Re-serialize with the JCS encoder under the integer rule.
+4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored, displayed and signed: the stored bytes are exactly the signed and displayed bytes. The display escapes every non-printable or denied scalar as a visible token such as `\u{000A}`, preserving a lossless representation; accepted newline and tab are also displayed as tokens.
+
+Encoding test vectors below illustrate individual JSON values, not complete requests. Timestamp rows apply the timestamp field grammar after JSON validation.
 
 | Input bytes | Result | Reason |
 | --- | --- | --- |
-| `{"a":1,"b":2}` | Accept | Sorted keys and integer values |
-| `{"b":2,"a":1}` | Reject | Keys are not sorted |
-| `{"a":-0}` | Reject | Negative zero is forbidden |
+| `{"a":1,"b":2}` | Accepted | Canonical key order |
+| `{"a":"\/"}` | Refused | JCS emits the slash without an escape |
+| `{"a":"\u000A"}` | Refused | JCS uses the short newline escape |
+| `{"a":"\u000a"}` | Refused | JCS uses the short newline escape |
+| `{"a":"😀"}` | Accepted | Supplementary scalar encoded as raw UTF-8 |
+| `{"a":"\ud83d\ude00"}` | Refused | JCS emits the supplementary scalar as raw UTF-8 |
+| `{"a":"e\u0301"}` | Refused | Decoded string is not NFC |
+| `{"a":"\u202e"}` | Refused | Decoded bidi override is denied |
+| `{"a":"\u200b"}` | Refused | Decoded zero-width scalar is denied |
+| `{"a":{"b":1,"a":2}}` | Refused | Nested keys are not in JCS order |
+| `{"a":9007199254740992}` | Accepted | Inclusive positive integer boundary |
+| `{"a":-9007199254740992}` | Accepted | Inclusive negative integer boundary |
+| `{"a":9007199254740993}` | Refused | Integer exceeds the boundary |
+| `{"a":01}` | Refused | Leading zero is invalid JSON |
+| `{"a":{"b":1,"b":2}}` | Refused | Duplicate key at depth 2 |
+| `{"a":-0}` | Refused | Negative zero is forbidden |
+| `{"time":"2026-12-10T12:34:56Z"}` | Accepted | Timestamp uses the fixed grammar |
+| `{"time":"2026-12-10T12:34:56.000Z"}` | Refused | Timestamp has fractional seconds |
 
 The approver program displays the brief on the terminal's alternate screen with no scrollback, in fixed pages of 40 lines by 100 columns, each headed `page i of N`. It advances only on an explicit keypress per page, never skips a page, and has no jump to the end. The last page prints an end marker with the total byte length and the first 16 hex characters of the SHA-256 of the canonical request bytes. The signing step, including the PIN prompt, is reachable only in the same session after the last page was displayed, on a freshly cleared screen repeating the request id, route id and digest prefix. Audit records per-page display by page count and timestamps only, never content. An interrupted or resized session restarts from page 1. At admission, a request exceeding the fixed maximum of 200 pages is refused with a visible message. This proves the program displayed every page on the approver terminal, not that the human read it.
 

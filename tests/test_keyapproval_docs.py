@@ -280,7 +280,7 @@ def test_broker_round_four_protocol() -> None:
         "immutable snapshot",
         "immediately before submission",
         "roster and revocation list digests",
-        "keys sorted by Unicode code point",
+        "keys sorted by UTF-16 code units",
         "rejects non-NFC input",
         "integers only",
         "no negative zero",
@@ -288,3 +288,19 @@ def test_broker_round_four_protocol() -> None:
         "stored bytes are exactly the signed and displayed bytes",
     ):
         assert phrase in text, phrase
+
+
+def test_broker_canonical_json_profile_and_vectors() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    assert "RFC 8785 (JSON Canonicalization Scheme)" in text
+    steps = (
+        "1. Strict JSON parse",
+        "2. Validate the decoded Unicode scalar values",
+        "3. Re-serialize with the JCS encoder",
+        "4. Require byte-for-byte equality",
+    )
+    positions = [text.index(step) for step in steps]
+    assert positions == sorted(positions)
+    vectors = text.split("Encoding test vectors below", 1)[1].split("\n\nThe approver", 1)[0]
+    rows = [line for line in vectors.splitlines() if line.startswith("| `")]
+    assert len(rows) >= 14
