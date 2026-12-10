@@ -19,7 +19,7 @@ Enroll the first key in a new roster.
 Enroll a spare on a different physical device.
 Check readiness.
 
-Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+Select a different method later with `safo approve method`. Its report retains the spare key warning when the enrolled key count is unknown. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
 
 Rehearsal checklist:
 

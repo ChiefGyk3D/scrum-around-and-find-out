@@ -1416,7 +1416,7 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"effective method: {current}; source: {shown_source}")
         if overridden:
             ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
-        if count < 2:
+        if count is None or count < 2:
             ctx.say(
                 "With ONE key a lost, reset or blocked key locks approvals. "
                 "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."

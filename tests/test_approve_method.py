@@ -170,6 +170,20 @@ def test_method_terminal_confirmation(
     assert base.read_bytes() == (original.replace(b"method: key", b"method: token") if expected == 0 else original)
 
 
+def test_method_report_unknown_key_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: None)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\n")
+    out = io.StringIO()
+    assert (
+        cli.main(["approve", "method", "--agents", str(base)], env={"HOME": str(tmp_path)}, out=out, err=io.StringIO())
+        == 0
+    )
+    assert "With ONE key a lost, reset or blocked key locks approvals." in out.getvalue()
+
+
 def test_method_reports_and_rejects_invalid_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
