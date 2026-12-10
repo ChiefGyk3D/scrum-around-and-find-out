@@ -273,3 +273,12 @@ def test_setup_existing_roster_without_local_handle(
     else:
         approve._setup(ctx, args)
         assert b"approval_method: key" in config.read_bytes()
+
+
+@pytest.mark.parametrize("options", [["--file", "/tmp/example"], ["--allow-unlocked-replace"]])
+def test_setup_rejects_method_options(tmp_path: Path, options: list[str]) -> None:
+    from safo import cli
+
+    out, err = io.StringIO(), io.StringIO()
+    assert cli.main(["approve", "setup", *options], env={"HOME": str(tmp_path)}, out=out, err=err) == 2
+    assert "without options" in err.getvalue()

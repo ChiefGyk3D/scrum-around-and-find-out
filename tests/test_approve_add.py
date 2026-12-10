@@ -596,3 +596,28 @@ def test_bootstrap_failure_before_writes_preserves_parent(tmp_path: Path) -> Non
     process.communicate(script.encode(), timeout=20)
     assert process.returncode != 0
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("replacement", ["different-inode", "hard-link"])
+def test_bootstrap_failure_preserves_replaced_roster(tmp_path: Path, replacement: str) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    marker = "made_roster=1\n"
+    action = (
+        'cp "$roster" "$dir/replacement"; mv -f "$dir/replacement" "$roster"'
+        if replacement == "different-inode"
+        else 'ln "$roster" "$dir/other"'
+    )
+    script = script.replace(marker, marker + action + "\nfalse\n", 1)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    assert (directory / "model-allowed-signers").read_bytes() == data
+    assert b"left" in stderr

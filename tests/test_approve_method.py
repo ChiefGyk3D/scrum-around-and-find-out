@@ -1074,3 +1074,10 @@ def test_method_never_replaces_live_without_override(
         assert target.read_bytes() == original
     if scenario == "concurrent":
         assert target.read_bytes() == b"concurrent"
+
+
+def test_method_warning_default_is_silent(capsys: pytest.CaptureFixture[str]) -> None:
+    from safo.modes import approve
+
+    approve._METHOD_WARNING.get()("warning")
+    assert capsys.readouterr().out == ""

@@ -425,14 +425,20 @@ while [ -n "$relative" ]; do
 done
 [ ! -e "$roster" ] && [ ! -L "$roster" ]
 [ ! -e "$revoked" ] && [ ! -L "$revoked" ]
-created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''
+created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; roster_identity=''
 cleanup() {{
   status=$?
   trap - EXIT
   rm -f -- "$tmp_r" "$tmp_v" 2>/dev/null || :
   if [ "$status" -ne 0 ]; then
-    if [ "$made_roster" = 1 ] && [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]; then
-      rm -f -- "$roster"
+    if [ "$made_roster" = 1 ]; then
+      if [ ! -L "$roster" ] && [ -f "$roster" ] &&
+        [ "$(stat -c '%d %i %h' -- "$roster" 2>/dev/null)" = "$roster_identity 1" ] &&
+        [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]; then
+        rm -f -- "$roster"
+      else
+        echo "warning: left roster at $roster" >&2
+      fi
     fi
     if [ "$made_rev" = 1 ] &&
       [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
@@ -463,6 +469,7 @@ chmod 0644 "$tmp_r"; if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_r"; fi
 [ "$(sha256sum "$tmp_r" | cut -d' ' -f1)" = "{roster_digest}" ]
 tmp_v=$(mktemp "$dir/.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
 if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_v"; fi
+roster_identity=$(stat -c '%d %i' -- "$tmp_r")
 mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
 mv -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
@@ -907,7 +914,7 @@ _METHOD_DIRFDS: ContextVar[dict[Path, int] | None] = ContextVar("method_dirfds",
 _METHOD_ALLOW_UNLOCKED: ContextVar[bool] = ContextVar("method_allow_unlocked", default=False)
 
 
-_METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=print)
+_METHOD_WARNING: ContextVar[Callable[[str], None]] = ContextVar("method_warning", default=lambda message: None)
 
 
 def _before_method_exchange() -> None:
@@ -1440,6 +1447,8 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             or args.label
             or args.check
             or args.accept_weaker
+            or args.file
+            or args.allow_unlocked_replace
             or args.print_script
             or args.bootstrap
             or args.accept_passwordless_sudo

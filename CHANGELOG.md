@@ -1,4 +1,5 @@
 # Changelog
+- Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).
 - Close method backup descriptors after writes, including guided setup (#943).
 - Require a usable local signing handle when setup and doctor count approval keys (#943).
 - Refuse unguarded method replacements when identity or digest is missing (#943).
