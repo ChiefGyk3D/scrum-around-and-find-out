@@ -4,10 +4,11 @@
 import os
 import sys
 
+from safo import output
 from safo.approvalbroker.server import main
 
 if "LISTEN_FDS" not in os.environ:
-    print("socket activation required", file=sys.stderr)
+    output.write(sys.stderr, "socket activation required")
     raise SystemExit(2)
 
 raise SystemExit(main())

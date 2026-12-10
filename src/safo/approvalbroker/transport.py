@@ -68,7 +68,13 @@ def read_socket_frame(sock: object, *, clock: Callable[[], float] = time.monoton
     return read_frame(receive, clock=clock)
 
 
-def write_reply(sock: object, reply: dict[str, str], *, clock: Callable[[], float] = time.monotonic) -> None:
+def write_reply(
+    sock: object,
+    reply: dict[str, str],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    deadline_seconds: float = READ_DEADLINE_SECONDS,
+) -> None:
     """Write a single line within a whole-write deadline."""
     import json
     import socket
@@ -76,7 +82,7 @@ def write_reply(sock: object, reply: dict[str, str], *, clock: Callable[[], floa
 
     connection = cast(socket.socket, sock)
     data = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
-    end = clock() + READ_DEADLINE_SECONDS
+    end = clock() + deadline_seconds
     view = memoryview(data)
     while view:
         left = end - clock()

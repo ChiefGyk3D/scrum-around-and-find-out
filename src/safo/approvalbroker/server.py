@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import TextIO, cast
 
+from safo import output
 from safo.approvalbroker.canonical import Refusal, parse_request
 from safo.approvalbroker.transport import (
     FrameError,
@@ -130,15 +131,11 @@ class Server:
         except (FrameError, Refusal) as exc:
             reply = {"status": "refused", "code": exc.code}
         except Exception as exc:
-            print(f"error {type(exc).__name__}", file=self.log, flush=True)
+            output.write(self.log, f"error {type(exc).__name__}")
             reply = {"status": "error", "code": "internal"}
         try:
             write_reply(conn, reply)
-            print(
-                f"reply {uid} {size} {reply['code']} {int((time.monotonic() - started) * 1000)}",
-                file=self.log,
-                flush=True,
-            )
+            output.write(self.log, f"reply {uid} {size} {reply['code']} {int((time.monotonic() - started) * 1000)}")
         except OSError:
             pass
         finally:
@@ -156,7 +153,7 @@ class Server:
         try:
             reservation.release()
         except AdmissionError as exc:
-            print(f"admission {type(exc).__name__}", file=self.log, flush=True)
+            output.write(self.log, f"admission {type(exc).__name__}")
 
     def serve(self) -> None:
         with selectors.DefaultSelector() as selector:
@@ -180,9 +177,8 @@ class Server:
                     reservation = self.admission.acquire(lane, uid)
                     if reservation is None:
                         try:
-                            conn.setblocking(False)
-                            conn.send(b'{"code":"busy","status":"refused"}\n')
-                        except OSError:
+                            write_reply(conn, {"status": "refused", "code": "busy"}, deadline_seconds=SELECT_SECONDS)
+                        except (OSError, TimeoutError):
                             pass
                         finally:
                             conn.close()
@@ -199,10 +195,10 @@ class Server:
                             if not launched and worker is not None:
                                 self.workers.discard(worker)
                         if launched:
-                            print(f"worker-start-error-after-launch {type(exc).__name__}", file=self.log, flush=True)
+                            output.write(self.log, f"worker-start-error-after-launch {type(exc).__name__}")
                             continue
                         self._release(reservation)
-                        print(f"worker-start {type(exc).__name__}", file=self.log, flush=True)
+                        output.write(self.log, f"worker-start {type(exc).__name__}")
                         try:
                             write_reply(conn, {"status": "refused", "code": "busy"})
                         except OSError:
@@ -224,7 +220,7 @@ def main() -> int:
     try:
         listeners = cast(dict[str, socket.socket], adopt_listeners(os.environ, os.getpid()))
     except ListenError as exc:
-        print(f"activation error: {exc}", file=sys.stderr)
+        output.write(sys.stderr, f"activation error: {exc}")
         return 1
     server = Server(listeners)
     for number in (signal.SIGTERM, signal.SIGINT):

@@ -617,3 +617,63 @@ def test_accounting_guard_logs_class_only(lane: str) -> None:
     broker._release(reservation)
     assert broker.admission.clients == broker.admission.approvers == 0
     assert log.getvalue() == "admission AdmissionError\n"
+
+
+def test_busy_reply_is_complete_on_short_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import selectors
+    from types import SimpleNamespace
+
+    import safo.approvalbroker.server as server
+
+    class Connection:
+        output = b""
+        closed = False
+
+        def setblocking(self, value: bool) -> None:
+            pass
+
+        def settimeout(self, value: float) -> None:
+            assert 0 < value <= 0.2
+
+        def send(self, data: bytes | memoryview) -> int:
+            self.output += bytes(data[:1])
+            return 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    conn = Connection()
+
+    class Listener:
+        def setblocking(self, value: bool) -> None:
+            pass
+
+        def accept(self) -> tuple[Connection, None]:
+            return conn, None
+
+    listener = Listener()
+    broker = server.Server({"approver": listener}, log=io.StringIO())  # type: ignore[dict-item]
+    for _ in range(server.APPROVER_LIMIT):
+        assert broker.admission.acquire("approver", 1)
+
+    class Selector:
+        def __enter__(self) -> "Selector":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def register(self, *args: object) -> None:
+            pass
+
+        def select(self, timeout: float) -> list[tuple[object, int]]:
+            if conn.closed:
+                broker.stop()
+                return []
+            return [(SimpleNamespace(fileobj=listener, data="approver"), 1)]
+
+    monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(server, "peer_credentials", lambda conn: (0, 1, 0))
+    broker.serve()
+    assert conn.output == b'{"code":"busy","status":"refused"}\n'
+    assert conn.closed
