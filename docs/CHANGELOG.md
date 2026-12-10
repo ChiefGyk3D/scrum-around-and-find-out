@@ -36,3 +36,4 @@
 - The dispatch guard can consume a single-use signed model approval and records the approval method.
 - Deny malformed dispatch events when the approval configuration read times out.
 - Resolve approval challenge prefixes before checking the signing key, preserving guidance for ambiguous or missing challenges.
+- Keep serving after a worker fails to start and release its reserved connection slot (#996).

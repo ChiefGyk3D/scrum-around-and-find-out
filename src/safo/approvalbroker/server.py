@@ -156,10 +156,24 @@ class Server:
                         finally:
                             conn.close()
                         continue
-                    worker = threading.Thread(target=self._worker, args=(conn, lane, uid), daemon=True)
-                    with self.lock:
-                        self.workers.add(worker)
-                    worker.start()
+                    worker = None
+                    try:
+                        worker = threading.Thread(target=self._worker, args=(conn, lane, uid), daemon=True)
+                        with self.lock:
+                            self.workers.add(worker)
+                        worker.start()
+                    except Exception as exc:
+                        with self.lock:
+                            if worker is not None:
+                                self.workers.discard(worker)
+                        self.admission.release(lane, uid)
+                        print(f"worker-start {type(exc).__name__}", file=self.log, flush=True)
+                        try:
+                            write_reply(conn, {"status": "refused", "code": "busy"})
+                        except OSError:
+                            pass
+                        finally:
+                            conn.close()
         end = time.monotonic() + GRACE_SECONDS
         with self.lock:
             workers = list(self.workers)

@@ -344,3 +344,89 @@ def test_broker_never_creates_listeners_or_installs_units() -> None:
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"bind", "listen"}
             for node in ast.walk(tree)
         )
+
+
+@pytest.mark.parametrize(("lane", "failures"), [("clients", 100), ("approver", 1)])
+def test_worker_start_failure_recovers(monkeypatch: pytest.MonkeyPatch, lane: str, failures: int) -> None:
+    import json
+    import selectors
+    import threading
+    from types import SimpleNamespace
+
+    import safo.approvalbroker.server as server
+
+    class Connection:
+        def __init__(self) -> None:
+            self.output = b""
+            self.closed = False
+            self.timeout = 0.0
+
+        def settimeout(self, value: float) -> None:
+            self.timeout = value
+
+        def send(self, data: memoryview) -> int:
+            self.output += bytes(data)
+            return len(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+    connections = [Connection() for _ in range(failures + 1)]
+
+    class Listener:
+        def setblocking(self, value: bool) -> None:
+            pass
+
+        def accept(self) -> tuple[Connection, None]:
+            return connections.pop(0), None
+
+    listener = Listener()
+    accepted = list(connections)
+    log = io.StringIO()
+    broker = server.Server({lane: listener}, log=log)  # type: ignore[dict-item]
+
+    class Selector:
+        def __enter__(self) -> "Selector":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def register(self, *args: object) -> None:
+            pass
+
+        def select(self, timeout: float) -> list[tuple[object, int]]:
+            if connections:
+                return [(SimpleNamespace(fileobj=listener, data=lane), 1)]
+            broker.stopping.wait(1)
+            return []
+
+    original_start = threading.Thread.start
+    attempts = 0
+
+    def start(thread: threading.Thread) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= failures:
+            raise RuntimeError("UNIQUE_MARKER_996")
+        original_start(thread)
+
+    def handle(conn: object, current_lane: str, uid: int) -> None:
+        assert current_lane == lane and uid == 42 + failures
+        conn.close()  # type: ignore[attr-defined]
+        broker.stop()
+
+    monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(server, "peer_credentials", lambda conn: (0, accepted.index(conn) + 42, 0))
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(broker, "handle_connection", handle)
+    broker.serve()
+    assert attempts == failures + 1
+    for conn in accepted[:-1]:
+        assert conn.closed and conn.timeout > 0
+        assert json.loads(conn.output) == {"status": "refused", "code": "busy"}
+    assert accepted[-1].closed
+    assert broker.admission.clients == broker.admission.approvers == 0
+    assert broker.admission.uids == {} and not broker.workers
+    assert sum(map(len, broker.admission.hits.values())) == (failures + 1 if lane == "clients" else 0)
+    assert log.getvalue().splitlines() == ["worker-start RuntimeError"] * failures
