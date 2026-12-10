@@ -1,4 +1,5 @@
 # Changelog
+- Document the method cleanup trust boundary and policy floor (#943).
 - Refuse unsafe ACLs and changed partial revocation lists during bootstrap retry (#943).
 - Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).
 - Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).

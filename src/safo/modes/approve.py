@@ -1161,6 +1161,13 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
                 sync_written()
 
     finally:
+        # The owner controls this directory: a writer able to rename entries here
+        # can already delete or overwrite the configuration. After an exchange,
+        # the temporary name holds the displaced original; an identity check
+        # would both reject normal edits and leave a rename race before unlink.
+        # This digest check is a best-effort guard against clobbering an unrelated
+        # file, not a security boundary. The root-owned policy floor protects
+        # the approval method; the typed phrase is an accident rail.
         try:
             if not preserve_temp:
                 try:

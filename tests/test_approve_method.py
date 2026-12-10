@@ -877,6 +877,38 @@ def test_method_reconciliation_keeps_foreign_edits(
         assert base.read_bytes() == second or any(temp.read_bytes() == second for temp in temps)
 
 
+def test_method_cleanup_retains_unknown_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import approve
+
+    monkeypatch.setattr(agentsfile, "read_trusted_regular_file", lambda path, limit: path.read_bytes())
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    base = tmp_path / "agents.yaml"
+    base.write_text("version: 1\nagents: {}\nshapes: {}\nhooks:\n  approval_method: token\n")
+    exchange = approve._method_exchange
+    sync = approve._sync_method_directory
+
+    def replace_before_cleanup(fd: int) -> None:
+        next(tmp_path.glob(".safo-method-*")).write_bytes(b"unrelated contents\n")
+        monkeypatch.setattr(approve, "_sync_method_directory", sync)
+        sync(fd)
+
+    def exchange_then_replace(dirfd: int, source: str, target: str) -> None:
+        exchange(dirfd, source, target)
+        monkeypatch.setattr(approve, "_sync_method_directory", replace_before_cleanup)
+
+    monkeypatch.setattr(approve, "_method_exchange", exchange_then_replace)
+    err = io.StringIO()
+    code = cli.main(
+        ["approve", "method", "key", "--file", str(base)], env={"HOME": str(tmp_path)}, out=io.StringIO(), err=err
+    )
+    (temp,) = tmp_path.glob(".safo-method-*")
+    assert code != 0
+    assert temp.read_bytes() == b"unrelated contents\n"
+    assert "the other copy was kept at " in err.getvalue()
+    assert str(temp) in err.getvalue()
+
+
 @pytest.mark.parametrize("replacement", ["symlink", "hardlink", "regular", "normal"])
 def test_method_temp_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str) -> None:
     import os
