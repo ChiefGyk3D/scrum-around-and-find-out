@@ -285,7 +285,7 @@ def test_broker_round_four_protocol() -> None:
         "integers only",
         "no negative zero",
         "rejects anything non-canonical",
-        "stored bytes are exactly the signed and displayed bytes",
+        "the signed approval record contains the SHA-256 digest of those stored bytes",
     ):
         assert phrase in text, phrase
 
