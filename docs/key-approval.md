@@ -35,7 +35,7 @@ Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and the time remaining), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File
@@ -270,3 +270,16 @@ Existing method files use an atomic exchange to detect a concurrent edit. Before
 An internal method write without the identity and digest needed to guard an existing configuration is refused.
 
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
+
+### Signing failures
+
+The signing tool's error output remains visible, including its touch prompt. After a failed attempt, the command reports whether the challenge can be retried or needs replacing.
+
+- **Couldn't sign message: invalid format** after a touch prompt has several possible causes: OpenSSH uses it as a catch-all for security-key errors. A verified common cause is that the attached YubiKey does not hold the selected key file; the log shows `FIDO_ERR_NO_CREDENTIALS`, and `safo approve` identifies that pattern. Unplug other keys, attach the one that created the roster key, and retry. Run `safo approve doctor` to list enrolled labels. Doctor cannot identify the physical token for a key; run a sign test per key with one token attached.
+- A device-not-found error calls for connecting the key.
+- A user-presence or timeout error means the key was not touched in time.
+- An incorrect or invalid PIN means the PIN was not accepted.
+- A blocked PIN calls for the recovery guidance in [key approval recovery](key-approval-recovery.md).
+- Other errors retain the generic signing failure message.
+
+The approval list shows pending time remaining and up to three recently expired challenges. An expired ID reports its elapsed time. Use `safo approve --latest` to select the newest pending challenge when its creation time is unambiguous; confirmation and a reason remain required.

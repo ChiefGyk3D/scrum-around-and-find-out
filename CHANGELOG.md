@@ -1,4 +1,11 @@
 # Changelog
+- Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
+- Keep signing diagnostics streaming while satisfying the type checker (#975).
+- Explain a possible wrong physical key after an invalid-format signing error and list enrolled labels in doctor (#975).
+- Show expired challenge diagnostics and pending time, and allow selecting the newest pending challenge (#976).
+- Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
+
+- Show signing failure diagnostics and challenge retry time while preserving the touch prompt.
 - Document the method cleanup trust boundary and the root-owned policy floor, added by a later change (#943).
 - Refuse unsafe ACLs and changed partial revocation lists during bootstrap retry (#943).
 - Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).
