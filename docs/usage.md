@@ -50,6 +50,7 @@ In key mode, a denied dispatch names a challenge ID. After [setting up a hardwar
 ```sh
 safo approve --list
 safo approve CHALLENGE_ID
+safo approve --latest
 safo approve setup  # choose a method and enroll keys interactively
 safo approve doctor
 safo approve method [key|token] [--check] [--accept-weaker] [--allow-unlocked-replace]  # report, preview or select the approval method
@@ -63,13 +64,17 @@ safo approve keys remove LABEL
 safo approve keys remove --check LABEL
 ```
 
+The list shows pending time remaining and up to three recently expired challenges. `--latest` selects the newest pending challenge when its creation time is unambiguous; review the displayed brief and confirm with a reason. Expired challenges cannot be approved.
+
 For an existing method file, the command fails closed if atomic exchange is unavailable. Use `safo approve method key --allow-unlocked-replace` to explicitly permit replacement; it warns that a concurrent edit could be lost.
 
 Review the displayed script and type yes to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review the displayed script and type yes; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last active key cannot be revoked or removed in key mode unless `--i-understand-lockout` is supplied and `lock out all keys` is entered with terminal input and output. Enroll at least two keys and keep the spare elsewhere. For a lost key, revoke it, remove it, add a replacement, then list the keys to read them back. Run each change in a real terminal. See [key management](wiki-key-management.md) for rollback and recovery.
 
-The pending list shows the ID, model, digest prefix and age. The read-only key list has columns `LABEL FINGERPRINT STATE ENROLLED`, in that order. The last column shows a valid enrollment date only when the comment exactly matches `enrolled YYYY-MM-DD`; otherwise it shows `unknown`. The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
+The pending list shows the ID, model, digest prefix and the time remaining. The read-only key list has columns `LABEL FINGERPRINT STATE ENROLLED`, in that order. The last column shows a valid enrollment date only when the comment exactly matches `enrolled YYYY-MM-DD`; otherwise it shows `unknown`. The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
 prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
 up to 15 minutes and permits one matching dispatch of the exact brief. Token mode uses the existing token instead.
+
+After the touch prompt, `invalid format` has several possible causes: OpenSSH uses it as a catch-all for security-key errors. A verified common cause is that the attached YubiKey does not hold the key file; the log shows `FIDO_ERR_NO_CREDENTIALS`, and `safo approve` identifies that pattern. See [signing failures](key-approval.md#signing-failures) for troubleshooting.
 
 ## What stays on your machine
 
