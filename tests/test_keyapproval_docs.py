@@ -316,3 +316,23 @@ def test_broker_canonical_json_profile_and_vectors() -> None:
     vectors = text.split("Encoding test vectors below", 1)[1].split("\n\nThe approver", 1)[0]
     rows = [line for line in vectors.splitlines() if line.startswith("| `")]
     assert len(rows) >= 14
+
+
+def test_broker_version_one_schema_is_documented() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    assert "Version 1 request schema" in text
+    for key in (
+        "version",
+        "model",
+        "route",
+        "system",
+        "messages",
+        "tools",
+        "attachments",
+        "sampling",
+        "output_max_tokens",
+        "caller",
+        "created",
+        "expires",
+    ):
+        assert f"`{key}`" in text

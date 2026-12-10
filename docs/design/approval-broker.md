@@ -16,6 +16,25 @@ Root, its service and policy, the trusted terminal path, the approver account an
 
 The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
 
+### Version 1 request schema
+
+The request is one object with exactly the required keys below; unknown keys are refused. Its canonical UTF-8 encoding is at most 262144 bytes before parsing. Boolean and null values occur only inside tool schemas. All text also follows the Unicode rules below.
+
+| Key | Required value |
+| --- | --- |
+| `version` | Integer 1 |
+| `model` | 1–128 characters, matching `[a-z0-9][a-z0-9._-]*` |
+| `route` | 1–64 characters, matching `[a-z0-9][a-z0-9._-]*` |
+| `system` | String, at most 65536 UTF-8 bytes |
+| `messages` | 1–64 objects with exactly `content` (string, at most 65536 UTF-8 bytes) and `role` (`user` or `assistant`) |
+| `tools` | 0–16 objects with exactly `description` (string, at most 4096 UTF-8 bytes), `name` (unique, matching `[A-Za-z0-9_-]{1,64}`), and `schema` (object); schema values are strings, integers, booleans, null, arrays or objects, with at most 8 container levels below the tool and 256 keys total per schema |
+| `attachments` | Empty array |
+| `sampling` | Object with exactly `temperature_milli` (integer 0–2000) and `top_p_milli` (integer 0–1000), in thousandths |
+| `output_max_tokens` | Integer 1–200000 |
+| `caller` | Object with exactly `client` (1–64 characters matching `[a-z0-9][a-z0-9._-]*`), `issue` (string, at most 200 characters), and `task` (string, at most 128 characters) |
+| `created` | Valid UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` |
+| `expires` | Same timestamp form, strictly after creation and at most 900 seconds later |
+
 Canonical request encoding uses RFC 8785 (JSON Canonicalization Scheme), also called JCS, including its string escaping, nested structure serialization, keys sorted by UTF-16 code units, and absence of insignificant whitespace. The only deviation from JCS is the integers-only rule replacing JCS number handling: integers only in the inclusive range minus 2 to the 53 through plus 2 to the 53, with no floats, no exponents, no leading zeros and no negative zero. Decimal quantities use integers in a stated unit or decimal strings with a field-specific fixed grammar. Creation and expiry timestamps use RFC 3339 UTC with a Z suffix and whole seconds, exactly `YYYY-MM-DDTHH:MM:SSZ`, with valid calendar and time values and no leap seconds.
 
 The service performs these steps on every submission, in order:
