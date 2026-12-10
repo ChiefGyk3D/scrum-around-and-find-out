@@ -229,3 +229,114 @@ def test_cleanup_policy_floor_is_described_as_future_work() -> None:
         text = (root / path).read_text()
         assert "root-owned policy floor, added by a later change" in text
         assert "safo approve policy --floor key" not in text
+
+
+def test_approval_broker_design_is_registered() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/design/approval-broker.md").read_text()
+    for heading in (
+        "## 11. Route inventory and enforcement matrix",
+        "## 12. Claims that need a prototype or live test",
+    ):
+        assert heading in design
+    assert "safo-broker-approval-v1" in design
+    for name in ("docs/home.md", "docs/_sidebar.md", "README.md", "docs/status.yml"):
+        assert "Approval broker" in (root / name).read_text()
+
+
+def test_broker_round_two_boundaries() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "safo-broker-approval-v1",
+        "PARTIAL GATE",
+        "rollback replay without an external monotonic authority",
+        "UNCLOSED High",
+        "version 1 prohibits attachments",
+        "UPDATE requests SET state = 'consumed' WHERE id = ? AND state = 'pending'",
+        "same connection that submitted the request",
+        "BEGIN IMMEDIATE",
+        "safo-brokerctl recover --policy FILE --signature FILE",
+        "mode 0620",
+        "32 connections",
+    ):
+        assert phrase in text
+
+
+def test_broker_round_three_boundaries() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "client submits only a route identifier",
+        "Redirects are not followed",
+        "exactly one concurrent approver session",
+        "UNCLOSED: responses are confidential only to the owner user id, not to a process or an initiating application",
+        "route policy digest",
+        "key identity is not inside the message",
+    ):
+        assert phrase in text
+    for section in ("## 9. Scope and residual risks", "## 12. Claims that need a prototype or live test"):
+        body = text.split(section, 1)[1].split("\n## ", 1)[0]
+        assert "UNCLOSED: responses are confidential only to the owner user id" in body
+
+
+def test_broker_round_four_protocol() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "40 lines by 100 columns",
+        "page i of N",
+        "explicit keypress per page",
+        "first 16 hex characters",
+        "total byte length",
+        "restarts from page 1",
+        "200 pages",
+        "not that the human read it",
+        "immutable snapshot",
+        "immediately before submission",
+        "roster and revocation list digests",
+        "keys sorted by UTF-16 code units",
+        "rejects non-NFC input",
+        "integers only",
+        "no negative zero",
+        "rejects anything non-canonical",
+        "the signed approval record contains the SHA-256 digest of those stored bytes",
+    ):
+        assert phrase in text, phrase
+
+
+def test_broker_canonical_json_profile_and_vectors() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    assert "RFC 8785 (JSON Canonicalization Scheme)" in text
+    steps = (
+        "1. Strict JSON parse",
+        "2. Validate the decoded Unicode scalar values",
+        "3. Re-serialize with the JCS encoder",
+        "4. Require byte-for-byte equality",
+    )
+    positions = [text.index(step) for step in steps]
+    assert positions == sorted(positions)
+    vectors = text.split("Encoding test vectors below", 1)[1].split("\n\nThe approver", 1)[0]
+    rows = [line for line in vectors.splitlines() if line.startswith("| `")]
+    assert len(rows) >= 14
+
+
+def test_paid_broker_boundary_and_changelog_fragment() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "### Relation to the existing paid-model broker",
+        "contained by its own broker, outside this design",
+        "its own acceptance checks pass",
+        "separate packages, separate sockets, separate accounts",
+        "approval broker's request schema only",
+        "[live denial test](../gemini-broker.md",
+    ):
+        assert phrase in design
+    fragment = root / "changelog.d/997.added.md"
+    assert fragment.is_file()
+    entry = fragment.read_text()
+    assert entry.strip()
+    assert len(entry.splitlines()) == 1
+    assert entry.endswith("\n")
+    assert "approval broker" in entry and "#993" in entry
+    for path in (root / "CHANGELOG.md", root / "docs/CHANGELOG.md"):
+        for line in path.read_text().splitlines():
+            assert not ("approval broker" in line and "#993" in line)
