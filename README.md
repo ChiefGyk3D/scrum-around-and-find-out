@@ -272,6 +272,7 @@ replaced are gone.
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
 - [Idle policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-policy): `safo ready`, debounce and event-driven idle enforcement
 - [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker): proposed root-owned approval boundary
+- [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys

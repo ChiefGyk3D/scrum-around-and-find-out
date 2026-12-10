@@ -64,3 +64,14 @@ def test_the_checker_catches_each_mistake() -> None:
         )
         == []
     )
+
+
+def test_approval_broker_entry_point_is_safe_to_import() -> None:
+    """Package discovery must not start the socket-activated service."""
+    import os
+    import sys
+    from unittest.mock import patch
+
+    sys.modules.pop("safo.approvalbroker.__main__", None)
+    with patch.dict(os.environ, {}, clear=True):
+        importlib.import_module("safo.approvalbroker.__main__")

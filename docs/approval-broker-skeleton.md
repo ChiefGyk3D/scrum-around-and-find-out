@@ -13,3 +13,5 @@ There is no storage, provider call, credential, signing, or execution of scanned
 Admission reservations release once, including when worker startup reports an error after launch. Accounting inconsistencies are logged without request content.
 
 Review fix: busy replies handle short writes within the deadline, and broker messages use the shared output handler.
+
+The entry point starts only when executed; package discovery can import it without starting the service.
