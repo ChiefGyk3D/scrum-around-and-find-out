@@ -239,3 +239,108 @@ def test_valid_and_unknown_key_marker_without_socket() -> None:
         Server({}, log=log).handle_connection(conn, "clients", 1)  # type: ignore[arg-type]
         assert json.loads(conn.output) == {"status": "refused", "code": "schema" if unknown else "not-implemented"}
         assert marker not in log.getvalue() and marker.encode() not in conn.output
+
+
+def test_activation_units() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "packaging/systemd"
+    clients = (root / "safo-approval-broker-clients.socket").read_text().splitlines()
+    approver = (root / "safo-approval-broker-approver.socket").read_text().splitlines()
+    service = (root / "safo-approval-broker.service").read_text().splitlines()
+    for lines, required in (
+        (
+            clients,
+            (
+                "ListenStream=/run/safo-approval-broker.sock",
+                "FileDescriptorName=clients",
+                "SocketUser=root",
+                "SocketGroup=safo-approval-clients",
+                "SocketMode=0660",
+                "Backlog=16",
+            ),
+        ),
+        (
+            approver,
+            (
+                "ListenStream=/run/safo-approval-broker-approver.sock",
+                "FileDescriptorName=approver",
+                "SocketUser=safo-approver",
+                "SocketMode=0600",
+                "Backlog=4",
+            ),
+        ),
+    ):
+        for line in (*required, "Accept=no", "Service=safo-approval-broker.service"):
+            assert lines.count(line) == 1
+    for line in (
+        "Type=simple",
+        "User=safo-approval-broker",
+        "Group=safo-approval-broker",
+        "Sockets=safo-approval-broker-clients.socket safo-approval-broker-approver.socket",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "RestrictNamespaces=yes",
+        "LockPersonality=yes",
+        "MemoryDenyWriteExecute=yes",
+        "SystemCallArchitectures=native",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "UMask=0077",
+        "TimeoutStopSec=10",
+        "Restart=on-failure",
+        "ExecStart=/usr/bin/python3 -m safo.approvalbroker",
+    ):
+        assert service.count(line) == 1
+    assert any(line.startswith("StartLimitIntervalSec=") for line in service)
+    assert any(line.startswith("StartLimitBurst=") for line in service)
+    assert not any(
+        line.startswith(("Environment=", "EnvironmentFile=", "ReadWritePaths=", "BindPaths=")) for line in service
+    )
+    assert not any(
+        line.startswith(("CapabilityBoundingSet=", "AmbientCapabilities=")) and not line.endswith("=")
+        for line in service
+    )
+
+
+def test_module_requires_activation() -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LISTEN_")}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "safo.approvalbroker"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except PermissionError:
+        pytest.skip("subprocess is unavailable")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "socket activation required\n"
+
+
+def test_broker_never_creates_listeners_or_installs_units() -> None:
+    import ast
+    from pathlib import Path
+
+    for path in (Path(__file__).resolve().parents[1] / "src/safo/approvalbroker").glob("*.py"):
+        source = path.read_text()
+        assert "/etc/systemd" not in source
+        tree = ast.parse(source)
+        assert not any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"bind", "listen"}
+            for node in ast.walk(tree)
+        )

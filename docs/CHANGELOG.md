@@ -1,3 +1,4 @@
+- Add refusal-only approval broker activation units and module entry (#996).
 - Refuse invisible Unicode in approval requests and render complete request fields as visible ASCII (#996).
 - Define and validate the version 1 approval request schema (#996).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).

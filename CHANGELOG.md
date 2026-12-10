@@ -1,4 +1,5 @@
 # Changelog
+- Add refusal-only approval broker activation units and module entry (#996).
 - Design a root-owned approval broker and its trust boundaries (#993).
 - Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).
