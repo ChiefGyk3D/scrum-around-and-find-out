@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+import pytest
+
 
 def test_key_approval_guidance_and_residual_risks() -> None:
     root = Path(__file__).resolve().parents[1]
@@ -231,8 +233,32 @@ def test_cleanup_policy_floor_command_is_named() -> None:
         assert "added by a later change" not in text
 
 
+def _check_policy_floor_docs(root: Path) -> None:
+    paths = [
+        root / name
+        for name in (
+            "CHANGELOG.md",
+            "docs/CHANGELOG.md",
+            "docs/key-approval.md",
+            "docs/key-approval-apply.md",
+            "docs/usage.md",
+        )
+    ]
+    paths.extend(sorted((root / "changelog.d").glob("*.md")))
+    for path in paths:
+        for line in path.read_text().splitlines():
+            if "policy floor" in line.lower() or "policy transaction" in line.lower():
+                assert "review-only" not in line.lower()
+                assert "cannot be applied" not in line.lower()
+                assert "applying it remains unavailable" not in line.lower()
+
+
 def test_policy_floor_docs_do_not_claim_apply_unavailable() -> None:
-    root = Path(__file__).resolve().parents[1]
+    _check_policy_floor_docs(Path(__file__).resolve().parents[1])
+
+
+@pytest.mark.parametrize("phrase", ["review-only", "cannot be applied", "applying it remains unavailable"])
+def test_policy_floor_fragment_wording_guard(tmp_path: Path, phrase: str) -> None:
     for name in (
         "CHANGELOG.md",
         "docs/CHANGELOG.md",
@@ -240,8 +266,18 @@ def test_policy_floor_docs_do_not_claim_apply_unavailable() -> None:
         "docs/key-approval-apply.md",
         "docs/usage.md",
     ):
-        for line in (root / name).read_text().splitlines():
-            if "policy floor" in line.lower() or "policy transaction" in line.lower():
-                assert "review-only" not in line.lower()
-                assert "cannot be applied" not in line.lower()
-                assert "applying it remains unavailable" not in line.lower()
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    fragments = tmp_path / "changelog.d"
+    fragments.mkdir()
+    (fragments / "995.added.md").write_text(f"The policy floor is {phrase}.\n")
+    with pytest.raises(AssertionError):
+        _check_policy_floor_docs(tmp_path)
+
+
+def test_policy_floor_changelog_fragment_exists() -> None:
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "changelog.d/995.added.md").read_text()
+    assert "Offer the key policy floor during setup and report its status in doctor." in text
+    assert "Require a fresh enrolled-key signing proof before installing the key policy floor (#973)." in text

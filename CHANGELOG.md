@@ -1,5 +1,4 @@
 # Changelog
-- Sync the policy floor replacement and directory before reporting success; roll back on sync failure (#973).
 - Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).
 - Explain a possible wrong physical key after an invalid-format signing error and list enrolled labels in doctor (#975).
@@ -13,8 +12,6 @@
 - Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).
 - Close method backup descriptors after writes, including guided setup (#943).
 - Require a usable local signing handle when setup and doctor count approval keys (#943).
-- Offer the key policy floor during setup and report its status in doctor.
-
 - Refuse unguarded method replacements when identity or digest is missing (#943).
 - Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).
 
