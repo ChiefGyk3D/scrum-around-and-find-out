@@ -2,6 +2,7 @@
 """Approval policy floor command."""
 
 import io
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -296,7 +297,7 @@ def test_policy_lockout_phrase_proceeds(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(approve, "_floor_readiness_proof", lambda *args: pytest.fail("signed during override"))
     import subprocess
 
-    states = iter([("none", frozenset()), ("key", frozenset())])
+    states: Iterator[tuple[str, frozenset[str]]] = iter([("none", frozenset()), ("key", frozenset())])
     monkeypatch.setattr(hooks, "approval_policy", lambda: next(states))
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     monkeypatch.setattr(approve, "_sudo_preflight", lambda *args: None)
