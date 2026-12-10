@@ -178,6 +178,7 @@ def test_signing_diagnostic_and_pending_list_documented() -> None:
         assert "`safo approve`" in text
     assert "key-approval.md#signing-failures" in usage
 
+
 def test_guided_setup_commands_and_explanations() -> None:
     import re
     import shlex

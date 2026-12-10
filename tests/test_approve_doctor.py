@@ -283,6 +283,7 @@ def test_doctor_explains_physical_token_mapping(layout: dict[str, object]) -> No
     assert "sign test per key with one token attached" in output
     assert "user@host" not in output
 
+
 def test_doctor_warns_enrolled_without_floor(layout: dict[str, object]) -> None:
     code, output = _doctor_run(layout)
     assert code == 0
