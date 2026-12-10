@@ -151,8 +151,15 @@ Every deployment inventories and tests each route below, including any additiona
 | --- | --- | --- | --- | --- |
 | API key route used by SAFO calls | Broker | Root-only credential; broker approval required | Deny direct provider access to clients | Direct call from client is denied |
 | Local runner calls | Broker | Runner has no provider credential; broker approval required | Deny runner direct provider access | Runner direct call is denied |
+| `safo gemini paid` | Existing paid-model broker | contained by its own broker, outside this design | Its own broker controls its route | [live denial test](../gemini-broker.md#egress-control-for-the-service-user) |
 | Host application subscription session | Subscription account | OUT OF SCOPE of mediation | No broker containment claim | PARTIAL GATE in every status output |
 | Any other client or device | Its credential holder | Revoke or independently restrict each credential and client | Deny each direct gated route | Attempt each discovered route and confirm denial |
+
+### Relation to the existing paid-model broker
+
+The existing paid-model broker stays a separate credential boundary with its own hardware-key approval, ledger and limits, reviewed on its own terms. The approval broker does not take over its credential, change its image attachment support or weaken its controls. The two services share no code at runtime: separate packages, separate sockets, separate accounts. A possible later merge is out of scope and requires its own design and review.
+
+The PARTIAL GATE inventory counts this route as contained only while its own acceptance checks pass, including the live denial test in the linked paid-model broker documentation. Those checks have not yet been run on a real machine. The version 1 attachments prohibition applies to the approval broker's request schema only.
 
 ## 12. Claims that need a prototype or live test
 

@@ -364,3 +364,25 @@ def test_broker_unicode_profile_is_complete() -> None:
         "without those characters",
     ):
         assert phrase in text
+def test_paid_broker_boundary_and_changelog_fragment() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "### Relation to the existing paid-model broker",
+        "contained by its own broker, outside this design",
+        "its own acceptance checks pass",
+        "separate packages, separate sockets, separate accounts",
+        "approval broker's request schema only",
+        "[live denial test](../gemini-broker.md",
+    ):
+        assert phrase in design
+    fragment = root / "changelog.d/997.added.md"
+    assert fragment.is_file()
+    entry = fragment.read_text()
+    assert entry.strip()
+    assert len(entry.splitlines()) == 1
+    assert entry.endswith("\n")
+    assert "approval broker" in entry and "#993" in entry
+    for path in (root / "CHANGELOG.md", root / "docs/CHANGELOG.md"):
+        for line in path.read_text().splitlines():
+            assert not ("approval broker" in line and "#993" in line)
