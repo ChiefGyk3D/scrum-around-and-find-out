@@ -14,7 +14,7 @@ Root, its service and policy, the trusted terminal path, the approver account an
 
 ## 3. Protocol
 
-The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
+The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments in the approval broker's request schema only: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
 
 Canonical request encoding uses RFC 8785 (JSON Canonicalization Scheme), also called JCS, including its string escaping, nested structure serialization, keys sorted by UTF-16 code units, and absence of insignificant whitespace. The only deviation from JCS is the integers-only rule replacing JCS number handling: integers only in the inclusive range minus 2 to the 53 through plus 2 to the 53, with no floats, no exponents, no leading zeros and no negative zero. Decimal quantities use integers in a stated unit or decimal strings with a field-specific fixed grammar. Creation and expiry timestamps use RFC 3339 UTC with a Z suffix and whole seconds, exactly `YYYY-MM-DDTHH:MM:SSZ`, with valid calendar and time values and no leap seconds.
 
@@ -129,8 +129,15 @@ Every deployment inventories and tests each route below, including any additiona
 | --- | --- | --- | --- | --- |
 | API key route used by SAFO calls | Broker | Root-only credential; broker approval required | Deny direct provider access to clients | Direct call from client is denied |
 | Local runner calls | Broker | Runner has no provider credential; broker approval required | Deny runner direct provider access | Runner direct call is denied |
+| `safo gemini paid` | Existing paid-model broker | contained by its own broker, outside this design | Its own broker controls its route | [live denial test](../gemini-broker.md#egress-control-for-the-service-user) |
 | Host application subscription session | Subscription account | OUT OF SCOPE of mediation | No broker containment claim | PARTIAL GATE in every status output |
 | Any other client or device | Its credential holder | Revoke or independently restrict each credential and client | Deny each direct gated route | Attempt each discovered route and confirm denial |
+
+### Relation to the existing paid-model broker
+
+The existing paid-model broker stays a separate credential boundary with its own hardware-key approval, ledger and limits, reviewed on its own terms. The approval broker does not take over its credential, change its image attachment support or weaken its controls. The two services share no code at runtime: separate packages, separate sockets, separate accounts. A possible later merge is out of scope and requires its own design and review.
+
+The PARTIAL GATE inventory counts this route as contained only while its own acceptance checks pass, including the live denial test in the linked paid-model broker documentation. Those checks have not yet been run on a real machine. The version 1 attachments prohibition applies to the approval broker's request schema only.
 
 ## 12. Claims that need a prototype or live test
 

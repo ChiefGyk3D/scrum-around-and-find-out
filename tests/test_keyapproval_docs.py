@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The approval guide states the practical trust boundary."""
 
+import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -316,3 +318,29 @@ def test_broker_canonical_json_profile_and_vectors() -> None:
     vectors = text.split("Encoding test vectors below", 1)[1].split("\n\nThe approver", 1)[0]
     rows = [line for line in vectors.splitlines() if line.startswith("| `")]
     assert len(rows) >= 14
+
+
+def test_paid_broker_boundary_and_changelog_fragment() -> None:
+    root = Path(__file__).resolve().parents[1]
+    design = (root / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "### Relation to the existing paid-model broker",
+        "contained by its own broker, outside this design",
+        "its own acceptance checks pass",
+        "separate packages, separate sockets, separate accounts",
+        "approval broker's request schema only",
+        "[live denial test](../gemini-broker.md",
+    ):
+        assert phrase in design
+    fragment = root / "changelog.d/997.added.md"
+    assert fragment.read_text() == "Design a root-owned approval broker and its trust boundaries (#993).\n"
+    git = shutil.which("git")
+    assert git is not None
+    result = subprocess.run(  # noqa: S603 - fixed arguments for the local repository
+        [git, "diff", "origin/main", "--", "CHANGELOG.md", "docs/CHANGELOG.md"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
