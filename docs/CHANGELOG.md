@@ -1,3 +1,4 @@
+- Keep admission accounting bounded when worker startup fails after launch (#996).
 - Add refusal-only approval broker activation units and module entry (#996).
 - Refuse invisible Unicode in approval requests and render complete request fields as visible ASCII (#996).
 - Define and validate the version 1 approval request schema (#996).

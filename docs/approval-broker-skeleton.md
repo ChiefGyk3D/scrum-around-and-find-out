@@ -9,3 +9,5 @@ Frames are limited to 256 KiB and five seconds for reading; writes have a five-s
 If a worker cannot start, the broker releases its connection slot, attempts a bounded `busy` reply, and continues serving. A client admission still counts toward its rate window.
 
 There is no storage, provider call, credential, signing, or execution of scanned content. The intended scan contract accepts only a complete `pass`: upstream also defines `warn`, `fail`, `incomplete`, and `error`, with exit codes 0, 3, 1, 2, and 2 respectively. Incomplete and error are distinct outcomes despite sharing an exit code. Reason codes describe coverage gaps or errors; none turns an incomplete result into a pass. The skeleton does not yet perform that scan or bind an approval envelope.
+
+Admission reservations release once, including when worker startup reports an error after launch. Accounting inconsistencies are logged without request content.

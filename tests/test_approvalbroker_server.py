@@ -34,8 +34,8 @@ def test_admission_limits_and_window() -> None:
 
     now = [0.0]
     gate = AdmissionControl(clock=lambda: now[0])
-    for _ in range(8):
-        assert gate.acquire("clients", 1)
+    initial = [gate.acquire("clients", 1) for _ in range(8)]
+    assert all(initial)
     assert not gate.acquire("clients", 1)
     for uid in range(2, 5):
         for _ in range(8):
@@ -44,11 +44,13 @@ def test_admission_limits_and_window() -> None:
     for _ in range(4):
         assert gate.acquire("approver", 1)
     assert not gate.acquire("approver", 1)
-    for _ in range(8):
-        gate.release("clients", 1)
+    for reservation in initial:
+        assert reservation is not None
+        reservation.release()
+    first = gate.acquire("clients", 1)
+    assert first
     assert gate.acquire("clients", 1)
-    assert gate.acquire("clients", 1)
-    gate.release("clients", 1)
+    first.release()
     assert not gate.acquire("clients", 1)
     now[0] = 60.0
     assert gate.acquire("clients", 1)
@@ -430,3 +432,147 @@ def test_worker_start_failure_recovers(monkeypatch: pytest.MonkeyPatch, lane: st
     assert broker.admission.uids == {} and not broker.workers
     assert sum(map(len, broker.admission.hits.values())) == (failures + 1 if lane == "clients" else 0)
     assert log.getvalue().splitlines() == ["worker-start RuntimeError"] * failures
+
+
+def test_reservation_double_release() -> None:
+    from safo.approvalbroker.server import AdmissionControl
+
+    gate = AdmissionControl()
+    reservation = gate.acquire("clients", 7)
+    assert reservation
+    reservation.release()
+    reservation.release()
+    assert gate.clients == 0 and gate.uids == {}
+
+
+def test_reservation_random_interleavings() -> None:
+    import random
+
+    from safo.approvalbroker.server import AdmissionControl, Reservation
+
+    rng = random.Random(996)  # noqa: S311 -- deterministic test data
+    gate = AdmissionControl(clock=lambda: 0.0)
+    reservations: list[Reservation] = []
+    for step in range(1000):
+        if not reservations or rng.randrange(2):
+            reservation = gate.acquire(rng.choice(["clients", "approver"]), step)
+            if reservation:
+                reservations.append(reservation)
+        else:
+            rng.choice(reservations).release()
+        assert gate.clients >= 0 and gate.approvers >= 0
+        assert all(count > 0 for count in gate.uids.values())
+    for reservation in reservations:
+        reservation.release()
+    assert gate.clients == gate.approvers == 0 and gate.uids == {}
+
+
+@pytest.mark.parametrize("lane", ["clients", "approver"])
+@pytest.mark.parametrize("finished", [True, False])
+def test_start_raises_after_launch(monkeypatch: pytest.MonkeyPatch, lane: str, finished: bool) -> None:
+    import selectors
+    import threading
+    from types import SimpleNamespace
+
+    import safo.approvalbroker.server as server
+
+    class Connection:
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def send(self, data: memoryview) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    connections = [Connection(), Connection()]
+    entered = threading.Event()
+    unblock = threading.Event()
+    first_done = threading.Event()
+    log = io.StringIO()
+    listener = object()
+    broker = server.Server({lane: listener}, log=log)  # type: ignore[dict-item]
+
+    class Listener:
+        def setblocking(self, value: bool) -> None:
+            pass
+
+        def accept(self) -> tuple[Connection, None]:
+            return connections.pop(0), None
+
+    listener = Listener()
+    broker.listeners = {lane: listener}  # type: ignore[dict-item]
+
+    class Selector:
+        def __enter__(self) -> "Selector":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def register(self, *args: object) -> None:
+            pass
+
+        def select(self, timeout: float) -> list[tuple[object, int]]:
+            if connections:
+                return [(SimpleNamespace(fileobj=listener, data=lane), 1)]
+            broker.stop()
+            return []
+
+    original_start = threading.Thread.start
+    attempts = 0
+    launched: list[threading.Thread] = []
+
+    def start(thread: threading.Thread) -> None:
+        nonlocal attempts
+        attempts += 1
+        launched.append(thread)
+        original_start(thread)
+        if attempts == 1:
+            assert entered.wait(2)
+            if finished:
+                unblock.set()
+                thread.join(2)
+                assert not thread.is_alive()
+            raise RuntimeError("private detail")
+        unblock.set()
+        thread.join(2)
+        assert not thread.is_alive()
+
+    def handle(conn: object, current_lane: str, uid: int) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert unblock.wait(2)
+            first_done.set()
+
+    monkeypatch.setattr(selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(server, "peer_credentials", lambda conn: (0, 42, 0))
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(broker, "handle_connection", handle)
+    broker.serve()
+    assert first_done.wait(2)
+    for thread in launched:
+        thread.join(2)
+        assert not thread.is_alive()
+    assert attempts == 2
+    assert broker.admission.clients == broker.admission.approvers == 0
+    assert broker.admission.uids == {}
+    assert log.getvalue() == "worker-start RuntimeError\n"
+
+
+@pytest.mark.parametrize("lane", ["clients", "approver"])
+def test_accounting_guard_logs_class_only(lane: str) -> None:
+    from safo.approvalbroker.server import Server
+
+    log = io.StringIO()
+    broker = Server({}, log=log)
+    reservation = broker.admission.acquire(lane, 42)
+    assert reservation is not None
+    if lane == "approver":
+        broker.admission.approvers = 0
+    else:
+        broker.admission.clients = 0
+    broker._release(reservation)
+    assert broker.admission.clients == broker.admission.approvers == 0
+    assert log.getvalue() == "admission AdmissionError\n"

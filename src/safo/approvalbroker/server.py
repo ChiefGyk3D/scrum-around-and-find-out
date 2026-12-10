@@ -30,6 +30,40 @@ GRACE_SECONDS = 6.0
 SELECT_SECONDS = 0.2
 
 
+class AdmissionError(Exception):
+    """Admission accounting is inconsistent."""
+
+
+class Reservation:
+    """One admission, released at most once under the admission lock."""
+
+    def __init__(self, admission: "AdmissionControl", lane: str, uid: int) -> None:
+        self.admission = admission
+        self.lane = lane
+        self.uid = uid
+        self.released = False
+
+    def release(self) -> None:
+        gate = self.admission
+        with gate.lock:
+            if self.released:
+                return
+            if self.lane == "approver":
+                if gate.approvers <= 0:
+                    raise AdmissionError()
+                gate.approvers -= 1
+            else:
+                count = gate.uids.get(self.uid, 0)
+                if gate.clients <= 0 or count <= 0:
+                    raise AdmissionError()
+                gate.clients -= 1
+                if count == 1:
+                    del gate.uids[self.uid]
+                else:
+                    gate.uids[self.uid] = count - 1
+            self.released = True
+
+
 class AdmissionControl:
     """Atomically reserve independent connection budgets and client rate limits."""
 
@@ -41,13 +75,13 @@ class AdmissionControl:
         self.uids: dict[int, int] = {}
         self.hits: dict[int, deque[float]] = {}
 
-    def acquire(self, lane: str, uid: int) -> bool:
+    def acquire(self, lane: str, uid: int) -> Reservation | None:
         with self.lock:
             if lane == "approver":
                 if self.approvers >= APPROVER_LIMIT:
-                    return False
+                    return None
                 self.approvers += 1
-                return True
+                return Reservation(self, lane, uid)
             now = self.clock()
             # Expire inactive peers as well, bounding retained rate state by recent traffic.
             for key in list(self.hits):
@@ -62,22 +96,12 @@ class AdmissionControl:
                 or self.uids.get(uid, 0) >= PER_UID_LIMIT
                 or len(hits) >= REQUESTS_PER_MINUTE
             ):
-                return False
+                return None
             hits.append(now)
             self.hits[uid] = hits
             self.clients += 1
             self.uids[uid] = self.uids.get(uid, 0) + 1
-            return True
-
-    def release(self, lane: str, uid: int) -> None:
-        with self.lock:
-            if lane == "approver":
-                self.approvers -= 1
-            else:
-                self.clients -= 1
-                self.uids[uid] -= 1
-                if not self.uids[uid]:
-                    del self.uids[uid]
+            return Reservation(self, lane, uid)
 
 
 class Server:
@@ -120,13 +144,19 @@ class Server:
         finally:
             conn.close()
 
-    def _worker(self, conn: socket.socket, lane: str, uid: int) -> None:
+    def _worker(self, conn: socket.socket, lane: str, uid: int, reservation: Reservation) -> None:
         try:
             self.handle_connection(conn, lane, uid)
         finally:
-            self.admission.release(lane, uid)
+            self._release(reservation)
             with self.lock:
                 self.workers.discard(threading.current_thread())
+
+    def _release(self, reservation: Reservation) -> None:
+        try:
+            reservation.release()
+        except AdmissionError as exc:
+            print(f"admission {type(exc).__name__}", file=self.log, flush=True)
 
     def serve(self) -> None:
         with selectors.DefaultSelector() as selector:
@@ -147,7 +177,8 @@ class Server:
                         conn.close()
                         continue
                     lane = str(key.data)
-                    if not self.admission.acquire(lane, uid):
+                    reservation = self.admission.acquire(lane, uid)
+                    if reservation is None:
                         try:
                             conn.setblocking(False)
                             conn.send(b'{"code":"busy","status":"refused"}\n')
@@ -158,7 +189,7 @@ class Server:
                         continue
                     worker = None
                     try:
-                        worker = threading.Thread(target=self._worker, args=(conn, lane, uid), daemon=True)
+                        worker = threading.Thread(target=self._worker, args=(conn, lane, uid, reservation), daemon=True)
                         with self.lock:
                             self.workers.add(worker)
                         worker.start()
@@ -166,7 +197,7 @@ class Server:
                         with self.lock:
                             if worker is not None:
                                 self.workers.discard(worker)
-                        self.admission.release(lane, uid)
+                        self._release(reservation)
                         print(f"worker-start {type(exc).__name__}", file=self.log, flush=True)
                         try:
                             write_reply(conn, {"status": "refused", "code": "busy"})
