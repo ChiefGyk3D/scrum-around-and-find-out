@@ -657,7 +657,7 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         proc.stderr = None
 
         def copy_stderr() -> None:
-            while chunk := stderr.read1(4096):
+            while chunk := os.read(stderr.fileno(), 4096):
                 tail.extend(chunk)
                 del tail[:-2048]
                 stream = sys.stderr

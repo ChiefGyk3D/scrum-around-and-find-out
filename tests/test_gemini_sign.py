@@ -782,6 +782,25 @@ def test_verifier_timeout_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatc
     assert 0.2 <= timeouts[0] <= 0.5
 
 
+def test_sign_reads_stderr_from_pipe_descriptor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    read = os.read
+    chunks: list[bytes] = []
+
+    def record_read(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", record_read)
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+    assert b"unrelated failure\n" in chunks
+
+
 def test_wrong_physical_token_sign_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = tmp_path / "ssh-keygen"
     fake.write_text(
