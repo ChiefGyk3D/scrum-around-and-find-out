@@ -209,3 +209,11 @@ def test_method_fallback_documented_and_commands_parse() -> None:
         documented = text[len(command[0]) + 1 :].split("`", 1)[0]
         parser.parse_args(shlex.split(documented)[1:])
     assert "digest-verified backup" in (root / "docs/key-approval.md").read_text()
+
+
+def test_cleanup_policy_floor_is_described_as_future_work() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for path in ("docs/key-approval.md", "src/safo/modes/approve.py", "CHANGELOG.md"):
+        text = (root / path).read_text()
+        assert "root-owned policy floor, added by a later change" in text
+        assert "safo approve policy --floor key" not in text
