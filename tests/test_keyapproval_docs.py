@@ -264,3 +264,27 @@ def test_broker_round_three_boundaries() -> None:
     for section in ("## 9. Scope and residual risks", "## 12. Claims that need a prototype or live test"):
         body = text.split(section, 1)[1].split("\n## ", 1)[0]
         assert "UNCLOSED: responses are confidential only to the owner user id" in body
+
+
+def test_broker_round_four_protocol() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "40 lines by 100 columns",
+        "page i of N",
+        "explicit keypress per page",
+        "first 16 hex characters",
+        "total byte length",
+        "restarts from page 1",
+        "200 pages",
+        "not that the human read it",
+        "immutable snapshot",
+        "immediately before submission",
+        "roster and revocation list digests",
+        "keys sorted by Unicode code point",
+        "rejects non-NFC input",
+        "integers only",
+        "no negative zero",
+        "rejects anything non-canonical",
+        "stored bytes are exactly the signed and displayed bytes",
+    ):
+        assert phrase in text, phrase
