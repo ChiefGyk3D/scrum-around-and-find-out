@@ -21,12 +21,12 @@ Issue #736, epic #654. Module: `src/safo/precheck.py`. Status: library only; no 
 ## What the checker's answer must look like
 
 Exit code 0 with verdict and outcome `pass`, or exit 3 with `warn` and a `HumanException` bound to the commit, the operations
-and an unexpired time. The JSON must be one object (the last output line) with `schema` 1 and exactly these fields:
+and an unexpired time. The JSON must be one object (the last non-empty output line) with `schema` 1 and exactly these fields:
 `schema, outcome, verdict, sandbox_only, reason_codes, target, commit, tree, scanner_version, counts, problems, findings`; any other or
 missing field is refused. The checker's `target` must equal the requested canonical source (`host/owner/repo`). Each finding
 needs a plain-token `id` and a `severity`; counts are recomputed from the findings and must equal the declared counts exactly;
 a critical, high or unknown finding, a pass that counts a medium, a warn with none, any `reason_codes` or `problems` are
-refused. The `sandbox_only` field must be false; a true or non-boolean value is refused as `scan-incomplete`. Build-unverified reasons, scan-incomplete and sandbox errors are refused as `unverified-build`. Early exits are refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON loader).
+refused. The `sandbox_only` field must be false; a true or non-boolean value is refused as `scan-incomplete`. Build-unverified reasons, scan-incomplete and sandbox errors are refused as `unverified-build`. Exit 2 uses the same output-line parsing; malformed JSON is refused as `not-json`, and any reason containing `BUILD-UNVERIFIED` is refused as `unverified-build`. Early exits are refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON loader).
 
 ## One validator
 

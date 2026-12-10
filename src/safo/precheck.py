@@ -466,7 +466,7 @@ _CHECKER_FIELDS = frozenset(
 )  # fmt: skip
 
 
-def _parse_document(out: bytes) -> dict[str, Any]:
+def _parse_json(out: bytes) -> dict[str, Any]:
     lines = [ln for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
     if not lines:
         raise PrecheckRefusal(R_NOT_JSON)
@@ -478,6 +478,11 @@ def _parse_document(out: bytes) -> dict[str, Any]:
         raise PrecheckRefusal(R_NOT_JSON) from None
     if not isinstance(document, dict):
         raise PrecheckRefusal(R_NOT_JSON)
+    return document
+
+
+def _parse_document(out: bytes) -> dict[str, Any]:
+    document = _parse_json(out)
     if "schema" not in document or document["schema"] != SCHEMA_VERSION or isinstance(document["schema"], bool):
         raise PrecheckRefusal(R_SCHEMA)
     if set(document) != _CHECKER_FIELDS:
@@ -487,8 +492,7 @@ def _parse_document(out: bytes) -> dict[str, Any]:
 
 def _unverified(reasons: Any) -> bool:
     return isinstance(reasons, list) and any(
-        isinstance(reason, str)
-        and (reason.startswith("BUILD-UNVERIFIED") or reason in {"SCAN-INCOMPLETE", "SANDBOX-ERROR"})
+        isinstance(reason, str) and ("BUILD-UNVERIFIED" in reason or reason in {"SCAN-INCOMPLETE", "SANDBOX-ERROR"})
         for reason in reasons
     )
 
@@ -563,11 +567,8 @@ def run_check(
     if code == 1:
         raise PrecheckRefusal(R_FAILED)
     if code == 2:
-        try:
-            early = bounded.loads(out, MAX_OUTPUT_BYTES)
-        except ValueError:
-            early = None
-        if isinstance(early, dict) and _unverified(early.get("reason_codes")):
+        early = _parse_json(out)
+        if _unverified(early.get("reason_codes")):
             raise PrecheckRefusal(R_UNVERIFIED_BUILD)
         raise PrecheckRefusal(R_INCOMPLETE)
     if code == 3 and exception is None:

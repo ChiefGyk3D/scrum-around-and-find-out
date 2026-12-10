@@ -1289,3 +1289,37 @@ def test_v111_version_pin_and_early_exits(fake: Fake) -> None:
     error.update(outcome="error", sandbox_only=False, reason_codes=["SANDBOX-ERROR"], stage="sandbox", error="failed")
     fake.say(error, 2)
     refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_exit_two_malformed_utf8_is_not_json(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pc, "_run_bounded", lambda *args: (2, b"\xff"))
+    refused(pc.R_NOT_JSON, fake)
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_scanner_chatter_before_result(fake: Fake, code: int) -> None:
+    result = doc(reason_codes=["BUILD-UNVERIFIED-CARGO"] if code == 2 else [])
+    fake.say("diagnostic chatter\n" + json.dumps(result) + "\n", code)
+    if code == 2:
+        refused(pc.R_UNVERIFIED_BUILD, fake)
+    else:
+        assert run(fake).verdict == "pass"
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_scanner_chatter_after_result_is_not_json(fake: Fake, code: int) -> None:
+    fake.say(json.dumps(doc()) + "\ndiagnostic chatter\n", code)
+    refused(pc.R_NOT_JSON, fake)
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [
+        ["DOTNET-BUILD-UNVERIFIED"],
+        ["BUILD-UNVERIFIED-CARGO"],
+        ["OTHER", "DOTNET-BUILD-UNVERIFIED", "BUILD-UNVERIFIED-CARGO"],
+    ],
+)
+def test_exit_two_unverified_build_reason_codes(fake: Fake, reasons: list[str]) -> None:
+    fake.say(doc(reason_codes=reasons), 2)
+    refused(pc.R_UNVERIFIED_BUILD, fake)

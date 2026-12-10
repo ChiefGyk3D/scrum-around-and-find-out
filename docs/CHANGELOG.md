@@ -1,3 +1,4 @@
+- Parse early scanner exits consistently and recognize all unverified build reasons (#736).
 - Preserve published bootstrap trust files on failure and allow safe recovery from an interrupted initial publication (#943).
 - Check the exact key update command for passwordless sudo and reset the root script environment (#941).
 - Refuse key management changes when either trust path has unsafe components.
