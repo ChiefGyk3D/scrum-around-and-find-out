@@ -1,4 +1,3 @@
-- Parse early scanner exits consistently and recognize all unverified build reasons (#736).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).
 - Guard streaming signing in approval tests against real key paths.
 - Preserve published bootstrap trust files on failure and allow safe recovery from an interrupted initial publication (#943).
@@ -34,5 +33,3 @@
 - The dispatch guard can consume a single-use signed model approval and records the approval method.
 - Deny malformed dispatch events when the approval configuration read times out.
 - Resolve approval challenge prefixes before checking the signing key, preserving guidance for ambiguous or missing challenges.
-
-- Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.

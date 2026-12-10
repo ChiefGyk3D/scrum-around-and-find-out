@@ -1323,3 +1323,11 @@ def test_scanner_chatter_after_result_is_not_json(fake: Fake, code: int) -> None
 def test_exit_two_unverified_build_reason_codes(fake: Fake, reasons: list[str]) -> None:
     fake.say(doc(reason_codes=reasons), 2)
     refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_precheck_changelog_fragments_preserve_entries() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "changelog.d/994.changed.md").read_text(encoding="utf-8") == (
+        "Parse early scanner exits consistently and recognize all unverified build reasons (#736). "
+        "Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.\n"
+    )
