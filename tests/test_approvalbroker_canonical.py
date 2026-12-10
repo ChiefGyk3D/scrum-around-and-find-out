@@ -1,44 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical approval requests reject ambiguous input."""
 
+from typing import Any
+
 import pytest
 
 from safo.approvalbroker.canonical import Refusal, _parse_value
 
 
-@pytest.mark.parametrize(
-    ("body", "accepted"),
-    [
-        (b'{"a":1,"b":2}', True),
-        (rb'{"a":"\/"}', False),
-        (rb'{"a":"\u000A"}', False),
-        (rb'{"a":"\u000a"}', False),
-        ('{"a":"😀"}'.encode(), True),
-        (rb'{"a":"\ud83d\ude00"}', False),
-        (rb'{"a":"e\u0301"}', False),
-        (rb'{"a":"\u202e"}', False),
-        (rb'{"a":"\u200b"}', False),
-        (b'{"a":{"b":1,"a":2}}', False),
-        (b'{"a":9007199254740992}', True),
-        (b'{"a":-9007199254740992}', True),
-        (b'{"a":9007199254740993}', False),
-        (b'{"a":01}', False),
-        (b'{"a":{"b":1,"b":2}}', False),
-        (b'{"a":-0}', False),
-    ],
-)
-def test_vectors(body: bytes, accepted: bool) -> None:
-    if accepted:
-        _parse_value(body)
-    else:
-        with pytest.raises(Refusal):
-            _parse_value(body)
-
-
-def test_version_one_request_schema_refuses_missing_and_unknown_fields() -> None:
-    from safo.approvalbroker.canonical import validate_schema
-
-    request = {
+def valid_request() -> dict[str, Any]:
+    return {
         "version": 1,
         "model": "m",
         "route": "r",
@@ -52,6 +23,56 @@ def test_version_one_request_schema_refuses_missing_and_unknown_fields() -> None
         "created": "2026-12-10T00:00:00Z",
         "expires": "2026-12-10T00:00:01Z",
     }
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (b'{"a":1,"b":2}', "ok"),
+        (rb'{"a":"\/"}', "noncanonical"),
+        (rb'{"a":"\u000A"}', "noncanonical"),
+        (rb'{"a":"\u000a"}', "noncanonical"),
+        ('{"a":"😀"}'.encode(), "ok"),
+        (rb'{"a":"\ud83d\ude00"}', "noncanonical"),
+        (rb'{"a":"e\u0301"}', "unicode"),
+        (rb'{"a":"\u202e"}', "unicode"),
+        (rb'{"a":"\u200b"}', "unicode"),
+        (b'{"a":{"b":1,"a":2}}', "noncanonical"),
+        (b'{"a":9007199254740992}', "ok"),
+        (b'{"a":-9007199254740992}', "ok"),
+        (b'{"a":9007199254740993}', "number"),
+        (b'{"a":01}', "bad_json"),
+        (b'{"a":{"b":1,"b":2}}', "duplicate"),
+        (b'{"a":-0}', "number"),
+        (b'{"time":"2026-12-10T12:34:56Z"}', "timestamp_ok"),
+        (b'{"time":"2026-12-10T12:34:56.000Z"}', "timestamp_bad"),
+    ],
+)
+def test_vectors(body: bytes, code: str) -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    if code.startswith("timestamp_"):
+        value = _parse_value(body)
+        request = valid_request()
+        request["created"] = value["time"]
+        request["expires"] = "2026-12-10T12:35:00Z"
+        if code == "timestamp_ok":
+            validate_schema(request)
+        else:
+            with pytest.raises(Refusal, match=r"^schema$"):
+                validate_schema(request)
+    elif code == "ok":
+        _parse_value(body)
+    else:
+        with pytest.raises(Refusal) as exc:
+            _parse_value(body)
+        assert exc.value.code == code
+
+
+def test_version_one_request_schema_refuses_missing_and_unknown_fields() -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    request = valid_request()
     validate_schema(request)
     for key in request:
         with pytest.raises(Refusal):
@@ -65,20 +86,7 @@ def test_schema_boundaries_and_types() -> None:
 
     from safo.approvalbroker.canonical import validate_schema
 
-    base = {
-        "version": 1,
-        "model": "m",
-        "route": "r",
-        "system": "",
-        "messages": [{"content": "", "role": "user"}],
-        "tools": [],
-        "attachments": [],
-        "sampling": {"temperature_milli": 0, "top_p_milli": 0},
-        "output_max_tokens": 1,
-        "caller": {"client": "c", "issue": "", "task": ""},
-        "created": "2026-12-10T00:00:00Z",
-        "expires": "2026-12-10T00:00:01Z",
-    }
+    base = valid_request()
     for key in base:
         bad = copy.deepcopy(base)
         bad[key] = None
@@ -96,7 +104,7 @@ def test_schema_boundaries_and_types() -> None:
         validate_schema({**base, key: good})
         with pytest.raises(Refusal):
             validate_schema({**base, key: bad_value})
-    for changes in [
+    changes_list: list[dict[str, Any]] = [
         {"model": "Upper"},
         {"attachments": [1]},
         {"expires": base["created"]},
@@ -104,7 +112,8 @@ def test_schema_boundaries_and_types() -> None:
         {"tools": [{"name": "x", "description": "", "schema": {}}] * 2},
         {"messages": []},
         {"output_max_tokens": 0},
-    ]:
+    ]
+    for changes in changes_list:
         with pytest.raises(Refusal):
             validate_schema({**base, **changes})
 
@@ -112,20 +121,7 @@ def test_schema_boundaries_and_types() -> None:
 def test_nested_schema_limits() -> None:
     from safo.approvalbroker.canonical import validate_schema
 
-    base = {
-        "version": 1,
-        "model": "m",
-        "route": "r",
-        "system": "",
-        "messages": [{"content": "", "role": "user"}],
-        "tools": [],
-        "attachments": [],
-        "sampling": {"temperature_milli": 0, "top_p_milli": 0},
-        "output_max_tokens": 1,
-        "caller": {"client": "c", "issue": "", "task": ""},
-        "created": "2026-12-10T00:00:00Z",
-        "expires": "2026-12-10T00:00:01Z",
-    }
+    base = valid_request()
     tool = {"name": "x", "description": "", "schema": {}}
     for field, good, bad in [
         ("name", "x" * 64, "x" * 65),
@@ -167,3 +163,123 @@ def test_request_parsing_requires_canonical_and_schema() -> None:
         parse_request(b"{}")
     with pytest.raises(Refusal, match="too_large"):
         parse_request(b" " * (MAX_REQUEST_BYTES + 1))
+
+
+@pytest.mark.parametrize("key", sorted(valid_request()))
+@pytest.mark.parametrize("missing", [True, False])
+def test_each_request_key_required_and_typed(key: str, missing: bool) -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    request = valid_request()
+    if missing:
+        del request[key]
+    else:
+        request[key] = None
+    with pytest.raises(Refusal, match=r"^schema$"):
+        validate_schema(request)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "accepted"),
+    [
+        ("version", 2, False),
+        ("model", "A", False),
+        ("model", "", False),
+        ("model", "a" * 129, False),
+        ("route", "", False),
+        ("route", "a" * 65, False),
+        ("system", "é" * 32768, True),
+        ("system", "é" * 32768 + "a", False),
+        ("messages", [], False),
+        *[("messages", [{"content": "", "role": "user"}] * n, n <= 64) for n in (1, 64, 65)],
+        ("messages", [{"content": "", "role": "system"}], False),
+        *[("messages", [{"content": "a" * n, "role": "user"}], n <= 65536) for n in (65536, 65537)],
+        ("attachments", [1], False),
+        *[("output_max_tokens", n, 1 <= n <= 200000) for n in (0, 1, 200000, 200001)],
+        ("created", "2026-12-10", False),
+        ("expires", "2026-12-10T00:00:01.000Z", False),
+        ("expires", "2026-12-10T00:00:00Z", False),
+        ("expires", "2026-12-10T00:15:00Z", True),
+        ("expires", "2026-12-10T00:15:01Z", False),
+    ],
+)
+def test_request_boundaries(key: str, value: Any, accepted: bool) -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    request = valid_request()
+    request[key] = value
+    if accepted:
+        validate_schema(request)
+    else:
+        with pytest.raises(Refusal, match=r"^schema$"):
+            validate_schema(request)
+
+
+@pytest.mark.parametrize(
+    ("group", "key", "value", "accepted"),
+    [
+        *[("sampling", "temperature_milli", n, n <= 2000) for n in (0, 2000, 2001)],
+        ("sampling", "temperature_milli", 1.0, False),
+        *[("sampling", "top_p_milli", n, n <= 1000) for n in (0, 1000, 1001)],
+        ("caller", "client", "Bad", False),
+        *[("caller", "issue", "a" * n, n <= 200) for n in (200, 201)],
+        *[("caller", "task", "a" * n, n <= 128) for n in (128, 129)],
+    ],
+)
+def test_nested_boundaries(group: str, key: str, value: Any, accepted: bool) -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    request = valid_request()
+    request[group][key] = value
+    if accepted:
+        validate_schema(request)
+    else:
+        with pytest.raises(Refusal, match=r"^schema$"):
+            validate_schema(request)
+
+
+@pytest.mark.parametrize("size", [262144, 262145])
+def test_total_size_boundary(size: int) -> None:
+    import json
+
+    from safo.approvalbroker.canonical import parse_request
+
+    request = valid_request()
+    request["messages"] = [{"content": "", "role": "user"} for _ in range(4)]
+    baseline = len(json.dumps(request, sort_keys=True, separators=(",", ":")).encode())
+    remaining = size - baseline
+    for message in request["messages"]:
+        count = min(remaining, 65536)
+        message["content"] = "a" * count
+        remaining -= count
+    body = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    assert len(body) == size
+    if size == 262144:
+        parse_request(body)
+    else:
+        with pytest.raises(Refusal, match=r"^too_large$"):
+            parse_request(body)
+
+
+@pytest.mark.parametrize(
+    ("tools", "accepted"),
+    [
+        *[([{"name": str(i), "description": "", "schema": {}} for i in range(n)], n == 16) for n in (16, 17)],
+        ([{"name": "x", "description": "", "schema": {}}] * 2, False),
+        ([{"name": "bad name", "description": "", "schema": {}}], False),
+        *[([{"name": "x", "description": "a" * n, "schema": {}}], n == 4096) for n in (4096, 4097)],
+        ([{"name": "x", "description": "", "schema": {"x": [[[[[[[]]]]]]]}}], True),
+        ([{"name": "x", "description": "", "schema": {"x": [[[[[[[[]]]]]]]]}}], False),
+        *[([{"name": "x", "description": "", "schema": {str(i): 0 for i in range(n)}}], n == 256) for n in (256, 257)],
+    ],
+)
+def test_tool_boundaries(tools: list[dict[str, Any]], accepted: bool) -> None:
+    from safo.approvalbroker.canonical import validate_schema
+
+    request = valid_request()
+    request["tools"] = tools
+    if accepted:
+        validate_schema(request)
+    else:
+        with pytest.raises(Refusal, match=r"^schema$"):
+            validate_schema(request)
