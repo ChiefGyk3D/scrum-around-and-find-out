@@ -577,7 +577,7 @@ def test_sign_failure_diagnostics(
 ) -> None:
     fake = tmp_path / "fake"
     fake.write_text(
-        "#!/usr/bin/python3\nimport os, time\nos.write(2, b'Confirm user presence for key\\n')\n"
+        "#!/usr/bin/python3\nimport os, time\nos.write(2, b'Waiting for key\\n')\n"
         "time.sleep(0.05)\nos.write(2, " + repr(message) + ")\n"
     )
     fake.chmod(0o700)
@@ -587,7 +587,7 @@ def test_sign_failure_diagnostics(
     with pytest.raises(RefusedError) as error:
         geminisign.sign("/key", b"private payload", "namespace", {})
     assert str(error.value) == "ssh-keygen did not sign; no approval was written; " + expected
-    assert capsysbinary.readouterr().err.startswith(b"Confirm user presence for key\n")
+    assert capsysbinary.readouterr().err.startswith(b"Waiting for key\n")
     assert "private payload" not in str(error.value)
 
 

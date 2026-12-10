@@ -589,11 +589,21 @@ def test_ssh_keygen_gets_sealed_descriptors_and_the_message_on_stdin(rig: Rig, m
 def test_signing_feeds_the_message_on_stdin_and_reads_the_signature_from_stdout(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen = run_hook(rig, monkeypatch, lambda argv, kwargs: None)
+    seen: dict[str, Any] = {}
+
+    class RecordingProcess(subprocess.Popen[bytes]):
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            seen["argv"] = argv
+            super().__init__(argv, **kwargs)
+
+        def communicate(self, input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            seen["input"] = input
+            return super().communicate(input=input, timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingProcess)
     armor = rig.sign()
-    argv, kwargs = seen[0]
-    assert argv[1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
-    assert kwargs["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
+    assert seen["argv"][1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
+    assert seen["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
 
 
 @pytest.mark.needs_ssh_keygen

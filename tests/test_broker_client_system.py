@@ -452,16 +452,22 @@ def test_a_different_missing_module_inside_the_writer_is_not_hidden(monkeypatch:
 @pytest.mark.needs_ssh_keygen
 def test_the_default_signer_runs_ssh_keygen_with_a_fixed_vector_and_a_clean_environment(
     monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
 ) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_run(args: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
-        seen["args"], seen["kw"] = args, kw
-        return subprocess.CompletedProcess(
-            args, 0, b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
-        )
+    class FakeProcess:
+        def __init__(self, args: list[str], **kw: Any) -> None:
+            seen["args"], seen["kw"] = args, kw
+            self.stderr = io.BytesIO(b"touch prompt")
+            self.returncode = 0
 
-    monkeypatch.setattr("safo.geminisign.subprocess.run", fake_run)
+        def communicate(self, input: bytes, timeout: int) -> tuple[bytes, None]:
+            seen["input"] = input
+            assert timeout == 300
+            return b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n", None
+
+    monkeypatch.setattr("safo.geminisign.subprocess.Popen", FakeProcess)
     cfg = client.ClientConfig(socket="/s", signing_key="/home/x/.ssh/id_sk", principal=LABEL)
     env = {
         "HOME": "/home/x",
@@ -484,8 +490,9 @@ def test_the_default_signer_runs_ssh_keygen_with_a_fixed_vector_and_a_clean_envi
         "safo-gemini-approval",
     ]
     kw = seen["kw"]
-    assert kw["input"] == b'{"a":1}' and not kw.get("shell")
-    assert "stderr" not in kw and "stdin" not in kw, "the touch prompt must reach the terminal"
+    assert seen["input"] == b'{"a":1}' and not kw.get("shell")
+    assert kw["stdin"] == subprocess.PIPE and kw["stdout"] == subprocess.PIPE and kw["stderr"] == subprocess.PIPE
+    assert capsysbinary.readouterr().err == b"touch prompt", "the touch prompt must reach the terminal"
     assert kw["env"] == {"HOME": "/home/x", "SSH_AUTH_SOCK": "/run/agent", "TERM": "xterm", "PATH": "/usr/bin:/bin"}
 
 
