@@ -168,7 +168,7 @@ def test_policy_script_rollback_and_precondition(tmp_path: Path) -> None:
         .replace('chown "$orig_owner" "$restore"', ":")
         .replace("'0:0 644'", f"'{owner} 644'")
     )
-    broken = script.replace("replaced=1\n[", 'replaced=1\nprintf corrupt > "$target"\n[', 1)
+    broken = script.replace("replaced=1\n", 'replaced=1\nprintf corrupt > "$target"\n', 1)
     assert broken != script
     process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     process.communicate(broken.encode(), timeout=20)
@@ -179,6 +179,40 @@ def test_policy_script_rollback_and_precondition(tmp_path: Path) -> None:
     _, error = process.communicate(script.encode(), timeout=20)
     assert process.returncode != 0 and b"policy changed" in error
     assert target.read_bytes() == b"changed\n"
+
+
+def test_floor_sync_order() -> None:
+    script = approve._floor_script(Path("/policy"), "a" * 64, frozenset())
+    assert script.index('sync -f "$temp"') < script.index('mv -f -- "$temp" "$target"')
+    assert script.index('mv -f -- "$temp" "$target"') < script.index('sync -f "$directory"')
+    assert script.index('sync -f "$directory"') < script.index("echo 'read-back verified'")
+
+
+@pytest.mark.parametrize("failure", ["temp", "directory"])
+def test_floor_sync_failure_rolls_back(tmp_path: Path, failure: str) -> None:
+    import hashlib
+    import os
+    import subprocess
+
+    target = tmp_path / "policy"
+    original = b"old policy\n"
+    target.write_bytes(original)
+    target.chmod(0o644)
+    script = approve._floor_script(target, hashlib.sha256(original).hexdigest(), frozenset())
+    owner = f"{os.getuid()}:{os.getgid()}"
+    script = script.replace('[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {os.getuid()} ]')
+    script = script.replace("'0 755'", f"'{os.getuid()} {tmp_path.stat().st_mode & 0o777:o}'")
+    script = script.replace('"$orig_owner" = 0:0', f'"$orig_owner" = {owner}')
+    script = script.replace('chown 0:0 "$temp"', ":").replace('chown "$orig_owner" "$restore"', ":")
+    script = script.replace("'0:0 644'", f"'{owner} 644'")
+    command = f'sync -f "${failure}"'
+    assert command in script
+    script = script.replace(command, "false", 1)
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode != 0
+    assert "sync failed" in result.stderr
+    assert "read-back verified" not in result.stdout
+    assert target.read_bytes() == original
 
 
 def test_policy_python_readback_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -383,7 +417,7 @@ def test_floor_script_acl_and_links(tmp_path: Path, case: str) -> None:
     if case == "temporary_link":
         script = script.replace("printf %s ", 'ln "$temp" "$directory/alias"\nprintf %s ', 1)
     if case == "readback_acl":
-        script = script.replace("replaced=1\n[", 'replaced=1\ntouch "$directory/changed"\n[', 1)
+        script = script.replace("replaced=1\n", 'replaced=1\ntouch "$directory/changed"\n', 1)
     if case == "missing":
         script = script.replace("getfacl -p -c", "missing_getfacl -p -c")
     result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)

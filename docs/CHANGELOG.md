@@ -1,3 +1,4 @@
+- Sync the policy floor replacement and directory before reporting success; roll back on sync failure (#973).
 - Preserve published bootstrap trust files on failure and allow safe recovery from an interrupted initial publication (#943).
 - Keep the spare key warning when the enrolled key count is unknown (#973).
 - Refuse an approval floor without a usable enrolled key unless the lockout warning is explicitly confirmed (#973).

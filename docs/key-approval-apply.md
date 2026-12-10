@@ -168,3 +168,5 @@ absent or empty trust directory and refuses existing trust files, including
 links. The generated script checks the parent path, creates the roster and an
 empty revocation list, and checks their contents and permissions. On failure it
 removes files it created and preserves a pre-existing empty directory.
+
+The policy transaction syncs the replacement and its directory before reporting a verified read-back. A sync failure stops the transaction and triggers rollback.

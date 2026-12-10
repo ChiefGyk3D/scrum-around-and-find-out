@@ -566,8 +566,10 @@ chown 0:0 "$temp"
 [ "$(stat -c %h "$temp")" = 1 ] || {{ echo 'unsafe temporary link count' >&2; exit 1; }}
 check_acl "$temp" || acl_failure
 [ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
+sync -f "$temp" || {{ echo 'temporary policy sync failed' >&2; exit 1; }}
 mv -f -- "$temp" "$target"
 replaced=1
+sync -f "$directory" || {{ echo 'policy directory sync failed' >&2; exit 1; }}
 [ ! -L "$target" ] && [ -f "$target" ] && check_acl "$target" &&
     [ "$(stat -c %h "$target")" = 1 ] && [ "$(stat -c '%u:%g %a' "$target")" = '0:0 644' ] &&
     [ "$(sha256sum "$target" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
