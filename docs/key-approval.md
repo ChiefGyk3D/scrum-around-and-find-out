@@ -4,7 +4,7 @@ Issue #913 · Challenge-response binding for gated dispatches.
 
 ## Scope and trust
 
-An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and age only), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
+An approval authorizes one dispatch of one gated model. The guard writes a pending challenge for the exact brief and model. The owner lists pending challenges with `safo approve --list` (16-character ID, model, digest prefix and the time remaining), then starts `safo approve CHALLENGE_ID` with both input and output on a real terminal, reviews the excerpt and issue, confirms, enters a reason, and touches an enrolled hardware key. Challenge IDs may be longer prefixes when needed to identify a unique pending brief; prefixes shorter than 12 characters are refused. Challenges expire after 15 minutes, including during signing. Set `SAFO_APPROVAL_KEY` to the absolute path of the signing key before running it. The command prints only the approval ID, model and expiry after signing. It never prints or logs a signature or secret. The private key remains on the authenticator. PIN entry follows the
 key's enrolled policy.
 
 The same account can write the approval state and run the command. File
@@ -219,7 +219,7 @@ See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
 
 The signing tool's error output remains visible, including its touch prompt. After a failed attempt, the command reports whether the challenge can be retried or needs replacing.
 
-- **Couldn't sign message: invalid format** after a touch prompt can mean the attached YubiKey did not create the selected key file. Unplug other keys, attach the one that created the roster key, and retry. Run `safo approve doctor` to list enrolled labels. Doctor cannot identify the physical token for a key; run a sign test per key with one token attached.
+- **Couldn't sign message: invalid format** after a touch prompt has several possible causes: OpenSSH uses it as a catch-all for security-key errors. A verified common cause is that the attached YubiKey does not hold the selected key file; the log shows `FIDO_ERR_NO_CREDENTIALS`, and `safo approve` identifies that pattern. Unplug other keys, attach the one that created the roster key, and retry. Run `safo approve doctor` to list enrolled labels. Doctor cannot identify the physical token for a key; run a sign test per key with one token attached.
 - A device-not-found error calls for connecting the key.
 - A user-presence or timeout error means the key was not touched in time.
 - An incorrect or invalid PIN means the PIN was not accepted.

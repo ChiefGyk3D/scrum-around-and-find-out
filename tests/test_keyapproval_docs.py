@@ -165,3 +165,15 @@ def test_platform_checklist_safo_commands_parse() -> None:
             assert exc.value.code == 0
         else:
             parser.parse_args(command[1:])
+
+
+def test_signing_diagnostic_and_pending_list_documented() -> None:
+    root = Path(__file__).resolve().parents[1]
+    usage = (root / "docs/usage.md").read_text()
+    design = (root / "docs/key-approval.md").read_text()
+    for text in (usage, design):
+        assert "model, digest prefix and the time remaining" in text
+        assert "FIDO_ERR_NO_CREDENTIALS" in text
+        assert "catch-all" in text
+        assert "`safo approve`" in text
+    assert "key-approval.md#signing-failures" in usage
