@@ -364,6 +364,8 @@ def test_broker_unicode_profile_is_complete() -> None:
         "without those characters",
     ):
         assert phrase in text
+
+
 def test_paid_broker_boundary_and_changelog_fragment() -> None:
     root = Path(__file__).resolve().parents[1]
     design = (root / "docs/design/approval-broker.md").read_text()
@@ -386,3 +388,20 @@ def test_paid_broker_boundary_and_changelog_fragment() -> None:
     for path in (root / "CHANGELOG.md", root / "docs/CHANGELOG.md"):
         for line in path.read_text().splitlines():
             assert not ("approval broker" in line and "#993" in line)
+
+
+def test_approval_broker_changelog_fragment_covers_issue() -> None:
+    root = Path(__file__).resolve().parents[1]
+    entry = (root / "changelog.d/999.added.md").read_text()
+    assert len(entry.splitlines()) == 1
+    for phrase in (
+        "request validator",
+        "socket server",
+        "activation units",
+        "reservation",
+        "worker",
+        "version 1 schema",
+        "Unicode",
+        "#996",
+    ):
+        assert phrase in entry
