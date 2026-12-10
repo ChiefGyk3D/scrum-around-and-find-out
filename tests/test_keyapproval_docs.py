@@ -230,3 +230,21 @@ def test_approval_broker_design_is_registered() -> None:
     assert "safo-broker-approval-v1" in design
     for name in ("docs/home.md", "docs/_sidebar.md", "README.md", "docs/status.yml"):
         assert "Approval broker" in (root / name).read_text()
+
+
+def test_broker_round_two_boundaries() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "safo-broker-approval-v1",
+        "PARTIAL GATE",
+        "rollback replay without an external monotonic authority",
+        "UNCLOSED High",
+        "version 1 prohibits attachments",
+        "UPDATE requests SET state = 'consumed' WHERE id = ? AND state = 'pending'",
+        "same connection that submitted the request",
+        "BEGIN IMMEDIATE",
+        "safo-brokerctl recover --policy FILE --signature FILE",
+        "mode 0620",
+        "32 connections",
+    ):
+        assert phrase in text
