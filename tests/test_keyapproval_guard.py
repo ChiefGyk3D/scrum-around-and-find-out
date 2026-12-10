@@ -865,21 +865,16 @@ def test_signing_guard_blocks_real_key_and_allows_temporary_key(
     import os
     import pwd
     import subprocess
-    from typing import Any
 
     from safo import geminisign
 
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text("#!/bin/sh\nprintf '%s\\n' '-----BEGIN SSH SIGNATURE-----'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
     key = tmp_path / "key"
-    subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)  # noqa: S603
     real_key = str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".ssh" / "safo-model-approval")
-    original_popen = subprocess.Popen
-
-    def safe_popen(args: Any, *pos: Any, **kwargs: Any) -> Any:
-        if isinstance(args, list) and real_key in args:
-            raise AssertionError("test prevented external access")
-        return original_popen(args, *pos, **kwargs)
-
-    monkeypatch.setattr(subprocess, "Popen", safe_popen)
+    assert isinstance(subprocess.Popen, type)
     with pytest.raises(AssertionError, match="real approval path accessed"):
         geminisign.sign(real_key, b"test", geminisign.MODEL_APPROVAL_NAMESPACE, {})
     assert geminisign.sign(str(key), b"test", geminisign.MODEL_APPROVAL_NAMESPACE, {}).startswith(

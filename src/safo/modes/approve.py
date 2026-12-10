@@ -186,6 +186,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--latest", action="store_true")
     parser.add_argument("--label", default=None)
     parser.add_argument("--check", nargs="?", const="__method_check__", default="")
     parser.add_argument("--accept-weaker", action="store_true")
@@ -1015,6 +1016,9 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
             )
         else:
             report("OK", "multiple usable keys")
+        report(
+            "OK", "doctor cannot see which physical token holds which key; sign test per key with one token attached"
+        )
         for key in roster.keys:
             if not roster.is_revoked(key):
                 report(
@@ -1896,14 +1900,29 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         hooks.MODEL_REVOKED,
     )
     now = ctx.now.astimezone(dt.UTC).replace(microsecond=0)
-    challenges = store.challenges(now)
+    records = store.challenge_records()
+    lifetime = dt.timedelta(minutes=keyapproval.CHALLENGE_LIFE_MINUTES)
+    challenges = [
+        item
+        for item in records
+        if (created := parse_stamp(item.created)) is not None and created <= now < created + lifetime
+    ]
+    expired = [item for item in records if (created := parse_stamp(item.created)) is None or now >= created + lifetime]
+    if args.latest and (args.challenge or args.list):
+        raise ConfigError("--latest cannot be combined with an id or --list")
     if args.list:
         for item in challenges:
             created = parse_stamp(item.created)
             if created is None:
                 continue
-            age = int((now - created).total_seconds() // 60)
-            ctx.say(f"{item.id} {item.model} {item.brief_digest[:16]} {age} minutes")
+            left = int((created + lifetime - now).total_seconds() // 60)
+            ctx.say(f"{item.id} {item.model} {item.brief_digest[:16]} {left} min left")
+        for item in sorted(
+            expired, key=lambda x: parse_stamp(x.created) or dt.datetime.min.replace(tzinfo=dt.UTC), reverse=True
+        )[:3]:
+            created = parse_stamp(item.created)
+            age = f" {int((now - created - lifetime).total_seconds() // 60)} minutes ago" if created else ""
+            ctx.say(f"{item.id} {item.model} expired{age}")
         return 0
     try:
         stream = ctx.stdin if ctx.stdin is not None else sys.stdin
@@ -1914,18 +1933,38 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         raise ConfigError("model approval requires terminal input and output")
     if ctx.dry_run:
         raise ConfigError("model approval cannot run in dry-run mode")
-    matches = [
-        item
-        for item in challenges
-        if args.challenge and len(args.challenge) >= 12 and item.brief_digest.startswith(args.challenge)
-    ]
-    if len(matches) != 1:
-        raise ConfigError("challenge not unique or not found; use --list and a longer prefix")
-    challenge = matches[0]
+    if args.latest:
+        if not challenges:
+            raise ConfigError("no pending challenge; use --list")
+        challenges.sort(key=lambda item: item.created, reverse=True)
+        if len(challenges) > 1 and parse_stamp(challenges[0].created) == parse_stamp(challenges[1].created):
+            raise ConfigError("newest challenge is ambiguous; use --list and a longer prefix")
+        challenge = challenges[0]
+    else:
+        matches = [
+            item
+            for item in records
+            if args.challenge and len(args.challenge) >= 12 and item.brief_digest.startswith(args.challenge)
+        ]
+        if len(matches) > 1:
+            raise ConfigError("ambiguous challenge prefix; use --list and a longer prefix")
+        if not matches:
+            raise ConfigError("no challenge matches that prefix; use --list")
+        challenge = matches[0]
+        created = parse_stamp(challenge.created)
+        if created is None or now >= created + lifetime:
+            age = f" {int((now - created - lifetime).total_seconds() // 60)} minutes ago" if created else ""
+            raise ConfigError(f"challenge {challenge.id[:8]} expired{age}: ask for a new one")
+        if created > now:
+            raise ConfigError("no challenge matches that prefix; use --list")
     key = _signing_key(ctx, args)
     excerpt = challenge.excerpt.replace("\\\\n", "\\n").replace("\\n", "\n")
     lines = excerpt.split("\n")
-    ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {lines[0]}")
+    created = parse_stamp(challenge.created)
+    if created is None:
+        raise ConfigError("challenge expired: ask for a new one")
+    age_minutes = int((now - created).total_seconds() // 60)
+    ctx.say(f"{challenge.model} {challenge.brief_digest[:16]} {age_minutes} minutes old {lines[0]}")
     for line in lines[1:]:
         ctx.say(f"    {line}")
     ctx.say(challenge.issue)
@@ -1968,7 +2007,32 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         tty=_terminal_available(),
     )
     try:
-        signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        try:
+            signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except gemini.RefusedError as failure:
+            if isinstance(failure, geminisign.WrongSecurityKey):
+                try:
+                    public = Path(key if key.endswith(".pub") else key + ".pub").read_text(encoding="ascii").split()
+                    blob = base64.b64decode(public[1], validate=True)
+                    roster = geminisign.load_roster(
+                        geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+                        enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+                    )
+                    labels = [item.label for item in roster.keys if item.blob == blob]
+                    label = labels[0] if len(labels) == 1 else None
+                except (OSError, UnicodeError, ValueError, IndexError, gemini.RefusedError):
+                    label = None
+                failure.args = geminisign.WrongSecurityKey.for_label(label).args
+            after_failure = _clock()
+            if challenge in store.challenges(after_failure):
+                minutes = max(1, int((created + lifetime - after_failure).total_seconds() // 60))
+                ctx.say(
+                    f"challenge {challenge.id[:8]} is still valid for {minutes} minutes: "
+                    "run the same command again to retry"
+                )
+            else:
+                ctx.say(f"challenge {challenge.id[:8]} has expired: ask for a new one")
+            raise
         after = _clock()
         if not now <= after < expiry:
             raise ConfigError("challenge expired during signing")

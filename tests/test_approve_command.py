@@ -191,3 +191,49 @@ def test_terminal_wrapper_has_no_mode_default() -> None:
         node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "no_controlling_terminal"
     )
     assert not wrapper.args.defaults
+
+
+def test_challenge_diagnostics_and_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
+    expired = store.challenge("model-a", "old", now)
+    pending = store.challenge("model-a", "new", now + dt.timedelta(minutes=10))
+    at = now + dt.timedelta(minutes=18)
+    env = {"HOME": str(tmp_path)}
+
+    def call(*args: str) -> tuple[int, str, str]:
+        out, err = Terminal(), io.StringIO()
+        result = cli.main(["approve", *args], env=env, out=out, err=err, stdin=Terminal("n\n"), now=at)
+        return result, out.getvalue(), err.getvalue()
+
+    assert f"challenge {expired.id[:8]} expired 3 minutes ago" in call(expired.id)[2]
+    assert "no challenge matches that prefix; use --list" in call("f" * 16)[2]
+    listed = call("--list")[1]
+    assert pending.id in listed and "7 min left" in listed
+    assert expired.id in listed and "expired 3 minutes ago" in listed
+    monkeypatch.setattr(keyapproval, "digest", lambda model, prompt: "a" * 16 + prompt * 48)
+    store.challenge("model-a", "b", at)
+    store.challenge("model-a", "c", at)
+    assert "use --list and a longer prefix" in call("a" * 16)[2]
+
+
+def test_latest_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", tmp_path / "s", tmp_path / "r")
+    env = {"HOME": str(tmp_path)}
+    monkeypatch.setattr(approve, "_signing_key", lambda *args: "/key")
+
+    def call(at: dt.datetime, *args: str) -> tuple[str, str]:
+        out, err = Terminal(), io.StringIO()
+        cli.main(["approve", "--latest", *args], env=env, out=out, err=err, stdin=Terminal("n\n"), now=at)
+        return out.getvalue(), err.getvalue()
+
+    assert "no pending challenge; use --list" in call(now)[1]
+    old = store.challenge("model-a", "old excerpt", now)
+    out, err = call(now)
+    assert old.id in out and "old excerpt" in out and "declined" in err
+    new = store.challenge("model-b", "new excerpt", now + dt.timedelta(minutes=1))
+    out, err = call(now + dt.timedelta(minutes=2))
+    assert new.id in out and "new excerpt" in out and "declined" in err
+    assert "cannot" in call(now, old.id)[1]
+    assert "no pending challenge; use --list" in call(now + dt.timedelta(minutes=20))[1]
