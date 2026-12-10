@@ -411,7 +411,7 @@ def test_bootstrap_refuses_existing_revocation_list(tmp_path: Path) -> None:
     directory = tmp_path / "trust"
     directory.mkdir()
     revoked = directory / "model-revoked-signers"
-    revoked.write_text("")
+    revoked.write_text("revoked-key\n")
     assert approve.bootstrap_problem(directory, directory / "model-allowed-signers", revoked, os.getuid(), tmp_path)
 
 
@@ -448,7 +448,7 @@ def test_bootstrap_preconditions(tmp_path: Path, condition: str) -> None:
         if condition == "dangling":
             target.symlink_to(directory / "missing")
         else:
-            target.write_text("")
+            target.write_text("entry\n" if condition == "revoked" else "")
     elif condition == "writable":
         parent.chmod(0o700 | stat.S_IWGRP)
     else:
@@ -529,31 +529,72 @@ def test_bootstrap_existing_directory_survives_failure(tmp_path: Path) -> None:
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("after_revoked", [False, True])
-def test_bootstrap_rolls_back_written_files(tmp_path: Path, existing: bool, after_revoked: bool) -> None:
+def test_bootstrap_partial_publication_retry(tmp_path: Path) -> None:
     import base64
     import hashlib
     import os
 
     directory = tmp_path / "trust"
-    if existing:
-        directory.mkdir(mode=0o700)
-    before = sorted(p.name for p in tmp_path.iterdir())
     data = b"sample roster\n"
     script = approve._bootstrap_script(
         directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
     )
-    marker = "made_rev=1\n" if after_revoked else "made_roster=1\n"
-    assert marker in script
-    script = script.replace(marker, marker + "false\n", 1)
+    marker = 'mv -f -- "$tmp_r" "$roster"'
+    failed = script.replace(marker, "false # simulated second rename\n" + marker, 1)
+    result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result.communicate(failed.encode(), timeout=20)
+    assert result.returncode != 0
+    assert (directory / "model-revoked-signers").read_bytes() == b""
+    assert not (directory / "model-allowed-signers").exists()
+    assert (
+        approve.bootstrap_problem(
+            directory, directory / "model-allowed-signers", directory / "model-revoked-signers", os.getuid(), tmp_path
+        )
+        is None
+    )
+    result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = result.communicate(script.encode(), timeout=20)
+    assert result.returncode == 0, stderr
+    assert (directory / "model-allowed-signers").read_bytes() == data
+
+
+def test_bootstrap_refuses_nonempty_partial_revocation(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir()
+    revoked = directory / "model-revoked-signers"
+    revoked.write_text("entry\n")
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
     process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    process.communicate(script.encode(), timeout=20)
-    assert process.returncode != 0
-    assert sorted(p.name for p in tmp_path.iterdir()) == before
-    if existing:
-        assert list(directory.iterdir()) == []
-        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    _, stderr = process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0 and b"non-empty partial revocation" in stderr
+    assert revoked.read_text() == "entry\n"
+
+
+def test_bootstrap_failure_after_publication_leaves_files(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    marker = "made_roster=1\n"
+    script = script.replace(marker, marker + "false\n", 1)
+    result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = result.communicate(script.encode(), timeout=20)
+    assert result.returncode != 0
+    assert (directory / "model-allowed-signers").read_bytes() == data
+    assert (directory / "model-revoked-signers").read_bytes() == b""
+    assert b"warning" in stderr and b"key approval recovery" in stderr
 
 
 def test_bootstrap_refusal_preserves_foreign_file(tmp_path: Path) -> None:
@@ -596,66 +637,6 @@ def test_bootstrap_failure_before_writes_preserves_parent(tmp_path: Path) -> Non
     process.communicate(script.encode(), timeout=20)
     assert process.returncode != 0
     assert sorted(p.name for p in tmp_path.iterdir()) == before
-
-
-@pytest.mark.parametrize("replacement", ["different-inode", "hard-link"])
-def test_bootstrap_failure_preserves_replaced_roster(tmp_path: Path, replacement: str) -> None:
-    import base64
-    import hashlib
-    import os
-
-    directory = tmp_path / "trust"
-    data = b"sample roster\n"
-    script = approve._bootstrap_script(
-        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
-    )
-    marker = "made_roster=1\n"
-    action = (
-        'cp "$roster" "$dir/replacement"; mv -f "$dir/replacement" "$roster"'
-        if replacement == "different-inode"
-        else 'ln "$roster" "$dir/other"'
-    )
-    script = script.replace(marker, marker + action + "\nfalse\n", 1)
-    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    _, stderr = process.communicate(script.encode(), timeout=20)
-    assert process.returncode != 0
-    assert (directory / "model-allowed-signers").read_bytes() == data
-    assert b"left" in stderr
-
-
-@pytest.mark.parametrize("change", ["roster", "revoked", "both", "link-roster", "link-revoked", "none"])
-def test_bootstrap_rollback_is_a_transaction(tmp_path: Path, change: str) -> None:
-    import base64
-    import hashlib
-    import os
-
-    directory = tmp_path / "trust"
-    data = b"sample roster\n"
-    script = approve._bootstrap_script(
-        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
-    )
-    actions = {
-        "roster": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$roster"',
-        "revoked": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$revoked"',
-        "both": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$roster"; '
-        'printf replacement > "$dir/new"; mv -f "$dir/new" "$revoked"',
-        "link-roster": 'ln "$roster" "$dir/other"',
-        "link-revoked": 'ln "$revoked" "$dir/other"',
-        "none": ":",
-    }
-    marker = "made_rev=1\n"
-    assert marker in script
-    script = script.replace(marker, marker + actions[change] + "\nfalse\n", 1)
-    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    _, stderr = process.communicate(script.encode(), timeout=20)
-    assert process.returncode != 0
-    roster, revoked = directory / "model-allowed-signers", directory / "model-revoked-signers"
-    if change == "none":
-        assert not roster.exists() and not revoked.exists()
-    else:
-        assert roster.read_bytes() == (b"replacement" if change in ("roster", "both") else data)
-        assert revoked.read_bytes() == (b"replacement" if change in ("revoked", "both") else b"")
-        assert b"warning" in stderr and os.fsencode(roster) in stderr and os.fsencode(revoked) in stderr
 
 
 def test_bootstrap_and_updates_lock_same_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

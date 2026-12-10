@@ -75,14 +75,29 @@ def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: i
     problem = _path_problem(trust_dir.parent, owner_uid, walk_root, directory=True)
     if problem:
         return problem
-    if os.path.lexists(roster) or os.path.lexists(revoked):
+    if os.path.lexists(roster):
         return "trust files already exist"
+    if os.path.lexists(revoked):
+        try:
+            info = revoked.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != owner_uid
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+                or any(
+                    line.strip() and not line.lstrip().startswith(b"#") for line in revoked.read_bytes().splitlines()
+                )
+            ):
+                return "unsafe or non-empty partial revocation list"
+        except OSError:
+            return "cannot inspect partial revocation list"
     if os.path.lexists(trust_dir):
         problem = _path_problem(trust_dir, owner_uid, walk_root, directory=True)
         if problem:
             return problem
         try:
-            if any(trust_dir.iterdir()):
+            if any(path != revoked for path in trust_dir.iterdir()):
                 return "trust directory is not empty"
         except OSError:
             return "cannot inspect trust directory"
@@ -428,32 +443,14 @@ while [ -n "$relative" ]; do
   check_dir "$current"
 done
 [ ! -e "$roster" ] && [ ! -L "$roster" ]
-[ ! -e "$revoked" ] && [ ! -L "$revoked" ]
-created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; roster_identity=''; revoked_identity=''
+created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; rev_digest=''
 cleanup() {{
   status=$?
   trap - EXIT
   rm -f -- "$tmp_r" "$tmp_v" 2>/dev/null || :
   if [ "$status" -ne 0 ]; then
-    safe=1
-    if [ "$made_roster" = 1 ]; then
-      [ ! -L "$roster" ] && [ -f "$roster" ] &&
-        [ "$(stat -c '%d %i %h' -- "$roster" 2>/dev/null)" = "$roster_identity" ] &&
-        [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ] || safe=0
-    fi
-    if [ "$made_rev" = 1 ]; then
-      empty_digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-      [ ! -L "$revoked" ] && [ -f "$revoked" ] &&
-        [ "$(stat -c '%d %i %h' -- "$revoked" 2>/dev/null)" = "$revoked_identity" ] &&
-        [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "$empty_digest" ] || safe=0
-    fi
-    # The directory lock excludes cooperating writers; root can still race check and unlink.
-    if [ "$safe" = 1 ]; then
-      if [ "$made_roster" = 1 ]; then rm -f -- "$roster"; fi
-      if [ "$made_rev" = 1 ]; then rm -f -- "$revoked"; fi
-    else
-      echo "warning: left $roster and $revoked; inspect both and remove by hand if appropriate" >&2
-      echo "see key approval recovery" >&2
+    if [ "$made_roster" = 1 ] || [ "$made_rev" = 1 ]; then
+      echo "warning: left $roster and $revoked as present; see key approval recovery: bootstrap partial states" >&2
     fi
     if [ "$created_dir" = 1 ]; then rmdir -- "$dir" 2>/dev/null || :
     elif [ -n "$orig_mode" ]; then chmod "$orig_mode" "$dir" || :; fi
@@ -463,7 +460,6 @@ cleanup() {{
 trap cleanup EXIT
 if [ -e "$dir" ] || [ -L "$dir" ]; then
   check_dir "$dir"
-  [ -z "$(ls -A -- "$dir")" ]
   orig_mode=$(stat -c %a "$dir")
   chmod 0755 "$dir"
 else
@@ -473,16 +469,31 @@ fi
 command -v flock >/dev/null 2>&1
 exec 8<"$dir"
 flock -x -w 10 8
-[ -z "$(ls -A -- "$dir")" ]
-tmp_r=$(mktemp "$dir/.roster.new.XXXXXX"); printf %s {shlex.quote(roster_b64)} | base64 -d > "$tmp_r"
+cd /proc/self/fd/8
+[ ! -e "$roster" ] && [ ! -L "$roster" ]
+if [ -e "$revoked" ] || [ -L "$revoked" ]; then
+  [ ! -L "$revoked" ] && [ -f "$revoked" ] &&
+    [ "$(stat -c %u "$revoked")" = "$owner" ] && [ "$(stat -c %h "$revoked")" = 1 ] &&
+    [ $(( 0$(stat -c %a "$revoked") & 022 )) -eq 0 ] &&
+    ! LC_ALL=C grep -q -v '^[[:space:]]*\\(#.*\\)\\?$' "$revoked" ||
+    {{ echo 'unsafe or non-empty partial revocation list' >&2; exit 1; }}
+  rev_digest=$(sha256sum "$revoked" | cut -d' ' -f1)
+fi
+[ "$(ls -A -- "$dir")" = "${{rev_digest:+model-revoked-signers}}" ] ||
+  {{ echo 'trust directory is not empty' >&2; exit 1; }}
+tmp_r=$(mktemp "./.roster.new.XXXXXX"); printf %s {shlex.quote(roster_b64)} | base64 -d > "$tmp_r"
 chmod 0644 "$tmp_r"; if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_r"; fi
 [ "$(sha256sum "$tmp_r" | cut -d' ' -f1)" = "{roster_digest}" ]
-tmp_v=$(mktemp "$dir/.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
+tmp_v=$(mktemp "./.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
 if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_v"; fi
-roster_identity=$(stat -c '%d %i %h' -- "$tmp_r")
-revoked_identity=$(stat -c '%d %i %h' -- "$tmp_v")
-mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
+if [ -n "$rev_digest" ]; then
+  [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "$rev_digest" ] ||
+    {{ echo 'partial revocation list changed' >&2; exit 1; }}
+else
+  [ ! -e "$revoked" ] && [ ! -L "$revoked" ]
+fi
 mv -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
+mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
 [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
 [ "$(stat -c '%u %a' "$roster")" = "$owner 644" ]
