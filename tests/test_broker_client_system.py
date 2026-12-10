@@ -459,7 +459,10 @@ def test_the_default_signer_runs_ssh_keygen_with_a_fixed_vector_and_a_clean_envi
     class FakeProcess:
         def __init__(self, args: list[str], **kw: Any) -> None:
             seen["args"], seen["kw"] = args, kw
-            self.stderr = io.BytesIO(b"touch prompt")
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, b"touch prompt")
+            os.close(write_fd)
+            self.stderr = os.fdopen(read_fd, "rb")
             self.returncode = 0
 
         def communicate(self, input: bytes, timeout: int) -> tuple[bytes, None]:
