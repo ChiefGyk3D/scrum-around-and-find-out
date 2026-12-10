@@ -11,8 +11,24 @@ MAX_REQUEST_BYTES = 256 * 1024
 MAX_TEXT_BYTES = 64 * 1024
 MAX_DEPTH = 16
 MAX_INTEGER = 2**53
-DENIED = frozenset(
-    [0x00AD, 0x034F, 0x061C, 0x180E, 0xFEFF, *range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2060, 0x2070)]
+DEFAULT_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
 )
 
 
@@ -56,7 +72,9 @@ def _text(value: str) -> None:
     for char in value:
         n = ord(char)
         if (
-            n in DENIED
+            any(start <= n <= end for start, end in DEFAULT_IGNORABLE_RANGES)
+            or unicodedata.category(char) in {"Cf", "Zl", "Zp", "Cs", "Co", "Cn"}
+            or (unicodedata.category(char) == "Zs" and char != " ")
             or (unicodedata.category(char) == "Cc" and char not in "\n\t")
             or 0xFDD0 <= n <= 0xFDEF
             or n & 0xFFFF in (0xFFFE, 0xFFFF)
@@ -251,3 +269,34 @@ def parse_request(data: bytes) -> dict[str, Any]:
     value = _parse_value(data)
     validate_schema(value)
     return cast(dict[str, Any], value)
+
+
+def _display(value: Any) -> str:
+    if isinstance(value, str):
+        parts = []
+        for char in value:
+            if char in ("\\", '"'):
+                parts.append("\\" + char)
+            elif char == "\n":
+                parts.append(r"\n")
+            elif not 0x20 <= ord(char) <= 0x7E:
+                parts.append(f"\\u{{{ord(char):04X}}}")
+            else:
+                parts.append(char)
+        return '"' + "".join(parts) + '"'
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ",".join(
+                _display(k) + ":" + _display(value[k]) for k in sorted(value, key=lambda k: k.encode("utf-16be"))
+            )
+            + "}"
+        )
+    if isinstance(value, list):
+        return "[" + ",".join(_display(item) for item in value) + "]"
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def display_lines(request: dict[str, Any]) -> list[str]:
+    """Render each top-level field as an unambiguous printable ASCII line."""
+    return [_display(key) + ":" + _display(request[key]) for key in sorted(request, key=lambda k: k.encode("utf-16be"))]

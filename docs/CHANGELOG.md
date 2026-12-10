@@ -1,3 +1,4 @@
+- Refuse invisible Unicode in approval requests and render complete request fields as visible ASCII (#996).
 - Define and validate the version 1 approval request schema (#996).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).
 - Guard streaming signing in approval tests against real key paths.

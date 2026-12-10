@@ -37,6 +37,8 @@ def valid_request() -> dict[str, Any]:
         (rb'{"a":"e\u0301"}', "unicode"),
         (rb'{"a":"\u202e"}', "unicode"),
         (rb'{"a":"\u200b"}', "unicode"),
+        (rb'{"a":"\udb40\udc01"}', "unicode"),
+        (rb'{"a":"\ufe0f"}', "unicode"),
         (b'{"a":{"b":1,"a":2}}', "noncanonical"),
         (b'{"a":9007199254740992}', "ok"),
         (b'{"a":-9007199254740992}', "ok"),
@@ -283,3 +285,62 @@ def test_tool_boundaries(tools: list[dict[str, Any]], accepted: bool) -> None:
     else:
         with pytest.raises(Refusal, match=r"^schema$"):
             validate_schema(request)
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\U000e0001",
+        "\ufe0f",
+        "\u034f",
+        "\u180e",
+        "\u200d",
+        "\u00a0",
+        "\u3000",
+        "\u2028",
+        "\u2029",
+        "\ufeff",
+        "\u0378",
+        "\ue000",
+        "\x01",
+        "\u115f",
+        "\ufff0",
+    ],
+)
+@pytest.mark.parametrize("key", [False, True])
+@pytest.mark.parametrize("escaped", [False, True])
+def test_forbidden_unicode_in_keys_and_values(char: str, key: bool, escaped: bool) -> None:
+    import json
+
+    obj = {char: "x"} if key else {"x": char}
+    body = json.dumps(obj, ensure_ascii=escaped, separators=(",", ":")).encode()
+    with pytest.raises(Refusal, match=r"^unicode$"):
+        _parse_value(body)
+
+
+def test_surrogate_escape_refused() -> None:
+    with pytest.raises(Refusal, match=r"^unicode$"):
+        _parse_value(rb'{"x":"\ud800"}')
+
+
+def test_allowed_unicode_and_whitespace() -> None:
+    import json
+
+    value = {"é 漢": "é 漢 \t\n"}
+    assert _parse_value(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) == value
+
+
+def test_display_lines_is_distinct_and_printable() -> None:
+    from safo.approvalbroker.canonical import display_lines
+
+    requests = [
+        {**valid_request(), "system": value}
+        for value in ("A", "Aé", "A\\u{00E9}", "A\n", "A\\n", "A\t", "A😀", "A\ufe0f", "A\U000e0001")
+    ]
+    displays = [display_lines(request) for request in requests]
+    assert len({tuple(lines) for lines in displays}) == len(requests)
+    assert all(32 <= ord(char) <= 126 for lines in displays for line in lines for char in line)
+    assert any(r"\u{00E9}" in line for line in displays[1])
+    assert any(r"\n" in line for line in displays[3])
+    assert len(displays[0]) == len(valid_request())
+    assert displays[0][0].startswith('"attachments":')

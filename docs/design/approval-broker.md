@@ -40,9 +40,9 @@ Canonical request encoding uses RFC 8785 (JSON Canonicalization Scheme), also ca
 The service performs these steps on every submission, in order:
 
 1. Strict JSON parse: reject non-UTF-8, duplicate keys at any depth, lone surrogates and nesting deeper than 16; enforce the integer rule and reject unknown fields.
-2. Validate the decoded Unicode scalar values of every key and string value: the service rejects non-NFC input, control characters other than newline and tab, bidi overrides or isolates, noncharacters, and the fixed deny list U+00AD, U+034F, U+061C, U+180E, U+200B through U+200F, U+202A through U+202E, U+2060 through U+206F, and U+FEFF. Noncharacters are U+FDD0 through U+FDEF and every scalar ending in FFFE or FFFF. Reject rather than normalize.
+2. Validate the decoded Unicode scalar values of every key and string value: the service rejects non-NFC input, categories Cf, Zl, Zp, Cs, Co and Cn, Zs other than U+0020, and Cc other than newline and tab. Reject noncharacters U+FDD0 through U+FDEF and every scalar ending in FFFE or FFFF. Reject the explicitly encoded Default Ignorable Code Point ranges: U+00AD, U+034F, U+061C, U+115F through U+1160, U+17B4 through U+17B5, U+180B through U+180F, U+200B through U+200F, U+202A through U+202E, U+2060 through U+206F, U+3164, U+0FE00 through U+FE0F, U+FEFF, U+FFA0, U+FFF0 through U+FFF8, U+1BCA0 through U+1BCA3, U+1D173 through U+1D17A, and U+E0000 through U+E0FFF. Reject rather than normalize. Emoji sequences requiring a variation selector or zero width joiner must be sent without those characters.
 3. Re-serialize with the JCS encoder under the integer rule.
-4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored and displayed; the signed approval record contains the SHA-256 digest of those stored bytes. The display escapes every non-printable or denied scalar as a visible token such as `\u{000A}`, preserving a lossless representation; accepted newline and tab are also displayed as tokens.
+4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored and displayed; the signed approval record contains the SHA-256 digest of those stored bytes. The display renders each top-level field in canonical key order and escapes every character outside printable ASCII as `\u{XXXX}` with uppercase hex and at least four digits. It escapes backslashes and quotes, renders newline as `\n`, and preserves a lossless representation.
 
 Encoding test vectors below illustrate individual JSON values, not complete requests. Timestamp rows apply the timestamp field grammar after JSON validation.
 
@@ -57,6 +57,8 @@ Encoding test vectors below illustrate individual JSON values, not complete requ
 | `{"a":"e\u0301"}` | Refused | Decoded string is not NFC |
 | `{"a":"\u202e"}` | Refused | Decoded bidi override is denied |
 | `{"a":"\u200b"}` | Refused | Decoded zero-width scalar is denied |
+| `{"a":"\udb40\udc01"}` | Refused | Tag character is denied |
+| `{"a":"\ufe0f"}` | Refused | Variation selector is denied |
 | `{"a":{"b":1,"a":2}}` | Refused | Nested keys are not in JCS order |
 | `{"a":9007199254740992}` | Accepted | Inclusive positive integer boundary |
 | `{"a":-9007199254740992}` | Accepted | Inclusive negative integer boundary |

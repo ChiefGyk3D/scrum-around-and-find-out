@@ -336,3 +336,31 @@ def test_broker_version_one_schema_is_documented() -> None:
         "expires",
     ):
         assert f"`{key}`" in text
+
+
+def test_broker_unicode_profile_is_complete() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "Cf, Zl, Zp, Cs, Co and Cn",
+        "Zs other than U+0020",
+        "Cc other than newline and tab",
+        "U+00AD",
+        "U+034F",
+        "U+061C",
+        "U+115F through U+1160",
+        "U+17B4 through U+17B5",
+        "U+180B through U+180F",
+        "U+200B through U+200F",
+        "U+202A through U+202E",
+        "U+2060 through U+206F",
+        "U+3164",
+        "U+0FE00 through U+FE0F",
+        "U+FEFF",
+        "U+FFA0",
+        "U+FFF0 through U+FFF8",
+        "U+1BCA0 through U+1BCA3",
+        "U+1D173 through U+1D17A",
+        "U+E0000 through U+E0FFF",
+        "without those characters",
+    ):
+        assert phrase in text
