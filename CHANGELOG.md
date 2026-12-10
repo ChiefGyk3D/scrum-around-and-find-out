@@ -1,4 +1,5 @@
 # Changelog
+- Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).
 - Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).
 - Close method backup descriptors after writes, including guided setup (#943).
 - Require a usable local signing handle when setup and doctor count approval keys (#943).

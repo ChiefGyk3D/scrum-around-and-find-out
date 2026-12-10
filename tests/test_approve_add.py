@@ -568,7 +568,7 @@ def test_bootstrap_refusal_preserves_foreign_file(tmp_path: Path) -> None:
     script = approve._bootstrap_script(
         directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
     )
-    marker = "flock -x -w 10 9\n"
+    marker = "flock -x -w 10 8\n"
     assert marker in script
     script = script.replace(marker, marker + 'printf foreign > "$dir/foreign"\n', 1)
     process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -621,3 +621,54 @@ def test_bootstrap_failure_preserves_replaced_roster(tmp_path: Path, replacement
     assert process.returncode != 0
     assert (directory / "model-allowed-signers").read_bytes() == data
     assert b"left" in stderr
+
+
+@pytest.mark.parametrize("change", ["roster", "revoked", "both", "link-roster", "link-revoked", "none"])
+def test_bootstrap_rollback_is_a_transaction(tmp_path: Path, change: str) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    data = b"sample roster\n"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    actions = {
+        "roster": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$roster"',
+        "revoked": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$revoked"',
+        "both": 'printf replacement > "$dir/new"; mv -f "$dir/new" "$roster"; '
+        'printf replacement > "$dir/new"; mv -f "$dir/new" "$revoked"',
+        "link-roster": 'ln "$roster" "$dir/other"',
+        "link-revoked": 'ln "$revoked" "$dir/other"',
+        "none": ":",
+    }
+    marker = "made_rev=1\n"
+    assert marker in script
+    script = script.replace(marker, marker + actions[change] + "\nfalse\n", 1)
+    process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = process.communicate(script.encode(), timeout=20)
+    assert process.returncode != 0
+    roster, revoked = directory / "model-allowed-signers", directory / "model-revoked-signers"
+    if change == "none":
+        assert not roster.exists() and not revoked.exists()
+    else:
+        assert roster.read_bytes() == (b"replacement" if change in ("roster", "both") else data)
+        assert revoked.read_bytes() == (b"replacement" if change in ("revoked", "both") else b"")
+        assert b"warning" in stderr and os.fsencode(roster) in stderr and os.fsencode(revoked) in stderr
+
+
+def test_bootstrap_and_updates_lock_same_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    directory = tmp_path / "trust"
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", directory / "model-allowed-signers")
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", directory / "model-revoked-signers")
+    bootstrap = approve._bootstrap_script(directory, "", "0" * 64, os.getuid(), tmp_path)
+    update = approve._trust_update_script(
+        hooks.MODEL_SIGNERS, "0" * 64, "", "0" * 64, directory / "backups", directory / ".keys.lock"
+    )
+    assert 'exec 8<"$dir"\nflock -x -w 10 8' in bootstrap
+    assert 'exec 8<"$trust_dir"\nflock -x -w 10 8' in update
+    assert f"trust_dir={directory}" in update

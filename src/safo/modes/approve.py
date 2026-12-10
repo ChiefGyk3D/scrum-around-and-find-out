@@ -330,6 +330,10 @@ check_path() {{
 }}
 {checks}
 roster={shlex.quote(str(target))}
+trust_dir={shlex.quote(str(target.parent))}
+# Bootstrap and every trust update serialize on the trust directory.
+exec 8<"$trust_dir"
+flock -x -w 10 8 || {{ echo 'directory lock failed' >&2; exit 1; }}
 backup_dir={shlex.quote(str(backup_dir))}
 lock={shlex.quote(str(lock_path))}
 command -v flock >/dev/null 2>&1 || {{ echo 'flock unavailable' >&2; exit 1; }}
@@ -425,25 +429,31 @@ while [ -n "$relative" ]; do
 done
 [ ! -e "$roster" ] && [ ! -L "$roster" ]
 [ ! -e "$revoked" ] && [ ! -L "$revoked" ]
-created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; roster_identity=''
+created_dir=0; made_roster=0; made_rev=0; tmp_r=''; tmp_v=''; orig_mode=''; roster_identity=''; revoked_identity=''
 cleanup() {{
   status=$?
   trap - EXIT
   rm -f -- "$tmp_r" "$tmp_v" 2>/dev/null || :
   if [ "$status" -ne 0 ]; then
+    safe=1
     if [ "$made_roster" = 1 ]; then
-      if [ ! -L "$roster" ] && [ -f "$roster" ] &&
-        [ "$(stat -c '%d %i %h' -- "$roster" 2>/dev/null)" = "$roster_identity 1" ] &&
-        [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]; then
-        rm -f -- "$roster"
-      else
-        echo "warning: left roster at $roster" >&2
-      fi
+      [ ! -L "$roster" ] && [ -f "$roster" ] &&
+        [ "$(stat -c '%d %i %h' -- "$roster" 2>/dev/null)" = "$roster_identity" ] &&
+        [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ] || safe=0
     fi
-    if [ "$made_rev" = 1 ] &&
-      [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]
-    then
-      rm -f -- "$revoked"
+    if [ "$made_rev" = 1 ]; then
+      empty_digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+      [ ! -L "$revoked" ] && [ -f "$revoked" ] &&
+        [ "$(stat -c '%d %i %h' -- "$revoked" 2>/dev/null)" = "$revoked_identity" ] &&
+        [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "$empty_digest" ] || safe=0
+    fi
+    # The directory lock excludes cooperating writers; root can still race check and unlink.
+    if [ "$safe" = 1 ]; then
+      if [ "$made_roster" = 1 ]; then rm -f -- "$roster"; fi
+      if [ "$made_rev" = 1 ]; then rm -f -- "$revoked"; fi
+    else
+      echo "warning: left $roster and $revoked; inspect both and remove by hand if appropriate" >&2
+      echo "see key approval recovery" >&2
     fi
     if [ "$created_dir" = 1 ]; then rmdir -- "$dir" 2>/dev/null || :
     elif [ -n "$orig_mode" ]; then chmod "$orig_mode" "$dir" || :; fi
@@ -461,15 +471,16 @@ else
   if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$dir"; fi
 fi
 command -v flock >/dev/null 2>&1
-exec 9<"$dir"
-flock -x -w 10 9
+exec 8<"$dir"
+flock -x -w 10 8
 [ -z "$(ls -A -- "$dir")" ]
 tmp_r=$(mktemp "$dir/.roster.new.XXXXXX"); printf %s {shlex.quote(roster_b64)} | base64 -d > "$tmp_r"
 chmod 0644 "$tmp_r"; if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_r"; fi
 [ "$(sha256sum "$tmp_r" | cut -d' ' -f1)" = "{roster_digest}" ]
 tmp_v=$(mktemp "$dir/.revoked.new.XXXXXX"); : > "$tmp_v"; chmod 0644 "$tmp_v"
 if [ "$(id -u)" = 0 ]; then chown "$owner:0" "$tmp_v"; fi
-roster_identity=$(stat -c '%d %i' -- "$tmp_r")
+roster_identity=$(stat -c '%d %i %h' -- "$tmp_r")
+revoked_identity=$(stat -c '%d %i %h' -- "$tmp_v")
 mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
 mv -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
