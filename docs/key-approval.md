@@ -21,7 +21,7 @@ Check readiness.
 
 Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
 
-The configuration directory belongs to the owner's account. A process able to rename files there can already delete or overwrite the configuration. After a successful edit, cleanup checks the displaced copy's digest before removing it; this is a best-effort safeguard for unrelated files, not a security boundary, because a rename can occur between the check and removal. The typed phrase helps prevent accidents. To protect against weakening the approval method, use the root-owned policy floor, added by a later change.
+The configuration directory belongs to the owner's account. A process able to rename files there can already delete or overwrite the configuration. After a successful edit, cleanup checks the displaced copy's digest before removing it; this is a best-effort safeguard for unrelated files, not a security boundary, because a rename can occur between the check and removal. The typed phrase helps prevent accidents. To protect against weakening the approval method, use the root-owned policy floor set by `safo approve policy --floor key`.
 
 Rehearsal checklist:
 

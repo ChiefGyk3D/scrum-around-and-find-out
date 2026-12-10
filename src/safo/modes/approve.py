@@ -1238,8 +1238,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         # the temporary name holds the displaced original; an identity check
         # would both reject normal edits and leave a rename race before unlink.
         # This digest check is a best-effort guard against clobbering an unrelated
-        # file, not a security boundary. The root-owned policy floor, added by a later change,
-        # protects the approval method; the typed phrase is an accident rail.
+        # file, not a security boundary. The root-owned policy floor set by
+        # safo approve policy --floor key protects the approval method; the typed
+        # phrase is an accident rail.
         try:
             if not preserve_temp:
                 try:
