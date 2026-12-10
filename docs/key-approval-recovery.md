@@ -160,3 +160,5 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
 ### Bootstrap partial states
 
 Bootstrap publishes the revocation list first and the roster last. If interrupted between these steps, retry accepts only a safe, empty or comments-only revocation list with no roster. A non-empty or unsafe list requires inspection. After publication begins, a failed bootstrap leaves published paths in place and warns with their names; inspect both before any manual recovery. Before publication, temporary files are removed on failure.
+
+A retry requires basic ACLs on the trust directory and partial revocation list; if ACL inspection fails or an extended ACL exists, inspect and remove the partial revocation list by hand before retrying. All trust writers must take the directory lock. Shell checks cannot fully exclude a root writer that ignores that lock.

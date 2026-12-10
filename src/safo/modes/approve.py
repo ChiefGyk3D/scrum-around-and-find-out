@@ -68,6 +68,23 @@ def trust_path_problem(path: Path, owner_uid: int = TRUST_OWNER_UID, walk_root: 
     return _path_problem(path, owner_uid, walk_root, directory=False)
 
 
+_ACL_CHECK = r"""
+check_acl() {
+  acl=$(getfacl -p -c -- "$1") || return 1
+  printf "%s\n" "$acl" | LC_ALL=C awk '
+    /^user::[rwx-][rwx-][rwx-]$/ { u++; next }
+    /^group::[rwx-][rwx-][rwx-]$/ { g++; next }
+    /^other::[rwx-][rwx-][rwx-]$/ { o++; next }
+    { exit 1 }
+    END { if (u != 1 || g != 1 || o != 1) exit 1 }'
+}
+"""
+_ACL_ERROR = (
+    "cannot verify basic ACLs; inspect and remove the partial revocation list by hand following "
+    "docs/key-approval-recovery.md"
+)
+
+
 def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: int, walk_root: Path) -> str | None:
     """Require an absent or empty safe trust directory and absent trust files."""
     if roster.parent != trust_dir or revoked.parent != trust_dir:
@@ -79,6 +96,20 @@ def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: i
         return "trust files already exist"
     if os.path.lexists(revoked):
         try:
+            check = subprocess.Popen(  # noqa: S603 -- fixed shell and positional path arguments
+                [
+                    "/bin/sh",
+                    "-c",
+                    _ACL_CHECK + '\ncheck_acl "$1" && check_acl "$2"',
+                    "sh",
+                    str(trust_dir),
+                    str(revoked),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if check.wait() != 0:
+                return _ACL_ERROR
             info = revoked.lstat()
             if (
                 not stat.S_ISREG(info.st_mode)
@@ -424,6 +455,7 @@ roster="$dir/model-allowed-signers"
 revoked="$dir/model-revoked-signers"
 owner={owner_uid}
 walk={shlex.quote(str(walk_root))}
+{_ACL_CHECK}
 check_dir() {{
   [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %u "$1")" = "$owner" ] &&
     [ $(( 0$(stat -c %a "$1") & 022 )) -eq 0 ]
@@ -477,6 +509,9 @@ if [ -e "$revoked" ] || [ -L "$revoked" ]; then
     [ $(( 0$(stat -c %a "$revoked") & 022 )) -eq 0 ] &&
     ! LC_ALL=C grep -q -v '^[[:space:]]*\\(#.*\\)\\?$' "$revoked" ||
     {{ echo 'unsafe or non-empty partial revocation list' >&2; exit 1; }}
+  check_acl "$dir" && check_acl "$revoked" ||
+    {{ echo {shlex.quote(_ACL_ERROR)} >&2; exit 1; }}
+  rev_identity=$(stat -c '%d %i %h' "$revoked")
   rev_digest=$(sha256sum "$revoked" | cut -d' ' -f1)
 fi
 [ "$(ls -A -- "$dir")" = "${{rev_digest:+model-revoked-signers}}" ] ||
@@ -492,7 +527,12 @@ if [ -n "$rev_digest" ]; then
 else
   [ ! -e "$revoked" ] && [ ! -L "$revoked" ]
 fi
-mv -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
+# All trust writers must take the lock; shell cannot exclude a root writer that ignores it.
+if [ -n "$rev_digest" ]; then
+  [ "$(stat -c '%d %i %h' "$revoked")" = "$rev_identity" ] ||
+    {{ echo 'warning: partial revocation list changed; leaving trust files' >&2; exit 1; }}
+fi
+mv -T -f -- "$tmp_v" "$revoked"; tmp_v=''; made_rev=1
 mv -f -- "$tmp_r" "$roster"; tmp_r=''; made_roster=1
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = "{roster_digest}" ]
 [ "$(sha256sum "$revoked" | cut -d' ' -f1)" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ]

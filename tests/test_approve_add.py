@@ -424,6 +424,7 @@ def test_bootstrap_script_success_and_refusal(tmp_path: Path) -> None:
     data = b"sample roster\n"
     digest = hashlib.sha256(data).hexdigest()
     script = approve._bootstrap_script(directory, base64.b64encode(data).decode(), digest, os.getuid(), tmp_path)
+    script = script.replace("getfacl -p -c", "missing_getfacl -p -c")
     process = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     process.communicate(script.encode(), timeout=20)
     assert process.returncode == 0
@@ -529,7 +530,7 @@ def test_bootstrap_existing_directory_survives_failure(tmp_path: Path) -> None:
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
-def test_bootstrap_partial_publication_retry(tmp_path: Path) -> None:
+def test_bootstrap_partial_publication_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import base64
     import hashlib
     import os
@@ -539,6 +540,11 @@ def test_bootstrap_partial_publication_retry(tmp_path: Path) -> None:
     script = approve._bootstrap_script(
         directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
     )
+    helper = tmp_path / "getfacl"
+    helper.write_text('#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n')
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/sbin:/usr/bin:/sbin:/bin")
+    script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={tmp_path}:/usr/sbin:/usr/bin:/sbin:/bin")
     marker = 'mv -f -- "$tmp_r" "$roster"'
     failed = script.replace(marker, "false # simulated second rename\n" + marker, 1)
     result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -653,3 +659,71 @@ def test_bootstrap_and_updates_lock_same_directory(tmp_path: Path, monkeypatch: 
     assert 'exec 8<"$dir"\nflock -x -w 10 8' in bootstrap
     assert 'exec 8<"$trust_dir"\nflock -x -w 10 8' in update
     assert f"trust_dir={directory}" in update
+
+
+@pytest.mark.parametrize("acl", ["file", "directory", "missing", "error", "clean"])
+def test_bootstrap_retry_acl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acl: str) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir()
+    revoked = directory / "model-revoked-signers"
+    revoked.write_text("")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    if acl != "missing":
+        getfacl = bindir / "getfacl"
+        extra = (
+            'case "$4" in *model-revoked-signers) echo user:123:rwx;; esac'
+            if acl == "file"
+            else ('case "$4" in *trust) echo user:123:rwx;; esac' if acl == "directory" else "")
+        )
+        getfacl.write_text(
+            "#!/bin/sh\n"
+            + ("exit 1\n" if acl == "error" else 'printf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n' + extra + "\n")
+        )
+        getfacl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/sbin:/usr/bin:/sbin:/bin")
+    if acl == "missing":
+        monkeypatch.setattr(approve, "_ACL_CHECK", approve._ACL_CHECK.replace("getfacl -p -c", "missing_getfacl -p -c"))
+    problem = approve.bootstrap_problem(directory, directory / "model-allowed-signers", revoked, os.getuid(), tmp_path)
+    assert (problem is None) == (acl == "clean")
+    data = b"roster"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={bindir}:/usr/sbin:/usr/bin:/sbin:/bin")
+    if acl == "missing":
+        script = script.replace("getfacl -p -c", "missing_getfacl -p -c")
+    result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = result.communicate(script.encode(), timeout=20)
+    assert (result.returncode == 0) == (acl == "clean"), stderr
+
+
+def test_bootstrap_retry_inode_change(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    import os
+
+    directory = tmp_path / "trust"
+    directory.mkdir()
+    revoked = directory / "model-revoked-signers"
+    revoked.write_text("")
+    data = b"roster"
+    script = approve._bootstrap_script(
+        directory, base64.b64encode(data).decode(), hashlib.sha256(data).hexdigest(), os.getuid(), tmp_path
+    )
+    script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={tmp_path}:/usr/sbin:/usr/bin:/sbin:/bin")
+    helper = tmp_path / "getfacl"
+    helper.write_text('#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n')
+    helper.chmod(0o755)
+    marker = "# All trust writers must take the lock; shell cannot exclude a root writer that ignores it."
+    assert marker in script
+    script = script.replace(marker, 'mv "$revoked" "$dir/saved"; : > "$revoked"\n' + marker)
+    result = subprocess.Popen(["/bin/sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _, stderr = result.communicate(script.encode(), timeout=20)
+    assert result.returncode != 0 and b"changed" in stderr
+    assert (directory / "saved").exists() and revoked.exists()
+    assert not (directory / "model-allowed-signers").exists()
