@@ -950,7 +950,9 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
     )
     if floor == "none" and count and count > 0:
-        report("WARN", NO_FLOOR_NOTE)
+        report("WARN", NO_FLOOR_NOTE + "; run safo approve policy --floor key")
+    elif floor == "key":
+        report("OK", "key policy floor is set and honored")
     guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
@@ -1485,6 +1487,12 @@ def _setup_state(ctx: LocalContext, args: argparse.Namespace) -> tuple[str | Non
         return method, None
 
 
+FLOOR_GUIDANCE = (
+    "Without a policy floor, a program running as you can still weaken the method by editing the configuration; "
+    "run safo approve policy --floor key"
+)
+
+
 def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
@@ -1495,6 +1503,7 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         for command, explanation in SETUP_TERMINAL_GUIDE:
             ctx.say(command)
             ctx.say(explanation)
+        ctx.say(FLOOR_GUIDANCE)
         return 0
     if ctx.dry_run:
         raise ConfigError("setup cannot run in dry-run mode")
@@ -1550,6 +1559,21 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
             result = _method(ctx, options)
             if result:
                 return result
+        if hooks.approval_policy()[0] == "none":
+            ctx.say("Apply the key policy floor now? [yes/no] (enter for no):")
+            answer = stream.readline().strip().lower()
+            if answer in ("yes", "y"):
+                policy_options = argparse.Namespace(**vars(options))
+                policy_options.challenge = "policy"
+                policy_options.key_command = None
+                policy_options.floor = "key"
+                result = run(ctx, policy_options)
+                if result:
+                    return result
+            elif answer in ("", "no", "n"):
+                ctx.say(FLOOR_GUIDANCE)
+            else:
+                raise ConfigError("choose yes or no")
         if count < 2:
             ctx.say(
                 "With ONE key a lost, reset or blocked key locks approvals. "
@@ -1569,10 +1593,6 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     result = _doctor(ctx, options)
     if result:
         ctx.say("Readiness checks still fail; resolve the FAIL messages above.")
-    floor, _ = hooks.approval_policy()
-    if floor == "none":
-        ctx.say(NO_FLOOR_NOTE)
-        ctx.say("To apply the floor, see docs/key-approval-apply.md step 3")
     return result
 
 

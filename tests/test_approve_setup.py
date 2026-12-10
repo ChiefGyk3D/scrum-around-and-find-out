@@ -28,7 +28,7 @@ def record(calls: list[str], value: str, result: int) -> int:
 
 def test_setup_fresh_key_and_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     output = Terminal()
-    ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nyes\nno\n"))
+    ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nno\nyes\nno\n"))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     states = iter([(None, 0), (None, 1)])
@@ -65,7 +65,7 @@ def test_setup_token_and_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 def test_setup_decline_spare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     output = Terminal()
-    ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nno\n"))
+    ctx = LocalContext(output, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("\nno\nno\n"))
     calls: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     states = iter([(None, 0), (None, 1)])
@@ -98,13 +98,15 @@ def test_setup_nonterminal_is_read_only(tmp_path: Path, monkeypatch: pytest.Monk
         "safo approve doctor",
     ]
     assert [line for line in out.getvalue().splitlines() if line.startswith("safo approve ")] == commands
+    assert "a program running as you can still weaken the method by editing the configuration" in out.getvalue()
+    assert "safo approve policy --floor key" in out.getvalue()
     assert (set(tmp_path.rglob("*")), hashlib.sha256(config.read_bytes()).digest()) == before
 
 
 @pytest.mark.parametrize("count", [1, 2])
 def test_setup_rerun_only_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
     out = Terminal()
-    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("no\n"))
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal("no\nno\n"))
     roster = tmp_path / "roster"
     roster.write_text("existing")
     monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
@@ -128,9 +130,7 @@ def test_setup_reports_absent_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(approve, "_method", lambda *args: 0)
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     assert approve._setup(ctx, argparse.Namespace()) == 0
-    assert "note: no root policy floor is set;" in out.getvalue()
-    assert "a program running as you can still edit this file" in out.getvalue()
-    assert "see docs/key-approval-apply.md step 3" in out.getvalue()
+    assert "proves nothing about who typed it" in out.getvalue()
 
 
 def test_setup_refuses_unusable_enrollment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,3 +282,30 @@ def test_setup_rejects_method_options(tmp_path: Path, options: list[str]) -> Non
     out, err = io.StringIO(), io.StringIO()
     assert cli.main(["approve", "setup", *options], env={"HOME": str(tmp_path)}, out=out, err=err) == 2
     assert "without options" in err.getvalue()
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_setup_floor_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    out = Terminal()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal(answer + "\n"))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 2))
+    monkeypatch.setattr(approve, "_doctor", lambda *args: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    calls: list[str] = []
+    monkeypatch.setattr(approve, "run", lambda ctx, args: record(calls, f"{args.challenge}:{args.floor}", 0))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    assert calls == (["policy:key"] if answer == "yes" else [])
+    if answer == "no":
+        assert "a program running as you can still weaken the method by editing the configuration" in out.getvalue()
+        assert "safo approve policy --floor key" in out.getvalue()
+
+
+def test_setup_floor_already_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = Terminal()
+    ctx = LocalContext(out, {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC), stdin=Terminal())
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(approve, "_setup_state", lambda *args: ("key", 2))
+    monkeypatch.setattr(approve, "_doctor", lambda *args: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
+    monkeypatch.setattr(approve, "run", lambda *args: pytest.fail("policy called"))
+    assert approve._setup(ctx, argparse.Namespace()) == 0
+    assert "Apply the key policy floor" not in out.getvalue()

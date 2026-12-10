@@ -1,7 +1,7 @@
 # Hardware-key model approval design
 
 
-The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. Set it with `safo approve policy --floor key`.
 
 ## Guided setup
 
@@ -271,4 +271,4 @@ An internal method write without the identity and digest needed to guard an exis
 
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
 
-The `safo approve policy --floor key --print-script` command prints a review-only policy transaction. Applying it through the command is not implemented yet (#973).
+The `safo approve policy --floor key --print-script` command prints a review-only policy transaction. Run `safo approve policy --floor key` to review and apply it.

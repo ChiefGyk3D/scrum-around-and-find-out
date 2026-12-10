@@ -280,3 +280,9 @@ def test_doctor_warns_enrolled_without_floor(layout: dict[str, object]) -> None:
     assert code == 0
     assert "WARN note: no root policy floor is set;" in output
     assert "a program running as you can still edit this file" in output
+
+
+def test_doctor_floor_guidance_and_honored(layout: dict[str, object], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "safo approve policy --floor key" in _doctor_run(layout)[1]
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
+    assert "OK key policy floor is set and honored" in _doctor_run(layout)[1]
