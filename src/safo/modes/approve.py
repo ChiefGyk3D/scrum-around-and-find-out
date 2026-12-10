@@ -36,6 +36,7 @@ from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, 
 from safo.modes import LocalMode, register_local
 
 TRUST_OWNER_UID = 0
+TRUST_OWNER_GID = 0
 TRUST_WALK_ROOT = Path("/")
 
 
@@ -84,6 +85,46 @@ _ACL_ERROR = (
     "cannot verify basic ACLs; inspect and remove the partial revocation list by hand following "
     "docs/key-approval-recovery.md"
 )
+
+
+def _floor_problem(target: Path) -> str | None:
+    """Check policy components before preparing a floor transaction."""
+    problem = _path_problem(target.parent, TRUST_OWNER_UID, TRUST_WALK_ROOT, directory=True)
+    if problem:
+        return problem
+    try:
+        directory_info = target.parent.lstat()
+        if stat.S_IMODE(directory_info.st_mode) != 0o755:
+            return "unsafe policy directory metadata"
+    except OSError:
+        return "cannot inspect policy directory metadata"
+    paths = [TRUST_WALK_ROOT]
+    for part in target.parent.relative_to(TRUST_WALK_ROOT).parts:
+        paths.append(paths[-1] / part)
+    if os.path.lexists(target):
+        problem = trust_path_problem(target, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+        if problem:
+            return problem
+        try:
+            info = target.lstat()
+            if info.st_nlink != 1:
+                return "unsafe policy link count"
+            if stat.S_IMODE(info.st_mode) != 0o644 or info.st_gid != TRUST_OWNER_GID:
+                return "unsafe policy metadata"
+        except OSError:
+            return "cannot inspect policy link count"
+        paths.append(target)
+    try:
+        check = subprocess.Popen(  # noqa: S603 -- fixed shell and positional paths
+            ["/bin/sh", "-c", _ACL_CHECK + '\nfor path do check_acl "$path" || exit 1; done', "sh", *map(str, paths)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if check.wait() != 0:
+            return _ACL_ERROR
+    except OSError:
+        return _ACL_ERROR
+    return None
 
 
 def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: int, walk_root: Path) -> str | None:
@@ -457,6 +498,24 @@ umask 077
 set -eu
 target={shlex.quote(str(target))}
 directory={shlex.quote(str(target.parent))}
+walk={shlex.quote(str(TRUST_WALK_ROOT))}
+{_ACL_CHECK}
+acl_failure() {{ echo {shlex.quote(_ACL_ERROR)} >&2; exit 1; }}
+current=$walk
+relative=${{directory#"$walk"}}
+if [ "$walk" = / ]; then relative=${{directory#/}}; else
+    [ "$directory" = "$walk" ] || [ "$relative" != "$directory" ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+    relative=${{relative#/}}
+fi
+while :; do
+    [ ! -L "$current" ] && [ -d "$current" ] && [ "$(stat -c %u "$current")" = 0 ] &&
+        [ $(( 0$(stat -c %a "$current") & 022 )) -eq 0 ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+    check_acl "$current" || acl_failure
+    [ -n "$relative" ] || break
+    part=${{relative%%/*}}
+    if [ "$relative" = "$part" ]; then relative=''; else relative=${{relative#*/}}; fi
+    current=${{current%/}}/$part
+done
 [ ! -L "$directory" ] && [ -d "$directory" ] &&
     [ "$(stat -c '%u %a' "$directory")" = '0 755' ] || {{ echo 'unsafe directory' >&2; exit 1; }}
 exec 9<"$directory"
@@ -467,6 +526,8 @@ if [ "$expected" = absent ]; then
     [ ! -e "$target" ] && [ ! -L "$target" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
 else
     [ ! -L "$target" ] && [ -f "$target" ] || {{ echo 'unsafe policy' >&2; exit 1; }}
+    check_acl "$target" || acl_failure
+    [ "$(stat -c %h "$target")" = 1 ] || {{ echo 'unsafe policy link count' >&2; exit 1; }}
     orig_mode=$(stat -c %a "$target")
     orig_owner=$(stat -c %u:%g "$target")
     [ "$orig_mode" = 644 ] && [ "$orig_owner" = 0:0 ] || {{ echo 'unsafe policy metadata' >&2; exit 1; }}
@@ -502,10 +563,13 @@ temp=$(mktemp "$directory/policy-new.XXXXXX")
 printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
 chmod 644 "$temp"
 chown 0:0 "$temp"
+[ "$(stat -c %h "$temp")" = 1 ] || {{ echo 'unsafe temporary link count' >&2; exit 1; }}
+check_acl "$temp" || acl_failure
 [ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
 mv -f -- "$temp" "$target"
 replaced=1
-[ "$(stat -c '%u:%g %a' "$target")" = '0:0 644' ] &&
+[ ! -L "$target" ] && [ -f "$target" ] && check_acl "$target" &&
+    [ "$(stat -c %h "$target")" = 1 ] && [ "$(stat -c '%u:%g %a' "$target")" = '0:0 644' ] &&
     [ "$(sha256sum "$target" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 echo 'read-back verified'
 """
@@ -1613,6 +1677,9 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         if not args.print_script and (ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL")):
             raise ConfigError("agents cannot apply approval policy")
         target = Path(hooks.APPROVAL_POLICY_PATH)
+        problem = _floor_problem(target)
+        if problem:
+            raise ConfigError(problem)
         floor, models = hooks.approval_policy()
         if floor == "invalid":
             raise ConfigError("invalid approval policy")

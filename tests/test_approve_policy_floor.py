@@ -10,8 +10,19 @@ from safo import cli, hooks
 from safo.modes import approve
 
 
+@pytest.fixture(autouse=True)
+def fake_policy_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    tmp_path.chmod(0o755)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_OWNER_GID", os.getgid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+    monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
+
+
 def test_policy_print_script_for_new_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    tmp_path.chmod(0o700)
+    tmp_path.chmod(0o755)
     monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
     monkeypatch.setattr(hooks, "APPROVAL_POLICY_PATH", str(tmp_path / "policy"))
     out, err = io.StringIO(), io.StringIO()
@@ -22,7 +33,8 @@ def test_policy_print_script_for_new_floor(tmp_path: Path, monkeypatch: pytest.M
     assert "flock" in out.getvalue()
 
 
-def test_policy_script_transaction() -> None:
+def test_policy_script_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", Path("/"))
     script = approve._floor_script(Path("/etc/safo/approval-policy.json"), "a" * 64, frozenset({"model"}))
     for part in ("flock -x", "sha256sum", "policy-backup.XXXXXX", "mv -f --", "read-back failed", "rollback failed"):
         assert part in script
@@ -79,7 +91,9 @@ def test_policy_apply_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     def sudo(argv: list[str], *, input: str, text: bool, check: bool) -> subprocess.CompletedProcess[str]:
         assert argv == ["sudo", "--", "/bin/sh", "-s", "--"] and text and not check
         calls.append("apply")
-        script = input.replace("'0 755'", f"'{tmp_path.stat().st_uid} {tmp_path.stat().st_mode & 0o777:o}'")
+        script = input.replace(
+            '[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {tmp_path.stat().st_uid} ]'
+        ).replace("'0 755'", f"'{tmp_path.stat().st_uid} {tmp_path.stat().st_mode & 0o777:o}'")
         script = script.replace('chown 0:0 "$temp"', ":").replace(
             "'0:0 644'", f"'{tmp_path.stat().st_uid}:{tmp_path.stat().st_gid} 644'"
         )
@@ -144,6 +158,9 @@ def test_policy_script_rollback_and_precondition(tmp_path: Path) -> None:
     target.chmod(0o644)
     script = approve._floor_script(target, hashlib.sha256(original).hexdigest(), frozenset())
     owner = f"{tmp_path.stat().st_uid}:{tmp_path.stat().st_gid}"
+    script = script.replace(
+        '[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {tmp_path.stat().st_uid} ]'
+    )
     script = script.replace("'0 755'", f"'{tmp_path.stat().st_uid} {tmp_path.stat().st_mode & 0o777:o}'")
     script = (
         script.replace('"$orig_owner" = 0:0', f'"$orig_owner" = {owner}')
@@ -286,3 +303,95 @@ def test_policy_roster_readiness_cases(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert code == 2
     assert ("reached preflight" in err.getvalue()) == (case == "usable")
+
+
+def test_floor_preparation_rejects_extended_acl_and_hardlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    target = tmp_path / "policy"
+    target.write_text("{}")
+    target.chmod(0o644)
+    monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+    monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+    helper = tmp_path / "getfacl"
+    helper.write_text('#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\nuser:123:rwx\\n"\n')
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    assert "ACL" in (approve._floor_problem(target) or "")
+    helper.write_text('#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n')
+    os.link(target, tmp_path / "alias")
+    assert "link" in (approve._floor_problem(target) or "")
+
+
+@pytest.mark.parametrize("case", ["directory", "file", "hardlink", "missing"])
+def test_policy_noop_refuses_unsafe_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    import os
+
+    target = tmp_path / "policy"
+    target.write_text("{}")
+    target.chmod(0o644)
+    helper = tmp_path / "getfacl"
+    extra = f'[ "$4" = "{tmp_path if case == "directory" else target}" ] && echo user:123:rwx\n'
+    helper.write_text('#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n' + extra + "exit 0\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    if case == "hardlink":
+        os.link(target, tmp_path / "alias")
+    if case == "missing":
+        helper.rename(tmp_path / "unavailable")
+        monkeypatch.setattr(approve, "_ACL_CHECK", approve._ACL_CHECK.replace("getfacl -p -c", "missing_getfacl -p -c"))
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
+    out, err = io.StringIO(), io.StringIO()
+    assert cli.main(["approve", "policy", "--floor", "key"], out=out, err=err) != 0
+    assert "already" not in out.getvalue()
+    assert ("link" if case == "hardlink" else "ACL") in err.getvalue()
+
+
+@pytest.mark.parametrize("case", ["clean", "directory", "file", "temporary_link", "readback_acl", "missing"])
+def test_floor_script_acl_and_links(tmp_path: Path, case: str) -> None:
+    import hashlib
+    import os
+    import subprocess
+
+    target = tmp_path / "policy"
+    original = b"old policy\n"
+    target.write_bytes(original)
+    target.chmod(0o644)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    helper = bindir / "getfacl"
+    helper.write_text(
+        '#!/bin/sh\nprintf "user::rwx\\ngroup::r-x\\nother::r-x\\n"\n'
+        + (f'[ "$4" = "{tmp_path}" ] && echo user:123:rwx\n' if case == "directory" else "")
+        + (f'[ "$4" = "{target}" ] && echo user:123:rwx\n' if case == "file" else "")
+        + (
+            f'[ "$4" = "{target}" ] && [ -e "{tmp_path}/changed" ] && echo user:123:rwx\n'
+            if case == "readback_acl"
+            else ""
+        )
+        + "exit 0\n"
+    )
+    helper.chmod(0o755)
+    script = approve._floor_script(target, hashlib.sha256(original).hexdigest(), frozenset())
+    owner = f"{os.getuid()}:{os.getgid()}"
+    script = script.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={bindir}:/usr/sbin:/usr/bin:/sbin:/bin")
+    script = script.replace('[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {os.getuid()} ]')
+    script = script.replace("'0 755'", f"'{os.getuid()} {tmp_path.stat().st_mode & 0o777:o}'")
+    script = script.replace('"$orig_owner" = 0:0', f'"$orig_owner" = {owner}')
+    script = script.replace('chown 0:0 "$temp"', ":").replace('chown "$orig_owner" "$restore"', ":")
+    script = script.replace("'0:0 644'", f"'{owner} 644'")
+    if case == "temporary_link":
+        script = script.replace("printf %s ", 'ln "$temp" "$directory/alias"\nprintf %s ', 1)
+    if case == "readback_acl":
+        script = script.replace("replaced=1\n[", 'replaced=1\ntouch "$directory/changed"\n[', 1)
+    if case == "missing":
+        script = script.replace("getfacl -p -c", "missing_getfacl -p -c")
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    if case == "clean":
+        assert result.returncode == 0, result.stderr
+        assert b'"method_floor": "key"' in target.read_bytes()
+    else:
+        assert result.returncode != 0
+        if case == "temporary_link":
+            assert "unsafe temporary link count" in result.stderr
+        assert target.read_bytes() == original
