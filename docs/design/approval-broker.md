@@ -27,7 +27,7 @@ The request is one object with exactly the required keys below; unknown keys are
 | `route` | 1–64 characters, matching `[a-z0-9][a-z0-9._-]*` |
 | `system` | String, at most 65536 UTF-8 bytes |
 | `messages` | 1–64 objects with exactly `content` (string, at most 65536 UTF-8 bytes) and `role` (`user` or `assistant`) |
-| `tools` | 0–16 objects with exactly `description` (string, at most 4096 UTF-8 bytes), `name` (unique, matching `[A-Za-z0-9_-]{1,64}`), and `schema` (object); schema values are strings, integers, booleans, null, arrays or objects, with at most 8 container levels below the tool and 256 keys total per schema |
+| `tools` | 0–16 objects with exactly `description` (string, at most 4096 UTF-8 bytes), `name` (unique after ASCII case folding, matching `[A-Za-z0-9_-]{1,64}`), and `schema` (object); schema values are strings, integers, booleans, null, arrays or objects, with at most 8 container levels below the tool and 256 keys total per schema |
 | `attachments` | Empty array |
 | `sampling` | Object with exactly `temperature_milli` (integer 0–2000) and `top_p_milli` (integer 0–1000), in thousandths |
 | `output_max_tokens` | Integer 1–200000 |
@@ -44,11 +44,12 @@ The service performs these steps on every submission, in order:
 3. Re-serialize with the JCS encoder under the integer rule.
 4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored and displayed; the signed approval record contains the SHA-256 digest of those stored bytes. The display renders each top-level field in canonical key order and escapes every character outside printable ASCII as `\u{XXXX}` with uppercase hex and at least four digits. It escapes backslashes and quotes, renders newline as `\n`, and preserves a lossless representation.
 
-Encoding test vectors below illustrate individual JSON values, not complete requests. Timestamp rows apply the timestamp field grammar after JSON validation.
+Encoding test vectors below illustrate individual JSON values except the complete request row. Timestamp rows apply the timestamp field grammar after JSON validation.
 
 | Input bytes | Result | Reason |
 | --- | --- | --- |
 | `{"a":1,"b":2}` | Accepted | Canonical key order |
+| `{"attachments":[],"caller":{"client":"c","issue":"","task":""},"created":"2026-12-10T00:00:00Z","expires":"2026-12-10T00:00:01Z","messages":[{"content":"","role":"user"}],"model":"m","output_max_tokens":1,"route":"r","sampling":{"temperature_milli":0,"top_p_milli":0},"system":"","tools":[{"description":"","name":"Foo","schema":{}},{"description":"","name":"foo","schema":{}}],"version":1}` | Refused | Tool names collide after ASCII case folding |
 | `{"a":"\/"}` | Refused | JCS emits the slash without an escape |
 | `{"a":"\u000A"}` | Refused | JCS uses the short newline escape |
 | `{"a":"\u000a"}` | Refused | JCS uses the short newline escape |

@@ -29,6 +29,10 @@ def valid_request() -> dict[str, Any]:
     ("body", "code"),
     [
         (b'{"a":1,"b":2}', "ok"),
+        (
+            b'{"attachments":[],"caller":{"client":"c","issue":"","task":""},"created":"2026-12-10T00:00:00Z","expires":"2026-12-10T00:00:01Z","messages":[{"content":"","role":"user"}],"model":"m","output_max_tokens":1,"route":"r","sampling":{"temperature_milli":0,"top_p_milli":0},"system":"","tools":[{"description":"","name":"Foo","schema":{}},{"description":"","name":"foo","schema":{}}],"version":1}',
+            "request_schema",
+        ),
         (rb'{"a":"\/"}', "noncanonical"),
         (rb'{"a":"\u000A"}', "noncanonical"),
         (rb'{"a":"\u000a"}', "noncanonical"),
@@ -53,7 +57,12 @@ def valid_request() -> dict[str, Any]:
 def test_vectors(body: bytes, code: str) -> None:
     from safo.approvalbroker.canonical import validate_schema
 
-    if code.startswith("timestamp_"):
+    if code == "request_schema":
+        from safo.approvalbroker.canonical import parse_request
+
+        with pytest.raises(Refusal, match=r"^schema$"):
+            parse_request(body)
+    elif code.startswith("timestamp_"):
         value = _parse_value(body)
         request = valid_request()
         request["created"] = value["time"]
@@ -268,6 +277,10 @@ def test_total_size_boundary(size: int) -> None:
     [
         *[([{"name": str(i), "description": "", "schema": {}} for i in range(n)], n == 16) for n in (16, 17)],
         ([{"name": "x", "description": "", "schema": {}}] * 2, False),
+        *[
+            ([{"name": name, "description": "", "schema": {}} for name in pair], accepted)
+            for pair, accepted in [(("Foo", "foo"), False), (("Foo", "Bar"), True), (("FOO", "foo"), False)]
+        ],
         ([{"name": "bad name", "description": "", "schema": {}}], False),
         *[([{"name": "x", "description": "a" * n, "schema": {}}], n == 4096) for n in (4096, 4097)],
         ([{"name": "x", "description": "", "schema": {"x": [[[[[[[]]]]]]]}}], True),

@@ -233,9 +233,9 @@ def validate_schema(value: Any) -> None:
         tool = _object(item, {"description", "name", "schema"})
         _string(tool["description"], MAX_DESCRIPTION_BYTES, byte_limit=True)
         _string(tool["name"], MAX_TOOL_NAME_CHARS, r"[A-Za-z0-9_-]+")
-        if tool["name"] in names or not isinstance(tool["schema"], dict):
+        if tool["name"].casefold() in names or not isinstance(tool["schema"], dict):
             raise Refusal("schema")
-        names.add(tool["name"])
+        names.add(tool["name"].casefold())
         _tool_schema(tool["schema"])
     if not isinstance(request["attachments"], list) or request["attachments"]:
         raise Refusal("schema")
