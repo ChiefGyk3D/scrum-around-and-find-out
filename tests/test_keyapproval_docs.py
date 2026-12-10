@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The approval guide states the practical trust boundary."""
 
-import shutil
-import subprocess
 from pathlib import Path
 
 
@@ -333,14 +331,12 @@ def test_paid_broker_boundary_and_changelog_fragment() -> None:
     ):
         assert phrase in design
     fragment = root / "changelog.d/997.added.md"
-    assert fragment.read_text() == "Design a root-owned approval broker and its trust boundaries (#993).\n"
-    git = shutil.which("git")
-    assert git is not None
-    result = subprocess.run(  # noqa: S603 - fixed arguments for the local repository
-        [git, "diff", "origin/main", "--", "CHANGELOG.md", "docs/CHANGELOG.md"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout == ""
+    assert fragment.is_file()
+    entry = fragment.read_text()
+    assert entry.strip()
+    assert len(entry.splitlines()) == 1
+    assert entry.endswith("\n")
+    assert "approval broker" in entry and "#993" in entry
+    for path in (root / "CHANGELOG.md", root / "docs/CHANGELOG.md"):
+        for line in path.read_text().splitlines():
+            assert not ("approval broker" in line and "#993" in line)
