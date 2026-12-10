@@ -248,3 +248,19 @@ def test_broker_round_two_boundaries() -> None:
         "32 connections",
     ):
         assert phrase in text
+
+
+def test_broker_round_three_boundaries() -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/design/approval-broker.md").read_text()
+    for phrase in (
+        "client submits only a route identifier",
+        "Redirects are not followed",
+        "exactly one concurrent approver session",
+        "UNCLOSED: responses are confidential only to the owner user id, not to a process or an initiating application",
+        "route policy digest",
+        "key identity is not inside the message",
+    ):
+        assert phrase in text
+    for section in ("## 9. Scope and residual risks", "## 12. Claims that need a prototype or live test"):
+        body = text.split(section, 1)[1].split("\n## ", 1)[0]
+        assert "UNCLOSED: responses are confidential only to the owner user id" in body
