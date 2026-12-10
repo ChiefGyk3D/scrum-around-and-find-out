@@ -6,7 +6,7 @@ Each connection carries one frame: a four-byte unsigned big-endian length follow
 
 Frames are limited to 256 KiB and five seconds for reading; writes have a five-second deadline. There are at most 32 client connections, eight per user, ten client admissions per user per minute, and four approver connections. Shutdown waits up to six seconds for workers. Canonical text is limited to 64 KiB and nesting to 16 containers. These budgets bound work; they do not approve anything.
 
-If a worker cannot start, the broker releases its connection slot, attempts a bounded `busy` reply, and continues serving. A client admission still counts toward its rate window.
+If a worker has launched, it retains ownership of its connection and reservation even if starting it reports an error. If a worker cannot start, the broker releases its connection slot, attempts a bounded `busy` reply, and continues serving. A client admission still counts toward its rate window.
 
 There is no storage, provider call, credential, signing, or execution of scanned content. The intended scan contract accepts only a complete `pass`: upstream also defines `warn`, `fail`, `incomplete`, and `error`, with exit codes 0, 3, 1, 2, and 2 respectively. Incomplete and error are distinct outcomes despite sharing an exit code. Reason codes describe coverage gaps or errors; none turns an incomplete result into a pass. The skeleton does not yet perform that scan or bind an approval envelope.
 

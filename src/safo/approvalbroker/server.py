@@ -195,8 +195,12 @@ class Server:
                         worker.start()
                     except Exception as exc:
                         with self.lock:
-                            if worker is not None:
+                            launched = worker is not None and (worker.ident is not None or worker.is_alive())
+                            if not launched and worker is not None:
                                 self.workers.discard(worker)
+                        if launched:
+                            print(f"worker-start-error-after-launch {type(exc).__name__}", file=self.log, flush=True)
+                            continue
                         self._release(reservation)
                         print(f"worker-start {type(exc).__name__}", file=self.log, flush=True)
                         try:

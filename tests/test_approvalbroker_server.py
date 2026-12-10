@@ -477,16 +477,22 @@ def test_start_raises_after_launch(monkeypatch: pytest.MonkeyPatch, lane: str, f
     import safo.approvalbroker.server as server
 
     class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+            self.output = b""
+
         def settimeout(self, value: float) -> None:
             pass
 
         def send(self, data: memoryview) -> int:
+            self.output += bytes(data)
             return len(data)
 
         def close(self) -> None:
-            pass
+            self.closed = True
 
     connections = [Connection(), Connection()]
+    first_conn = connections[0]
     entered = threading.Event()
     unblock = threading.Event()
     first_done = threading.Event()
@@ -515,6 +521,41 @@ def test_start_raises_after_launch(monkeypatch: pytest.MonkeyPatch, lane: str, f
             pass
 
         def select(self, timeout: float) -> list[tuple[object, int]]:
+            if len(connections) == 1 and not finished:
+                assert launched[0] in broker.workers
+                assert not first_conn.closed and first_conn.output == b""
+                gate = broker.admission
+                assert gate.clients == (1 if lane == "clients" else 0)
+                assert gate.approvers == (1 if lane == "approver" else 0)
+                assert gate.uids == ({42: 1} if lane == "clients" else {})
+                held = []
+                if lane == "clients":
+                    for _ in range(server.PER_UID_LIMIT - 1):
+                        held.append(gate.acquire(lane, 42))
+                    assert gate.acquire(lane, 42) is None
+                    for uid in range(100, 103):
+                        for _ in range(server.PER_UID_LIMIT):
+                            held.append(gate.acquire(lane, uid))
+                    assert gate.clients == server.CLIENT_LIMIT
+                    assert gate.acquire(lane, 999) is None
+                else:
+                    for _ in range(server.APPROVER_LIMIT - 1):
+                        held.append(gate.acquire(lane, 42))
+                    assert gate.approvers == server.APPROVER_LIMIT
+                    assert gate.acquire(lane, 42) is None
+                assert all(held)
+                for reservation in held:
+                    assert reservation is not None
+                    reservation.release()
+                broker.stop()
+
+                def release_later() -> None:
+                    threading.Event().wait(0.05)
+                    unblock.set()
+
+                releaser = threading.Thread(target=release_later)
+                original_start(releaser)
+                return []
             if connections:
                 return [(SimpleNamespace(fileobj=listener, data=lane), 1)]
             broker.stop()
@@ -551,14 +592,14 @@ def test_start_raises_after_launch(monkeypatch: pytest.MonkeyPatch, lane: str, f
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr(broker, "handle_connection", handle)
     broker.serve()
-    assert first_done.wait(2)
+    assert first_done.is_set()
     for thread in launched:
         thread.join(2)
         assert not thread.is_alive()
-    assert attempts == 2
+    assert attempts == (2 if finished else 1)
     assert broker.admission.clients == broker.admission.approvers == 0
     assert broker.admission.uids == {}
-    assert log.getvalue() == "worker-start RuntimeError\n"
+    assert log.getvalue() == "worker-start-error-after-launch RuntimeError\n"
 
 
 @pytest.mark.parametrize("lane", ["clients", "approver"])

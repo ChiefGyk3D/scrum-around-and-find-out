@@ -1,4 +1,5 @@
 # Changelog
+- Preserve worker ownership and admission limits when startup reports an error after launch (#996).
 - Add refusal-only approval broker activation units and module entry (#996).
 - Design a root-owned approval broker and its trust boundaries (#993).
 - Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
