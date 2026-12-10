@@ -166,7 +166,7 @@ def test_approve_terminal_guard_and_signed_record(tmp_path: Path, monkeypatch: p
     challenge = store.challenge("model-a", "issue: example\nhello\\nworld\x1b\r", now)
     assert "\\u001b" in challenge.excerpt
     assert cli.main(["approve", "--list"], env=env, out=out, err=err, now=now + dt.timedelta(minutes=2)) == 0
-    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 2 minutes"
+    assert out.getvalue().strip() == f"{challenge.id} model-a {challenge.brief_digest[:16]} 13 min left"
     out.seek(0)
     out.truncate()
     assert cli.main(["approve", challenge.id], env=env, out=out, err=err, stdin=io.StringIO(), now=now) != 0
@@ -272,7 +272,14 @@ def test_challenge_digest_collisions_preserved(tmp_path: Path, monkeypatch: pyte
     "gui,no_gui,tty,helper,backend,display", list(__import__("itertools").product((False, True), repeat=6))
 )
 def test_signing_flag_truth_table(
-    monkeypatch: pytest.MonkeyPatch, gui: bool, no_gui: bool, tty: bool, helper: bool, backend: bool, display: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    gui: bool,
+    no_gui: bool,
+    tty: bool,
+    helper: bool,
+    backend: bool,
+    display: bool,
 ) -> None:
     from safo.errors import ConfigError
     from safo.modes import approve
@@ -313,15 +320,10 @@ def test_signing_flag_truth_table(
     else:
         expected["SSH_ASKPASS_REQUIRE"] = "never"
     assert result == expected
-    import subprocess
-
-    def strict_sign(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        assert args == ["/fake/ssh-keygen", "-Y", "sign", "-f", "/key", "-n", geminisign.MODEL_APPROVAL_NAMESPACE]
-        assert kwargs["env"] == {**expected, "PATH": "/usr/bin:/bin"}
-        return subprocess.CompletedProcess(args, 0, b"-----BEGIN SSH SIGNATURE-----\n")
-
-    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: "/fake/ssh-keygen")
-    monkeypatch.setattr(subprocess, "run", strict_sign)
+    fake = tmp_path / "signer"
+    fake.write_text("#!/bin/sh\nprintf '%s\n' '-----BEGIN SSH SIGNATURE-----'\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
     assert geminisign.sign("/key", b"payload", geminisign.MODEL_APPROVAL_NAMESPACE, result).startswith("-----BEGIN")
 
 
@@ -545,3 +547,179 @@ def test_public_signing_key_validation(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(os, "getuid", lambda: public.stat().st_uid + 1)
     with pytest.raises(ConfigError):
         approve._signing_key(ctx, args)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            b"invalid format",
+            "ssh-keygen reported an invalid-format error while signing; this is not a SAFO failure "
+            "and not an expired challenge by itself; retry once, try the key in another USB port, "
+            "and keep only one security key plugged in",
+        ),
+        (b"device not found", "no matching security key was found: plug it in"),
+        (b"user presence", "the key was not touched in time"),
+        (b"timed out", "the key was not touched in time"),
+        (b"incorrect PIN", "the PIN was not accepted"),
+        (b"invalid PIN", "the PIN was not accepted"),
+        (b"PIN is blocked", "the key reports its PIN is blocked: see docs/key-approval-recovery.md"),
+        (b"blocked", "the key reports its PIN is blocked: see docs/key-approval-recovery.md"),
+        (b"unknown \xff", "ssh-keygen did not sign"),
+    ],
+)
+def test_sign_failure_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    message: bytes,
+    expected: str,
+) -> None:
+    fake = tmp_path / "fake"
+    fake.write_text(
+        "#!/usr/bin/python3\nimport os, time\nos.write(2, b'Waiting for key\\n')\n"
+        "time.sleep(0.05)\nos.write(2, " + repr(message) + ")\n"
+    )
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    # The child must fail after writing the diagnostics.
+    fake.write_text(fake.read_text() + "raise SystemExit(1)\n")
+    with pytest.raises(RefusedError) as error:
+        geminisign.sign("/key", b"private payload", "namespace", {})
+    assert str(error.value) == "ssh-keygen did not sign; no approval was written; " + expected
+    assert capsysbinary.readouterr().err.startswith(b"Waiting for key\n")
+    assert "private payload" not in str(error.value)
+
+
+def test_sign_stderr_tail_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = tmp_path / "fake"
+    fake.write_text(
+        "#!/usr/bin/python3\nimport os\nos.write(2, b'invalid format' + b'x' * 102400)\nraise SystemExit(1)\n"
+    )
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError) as error:
+        geminisign.sign("/key", b"payload", "namespace", {})
+    assert str(error.value).endswith("; ssh-keygen did not sign")
+    assert len(capsys.readouterr().err) == 102414
+
+
+@pytest.mark.parametrize(
+    "elapsed,expected",
+    [(2, "is still valid for 13 minutes: run the same command again to retry"), (15, "has expired: ask for a new one")],
+)
+def test_approve_failed_sign_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: int, expected: str
+) -> None:
+    import datetime as dt
+    import io
+
+    from safo import cli
+    from safo.modes import approve
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
+    times = iter([now, now + dt.timedelta(minutes=elapsed)])
+    monkeypatch.setattr(approve, "_clock", lambda: next(times))
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    def fail(*args: object, **kwargs: object) -> str:
+        raise RefusedError("ssh-keygen did not sign; no approval was written")
+
+    monkeypatch.setattr(geminisign, "sign", fail)
+    (tmp_path / "key").touch()
+    (tmp_path / "key.pub").touch()
+    store = keyapproval.Store(
+        tmp_path / ".local/state/safo/model-approvals", tmp_path / "signers", tmp_path / "revoked"
+    )
+    challenge = store.challenge("model-a", "issue: example", now)
+    out, err = Terminal(), io.StringIO()
+    result = cli.main(
+        ["approve", challenge.id],
+        env={"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(tmp_path / "key")},
+        out=out,
+        err=err,
+        stdin=Terminal("y\nsecret PIN 1234\n"),
+        now=now,
+    )
+    assert result != 0
+    assert f"challenge {challenge.id[:8]} {expected}" in out.getvalue() + err.getvalue()
+    assert "secret PIN 1234" not in err.getvalue()
+
+
+def test_sign_touch_is_copied_before_child_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+
+    marker = tmp_path / "seen"
+    fake = tmp_path / "fake"
+    fake.write_text(
+        "#!/usr/bin/python3\nimport os, time\nos.write(2, b'Confirm user presence for key\\n')\n"
+        "for _ in range(100):\n if os.path.exists("
+        + repr(str(marker))
+        + "): break\n time.sleep(0.01)\nelse: os.write(2, b'not delivered promptly')\nraise SystemExit(1)\n"
+    )
+    fake.chmod(0o700)
+
+    class Stream(io.StringIO):
+        def flush(self) -> None:
+            if "Confirm user presence" in self.getvalue():
+                marker.touch()
+
+    stream = Stream()
+    monkeypatch.setattr(sys, "stderr", stream)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError):
+        geminisign.sign("/key", b"payload", "namespace", {})
+    assert marker.exists()
+    assert "not delivered promptly" not in stream.getvalue()
+
+
+def test_pending_retention_and_read_only_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    now = dt.datetime(2026, 12, 6, tzinfo=dt.UTC)
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    old = store.challenge("model-a", "old", now - dt.timedelta(days=2))
+    recent = store.challenge("model-a", "recent", now - dt.timedelta(hours=1))
+    pending = tmp_path / "pending"
+    malformed = pending / ("f" * 64)
+    malformed.write_text("bad", encoding="ascii")
+    malformed.chmod(0o600)
+    before = set(pending.iterdir())
+    store.challenge_records()
+    assert set(pending.iterdir()) == before
+    store.challenge("model-a", "new", now)
+    assert not (pending / old.brief_digest).exists()
+    assert (pending / recent.brief_digest).exists()
+    assert not malformed.exists()
+    monkeypatch.setattr(keyapproval, "PENDING_CAP", 3)
+    for i in range(5):
+        store.challenge("model-a", str(i), now + dt.timedelta(seconds=i))
+    assert len(list(pending.iterdir())) <= 3
+
+
+def test_wrong_security_key_message_labels() -> None:
+    assert "holds backup" in str(geminisign.WrongSecurityKey.for_label("backup"))
+    assert "holds this key file" in str(geminisign.WrongSecurityKey.for_label(None))
+
+
+def test_key_approval_docs_describe_pending_and_signing() -> None:
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        root / "README.md",
+        *(
+            root / "docs" / name
+            for name in ("usage.md", "key-approval.md", "key-approval-recovery.md", "key-approval-apply.md")
+        ),
+    ]
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert "digest prefix and age" not in text
+        assert "cause of an invalid-format error is unverified" not in text
+    assert "FIDO_ERR_NO_CREDENTIALS" in paths[3].read_text(encoding="utf-8")

@@ -589,11 +589,21 @@ def test_ssh_keygen_gets_sealed_descriptors_and_the_message_on_stdin(rig: Rig, m
 def test_signing_feeds_the_message_on_stdin_and_reads_the_signature_from_stdout(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen = run_hook(rig, monkeypatch, lambda argv, kwargs: None)
+    seen: dict[str, Any] = {}
+
+    class RecordingProcess(subprocess.Popen[bytes]):
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            seen["argv"] = argv
+            super().__init__(argv, **kwargs)
+
+        def communicate(self, input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            seen["input"] = input
+            return super().communicate(input=input, timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingProcess)
     armor = rig.sign()
-    argv, kwargs = seen[0]
-    assert argv[1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
-    assert kwargs["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
+    assert seen["argv"][1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
+    assert seen["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
 
 
 @pytest.mark.needs_ssh_keygen
@@ -770,3 +780,45 @@ def test_verifier_timeout_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatc
     assert time.monotonic() - started < 1.5
     assert len(timeouts) == 1
     assert 0.2 <= timeouts[0] <= 0.5
+
+
+def test_sign_reads_stderr_from_pipe_descriptor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    read = os.read
+    chunks: list[bytes] = []
+
+    def record_read(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", record_read)
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+    assert b"unrelated failure\n" in chunks
+
+
+def test_wrong_physical_token_sign_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "Confirm user presence for key ED25519-SK SHA256:abc" '
+        '"ssh_sk_sign: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" '
+        '"sshsk_sign: sk_sign failed with code -1" "Couldn\047t sign message: invalid format" >&2\nexit 255\n'
+    )
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="attached YubiKey may not be the one"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+
+
+def test_unrelated_sign_failure_keeps_generic_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign; no approval was written; ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})

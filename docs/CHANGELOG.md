@@ -1,3 +1,5 @@
+- Keep signing diagnostics streaming while satisfying the type checker (#975).
+- Guard streaming signing in approval tests against real key paths.
 - Preserve published bootstrap trust files on failure and allow safe recovery from an interrupted initial publication (#943).
 - Check the exact key update command for passwordless sudo and reset the root script environment (#941).
 - Refuse key management changes when either trust path has unsafe components.

@@ -29,6 +29,8 @@ import os
 import re
 import stat
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -626,6 +628,19 @@ def verify(
     return Verified(key.label, key.fingerprint, key.key_type, key.hardware, present, verified)
 
 
+class WrongSecurityKey(RefusedError):
+    """The touched token may not hold the requested key."""
+
+    @classmethod
+    def for_label(cls, label: str | None) -> WrongSecurityKey:
+        key = label if label is not None else "this key file"
+        return cls(
+            f"ssh-keygen did not sign; no approval was written; the attached YubiKey may not be the one "
+            f"that holds {key}; unplug other keys, attach the one that created this key, and try again; "
+            "run safo approve doctor for the enrolled keys"
+        )
+
+
 def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
@@ -634,21 +649,70 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         raise ConfigError("signing.key must be an absolute path to a key file (or a public key held by an agent)")
     child = {k: v for k, v in env.items() if k in _SIGNING_ENV}
     child["PATH"] = "/usr/bin:/bin"
+    tail = bytearray()
     try:
-        done = subprocess.run(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
+        proc = subprocess.Popen(  # noqa: S603 - absolute system tool, fixed arguments
             [ssh_keygen(), "-Y", "sign", "-f", key_path, "-n", namespace],
-            input=payload,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            check=False,
-            timeout=300,
+            stderr=subprocess.PIPE,
             env=child,
         )
+        stderr = proc.stderr
+        if stderr is None:
+            proc.kill()
+            proc.wait()
+            raise OSError("stderr unavailable")
+        proc.stderr = None
+
+        def copy_stderr() -> None:
+            while chunk := os.read(stderr.fileno(), 4096):
+                tail.extend(chunk)
+                del tail[:-2048]
+                stream = sys.stderr
+                if hasattr(stream, "buffer"):
+                    stream.buffer.write(chunk)
+                else:
+                    stream.write(chunk.decode("utf-8", errors="replace"))
+                stream.flush()
+
+        reader = threading.Thread(target=copy_stderr, daemon=True)
+        reader.start()
+        try:
+            stdout, _ = proc.communicate(input=payload, timeout=300)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        finally:
+            reader.join(timeout=2)
     except (OSError, subprocess.TimeoutExpired):
         raise RefusedError("ssh-keygen could not sign (is the key attached, and was it touched in time?)") from None
-    if done.returncode != 0:
-        raise RefusedError("ssh-keygen did not sign; no approval was written")
+    if proc.returncode != 0:
+        text = b"\n".join(
+            line for line in bytes(tail).lower().splitlines() if not line.startswith(b"confirm user presence for key")
+        )
+        if b"invalid format" in text and b"confirm user presence for key" in bytes(tail).lower():
+            raise WrongSecurityKey.for_label(None)
+        if b"invalid format" in text:
+            message = (
+                "ssh-keygen reported an invalid-format error while signing; this is not a SAFO failure "
+                "and not an expired challenge by itself; retry once, try the key in another USB port, "
+                "and keep only one security key plugged in"
+            )
+        elif b"device not found" in text:
+            message = "no matching security key was found: plug it in"
+        elif b"blocked" in text:
+            message = "the key reports its PIN is blocked: see docs/key-approval-recovery.md"
+        elif b"incorrect pin" in text or (b"pin" in text and b"invalid" in text):
+            message = "the PIN was not accepted"
+        elif b"user presence" in text or b"timed out" in text:
+            message = "the key was not touched in time"
+        else:
+            message = "ssh-keygen did not sign"
+        raise RefusedError(f"ssh-keygen did not sign; no approval was written; {message}")
     try:
-        armor = done.stdout.decode("ascii")
+        armor = stdout.decode("ascii")
     except UnicodeError:
         armor = ""
     if len(armor) > SIGNATURE_BYTES or not armor.startswith("-----BEGIN SSH SIGNATURE-----"):

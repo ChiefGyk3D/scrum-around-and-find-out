@@ -345,11 +345,20 @@ def _approval_paths_guard(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
 
     original_run = subprocess.run
 
-    def guarded_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+    def guard_argv(argv: Any) -> None:
         if isinstance(argv, (list, tuple)):
             for index, arg in enumerate(argv[:-1]):
                 if arg == "-f":
                     guard(lambda path: None)(argv[index + 1])
+
+    def guarded_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        guard_argv(argv)
         return original_run(argv, *args, **kwargs)
 
+    class GuardedPopen(subprocess.Popen[bytes]):
+        def __init__(self, args: Any, *pos: Any, **kwargs: Any) -> None:
+            guard_argv(args)
+            super().__init__(args, *pos, **kwargs)
+
     monkeypatch.setattr(subprocess, "run", guarded_run)
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
