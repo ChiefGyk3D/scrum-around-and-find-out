@@ -67,7 +67,7 @@ These are owner-operated steps. They modify the trust files and the guard config
    safo approve CHALLENGE_ID
    ```
 
-   The list shows only the ID, model, digest prefix and age. The confirmation shows the excerpt and issue line; compare
+   The list shows only the ID, model, digest prefix and time remaining. The confirmation shows the excerpt and issue line; compare
    the digest prefix with the denial, confirm and type a reason. Enter the PIN and touch the key when prompted. The command prints an identifier, model and expiry, not the reason.
    The signed canonical text binds the model, expiry, nonce and reason digest, with a maximum 15-minute lifetime. One
    matching gated dispatch consumes it; it is bound to the exact brief. Verification or storage failure refuses

@@ -884,10 +884,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                         enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
                     )
                     labels = [item.label for item in roster.keys if item.blob == blob]
-                    label = labels[0] if len(labels) == 1 else "this key"
+                    label = labels[0] if len(labels) == 1 else None
                 except (OSError, UnicodeError, ValueError, IndexError, gemini.RefusedError):
-                    label = "this key"
-                failure.args = (str(failure).replace("created this key,", f"created {label},"),)
+                    label = None
+                failure.args = geminisign.WrongSecurityKey.for_label(label).args
             after_failure = _clock()
             if challenge in store.challenges(after_failure):
                 minutes = max(1, int((created + lifetime - after_failure).total_seconds() // 60))

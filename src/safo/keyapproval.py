@@ -23,6 +23,8 @@ CHALLENGE_LIFE_MINUTES = 15
 USED_LOG = "used-nonces"
 USED_LOG_CAP = 1_048_576
 MAX_RECORD_BYTES = 4096
+PENDING_CAP = 256
+PENDING_GRACE = dt.timedelta(hours=24)
 _FIELDS = {"version", "purpose", "model", "brief_digest", "reason_sha256", "created", "expires_at", "nonce"}
 _HEX = re.compile(r"[0-9a-f]{64}")
 _NONCE = re.compile(r"[0-9a-f]{32,64}")
@@ -166,34 +168,37 @@ class Store:
 
     def challenge_records(self, prefix: str = "") -> list[Challenge]:
         """Read validated challenge records without changing the store."""
-        result: list[Challenge] = []
         with self._directory() as fd, self._child(fd, "pending") as pending:
-            for name in os.listdir(pending):
-                if re.fullmatch(r"[0-9a-f]{64}", name) is None or not name.startswith(prefix):
-                    continue
+            return self._challenge_records(pending, prefix)
+
+    def _challenge_records(self, pending: int, prefix: str = "") -> list[Challenge]:
+        result: list[Challenge] = []
+        for name in os.listdir(pending):
+            if re.fullmatch(r"[0-9a-f]{64}", name) is None or not name.startswith(prefix):
+                continue
+            try:
+                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
                 try:
-                    file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
-                    try:
-                        self._check(file)
-                        raw = os.read(file, MAX_RECORD_BYTES + 1)
-                    finally:
-                        os.close(file)
-                    obj = bounded.loads(raw.decode("ascii"), MAX_RECORD_BYTES)
-                    if type(obj) is not dict or set(obj) != {"model", "brief_digest", "excerpt", "issue", "created"}:
-                        continue
-                    if any(type(v) is not str for v in obj.values()):
-                        continue
-                    challenge = Challenge(**obj)
-                    if (
-                        _HEX.fullmatch(challenge.brief_digest)
-                        and challenge.brief_digest == name
-                        and gemini.MODEL_NAME.fullmatch(challenge.model)
-                        and len(challenge.excerpt) <= 1200
-                        and len(challenge.issue) <= 1200
-                    ):
-                        result.append(challenge)
-                except (OSError, ValueError, UnicodeError, TypeError):
+                    self._check(file)
+                    raw = os.read(file, MAX_RECORD_BYTES + 1)
+                finally:
+                    os.close(file)
+                obj = bounded.loads(raw.decode("ascii"), MAX_RECORD_BYTES)
+                if type(obj) is not dict or set(obj) != {"model", "brief_digest", "excerpt", "issue", "created"}:
                     continue
+                if any(type(v) is not str for v in obj.values()):
+                    continue
+                challenge = Challenge(**obj)
+                if (
+                    _HEX.fullmatch(challenge.brief_digest)
+                    and challenge.brief_digest == name
+                    and gemini.MODEL_NAME.fullmatch(challenge.model)
+                    and len(challenge.excerpt) <= 1200
+                    and len(challenge.issue) <= 1200
+                ):
+                    result.append(challenge)
+            except (OSError, ValueError, UnicodeError, TypeError):
+                continue
         return result
 
     def challenges(self, now: dt.datetime) -> list[Challenge]:
@@ -212,9 +217,30 @@ class Store:
         challenge = Challenge(
             model, brief_digest, excerpt, issue, now.isoformat(timespec="seconds").replace("+00:00", "Z")
         )
-        self.challenges(now)
         data = geminisign.canonical(vars(challenge)).encode("ascii")
         with self._directory() as fd, self._child(fd, "pending") as pending:
+            records = {item.brief_digest: item for item in self._challenge_records(pending)}
+            # Prune only safe regular files while holding the store lock.
+            retained: list[tuple[dt.datetime, str]] = []
+            for name in os.listdir(pending):
+                if _HEX.fullmatch(name) is None:
+                    continue
+                try:
+                    entry = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)
+                    try:
+                        self._check(entry)
+                    finally:
+                        os.close(entry)
+                    item = records.get(name)
+                    created = parse_stamp(item.created) if item else None
+                    if created is None or created + dt.timedelta(minutes=CHALLENGE_LIFE_MINUTES) + PENDING_GRACE <= now:
+                        os.unlink(name, dir_fd=pending)
+                    elif name != challenge.brief_digest:
+                        retained.append((created, name))
+                except FileNotFoundError:
+                    continue
+            for _, name in sorted(retained)[: max(0, len(retained) - PENDING_CAP + 1)]:
+                os.unlink(name, dir_fd=pending)
             # Replace only an ordinary owner-only record; never follow a link.
             try:
                 existing = os.open(challenge.brief_digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pending)

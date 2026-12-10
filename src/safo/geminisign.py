@@ -631,6 +631,15 @@ def verify(
 class WrongSecurityKey(RefusedError):
     """The touched token may not hold the requested key."""
 
+    @classmethod
+    def for_label(cls, label: str | None) -> WrongSecurityKey:
+        key = label if label is not None else "this key file"
+        return cls(
+            f"ssh-keygen did not sign; no approval was written; the attached YubiKey may not be the one "
+            f"that holds {key}; unplug other keys, attach the one that created this key, and try again; "
+            "run safo approve doctor for the enrolled keys"
+        )
+
 
 def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
@@ -684,11 +693,7 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
             line for line in bytes(tail).lower().splitlines() if not line.startswith(b"confirm user presence for key")
         )
         if b"invalid format" in text and b"confirm user presence for key" in bytes(tail).lower():
-            raise WrongSecurityKey(
-                "ssh-keygen did not sign; no approval was written; the attached YubiKey may not be the one "
-                "that holds this key file; unplug other keys, attach the one that created this key, and try again; "
-                "run safo approve doctor for the enrolled keys"
-            )
+            raise WrongSecurityKey.for_label(None)
         if b"invalid format" in text:
             message = (
                 "ssh-keygen reported an invalid-format error while signing; this is not a SAFO failure "

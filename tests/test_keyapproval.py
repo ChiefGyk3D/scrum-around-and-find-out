@@ -678,3 +678,48 @@ def test_sign_touch_is_copied_before_child_exit(tmp_path: Path, monkeypatch: pyt
         geminisign.sign("/key", b"payload", "namespace", {})
     assert marker.exists()
     assert "not delivered promptly" not in stream.getvalue()
+
+
+def test_pending_retention_and_read_only_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    now = dt.datetime(2026, 12, 6, tzinfo=dt.UTC)
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    old = store.challenge("model-a", "old", now - dt.timedelta(days=2))
+    recent = store.challenge("model-a", "recent", now - dt.timedelta(hours=1))
+    pending = tmp_path / "pending"
+    malformed = pending / ("f" * 64)
+    malformed.write_text("bad", encoding="ascii")
+    malformed.chmod(0o600)
+    before = set(pending.iterdir())
+    store.challenge_records()
+    assert set(pending.iterdir()) == before
+    store.challenge("model-a", "new", now)
+    assert not (pending / old.brief_digest).exists()
+    assert (pending / recent.brief_digest).exists()
+    assert not malformed.exists()
+    monkeypatch.setattr(keyapproval, "PENDING_CAP", 3)
+    for i in range(5):
+        store.challenge("model-a", str(i), now + dt.timedelta(seconds=i))
+    assert len(list(pending.iterdir())) <= 3
+
+
+def test_wrong_security_key_message_labels() -> None:
+    assert "holds backup" in str(geminisign.WrongSecurityKey.for_label("backup"))
+    assert "holds this key file" in str(geminisign.WrongSecurityKey.for_label(None))
+
+
+def test_key_approval_docs_describe_pending_and_signing() -> None:
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        root / "README.md",
+        *(
+            root / "docs" / name
+            for name in ("usage.md", "key-approval.md", "key-approval-recovery.md", "key-approval-apply.md")
+        ),
+    ]
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert "digest prefix and age" not in text
+        assert "cause of an invalid-format error is unverified" not in text
+    assert "FIDO_ERR_NO_CREDENTIALS" in paths[3].read_text(encoding="utf-8")

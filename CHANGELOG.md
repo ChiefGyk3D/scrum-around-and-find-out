@@ -1,4 +1,5 @@
 # Changelog
+- Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
 - Keep signing diagnostics streaming while satisfying the type checker (#975).
 - Explain a possible wrong physical key after an invalid-format signing error and list enrolled labels in doctor (#975).
 - Show expired challenge diagnostics and pending time, and allow selecting the newest pending challenge (#976).

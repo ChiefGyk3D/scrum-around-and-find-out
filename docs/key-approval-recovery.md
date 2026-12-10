@@ -150,4 +150,4 @@ Only the owner performs these ROOT and guard-file steps, never an agent. The tok
    safo approve doctor
    ```
 
-For signing errors and retry guidance, see [key approval troubleshooting](key-approval.md#signing-failures). The cause of an invalid-format error is unverified.
+For signing errors and retry guidance, see [key approval troubleshooting](key-approval.md#signing-failures). After the touch prompt, `invalid format` has several possible causes because it is a catch-all for security-key errors. A verified common cause is the wrong YubiKey (`FIDO_ERR_NO_CREDENTIALS`); `safo approve` now says so.
