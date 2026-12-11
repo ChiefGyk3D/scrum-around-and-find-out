@@ -95,6 +95,8 @@ filter is set in a second call. An existing view with another layout is refused;
 
 The tracking keys `effort_exempt_closed` (default `false`) and `effort_exempt_kinds` (default empty list, at most 20 non-empty option names) skip only the Effort check. Closed issues and closed or merged pull requests qualify when the first key is true; When `effort_exempt_kinds` is non-empty, `kind_field` must name a declared single-select field and each entry must exactly match one of its options. Drafts and cards without content do not qualify as closed.
 
+The tracking key `effort_points` (default `XS=1 S=2 M=3 L=5 XL=8`) maps size letters to story points for a number Effort field: 1 to 20 labels of letters or digits, each worth 1 to 1000 points; `safo card add` uses it (see [no-hidden-work](no-hidden-work.md)).
+
 ```yaml
 rules:
   tracking:
