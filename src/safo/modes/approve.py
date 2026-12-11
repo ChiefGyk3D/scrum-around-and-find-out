@@ -10,6 +10,7 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -35,6 +36,7 @@ from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, 
 from safo.modes import LocalMode, register_local
 
 TRUST_OWNER_UID = 0
+TRUST_OWNER_GID = 0
 TRUST_WALK_ROOT = Path("/")
 
 
@@ -83,6 +85,46 @@ _ACL_ERROR = (
     "cannot verify basic ACLs; inspect and remove the partial revocation list by hand following "
     "docs/key-approval-recovery.md"
 )
+
+
+def _floor_problem(target: Path) -> str | None:
+    """Check policy components before preparing a floor transaction."""
+    problem = _path_problem(target.parent, TRUST_OWNER_UID, TRUST_WALK_ROOT, directory=True)
+    if problem:
+        return problem
+    try:
+        directory_info = target.parent.lstat()
+        if stat.S_IMODE(directory_info.st_mode) != 0o755:
+            return "unsafe policy directory metadata"
+    except OSError:
+        return "cannot inspect policy directory metadata"
+    paths = [TRUST_WALK_ROOT]
+    for part in target.parent.relative_to(TRUST_WALK_ROOT).parts:
+        paths.append(paths[-1] / part)
+    if os.path.lexists(target):
+        problem = trust_path_problem(target, TRUST_OWNER_UID, TRUST_WALK_ROOT)
+        if problem:
+            return problem
+        try:
+            info = target.lstat()
+            if info.st_nlink != 1:
+                return "unsafe policy link count"
+            if stat.S_IMODE(info.st_mode) != 0o644 or info.st_gid != TRUST_OWNER_GID:
+                return "unsafe policy metadata"
+        except OSError:
+            return "cannot inspect policy link count"
+        paths.append(target)
+    try:
+        check = subprocess.Popen(  # noqa: S603 -- fixed shell and positional paths
+            ["/bin/sh", "-c", _ACL_CHECK + '\nfor path do check_acl "$path" || exit 1; done', "sh", *map(str, paths)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if check.wait() != 0:
+            return _ACL_ERROR
+    except OSError:
+        return _ACL_ERROR
+    return None
 
 
 def bootstrap_problem(trust_dir: Path, roster: Path, revoked: Path, owner_uid: int, walk_root: Path) -> str | None:
@@ -150,6 +192,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--accept-weaker", action="store_true")
     parser.add_argument("--allow-unlocked-replace", action="store_true")
     parser.add_argument("--file", default="")
+    parser.add_argument("--floor", choices=("key",))
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
@@ -438,6 +481,127 @@ replaced=1
 [ "$(stat -c %a "$roster")" = "$orig_mode" ] || {{ echo 'read-back mode mismatch' >&2; exit 1; }}
 [ "$(stat -c %u:%g "$roster")" = "$orig_own" ] || {{ echo 'read-back owner mismatch' >&2; exit 1; }}
 [ "$(sha256sum "$roster" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
+echo 'read-back verified'
+"""
+
+
+def _floor_script(
+    target: Path,
+    before: str | None,
+    models: frozenset[str],
+    roster_digest: str | None = None,
+    revoked_digest: str | None = None,
+) -> str:
+    """Build a reviewable policy replacement transaction."""
+    content = (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
+    encoded = base64.b64encode(content).decode()
+    after = hashlib.sha256(content).hexdigest()
+    expected = before or "absent"
+    trust_check = ""
+    if roster_digest is not None and revoked_digest is not None:
+        trust_check = f"""trust_digest() {{{{
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then printf '%s' absent; else
+        [ ! -L "$1" ] && [ -f "$1" ] || return 1
+        sum=$(sha256sum "$1") || return 1
+        printf '%s' "${{sum%% *}}"
+    fi
+}}}}
+[ "$(trust_digest {shlex.quote(str(hooks.MODEL_SIGNERS))})" = {shlex.quote(roster_digest)} ] &&
+    [ "$(trust_digest {shlex.quote(str(hooks.MODEL_REVOKED))})" = {shlex.quote(revoked_digest)} ] ||
+    {{{{ echo 'trust roster changed since the readiness proof; stop and rerun' >&2; exit 1; }}}}
+""".replace("{{", "{").replace("}}", "}")
+    else:
+        trust_check = (
+            f"# Trust digests for {hooks.MODEL_SIGNERS} and {hooks.MODEL_REVOKED} are unbound; "
+            "readiness proof required before applying.\n"
+        )
+    return f"""#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset ENV BASH_ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH
+umask 077
+set -eu
+target={shlex.quote(str(target))}
+directory={shlex.quote(str(target.parent))}
+walk={shlex.quote(str(TRUST_WALK_ROOT))}
+{_ACL_CHECK}
+acl_failure() {{ echo {shlex.quote(_ACL_ERROR)} >&2; exit 1; }}
+current=$walk
+relative=${{directory#"$walk"}}
+if [ "$walk" = / ]; then relative=${{directory#/}}; else
+    [ "$directory" = "$walk" ] || [ "$relative" != "$directory" ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+    relative=${{relative#/}}
+fi
+while :; do
+    [ ! -L "$current" ] && [ -d "$current" ] && [ "$(stat -c %u "$current")" = 0 ] &&
+        [ $(( 0$(stat -c %a "$current") & 022 )) -eq 0 ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+    check_acl "$current" || acl_failure
+    [ -n "$relative" ] || break
+    part=${{relative%%/*}}
+    if [ "$relative" = "$part" ]; then relative=''; else relative=${{relative#*/}}; fi
+    current=${{current%/}}/$part
+done
+[ ! -L "$directory" ] && [ -d "$directory" ] &&
+    [ "$(stat -c '%u %a' "$directory")" = '0 755' ] || {{ echo 'unsafe directory' >&2; exit 1; }}
+exec 9<"$directory"
+flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
+{trust_check}expected={expected}
+backup=''
+if [ "$expected" = absent ]; then
+    [ ! -e "$target" ] && [ ! -L "$target" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
+else
+    [ ! -L "$target" ] && [ -f "$target" ] || {{ echo 'unsafe policy' >&2; exit 1; }}
+    check_acl "$target" || acl_failure
+    [ "$(stat -c %h "$target")" = 1 ] || {{ echo 'unsafe policy link count' >&2; exit 1; }}
+    orig_mode=$(stat -c %a "$target")
+    orig_owner=$(stat -c %u:%g "$target")
+    [ "$orig_mode" = 644 ] && [ "$orig_owner" = 0:0 ] || {{ echo 'unsafe policy metadata' >&2; exit 1; }}
+    [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
+    backup=$(mktemp "$directory/policy-backup.XXXXXX")
+    cat "$target" > "$backup"
+    [ "$(sha256sum "$backup" | cut -d' ' -f1)" = "$expected" ] || {{ echo 'backup failed' >&2; exit 1; }}
+fi
+temp=''
+replaced=0
+cleanup() {{
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ "$replaced" -eq 1 ]; then
+        restore=''
+        rollback_failed() {{
+            echo "rollback failed; target: $target; backup: $backup; restore: $restore" >&2
+            exit 2
+        }}
+        if [ "$expected" = absent ]; then
+            unlink "$target" && sync -f "$directory" &&
+                [ ! -e "$target" ] && [ ! -L "$target" ] || rollback_failed
+        else
+            restore=$(mktemp "$directory/policy-restore.XXXXXX") || rollback_failed
+            cat "$backup" > "$restore" && chmod "$orig_mode" "$restore" &&
+                chown "$orig_owner" "$restore" && mv -f -- "$restore" "$target" &&
+                sync -f "$target" && sync -f "$directory" &&
+                [ ! -L "$target" ] && [ -f "$target" ] &&
+                [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$expected" ] || rollback_failed
+        fi
+    fi
+    [ -z "$temp" ] || [ ! -e "$temp" ] || unlink "$temp"
+    exit "$status"
+}}
+trap cleanup EXIT
+temp=$(mktemp "$directory/policy-new.XXXXXX")
+printf %s {shlex.quote(encoded)} | base64 -d > "$temp"
+chmod 644 "$temp"
+chown 0:0 "$temp"
+[ "$(stat -c %h "$temp")" = 1 ] || {{ echo 'unsafe temporary link count' >&2; exit 1; }}
+check_acl "$temp" || acl_failure
+[ "$(sha256sum "$temp" | cut -d' ' -f1)" = {after} ] || {{ echo 'new digest failed' >&2; exit 1; }}
+sync -f "$temp" || {{ echo 'temporary policy sync failed' >&2; exit 1; }}
+mv -f -- "$temp" "$target"
+replaced=1
+sync -f "$directory" || {{ echo 'policy directory sync failed' >&2; exit 1; }}
+[ ! -L "$target" ] && [ -f "$target" ] && check_acl "$target" &&
+    [ "$(stat -c %h "$target")" = 1 ] && [ "$(stat -c '%u:%g %a' "$target")" = '0:0 644' ] &&
+    [ "$(sha256sum "$target" | cut -d' ' -f1)" = {after} ] || {{ echo 'read-back failed' >&2; exit 1; }}
 echo 'read-back verified'
 """
 
@@ -755,10 +919,7 @@ NO_FLOOR_NOTE = (
 )
 
 
-def usable_local_keys(
-    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
-) -> tuple[list[geminisign.Enrolled], set[bytes]]:
-    blobs = set()
+def _local_key_paths(ctx: LocalContext, args: argparse.Namespace) -> list[str]:
     paths = [str(path)[:-4] for path in (ctx.home / ".ssh").glob("safo-model-approval*.pub")]
     try:
         configured_key = (
@@ -770,7 +931,14 @@ def usable_local_keys(
             paths.append(configured_key)
     except (OSError, ValueError, ConfigError):
         pass
-    for key_path in paths:
+    return list(dict.fromkeys(paths))
+
+
+def usable_local_keys(
+    ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Roster
+) -> tuple[list[geminisign.Enrolled], set[bytes]]:
+    blobs: set[bytes] = set()
+    for key_path in _local_key_paths(ctx, args):
         if not _usable_signing_path(key_path):
             continue
         path = Path(key_path if key_path.endswith(".pub") else key_path + ".pub")
@@ -788,6 +956,39 @@ def usable_local_keys(
         if not lockout_blocks(geminisign.Roster((key,), roster.revoked_prints, True), None) and key.blob in blobs
     ]
     return usable, blobs
+
+
+def _floor_readiness_proof(ctx: LocalContext, args: argparse.Namespace) -> None:
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    try:
+        roster = geminisign.load_roster(trust, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+        usable, _ = usable_local_keys(ctx, args, roster)
+        allowed = {key.blob for key in usable}
+        path = ""
+        for candidate in _local_key_paths(ctx, args):
+            if not _usable_signing_path(candidate):
+                continue
+            public = Path(candidate if candidate.endswith(".pub") else candidate + ".pub")
+            try:
+                parts = public.read_text(encoding="ascii").split()
+                if len(parts) >= 2 and base64.b64decode(parts[1], validate=True) in allowed:
+                    path = candidate
+                    break
+            except (OSError, ValueError, UnicodeError):
+                continue
+        if not path:
+            raise ConfigError("no enrolled key has a usable local private handle")
+        stamp = _clock().isoformat(timespec="seconds")
+        payload = f"safo policy floor readiness check {secrets.token_hex(16)} {stamp}".encode("ascii")
+        env = _signing_environment(ctx.env, "policy", "readiness", stamp, gui=args.gui, no_gui=args.no_gui, tty=True)
+        ctx.say("Prove key readiness: enter the PIN and touch the enrolled key when prompted.")
+        signature = geminisign.sign(path, payload, geminisign.MODEL_APPROVAL_NAMESPACE, env)
+        geminisign.verify(trust, payload, signature, namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    except (OSError, ValueError, UnicodeError, gemini.RefusedError, ConfigError) as exc:
+        raise ConfigError(
+            f"key readiness proof failed: {exc}; check that the enrolled security key is connected and selected; "
+            "to proceed despite lockout use --i-understand-lockout"
+        ) from None
 
 
 def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -884,7 +1085,9 @@ def _doctor(ctx: LocalContext, args: argparse.Namespace) -> int:
         f"policy: {'absent' if floor == 'none' else 'valid' if floor == 'key' else 'invalid'}",
     )
     if floor == "none" and count and count > 0:
-        report("WARN", NO_FLOOR_NOTE)
+        report("WARN", NO_FLOOR_NOTE + "; run safo approve policy --floor key")
+    elif floor == "key":
+        report("OK", "key policy floor is set and honored")
     guide = Path(__file__).resolve().parents[3] / "docs" / "key-approval-recovery.md"
     report(
         "OK" if guide.is_file() else "WARN",
@@ -1170,8 +1373,9 @@ def _atomic_method_write(path: Path, content: bytes, mode: int, expected: bytes 
         # the temporary name holds the displaced original; an identity check
         # would both reject normal edits and leave a rename race before unlink.
         # This digest check is a best-effort guard against clobbering an unrelated
-        # file, not a security boundary. The root-owned policy floor, added by a later change,
-        # protects the approval method; the typed phrase is an accident rail.
+        # file, not a security boundary. The root-owned policy floor set by
+        # safo approve policy --floor key protects the approval method; the typed
+        # phrase is an accident rail.
         try:
             if not preserve_temp:
                 try:
@@ -1283,6 +1487,11 @@ def _method_locked(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"effective method: {current}; source: {shown_source}")
         if overridden:
             ctx.say("note: SAFO_AGENTS or SAFO_AGENTS_LOCAL is set")
+        if count is None or count < 2:
+            ctx.say(
+                "With ONE key a lost, reset or blocked key locks approvals. "
+                "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
+            )
         if hooks.approval_policy()[0] == "none":
             ctx.say(NO_FLOOR_NOTE)
         return 0
@@ -1419,6 +1628,12 @@ def _setup_state(ctx: LocalContext, args: argparse.Namespace) -> tuple[str | Non
         return method, None
 
 
+FLOOR_GUIDANCE = (
+    "Without a policy floor, a program running as you can still weaken the method by editing the configuration; "
+    "run safo approve policy --floor key"
+)
+
+
 def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
@@ -1429,6 +1644,7 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
         for command, explanation in SETUP_TERMINAL_GUIDE:
             ctx.say(command)
             ctx.say(explanation)
+        ctx.say(FLOOR_GUIDANCE)
         return 0
     if ctx.dry_run:
         raise ConfigError("setup cannot run in dry-run mode")
@@ -1489,6 +1705,24 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
                 "With ONE key a lost, reset or blocked key locks approvals. "
                 "A spare must be on a DIFFERENT physical device stored apart; see docs/key-approval-recovery.md."
             )
+        if hooks.approval_policy()[0] == "none":
+            ctx.say(
+                "Apply the key policy floor now? With one enrolled key a lost or broken key locks approvals. "
+                "[yes/no] (enter for no):"
+            )
+            answer = stream.readline().strip().lower()
+            if answer in ("yes", "y"):
+                policy_options = argparse.Namespace(**vars(options))
+                policy_options.challenge = "policy"
+                policy_options.key_command = None
+                policy_options.floor = "key"
+                result = run(ctx, policy_options)
+                if result:
+                    return result
+            elif answer in ("", "no", "n"):
+                ctx.say(FLOOR_GUIDANCE)
+            else:
+                raise ConfigError("choose yes or no")
         while count < 2:
             ctx.say("Enroll another key now? [yes/no] (enter for no):")
             answer = stream.readline().strip().lower()
@@ -1503,15 +1737,94 @@ def _setup(ctx: LocalContext, args: argparse.Namespace) -> int:
     result = _doctor(ctx, options)
     if result:
         ctx.say("Readiness checks still fail; resolve the FAIL messages above.")
-    floor, _ = hooks.approval_policy()
-    if floor == "none":
-        ctx.say(NO_FLOOR_NOTE)
-        ctx.say("To apply the floor, see docs/key-approval-apply.md step 3")
     return result
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     # Subcommand words cannot be challenge IDs: challenge IDs are hexadecimal.
+    if args.challenge == "policy":
+        if args.floor != "key" or args.key_command or args.key_label:
+            raise ConfigError("use approve policy --floor key")
+        if not args.print_script and (ctx.env.get("SAFO_AGENTS") or ctx.env.get("SAFO_AGENTS_LOCAL")):
+            raise ConfigError("agents cannot apply approval policy")
+        target = Path(hooks.APPROVAL_POLICY_PATH)
+        problem = _floor_problem(target)
+        if problem:
+            raise ConfigError(problem)
+        floor, models = hooks.approval_policy()
+        if floor == "invalid":
+            raise ConfigError("invalid approval policy")
+        if floor == "key" and not args.print_script:
+            ctx.say("key policy floor is already set; no change")
+            return 0
+        before = hashlib.sha256(target.read_bytes()).hexdigest() if floor == "key" else None
+        content = _floor_script(target, before, models)
+        if args.print_script:
+            ctx.out.write(content)
+            return 0
+        if args.check:
+            ctx.say("Key policy floor can be reviewed for installation.")
+            return 0
+        if not args.i_understand_lockout:
+            _, ready = _setup_state(ctx, args)
+            if ready is None:
+                raise ConfigError("approval roster is unreadable")
+            if not ready:
+                raise ConfigError("no enrolled key has a usable local private handle")
+        stream = ctx.stdin if ctx.stdin is not None else sys.stdin
+        try:
+            terminal = stream.isatty() and ctx.out.isatty() and _terminal_available()
+        except (AttributeError, OSError, ValueError):
+            terminal = False
+        if ctx.dry_run or not terminal:
+            raise ConfigError(
+                "policy changes require terminal input and output; the lockout override is --i-understand-lockout"
+            )
+        if not args.i_understand_lockout:
+
+            def trust_digests() -> tuple[str, str]:
+                def digest(path: Path) -> str:
+                    try:
+                        return hashlib.sha256(path.read_bytes()).hexdigest()
+                    except FileNotFoundError:
+                        if os.path.lexists(path):
+                            raise
+                        return "absent"
+
+                return digest(hooks.MODEL_SIGNERS), digest(hooks.MODEL_REVOKED)
+
+            try:
+                trust_before = trust_digests()
+                _floor_readiness_proof(ctx, args)
+                if trust_digests() != trust_before:
+                    raise ConfigError("trust roster changed since the readiness proof; stop and rerun")
+            except OSError as exc:
+                raise ConfigError(f"cannot read trust roster: {exc}") from None
+            content = _floor_script(target, before, models, *trust_before)
+        ctx.say(f"Create key policy floor in {target}")
+        ctx.out.write(content)
+        ctx.out.flush()
+        ctx.say("Type yes to apply:")
+        ctx.out.flush()
+        if stream.readline().rstrip("\n") != "yes":
+            raise ConfigError("policy change declined")
+        if args.i_understand_lockout:
+            phrase = "every gated dispatch will be denied until root removes the policy"
+            ctx.say(f"Type {phrase} to continue:")
+            ctx.out.flush()
+            if stream.readline().rstrip("\n") != phrase:
+                raise ConfigError("policy change declined")
+        _sudo_preflight(ctx, args)
+        try:
+            result = subprocess.run(["sudo", "--", "/bin/sh", "-s", "--"], input=content, text=True, check=False)  # noqa: S607
+        except OSError:
+            raise ConfigError("policy change failed") from None
+        if result.returncode:
+            raise ConfigError("policy change failed")
+        if hooks.approval_policy() != ("key", models):
+            raise ConfigError("policy read-back failed")
+        ctx.say("key policy floor read-back verified")
+        return 0
     if args.challenge == "setup":
         if (
             args.key_command
