@@ -85,6 +85,8 @@ def render_cyber_tier_rule() -> list[str]:
         "short of headroom), in `safo-codex-run` (both daybreak flags are added for these classes only and never dropped from",
         "them; a cyber-tier override in the environment is refused for any other class) and in the pace route.",
         "",
+        "Only Codex wrapper agents may declare `cyber_argv`; the declaration must contain exactly the two canonical flag pairs, and local endpoints cannot run on the cyber tier. The wrapper checks options only before the first `--`.",
+        "",
     ]
 
 

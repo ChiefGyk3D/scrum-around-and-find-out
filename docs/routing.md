@@ -312,6 +312,8 @@ in `safo route` (it stops and reports, and never falls through to the cyber tier
 short of headroom), in `safo-codex-run` (both daybreak flags are added for these classes only and never dropped from
 them; a cyber-tier override in the environment is refused for any other class) and in the pace route.
 
+Only Codex wrapper agents may declare `cyber_argv`; the declaration must contain exactly the two canonical flag pairs, and local endpoints cannot run on the cyber tier. The wrapper checks options only before the first `--`.
+
 ## Rules of thumb
 
 - Routing order 1: text-in/text-out work (summaries, triage, classification, first drafts, log and CI digests) goes to the local LLM first, and a Claude model checks anything that will be applied.
