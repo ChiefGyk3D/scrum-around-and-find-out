@@ -1707,6 +1707,8 @@ def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> b
     for value in (project, config):
         if _NAME_WORD.fullmatch(value) is None or _SHELL_PROJECT.search(value) or PAID_CONFIG.search(value):
             return False
+        if _SHELL_CONFIG.search(value.lower()):
+            return False  # the protected config name is never relaxed: the same check as the strict path
     tail = words[sep + 1 :]
     if len(tail) != 3 or tail[0] not in _NESTED_SHELLS or tail[1] != "-c":
         return False

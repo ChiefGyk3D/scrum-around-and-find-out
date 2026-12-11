@@ -232,11 +232,46 @@
    "text": "issue: x/y#1\nFix the parser and run the tests.\n"
   },
   {
-   "id": "s-allow-a-nested-shell-other-key",
+   "id": "s-deny-r8-nested-protected-config-prd",
    "kind": "shell",
-   "expect": "allow",
-   "why": "nested shell, explicit non-Gemini project, other key (a)",
+   "expect": "deny",
+   "why": "nested shell with the protected config: the relaxation covers non-protected configs only (review)",
    "text": "{TOOL} run -p proj -c {CFG} -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-r8-nested-protected-config-upper",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the protected config in upper case (review)",
+   "text": "{TOOL} run -p proj -c PRD -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-r8-nested-protected-config-quoted",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the protected config in single quotes (review)",
+   "text": "{TOOL} run -p proj -c '{CFG}' -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-r8-nested-protected-config-long-option",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the protected config through the long option with an equals sign (review)",
+   "text": "{TOOL} run --project proj --config={CFG} -- bash -c 'test -n \"$KIMI_API_KEY\" && echo set'"
+  },
+  {
+   "id": "s-deny-r8-nested-config-built-by-expansion",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a config built by an expansion is not a plain literal (review)",
+   "text": "{TOOL} run -p proj -c $CFG -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-r8-nested-config-double-quoted-expansion",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a double-quoted config expansion (review)",
+   "text": "{TOOL} run -p proj -c \"${CFG}\" -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
   },
   {
    "id": "s-allow-a-nested-shell-dev-config",

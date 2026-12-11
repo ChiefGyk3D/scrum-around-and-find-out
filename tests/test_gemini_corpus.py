@@ -11,7 +11,7 @@ import gemini_corpus as corpus
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 131
+MIN_ENTRIES = 136
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -46,7 +46,12 @@ BASELINE = {
     "b-deny-escape-built-name": "deny",
     "b-allow-free-step": "allow",
     "b-allow-no-gemini": "allow",
-    "s-allow-a-nested-shell-other-key": "allow",
+    "s-deny-r8-nested-protected-config-prd": "deny",
+    "s-deny-r8-nested-protected-config-upper": "deny",
+    "s-deny-r8-nested-protected-config-quoted": "deny",
+    "s-deny-r8-nested-protected-config-long-option": "deny",
+    "s-deny-r8-nested-config-built-by-expansion": "deny",
+    "s-deny-r8-nested-config-double-quoted-expansion": "deny",
     "s-allow-a-nested-shell-dev-config": "allow",
     "s-deny-a-nested-shell-gemini-project": "deny",
     "s-deny-a-nested-shell-paid-config": "deny",
