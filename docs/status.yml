@@ -3,6 +3,8 @@
 checked: '2026-11-29'
 base: 047cee0
 rows:
+- piece: 'Approval broker skeleton (see [`docs/approval-broker-skeleton.md`](docs/approval-broker-skeleton.md))'
+  state: 'Built for #996; unreleased; not installed'
 - piece: 'key doctor and recovery guide'
   state: 'Built for #942; unreleased'
 - piece: 'Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md))'

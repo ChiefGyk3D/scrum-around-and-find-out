@@ -14,22 +14,42 @@ Root, its service and policy, the trusted terminal path, the approver account an
 
 ## 3. Protocol
 
-The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments in the approval broker's request schema only: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
+The canonical versioned BrokerRequest contains version, model, provider route id, system instructions, messages, tools and tool schemas, sampling parameters, output limits, caller context, and creation and expiry times. The client submits only a route identifier defined by root policy; endpoint and account fields are absent from the request schema and rejected as unknown. The broker generates an unpredictable request id and challenge. The approver displays every field and the derived destination in a deterministic lossless escaped representation. The service builds the outbound call only from the stored request and its derived route. The rule is that version 1 prohibits attachments: the service rejects every request carrying them. A later version may allow attachments only when their complete canonical content is rendered through the trusted display under explicit type and size rules and every page was viewed.
+
+### Version 1 request schema
+
+The request is one object with exactly the required keys below; unknown keys are refused. Its canonical UTF-8 encoding is at most 262144 bytes before parsing. Boolean and null values occur only inside tool schemas. All text also follows the Unicode rules below.
+
+| Key | Required value |
+| --- | --- |
+| `version` | Integer 1 |
+| `model` | 1–128 characters, matching `[a-z0-9][a-z0-9._-]*` |
+| `route` | 1–64 characters, matching `[a-z0-9][a-z0-9._-]*` |
+| `system` | String, at most 65536 UTF-8 bytes |
+| `messages` | 1–64 objects with exactly `content` (string, at most 65536 UTF-8 bytes) and `role` (`user` or `assistant`) |
+| `tools` | 0–16 objects with exactly `description` (string, at most 4096 UTF-8 bytes), `name` (unique after ASCII case folding, matching `[A-Za-z0-9_-]{1,64}`), and `schema` (object); schema values are strings, integers, booleans, null, arrays or objects, with at most 8 container levels below the tool and 256 keys total per schema |
+| `attachments` | Empty array |
+| `sampling` | Object with exactly `temperature_milli` (integer 0–2000) and `top_p_milli` (integer 0–1000), in thousandths |
+| `output_max_tokens` | Integer 1–200000 |
+| `caller` | Object with exactly `client` (1–64 characters matching `[a-z0-9][a-z0-9._-]*`), `issue` (string, at most 200 characters), and `task` (string, at most 128 characters) |
+| `created` | Valid UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` |
+| `expires` | Same timestamp form, strictly after creation and at most 900 seconds later |
 
 Canonical request encoding uses RFC 8785 (JSON Canonicalization Scheme), also called JCS, including its string escaping, nested structure serialization, keys sorted by UTF-16 code units, and absence of insignificant whitespace. The only deviation from JCS is the integers-only rule replacing JCS number handling: integers only in the inclusive range minus 2 to the 53 through plus 2 to the 53, with no floats, no exponents, no leading zeros and no negative zero. Decimal quantities use integers in a stated unit or decimal strings with a field-specific fixed grammar. Creation and expiry timestamps use RFC 3339 UTC with a Z suffix and whole seconds, exactly `YYYY-MM-DDTHH:MM:SSZ`, with valid calendar and time values and no leap seconds.
 
 The service performs these steps on every submission, in order:
 
 1. Strict JSON parse: reject non-UTF-8, duplicate keys at any depth, lone surrogates and nesting deeper than 16; enforce the integer rule and reject unknown fields.
-2. Validate the decoded Unicode scalar values of every key and string value: the service rejects non-NFC input, control characters other than newline and tab, bidi overrides or isolates, noncharacters, and the fixed deny list U+00AD, U+034F, U+061C, U+180E, U+200B through U+200F, U+202A through U+202E, U+2060 through U+206F, and U+FEFF. Noncharacters are U+FDD0 through U+FDEF and every scalar ending in FFFE or FFFF. Reject rather than normalize.
+2. Validate the decoded Unicode scalar values of every key and string value: the service rejects non-NFC input, categories Cf, Zl, Zp, Cs, Co and Cn, Zs other than U+0020, and Cc other than newline and tab. Reject noncharacters U+FDD0 through U+FDEF and every scalar ending in FFFE or FFFF. Reject the explicitly encoded Default Ignorable Code Point ranges: U+00AD, U+034F, U+061C, U+115F through U+1160, U+17B4 through U+17B5, U+180B through U+180F, U+200B through U+200F, U+202A through U+202E, U+2060 through U+206F, U+3164, U+0FE00 through U+FE0F, U+FEFF, U+FFA0, U+FFF0 through U+FFF8, U+1BCA0 through U+1BCA3, U+1D173 through U+1D17A, and U+E0000 through U+E0FFF. Reject rather than normalize. Emoji sequences requiring a variation selector or zero width joiner must be sent without those characters.
 3. Re-serialize with the JCS encoder under the integer rule.
-4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored and displayed; the signed approval record contains the SHA-256 digest of those stored bytes. The display escapes every non-printable or denied scalar as a visible token such as `\u{000A}`, preserving a lossless representation; accepted newline and tab are also displayed as tokens.
+4. Require byte-for-byte equality of the re-serialization with the submitted bytes; the service rejects anything non-canonical. Size accounting uses received bytes. The re-serialized bytes are stored and displayed; the signed approval record contains the SHA-256 digest of those stored bytes. The display renders each top-level field in canonical key order and escapes every character outside printable ASCII as `\u{XXXX}` with uppercase hex and at least four digits. It escapes backslashes and quotes, renders newline as `\n`, and preserves a lossless representation.
 
-Encoding test vectors below illustrate individual JSON values, not complete requests. Timestamp rows apply the timestamp field grammar after JSON validation.
+Encoding test vectors below illustrate individual JSON values except the complete request row. Timestamp rows apply the timestamp field grammar after JSON validation.
 
 | Input bytes | Result | Reason |
 | --- | --- | --- |
 | `{"a":1,"b":2}` | Accepted | Canonical key order |
+| `{"attachments":[],"caller":{"client":"c","issue":"","task":""},"created":"2026-12-10T00:00:00Z","expires":"2026-12-10T00:00:01Z","messages":[{"content":"","role":"user"}],"model":"m","output_max_tokens":1,"route":"r","sampling":{"temperature_milli":0,"top_p_milli":0},"system":"","tools":[{"description":"","name":"Foo","schema":{}},{"description":"","name":"foo","schema":{}}],"version":1}` | Refused | Tool names collide after ASCII case folding |
 | `{"a":"\/"}` | Refused | JCS emits the slash without an escape |
 | `{"a":"\u000A"}` | Refused | JCS uses the short newline escape |
 | `{"a":"\u000a"}` | Refused | JCS uses the short newline escape |
@@ -38,6 +58,8 @@ Encoding test vectors below illustrate individual JSON values, not complete requ
 | `{"a":"e\u0301"}` | Refused | Decoded string is not NFC |
 | `{"a":"\u202e"}` | Refused | Decoded bidi override is denied |
 | `{"a":"\u200b"}` | Refused | Decoded zero-width scalar is denied |
+| `{"a":"\udb40\udc01"}` | Refused | Tag character is denied |
+| `{"a":"\ufe0f"}` | Refused | Variation selector is denied |
 | `{"a":{"b":1,"a":2}}` | Refused | Nested keys are not in JCS order |
 | `{"a":9007199254740992}` | Accepted | Inclusive positive integer boundary |
 | `{"a":-9007199254740992}` | Accepted | Inclusive negative integer boundary |
