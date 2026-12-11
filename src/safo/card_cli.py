@@ -190,7 +190,12 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
     wanted: dict[str, str | None] = {}
     for name, value in (("Kind", args.kind), ("Epic", args.epic), ("Effort", args.effort), ("Status", args.status)):
         if value is not None:
-            wanted[name] = (_epic(value, owner, repo) or value) if name == "Epic" else value
+            if name == "Epic":
+                epic = _epic(value, owner, repo)
+                if epic is None:
+                    raise ConfigError(f"--epic {value!r}: expected #N or owner/repo#N")
+                value = epic
+            wanted[name] = value
     transport = boardmap.gh_transport(ctx.env, run=ctx.run, gh=ctx.which("gh"))
     if dry:
         return _add_dry_run(ctx, board, key, wanted, scale)

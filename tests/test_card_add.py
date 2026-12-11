@@ -326,3 +326,12 @@ def test_the_board_schema_reads_and_checks_effort_points() -> None:
     for bad in bad_scales:
         with pytest.raises(ConfigError):
             _parse_tracking(Reader("board"), {"effort_points": bad})
+
+
+def test_an_invalid_epic_flag_is_refused_before_anything_is_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeBoard(OWNER_PROJECT)
+    code, _out, err = run_add(tmp_path, monkeypatch, fake, "--kind", "Task", "--epic", "soon", "--effort", "S")
+    assert code != 0
+    assert "--epic" in err and "soon" in err
+    assert not fake.calls or all(m == "GET" for m, _p, _b in fake.calls)  # no add, no edit
+    assert 777 not in fake.items

@@ -454,8 +454,8 @@ def add_request(board: BoardMap, key: str) -> Request:
 def add_item(board: BoardMap, transport: Transport, key: str) -> int:
     """Add the issue to the project: one POST, then the new item's id is remembered in `board`. Never replayed.
 
-    UNVERIFIED live: the body (`type`, `owner`, `repo`, `number`) and the `id` of the answer follow the REST
-    docs for adding an item to a user-owned project and have not been sent to the real board by this code.
+    The body (`type`, `owner`, `repo`, `number`) is the documented form for adding an item to a user-owned
+    project (docs.github.com/en/rest/projects/items, read 2026-12-11) and was sent to the real board once.
     """
     request = add_request(board, key)
     reply = _send(request, transport, key)
