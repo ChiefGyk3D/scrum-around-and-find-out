@@ -677,6 +677,7 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         "_HEREDOC_COMPONENT",
         # the false-positive narrowing helpers (#1010): they only relax a verdict the detectors already gave
         "_LITERAL_VALUE", "_PLAIN_REFERENCE", "_LIST_MARKER", "_NAME_WORD", "_PLAIN_OUTER", "_SCRIPT_REFUSED",
+        "_WHOLE_REFERENCE", "_DECLARE_OPTION", "_PIECES",
     }  # fmt: skip
     in_prefilter = {id(p) for _, p in gb.PREFILTER}
     compiled = {n: v for n, v in vars(gb).items() if isinstance(v, re.Pattern)}

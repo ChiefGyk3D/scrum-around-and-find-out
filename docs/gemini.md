@@ -253,9 +253,14 @@ runs the secret tool with an explicit project and config (neither the Gemini one
 whose script is one single-quoted argument is not denied for the `$NAME` references inside the script; the script may hold
 no substitution, assignment, `eval`, escape or second secret-tool call. (2) Hex, octal or unicode escapes inside a quoted
 grep pattern (a plain `grep`, `egrep`, `fgrep`, `rg` or `git grep` segment of a one-line command with no `$` or backtick)
-are patterns and build no word, so they are not denied. (3) In a brief, a variable that is the command word counts as a
-built Gemini command only when the brief assigns it something that could be a piece of the Gemini surface (or something
-the guard cannot read); and a capitalized prose sentence that names Gemini beside a `$` or an escape is not a command.
+are patterns and build no word, so they are not denied, provided the grep prints no matched text (no `-o` or other
+option off a short list) and every later command in the line is a plain line filter or counter. (3) In a brief, a variable
+that is the command word counts as a built Gemini command unless the expansion is the whole word and every assignment of
+the name in the brief is a plain literal with no slash and no piece of the Gemini surface; a nameref anywhere in the brief
+resolves nothing, and every assigned value, quoted or not, is checked for surface pieces. A sentence that names Gemini
+beside a `$` or an escape is not a command only when its first word, lower-cased, is plain letters and no exec wrapper,
+shell, interpreter or network tool, it has four or more words with an English function word, and it has no `safo` word or
+Gemini option; capitalization decides nothing.
 The golden corpus `tests/fixtures/gemini_corpus.json` pins the deny and allow verdicts, and CI fails if a pinned deny
 becomes an allow or the corpus shrinks.
 

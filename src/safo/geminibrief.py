@@ -1023,13 +1023,25 @@ def _risk_line(norm: str, low: str) -> bool:
 
 
 _SURFACE_WORDS = ("gemini", "safo", "genai", "generativelanguage", "googleapis", "google", "prd_paid")
-_LITERAL_VALUE = re.compile(r"[A-Za-z0-9_./:+,@%-]*(?=\s|$)")
+_LITERAL_VALUE = re.compile(r"[A-Za-z0-9_.:+,@%-]*(?=\s|$)")  # no slash: a path could end in a surface word
+_WHOLE_REFERENCE = re.compile(r"\$[A-Za-z_]\w*")
+_DECLARE_OPTION = re.compile(
+    r"(?<![\w-])(?:declare|local|typeset|export|readonly)\s+((?:-\w+\s+)+)([A-Za-z_]\w*)"
+)  # a name declared with an option: a nameref hides what it points at
+_PIECES = re.compile(r"[^a-z0-9_]+")
+_STOPWORDS = frozenset(
+    {"the", "a", "an", "is", "are", "to", "of", "in", "for", "that", "this", "it", "as", "by", "with", "or", "and"}
+    | {"from", "when", "not", "be", "on", "at", "if", "so", "no", "any", "all", "then", "than"}
+)
 _PLAIN_REFERENCE = re.compile(r"\$[A-Za-z_]\w*")
 _LIST_MARKER = re.compile(r"[-*+]|\d{1,3}[.)]")
 _RUNNERS = frozenset(
     {"safo", "gemini", "python", "python3", "node", "nodejs", "npx", "uvx", "uv", "pipx", "bash", "sh", "zsh", "dash"}
     | {"ksh", "env", "sudo", "command", "exec", "nohup", "time", "xargs", "eval", "curl", "wget", "go", "deno", "bun"}
     | {"ruby", "perl", "php", "npm", "pnpm", "yarn", "source", "alias", "export", "declare", "local", "readonly"}
+    | {"echo", "printf", "cat", "tee", "sed", "awk", "find", "flock", "ssh", "su", "doas", "watch", "parallel", "make"}
+    | {"nice", "timeout", "stdbuf", "setsid", "ionice", "chroot", "taskset", "strace", "git", "gh", "docker", "podman"}
+    | {"builtin", "do", "then", "else", "elif", "if", "while", "until", "csh", "tcsh", "fish", "pwsh", "lua"}
 )
 
 
@@ -1045,13 +1057,17 @@ def _benign_variables(stripped: list[str]) -> set[str]:
     for text in stripped:
         for pattern in (_PRINTF_NAME, _LOOP_NAME, _READ_NAME):
             bad.update(m.group(1) for m in pattern.finditer(text))
+        for d in _DECLARE_OPTION.finditer(text):
+            if "n" in d.group(1):
+                return set()  # a nameref anywhere: nothing is resolved
+            bad.add(d.group(2))
         for m in _ASSIGNED.finditer(text):
             names.add(m.group(1))
-            literal = _LITERAL_VALUE.match(text, m.end())
-            if literal is None:
+            if _LITERAL_VALUE.match(text, m.end()) is None:
                 bad.add(m.group(1))
-            else:
-                values.append(literal.group(0).lower())
+            rest = text[m.end() :].split(None, 1)
+            raw = rest[0].lower() if rest else ""  # quoted or not, every value is checked for surface fragments
+            values.extend(piece for piece in (raw, *_PIECES.split(raw)) if piece)
     for value in values:
         if any(value in word or word in value for word in _SURFACE_WORDS):
             return set()
@@ -1063,22 +1079,29 @@ def _plain_references(text: str) -> list[str] | None:
     substitution, no backtick, no special parameter); None otherwise."""
     if "`" in text or text.count("$") != len(_PLAIN_REFERENCE.findall(text)):
         return None
+    if any("$" in word and _WHOLE_REFERENCE.fullmatch(word) is None for word in text.split()):
+        return None  # an expansion glued to other text is not the whole word: nothing resolves it
     return [m.group(0)[1:] for m in _PLAIN_REFERENCE.finditer(text)]
 
 
 def _is_prose(words: list[Tok]) -> bool:
-    """True when the words read as a sentence about Gemini and not a command that runs it (#1010): after list markers
-    and assignments the first word is a capitalized plain word (a trailing colon or comma allowed; a command is lower
-    case), not a program that runs other things or the Gemini client itself, and no word is the wrapper.
-    Any doubt is False, which keeps the line a candidate command."""
+    """True when the words read as a sentence about Gemini and not a command that runs it (#1010). Capitalization
+    decides nothing. After list markers and assignments the first word must be plain lower-cased letters (a trailing
+    colon or comma allowed) with no quote, expansion or escape, and not any exec wrapper, shell, interpreter, network
+    tool or the Gemini client; there are at least four words, one an ordinary English function word; and no word is
+    the wrapper. Any doubt is False, which keeps the line a candidate command."""
     items = [t for t in words if not t.op]
     while items and (_LIST_MARKER.fullmatch(items[0].value) or _ASSIGNMENT_WORD.match(items[0].value)):
         items = items[1:]
-    if not items or any(_is_safo(t.value) for t in items):
+    if len(items) < 4 or any(_is_safo(t.value) for t in items):
         return False
     first = items[0]
-    word = first.value.rstrip(":,")
-    return not first.quoted and re.fullmatch(r"[A-Z][a-z]+", word) is not None and word.lower() not in _RUNNERS
+    word = first.value.rstrip(":,").lower()
+    if first.quoted or "$" in first.value or "`" in first.value or CONCEAL.search(first.value.lower()):
+        return False
+    if re.fullmatch(r"[a-z]+", word) is None or word in _RUNNERS or _NETWORK_TOOL.fullmatch(word) is not None:
+        return False
+    return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
 
 
 def _prose_line(text: str, low: str) -> bool:
@@ -1344,10 +1367,38 @@ _NESTED_SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
 _SCRIPT_REFUSED = re.compile(r"\$\(|\$\{|`|\\|(?<![\w-])(?:eval|source|exec)(?![\w-])|(?<![\w.\-/])[A-Za-z_]\w*\+?=")
 
 
+_GREP_SHORT = frozenset("EPFGivnwcxlLsqHhIaz")  # no -o and nothing else that prints or rewrites matched text
+_GREP_RECURSIVE = frozenset("rR")  # for rg these mean replace, so they are refused there
+_GREP_LONG = frozenset(
+    {"--recursive", "--ignore-case", "--count", "--line-number", "--files-with-matches", "--extended-regexp"}
+    | {"--perl-regexp", "--fixed-strings", "--no-messages", "--quiet", "--word-regexp", "--invert-match"}
+    | {"--with-filename", "--no-filename", "--files-without-match", "--text", "--"}
+)
+_SAFE_AFTER = frozenset({"wc", "head", "tail", "sort", "uniq", "nl", "cat", "echo", "true", "cd", "ls"} | _GREP_WORDS)
+
+
+def _grep_prints_only_whole_lines(words: list[Tok], command: str) -> bool:
+    """True when every option of the grep command (`git grep` included) is on the short list that only selects or
+    counts lines: no `-o`, `--only-matching`, rg replacement or any option the list does not name."""
+    start = 2 if words[0].value == "git" else 1
+    for t in words[start:]:
+        raw = command[t.start : t.end]
+        if t.quoted or t.mixed or not raw.startswith("-") or raw == "-":
+            continue  # an operand: a quoted pattern or a path
+        if raw.startswith("--"):
+            if raw not in _GREP_LONG:
+                return False
+        elif not all(c in _GREP_SHORT or (c in _GREP_RECURSIVE and words[0].value != "rg") for c in raw[1:]):
+            return False
+    return True
+
+
 def _escapes_only_in_grep_patterns(command: str) -> bool:
     """True only when every escape sequence (hex, octal, unicode) in the command sits in a quoted argument of a grep
     command (#1010), where it is a pattern and builds no word. Strict: one line, no `$` and no backtick anywhere, only
-    the operators `|`, `||`, `&&` and `;`, and a command word that is a plain grep (or `git grep`). Any other command
+    the operators `|`, `||`, `&&` and `;`, and a command word that is a plain grep (or `git grep`). The grep may not
+    print matched text (no `-o` or any option off the short list), and every command after it must be a plain line
+    filter or counter, so the output never reaches a runner, a shell or a network or secret tool. Any other command
     that holds an escape, an escape in an unquoted or half-quoted word, or any doubt is False."""
     if "\n" in command or "$" in command or "`" in command:
         return False
@@ -1362,8 +1413,10 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
             segments.append([])
         else:
             segments[-1].append(t)
-    seen = False
-    for words in segments:
+    last = -1
+    for index, words in enumerate(segments):
+        if not words:
+            return False
         if not any(CONCEAL.search(command[t.start : t.end].lower()) for t in words):
             continue
         first = words[0]
@@ -1374,13 +1427,20 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
                 return False
         elif first.value not in _GREP_WORDS:
             return False
+        if not _grep_prints_only_whole_lines(words, command):
+            return False
         for t in words:
             raw = command[t.start : t.end]
-            if CONCEAL.search(raw.lower()):
-                if t.mixed or not t.quoted or raw[0] not in "'\"" or raw[-1] != raw[0]:
-                    return False
-                seen = True
-    return seen
+            if CONCEAL.search(raw.lower()) and (t.mixed or not t.quoted or raw[0] not in "'\"" or raw[-1] != raw[0]):
+                return False
+        last = index
+    if last < 0:
+        return False
+    for words in segments[last + 1 :]:
+        first = words[0]
+        if first.quoted or first.mixed or first.value not in _SAFE_AFTER:
+            return False
+    return True
 
 
 def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> bool:
