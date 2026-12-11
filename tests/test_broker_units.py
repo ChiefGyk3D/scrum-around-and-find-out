@@ -25,7 +25,12 @@ ALL_REQUIRED = [(unit, r) for unit, rows in REQUIRED_BY_UNIT.items() for r in ro
 
 
 def test_the_unit_files_exist_and_are_collected() -> None:
-    assert sorted(p.name for p in UNIT_DIR.iterdir()) == sorted(REQUIRED_BY_UNIT)
+    approval_units = {
+        "safo-approval-broker-approver.socket",
+        "safo-approval-broker-clients.socket",
+        "safo-approval-broker.service",
+    }  # Their own service and socket contracts are checked in test_approvalbroker_server.
+    assert {p.name for p in UNIT_DIR.iterdir()} == set(REQUIRED_BY_UNIT) | approval_units
     assert len(ALL_REQUIRED) > 50  # the guard looks at something
 
 

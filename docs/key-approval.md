@@ -1,7 +1,7 @@
 # Hardware-key model approval design
 
 
-The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. Set it with `safo approve policy --floor key`.
 
 ## Guided setup
 
@@ -21,7 +21,9 @@ Check readiness.
 
 Select a different method later with `safo approve method`. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
 
-The configuration directory belongs to the owner's account. A process able to rename files there can already delete or overwrite the configuration. After a successful edit, cleanup checks the displaced copy's digest before removing it; this is a best-effort safeguard for unrelated files, not a security boundary, because a rename can occur between the check and removal. The typed phrase helps prevent accidents. To protect against weakening the approval method, use the root-owned policy floor, added by a later change.
+The policy command checks basic access control lists on the policy directory, its ancestors, and any existing policy before proceeding. Extended or default entries, unavailable access control list tools, and multiple links to a policy cause it to refuse. The privileged transaction repeats these checks and verifies the replacement before reporting success.
+
+The configuration directory belongs to the owner's account. A process able to rename files there can already delete or overwrite the configuration. After a successful edit, cleanup checks the displaced copy's digest before removing it; this is a best-effort safeguard for unrelated files, not a security boundary, because a rename can occur between the check and removal. The typed phrase helps prevent accidents. To protect against weakening the approval method, use the root-owned policy floor set by `safo approve policy --floor key`.
 
 Rehearsal checklist:
 
@@ -271,6 +273,9 @@ An internal method write without the identity and digest needed to guard an exis
 
 If syncing the directory fails after a method update, the command reports `written, but syncing the directory failed` with the error name and asks you to check the file. The change is in place but durability is not confirmed; the backup is kept.
 
+The `safo approve policy --floor key --print-script` command prints the policy transaction for review. Run `safo approve policy --floor key` to review and apply it.
+
+Applying the key policy floor requires an enrolled key with a usable local private handle. At a terminal, the command asks the key to sign a fresh readiness message; enter the PIN and touch the key. It verifies the signature against the roster and discards the proof without creating an approval. A failed proof prevents installation. The installer revalidates the trust roster and revocation list under the directory lock before replacing the policy. Review with `--check` or `--print-script` without signing. To override this check, pass `--i-understand-lockout` and type the displayed lockout phrase; every gated dispatch may be denied until root removes the policy. Enroll a spare on a separate device before applying the floor.
 ### Signing failures
 
 The signing tool's error output remains visible, including its touch prompt. After a failed attempt, the command reports whether the challenge can be retried or needs replacing.
