@@ -1,7 +1,7 @@
 # Set up model approval with a hardware key
 
 
-The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. A reviewed policy command is tracked in SAFO issue 973.
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. Set it with `safo approve policy --floor key` after reviewing the displayed transaction.
 
 ## Guided setup
 
@@ -124,20 +124,16 @@ Failures use these fixed messages and refuse approval:
 
 ## Step 3: Optional root-owned policy
 
-The implemented policy adds gated models and requires key approval as a floor that user configuration cannot weaken.
-Agents never run these steps. Enroll a key first: the existing setup script requires a nonempty signer roster. The owner can create or replace the policy using the commands below; this matches the script’s default floor and model. The script requires an existing nonempty signer roster, backs up an existing policy (overwriting the named backup), writes the default, sets its ownership and permissions, then reads it back and displays any matching approval status. It does not create the policy directory. It does not verify the status or automatically restore the policy on failure.
+The optional policy requires key approval as a floor that user configuration cannot weaken.
+Enroll and test a key first. The owner can create the floor in a terminal:
 
 ```sh
-sudo sh -c 'if [ -e /etc/safo/approval-policy.json ]; then cp -p /etc/safo/approval-policy.json /etc/safo/approval-policy-backup; fi'
-sudo tee /etc/safo/approval-policy.json > /dev/null <<'EOF'
-{"version":1,"method_floor":"key","gated_models":["opus"]}
-EOF
-sudo chmod 644 /etc/safo/approval-policy.json
-sudo chown root:root /etc/safo/approval-policy.json
-sudo cat /etc/safo/approval-policy.json
+safo approve policy --floor key
 ```
 
-The version must be 1, the method floor must be `key`, and gated models must be a list of nonempty model names.
+Before displaying the transaction, the command asks an enrolled key to sign a fresh readiness message; enter the PIN and touch the key. It verifies the signature against the roster and discards the proof without creating an approval. A failed proof prevents installation; the explicit lockout override requires its typed phrase. The command displays the transaction and asks for confirmation before the sudo preflight and apply. The policy directory must already exist with root ownership and mode 755. The transaction checks that the policy is still absent, creates it atomically, verifies its contents and metadata, and removes it if its read-back fails. The command then checks the policy again using the policy reader. An existing key floor is left unchanged; an invalid policy is refused. Use `--print-script` to review the transaction without applying it.
+
+Change note (#973): the owner can apply the initial key floor from the terminal with a guarded transaction.
 
 
 ## Residual risks
@@ -172,3 +168,5 @@ absent or empty trust directory and refuses existing trust files, including
 links. The generated script checks the parent path, creates the roster and an
 empty revocation list, and checks their contents and permissions. On failure it
 removes files it created and preserves a pre-existing empty directory.
+
+The policy transaction syncs the replacement and its directory before reporting a verified read-back. A sync failure stops the transaction and triggers rollback.
