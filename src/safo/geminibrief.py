@@ -1432,7 +1432,8 @@ def _plain_filter_after(words: list[Tok], command: str) -> bool:
         for t in words[1:]:
             numeric = _NUMBER_OPTION.fullmatch(t.value) or (first.value in ("head", "tail") and t.value == "-n")
             option = t.value.startswith("-") and t.value != "-" and not numeric
-            if option and (t.quoted or t.mixed or t.value.startswith("--") or not all(c in letters for c in t.value[1:])):
+            bad = t.quoted or t.mixed or t.value.startswith("--") or not all(c in letters for c in t.value[1:])
+            if option and bad:
                 return False
     else:
         return False
