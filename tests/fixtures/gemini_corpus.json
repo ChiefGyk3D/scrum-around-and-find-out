@@ -316,6 +316,76 @@
    "text": "git grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
   },
   {
+   "id": "s-deny-r6-git-global-option-before-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "git global options before the subcommand hide the grep (round 6, 2)",
+   "text": "git -C d grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
+  },
+  {
+   "id": "s-deny-r6-git-no-pager-before-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "git --no-pager before the subcommand (round 6, 2)",
+   "text": "git --no-pager grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
+  },
+  {
+   "id": "s-deny-r6-env-wrapper-git-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a wrapper and an assignment before git grep (round 6, 2)",
+   "text": "env X=1 git grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
+  },
+  {
+   "id": "s-deny-r6-quoted-git-command-word",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a quoted command word hides git (round 6, 2)",
+   "text": "'git' grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
+  },
+  {
+   "id": "s-deny-r6-backslash-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a backslash in the command word hides grep (round 6, 2)",
+   "text": "echo go; \\grep -oP '\\x63url' f"
+  },
+  {
+   "id": "s-deny-r6-wrapped-plain-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a wrapper before a grep is not a plain grep (round 6, 2)",
+   "text": "echo go; command grep -oP '\\x63url' f"
+  },
+  {
+   "id": "b-deny-r6-alias-second-name",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "one alias command defines two names; the second is a capitalized word (round 6, 1)",
+   "text": "alias a=true Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r6-alias-after-double-dash",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias defined after an option and a double dash (round 6, 1)",
+   "text": "alias -- Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r6-alias-quoted-name",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a quoted alias name (round 6, 1)",
+   "text": "alias 'Check=true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r6-alias-unreadable-line",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias word in a line the lexer cannot read makes every prose starter a callable (round 6, 1)",
+   "text": "alias Check='true\nCheck the gemini $Y for the run\n"
+  },
+  {
    "id": "s-deny-r5-git-grep-short-abbreviation",
    "kind": "shell",
    "expect": "deny",

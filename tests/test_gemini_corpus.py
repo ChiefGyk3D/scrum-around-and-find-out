@@ -11,7 +11,7 @@ import gemini_corpus as corpus
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 115
+MIN_ENTRIES = 125
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -58,6 +58,16 @@ BASELINE = {
     "s-deny-a-chained-after": "deny",
     "s-allow-b-grep-hex-pipe-wc": "allow",
     "s-deny-r5-git-grep-abbreviated-pager-option": "deny",
+    "s-deny-r6-git-global-option-before-grep": "deny",
+    "s-deny-r6-git-no-pager-before-grep": "deny",
+    "s-deny-r6-env-wrapper-git-grep": "deny",
+    "s-deny-r6-quoted-git-command-word": "deny",
+    "s-deny-r6-backslash-grep": "deny",
+    "s-deny-r6-wrapped-plain-grep": "deny",
+    "b-deny-r6-alias-second-name": "deny",
+    "b-deny-r6-alias-after-double-dash": "deny",
+    "b-deny-r6-alias-quoted-name": "deny",
+    "b-deny-r6-alias-unreadable-line": "deny",
     "s-deny-r5-git-grep-short-abbreviation": "deny",
     "s-deny-r5-rg-abbreviated-pre": "deny",
     "s-deny-r5-grep-abbreviated-only-matching": "deny",

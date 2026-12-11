@@ -1034,7 +1034,7 @@ _PROSE_STARTERS = frozenset(  # English sentence starters only; no word here nam
     | {"here", "what", "why", "how", "our", "we", "please", "also", "after", "before", "keep", "never", "always"}
     | {"only", "it", "its"}
 )
-_ALIAS_NAME = re.compile(r"(?<![\w-])alias\s+(?:-\w+\s+)*([A-Za-z_]\w*)")
+_ALIAS_WORD = re.compile(r"(?<![\w-])alias(?![\w-])")
 _DECLARE_WORD = re.compile(r"(?<![\w-])(?:declare|local|typeset|export|readonly)(?![\w-])")
 _PIECES = re.compile(r"[^a-z0-9_]+")
 _STOPWORDS = frozenset(
@@ -1121,6 +1121,30 @@ def _is_prose(words: list[Tok], callables: frozenset[str]) -> bool:
     return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
 
 
+def _defined_callables(stripped: list[str]) -> frozenset[str]:
+    """Every word the brief defines as a function (`name()` or `function name`) or an alias, lower-cased (#1010). Each
+    line with an `alias` word is lexed: every operand after it (past `--` and option tokens) names an alias, taken
+    before any `=` with quotes removed, so one command can define several. An `alias` word in a line the lexer cannot
+    read, or one with a quote or escape inside the word, fails closed: every prose starter counts as defined."""
+    found: set[str] = set()
+    for text in stripped:
+        found.update(re.sub(r"\(\)|function|\s", "", m.group(0)).lower() for m in _FUNCTION.finditer(text))
+        if not _ALIAS_WORD.search(re.sub(r"[\\'\"]", "", text)):
+            continue
+        tokens = _lex(text)
+        if tokens is None:
+            return frozenset(found | _PROSE_STARTERS)
+        in_alias = False
+        for t in tokens:
+            if t.op:
+                in_alias = False
+            elif _core(t.value) == "alias" and not t.mixed:
+                in_alias = True
+            elif in_alias and not t.value.startswith("-"):
+                found.add(t.value.partition("=")[0].strip().lower())
+    return frozenset(found)
+
+
 def _runs_defined_callable(text: str, callables: frozenset[str]) -> bool:
     """True when a command word of the line (the first word of a command, past assignments) is a function or alias the
     brief defines, compared case-insensitively. A line the lexer cannot read counts as running one (fail closed)."""
@@ -1187,9 +1211,7 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
     if len(names) > MAX_VARIABLES:
         return [("more variables than can be followed", 1, "always")]
     benign = _benign_variables(stripped)
-    callables = frozenset(  # every function and alias the brief defines, case-insensitive (#1010)
-        re.sub(r"\(\)|function|\s", "", m.group(0)).lower() for text in stripped for m in _FUNCTION.finditer(text)
-    ) | frozenset(m.group(1).lower() for text in stripped for m in _ALIAS_NAME.finditer(text))
+    callables = _defined_callables(stripped)
     for number, text in enumerate(stripped, 1):
         if not text.strip():
             continue
@@ -1478,14 +1500,26 @@ def _plain_filter_after(words: list[Tok], command: str) -> bool:
     return True
 
 
+_WRAPPER_WORDS = _PREFIX_WORDS | frozenset(
+    {"nice", "timeout", "stdbuf", "setsid", "ionice", "flock", "doas", "su", "watch"}
+)
+_GIT_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+
+
 def _grep_option_refused(command: str) -> bool:
     """True when a command of the line is a grep-family command (`grep`, `egrep`, `fgrep`, `zgrep`, `rg` or `git grep`)
-    with an option that is not exactly on the lists: a long option must be a complete listed name (git accepts
+    that is not a plain, unwrapped one with options exactly on the lists (#1010). The command word is normalized the
+    way the classifier does: assignments and wrapper words (`env`, `sudo`, `command`, `nohup`, ...) with their options
+    are stripped and git global options (`-C dir`, `-c kv`, `--no-pager`, `--git-dir=...`) are skipped to reach the
+    subcommand. A grep-family command that needed any of that, or whose command word is quoted or has a backslash, is
+    refused, and so is a line the lexer cannot read. A long option must be a complete listed name (git accepts
     abbreviations, so a prefix is refused), every short cluster letter must be listed, and a quoted or half-quoted
-    option is refused. Runs before any clearing path, so no proof can allow what the option check refuses."""
+    option is refused. Runs before any clearing path, so no proof can allow what this refuses."""
     tokens = _lex(command)
     if tokens is None:
-        return False
+        return True
     segments: list[list[Tok]] = [[]]
     for t in tokens:
         if t.op:
@@ -1493,17 +1527,30 @@ def _grep_option_refused(command: str) -> bool:
         else:
             segments[-1].append(t)
     for words in segments:
-        words = [t for t in words if not _ASSIGNMENT_WORD.match(t.value)]
-        if not words or words[0].quoted:
+        wrapped = False
+        while words and (_ASSIGNMENT_WORD.match(words[0].value) or words[0].value.lower() in _WRAPPER_WORDS):
+            wrapped = wrapped or not _ASSIGNMENT_WORD.match(words[0].value)
+            words = words[1:]
+            while words and words[0].value.startswith("-"):
+                words = words[1:]
+        if not words:
             continue
-        first = words[0].value
-        if first == "git" and len(words) > 1 and words[1].value == "grep":
-            start = 2
-        elif first in _GREP_WORDS:
-            start = 1
-        else:
+        first = words[0]
+        family = first.value in _GREP_WORDS or first.value == "git"
+        if (first.quoted or first.mixed) and family:
+            return True
+        if not family:
             continue
-        if not _options_allowed(words, start, _GREP_SHORT, _GREP_LONG, first == "rg"):
+        start = 1
+        skipped = False
+        if first.value == "git":
+            while start < len(words) and words[start].value.startswith("-"):
+                skipped = True
+                start += 2 if words[start].value in _GIT_VALUE_OPTIONS else 1
+            if start >= len(words) or words[start].value != "grep":
+                continue
+            start += 1
+        if wrapped or skipped or not _options_allowed(words, start, _GREP_SHORT, _GREP_LONG, first.value == "rg"):
             return True
     return False
 
