@@ -256,7 +256,7 @@ than this change.
 
 **Effort as a number.** When the board's Effort field is a number (story points), `safo card add` sends a positive
 whole number as it is (`--effort 5`, or `Effort: 5` in the issue header) and turns a size letter (`Effort: M`) into points
-through `rules.tracking.effort_points`. The default scale is XS=1, S=2, M=3, L=5, XL=8; set the key to use your own
+through the `effort_points` key of `tracking` in the board file. The default scale is XS=1, S=2, M=3, L=5, XL=8; set the key to use your own
 (1 to 20 labels of letters or digits, each 1 to 1000 points; a label left out is refused). A value that is neither a
 number nor in the scale is refused before the card is added. The number goes to GitHub as a JSON number. A single-select
 Effort field keeps taking option names. The audit still reads only whether the field holds a value.

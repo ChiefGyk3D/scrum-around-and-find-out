@@ -98,7 +98,7 @@ shape of the fields listing (option `name` as a string or `{"raw": ...}`); a dif
 
 Puts an existing issue on the project board and sets its fields. A flag wins; Kind, Epic and Effort not given are read
 from the issue's header lines (`Kind: X`, `Epic: #N`, `Effort: Y`, the first paragraph of the body only). Epic is stored
-as `owner/repo#N`. A number Effort field (story points) takes a positive whole number or a size letter through the board file's `rules.tracking.effort_points` scale (default XS=1 S=2 M=3 L=5 XL=8; see no-hidden-work.md); it is sent as a JSON number. Status has no header line and is set only with `--status`. Calls: issue read (only when a header
+as `owner/repo#N`. A number Effort field (story points) takes a positive whole number or a size letter through the board file's `effort_points` scale (under `tracking`) (default XS=1 S=2 M=3 L=5 XL=8; see no-hidden-work.md); it is sent as a JSON number. Status has no header line and is set only with `--status`. Calls: issue read (only when a header
 value is needed), one field-list read the first time a project is used, one POST to add, one PATCH. The board is never
 listed and nothing is replayed. A value the board has no option for is refused before the add is sent. If the PATCH
 fails the card stays on the board and in the map; edit it with `safo card owner/repo#N Field=Value`.

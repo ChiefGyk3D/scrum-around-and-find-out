@@ -322,6 +322,7 @@ def test_the_board_schema_reads_and_checks_effort_points() -> None:
     assert dict(Tracking().effort_points) == {"XS": 1, "S": 2, "M": 3, "L": 5, "XL": 8}
     got = _parse_tracking(Reader("board"), {"effort_points": {"S": 1, "Big": 13}})
     assert dict(got.effort_points) == {"S": 1, "Big": 13}
-    for bad in ({"S": 0}, {"S": "2"}, {"S": True}, {"a b": 1}, {}, []):
+    bad_scales: list[object] = [{"S": 0}, {"S": "2"}, {"S": True}, {"a b": 1}, {}, []]
+    for bad in bad_scales:
         with pytest.raises(ConfigError):
             _parse_tracking(Reader("board"), {"effort_points": bad})
