@@ -154,7 +154,7 @@ Limits:
 
 - five hour window: percent used, read from the session files
 - weekly window: percent used, read from the session files
-- cyber argv: --cyber-access-program daybreak_blue -c daybreak=true
+- cyber argv: ['--cyber-access-program', 'daybreak_blue', '-c', 'daybreak=true']
 
 Constraints:
 

@@ -78,13 +78,13 @@ class Agent:
     role: str
     model: str = ""
     approval_required: bool = False
-    limits: tuple[tuple[str, str], ...] = ()
+    limits: tuple[tuple[str, Any], ...] = ()
     strengths: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
     endpoints: tuple[Endpoint, ...] = ()
     profile: Profile | None = None  # how to brief this agent, each claim tied to a pointer to evidence
 
-    def limit(self, key: str) -> str | None:
+    def limit(self, key: str) -> Any:
         return next((v for k, v in self.limits if k == key), None)
 
 
@@ -706,7 +706,7 @@ def parse_agents(
                 r.string(m["role"], f"{path}.role"),
                 r.string(m.get("model", ""), f"{path}.model", empty=True),
                 approval,
-                tuple((str(k), str(v)) for k, v in limits_raw.items()),
+                tuple((str(k), v if k == "cyber_argv" else str(v)) for k, v in limits_raw.items()),
                 _strings(r, m.get("strengths"), f"{path}.strengths"),
                 _strings(r, m.get("constraints"), f"{path}.constraints"),
                 endpoints,

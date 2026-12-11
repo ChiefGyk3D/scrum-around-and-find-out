@@ -106,7 +106,7 @@ agents:
     kind: codex
     model: gpt-6-sol
     role: Security review, adversarial review and the reports about that work, on the cyber-program tier only; never general writing or code.
-    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files", cyber_argv: "--cyber-access-program daybreak_blue -c daybreak=true"}
+    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files", cyber_argv: ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]}
     constraints:
       - "Run only through safo-codex-run with a security class: it adds the cyber program flag and never drops it."
       - "When it is short of headroom there is no fallback: stop and report, never another model (the owner decides)."

@@ -1571,3 +1571,19 @@ def test_real_systemd_slice() -> None:
         check=True,
     )
     assert slice_name in result.stdout
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=false"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak="],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", 'daybreak="true"'],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--cyber-access-program=daybreak_blue"],
+    ],
+)
+def test_security_tier_rejects_ambiguous_flags(flags: list[str]) -> None:
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("security", ["-m", "gpt-6-sol", *flags])

@@ -526,7 +526,12 @@ def hop_data(chain: list[tuple[str, bool]], shape: str, cycle_back: bool = False
         data["agents"][name] = copy.deepcopy(data["agents"]["codex"])
         if cyber:
             data["agents"][name]["model"] = APPROVED
-            data["agents"][name]["limits"]["cyber_argv"] = "--cyber-access-program daybreak_blue -c daybreak=true"
+            data["agents"][name]["limits"]["cyber_argv"] = [
+                "--cyber-access-program",
+                "daybreak_blue",
+                "-c",
+                "daybreak=true",
+            ]
         if i + 1 < len(chain):
             data["thresholds"].append({"agent": name, "meter": "five_hour", "above": 50, "then": chain[i + 1][0]})
     if cycle_back:
@@ -655,7 +660,7 @@ def test_a_long_chain_and_a_cycle_finish_quickly_at_load_and_resolve() -> None:
     start = time.monotonic()
     check_agents_document(top)  # a 400-agent cycle with no cyber agent: allowed, and not a hang
     top["agents"]["a399"]["model"] = APPROVED
-    top["agents"]["a399"]["limits"] = {"cyber_argv": "--cyber-access-program daybreak_blue -c daybreak=true"}
+    top["agents"]["a399"]["limits"] = {"cyber_argv": ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]}
     with pytest.raises(CyberTierError):
         check_agents_document(top)
     base = parse_agents(secure_data())
@@ -735,7 +740,7 @@ def _ollama_security_data(models: list[str]) -> dict[str, Any]:
     data = secure_data()
     agent = copy.deepcopy(data["agents"]["ollama"])
     agent["model"] = APPROVED
-    agent["limits"]["cyber_argv"] = "--cyber-access-program daybreak_blue -c daybreak=true"
+    agent["limits"]["cyber_argv"] = ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
     agent["endpoints"] = [e for e in agent["endpoints"] if "general" in e["roles"]]
     agent["endpoints"][0].update(models=list(models), protected_models=[], loaded_num_ctx={})
     data["agents"]["ollama-cyber"] = agent
@@ -866,3 +871,35 @@ def test_security_argv_refuses_missing_flags_and_dead_aliases(missing: str) -> N
         argv[1] = f"gpt-daybreak-{missing}-latest"
     with pytest.raises(codexrun.CodexRunError, match="gpt-6-sol"):
         codexrun.check_tier("security", argv)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=false"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak="],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", 'daybreak="true"'],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--cyber-access-program=daybreak_blue"],
+    ],
+)
+def test_cyber_flags_reject_ambiguous_arguments(flags: list[str]) -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    assert not is_cyber_model("gpt-6-sol", flags)
+
+
+def test_cyber_flags_allow_either_order_and_unrelated_settings() -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    assert is_cyber_model(
+        "gpt-6-sol", ["-c", "other=value", "-c", "daybreak=true", "--cyber-access-program", "daybreak_blue"]
+    )
+
+
+@pytest.mark.parametrize("value", ["--cyber-access-program daybreak_blue -c daybreak=true", [["-c"]], ["-c", 1]])
+def test_declared_flags_require_a_flat_string_list(value: object) -> None:
+    from safo.cyber_tier import _declared_flags
+
+    assert _declared_flags({"cyber_argv": value}) == []

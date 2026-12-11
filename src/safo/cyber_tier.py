@@ -84,17 +84,23 @@ def names_cyber_tier(value: object) -> bool:
 def is_cyber_model(model: object, argv: Iterable[str] = ()) -> bool:
     """Identify the approved model only when both explicit tier flags accompany it."""
     args = list(argv)
+    args = args[: args.index("--")] if "--" in args else args
+    # Codex accepts these two flag pairs in either order.
+    programs = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--cyber-access-program"]
+    settings = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-c"]
+    daybreak = [setting for setting in settings if setting.partition("=")[0] == "daybreak"]
     return (
         model == CYBER_MODEL
         and args.count("--cyber-access-program") == 1
-        and any(args[i : i + 2] == list(CYBER_FLAGS[:2]) for i in range(len(args)))
-        and sum(args[i : i + 2] == list(CYBER_FLAGS[2:]) for i in range(len(args))) == 1
+        and programs == ["daybreak_blue"]
+        and not any(arg.startswith("--cyber-access-program=") for arg in args)
+        and daybreak == ["daybreak=true"]
     )
 
 
 def _declared_flags(limits: Mapping[str, Any]) -> list[str]:
-    value = limits.get("cyber_argv", "")
-    return value.split() if isinstance(value, str) else []
+    value = limits.get("cyber_argv")
+    return value if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
 
 
 def _label(task_class: object) -> str:
