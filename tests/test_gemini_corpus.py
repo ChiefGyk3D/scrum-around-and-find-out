@@ -6,14 +6,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 import gemini_corpus as corpus
 
 # BASELINE-BEGIN
 # The floor lives HERE, in code, not in the fixture: editing the fixture alone can neither drop an entry nor lower
 # this number. Adding entries means adding them to BASELINE in the same change, which a reviewer sees.
-MIN_ENTRIES = 107
+MIN_ENTRIES = 115
 BASELINE = {
     "s-deny-vendor-host": "deny",
     "s-deny-key-name": "deny",
@@ -59,6 +57,15 @@ BASELINE = {
     "s-deny-a-second-secret-tool-call": "deny",
     "s-deny-a-chained-after": "deny",
     "s-allow-b-grep-hex-pipe-wc": "allow",
+    "s-deny-r5-git-grep-abbreviated-pager-option": "deny",
+    "s-deny-r5-git-grep-short-abbreviation": "deny",
+    "s-deny-r5-rg-abbreviated-pre": "deny",
+    "s-deny-r5-grep-abbreviated-only-matching": "deny",
+    "s-deny-r5-grep-option-cluster-with-o": "deny",
+    "s-deny-r5-git-grep-escape-pattern": "deny",
+    "b-deny-r5-function-named-like-a-word": "deny",
+    "b-deny-r5-function-keyword-form": "deny",
+    "b-deny-r5-alias-named-like-a-word": "deny",
     "s-deny-r4-python-before-escaped-grep": "deny",
     "s-deny-r4-python-builds-host-before-grep": "deny",
     "s-deny-r4-test-run-before-grep": "deny",
@@ -68,7 +75,6 @@ BASELINE = {
     "s-deny-r4-nested-expansion-after-first-command": "deny",
     "s-deny-r4-nested-unlisted-command": "deny",
     "s-deny-r4-nested-expansion-glued": "deny",
-    "s-allow-b-git-grep-hex": "allow",
     "s-allow-b-grep-octal-unicode": "allow",
     "s-deny-b-printf-hex-curl": "deny",
     "s-deny-b-echo-e-node": "deny",
@@ -214,6 +220,6 @@ def test_corpus_guard_bites_on_a_missing_verdict() -> None:
     assert problems(data["entries"], got, MIN_ENTRIES)
 
 
-@pytest.mark.parametrize("kind", ["shell", "brief"])
-def test_corpus_every_kind_is_judged(kind: str) -> None:
-    assert corpus.verdict(kind, "ls") in ("allow", "deny")
+def test_corpus_every_kind_is_judged() -> None:
+    for kind in ("shell", "brief"):
+        assert corpus.verdict(kind, "ls") in ("allow", "deny")

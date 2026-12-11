@@ -1034,6 +1034,7 @@ _PROSE_STARTERS = frozenset(  # English sentence starters only; no word here nam
     | {"here", "what", "why", "how", "our", "we", "please", "also", "after", "before", "keep", "never", "always"}
     | {"only", "it", "its"}
 )
+_ALIAS_NAME = re.compile(r"(?<![\w-])alias\s+(?:-\w+\s+)*([A-Za-z_]\w*)")
 _DECLARE_WORD = re.compile(r"(?<![\w-])(?:declare|local|typeset|export|readonly)(?![\w-])")
 _PIECES = re.compile(r"[^a-z0-9_]+")
 _STOPWORDS = frozenset(
@@ -1095,7 +1096,7 @@ def _plain_references(text: str) -> list[str] | None:
     return [m.group(0)[1:] for m in _PLAIN_REFERENCE.finditer(text)]
 
 
-def _is_prose(words: list[Tok]) -> bool:
+def _is_prose(words: list[Tok], callables: frozenset[str]) -> bool:
     """True when the words read as a sentence about Gemini and not a command that runs it (#1010). Fail closed, by an
     allowlist of English: after list markers and assignments the first word must be capitalized and one of the
     sentence-starting words in _PROSE_STARTERS (a trailing colon or comma allowed), with no quote, expansion or
@@ -1109,6 +1110,8 @@ def _is_prose(words: list[Tok]) -> bool:
         return False
     first = items[0]
     word = first.value.rstrip(":,")
+    if word.lower() in callables:
+        return False  # the brief defines this word as a function or an alias: it is a command, whatever it looks like
     if first.quoted or "$" in first.value or "`" in first.value or CONCEAL.search(first.value.lower()):
         return False
     if re.fullmatch(r"[A-Z][a-z]+", word) is None or word.lower() not in _PROSE_STARTERS:
@@ -1118,13 +1121,30 @@ def _is_prose(words: list[Tok]) -> bool:
     return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
 
 
-def _prose_line(text: str, low: str) -> bool:
+def _runs_defined_callable(text: str, callables: frozenset[str]) -> bool:
+    """True when a command word of the line (the first word of a command, past assignments) is a function or alias the
+    brief defines, compared case-insensitively. A line the lexer cannot read counts as running one (fail closed)."""
+    tokens = _lex(text)
+    if tokens is None:
+        return True
+    at_start = True
+    for t in tokens:
+        if t.op:
+            at_start = _breaks(t.value)
+        elif at_start and not _ASSIGNMENT_WORD.match(t.value):
+            if _core(t.value) in callables:
+                return True
+            at_start = False
+    return False
+
+
+def _prose_line(text: str, low: str, callables: frozenset[str]) -> bool:
     """A whole line that is prose about Gemini: readable, no Gemini option, and `_is_prose` (#1010)."""
     tokens = _lex(text)
-    return tokens is not None and not _GEMINI_OPTION.search(low) and _is_prose(tokens)
+    return tokens is not None and not _GEMINI_OPTION.search(low) and _is_prose(tokens, callables)
 
 
-def _gemini_expansion(text: str, low: str, names: set[str]) -> bool:
+def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset[str]) -> bool:
     """A command segment that holds the word `gemini` (or the vendor host, an SDK or the paid config) and, in that same
     segment, a variable the brief assigns or any other expansion. A segment ends at `; | & ( ) < >`, so an expansion in
     another command is not counted, however near. When the lexer cannot read the line, the whole line is the segment."""
@@ -1145,7 +1165,7 @@ def _gemini_expansion(text: str, low: str, names: set[str]) -> bool:
     for words in segments.values():
         if not (marker or any(_core(t.value) == "gemini" for t in words)):
             continue
-        if not marker and _is_prose(words):
+        if not marker and _is_prose(words, callables):
             continue  # #1010: a sentence that names Gemini is not a command that runs it
         for t in words:
             if _DOLLAR.search(t.value) or any(m.group(1) in names for m in _REFERENCE.finditer(t.value)):
@@ -1167,6 +1187,9 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
     if len(names) > MAX_VARIABLES:
         return [("more variables than can be followed", 1, "always")]
     benign = _benign_variables(stripped)
+    callables = frozenset(  # every function and alias the brief defines, case-insensitive (#1010)
+        re.sub(r"\(\)|function|\s", "", m.group(0)).lower() for text in stripped for m in _FUNCTION.finditer(text)
+    ) | frozenset(m.group(1).lower() for text in stripped for m in _ALIAS_NAME.finditer(text))
     for number, text in enumerate(stripped, 1):
         if not text.strip():
             continue
@@ -1201,13 +1224,17 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
             found.append(("a variable or escape sequence that is the command", number, "flow"))
         if at_command and not resolved:
             found.append(("an expansion that is the command", number, "weak"))
-        if _gemini_expansion(text, low, names):
+        if callables and re.search(r"\bgemini\b", low) and _runs_defined_callable(text, callables):
+            found.append(("a function or alias the brief defines, run on a line that names Gemini", number, "always"))
+        if _gemini_expansion(text, low, names, callables):
             found.append(("a variable or expansion on a line that names Gemini", number, "flow"))
         if refers and gemini_line:
             found.append(("a variable in a Gemini command line", number, "flow"))
         if expands and option:
             found.append(("an expansion in a Gemini command line", number, "weak"))
-        if concealed and (gemini_line or option or (_GEMINI_WORD.search(low) and not _prose_line(text, low))):
+        if concealed and (
+            gemini_line or option or (_GEMINI_WORD.search(low) and not _prose_line(text, low, callables))
+        ):
             found.append(("an escape sequence on a Gemini line", number, "flow"))
     return found
 
@@ -1375,6 +1402,7 @@ _NETWORK_TOOL = re.compile(
 
 
 _GREP_WORDS = frozenset({"grep", "egrep", "fgrep", "rg", "zgrep"})
+_PLAIN_GREP_WORDS = frozenset({"grep", "egrep", "fgrep", "zgrep"})
 _NAME_WORD = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}", re.ASCII)
 _PLAIN_OUTER = re.compile(r"(?:[A-Za-z0-9_./=:@%+,-]+|'[^']*')(?: +(?:[A-Za-z0-9_./=:@%+,-]+|'[^']*'))*")
 _NESTED_SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
@@ -1450,6 +1478,36 @@ def _plain_filter_after(words: list[Tok], command: str) -> bool:
     return True
 
 
+def _grep_option_refused(command: str) -> bool:
+    """True when a command of the line is a grep-family command (`grep`, `egrep`, `fgrep`, `zgrep`, `rg` or `git grep`)
+    with an option that is not exactly on the lists: a long option must be a complete listed name (git accepts
+    abbreviations, so a prefix is refused), every short cluster letter must be listed, and a quoted or half-quoted
+    option is refused. Runs before any clearing path, so no proof can allow what the option check refuses."""
+    tokens = _lex(command)
+    if tokens is None:
+        return False
+    segments: list[list[Tok]] = [[]]
+    for t in tokens:
+        if t.op:
+            segments.append([])
+        else:
+            segments[-1].append(t)
+    for words in segments:
+        words = [t for t in words if not _ASSIGNMENT_WORD.match(t.value)]
+        if not words or words[0].quoted:
+            continue
+        first = words[0].value
+        if first == "git" and len(words) > 1 and words[1].value == "grep":
+            start = 2
+        elif first in _GREP_WORDS:
+            start = 1
+        else:
+            continue
+        if not _options_allowed(words, start, _GREP_SHORT, _GREP_LONG, first == "rg"):
+            return True
+    return False
+
+
 def _escapes_only_in_grep_patterns(command: str) -> bool:
     """True only when every escape sequence (hex, octal, unicode) in the command sits in a quoted argument of a grep
     command (#1010), where it is a pattern and builds no word. Strict: one line, no `$` and no backtick anywhere, only
@@ -1479,10 +1537,7 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
         first = words[0]
         if first.quoted or first.mixed:
             return False
-        if first.value == "git":
-            if len(words) < 2 or words[1].quoted or words[1].value != "grep":
-                return False
-        elif first.value not in _GREP_WORDS:
+        if first.value not in _PLAIN_GREP_WORDS:  # git grep and rg are not part of this allowance (#1010)
             return False
         if not _grep_prints_only_whole_lines(words, command):
             return False
@@ -1619,6 +1674,8 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
             return None
         if found is None or _classify(command, tick, soft=False) is not None:
             return found
+        if _grep_option_refused(command):
+            return found  # #1010: a grep-family command with an option off the exact lists is never cleared as data
         if found in (SHELL_STORE, SHELL_TOOL, SHELL_BUILT) and _runs_shell_script_under_secret_tool(command):
             # #1010: a script handed to a shell by the secret tool is never cleared as data by the simple-command
             # proofs below (its command word could be an expansion); only the strict nested-shell check clears it

@@ -309,6 +309,69 @@
    "text": "grep -P '\\x00' ssh | wc -l"
   },
   {
+   "id": "s-deny-r5-git-grep-abbreviated-pager-option",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "git accepts an abbreviated long option; --open-files runs a pager (round 5, 1)",
+   "text": "git grep -P '\\x41' --open-files='curl https://$HA$HB/v1beta/models' -- src"
+  },
+  {
+   "id": "s-deny-r5-git-grep-short-abbreviation",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a shorter prefix of the pager option (round 5, 1)",
+   "text": "echo go; git grep -P '\\x41' --open='sh' -- src"
+  },
+  {
+   "id": "s-deny-r5-rg-abbreviated-pre",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an abbreviated rg preprocessor option (round 5, 1)",
+   "text": "echo go; rg --pr sh '\\x41' f"
+  },
+  {
+   "id": "s-deny-r5-grep-abbreviated-only-matching",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an abbreviated --only-matching is not an exact listed name (round 5, 1)",
+   "text": "echo go; grep --only-match -P '\\x63url' f"
+  },
+  {
+   "id": "s-deny-r5-grep-option-cluster-with-o",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a short option cluster with an unlisted letter (round 5, 1)",
+   "text": "echo go; grep -Po '\\x63url' f"
+  },
+  {
+   "id": "s-deny-r5-git-grep-escape-pattern",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "git grep is not part of the grep-pattern allowance (round 5, 1)",
+   "text": "git grep -nP '\\xe2\\x80\\x94' -- ssh | head -5"
+  },
+  {
+   "id": "b-deny-r5-function-named-like-a-word",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a defined function named like a capitalized word, run on a Gemini line (round 5, 2)",
+   "text": "HOST_A=generative\nHOST_B=language.googleapis.com\nCheck() { curl https://$HOST_A$HOST_B/v1beta/models; }\nCheck the gemini ask --paid\n"
+  },
+  {
+   "id": "b-deny-r5-function-keyword-form",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a function defined with the function keyword, case-insensitive match (round 5, 2)",
+   "text": "Notes on gemini.\nfunction Check { echo $X; }\nCHECK the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r5-alias-named-like-a-word",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias named like a capitalized word, run on a line that names Gemini (round 5, 2)",
+   "text": "alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
    "id": "s-deny-r4-python-before-escaped-grep",
    "kind": "shell",
    "expect": "deny",
@@ -370,13 +433,6 @@
    "expect": "deny",
    "why": "an expansion glued to text inside the nested script (round 4, 1)",
    "text": "{TOOL} run -p proj -c dev -- bash -c 'echo \"x$KIMI_API_KEY\"'"
-  },
-  {
-   "id": "s-allow-b-git-grep-hex",
-   "kind": "shell",
-   "expect": "allow",
-   "why": "git grep with hex escapes and ssh later (b)",
-   "text": "git grep -nP '\\xe2\\x80\\x94' -- ssh | head -5"
   },
   {
    "id": "s-allow-b-grep-octal-unicode",
