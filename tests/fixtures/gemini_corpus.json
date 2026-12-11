@@ -1,5 +1,5 @@
 {
- "min_entries": 77,
+ "min_entries": 79,
  "entries": [
   {
    "id": "s-deny-vendor-host",
@@ -464,6 +464,20 @@
    "text": "grep -oP '\\x68ttp://x' f | xargs curl"
   },
   {
+   "id": "s-deny-h2-grep-only-matching",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "grep -o prints the matched text, which could be a built word (review 2)",
+   "text": "grep -oP '\\x63url' f; echo go"
+  },
+  {
+   "id": "s-deny-h2-grep-only-matching-long",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "grep --only-matching, counted afterwards (review 2)",
+   "text": "grep --only-matching -E '\\x63url' f | wc -l; echo go"
+  },
+  {
    "id": "s-deny-h2-grep-feeds-network-tool",
    "kind": "shell",
    "expect": "deny",
@@ -496,14 +510,14 @@
    "kind": "brief",
    "expect": "deny",
    "why": "a capitalized wrapper word is not prose (review 3)",
-   "text": "Notes on safo.\nX=1\nEcho $X gemini\n{PUBLIC}\n"
+   "text": "Notes on safo.\nX=1\nEcho $X gemini is the way\n{PUBLIC}\n"
   },
   {
    "id": "b-deny-h3-sentence-start-xargs",
    "kind": "brief",
    "expect": "deny",
    "why": "a capitalized exec wrapper at the start of a line that names Gemini (review 3)",
-   "text": "Run notes for gemini.\nXargs $CMD gemini\n{PUBLIC}\n"
+   "text": "Run notes for gemini.\nXargs $CMD gemini for the run\n{PUBLIC}\n"
   },
   {
    "id": "b-deny-h3-prose-with-leading-expansion",
