@@ -57,7 +57,8 @@ def doc(**over: Any) -> dict[str, Any]:
         "outcome": "pass",
         "verdict": "pass",
         "reason_codes": [],
-        "scanner_version": "1.1.0",
+        "scanner_version": "1.1.1",
+        "sandbox_only": False,
         "counts": {"critical": 0, "high": 0, "medium": 0, "low": 1, "info": 0, "unknown": 0},
         "target": DISPLAY,
         "commit": COMMIT,
@@ -131,7 +132,7 @@ def refused(reason: str, fake: Fake, **kw: Any) -> None:
 def test_a_clean_pass_makes_a_sealed_envelope_with_ids_only(fake: Fake) -> None:
     env = run(fake)
     assert (env.source_url, env.requested_ref, env.commit, env.tree) == (URL, "main", COMMIT, TREE)
-    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.0", "1")
+    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.1", "1")
     assert env.allowed_operations == ("clone",)
     assert (env.created_at, env.expires_at) == ("2026-11-29T12:00:00Z", "2026-11-29T13:00:00Z")
     assert env.finding_ids == ("LOW-THING",)
@@ -347,7 +348,8 @@ def test_an_unknown_top_level_field_is_refused(fake: Fake, extra: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "missing", ["outcome", "reason_codes", "target", "scanner_version", "counts", "problems", "findings"]
+    "missing",
+    ["outcome", "sandbox_only", "reason_codes", "target", "scanner_version", "counts", "problems", "findings"],
 )
 def test_a_missing_known_field_is_refused(fake: Fake, missing: str) -> None:
     document = doc()
@@ -1245,3 +1247,87 @@ def test_the_scanner_identity_is_only_the_version_it_reports_a_documented_limit(
     twin = Fake(other)
     assert run(twin, config=cfg(twin)).scanner_version == first.scanner_version
     assert "scanner_version" in pc.Envelope.__dataclass_fields__
+
+
+def test_v111_clean_pass_and_unverified_builds(fake: Fake) -> None:
+    clean = doc(sandbox_only=False, scanner_version="1.1.1")
+    fake.say(clean, 0)
+    assert run(fake).scanner_version == "1.1.1"
+    for reason in ("BUILD-UNVERIFIED-CARGO", "BUILD-UNVERIFIED-ANT", "SCAN-INCOMPLETE", "SANDBOX-ERROR"):
+        fake.say({**clean, "reason_codes": [reason]}, 0)
+        refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+@pytest.mark.parametrize("value", [True, None, 0, "false"])
+def test_v111_sandbox_only_refused(fake: Fake, value: Any) -> None:
+    fake.say(doc(sandbox_only=value), 0)
+    refused(pc.R_INCOMPLETE, fake)
+
+
+def test_v111_version_pin_and_early_exits(fake: Fake) -> None:
+    fake.say(doc(scanner_version="1.1.0"), 0)
+    refused(pc.R_VERSION, fake)
+    fake.say(doc(scanner_version="1.1.0"), 0)
+    assert run(fake, config=cfg(fake, scanner_pin="1.1.0")).scanner_version == "1.1.0"
+    rust = doc(outcome="incomplete", verdict="incomplete", sandbox_only=True, reason_codes=["BUILD-UNVERIFIED-CARGO"])
+    fake.say(rust, 2)
+    refused(pc.R_UNVERIFIED_BUILD, fake)
+    error = {
+        key: rust[key]
+        for key in (
+            "schema",
+            "outcome",
+            "verdict",
+            "sandbox_only",
+            "reason_codes",
+            "target",
+            "commit",
+            "tree",
+            "scanner_version",
+        )
+    }
+    error.update(outcome="error", sandbox_only=False, reason_codes=["SANDBOX-ERROR"], stage="sandbox", error="failed")
+    fake.say(error, 2)
+    refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_exit_two_malformed_utf8_is_not_json(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pc, "_run_bounded", lambda *args: (2, b"\xff"))
+    refused(pc.R_NOT_JSON, fake)
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_scanner_chatter_before_result(fake: Fake, code: int) -> None:
+    result = doc(reason_codes=["BUILD-UNVERIFIED-CARGO"] if code == 2 else [])
+    fake.say("diagnostic chatter\n" + json.dumps(result) + "\n", code)
+    if code == 2:
+        refused(pc.R_UNVERIFIED_BUILD, fake)
+    else:
+        assert run(fake).verdict == "pass"
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_scanner_chatter_after_result_is_not_json(fake: Fake, code: int) -> None:
+    fake.say(json.dumps(doc()) + "\ndiagnostic chatter\n", code)
+    refused(pc.R_NOT_JSON, fake)
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [
+        ["DOTNET-BUILD-UNVERIFIED"],
+        ["BUILD-UNVERIFIED-CARGO"],
+        ["OTHER", "DOTNET-BUILD-UNVERIFIED", "BUILD-UNVERIFIED-CARGO"],
+    ],
+)
+def test_exit_two_unverified_build_reason_codes(fake: Fake, reasons: list[str]) -> None:
+    fake.say(doc(reason_codes=reasons), 2)
+    refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_precheck_changelog_fragments_preserve_entries() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "changelog.d/994.changed.md").read_text(encoding="utf-8") == (
+        "Parse early scanner exits consistently and recognize all unverified build reasons (#736). "
+        "Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.\n"
+    )
