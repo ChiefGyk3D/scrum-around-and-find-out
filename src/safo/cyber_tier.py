@@ -36,7 +36,8 @@ CYBER_CLASSES: frozenset[str] = frozenset(
 
 # The one approved cyber-tier model. A security class resolves to an agent with exactly this model (exact,
 # case-sensitive equality; only the deny direction folds spelling), never to a general agent or an agent with no model.
-CYBER_MODEL = "gpt-daybreak-blue-latest"
+CYBER_MODEL = "gpt-6-sol"
+CYBER_FLAGS = ("--cyber-access-program", "daybreak_blue", "-c", "daybreak=true")
 
 # What names the tier once a value is lowercased and stripped of everything but letters and digits.
 _MARKERS = ("daybreak", "cyberaccess", "cyberprogram", "cybertier")
@@ -80,10 +81,20 @@ def names_cyber_tier(value: object) -> bool:
     return False
 
 
-def is_cyber_model(model: object) -> bool:
-    """The positive check: the exact approved identifier, nothing folded. Folding (case, punctuation, Unicode) is for
-    the deny direction only; an identifier that merely folds to the approved name is a different model."""
-    return isinstance(model, str) and model == CYBER_MODEL
+def is_cyber_model(model: object, argv: Iterable[str] = ()) -> bool:
+    """Identify the approved model only when both explicit tier flags accompany it."""
+    args = list(argv)
+    return (
+        model == CYBER_MODEL
+        and args.count("--cyber-access-program") == 1
+        and any(args[i : i + 2] == list(CYBER_FLAGS[:2]) for i in range(len(args)))
+        and sum(args[i : i + 2] == list(CYBER_FLAGS[2:]) for i in range(len(args))) == 1
+    )
+
+
+def _declared_flags(limits: Mapping[str, Any]) -> list[str]:
+    value = limits.get("cyber_argv", "")
+    return value.split() if isinstance(value, str) else []
 
 
 def _label(task_class: object) -> str:
@@ -161,7 +172,9 @@ def _raw_agent_on_tier(raw: Mapping[str, Any]) -> bool:
         if isinstance(e, Mapping)
         for m in _ids(e.get("models"))
     ]
-    return is_cyber_model(raw.get("model")) and all(is_cyber_model(m) for m in served)
+    limits = raw.get("limits", {})
+    flags = _declared_flags(limits if isinstance(limits, Mapping) else {})
+    return is_cyber_model(raw.get("model"), flags) and all(is_cyber_model(m, flags) for m in served)
 
 
 def check_agents_document(top: Mapping[str, Any]) -> None:
@@ -224,7 +237,7 @@ def agent_on_cyber_tier(agent: Any) -> bool:
 
 def check_agent_for_shape(shape_name: str, agent: Any) -> None:
     if may_use_cyber_tier(shape_name):
-        if not is_cyber_model(agent.model):
+        if not is_cyber_model(agent.model, _declared_flags(dict(agent.limits))):
             raise refuse_positive(shape_name, "routing")
     elif agent_on_cyber_tier(agent):
         raise refuse(shape_name, "routing")
@@ -241,7 +254,7 @@ def check_shape_request(doc: Any, shape: Any, model: str = "") -> None:
         for agent_id in reachable_agents(doc, shape):
             check_agent_for_shape(shape.name, doc.agent(agent_id))
         return
-    if (model and not is_cyber_model(model)) or shape.local_model or shape.local_role or not shape.prefer:
+    if (model and model != CYBER_MODEL) or shape.local_model or shape.local_role or not shape.prefer:
         raise refuse_positive(shape.name, "routing")
     for agent_id in reachable_agents(doc, shape):
         check_agent_for_shape(shape.name, doc.agent(agent_id))

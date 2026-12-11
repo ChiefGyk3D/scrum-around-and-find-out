@@ -9,7 +9,7 @@ else is fixed here, in code, so it is not remembered per call:
 | implementer | the general model  | none                       | workspace-write | the named worktree |
 | review      | the general model  | none                       | read-only       | the named worktree |
 | copy        | the general model  | none                       | read-only       | an EMPTY temp dir  |
-| security    | daybreak-blue-latest | daybreak_blue (cyber tier) | read-only     | an EMPTY temp dir  |
+| security    | gpt-6-sol            | daybreak_blue + daybreak=true | read-only     | an EMPTY temp dir  |
 
 `security` always carries the cyber tier flags and runs from an empty temporary folder (the owner's Daybreak rule of
 2026-10-24); the material to review goes in the prompt file. No flag chooses a model or a sandbox: `--model` and
@@ -188,7 +188,11 @@ def _check_table(specs: Mapping[str, ClassSpec] | None = None) -> None:
     carry exactly the approved model; any other row must not name the cyber tier, however it is spelled."""
     for name, spec in (SPECS if specs is None else specs).items():
         secure = may_use_cyber_tier(name)
-        model_ok = is_cyber_model(spec.model) if secure else not names_cyber_tier(spec.model)
+        model_ok = (
+            is_cyber_model(spec.model, ["--cyber-access-program", spec.tier, "-c", "daybreak=true"])
+            if secure
+            else not names_cyber_tier(spec.model)
+        )
         if bool(spec.tier) != secure or not model_ok:
             raise RuntimeError(f"codexrun.SPECS[{name!r}] disagrees with safo.cyber_tier.CYBER_CLASSES")
 
@@ -869,16 +873,21 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
     """#721: the cyber model and flag are on the command line exactly when the class is security work (or a report
     about it): never added for another class, never silently dropped from a security class."""
     flag = "--cyber-access-program"
-    model = argv[argv.index("-m") + 1] if "-m" in argv else ""
+    model = argv[argv.index("-m") + 1] if "-m" in argv and argv.index("-m") + 1 < len(argv) else ""
     settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
     if may_use_cyber_tier(cls):
         ok = (
-            model == DAYBREAK_MODEL
+            is_cyber_model(model, argv)
+            and argv.count("-m") == 1
+            and sum(setting.partition("=")[0].strip() == "daybreak" for setting in settings) == 1
             and argv.count(flag) == 1
             and argv[argv.index(flag) + 1 : argv.index(flag) + 2] == [DAYBREAK_TIER]
         )
         if not ok:
-            raise CodexRunError(f"class {cls!r} is security work and must carry the cyber tier; nothing was run")
+            raise CodexRunError(
+                f"class {cls!r} is security work and must carry the cyber tier using "
+                f"{DAYBREAK_MODEL} with both daybreak flags; nothing was run"
+            )
     elif flag in argv or names_cyber_tier([model, settings]):
         raise CodexRunError(f"class {cls!r} is not security work and may not use the cyber tier; nothing was run")
 
@@ -904,7 +913,7 @@ def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
         spec.model,
     ]
     if spec.tier:
-        argv += ["--cyber-access-program", spec.tier]
+        argv += ["--cyber-access-program", spec.tier, "-c", "daybreak=true"]
     if spec.network_off:
         argv += ["-c", "sandbox_workspace_write.network_access=false"]
     argv += ["-C", root, "-o", out, "-"]

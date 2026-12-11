@@ -98,7 +98,7 @@ def resolve_endpoint(
             skipped.append(f"{e.id}: this shape needs a model named (an embedding model)")
             continue
         if may_use_cyber_tier(shape.name) and not is_cyber_model(
-            chosen
+            chosen, dict(agent.limits).get("cyber_argv", "").split()
         ):  # #721: the model that will run, not the declared one
             skipped.append(f"{e.id}: {chosen} is not the cyber-tier model, and this shape is security work")
             continue

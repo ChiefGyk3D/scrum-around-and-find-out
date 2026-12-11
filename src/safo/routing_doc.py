@@ -23,7 +23,7 @@ Screening evidence below is from five briefs per cell. The pace column is a manu
 | Implementer code, well-specified | All candidates passed 5/5 (Sonnet, Astra, Sol): choose by cost and quota. Codex first at 0.9x or higher pace; Haiku or Sonnet otherwise | Claude Sonnet | Codex first for specified work; Haiku applier; no new Sonnet implementers [I07, M04] | MEASURED (screening), non-separating: tasks too easy. Cost per cell: Sonnet about $0.88 list; Astra about 185K to 220K tokens, Sol about 215K to 385K |
 | Implementer code, integration or ambiguous | Claude Sonnet [I10] | Codex (Astra or Sol) | Keep on Claude only if judgment-heavy; otherwise Codex [I08] | thin: the bake-off tasks were well-specified, so this row is not tested |
 | Code review (non-security) | Claude Sonnet reviewer, Codex second review [R03, I10] | Haiku for mechanical checks [SAFO personas.md] | Second reviews go to Codex at 0.9x or higher [R03] | thin (cost per run strong, finding quality per model none) |
-| Adversarial security review | gpt-daybreak-blue-latest with the cyber flag, bounded rounds [S01-S04]. Default by rule | None active; ask first. Reserve is flagged for a harder test (see recall result). Models that offer daybreak_blue: gpt-reserve, gpt-6-sol, gpt-6-luna, gpt-5.6-*; NOT gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra [F12] | No change: always Daybreak, pace or not [S01] | MEASURED (screening) but ceiling effect (synthetic repo is easy): 17 seeded defects, 8 decoys. All arms 17/17. Reserve 0 decoy hits, 9 unmatched (626K tokens); Daybreak Blue 3 decoy hits, 12 unmatched (2.37M tokens); plain Sonnet 11 decoy hits, 22 unmatched (about $2.87). Unmatched not adjudicated. The Sonnet arm had no cyber flag, so it is not a cyber-tier comparison |
+| Adversarial security review | gpt-6-sol with `--cyber-access-program daybreak_blue` and `-c daybreak=true`, bounded rounds [S01-S04]. Default by rule | None active; ask first. Reserve is flagged for a harder test (see recall result). Models that offer daybreak_blue: gpt-reserve, gpt-6-sol, gpt-6-luna, gpt-5.6-*; NOT gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra [F12] | No change: always Daybreak, pace or not [S01] | MEASURED (screening) but ceiling effect (synthetic repo is easy): 17 seeded defects, 8 decoys. All arms 17/17. Reserve 0 decoy hits, 9 unmatched (626K tokens); Daybreak Blue 3 decoy hits, 12 unmatched (2.37M tokens); plain Sonnet 11 decoy hits, 22 unmatched (about $2.87). Unmatched not adjudicated. The Sonnet arm had no cyber flag, so it is not a cyber-tier comparison |
 | Design and judgment (design, threat model, decisions) | Claude lead and Sonnet drafting; the owner decides [D06, D07] | Opus or Fable: NOT benchmarked, owner-gated per use, only for more complicated projects, with a named project and a reason | Stays on Claude; keep reports short | thin: Sonnet only (5 outputs); Opus and Fable cells not run (separate owner approval needed). Their value over Sonnet is NOT MEASURED |
 | Lead and coordination | Claude Sonnet lead, short messages, fresh session at natural pauses [L01, L05] | none | Shorten messages; waits go to background [L04] | strong for cost shape (L01-L03); none for quality of an alternative lead [G08] |
 | Cheap mechanical edits | All candidates passed 5/5 (Haiku, Luna, Reserve): choose by cost and quota. Codex first at 0.9x or higher pace (Luna or Reserve); Haiku or Sonnet otherwise | Claude Sonnet | Codex first; Haiku applier of Codex diffs [M04] | MEASURED (screening), non-separating: tasks too easy. Haiku about $0.20 per cell list; Luna about 113K to 143K tokens, Reserve about 100K to 156K |
@@ -39,7 +39,7 @@ Screening evidence below is from five briefs per cell. The pace column is a manu
 - Terra: no result; no daybreak tier.
 - Luna: cheap tier 5/5; won 1 voice brief, missed a length rule once; daybreak-capable.
 - Reserve: cheap tier 5/5; most precise on recall; daybreak-capable; flagged for a harder test.
-- gpt-daybreak-blue-latest: security only, default for it [S01].
+- gpt-6-sol with both daybreak flags: security default [S01].
 - Local: gemma4:12b, qwen3.5:4b [X01]; qwen3:14b not adopted [X02].
 
 ## Still thin after the bake-off
@@ -82,7 +82,7 @@ def render_cyber_tier_rule() -> list[str]:
         "not allowed until it is added there. It is enforced when `agents.yaml` loads (a non-security shape that names",
         "the cyber model or flag, directly or through an agent, a reviewer or a pace list, is refused by shape name),",
         "in `safo route` (it stops and reports, and never falls through to the cyber tier when every other agent is",
-        "short of headroom), in `safo-codex-run` (the flag is added for these classes only and never dropped from",
+        "short of headroom), in `safo-codex-run` (both daybreak flags are added for these classes only and never dropped from",
         "them; a cyber-tier override in the environment is refused for any other class) and in the pace route.",
         "",
     ]

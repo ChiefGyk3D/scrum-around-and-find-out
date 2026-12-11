@@ -41,9 +41,19 @@ def expected(cls: str, root: str, out: str) -> list[str]:
         "implementer": ("workspace-write", "gpt-6.1-terra", [], ["-c", "sandbox_workspace_write.network_access=false"]),
         "review": ("read-only", "gpt-6.1-terra", [], []),
         "copy": ("read-only", "gpt-6.1-terra", [], []),
-        "security": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
-        "security-report": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
-        "security-handoff": ("read-only", "gpt-daybreak-blue-latest", ["--cyber-access-program", "daybreak_blue"], []),
+        "security": ("read-only", "gpt-6-sol", ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"], []),
+        "security-report": (
+            "read-only",
+            "gpt-6-sol",
+            ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+            [],
+        ),
+        "security-handoff": (
+            "read-only",
+            "gpt-6-sol",
+            ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+            [],
+        ),
     }[cls]
     return [*COMMON, "-s", sandbox, "-m", model, *tier, *net, "-C", root, "-o", out, "-"]
 
@@ -72,7 +82,7 @@ def test_argument_vector_per_class(world: World, cls: str, capsys: pytest.Captur
 def test_security_always_carries_the_cyber_tier(world: World) -> None:
     assert go(world, "security") == 0
     argv = world.calls()[0]["argv"]
-    assert argv[argv.index("-m") + 1] == "gpt-daybreak-blue-latest"
+    assert argv[argv.index("-m") + 1] == "gpt-6-sol"
     assert argv[argv.index("--cyber-access-program") + 1] == "daybreak_blue"
     assert argv[argv.index("-s") + 1] == "read-only"
     assert "danger-full-access" not in argv and "workspace-write" not in argv
@@ -981,7 +991,7 @@ def test_filter_in_the_error_stream_exits_40_and_calls_codex_once(
     assert go(world, "security") == 40
     assert len(world.calls()) == 1  # no retry, no reword, no fallback model
     err = capsys.readouterr().err
-    assert "TIER FILTERED" in err and "daybreak_blue" in err and "gpt-daybreak-blue-latest" in err
+    assert "TIER FILTERED" in err and "daybreak_blue" in err and "gpt-6-sol" in err
     assert "Do not reword" in err
     (row,) = world.ledger()
     assert row["exit"] == 40 and row["codex_exit"] == 1
