@@ -64,6 +64,7 @@ answer. Copy the template, fill in the angle-bracket parts, and send it with `mo
 ```
 issue: <owner/repo#N>
 local-llm: n/a - waiting on and reading a run; code and shell, no text drafting
+cia: one line each for the effect on confidentiality, integrity and availability, and the hardening level chosen
 prior-art: grep -ril <vendor> <notes dir> <sibling repos' docs>, every hit read in full: <what you found, or "n/a - no vendor involved">
 findings: any unfixed security finding stays out of public issues and synced trees (see security-findings.md)
 

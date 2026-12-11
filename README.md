@@ -218,6 +218,7 @@ replaced are gone.
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
 - [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
+- [Design principles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Design-principles)
 - [Roles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roles)
 - [Routing](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing)
 - [Usage](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Usage)

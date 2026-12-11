@@ -4,6 +4,7 @@
 
 - [Home](home.md)
 - [Why](why.md)
+- [Design principles](design-principles.md)
 - [Journey](journey.md)
 - [Roles](roles.md)
 - [Adoption](adoption.md)
