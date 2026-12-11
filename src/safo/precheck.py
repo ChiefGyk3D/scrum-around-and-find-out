@@ -63,6 +63,7 @@ R_REF = "ref-not-allowed"
 R_OPS = "operations-not-allowed"
 R_FAILED = "scan-failed"
 R_INCOMPLETE = "scan-incomplete"
+R_UNVERIFIED_BUILD = "unverified-build"
 R_EXIT = "unexpected-exit-code"
 R_WARN = "warn-without-exception"
 R_TIMEOUT = "timeout"
@@ -125,6 +126,7 @@ class PrecheckConfig:
     git_timeout_seconds: int = 300
     allowed_hosts: tuple[str, ...] = ("github.com",)
     allowed_operations: tuple[str, ...] = ("clone", "read")
+    scanner_pin: str = "1.1.1"
     policy_version: str = "1"
     ttl_seconds: int = 3600
     # Names (never values) copied from the caller's environment into the scanner's, which otherwise gets only PATH, an
@@ -163,6 +165,8 @@ class PrecheckConfig:
         _check_str_tuple("allowed_operations", self.allowed_operations, minimum=1)
         if any(op not in KNOWN_OPERATIONS for op in self.allowed_operations):
             raise ConfigError(f"precheck.allowed_operations: each must be one of {', '.join(KNOWN_OPERATIONS)}")
+        if not isinstance(self.scanner_pin, str) or not VERSION.fullmatch(self.scanner_pin):
+            raise ConfigError("precheck.scanner_pin must be a version string")
         if not isinstance(self.policy_version, str) or not POLICY_VERSION.fullmatch(self.policy_version):
             raise ConfigError("precheck.policy_version must be a short plain string")
         _check_str_tuple("checker_env_passthrough", self.checker_env_passthrough, minimum=0)
@@ -456,13 +460,13 @@ def _run_bounded(argv: list[str], env: dict[str, str], timeout: int) -> tuple[in
 
 _CHECKER_FIELDS = frozenset(
     {
-        "schema", "outcome", "verdict", "reason_codes", "target", "commit", "tree",
+        "schema", "outcome", "verdict", "sandbox_only", "reason_codes", "target", "commit", "tree",
         "scanner_version", "counts", "problems", "findings",
     }
 )  # fmt: skip
 
 
-def _parse_document(out: bytes) -> dict[str, Any]:
+def _parse_json(out: bytes) -> dict[str, Any]:
     lines = [ln for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
     if not lines:
         raise PrecheckRefusal(R_NOT_JSON)
@@ -474,11 +478,23 @@ def _parse_document(out: bytes) -> dict[str, Any]:
         raise PrecheckRefusal(R_NOT_JSON) from None
     if not isinstance(document, dict):
         raise PrecheckRefusal(R_NOT_JSON)
+    return document
+
+
+def _parse_document(out: bytes) -> dict[str, Any]:
+    document = _parse_json(out)
     if "schema" not in document or document["schema"] != SCHEMA_VERSION or isinstance(document["schema"], bool):
         raise PrecheckRefusal(R_SCHEMA)
     if set(document) != _CHECKER_FIELDS:
         raise PrecheckRefusal(R_FIELDS)
     return document
+
+
+def _unverified(reasons: Any) -> bool:
+    return isinstance(reasons, list) and any(
+        isinstance(reason, str) and ("BUILD-UNVERIFIED" in reason or reason in {"SCAN-INCOMPLETE", "SANDBOX-ERROR"})
+        for reason in reasons
+    )
 
 
 def _declared_counts(document: Mapping[str, Any]) -> dict[str, int]:
@@ -551,6 +567,9 @@ def run_check(
     if code == 1:
         raise PrecheckRefusal(R_FAILED)
     if code == 2:
+        early = _parse_json(out)
+        if _unverified(early.get("reason_codes")):
+            raise PrecheckRefusal(R_UNVERIFIED_BUILD)
         raise PrecheckRefusal(R_INCOMPLETE)
     if code == 3 and exception is None:
         raise PrecheckRefusal(R_WARN)
@@ -558,6 +577,13 @@ def run_check(
         raise PrecheckRefusal(R_EXIT)
 
     document = _parse_document(out)
+    reasons = document["reason_codes"]
+    if _unverified(reasons):
+        raise PrecheckRefusal(R_UNVERIFIED_BUILD)
+    if not isinstance(document["sandbox_only"], bool) or document["sandbox_only"]:
+        raise PrecheckRefusal(R_INCOMPLETE)
+    if document["scanner_version"] != config.scanner_pin:
+        raise PrecheckRefusal(R_VERSION)
     verdict = document["verdict"]
     if (code, verdict, document["outcome"]) not in ((0, "pass", "pass"), (3, "warn", "warn")):
         raise PrecheckRefusal(R_MISMATCH)
@@ -731,7 +757,7 @@ def check_attestation(envelope: Envelope, config: PrecheckConfig) -> None:
         raise PrecheckRefusal(R_ENVELOPE, "verdict")
     if (e.verdict == "pass") == bool(counts["medium"]):  # a pass has no medium finding, a warn has at least one
         raise PrecheckRefusal(R_COUNTS)
-    if not VERSION.fullmatch(e.scanner_version):
+    if not VERSION.fullmatch(e.scanner_version) or e.scanner_version != config.scanner_pin:
         raise PrecheckRefusal(R_VERSION)
     if not POLICY_VERSION.fullmatch(e.policy_version):
         raise PrecheckRefusal(R_ENVELOPE, "policy version")

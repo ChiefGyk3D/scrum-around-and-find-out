@@ -21,12 +21,12 @@ Issue #736, epic #654. Module: `src/safo/precheck.py`. Status: library only; no 
 ## What the checker's answer must look like
 
 Exit code 0 with verdict and outcome `pass`, or exit 3 with `warn` and a `HumanException` bound to the commit, the operations
-and an unexpired time. The JSON must be one object (the last output line) with `schema` 1 and exactly these fields:
-`schema, outcome, verdict, reason_codes, target, commit, tree, scanner_version, counts, problems, findings`; any other or
+and an unexpired time. The JSON must be one object (the last non-empty output line) with `schema` 1 and exactly these fields:
+`schema, outcome, verdict, sandbox_only, reason_codes, target, commit, tree, scanner_version, counts, problems, findings`; any other or
 missing field is refused. The checker's `target` must equal the requested canonical source (`host/owner/repo`). Each finding
 needs a plain-token `id` and a `severity`; counts are recomputed from the findings and must equal the declared counts exactly;
 a critical, high or unknown finding, a pass that counts a medium, a warn with none, any `reason_codes` or `problems` are
-refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON loader).
+refused. The `sandbox_only` field must be false; a true or non-boolean value is refused as `scan-incomplete`. Build-unverified reasons, scan-incomplete and sandbox errors are refused as `unverified-build`. Exit 2 uses the same output-line parsing; malformed JSON is refused as `not-json`, and any reason containing `BUILD-UNVERIFIED` is refused as `unverified-build`. Early exits are refused. Duplicate JSON keys at any depth are refused (the repo's strict JSON loader).
 
 ## One validator
 
@@ -59,7 +59,7 @@ expiry are still checked after the signature.
 
 ## Known limit: scanner identity
 
-The envelope records the scanner version the checker reports about itself (`scanner_version`). It does not record or check a
+The approved build is git-bouncer 1.1.1 at commit a536cef, approved with conditions on 2026-12-02 (inspection record ai-hardening issue 23). Point the wrapper at exactly that build; any update requires a new inspection. The `scanner_pin` setting defaults to `1.1.1` and must equal the reported version, or the check refuses with `missing-scanner-version`. The envelope records the scanner version the checker reports about itself (`scanner_version`). It does not record or check a
 digest of the executable behind `bouncer_command`, nor a container image id, so a different executable that prints the same
 version would produce an apparently valid attestation. Pinning the build is deployment work (install the checker from a pinned
 release and keep its folder write-protected); binding an immutable scanner identity into a signed envelope is tracked with the
@@ -69,7 +69,7 @@ signature work (#738). A test pins the current behavior.
 
 `enabled` (false), `bouncer_command` (`["bouncer"]`), `git_path` (absolute path of git; required to acquire, never looked up
 on PATH), `scan_timeout_seconds`, `git_timeout_seconds`, `allowed_hosts` (`["github.com"]`), `allowed_operations`
-(`["clone", "read"]`), `policy_version`, `ttl_seconds` (at most 86400), `checker_env_passthrough` (names only, default none).
+(`["clone", "read"]`), `scanner_pin` (`1.1.1`), `policy_version`, `ttl_seconds` (at most 86400), `checker_env_passthrough` (names only, default none).
 Nothing is tied to a machine. WARNING: each name in `checker_env_passthrough` widens the trust boundary. A container socket
 variable such as `DOCKER_HOST` or `XDG_RUNTIME_DIR` gives the checker's sandbox a path to that daemon, so list only what the
 container engine on that host needs. The lab config sets what podman needs. SHIT port: same module, same settings.
