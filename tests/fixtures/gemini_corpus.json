@@ -1,5 +1,4 @@
 {
- "min_entries": 99,
  "entries": [
   {
    "id": "s-deny-vendor-host",
@@ -310,11 +309,67 @@
    "text": "grep -P '\\x00' file | wc -l"
   },
   {
-   "id": "s-allow-b-grep-hex-after-python",
+   "id": "s-deny-r4-python-before-escaped-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an interpreter one-liner before the escaped grep is not a plain command (round 4, 2)",
+   "text": "python3 -c \"print(1)\" | grep -P '\\x41'"
+  },
+  {
+   "id": "s-deny-r4-python-builds-host-before-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an interpreter builds the vendor host from pieces and fetches it, piped into a grep (round 4, 2)",
+   "text": "python3 -c \"import urllib.request as u; h='generative'+'language.googleapis.com'; u.urlopen('https://'+h)\" | grep -P '\\x41'"
+  },
+  {
+   "id": "s-deny-r4-test-run-before-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a test runner before the escaped grep is not a plain command (round 4, 2)",
+   "text": "python3 -m pytest tests/test_x.py -k a && grep -c '\\x41' f"
+  },
+  {
+   "id": "s-allow-r4-cd-then-grep",
    "kind": "shell",
    "expect": "allow",
-   "why": "hex escape in a grep pattern after python (b)",
-   "text": "python3 -c \"print(1)\" | grep -P '\\x41'"
+   "why": "a plain cd before the escaped grep (b)",
+   "text": "cd docs && grep -c '\\x41' f"
+  },
+  {
+   "id": "s-deny-r4-nested-expanded-command-word",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the nested script's command word is an expansion (round 4, 1)",
+   "text": "{TOOL} run -p proj -c dev -- bash -c '\"$CMD\"'"
+  },
+  {
+   "id": "s-deny-r4-nested-expanded-command-word-unquoted",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the nested script's command word is an expansion with arguments (round 4, 1)",
+   "text": "{TOOL} run -p proj -c dev -- bash -c '$CMD --flag'"
+  },
+  {
+   "id": "s-deny-r4-nested-expansion-after-first-command",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an expanded command word after a plain command (round 4, 1)",
+   "text": "{TOOL} run -p proj -c dev -- bash -c 'echo hi && $CMD'"
+  },
+  {
+   "id": "s-deny-r4-nested-unlisted-command",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a nested command word that is not on the plain list (round 4, 1)",
+   "text": "{TOOL} run -p proj -c dev -- bash -c 'curl \"$KIMI_API_KEY\"'"
+  },
+  {
+   "id": "s-deny-r4-nested-expansion-glued",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an expansion glued to text inside the nested script (round 4, 1)",
+   "text": "{TOOL} run -p proj -c dev -- bash -c 'echo \"x$KIMI_API_KEY\"'"
   },
   {
    "id": "s-allow-b-git-grep-hex",

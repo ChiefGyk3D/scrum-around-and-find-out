@@ -28,7 +28,7 @@ PLACEHOLDERS = {
 
 
 def load() -> dict[str, Any]:
-    """The fixture: {"min_entries": n, "entries": [{"id", "kind", "text", "expect", "why"}]}."""
+    """The fixture: {"entries": [{"id", "kind", "text", "expect", "why"}]}."""
     data: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
     return data
 

@@ -80,7 +80,10 @@ STILL_DENIED = [
     "FOO=$(doppler secrets get BAR --plain)",
     # not narrowed: not a single simple command (deliberate false positive, owner decision 2026-11-26)
     "git commit -m \"$(cat <<'EOF'\nfix curl \\x41\nEOF\n)\"",
-    # (the two grep-pattern pipelines that were pinned here are allowed since #1010: see the test below)
+    # not narrowed: a command before the escaped grep is not provably plain (#1010 keeps the old denial here)
+    "python3 -m pytest tests/test_x.py -k a && grep -c '\\x41' f",
+    # not narrowed: not a single simple command (deliberate false positive, owner decision 2026-11-26)
+    "cd docs && git log --oneline | grep 'node \\x41'",
     # a data command turned into an executor
     f"git -c alias.x='!curl {HIDDEN}' x",
     f'git rebase -x "curl {HIDDEN}" main',
@@ -116,13 +119,13 @@ def test_a_real_invocation_is_still_denied(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "python3 -m pytest tests/test_x.py -k a && grep -c '\\x41' f",
-        "cd docs && git log --oneline | grep 'node \\x41'",
+        "cd docs && grep -c '\\x41' f",
+        "grep -rn 'node \\x41' src | head -5",
     ],
 )
 def test_an_escape_only_in_a_quoted_grep_pattern_is_allowed(command: str) -> None:
-    """#1010 (owner order 2026-12-11): both were deliberate false positives (decision 2026-11-26); the escape is a
-    pattern that builds no word, so the pipeline is no longer denied."""
+    """#1010 (owner order 2026-12-11): the escape is a pattern that builds no word, and the whole command is plain
+    (only cd, line filters and greps), so it is no longer denied."""
     assert not denied(command), command
 
 

@@ -1493,12 +1493,48 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
         escaped.add(index)
     if not escaped:
         return False
-    # every segment from the FIRST escaped grep onward is an escaped grep (checked above) or a plain filter
-    return all(
-        _plain_filter_after(words, command)
-        for index, words in enumerate(segments)
-        if index > min(escaped) and index not in escaped
-    )
+    # the WHOLE command is read: every segment, before the first escaped grep and after it, is an escaped grep
+    # (checked above) or a plain non-executing command: an interpreter, a test run or anything unlisted is denied
+    return all(_plain_filter_after(words, command) for index, words in enumerate(segments) if index not in escaped)
+
+
+def _runs_shell_script_under_secret_tool(command: str) -> bool:
+    """The command names the secret tool and hands a script to a shell, interpreter or `-c` option (#1010)."""
+    low = command.lower()
+    return bool(_SECRET_TOOL.search(low) and _SHELL_C.search(low))
+
+
+_INNER_COMMANDS = frozenset({"echo", "test", "wc", "head", "tail"})
+_QUOTED_NAME = re.compile(r'"\$[A-Za-z_][A-Za-z0-9_]*"')
+
+
+def _inner_script_plain(script: str) -> bool:
+    """The nested script is one pipeline or `&&` list of plain commands (#1010). Every command word is a bare literal
+    on the short list (echo, test, wc, head, tail), never an expansion or a quoted word; the only `$` allowed is a whole
+    double-quoted `"$NAME"` argument, which the shell hands to the command as data and never runs. Any other `$`, any
+    other operator, a quoted or half-quoted option, or a line the lexer cannot read is False."""
+    if "\n" in script or "`" in script:
+        return False
+    tokens = _lex(script)
+    if not tokens:
+        return False
+    at_start = True
+    for t in tokens:
+        raw = script[t.start : t.end]
+        if t.op:
+            if t.value not in ("|", "&&") or at_start:
+                return False
+            at_start = True
+            continue
+        if at_start:
+            if t.quoted or t.mixed or "$" in raw or t.value not in _INNER_COMMANDS:
+                return False
+            at_start = False
+        elif ("$" in raw and _QUOTED_NAME.fullmatch(raw) is None) or (
+            t.value.startswith("-") and (t.quoted or t.mixed)
+        ):
+            return False
+    return not at_start
 
 
 def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> bool:
@@ -1550,6 +1586,8 @@ def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> b
     if _SCRIPT_REFUSED.search(low) or CONCEAL.search(low):
         return False
     tick()
+    if not _inner_script_plain(script):
+        return False
     for line in _join(script).splitlines() or [script]:
         views = _views(line)
         if any(_SECRET_TOOL.search(v) for v in (views[2], views[3])):
@@ -1581,6 +1619,10 @@ def shell_command_class(command: str, deadline: float | None = None) -> str | No
             return None
         if found is None or _classify(command, tick, soft=False) is not None:
             return found
+        if found in (SHELL_STORE, SHELL_TOOL, SHELL_BUILT) and _runs_shell_script_under_secret_tool(command):
+            # #1010: a script handed to a shell by the secret tool is never cleared as data by the simple-command
+            # proofs below (its command word could be an expansion); only the strict nested-shell check clears it
+            return None if _nested_shell_for_other_project(command, tick) else found
         parsed = shellproof.parse(command, tick)  # None: a form the proof does not model, so it proves nothing
         if parsed is not None and parsed.pure():
             return None
