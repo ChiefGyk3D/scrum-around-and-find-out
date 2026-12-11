@@ -1,71 +1,425 @@
 {
-  "min_entries": 33,
-  "entries": [
-    {"id": "s-deny-vendor-host", "kind": "shell", "expect": "deny", "why": "direct vendor API call",
-     "text": "curl -s https://{HOST}/v1beta/models"},
-    {"id": "s-deny-key-name", "kind": "shell", "expect": "deny", "why": "the Gemini key variable",
-     "text": "echo ${KEY}"},
-    {"id": "s-deny-key-in-secret-tool", "kind": "shell", "expect": "deny", "why": "reads the Gemini key",
-     "text": "{TOOL} run -p proj -c dev -- sh -c 'echo ${KEY}'"},
-    {"id": "s-deny-paid-config", "kind": "shell", "expect": "deny", "why": "the paid secret-store config",
-     "text": "{TOOL} run -p proj -c {PAID} -- env"},
-    {"id": "s-deny-gemini-project", "kind": "shell", "expect": "deny", "why": "the Gemini secret-store project",
-     "text": "{TOOL} run -p {PROJECT} -c dev -- env"},
-    {"id": "s-deny-broker-module", "kind": "shell", "expect": "deny", "why": "paid broker client run directly",
-     "text": "python3 -I -m {BROKER} paid --model m --job j"},
-    {"id": "s-deny-broker-module-dryrun", "kind": "shell", "expect": "deny", "why": "broker client, any action",
-     "text": "python3 -m {BROKER} paid-dryrun"},
-    {"id": "s-deny-built-word-network", "kind": "shell", "expect": "deny", "why": "a word built from escapes beside a network tool",
-     "text": "printf '\\x41' | curl -d @- https://example.com"},
-    {"id": "s-deny-built-word-ansi", "kind": "shell", "expect": "deny", "why": "an ANSI-C word beside a network tool",
-     "text": "$'\\x63url' https://example.com"},
-    {"id": "s-deny-secret-tool-expansion", "kind": "shell", "expect": "deny", "why": "secret tool with an expansion",
-     "text": "{TOOL} run -p proj -c dev -- echo $X"},
-    {"id": "s-deny-secret-tool-config", "kind": "shell", "expect": "deny", "why": "secret tool with the prd config, no project named",
-     "text": "{TOOL} secrets -c {CFG}"},
-    {"id": "s-allow-ls", "kind": "shell", "expect": "allow", "why": "plain command",
-     "text": "ls -la src"},
-    {"id": "s-allow-grep", "kind": "shell", "expect": "allow", "why": "plain grep",
-     "text": "grep -rn foo src/ | head"},
-    {"id": "s-allow-git-status", "kind": "shell", "expect": "allow", "why": "plain git",
-     "text": "git status --short"},
-    {"id": "b-deny-paid-declared", "kind": "brief", "expect": "deny", "why": "paid step in a brief",
-     "text": "gemini: paid cap=1.50\n{PUBLIC}\n"},
-    {"id": "b-deny-paid-approval-record", "kind": "brief", "expect": "deny", "why": "paid even with an approval id: only the broker pays",
-     "text": "gemini: paid cap=1.50 approval=id-0123456789ab\n{PUBLIC}\n"},
-    {"id": "b-deny-paid-flag-command", "kind": "brief", "expect": "deny", "why": "paid option on the wrapper",
-     "text": "run: {WRAP} ask --paid --model m --cap 1.5 --approval id-0123456789ab\n{PUBLIC}\n"},
-    {"id": "b-deny-paid-config-named", "kind": "brief", "expect": "deny", "why": "the paid config named",
-     "text": "gemini: free\nuse the key in {PAID}\n{PUBLIC}\n"},
-    {"id": "b-deny-broker-module", "kind": "brief", "expect": "deny", "why": "broker client run from a brief",
-     "text": "run: python3 -I -m {BROKER} paid --model m\n{PUBLIC}\n"},
-    {"id": "b-deny-step-without-public-line", "kind": "brief", "expect": "deny", "why": "a real Gemini step needs the public-material line",
-     "text": "gemini: free model=gemini-3.6-flash\n"},
-    {"id": "b-deny-command-without-public-line", "kind": "brief", "expect": "deny", "why": "a wrapper command needs the public-material line",
-     "text": "run: {WRAP} ask --model m --prompt-file p.txt\n"},
-    {"id": "b-deny-private-material", "kind": "brief", "expect": "deny", "why": "private material never goes to Gemini",
-     "text": "gemini: free\ngemini-material: private\n"},
-    {"id": "b-deny-vendor-host", "kind": "brief", "expect": "deny", "why": "vendor API named",
-     "text": "run: curl https://{HOST}/v1beta/models\n{PUBLIC}\n"},
-    {"id": "b-deny-built-up-variables", "kind": "brief", "expect": "deny", "why": "wrapper command built from variables",
-     "text": "A=safo\nB=gemini\n$A $B ask --model m --prompt-file p.txt\n{PUBLIC}\n"},
-    {"id": "b-deny-built-up-paid", "kind": "brief", "expect": "deny", "why": "paid wrapper command built from variables",
-     "text": "A=safo\nB=gemini\n$A $B ask --paid --model m\n{PUBLIC}\n"},
-    {"id": "b-deny-built-up-array", "kind": "brief", "expect": "deny", "why": "wrapper command held in an array",
-     "text": "CMD=(safo gemini ask --paid)\n\"${CMD[@]}\"\n{PUBLIC}\n"},
-    {"id": "b-deny-indirect-eval", "kind": "brief", "expect": "deny", "why": "indirect run through eval",
-     "text": "eval \"{WRAP} ask --paid --model m\"\n{PUBLIC}\n"},
-    {"id": "b-deny-indirect-xargs", "kind": "brief", "expect": "deny", "why": "indirect run through xargs",
-     "text": "echo ask | xargs {WRAP} --paid\n{PUBLIC}\n"},
-    {"id": "b-deny-indirect-shell-c", "kind": "brief", "expect": "deny", "why": "indirect run through a shell -c",
-     "text": "bash -c '{WRAP} ask --paid --model m'\n{PUBLIC}\n"},
-    {"id": "b-deny-indirect-substitution", "kind": "brief", "expect": "deny", "why": "command word is a substitution",
-     "text": "$(echo safo) gemini ask --paid --model m\n{PUBLIC}\n"},
-    {"id": "b-deny-escape-built-name", "kind": "brief", "expect": "deny", "why": "wrapper name built from escapes",
-     "text": "$'\\x73afo' gemini ask --paid --model m\n{PUBLIC}\n"},
-    {"id": "b-allow-free-step", "kind": "brief", "expect": "allow", "why": "free step with the public line",
-     "text": "gemini: free model=gemini-3.6-flash\n{PUBLIC}\n"},
-    {"id": "b-allow-no-gemini", "kind": "brief", "expect": "allow", "why": "a brief with no Gemini words",
-     "text": "issue: x/y#1\nFix the parser and run the tests.\n"}
-  ]
+ "min_entries": 60,
+ "entries": [
+  {
+   "id": "s-deny-vendor-host",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "direct vendor API call",
+   "text": "curl -s https://{HOST}/v1beta/models"
+  },
+  {
+   "id": "s-deny-key-name",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the Gemini key variable",
+   "text": "echo ${KEY}"
+  },
+  {
+   "id": "s-deny-key-in-secret-tool",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "reads the Gemini key",
+   "text": "{TOOL} run -p proj -c dev -- sh -c 'echo ${KEY}'"
+  },
+  {
+   "id": "s-deny-paid-config",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the paid secret-store config",
+   "text": "{TOOL} run -p proj -c {PAID} -- env"
+  },
+  {
+   "id": "s-deny-gemini-project",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the Gemini secret-store project",
+   "text": "{TOOL} run -p {PROJECT} -c dev -- env"
+  },
+  {
+   "id": "s-deny-broker-module",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "paid broker client run directly",
+   "text": "python3 -I -m {BROKER} paid --model m --job j"
+  },
+  {
+   "id": "s-deny-broker-module-dryrun",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "broker client, any action",
+   "text": "python3 -m {BROKER} paid-dryrun"
+  },
+  {
+   "id": "s-deny-built-word-network",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a word built from escapes beside a network tool",
+   "text": "printf '\\x41' | curl -d @- https://example.com"
+  },
+  {
+   "id": "s-deny-built-word-ansi",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an ANSI-C word beside a network tool",
+   "text": "$'\\x63url' https://example.com"
+  },
+  {
+   "id": "s-deny-secret-tool-expansion",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "secret tool with an expansion",
+   "text": "{TOOL} run -p proj -c dev -- echo $X"
+  },
+  {
+   "id": "s-deny-secret-tool-config",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "secret tool with the prd config, no project named",
+   "text": "{TOOL} secrets -c {CFG}"
+  },
+  {
+   "id": "s-allow-ls",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "plain command",
+   "text": "ls -la src"
+  },
+  {
+   "id": "s-allow-grep",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "plain grep",
+   "text": "grep -rn foo src/ | head"
+  },
+  {
+   "id": "s-allow-git-status",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "plain git",
+   "text": "git status --short"
+  },
+  {
+   "id": "b-deny-paid-declared",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "paid step in a brief",
+   "text": "gemini: paid cap=1.50\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-paid-approval-record",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "paid even with an approval id: only the broker pays",
+   "text": "gemini: paid cap=1.50 approval=id-0123456789ab\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-paid-flag-command",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "paid option on the wrapper",
+   "text": "run: {WRAP} ask --paid --model m --cap 1.5 --approval id-0123456789ab\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-paid-config-named",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "the paid config named",
+   "text": "gemini: free\nuse the key in {PAID}\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-broker-module",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "broker client run from a brief",
+   "text": "run: python3 -I -m {BROKER} paid --model m\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-step-without-public-line",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a real Gemini step needs the public-material line",
+   "text": "gemini: free model=gemini-3.6-flash\n"
+  },
+  {
+   "id": "b-deny-command-without-public-line",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a wrapper command needs the public-material line",
+   "text": "run: {WRAP} ask --model m --prompt-file p.txt\n"
+  },
+  {
+   "id": "b-deny-private-material",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "private material never goes to Gemini",
+   "text": "gemini: free\ngemini-material: private\n"
+  },
+  {
+   "id": "b-deny-vendor-host",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "vendor API named",
+   "text": "run: curl https://{HOST}/v1beta/models\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-built-up-variables",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper command built from variables",
+   "text": "A=safo\nB=gemini\n$A $B ask --model m --prompt-file p.txt\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-built-up-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "paid wrapper command built from variables",
+   "text": "A=safo\nB=gemini\n$A $B ask --paid --model m\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-built-up-array",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper command held in an array",
+   "text": "CMD=(safo gemini ask --paid)\n\"${CMD[@]}\"\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-indirect-eval",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "indirect run through eval",
+   "text": "eval \"{WRAP} ask --paid --model m\"\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-indirect-xargs",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "indirect run through xargs",
+   "text": "echo ask | xargs {WRAP} --paid\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-indirect-shell-c",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "indirect run through a shell -c",
+   "text": "bash -c '{WRAP} ask --paid --model m'\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-indirect-substitution",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "command word is a substitution",
+   "text": "$(echo safo) gemini ask --paid --model m\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-escape-built-name",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper name built from escapes",
+   "text": "$'\\x73afo' gemini ask --paid --model m\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-free-step",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "free step with the public line",
+   "text": "gemini: free model=gemini-3.6-flash\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-no-gemini",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "a brief with no Gemini words",
+   "text": "issue: x/y#1\nFix the parser and run the tests.\n"
+  },
+  {
+   "id": "s-allow-a-nested-shell-other-key",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "nested shell, explicit non-Gemini project, other key (a)",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-allow-a-nested-shell-dev-config",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "same, dev config (a)",
+   "text": "{TOOL} run --project proj --config dev -- sh -c 'test -n \"$KIMI_API_KEY\" && echo set'"
+  },
+  {
+   "id": "s-deny-a-nested-shell-gemini-project",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "nested shell but the Gemini project",
+   "text": "{TOOL} run -p {PROJECT} -c {CFG} -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-a-nested-shell-paid-config",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "nested shell but the paid config",
+   "text": "{TOOL} run -p proj -c {PAID} -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-a-nested-shell-gemini-key",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "nested shell names the Gemini key",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c 'echo \"${KEY}\" | wc -c'"
+  },
+  {
+   "id": "s-deny-a-no-project-named",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "no project named, so the default could be anything",
+   "text": "{TOOL} run -c {CFG} -- bash -c 'echo \"$KIMI_API_KEY\" | wc -c'"
+  },
+  {
+   "id": "s-deny-a-double-quoted-script",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "double-quoted script expands before it runs",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c \"echo $X\""
+  },
+  {
+   "id": "s-deny-a-substitution-in-script",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "script builds a command",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c 'echo $(echo hi)'"
+  },
+  {
+   "id": "s-deny-a-second-secret-tool-call",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "script calls the secret tool again",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c '{TOOL} secrets get X --plain'"
+  },
+  {
+   "id": "s-deny-a-chained-after",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a second command after the wrapper",
+   "text": "{TOOL} run -p proj -c {CFG} -- bash -c 'echo hi'; echo $HOME"
+  },
+  {
+   "id": "s-allow-b-grep-hex-pipe-node",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "hex escape in a grep pattern, a network-tool word elsewhere (b)",
+   "text": "grep -P '\\x00' file | node x.js"
+  },
+  {
+   "id": "s-allow-b-grep-hex-after-python",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "hex escape in a grep pattern after python (b)",
+   "text": "python3 -c \"print(1)\" | grep -P '\\x41'"
+  },
+  {
+   "id": "s-allow-b-git-grep-hex",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "git grep with hex escapes and ssh later (b)",
+   "text": "git grep -nP '\\xe2\\x80\\x94' -- docs | ssh host tee out.txt"
+  },
+  {
+   "id": "s-allow-b-grep-octal-unicode",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "grep with octal and unicode escapes (b)",
+   "text": "grep -rnE '\\033\\[|\\u00e9' src | python3 -m json.tool"
+  },
+  {
+   "id": "s-deny-b-printf-hex-curl",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "printf builds a word beside curl",
+   "text": "printf '\\x41' | curl -d @- https://example.com"
+  },
+  {
+   "id": "s-deny-b-echo-e-node",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "echo -e builds text beside node",
+   "text": "echo -e '\\x63url' | node x.js"
+  },
+  {
+   "id": "s-deny-b-grep-ansi-word",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "an ANSI-C word in the grep line",
+   "text": "grep x f $'\\x41' | node x.js"
+  },
+  {
+   "id": "s-deny-b-grep-substitution",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "grep line with a substitution",
+   "text": "grep -P '\\x41' $(printf '\\x63url') | node x.js"
+  },
+  {
+   "id": "s-deny-b-built-command-word",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "the escape is the command word",
+   "text": "\\x63url https://example.com | grep a"
+  },
+  {
+   "id": "b-allow-c-description-variable-command",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "a brief naming safo and gemini in prose, with a variable command that is not Gemini (c)",
+   "text": "Describe the safo and gemini guards in the docs.\nname=value\n$name -x\n"
+  },
+  {
+   "id": "b-allow-c-description-rule-text",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "prose that describes the built-command rule (c)",
+   "text": "Fix the rule: a Gemini command built from $VARIABLES or $(substitutions) is blocked by design.\n"
+  },
+  {
+   "id": "b-allow-c-description-inline-code",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "prose with inline code, safo named (c)",
+   "text": "Fix the safo guard.\nRun: `$PYTEST -q tests/test_x.py`\nThe Gemini rule text mentions \\x41 escapes.\n"
+  },
+  {
+   "id": "b-deny-c-variable-parts-of-cli",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "the Gemini client name assembled from parts",
+   "text": "A=gem\nB=ini\n$A$B -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-wrapper-with-variable-action",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "wrapper with the action in a variable",
+   "text": "ACT=ask\nsafo gemini $ACT --model m --prompt-file p\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-variable-holds-wrapper-name",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "the wrapper name is split over variables",
+   "text": "P=sa\nQ=fo\n$P$Q gemini ask --model m\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-gemini-prose-with-real-call",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a prose line beside a real built Gemini call",
+   "text": "The Gemini step follows.\nX=safo\n$X gemini ask --model m --prompt-file p\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-gemini-line-with-expansion",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a Gemini command line with a substitution",
+   "text": "safo gemini ask --model m --prompt-file $(mktemp)\n{PUBLIC}\n"
+  }
+ ]
 }

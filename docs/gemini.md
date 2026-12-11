@@ -248,6 +248,17 @@ like any other line (they can be run by a shell), which can false-block shell ex
 that holds is in the code: `ask` raises on a paid request before any request, and the only paid path is the broker, which
 verifies a fresh signature for every call.
 
+Three narrowings keep the rules to real Gemini use (#1010); everything else above still holds. (1) A Bash command that
+runs the secret tool with an explicit project and config (neither the Gemini ones) and one nested `bash -c` or `sh -c`
+whose script is one single-quoted argument is not denied for the `$NAME` references inside the script; the script may hold
+no substitution, assignment, `eval`, escape or second secret-tool call. (2) Hex, octal or unicode escapes inside a quoted
+grep pattern (a plain `grep`, `egrep`, `fgrep`, `rg` or `git grep` segment of a one-line command with no `$` or backtick)
+are patterns and build no word, so they are not denied. (3) In a brief, a variable that is the command word counts as a
+built Gemini command only when the brief assigns it something that could be a piece of the Gemini surface (or something
+the guard cannot read); and a capitalized prose sentence that names Gemini beside a `$` or an escape is not a command.
+The golden corpus `tests/fixtures/gemini_corpus.json` pins the deny and allow verdicts, and CI fails if a pinned deny
+becomes an allow or the corpus shrinks.
+
 **Passing protected text as data (#486).** The allowlisted `gh` forms accept protected text in a known-literal body or
 title: the tests cover ordinary unquoted literals, single-quoted literals, double-quoted literals without an expansion,
 ANSI-C `$'...'` body strings, `-b`/`--body`, `-t '...'` and `--title=...`. For bodies and briefs outside that allowlist,
