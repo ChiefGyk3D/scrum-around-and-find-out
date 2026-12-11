@@ -1,5 +1,5 @@
 {
- "min_entries": 92,
+ "min_entries": 99,
  "entries": [
   {
    "id": "s-deny-vendor-host",
@@ -497,6 +497,55 @@
    "expect": "deny",
    "why": "a declaring word followed by an expansion instead of a space (round 2, 3)",
    "text": "Notes on safo and gemini.\ndeclare${IFS}-n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "s-deny-r3-runner-between-escaped-greps",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a runner between two greps, after the first escaped one (round 3, 3)",
+   "text": "grep -P '\\x41' f | node x.js | grep -P '\\x42'"
+  },
+  {
+   "id": "s-deny-r3-runner-before-last-escaped-grep",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a shell between an escaped grep and a later escaped grep (round 3, 3)",
+   "text": "grep -c '\\x41' f && node x.js && grep -c '\\x42' g"
+  },
+  {
+   "id": "b-deny-r3-declare-brace",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a declaring word glued to a brace expansion (round 3, 1)",
+   "text": "Notes on safo and gemini.\ndeclare{,} -n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r3-declare-double-dash",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a declaring word with a double-dash token before the options (round 3, 1)",
+   "text": "Notes on safo and gemini.\ndeclare -- -n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r3-declare-plus-option",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a declaring word with a plus option (round 3, 1)",
+   "text": "Notes on safo and gemini.\ndeclare +x -n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r3-prose-starter-make",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a capitalized program name is not a prose starter (round 3, 2)",
+   "text": "Notes on safo and gemini.\nMake $X gemini is the way for it\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r3-prose-starter-write",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a capitalized program name is not a prose starter (round 3, 2)",
+   "text": "Notes on safo and gemini.\nWrite $X gemini is the way for it\n{PUBLIC}\n"
   },
   {
    "id": "s-deny-r2-mixed-dash-option",

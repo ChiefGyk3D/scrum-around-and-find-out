@@ -1026,13 +1026,13 @@ _SURFACE_WORDS = ("gemini", "safo", "genai", "generativelanguage", "googleapis",
 _LITERAL_VALUE = re.compile(r"[A-Za-z0-9_.:+,@%-]*(?=\s|$)")  # no slash: a path could end in a surface word
 _WHOLE_REFERENCE = re.compile(r"\$[A-Za-z_]\w*")
 _DECLARE_OPTION = re.compile(
-    r"(?<![\w-])(?:declare|local|typeset|export|readonly)\s+((?:-\w+\s+)+)([A-Za-z_]\w*)"
-)  # a name declared with an option: a nameref hides what it points at
+    r"\s+((?:[-+][A-Za-z]+\s+)*)([A-Za-z_]\w*)(?=[=\s]|$)"
+)  # what must follow a declaring word: options, then a name; anything else is not parsed, so nothing is resolved
 _PROSE_STARTERS = frozenset(  # English sentence starters only; no word here names a program
     {"the", "this", "that", "these", "those", "note", "notes", "fix", "describe", "document", "explain", "update"}
-    | {"add", "remove", "rename", "check", "review", "write", "see", "when", "any", "all", "each", "every", "there"}
+    | {"add", "remove", "check", "review", "when", "any", "all", "each", "every", "there"}
     | {"here", "what", "why", "how", "our", "we", "please", "also", "after", "before", "keep", "never", "always"}
-    | {"only", "it", "its", "these", "make", "read", "use", "using"}
+    | {"only", "it", "its"}
 )
 _DECLARE_WORD = re.compile(r"(?<![\w-])(?:declare|local|typeset|export|readonly)(?![\w-])")
 _PIECES = re.compile(r"[^a-z0-9_]+")
@@ -1067,10 +1067,11 @@ def _benign_variables(stripped: list[str]) -> set[str]:
         norm = re.sub(r"[\\'\"]", "", text)
         if _DECLARE_WORD.search(norm) and (norm != text or "$" in text):
             return set()  # a declaring word spelled with a quote, an escape or an expansion: nothing is resolved
-        for d in _DECLARE_OPTION.finditer(norm):
-            if "n" in d.group(1):
-                return set()  # a nameref anywhere: nothing is resolved
-            bad.add(d.group(2))
+        for word in _DECLARE_WORD.finditer(norm):
+            parsed = _DECLARE_OPTION.match(norm, word.end())
+            if parsed is None or "n" in parsed.group(1):
+                return set()  # a form not fully parsed, or any nameref option: nothing is resolved
+            bad.add(parsed.group(2))
         for m in _ASSIGNED.finditer(text):
             names.add(m.group(1))
             if _LITERAL_VALUE.match(text, m.end()) is None:
@@ -1112,6 +1113,8 @@ def _is_prose(words: list[Tok]) -> bool:
         return False
     if re.fullmatch(r"[A-Z][a-z]+", word) is None or word.lower() not in _PROSE_STARTERS:
         return False
+    if word.lower() in _RUNNERS or _NETWORK_TOOL.fullmatch(word.lower()) is not None:
+        return False  # a second, independent gate: a program or wrapper name never starts prose
     return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
 
 
@@ -1467,7 +1470,7 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
             segments.append([])
         else:
             segments[-1].append(t)
-    last = -1
+    escaped: set[int] = set()
     for index, words in enumerate(segments):
         if not words:
             return False
@@ -1487,10 +1490,15 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
             raw = command[t.start : t.end]
             if CONCEAL.search(raw.lower()) and (t.mixed or not t.quoted or raw[0] not in "'\"" or raw[-1] != raw[0]):
                 return False
-        last = index
-    if last < 0:
+        escaped.add(index)
+    if not escaped:
         return False
-    return all(_plain_filter_after(words, command) for words in segments[last + 1 :])
+    # every segment from the FIRST escaped grep onward is an escaped grep (checked above) or a plain filter
+    return all(
+        _plain_filter_after(words, command)
+        for index, words in enumerate(segments)
+        if index > min(escaped) and index not in escaped
+    )
 
 
 def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> bool:

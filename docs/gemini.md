@@ -258,9 +258,11 @@ option off a short list) and every later command in the line is a plain line fil
 that is the command word counts as a built Gemini command unless the expansion is the whole word and every assignment of
 the name in the brief is a plain literal with no slash and no piece of the Gemini surface; a nameref anywhere in the brief
 resolves nothing, and every assigned value, quoted or not, is checked for surface pieces. A sentence that names Gemini
-beside a `$` or an escape is not a command only when its first word, lower-cased, is plain letters and no exec wrapper,
-shell, interpreter or network tool, it has four or more words with an English function word, and it has no `safo` word or
-Gemini option; capitalization decides nothing.
+beside a `$` or an escape is not a command only when its first word is capitalized and on a short list of English sentence
+starters (no program or builtin name), it has four or more words with an English function word, and it has no `safo` word
+or Gemini option; any other first word keeps the line a command candidate. A declaring word (`declare`, `local`,
+`typeset`, `export`, `readonly`) that is not followed by plain options and a name, or that carries an `n` option or a
+quote, escape or expansion, resolves nothing.
 The golden corpus `tests/fixtures/gemini_corpus.json` pins the deny and allow verdicts, and CI fails if a pinned deny
 becomes an allow or the corpus shrinks.
 
