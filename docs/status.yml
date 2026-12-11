@@ -101,3 +101,6 @@ rows:
   state: 'Built for #774; in review, not yet merged on `main`'
 - piece: '`routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md))'
   state: 'Built for #774; in review, not yet merged on `main`'
+
+- piece: 'Approval broker design for complete-brief gated model approval'
+  state: 'Proposed for #993; not implemented'

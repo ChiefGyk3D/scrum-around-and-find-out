@@ -74,6 +74,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 | [Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default) | First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups |
 | `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
 | `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
+| Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
 
@@ -269,6 +270,7 @@ replaced are gone.
 - [Rmguard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Rmguard): `safo-rmguard`, the Bash hook that guards shared dev directories
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
 - [Idle policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-policy): `safo ready`, debounce and event-driven idle enforcement
+- [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker): proposed root-owned approval boundary
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys
