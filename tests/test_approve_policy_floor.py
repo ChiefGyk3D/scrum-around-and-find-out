@@ -305,16 +305,18 @@ def test_policy_lockout_phrase_proceeds(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0))
     phrase = "every gated dispatch will be denied until root removes the policy"
     err = io.StringIO()
+    out = Terminal()
     assert (
         cli.main(
             ["approve", "policy", "--floor", "key", "--i-understand-lockout"],
             env={"HOME": str(tmp_path)},
             stdin=Terminal("yes\n" + phrase + "\n"),
-            out=Terminal(),
+            out=out,
             err=err,
         )
         == 0
     ), err.getvalue()
+    assert "trust_digest()" not in out.getvalue()
 
 
 @pytest.mark.parametrize("case", ["missing", "unreadable", "empty", "revoked", "no_handle", "usable"])
@@ -582,3 +584,33 @@ def test_floor_absent_rollback_and_sync_failure(tmp_path: Path) -> None:
     script = script.replace(f"{rollback_sync} && touch {marker}", "false", 1)
     result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
     assert result.returncode == 2 and "rollback failed" in result.stderr
+
+
+def test_floor_trust_digest_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import os
+    import subprocess
+
+    roster = tmp_path / "roster"
+    roster.write_bytes(b"original")
+    monkeypatch.setattr(hooks, "MODEL_SIGNERS", roster)
+    monkeypatch.setattr(hooks, "MODEL_REVOKED", tmp_path / "revoked")
+    digest = hashlib.sha256(b"original").hexdigest()
+    script = approve._floor_script(tmp_path / "policy", None, frozenset(), digest, "absent")
+    script = script.replace('[ "$(stat -c %u "$current")" = 0 ]', f'[ "$(stat -c %u "$current")" = {os.getuid()} ]')
+    script = script.replace("'0 755'", f"'{os.getuid()} {tmp_path.stat().st_mode & 0o777:o}'")
+    script = script.replace('chown 0:0 "$temp"', ":").replace("'0:0 644'", f"'{os.getuid()}:{os.getgid()} 644'")
+    roster.write_bytes(b"changed")
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode != 0 and "trust roster changed" in result.stderr
+    assert not (tmp_path / "policy").exists()
+    assert "trust roster changed since the readiness proof; stop and rerun" in script
+    assert script.index("flock -x -w 10 9") < script.index("trust roster changed") < script.index('mv -f -- "$temp"')
+    roster.write_bytes(b"original")
+    (tmp_path / "revoked").write_bytes(b"new revocation")
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode != 0 and "trust roster changed" in result.stderr
+    (tmp_path / "revoked").unlink()
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "policy").exists()

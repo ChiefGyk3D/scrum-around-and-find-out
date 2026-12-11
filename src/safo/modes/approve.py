@@ -485,12 +485,36 @@ echo 'read-back verified'
 """
 
 
-def _floor_script(target: Path, before: str | None, models: frozenset[str]) -> str:
+def _floor_script(
+    target: Path,
+    before: str | None,
+    models: frozenset[str],
+    roster_digest: str | None = None,
+    revoked_digest: str | None = None,
+) -> str:
     """Build a reviewable policy replacement transaction."""
     content = (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
     encoded = base64.b64encode(content).decode()
     after = hashlib.sha256(content).hexdigest()
     expected = before or "absent"
+    trust_check = ""
+    if roster_digest is not None and revoked_digest is not None:
+        trust_check = f"""trust_digest() {{{{
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then printf '%s' absent; else
+        [ ! -L "$1" ] && [ -f "$1" ] || return 1
+        sum=$(sha256sum "$1") || return 1
+        printf '%s' "${{sum%% *}}"
+    fi
+}}}}
+[ "$(trust_digest {shlex.quote(str(hooks.MODEL_SIGNERS))})" = {shlex.quote(roster_digest)} ] &&
+    [ "$(trust_digest {shlex.quote(str(hooks.MODEL_REVOKED))})" = {shlex.quote(revoked_digest)} ] ||
+    {{{{ echo 'trust roster changed since the readiness proof; stop and rerun' >&2; exit 1; }}}}
+""".replace("{{", "{").replace("}}", "}")
+    else:
+        trust_check = (
+            f"# Trust digests for {hooks.MODEL_SIGNERS} and {hooks.MODEL_REVOKED} are unbound; "
+            "readiness proof required before applying.\n"
+        )
     return f"""#!/bin/sh
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -521,7 +545,7 @@ done
     [ "$(stat -c '%u %a' "$directory")" = '0 755' ] || {{ echo 'unsafe directory' >&2; exit 1; }}
 exec 9<"$directory"
 flock -x -w 10 9 || {{ echo 'lock failed' >&2; exit 1; }}
-expected={expected}
+{trust_check}expected={expected}
 backup=''
 if [ "$expected" = absent ]; then
     [ ! -e "$target" ] && [ ! -L "$target" ] || {{ echo 'policy changed; stop' >&2; exit 1; }}
@@ -1757,7 +1781,26 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
                 "policy changes require terminal input and output; the lockout override is --i-understand-lockout"
             )
         if not args.i_understand_lockout:
-            _floor_readiness_proof(ctx, args)
+
+            def trust_digests() -> tuple[str, str]:
+                def digest(path: Path) -> str:
+                    try:
+                        return hashlib.sha256(path.read_bytes()).hexdigest()
+                    except FileNotFoundError:
+                        if os.path.lexists(path):
+                            raise
+                        return "absent"
+
+                return digest(hooks.MODEL_SIGNERS), digest(hooks.MODEL_REVOKED)
+
+            try:
+                trust_before = trust_digests()
+                _floor_readiness_proof(ctx, args)
+                if trust_digests() != trust_before:
+                    raise ConfigError("trust roster changed since the readiness proof; stop and rerun")
+            except OSError as exc:
+                raise ConfigError(f"cannot read trust roster: {exc}") from None
+            content = _floor_script(target, before, models, *trust_before)
         ctx.say(f"Create key policy floor in {target}")
         ctx.out.write(content)
         ctx.out.flush()
