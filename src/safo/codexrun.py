@@ -875,8 +875,9 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
     argv = list(argv)
     argv = argv[: argv.index("--")] if "--" in argv else argv
     flag = "--cyber-access-program"
-    if argv and argv[-1] in {"-m", "-c", flag}:
-        raise CodexRunError(f"option {argv[-1]!r} needs a value; nothing was run")
+    for i, arg in enumerate(argv):
+        if arg in {"-m", "-c", flag} and (i + 1 == len(argv) or not argv[i + 1] or argv[i + 1].startswith("-")):
+            raise CodexRunError(f"option {arg!r} needs a value; nothing was run")
     security = may_use_cyber_tier(cls)
     for i, arg in enumerate(argv):
         if arg.startswith(flag) and (not security or arg != flag):
@@ -888,7 +889,8 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
             setting = arg[len("--config=") :]
         elif arg.startswith("-c") and arg != "-c":
             setting = arg[2:].removeprefix("=")
-        if setting.partition("=")[0].strip() == "daybreak" and (not security or arg != "-c"):
+        key = setting.partition("=")[0].strip().strip("\"'").strip().casefold()
+        if key == "daybreak" and (not security or arg != "-c" or setting != "daybreak=true"):
             raise CodexRunError(f"class {cls!r}: noncanonical daybreak setting; nothing was run")
     models = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-m"]
     if any(model in {"gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"} for model in models):

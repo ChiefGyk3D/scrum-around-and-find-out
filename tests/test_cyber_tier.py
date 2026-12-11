@@ -952,3 +952,26 @@ def test_tier_rejects_dangling_options(cls: str, flag: str, suffix: list[str]) -
         argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
     with pytest.raises(codexrun.CodexRunError):
         codexrun.check_tier(cls, [*argv, flag, *suffix])
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("setting", ["DayBreak=true", "'DAYBREAK'=true", ' "DayBreak" =true'])
+@pytest.mark.parametrize("option", ["-c", "--config", "--config=", "-c="])
+def test_tier_rejects_case_variant_daybreak_keys(cls: str, setting: str, option: str) -> None:
+    argv = ["-m", APPROVED]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    extra = [option, setting] if option in {"-c", "--config"} else [option + setting]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, argv + extra)
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("flag", ["-m", "-c", "--cyber-access-program"])
+@pytest.mark.parametrize("suffix", [["--config", "x=y"], [""], []])
+def test_tier_rejects_missing_option_values_anywhere(cls: str, flag: str, suffix: list[str]) -> None:
+    argv = ["-m", APPROVED]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError, match="needs a value"):
+        codexrun.check_tier(cls, [*argv, flag, *suffix])
