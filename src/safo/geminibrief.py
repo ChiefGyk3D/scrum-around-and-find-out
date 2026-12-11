@@ -1135,13 +1135,18 @@ def _defined_callables(stripped: list[str]) -> frozenset[str]:
         if tokens is None:
             return frozenset(found | _PROSE_STARTERS)
         in_alias = False
+        at_start = True
         for t in tokens:
             if t.op:
                 in_alias = False
-            elif _core(t.value) == "alias" and not t.mixed:
+                at_start = _breaks(t.value)
+            elif at_start and _core(t.value) == "alias" and not t.mixed:
                 in_alias = True
+                at_start = False
             elif in_alias and not t.value.startswith("-"):
                 found.add(t.value.partition("=")[0].strip().lower())
+            else:
+                at_start = at_start and (t.value in _PREFIX_WORDS or _ASSIGNMENT_WORD.match(t.value) is not None)
     return frozenset(found)
 
 
