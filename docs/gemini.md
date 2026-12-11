@@ -251,21 +251,22 @@ verifies a fresh signature for every call.
 Three narrowings keep the rules to real Gemini use (#1010); everything else above still holds, and each is an allowlist
 that fails closed: any shape it does not name keeps the denial.
 
-1. **A nested shell for another project's key.** A Bash command is not denied for the `$NAME` inside a script when the
+1. **A nested shell for another project's key.** A Bash command is not denied for a variable reference inside a script when the
    whole command is one secret-tool `run` that names a project and a config explicitly (neither the Gemini project nor the
-   paid config), then `--`, then `bash -c`, `sh -c`, `dash -c` or `zsh -c` with the script as one single-quoted argument. The
+   paid config), then `--`, then `bash`, `sh`, `dash` or `zsh` with its command-string option and the script as one single-quoted argument. The
    outer command is plain words and single-quoted strings only. The script is one pipeline or `&&` list on one line whose
    command words are bare literals from `echo`, `test`, `wc`, `head` and `tail`; the only `$` allowed is a whole
-   double-quoted `"$NAME"` argument. An expanded or quoted command word, a glued, unquoted or braced expansion, any other
-   command, a substitution, a backslash, an assignment, `eval`, `source`, `exec`, an escape sequence or a second secret-tool
+   double-quoted whole-name variable reference used as an argument. An expanded or quoted command word, a glued, unquoted or braced expansion, any other
+   command, a substitution, a backslash, an assignment, an evaluation word, an escape sequence or a second secret-tool
    call denies. A script handed to a shell by the secret tool is cleared only by this check, never by the simple-command
    proofs, so a script whose command word is an expansion is denied.
 2. **Escapes in grep patterns.** Hex, octal and unicode escapes are not denied when every one sits in a quoted argument of
-   a plain `grep`, `egrep`, `fgrep`, `rg` or `git grep` segment, in a one-line command with no `$` or backtick and only the
+   a plain `grep`, `egrep`, `fgrep` or `zgrep` segment (`git grep` and `rg` are not part of it), in a one-line command with no `$` or backtick and only the
    operators `|`, `||`, `&&` and `;`. The grep may use only options that select or count lines (`-E -P -F -G -i -v -n -w -c
-   -x -l -L -s -q -H -h -I -a -z`, `-r`/`-R` except for `rg`, and a short list of long forms), never `-o`, `--only-matching`,
-   `-O`, `--pre` or a replacement, and an option whose unquoted value starts with `-` must be a bare word on the list (a
-   quoted or half-quoted one is refused). The WHOLE command is read: every other segment, before the first escaped grep
+   -x -l -L -s -q -H -h -I -a -z`, `-r`, `-R`, and a short list of long forms, each matched as the complete name: a prefix such as an abbreviated long option is refused), never `-o`, `--only-matching`,
+   `-O`, `--pre` or a replacement. An option whose unquoted value starts with `-` must be a bare word on the list (a
+   quoted or half-quoted one is refused); this option check runs first, for every grep-family command including `git
+   grep` and `rg`, before any other proof can clear the command. The WHOLE command is read: every other segment, before the first escaped grep
    and after it, must be a plain filter (`cd`, `echo`, `true`, `ls`, `wc`, `head`, `tail`, `uniq`, `nl`, `cat` or a plain
    `grep`, with checked options and operands, no runner or network word). So `cd docs && grep -c` with an escape pattern
    and a `grep -rn` piped to `head` are allowed, while an interpreter, a test runner, `git log`, `sort`, `rg` or anything
@@ -279,8 +280,9 @@ that fails closed: any shape it does not name keeps the denial.
    resolves nothing; every assigned value, quoted or not, is checked for surface pieces. A line that names Gemini beside a
    `$` or an escape is read as a sentence, not a command, only when its first word is capitalized and on a short list of
    English sentence starters that names no program (`The`, `This`, `Note`, `Fix`, `Describe`, ...), it has four or more
-   words with an English function word, and it has no `safo` word or Gemini option; any other first word keeps the line a
-   command candidate. A built Gemini command, a paid step, a step without the public-material line and the vendor, key
+   words with an English grammatical word, and it has no `safo` word or Gemini option; any other first word keeps the line a
+   command candidate. A word the brief defines as a function or an alias is always a command, compared without regard to
+   case, and a line that runs one while naming Gemini is denied as unreadable. A built Gemini command, a paid step, a step without the public-material line and the vendor, key
    and broker-module classes are untouched.
 
 **The golden corpus.** `tests/fixtures/gemini_corpus.json` holds commands and brief lines with the verdict each must get
