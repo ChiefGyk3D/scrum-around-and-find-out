@@ -1136,17 +1136,39 @@ def _defined_callables(stripped: list[str]) -> frozenset[str]:
             return frozenset(found | _PROSE_STARTERS)
         in_alias = False
         at_start = True
-        for t in tokens:
+        skip = False  # the word after a redirection operator is its target, not a command word
+        for index, t in enumerate(tokens):
             if t.op:
                 in_alias = False
-                at_start = _breaks(t.value)
-            elif at_start and _core(t.value) == "alias" and not t.mixed:
-                in_alias = True
-                at_start = False
-            elif in_alias and not t.value.startswith("-"):
-                found.add(t.value.partition("=")[0].strip().lower())
-            else:
-                at_start = at_start and (t.value in _PREFIX_WORDS or _ASSIGNMENT_WORD.match(t.value) is not None)
+                if _breaks(t.value):
+                    at_start = True
+                elif "<" in t.value or ">" in t.value:
+                    skip = True  # a redirection keeps the command-start position; `(` and `)` keep it too
+                continue
+            if skip:
+                skip = False
+                continue
+            raw = text[t.start : t.end]
+            if t.mixed and re.sub(r"[\\'\"]", "", raw).lower() == "alias":
+                return frozenset(found | _PROSE_STARTERS)  # an alias word spelled with a quote or escape
+            if _core(t.value) == "alias" and not t.mixed:
+                if at_start:
+                    in_alias, at_start = True, False
+                    continue
+                tail = []
+                for u in tokens[index + 1 :]:
+                    if u.op:
+                        break
+                    tail.append(u.value)
+                if any("=" in word for word in tail):
+                    return frozenset(found | _PROSE_STARTERS)  # an alias definition not at a recognized start
+                continue
+            if in_alias:
+                if not t.value.startswith("-"):
+                    found.add(t.value.partition("=")[0].strip().lower())
+                continue
+            keeps = t.value in _PREFIX_WORDS or _ASSIGNMENT_WORD.match(t.value) is not None or t.value.startswith("-")
+            at_start = at_start and keeps
     return frozenset(found)
 
 

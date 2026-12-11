@@ -358,6 +358,48 @@
    "text": "echo go; command grep -oP '\\x63url' f"
   },
   {
+   "id": "b-deny-r7-alias-after-closing-paren",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias command after a closing parenthesis keeps the command-start position (round 7)",
+   "text": "(true) alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r7-alias-after-redirection",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias command after a redirection keeps the command-start position (round 7)",
+   "text": ">/dev/null alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r7-alias-after-prefix-and-option",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias command after a prefix word and its option (round 7)",
+   "text": "env -i alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r7-alias-after-assignment-and-redirection",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias command after an assignment and a redirection (round 7)",
+   "text": "X=1 2>/dev/null alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r7-alias-word-with-quote-inside",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias word spelled with a quote inside it (round 7)",
+   "text": "al'ias' Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
+   "id": "b-deny-r7-alias-not-at-a-recognized-start",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "an alias definition after an unknown leading word falls back to every starter (round 7)",
+   "text": "foo alias Check='true'\nCheck the gemini $Y for the run\n"
+  },
+  {
    "id": "b-deny-r6-alias-second-name",
    "kind": "brief",
    "expect": "deny",
