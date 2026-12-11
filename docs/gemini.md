@@ -248,23 +248,47 @@ like any other line (they can be run by a shell), which can false-block shell ex
 that holds is in the code: `ask` raises on a paid request before any request, and the only paid path is the broker, which
 verifies a fresh signature for every call.
 
-Three narrowings keep the rules to real Gemini use (#1010); everything else above still holds. (1) A Bash command that
-runs the secret tool with an explicit project and config (neither the Gemini ones) and one nested `bash -c` or `sh -c`
-whose script is one single-quoted argument is not denied for the `$NAME` references inside the script; the script may hold
-no substitution, assignment, `eval`, escape or second secret-tool call. (2) Hex, octal or unicode escapes inside a quoted
-grep pattern (a plain `grep`, `egrep`, `fgrep`, `rg` or `git grep` segment of a one-line command with no `$` or backtick)
-are patterns and build no word, so they are not denied, provided the grep prints no matched text (no `-o` or other
-option off a short list) and every later command in the line is a plain line filter or counter. (3) In a brief, a variable
-that is the command word counts as a built Gemini command unless the expansion is the whole word and every assignment of
-the name in the brief is a plain literal with no slash and no piece of the Gemini surface; a nameref anywhere in the brief
-resolves nothing, and every assigned value, quoted or not, is checked for surface pieces. A sentence that names Gemini
-beside a `$` or an escape is not a command only when its first word is capitalized and on a short list of English sentence
-starters (no program or builtin name), it has four or more words with an English function word, and it has no `safo` word
-or Gemini option; any other first word keeps the line a command candidate. A declaring word (`declare`, `local`,
-`typeset`, `export`, `readonly`) that is not followed by plain options and a name, or that carries an `n` option or a
-quote, escape or expansion, resolves nothing.
-The golden corpus `tests/fixtures/gemini_corpus.json` pins the deny and allow verdicts, and CI fails if a pinned deny
-becomes an allow or the corpus shrinks.
+Three narrowings keep the rules to real Gemini use (#1010); everything else above still holds, and each is an allowlist
+that fails closed: any shape it does not name keeps the denial.
+
+1. **A nested shell for another project's key.** A Bash command is not denied for the `$NAME` inside a script when the
+   whole command is one secret-tool `run` that names a project and a config explicitly (neither the Gemini project nor the
+   paid config), then `--`, then `bash -c`, `sh -c`, `dash -c` or `zsh -c` with the script as one single-quoted argument. The
+   outer command is plain words and single-quoted strings only. The script is one pipeline or `&&` list on one line whose
+   command words are bare literals from `echo`, `test`, `wc`, `head` and `tail`; the only `$` allowed is a whole
+   double-quoted `"$NAME"` argument. An expanded or quoted command word, a glued, unquoted or braced expansion, any other
+   command, a substitution, a backslash, an assignment, `eval`, `source`, `exec`, an escape sequence or a second secret-tool
+   call denies. A script handed to a shell by the secret tool is cleared only by this check, never by the simple-command
+   proofs, so a script whose command word is an expansion is denied.
+2. **Escapes in grep patterns.** Hex, octal and unicode escapes are not denied when every one sits in a quoted argument of
+   a plain `grep`, `egrep`, `fgrep`, `rg` or `git grep` segment, in a one-line command with no `$` or backtick and only the
+   operators `|`, `||`, `&&` and `;`. The grep may use only options that select or count lines (`-E -P -F -G -i -v -n -w -c
+   -x -l -L -s -q -H -h -I -a -z`, `-r`/`-R` except for `rg`, and a short list of long forms), never `-o`, `--only-matching`,
+   `-O`, `--pre` or a replacement, and an option whose unquoted value starts with `-` must be a bare word on the list (a
+   quoted or half-quoted one is refused). The WHOLE command is read: every other segment, before the first escaped grep
+   and after it, must be a plain filter (`cd`, `echo`, `true`, `ls`, `wc`, `head`, `tail`, `uniq`, `nl`, `cat` or a plain
+   `grep`, with checked options and operands, no runner or network word). So `cd docs && grep -c` with an escape pattern
+   and a `grep -rn` piped to `head` are allowed, while an interpreter, a test runner, `git log`, `sort`, `rg` or anything
+   unlisted before or after the grep keeps the denial. This keeps the two pins of 2026-11-26 denied (a test run chained
+   before the grep, and `git log` piped into a grep).
+3. **A brief that describes the rules or runs a plain variable.** A variable that is the command word counts as a built
+   Gemini command unless the expansion is the whole word (nothing glued on) and every assignment of the name in the brief
+   is a plain literal with no slash and no piece of the Gemini surface (`gemini`, `safo`, the vendor host, an SDK, the paid
+   config). A nameref anywhere resolves nothing; a declaring word (`declare`, `local`, `typeset`, `export`, `readonly`)
+   that is not followed by plain options and a name, or that carries an `n` option, a quote, an escape or an expansion,
+   resolves nothing; every assigned value, quoted or not, is checked for surface pieces. A line that names Gemini beside a
+   `$` or an escape is read as a sentence, not a command, only when its first word is capitalized and on a short list of
+   English sentence starters that names no program (`The`, `This`, `Note`, `Fix`, `Describe`, ...), it has four or more
+   words with an English function word, and it has no `safo` word or Gemini option; any other first word keeps the line a
+   command candidate. A built Gemini command, a paid step, a step without the public-material line and the vendor, key
+   and broker-module classes are untouched.
+
+**The golden corpus.** `tests/fixtures/gemini_corpus.json` holds commands and brief lines with the verdict each must get
+(deny or allow, one entry per case); `tests/test_gemini_corpus.py` judges every entry with the real detectors on every CI
+run. The entry count floor and the list of baseline ids with their pinned verdicts are constants in that test, not in the
+fixture, so editing the fixture alone can neither drop an entry, flip a verdict nor lower the floor; a new entry is added to
+both in one reviewed change. `python scripts/gemini_corpus_table.py BEFORE_SRC AFTER_SRC` prints each entry's verdict on
+two source trees (for example main and a branch).
 
 **Passing protected text as data (#486).** The allowlisted `gh` forms accept protected text in a known-literal body or
 title: the tests cover ordinary unquoted literals, single-quoted literals, double-quoted literals without an expansion,
