@@ -144,21 +144,21 @@ def test_load_refuses_a_cyber_agent_reachable_through_a_pace_list() -> None:
 
 def test_load_allows_a_cyber_agent_for_security_shapes_only() -> None:
     data = agents_dict()
-    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
-    data["agents"]["daybreak"]["model"] = "gpt-daybreak-blue-latest"
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex-cyber"])
+    data["agents"]["daybreak"]["model"] = "gpt-6-sol"
     data["shapes"]["adversarial-review"]["prefer"] = ["daybreak"]
     data["shapes"]["adversarial-review"]["reviewer"] = []
     data["shapes"]["adversarial-review"]["fallback"] = []
     doc = parse_agents(data)
-    assert doc.agent("daybreak").model == "gpt-daybreak-blue-latest"
+    assert doc.agent("daybreak").model == "gpt-6-sol"
     assert recommend(doc, "adversarial-review", {}).agent == "daybreak"
 
 
 @pytest.mark.parametrize("shape", ["security-report", "security-handoff", "security-remediation"])
 def test_a_security_report_shape_resolves_to_the_cyber_tier_when_configured(shape: str) -> None:
     data = agents_dict()
-    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex"])
-    data["agents"]["daybreak"]["model"] = "gpt-daybreak-blue-latest"
+    data["agents"]["daybreak"] = copy.deepcopy(data["agents"]["codex-cyber"])
+    data["agents"]["daybreak"]["model"] = "gpt-6-sol"
     data["shapes"][shape] = {"description": "A report on a security review.", "prefer": ["daybreak"]}
     assert recommend(parse_agents(data), shape, {}).agent == "daybreak"
     data["shapes"]["docs-report"] = {"description": "A docs report.", "prefer": ["daybreak"]}
@@ -243,7 +243,7 @@ def test_codex_other_classes_never_carry_it(cls: str) -> None:
 def test_codex_every_spec_is_in_the_table() -> None:
     assert set(codexrun.SPECS) == {"implementer", "review", "copy"} | {c for c in CYBER_CLASSES if c in codexrun.SPECS}
     for cls, spec in codexrun.SPECS.items():
-        assert bool(spec.tier) == may_use_cyber_tier(cls) == names_cyber_tier(spec.model)
+        assert bool(spec.tier) == may_use_cyber_tier(cls)
 
 
 @pytest.mark.parametrize("cls", ["implementer", "review", "copy"])
@@ -355,7 +355,7 @@ def test_entry_codex_builder_refuses_every_class_whose_spec_disagrees(
 
 # -- the other direction: a security shape resolves ONLY to the cyber tier (round 1, FOUND-1) ---------------------
 
-APPROVED = "gpt-daybreak-blue-latest"
+APPROVED = "gpt-6-sol"
 EXTRA_SECURITY_SHAPES = ["security-report", "security-handoff", "security-remediation"]
 
 
@@ -526,6 +526,12 @@ def hop_data(chain: list[tuple[str, bool]], shape: str, cycle_back: bool = False
         data["agents"][name] = copy.deepcopy(data["agents"]["codex"])
         if cyber:
             data["agents"][name]["model"] = APPROVED
+            data["agents"][name]["limits"]["cyber_argv"] = [
+                "--cyber-access-program",
+                "daybreak_blue",
+                "-c",
+                "daybreak=true",
+            ]
         if i + 1 < len(chain):
             data["thresholds"].append({"agent": name, "meter": "five_hour", "above": 50, "then": chain[i + 1][0]})
     if cycle_back:
@@ -654,6 +660,7 @@ def test_a_long_chain_and_a_cycle_finish_quickly_at_load_and_resolve() -> None:
     start = time.monotonic()
     check_agents_document(top)  # a 400-agent cycle with no cyber agent: allowed, and not a hang
     top["agents"]["a399"]["model"] = APPROVED
+    top["agents"]["a399"]["limits"] = {"cyber_argv": ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]}
     with pytest.raises(CyberTierError):
         check_agents_document(top)
     base = parse_agents(secure_data())
@@ -733,6 +740,7 @@ def _ollama_security_data(models: list[str]) -> dict[str, Any]:
     data = secure_data()
     agent = copy.deepcopy(data["agents"]["ollama"])
     agent["model"] = APPROVED
+    agent["limits"]["cyber_argv"] = ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
     agent["endpoints"] = [e for e in agent["endpoints"] if "general" in e["roles"]]
     agent["endpoints"][0].update(models=list(models), protected_models=[], loaded_num_ctx={})
     data["agents"]["ollama-cyber"] = agent
@@ -751,25 +759,44 @@ def test_load_refuses_a_cyber_agent_whose_endpoint_serves_another_model() -> Non
         parse_agents(_ollama_security_data(["small-4b-agent"]))
 
 
-def test_resolver_checks_the_effective_endpoint_model_not_the_declared_one() -> None:
-    # built past the loader on purpose: the resolver must hold on its own
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    general = tuple(
-        dataclasses.replace(e, models=("small-4b-agent",)) if "general" in e.roles else e
-        for e in doc.agent("ollama-cyber").endpoints
-    )
-    bad = dataclasses.replace(
-        doc,
-        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
-    )
-    r = recommend(bad, "adversarial-review", {}, _ollama_probes())
-    assert r.agent is None and r.model == ""
+def test_ollama_declaration_is_refused_by_loader_and_routing() -> None:
+    from safo.cyber_tier import _raw_agent_on_tier, check_agent_for_shape
+
+    data = _ollama_security_data([APPROVED])
+    raw = data["agents"]["ollama-cyber"]
+    assert not _raw_agent_on_tier(raw)
+    assert not _raw_agent_on_tier({**raw, "endpoints": []})
+    data["shapes"]["adversarial-review"]["prefer"] = ["codex-cyber"]
+    with pytest.raises(ConfigError, match="only a Codex wrapper"):
+        parse_agents(data)
+    doc = parse_agents(secure_data())
+    agent = dataclasses.replace(doc.agent("ollama"), model=APPROVED, limits=tuple(raw["limits"].items()))
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", agent)
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", dataclasses.replace(agent, endpoints=()))
+    from safo.routing import resolve_endpoint
+
+    endpoint_spec = dataclasses.replace(agent.endpoints[0], models=(APPROVED,), protected_models=())
+    agent = dataclasses.replace(agent, endpoints=(endpoint_spec,))
+    probes = {endpoint_spec.id: next(iter(_ollama_probes().values()))}
+    endpoint, _, _ = resolve_endpoint(agent, doc.shape("adversarial-review"), probes, model=APPROVED)
+    assert endpoint is None
 
 
-def test_resolver_serves_a_cyber_agent_whose_endpoint_serves_only_the_approved_model() -> None:
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    r = recommend(doc, "adversarial-review", {}, _ollama_probes())
-    assert (r.agent, r.model) == ("ollama-cyber", APPROVED)
+def test_codex_declaration_requires_exact_canonical_pairs() -> None:
+    from safo.cyber_tier import _raw_agent_on_tier, check_agent_for_shape
+
+    raw = copy.deepcopy(secure_data()["agents"]["codex-cyber"])
+    assert _raw_agent_on_tier(raw)
+    doc = parse_agents(secure_data())
+    agent = doc.agent("codex-cyber")
+    check_agent_for_shape("adversarial-review", agent)
+    raw["limits"]["cyber_argv"].extend(["-c", "other=true"])
+    assert not _raw_agent_on_tier(raw)
+    bad = dataclasses.replace(agent, limits=tuple(raw["limits"].items()))
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", bad)
 
 
 # -- the positive check is exact, not folded (round 3, FOUND-3) -------------------------------------------------------
@@ -790,7 +817,8 @@ LOOKALIKES = [
 def test_positive_check_is_exact(name: str) -> None:
     from safo.cyber_tier import is_cyber_model
 
-    assert is_cyber_model(APPROVED) and not is_cyber_model(name)
+    flags = ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    assert is_cyber_model(APPROVED, flags) and not is_cyber_model(name, flags)
 
 
 @pytest.mark.parametrize("name", LOOKALIKES)
@@ -801,22 +829,6 @@ def test_load_refuses_a_lookalike_model_for_a_security_agent(name: str) -> None:
     data["agents"]["codex-cyber"]["model"] = name
     with pytest.raises(ConfigError):
         parse_agents(data)
-
-
-@pytest.mark.parametrize("name", LOOKALIKES)
-def test_resolver_refuses_a_lookalike_effective_model(name: str) -> None:
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    general = tuple(
-        dataclasses.replace(e, models=(name,)) if "general" in e.roles else e
-        for e in doc.agent("ollama-cyber").endpoints
-    )
-    bad = dataclasses.replace(
-        doc,
-        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
-    )
-    assert recommend(bad, "adversarial-review", {}, _ollama_probes()).agent is None
-    with pytest.raises(CyberTierError):
-        recommend(doc, "adversarial-review", {}, _ollama_probes(), model=name)
 
 
 # -- the Codex table check is exact for security rows (round 4, FOUND-4) ----------------------------------------------
@@ -832,7 +844,134 @@ def test_codex_table_check_refuses_a_lookalike_model_on_a_security_row(name: str
 
 def test_codex_table_check_refuses_a_non_security_row_that_names_the_tier() -> None:
     specs = dict(codexrun.SPECS)
-    specs["review"] = dataclasses.replace(specs["review"], model=APPROVED.upper())
+    specs["review"] = dataclasses.replace(specs["review"], model="DAYBREAK_BLUE")
     with pytest.raises(RuntimeError):
         codexrun._check_table(specs)
     codexrun._check_table(dict(codexrun.SPECS))
+
+
+def test_model_requires_both_daybreak_flags() -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    flags = ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    assert is_cyber_model("gpt-6-sol", flags)
+    assert not is_cyber_model("gpt-6-sol")
+    assert not is_cyber_model("gpt-6-sol", flags[:2])
+    assert not is_cyber_model("gpt-6-sol", flags[2:])
+    codexrun.check_tier("copy", ["-m", "gpt-6-sol"])
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("copy", ["-m", "gpt-6-sol", *flags])
+
+
+@pytest.mark.parametrize("missing", ["program", "config", "blue", "red"])
+def test_security_argv_refuses_missing_flags_and_dead_aliases(missing: str) -> None:
+    argv = ["-m", "gpt-6-sol", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    if missing == "program":
+        del argv[2:4]
+    elif missing == "config":
+        del argv[4:6]
+    else:
+        argv[1] = f"gpt-daybreak-{missing}-latest"
+    with pytest.raises(codexrun.CodexRunError, match="gpt-6-sol"):
+        codexrun.check_tier("security", argv)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=false"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak=true"],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", "daybreak="],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "-c", 'daybreak="true"'],
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--cyber-access-program=daybreak_blue"],
+    ],
+)
+def test_cyber_flags_reject_ambiguous_arguments(flags: list[str]) -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    assert not is_cyber_model("gpt-6-sol", flags)
+
+
+def test_cyber_flags_allow_either_order_and_unrelated_settings() -> None:
+    from safo.cyber_tier import is_cyber_model
+
+    assert is_cyber_model(
+        "gpt-6-sol", ["-c", "other=value", "-c", "daybreak=true", "--cyber-access-program", "daybreak_blue"]
+    )
+
+
+@pytest.mark.parametrize("value", ["--cyber-access-program daybreak_blue -c daybreak=true", [["-c"]], ["-c", 1]])
+def test_declared_flags_require_a_flat_string_list(value: object) -> None:
+    from safo.cyber_tier import _declared_flags
+
+    assert _declared_flags({"cyber_argv": value}) == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--", "-m", "gpt-6-sol"],
+        ["--", "-m", "gpt-6-sol"],
+        ["-m", "gpt-6-sol", "--", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+    ],
+)
+def test_security_argv_ignores_prompt_options(argv: list[str]) -> None:
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("security", argv)
+    codexrun.check_tier(
+        "security", ["-m", APPROVED, "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--", "prompt"]
+    )
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--cyber-access-program=daybreak_blue"],
+        ["-c=daybreak=true"],
+        ["-cdaybreak=true"],
+        ["--config=daybreak=true"],
+        ["--config", "daybreak=true"],
+    ],
+)
+def test_tier_rejects_noncanonical_cyber_options(cls: str, extra: list[str]) -> None:
+    argv = ["-m", "gpt-6-sol"]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, argv + extra)
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("flag", ["-c", "-m", "--cyber-access-program"])
+@pytest.mark.parametrize("suffix", [[], ["--", "prompt"]])
+def test_tier_rejects_dangling_options(cls: str, flag: str, suffix: list[str]) -> None:
+    argv = ["-m", "gpt-6-sol"]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, [*argv, flag, *suffix])
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("setting", ["DayBreak=true", "'DAYBREAK'=true", ' "DayBreak" =true'])
+@pytest.mark.parametrize("option", ["-c", "--config", "--config=", "-c="])
+def test_tier_rejects_case_variant_daybreak_keys(cls: str, setting: str, option: str) -> None:
+    argv = ["-m", APPROVED]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    extra = [option, setting] if option in {"-c", "--config"} else [option + setting]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, argv + extra)
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("flag", ["-m", "-c", "--cyber-access-program"])
+@pytest.mark.parametrize("suffix", [["--config", "x=y"], [""], []])
+def test_tier_rejects_missing_option_values_anywhere(cls: str, flag: str, suffix: list[str]) -> None:
+    argv = ["-m", APPROVED]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError, match="needs a value"):
+        codexrun.check_tier(cls, [*argv, flag, *suffix])

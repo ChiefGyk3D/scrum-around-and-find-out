@@ -15,6 +15,14 @@ from safo.routing_doc import render_routing
 ROOT = Path(__file__).parent.parent
 
 
+def test_cyber_routing_documents_declaration_and_option_boundary() -> None:
+    text = render_routing(load_agents(ROOT / "agents.yaml"))
+    assert "Only Codex wrapper agents may declare `cyber_argv`" in text
+    assert "exactly the two canonical flag pairs" in text
+    assert "local endpoints cannot run on the cyber tier" in text
+    assert "The wrapper checks options only before the first `--`." in text
+
+
 def load_script() -> object:
     spec = importlib.util.spec_from_file_location("gen_routing", ROOT / "scripts" / "gen_routing.py")
     assert spec and spec.loader

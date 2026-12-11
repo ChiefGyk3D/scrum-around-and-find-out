@@ -84,7 +84,7 @@ agents:
       - Writes long plans; a plan it wrote still needs a preflight scan before anyone builds from it.
     constraints:
       - "General models Astra (gpt-6.2-astra), Sol (gpt-6.2-sol) and Terra (gpt-6.1-terra) are not eligible for daybreak_blue and cannot do adversarial work."
-      - "The daybreak_blue-eligible general alternatives are gpt-reserve, gpt-6-luna, gpt-6-sol and gpt-5.6-sol/terra/luna; adversarial review stays on gpt-daybreak-blue-latest with the cyber flag."
+      - "The daybreak_blue-eligible general alternatives are gpt-reserve, gpt-6-luna, gpt-6-sol and gpt-5.6-sol/terra/luna; adversarial review stays on gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true."
       - Its sandbox cannot commit inside a git worktree or open sockets, so the lead runs the full suite and commits.
       - "Cannot resume a thread across git worktrees: hand it a self-contained prompt that reads state from files."
     profile:
@@ -104,9 +104,9 @@ agents:
   codex-cyber:
     name: Codex (cyber tier)
     kind: codex
-    model: gpt-daybreak-blue-latest
+    model: gpt-6-sol
     role: Security review, adversarial review and the reports about that work, on the cyber-program tier only; never general writing or code.
-    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files"}
+    limits: {five_hour_window: "percent used, read from the session files", weekly_window: "percent used, read from the session files", cyber_argv: ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]}
     constraints:
       - "Run only through safo-codex-run with a security class: it adds the cyber program flag and never drops it."
       - "When it is short of headroom there is no fallback: stop and report, never another model (the owner decides)."
@@ -328,7 +328,7 @@ shapes:
     prefer: [claude-sonnet]
     fallback: []
     reviewer: [codex, claude-sonnet]
-    note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.
+    note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true.
   ops-runbook:
     description: A runbook or operational procedure someone will follow on a live system.
     prefer: [claude-sonnet]
@@ -474,6 +474,6 @@ rules_of_thumb:
   - Read the limits before a batch, not during it.
   - "Settled quota rule: ChatGPT is Pro, Codex quota is weekly only, and the lead applies weekly Claude pace (used percent divided by elapsed percent) by hand, never a five-hour reading or a raw weekly-percent cutoff; `safo route` does not read pace."
   - "Settled implementation rule: specified implementer work goes to Codex first when weekly Claude pace is 0.9x or higher; otherwise Sonnet is first."
-  - "Settled adversarial rule: gpt-daybreak-blue-latest with the daybreak_blue cyber flag is first and there is no Sonnet fallback; ask the maintainer if it cannot run."
+  - "Settled adversarial rule: gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true is first and there is no Sonnet fallback; ask the maintainer if it cannot run."
   - "Settled voice rule: the voice rules have been exported for use through Codex since 2026-11-08; they are no longer waiting for setup."
   - "Settled judgment-model rule: Opus and Fable each require the maintainer's OK per use; Fable is about twice Opus per token and Opus about twice Sonnet per token in the 2026-11-25 price report, while what either adds over Sonnet is not measured."

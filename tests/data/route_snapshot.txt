@@ -166,11 +166,11 @@ why: first in the chain with headroom (claude-sonnet)
 required review: codex: ready (independent reviewer)
 required review: claude-sonnet: unavailable (required gate unavailable: ask for a fresh identity or wait)
 reviewer: codex (a fresh reviewer: not the author, with headroom)
-note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.
+note: Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true.
 chain: claude-sonnet
 safo route only recommends: the lead sets the card and hands the work out.
 ## security-sensitive-code --json exit=0
-{"shape":"security-sensitive-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-daybreak-blue-latest with the daybreak_blue cyber flag.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
+{"shape":"security-sensitive-code","agent":"claude-sonnet","why":"first in the chain with headroom (claude-sonnet)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true.","card_label":"Claude","fallback_chain":["claude-sonnet"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"claude-sonnet","available":false,"reason":"required gate unavailable: ask for a fresh identity or wait"}],"local_role":"","warnings":[]}
 ## security-sensitive-design  exit=0
 shape: security-sensitive-design
 recommended: claude-lead (put Agent = Claude on the card)
