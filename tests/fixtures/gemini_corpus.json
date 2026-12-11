@@ -1,5 +1,5 @@
 {
- "min_entries": 60,
+ "min_entries": 62,
  "entries": [
   {
    "id": "s-deny-vendor-host",
@@ -420,6 +420,20 @@
    "expect": "deny",
    "why": "a Gemini command line with a substitution",
    "text": "safo gemini ask --model m --prompt-file $(mktemp)\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-lowercase-command-names-gemini",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a lower-case command with a variable on a line that names Gemini is not prose",
+   "text": "Notes on safo.\nX=1\necho $X gemini\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-c-gemini-client-with-variable",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "the Gemini client run with a variable argument",
+   "text": "Notes on safo.\nP=hello\ngemini -p $P\n{PUBLIC}\n"
   }
  ]
 }
