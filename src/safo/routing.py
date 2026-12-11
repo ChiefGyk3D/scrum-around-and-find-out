@@ -13,10 +13,8 @@ from dataclasses import dataclass, field
 
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
 from safo.cyber_tier import (
-    _declared_flags,
     check_agent_for_shape,
     check_shape_request,
-    is_cyber_model,
     may_use_cyber_tier,
 )
 from safo.ollama import Probe
@@ -103,10 +101,9 @@ def resolve_endpoint(
         if not chosen:
             skipped.append(f"{e.id}: this shape needs a model named (an embedding model)")
             continue
-        if may_use_cyber_tier(shape.name) and not is_cyber_model(
-            chosen, _declared_flags(dict(agent.limits))
-        ):  # #721: the model that will run, not the declared one
-            skipped.append(f"{e.id}: {chosen} is not the cyber-tier model, and this shape is security work")
+        if may_use_cyber_tier(shape.name):
+            # Local endpoints cannot apply the Codex wrapper flags.
+            skipped.append(f"{e.id}: endpoints cannot run on the cyber tier")
             continue
         if chosen not in e.models:
             why = (

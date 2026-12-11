@@ -103,6 +103,11 @@ def _declared_flags(limits: Mapping[str, Any]) -> list[str]:
     return value if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
 
 
+def _canonical_declaration(limits: Mapping[str, Any]) -> bool:
+    flags = _declared_flags(limits)
+    return flags in (list(CYBER_FLAGS), list(CYBER_FLAGS[2:] + CYBER_FLAGS[:2]))
+
+
 def _label(task_class: object) -> str:
     text = task_class if isinstance(task_class, str) else type(task_class).__name__
     return repr("".join(c for c in text[:60] if c.isprintable()))
@@ -180,7 +185,13 @@ def _raw_agent_on_tier(raw: Mapping[str, Any]) -> bool:
     ]
     limits = raw.get("limits", {})
     flags = _declared_flags(limits if isinstance(limits, Mapping) else {})
-    return is_cyber_model(raw.get("model"), flags) and all(is_cyber_model(m, flags) for m in served)
+    return (
+        raw.get("kind") == "codex"
+        and not endpoints
+        and _canonical_declaration(limits if isinstance(limits, Mapping) else {})
+        and is_cyber_model(raw.get("model"), flags)
+        and all(is_cyber_model(m, flags) for m in served)
+    )
 
 
 def check_agents_document(top: Mapping[str, Any]) -> None:
@@ -243,7 +254,12 @@ def agent_on_cyber_tier(agent: Any) -> bool:
 
 def check_agent_for_shape(shape_name: str, agent: Any) -> None:
     if may_use_cyber_tier(shape_name):
-        if not is_cyber_model(agent.model, _declared_flags(dict(agent.limits))):
+        if not (
+            agent.kind == "codex"
+            and not agent.endpoints
+            and _canonical_declaration(dict(agent.limits))
+            and is_cyber_model(agent.model, _declared_flags(dict(agent.limits)))
+        ):
             raise refuse_positive(shape_name, "routing")
     elif agent_on_cyber_tier(agent):
         raise refuse(shape_name, "routing")

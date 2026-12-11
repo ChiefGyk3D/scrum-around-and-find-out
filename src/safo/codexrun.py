@@ -872,7 +872,12 @@ def child_env(home: str, codex: str, node: str | None, codex_home: str, scratch:
 def check_tier(cls: str, argv: Sequence[str]) -> None:
     """#721: the cyber model and flag are on the command line exactly when the class is security work (or a report
     about it): never added for another class, never silently dropped from a security class."""
+    argv = list(argv)
+    argv = argv[: argv.index("--")] if "--" in argv else argv
     flag = "--cyber-access-program"
+    models = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-m"]
+    if any(model in {"gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"} for model in models):
+        raise CodexRunError("retired Daybreak model alias; use gpt-6-sol with the cyber flags; nothing was run")
     model = argv[argv.index("-m") + 1] if "-m" in argv and argv.index("-m") + 1 < len(argv) else ""
     settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
     if may_use_cyber_tier(cls):

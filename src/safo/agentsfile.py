@@ -694,6 +694,8 @@ def parse_agents(
             raise r.fail(f"{path}.approval_required", "expected true or false")
         endpoints = _endpoints(r, m.get("endpoints"), f"{path}.endpoints")
         kind = r.choice(m["kind"], f"{path}.kind", KINDS)
+        if kind != "codex" and "cyber_argv" in limits_raw:
+            raise r.fail(f"{path}.limits.cyber_argv", "only a Codex wrapper agent may declare cyber_argv")
         if kind == "ollama" and not endpoints:
             raise r.fail(f"{path}.endpoints", "an ollama agent needs at least one endpoint")
         if kind != "ollama" and endpoints:

@@ -759,25 +759,44 @@ def test_load_refuses_a_cyber_agent_whose_endpoint_serves_another_model() -> Non
         parse_agents(_ollama_security_data(["small-4b-agent"]))
 
 
-def test_resolver_checks_the_effective_endpoint_model_not_the_declared_one() -> None:
-    # built past the loader on purpose: the resolver must hold on its own
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    general = tuple(
-        dataclasses.replace(e, models=("small-4b-agent",)) if "general" in e.roles else e
-        for e in doc.agent("ollama-cyber").endpoints
-    )
-    bad = dataclasses.replace(
-        doc,
-        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
-    )
-    r = recommend(bad, "adversarial-review", {}, _ollama_probes())
-    assert r.agent is None and r.model == ""
+def test_ollama_declaration_is_refused_by_loader_and_routing() -> None:
+    from safo.cyber_tier import _raw_agent_on_tier, check_agent_for_shape
+
+    data = _ollama_security_data([APPROVED])
+    raw = data["agents"]["ollama-cyber"]
+    assert not _raw_agent_on_tier(raw)
+    assert not _raw_agent_on_tier({**raw, "endpoints": []})
+    data["shapes"]["adversarial-review"]["prefer"] = ["codex-cyber"]
+    with pytest.raises(ConfigError, match="only a Codex wrapper"):
+        parse_agents(data)
+    doc = parse_agents(secure_data())
+    agent = dataclasses.replace(doc.agent("ollama"), model=APPROVED, limits=tuple(raw["limits"].items()))
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", agent)
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", dataclasses.replace(agent, endpoints=()))
+    from safo.routing import resolve_endpoint
+
+    endpoint_spec = dataclasses.replace(agent.endpoints[0], models=(APPROVED,), protected_models=())
+    agent = dataclasses.replace(agent, endpoints=(endpoint_spec,))
+    probes = {endpoint_spec.id: next(iter(_ollama_probes().values()))}
+    endpoint, _, _ = resolve_endpoint(agent, doc.shape("adversarial-review"), probes, model=APPROVED)
+    assert endpoint is None
 
 
-def test_resolver_serves_a_cyber_agent_whose_endpoint_serves_only_the_approved_model() -> None:
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    r = recommend(doc, "adversarial-review", {}, _ollama_probes())
-    assert (r.agent, r.model) == ("ollama-cyber", APPROVED)
+def test_codex_declaration_requires_exact_canonical_pairs() -> None:
+    from safo.cyber_tier import _raw_agent_on_tier, check_agent_for_shape
+
+    raw = copy.deepcopy(secure_data()["agents"]["codex-cyber"])
+    assert _raw_agent_on_tier(raw)
+    doc = parse_agents(secure_data())
+    agent = doc.agent("codex-cyber")
+    check_agent_for_shape("adversarial-review", agent)
+    raw["limits"]["cyber_argv"].extend(["-c", "other=true"])
+    assert not _raw_agent_on_tier(raw)
+    bad = dataclasses.replace(agent, limits=tuple(raw["limits"].items()))
+    with pytest.raises(CyberTierError):
+        check_agent_for_shape("adversarial-review", bad)
 
 
 # -- the positive check is exact, not folded (round 3, FOUND-3) -------------------------------------------------------
@@ -810,22 +829,6 @@ def test_load_refuses_a_lookalike_model_for_a_security_agent(name: str) -> None:
     data["agents"]["codex-cyber"]["model"] = name
     with pytest.raises(ConfigError):
         parse_agents(data)
-
-
-@pytest.mark.parametrize("name", LOOKALIKES)
-def test_resolver_refuses_a_lookalike_effective_model(name: str) -> None:
-    doc = parse_agents(_ollama_security_data([APPROVED]))
-    general = tuple(
-        dataclasses.replace(e, models=(name,)) if "general" in e.roles else e
-        for e in doc.agent("ollama-cyber").endpoints
-    )
-    bad = dataclasses.replace(
-        doc,
-        agents=tuple(dataclasses.replace(a, endpoints=general) if a.id == "ollama-cyber" else a for a in doc.agents),
-    )
-    assert recommend(bad, "adversarial-review", {}, _ollama_probes()).agent is None
-    with pytest.raises(CyberTierError):
-        recommend(doc, "adversarial-review", {}, _ollama_probes(), model=name)
 
 
 # -- the Codex table check is exact for security rows (round 4, FOUND-4) ----------------------------------------------
@@ -903,3 +906,19 @@ def test_declared_flags_require_a_flat_string_list(value: object) -> None:
     from safo.cyber_tier import _declared_flags
 
     assert _declared_flags({"cyber_argv": value}) == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--", "-m", "gpt-6-sol"],
+        ["--", "-m", "gpt-6-sol"],
+        ["-m", "gpt-6-sol", "--", "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"],
+    ],
+)
+def test_security_argv_ignores_prompt_options(argv: list[str]) -> None:
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("security", argv)
+    codexrun.check_tier(
+        "security", ["-m", APPROVED, "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--", "prompt"]
+    )
