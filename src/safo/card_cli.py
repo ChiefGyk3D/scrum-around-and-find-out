@@ -24,9 +24,10 @@ import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TextIO
 
-from safo import boardmap, bounded
+from safo import boardmap, bounded, schema
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ApiError, ConfigError, MalformedDataError, SafoError
 from safo.modes.reconcile import safe
@@ -54,8 +55,8 @@ def _learn(board: boardmap.BoardMap, spec: str) -> None:
     board.fields[name].options[label] = option_id
 
 
-def _board_project(ctx: LocalContext, args: argparse.Namespace) -> str | None:
-    """The project path the board file names, or None when no board is configured."""
+def _board_info(ctx: LocalContext, args: argparse.Namespace) -> tuple[str, schema.Tracking] | None:
+    """The project path and tracking rules the board file names, or None when no board is configured."""
     board_path = getattr(args, "board", None)
     if not (
         board_path or ctx.env.get("SAFO_BOARD") or ctx.env.get("SAFO_PROJECT_URL") or os.path.lexists("board.yaml")
@@ -63,13 +64,20 @@ def _board_project(ctx: LocalContext, args: argparse.Namespace) -> str | None:
         return None
     from safo.cli import resolve_board  # deferred: the command line imports the modes
 
-    project = resolve_board(board_path, ctx.env).project
+    board = resolve_board(board_path, ctx.env)
+    project = board.project
     if project.number is None:
         raise ConfigError(
             "project.number is not set; run `safo bootstrap` to create the project, then write its number in board.yaml"
         )
     owner_kind = "users" if project.owner_type == "user" else "orgs"
-    return f"{owner_kind}/{project.owner}/projectsV2/{project.number}"
+    return f"{owner_kind}/{project.owner}/projectsV2/{project.number}", board.rules.tracking
+
+
+def _board_project(ctx: LocalContext, args: argparse.Namespace) -> str | None:
+    """The project path the board file names, or None when no board is configured."""
+    info = _board_info(ctx, args)
+    return None if info is None else info[0]
 
 
 _HEADER = re.compile(r"(Epic|Kind|Effort):[ \t]*(\S.*)")
@@ -122,19 +130,50 @@ def _read_issue_body(transport: boardmap.Transport, key: str) -> str:
     return body if isinstance(body, str) else ""
 
 
-def _checked(board: boardmap.BoardMap, transport: boardmap.Transport, key: str, edits: dict[str, str | None]) -> None:
-    """Refuse an edit the map cannot express before anything is added; a stale option list is refreshed once."""
+def _points(edits: dict[str, str | None], board: boardmap.BoardMap, scale: Mapping[str, int]) -> dict[str, str | None]:
+    """A number Effort takes a positive integer as it is, or a size letter through the board's scale; else it fails."""
+    spec = board.fields.get("Effort")
+    value = edits.get("Effort")
+    if spec is None or spec.kind != "number" or value is None or value.isdigit():
+        return edits
+    if value not in scale:
+        raise ConfigError(
+            f"Effort: {value!r} is neither a positive whole number nor a size in the scale ({', '.join(scale)})"
+        )
+    return {**edits, "Effort": str(scale[value])}
+
+
+def _checked(
+    board: boardmap.BoardMap,
+    transport: boardmap.Transport,
+    key: str,
+    edits: dict[str, str | None],
+    scale: Mapping[str, int],
+    path: Path,
+) -> dict[str, str | None]:
+    """The edits as they will be sent, or a refusal before anything is added.
+
+    A value the map cannot express (an option it does not know, or a field kind that changed) gets one re-read of the
+    project's field list (never the items), which is stored; a second failure is refused with the live options.
+    """
     probe = boardmap.BoardMap(board.project, board.fields, {**board.items, key: board.items.get(key, 1)})
     try:
-        boardmap.build_request(probe, key, edits)
-    except boardmap.UnknownOption:
-        names = boardmap._named_selects(board, edits)
-        boardmap._refresh(board, transport, names)
-        try:
-            boardmap.build_request(probe, key, edits)
-        except boardmap.UnknownOption as problem:
-            live = ", ".join(sorted(board.fields[problem.field].options))
-            raise ConfigError(f"{problem.field}: no such option on this board (options: {live})") from problem
+        converted = _points(edits, board, scale)
+        boardmap.build_request(probe, key, converted)
+        return converted
+    except (boardmap.UnknownOption, ConfigError) as first:
+        if isinstance(first, boardmap.MapMiss):
+            raise
+        board.fields = boardmap.live_fields(board.project, transport)
+        boardmap.replace_fields(path, board.project, board.fields)
+        probe.fields = board.fields
+    try:
+        converted = _points(edits, board, scale)
+        boardmap.build_request(probe, key, converted)
+    except boardmap.UnknownOption as problem:
+        live = ", ".join(sorted(board.fields[problem.field].options))
+        raise ConfigError(f"{problem.field}: no such option on this board (options: {live})") from problem
+    return converted
 
 
 def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
@@ -142,7 +181,9 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
         raise ConfigError("usage: safo card add owner/repo#N [--kind K] [--epic E] [--effort S] [--status S]")
     key = args.edits[0]
     owner, repo, _number = boardmap.parse_key(key)
-    project = _board_project(ctx, args) or boardmap.DEFAULT_PROJECT
+    info = _board_info(ctx, args)
+    project = info[0] if info else boardmap.DEFAULT_PROJECT
+    scale = dict((info[1] if info else schema.Tracking()).effort_points)
     path = boardmap.map_path(ctx.env, project)
     board = boardmap.load(path, project)
     dry = ctx.dry_run or args.card_dry_run
@@ -152,15 +193,15 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
             wanted[name] = (_epic(value, owner, repo) or value) if name == "Epic" else value
     transport = boardmap.gh_transport(ctx.env, run=ctx.run, gh=ctx.which("gh"))
     if dry:
-        return _add_dry_run(ctx, board, key, wanted)
+        return _add_dry_run(ctx, board, key, wanted, scale)
     if not all(n in wanted for n in ("Kind", "Epic", "Effort")):
         for name, value in issue_headers(_read_issue_body(transport, key), owner, repo).items():
             wanted.setdefault(name, value)
     if not board.fields:
         board.fields = boardmap.live_fields(project, transport)
-        boardmap.save_locked(board, path)
+        boardmap.replace_fields(path, project, board.fields)
     if wanted:
-        _checked(board, transport, key, dict(wanted))
+        wanted = _checked(board, transport, key, dict(wanted), scale, path)
     before = boardmap.to_json(board)
     try:
         if key in board.items:
@@ -179,7 +220,9 @@ def _run_add(ctx: LocalContext, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _add_dry_run(ctx: LocalContext, board: boardmap.BoardMap, key: str, wanted: dict[str, str | None]) -> int:
+def _add_dry_run(
+    ctx: LocalContext, board: boardmap.BoardMap, key: str, wanted: dict[str, str | None], scale: Mapping[str, int]
+) -> int:
     """Print what a real run would send. Nothing is sent, not even a read; the map is not written."""
     if key in board.items:
         ctx.say(f"{key}: already on the board (item {board.items[key]}); no add would be sent")
@@ -195,7 +238,7 @@ def _add_dry_run(ctx: LocalContext, board: boardmap.BoardMap, key: str, wanted: 
     shown = ", ".join(f"{n}={v}" for n, v in wanted.items())
     probe = boardmap.BoardMap(board.project, board.fields, {**board.items, key: board.items.get(key, 0)})
     try:
-        edit = boardmap.build_request(probe, key, wanted)
+        edit = boardmap.build_request(probe, key, _points(wanted, board, scale))
     except (boardmap.UnknownOption, ConfigError) as problem:
         ctx.say(f"PATCH {board.project}/items/<item id> with {shown}; ids or options not in the map yet ({problem})")
         return EXIT_OK

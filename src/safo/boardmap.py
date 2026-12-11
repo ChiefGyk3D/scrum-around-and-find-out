@@ -46,7 +46,7 @@ _PROJECT = re.compile(r"(users|orgs)/[A-Za-z0-9][A-Za-z0-9-]{0,38}/projectsV2/[0
 _KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,8})")
 _FIELD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}")
 OPTION_ID = re.compile(r"[0-9a-f]{8}")
-_KINDS = ("single_select", "text")
+_KINDS = ("single_select", "text", "number")
 
 
 class MapMiss(ConfigError):
@@ -258,20 +258,26 @@ def map_path(env: Mapping[str, str], project: str = DEFAULT_PROJECT) -> Path:
     return ratebudget.state_dir(env) / name
 
 
-def save_locked(board: BoardMap, path: Path) -> None:
-    """`save` under the map lock, for a map whose field ids were just read."""
+def replace_fields(path: Path, project: str, fields: dict[str, Field]) -> None:
+    """Store freshly read field ids, kinds and options, keeping the items already in the map (under the lock)."""
     with _map_lock(path.parent):
-        save(board, path)
+        current = load(path, project)
+        current.fields = fields
+        save(current, path)
 
 
 # requests
 
 
-def _value(spec: Field, name: str, value: str | None) -> str | None:
+def _value(spec: Field, name: str, value: str | None) -> str | int | None:
     if value is None:
         return None  # clears the field
     if spec.kind == "text":
         return value
+    if spec.kind == "number":  # sent as a JSON number, never a string
+        if value.isascii() and value.isdigit() and 0 < int(value) < 10**6:
+            return int(value)
+        raise ConfigError(f"{name}: {value!r} is not a positive whole number")
     if value in spec.options:
         return spec.options[value]
     if OPTION_ID.fullmatch(value):
@@ -426,7 +432,8 @@ def live_fields(project: str, transport: Transport) -> dict[str, Field]:
         field_id = entry.get("id")
         if isinstance(field_id, bool) or not isinstance(field_id, int) or not 0 < field_id < 10**15:
             raise MalformedDataError(f"the field list: {name} has no usable id")
-        spec = Field(field_id, "text" if entry.get("data_type") == "text" else "single_select")
+        data_type = entry.get("data_type")
+        spec = Field(field_id, data_type if data_type in ("text", "number") else "single_select")
         for option in entry.get("options") or []:
             label = _option_name(option.get("name")) if isinstance(option, dict) else None
             option_id = option.get("id") if isinstance(option, dict) else None
