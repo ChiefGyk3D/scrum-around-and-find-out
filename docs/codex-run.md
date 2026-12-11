@@ -105,3 +105,5 @@ INFERRED: `systemd-run --user --scope --quiet --collect --slice=NAME --` places 
 Port note: SHIT should offer this as a configurable option, with no machine-specific default.
 
 To opt in to the real user-manager check, run `SAFO_REAL_SYSTEMD_TEST=1 SAFO_REAL_SYSTEMD_SLICE="$SLICE_NAME" PYTHONPATH=src python -m pytest tests/test_codexrun.py -k real_systemd_slice` in a session with that slice configured. The test probes the user manager with `systemctl --user show-environment` before launching the scope with `systemd-run`.
+
+The wrapper requires the canonical two-token cyber program and Daybreak config options for security classes. It rejects alternate cyber option spellings, Daybreak settings on other classes, and dangling `-m`, `-c`, or `--cyber-access-program` options before the prompt separator.

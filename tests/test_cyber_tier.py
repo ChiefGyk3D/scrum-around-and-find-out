@@ -922,3 +922,33 @@ def test_security_argv_ignores_prompt_options(argv: list[str]) -> None:
     codexrun.check_tier(
         "security", ["-m", APPROVED, "--cyber-access-program", "daybreak_blue", "-c", "daybreak=true", "--", "prompt"]
     )
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--cyber-access-program=daybreak_blue"],
+        ["-c=daybreak=true"],
+        ["-cdaybreak=true"],
+        ["--config=daybreak=true"],
+        ["--config", "daybreak=true"],
+    ],
+)
+def test_tier_rejects_noncanonical_cyber_options(cls: str, extra: list[str]) -> None:
+    argv = ["-m", "gpt-6-sol"]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, argv + extra)
+
+
+@pytest.mark.parametrize("cls", ["copy", "security"])
+@pytest.mark.parametrize("flag", ["-c", "-m", "--cyber-access-program"])
+@pytest.mark.parametrize("suffix", [[], ["--", "prompt"]])
+def test_tier_rejects_dangling_options(cls: str, flag: str, suffix: list[str]) -> None:
+    argv = ["-m", "gpt-6-sol"]
+    if cls == "security":
+        argv += ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier(cls, [*argv, flag, *suffix])
