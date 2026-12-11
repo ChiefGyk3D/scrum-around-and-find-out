@@ -1028,6 +1028,13 @@ _WHOLE_REFERENCE = re.compile(r"\$[A-Za-z_]\w*")
 _DECLARE_OPTION = re.compile(
     r"(?<![\w-])(?:declare|local|typeset|export|readonly)\s+((?:-\w+\s+)+)([A-Za-z_]\w*)"
 )  # a name declared with an option: a nameref hides what it points at
+_PROSE_STARTERS = frozenset(  # English sentence starters only; no word here names a program
+    {"the", "this", "that", "these", "those", "note", "notes", "fix", "describe", "document", "explain", "update"}
+    | {"add", "remove", "rename", "check", "review", "write", "see", "when", "any", "all", "each", "every", "there"}
+    | {"here", "what", "why", "how", "our", "we", "please", "also", "after", "before", "keep", "never", "always"}
+    | {"only", "it", "its", "these", "make", "read", "use", "using"}
+)
+_DECLARE_WORD = re.compile(r"(?<![\w-])(?:declare|local|typeset|export|readonly)(?![\w-])")
 _PIECES = re.compile(r"[^a-z0-9_]+")
 _STOPWORDS = frozenset(
     {"the", "a", "an", "is", "are", "to", "of", "in", "for", "that", "this", "it", "as", "by", "with", "or", "and"}
@@ -1057,7 +1064,10 @@ def _benign_variables(stripped: list[str]) -> set[str]:
     for text in stripped:
         for pattern in (_PRINTF_NAME, _LOOP_NAME, _READ_NAME):
             bad.update(m.group(1) for m in pattern.finditer(text))
-        for d in _DECLARE_OPTION.finditer(text):
+        norm = re.sub(r"[\\'\"]", "", text)
+        if _DECLARE_WORD.search(norm) and (norm != text or "$" in text):
+            return set()  # a declaring word spelled with a quote, an escape or an expansion: nothing is resolved
+        for d in _DECLARE_OPTION.finditer(norm):
             if "n" in d.group(1):
                 return set()  # a nameref anywhere: nothing is resolved
             bad.add(d.group(2))
@@ -1085,21 +1095,22 @@ def _plain_references(text: str) -> list[str] | None:
 
 
 def _is_prose(words: list[Tok]) -> bool:
-    """True when the words read as a sentence about Gemini and not a command that runs it (#1010). Capitalization
-    decides nothing. After list markers and assignments the first word must be plain lower-cased letters (a trailing
-    colon or comma allowed) with no quote, expansion or escape, and not any exec wrapper, shell, interpreter, network
-    tool or the Gemini client; there are at least four words, one an ordinary English function word; and no word is
-    the wrapper. Any doubt is False, which keeps the line a candidate command."""
+    """True when the words read as a sentence about Gemini and not a command that runs it (#1010). Fail closed, by an
+    allowlist of English: after list markers and assignments the first word must be capitalized and one of the
+    sentence-starting words in _PROSE_STARTERS (a trailing colon or comma allowed), with no quote, expansion or
+    escape; a word that is not on the list is a command candidate, whatever it is. There are at least four words, one
+    an English function word, a lower-case first word never qualifies, and no word is the wrapper. Any doubt is False,
+    which keeps the line a candidate command."""
     items = [t for t in words if not t.op]
     while items and (_LIST_MARKER.fullmatch(items[0].value) or _ASSIGNMENT_WORD.match(items[0].value)):
         items = items[1:]
     if len(items) < 4 or any(_is_safo(t.value) for t in items):
         return False
     first = items[0]
-    word = first.value.rstrip(":,").lower()
+    word = first.value.rstrip(":,")
     if first.quoted or "$" in first.value or "`" in first.value or CONCEAL.search(first.value.lower()):
         return False
-    if re.fullmatch(r"[a-z]+", word) is None or word in _RUNNERS or _NETWORK_TOOL.fullmatch(word) is not None:
+    if re.fullmatch(r"[A-Z][a-z]+", word) is None or word.lower() not in _PROSE_STARTERS:
         return False
     return any(t.value.lower().strip(".,:;!?") in _STOPWORDS for t in items)
 
@@ -1374,21 +1385,63 @@ _GREP_LONG = frozenset(
     | {"--perl-regexp", "--fixed-strings", "--no-messages", "--quiet", "--word-regexp", "--invert-match"}
     | {"--with-filename", "--no-filename", "--files-without-match", "--text", "--"}
 )
-_SAFE_AFTER = frozenset({"wc", "head", "tail", "sort", "uniq", "nl", "cat", "echo", "true", "cd", "ls"} | _GREP_WORDS)
+_LATER_GREP = frozenset({"grep", "egrep", "fgrep"})
+_FILTER_SHORT = {  # the plain filters allowed after the grep, and the only short options each may take
+    "wc": "lwcm", "head": "", "tail": "", "uniq": "cdui", "nl": "", "cat": "n",
+    "echo": "", "true": "", "cd": "", "ls": "1al",
+}  # fmt: skip
+_PLAIN_OPERAND = re.compile(r"[A-Za-z0-9_./:@%+,=~-]+")
+_NUMBER_OPTION = re.compile(r"-\d{1,4}")
+
+
+def _options_allowed(words: list[Tok], start: int, short: frozenset[str], long: frozenset[str], rg: bool) -> bool:
+    """Every token is judged by its VALUE after quote removal: one whose value starts with `-` must be a bare word on
+    the option lists (a quoted or half-quoted one is refused outright), and `rg` never takes -r or -R."""
+    for t in words[start:]:
+        value = t.value
+        if not value.startswith("-") or value == "-":
+            continue  # an operand: a pattern or a path
+        if t.quoted or t.mixed:
+            return False
+        if value.startswith("--"):
+            if value not in long:
+                return False
+        elif not all(c in short or (c in _GREP_RECURSIVE and not rg and short is _GREP_SHORT) for c in value[1:]):
+            return False
+    return True
 
 
 def _grep_prints_only_whole_lines(words: list[Tok], command: str) -> bool:
     """True when every option of the grep command (`git grep` included) is on the short list that only selects or
-    counts lines: no `-o`, `--only-matching`, rg replacement or any option the list does not name."""
+    counts lines: no `-o`, `--only-matching`, `-O`, rg `--pre` or replacement, or any option the list does not name."""
     start = 2 if words[0].value == "git" else 1
-    for t in words[start:]:
-        raw = command[t.start : t.end]
-        if t.quoted or t.mixed or not raw.startswith("-") or raw == "-":
-            continue  # an operand: a quoted pattern or a path
-        if raw.startswith("--"):
-            if raw not in _GREP_LONG:
-                return False
-        elif not all(c in _GREP_SHORT or (c in _GREP_RECURSIVE and words[0].value != "rg") for c in raw[1:]):
+    return _options_allowed(words, start, _GREP_SHORT, _GREP_LONG, words[0].value == "rg")
+
+
+def _plain_filter_after(words: list[Tok], command: str) -> bool:
+    """A command after the grep that only counts or cuts lines (wc, head, tail, uniq, nl, cat, echo, true, cd, ls, or a
+    plain grep): its options and operands are checked too, and no operand may name a runner or a network tool."""
+    first = words[0]
+    if first.quoted or first.mixed:
+        return False
+    if first.value in _LATER_GREP:
+        if not _options_allowed(words, 1, _GREP_SHORT, _GREP_LONG, False):
+            return False
+    elif first.value in _FILTER_SHORT:
+        letters = frozenset(_FILTER_SHORT[first.value])
+        for t in words[1:]:
+            numeric = _NUMBER_OPTION.fullmatch(t.value) or (first.value in ("head", "tail") and t.value == "-n")
+            if t.value.startswith("-") and t.value != "-" and not numeric:
+                if t.quoted or t.mixed or not all(c in letters for c in t.value[1:]) or t.value.startswith("--"):
+                    return False
+    else:
+        return False
+    for t in words[1:]:
+        if t.value.startswith("-"):
+            continue
+        if first.value not in _LATER_GREP and _PLAIN_OPERAND.fullmatch(t.value) is None:
+            return False
+        if t.value in _RUNNERS or _NETWORK_TOOL.fullmatch(t.value) is not None:
             return False
     return True
 
@@ -1436,11 +1489,7 @@ def _escapes_only_in_grep_patterns(command: str) -> bool:
         last = index
     if last < 0:
         return False
-    for words in segments[last + 1 :]:
-        first = words[0]
-        if first.quoted or first.mixed or first.value not in _SAFE_AFTER:
-            return False
-    return True
+    return all(_plain_filter_after(words, command) for words in segments[last + 1 :])
 
 
 def _nested_shell_for_other_project(command: str, tick: Callable[[], None]) -> bool:

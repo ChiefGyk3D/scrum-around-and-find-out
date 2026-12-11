@@ -1,5 +1,5 @@
 {
- "min_entries": 79,
+ "min_entries": 92,
  "entries": [
   {
    "id": "s-deny-vendor-host",
@@ -468,14 +468,105 @@
    "kind": "shell",
    "expect": "deny",
    "why": "grep -o prints the matched text, which could be a built word (review 2)",
-   "text": "grep -oP '\\x63url' f; echo go"
+   "text": "echo go; grep -oP '\\x63url' f"
   },
   {
    "id": "s-deny-h2-grep-only-matching-long",
    "kind": "shell",
    "expect": "deny",
    "why": "grep --only-matching, counted afterwards (review 2)",
-   "text": "grep --only-matching -E '\\x63url' f | wc -l; echo go"
+   "text": "echo go; grep --only-matching -E '\\x63url' f | wc -l"
+  },
+  {
+   "id": "s-deny-r2-quoted-dash-option",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a quoted token whose value is an option is not an operand (round 2, 1)",
+   "text": "echo go; grep \"-o\" -P '\\x63url' f"
+  },
+  {
+   "id": "s-deny-r2-quoted-allowed-letter-option",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a quoted option value is refused even when its letter is harmless: no unquoting games (round 2, 1)",
+   "text": "echo go; grep \"-i\" -P '\\x41' f"
+  },
+  {
+   "id": "b-deny-r2-declare-with-expansion-separator",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a declaring word followed by an expansion instead of a space (round 2, 3)",
+   "text": "Notes on safo and gemini.\ndeclare${IFS}-n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "s-deny-r2-mixed-dash-option",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "a half-quoted option (round 2, 1)",
+   "text": "echo go; grep -'o'P '\\x63url' f"
+  },
+  {
+   "id": "s-deny-r2-git-grep-pager",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "git grep --open-files-in-pager runs a program (round 2, 1)",
+   "text": "echo go; git grep -O'sh -c x' -P '\\x41' -- docs"
+  },
+  {
+   "id": "s-deny-r2-rg-pre",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "rg --pre runs a program (round 2, 1)",
+   "text": "echo go; rg --pre 'sh' '\\x41' f"
+  },
+  {
+   "id": "s-deny-r2-sort-compress-program",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "sort after the grep can run a program (round 2, 2)",
+   "text": "echo go; grep -c '\\x41' f | sort --compress-program=sh -"
+  },
+  {
+   "id": "s-deny-r2-later-rg",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "rg is not a plain filter after the grep (round 2, 2)",
+   "text": "echo go; grep -c '\\x41' f | rg --pre sh x"
+  },
+  {
+   "id": "b-deny-r2-declare-quoted-spelling",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a nameref declared with a quoted spelling (round 2, 3)",
+   "text": "Notes on safo and gemini.\nd'e'clare -n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r2-declare-escaped-option",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a nameref declared with an escaped option (round 2, 3)",
+   "text": "Notes on safo and gemini.\ndeclare -\\n R=X\nX=hello\n$R -p hi\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r2-lowercase-unknown-executable",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a lower-case first word that is no known runner is still a command (round 2, 4)",
+   "text": "Notes on safo and gemini.\nmytool $X gemini is the way\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r2-lowercase-then-client-name",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a lower-case word followed by the client name as its own word (round 2, 4)",
+   "text": "Notes on safo and gemini.\nrunit gemini $X for the run\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-r2-capitalized-unknown-executable",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "a capitalized word that is not an English starter is not prose (round 2, 4)",
+   "text": "Notes on safo and gemini.\nMytool $X gemini is the way\n{PUBLIC}\n"
   },
   {
    "id": "s-deny-h2-grep-feeds-network-tool",
