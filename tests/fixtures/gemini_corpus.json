@@ -306,7 +306,7 @@
    "kind": "shell",
    "expect": "allow",
    "why": "hex escape in a grep pattern, output only counted (b)",
-   "text": "grep -P '\\x00' file | wc -l"
+   "text": "grep -P '\\x00' ssh | wc -l"
   },
   {
    "id": "s-deny-r4-python-before-escaped-grep",
@@ -334,7 +334,7 @@
    "kind": "shell",
    "expect": "allow",
    "why": "a plain cd before the escaped grep (b)",
-   "text": "cd docs && grep -c '\\x41' f"
+   "text": "cd docs && grep -c '\\x41' ssh"
   },
   {
    "id": "s-deny-r4-nested-expanded-command-word",
@@ -376,14 +376,14 @@
    "kind": "shell",
    "expect": "allow",
    "why": "git grep with hex escapes and ssh later (b)",
-   "text": "git grep -nP '\\xe2\\x80\\x94' -- docs | head -5"
+   "text": "git grep -nP '\\xe2\\x80\\x94' -- ssh | head -5"
   },
   {
    "id": "s-allow-b-grep-octal-unicode",
    "kind": "shell",
    "expect": "allow",
    "why": "grep with octal and unicode escapes (b)",
-   "text": "grep -rnE '\\033\\[|\\u00e9' src | sort | uniq -c"
+   "text": "grep -rnE '\\033\\[|\\u00e9' curl | uniq -c"
   },
   {
    "id": "s-deny-b-printf-hex-curl",
