@@ -149,8 +149,10 @@ _ESCAPES = (
         ),
     ),
 )
-_BIDI = frozenset("‪‫‬‭‮⁦⁧⁨⁩‎‏؜")
-_INVISIBLE = frozenset("­͏ᅟᅠ឴឵᠎⁠⁡⁢⁣⁤ㅤﾠ​‌﻿")
+_BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
+_INVISIBLE = frozenset(
+    "\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u2062\u2063\u2064\u3164\uffa0\u200b\u200c\ufeff"
+)
 
 
 def _tag(text: str) -> str:
@@ -235,7 +237,8 @@ def _wrapped_hits(lines: list[str], first: int) -> list[Finding]:
     return rows
 
 
-def _hidden_chars(line: str) -> list[tuple[str, str]]:
+def _hidden_chars(line: str, bom_ok: bool = False) -> list[tuple[str, str]]:
+    """Hidden-character findings of one line; `bom_ok` is True only for the first line of the file."""
     hits: list[tuple[str, str]] = []
     seen: set[str] = set()
     for i, ch in enumerate(line):
@@ -244,12 +247,12 @@ def _hidden_chars(line: str) -> list[tuple[str, str]]:
             kind = "hidden-bidi"
         elif 0xE0000 <= code <= 0xE007F:
             kind = "hidden-tag-chars"
-        elif ch == "‍":
+        elif ch == "\u200d":
             # A joiner inside an emoji sequence is normal; one next to ASCII hides or splits a word.
             near = (line[i - 1 : i] or "é") + (line[i + 1 : i + 2] or "é")
             kind = "hidden-zero-width" if any(c.isascii() for c in near) else ""
-        elif ch == "﻿" and i == 0:
-            kind = ""  # a byte-order mark at the start of a line is the file's own
+        elif ch == "\ufeff" and i == 0 and bom_ok:
+            kind = ""  # a byte-order mark as the first code point of the file is the file's own
         elif ch in _INVISIBLE or unicodedata.category(ch) == "Cf":
             kind = "hidden-zero-width"
         else:
@@ -303,7 +306,7 @@ def scan_text(text: str) -> list[Finding]:
     """The findings of one instruction file's text, as (line, category, hash), in line order."""
     rows: list[Finding] = []
     for number, line in enumerate(text.split("\n"), 1):
-        for category, tag in _rule_hits(line) + _hidden_chars(line) + _encoded(line):
+        for category, tag in _rule_hits(line) + _hidden_chars(line, number == 1) + _encoded(line):
             rows.append((number, category, tag))
     rows.extend(_wrapped_hits(text.split("\n"), 1))
     for number, body, terminated in _comments(text):
@@ -317,65 +320,123 @@ def scan_text(text: str) -> list[Finding]:
     return sorted(dict.fromkeys(rows))
 
 
-def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
+class _Entry:
+    """What the search needs to know about one directory entry, read while the directory is still open."""
+
+    def __init__(self, entry: os.DirEntry[str]) -> None:
+        self.name = entry.name
+        self.failed = False
+        self.is_link = self.is_dir = self.is_file = self.linked_dir = False
+        self.link_error = ""
+        self.identity: tuple[int, int] | None = None
+        try:
+            self.is_link = entry.is_symlink()
+            self.is_dir = entry.is_dir(follow_symlinks=False)
+            self.is_file = entry.is_file(follow_symlinks=False)
+            if self.is_dir:
+                seen = entry.stat(follow_symlinks=False)
+                self.identity = (seen.st_dev, seen.st_ino)
+        except OSError:
+            self.failed = True
+            return
+        if self.is_link:
+            try:
+                self.linked_dir = entry.is_dir()
+            except OSError as exc:
+                self.link_error = type(exc).__name__
+
+
+def _examine(entry: os.DirEntry[str]) -> _Entry:
+    return _Entry(entry)
+
+
+def _name(entry: os.DirEntry[str]) -> str:
+    return entry.name
+
+
+class _Budget:
+    """Entries and files still allowed in this invocation, shared by every root."""
+
+    def __init__(self) -> None:
+        self.entries = MAX_ENTRIES
+        self.files = MAX_FILES
+
+
+def _find(root: Path, err: TextIO, budget: _Budget) -> tuple[list[Path], bool]:
     """The instruction files under `root`, never following a symlink. The bool is True when the search was cut."""
     found: list[Path] = []
-    visited = 0
     cut = False
 
     def under_tree(rel: tuple[str, ...]) -> bool:
         return any(rel[: len(tree)] == tree for tree in TREES)
 
-    stack: list[tuple[Path, tuple[str, ...]]] = [(root, ())]
+    try:
+        root_stat = os.lstat(root)
+    except OSError as exc:
+        err.write(f"safo-instruction-scan: {_safe(str(root))}: cannot list ({type(exc).__name__})\n")
+        return found, True
+    stack: list[tuple[Path, tuple[str, ...], tuple[int, int]]] = [(root, (), (root_stat.st_dev, root_stat.st_ino))]
     while stack:
-        directory, rel = stack.pop()
+        directory, rel, identity = stack.pop()
         try:
-            with os.scandir(directory) as listing:
-                # Read at most one more than the cap, so a huge directory is never loaded or sorted whole.
-                entries = sorted(itertools.islice(listing, MAX_ENTRIES - visited + 1), key=lambda e: e.name)
+            # Open the directory itself without following a symlink and check it is the one that was enumerated,
+            # so a swap for a link between the listing and the descent cannot lead out of the checkout.
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != identity:
+                    err.write(f"safo-instruction-scan: {_safe(str(directory))}: directory changed during the scan\n")
+                    cut = True
+                    continue
+                with os.scandir(fd) as listing:
+                    # Read at most one more than the cap, so a huge directory is never loaded or sorted whole.
+                    # Each entry is examined while the directory is open: its lazy stat needs the descriptor.
+                    entries = [_examine(e) for e in sorted(itertools.islice(listing, budget.entries + 1), key=_name)]
+            finally:
+                os.close(fd)
         except OSError as exc:
             err.write(f"safo-instruction-scan: {_safe(str(directory))}: cannot list ({type(exc).__name__})\n")
             cut = True
             continue
         for entry in entries:
-            visited += 1
-            if visited > MAX_ENTRIES or len(found) >= MAX_FILES:
+            budget.entries -= 1
+            if budget.entries < 0 or len(found) >= budget.files:
+                budget.entries = max(budget.entries, 0)
                 return found, True
-            child = (*rel, entry.name)
-            try:
-                is_link = entry.is_symlink()
-                is_dir = entry.is_dir(follow_symlinks=False)
-                is_file = entry.is_file(follow_symlinks=False)
-            except OSError:
+            name = entry.name
+            child = (*rel, name)
+            if entry.failed:
                 cut = True
                 continue
-            wanted = entry.name in NAMES or under_tree(child)
+            is_link, is_dir, is_file = entry.is_link, entry.is_dir, entry.is_file
+            wanted = name in NAMES or under_tree(child)
             if is_link:
                 if wanted:
-                    found.append(Path(entry.path))  # read_bounded refuses it: reported as unchecked, not followed
-                elif entry.name not in SKIP_DIRS:
-                    try:
-                        linked_dir = entry.is_dir()
-                    except OSError as exc:
-                        err.write(
-                            f"safo-instruction-scan: {_safe(entry.path)}: cannot examine ({type(exc).__name__})\n"
-                        )
+                    found.append(directory / name)  # read_bounded refuses it: reported as unchecked, not followed
+                elif name not in SKIP_DIRS:
+                    if entry.link_error:
+                        shown = _safe(str(directory / name))
+                        err.write(f"safo-instruction-scan: {shown}: cannot examine ({entry.link_error})\n")
                         cut = True
                         continue
-                    if linked_dir:
+                    if entry.linked_dir:
                         # A link out of the checkout can hide an instruction file; never a silent skip.
-                        err.write(f"safo-instruction-scan: {_safe(entry.path)}: symlinked directory not followed\n")
+                        shown = _safe(str(directory / name))
+                        err.write(f"safo-instruction-scan: {shown}: symlinked directory not followed\n")
                         cut = True
                 continue
             if is_dir:
                 if (entry.name in SKIP_DIRS and not under_tree(child)) or len(child) > MAX_DEPTH:
                     cut = cut or len(child) > MAX_DEPTH
                     continue
-                stack.append((Path(entry.path), child))
+                if entry.identity is None:
+                    cut = True
+                    continue
+                stack.append((directory / name, child, entry.identity))
             elif is_file and wanted:
-                found.append(Path(entry.path))
+                found.append(directory / name)
             elif wanted and not is_file:
-                found.append(Path(entry.path))  # FIFO, socket or device with an instruction name: refused on read
+                found.append(directory / name)  # FIFO, socket or device with an instruction name: refused on read
     return found, cut
 
 
@@ -383,8 +444,13 @@ def _scan_paths(paths: Sequence[str], err: TextIO) -> tuple[list[tuple[str, list
     results: list[tuple[str, list[Finding]]] = []
     unchecked = False
     targets: list[tuple[Path, Path]] = []  # (file, base for the label)
+    budget = _Budget()
     for name in paths:
         path = Path(name)
+        if budget.entries <= 0 or budget.files <= 0:
+            err.write(f"safo-instruction-scan: {_safe(name)}: invocation-wide cap reached; not checked\n")
+            unchecked = True
+            continue
         try:
             mode = os.lstat(path).st_mode
         except OSError as exc:
@@ -392,12 +458,14 @@ def _scan_paths(paths: Sequence[str], err: TextIO) -> tuple[list[tuple[str, list
             unchecked = True
             continue
         if stat.S_ISDIR(mode):
-            files, cut = _find(path, err)
+            files, cut = _find(path, err, budget)
+            budget.files -= len(files)
             if cut:
                 err.write(f"safo-instruction-scan: {_safe(name)}: search cut at a cap; some files not checked\n")
                 unchecked = True
             targets.extend((f, path) for f in files)
         else:
+            budget.files -= 1
             targets.append((path, path.parent))
     total = 0
     for file, base in targets:

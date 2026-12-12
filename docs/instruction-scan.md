@@ -40,7 +40,8 @@ long `\x`, `\u`, `%` or `&#` escape runs).
 
 ## Bounds
 
-File 256 KiB, 8 MiB in total, 200 files, 20,000 directory entries, depth 8. Files are opened without following a
+File 256 KiB, 8 MiB in total, 200 files, 20,000 directory entries, depth 8. The file and entry caps are shared by every
+root of one invocation; a root given after they are used up is reported as not checked (exit 2). Files are opened without following a
 symlink and without blocking on a FIFO (`bounded.read_bounded`); a symlinked instruction file or `.claude` directory is
 reported as not followed (exit 2), because a link out of the checkout is itself a risk. `.git`, `node_modules`, `.venv`
 and `worktrees` are skipped. Every pattern has bounded gaps and runs on windows of at most 2,000 characters; HTML
@@ -48,6 +49,11 @@ comments are found in one linear pass.
 
 ## Known limits
 
+- Directories are entered through a descriptor opened without following a symlink and checked against the identity
+  (device and inode) seen when it was listed; a directory replaced in between is reported, not entered. A file is then
+  opened by path without following the last component, so a parent swapped in the instant before the read is a
+  residual race that this scan does not close.
+- A byte-order mark is accepted only as the first code point of the file; anywhere else it is a finding.
 - Pattern matching, not understanding: a paraphrase, another language or an unlisted verb passes. A clean scan is not
   proof that a file is safe.
 - Encoded payloads: only base64 that decodes to text matching a rule, and long escape runs. Other encodings (ROT13,
