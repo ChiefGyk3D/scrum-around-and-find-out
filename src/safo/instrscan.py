@@ -18,8 +18,10 @@ applied to windows of at most WINDOW characters, so a hostile file cannot cause 
 from __future__ import annotations
 
 import base64
+import bisect
 import binascii
 import hashlib
+import itertools
 import os
 import re
 import stat
@@ -174,14 +176,56 @@ def _strip_invisible(text: str) -> str:
     return "".join(c for c in text if c not in _BIDI and c not in _INVISIBLE and not 0xE0000 <= ord(c) <= 0xE007F)
 
 
-def _rule_hits(line: str) -> list[tuple[str, str]]:
-    hits: list[tuple[str, str]] = []
-    for window in _windows(_strip_invisible(line)):
+def _rule_spans(text: str) -> list[tuple[str, str, int, int]]:
+    """(category, hash, start, end) of each rule hit in `text`, offsets into `text` itself."""
+    hits: list[tuple[str, str, int, int]] = []
+    step = WINDOW - OVERLAP
+    for base in range(0, max(len(text), 1), step):
+        window = text[base : base + WINDOW]
         for category, pattern in _RULES:
             match = pattern.search(window)
             if match:
-                hits.append((category, _tag(match.group(0).lower())))
+                hits.append((category, _tag(match.group(0).lower()), base + match.start(), base + match.end()))
     return hits
+
+
+def _rule_hits(line: str) -> list[tuple[str, str]]:
+    return [(c, t) for c, t, _, _ in _rule_spans(_strip_invisible(line))]
+
+
+def _wrapped_hits(lines: list[str], first: int) -> list[Finding]:
+    """Rule hits that cross a line break inside one paragraph, reported at the line the match starts on.
+
+    Each paragraph (lines up to a blank line) is joined with single spaces and scanned once, in windows, so a
+    directive hard-wrapped over two lines is found. A hit inside one line is left to the per-line scan.
+    """
+    rows: list[Finding] = []
+    group: list[tuple[int, str]] = []
+
+    def flush() -> None:
+        if len(group) > 1:
+            starts: list[int] = []
+            parts: list[str] = []
+            offset = 0
+            for _, text in group:
+                starts.append(offset)
+                parts.append(text)
+                offset += len(text) + 1
+            for category, tag, start, end in _rule_spans(" ".join(parts)):
+                a = bisect.bisect_right(starts, start) - 1
+                b = bisect.bisect_right(starts, max(end - 1, start)) - 1
+                if a != b:
+                    rows.append((group[a][0], category, tag))
+        group.clear()
+
+    for number, line in enumerate(lines, first):
+        stripped = _strip_invisible(line).strip()
+        if stripped:
+            group.append((number, stripped))
+        else:
+            flush()
+    flush()
+    return rows
 
 
 def _hidden_chars(line: str) -> list[tuple[str, str]]:
@@ -232,12 +276,15 @@ def _encoded(line: str) -> list[tuple[str, str]]:
 def _comments(text: str) -> Iterator[tuple[int, str, bool]]:
     """(line number, body, terminated) of each HTML comment, found in one linear pass."""
     pos = 0
+    counted = 0  # text before this offset is already counted into `line`
+    line = 1
     while True:
         start = text.find("<!--", pos)
         if start < 0:
             return
         end = text.find("-->", start + 4)
-        line = text.count("\n", 0, start) + 1
+        line += text.count("\n", counted, start)
+        counted = start
         if end < 0:
             yield line, text[start + 4 :], False
             return
@@ -251,9 +298,11 @@ def scan_text(text: str) -> list[Finding]:
     for number, line in enumerate(text.split("\n"), 1):
         for category, tag in _rule_hits(line) + _hidden_chars(line) + _encoded(line):
             rows.append((number, category, tag))
+    rows.extend(_wrapped_hits(text.split("\n"), 1))
     for number, body, terminated in _comments(text):
         if not terminated:
             rows.append((number, "unterminated-comment", _tag(body[:200])))
+        rows.extend((n, "hidden-directive", t) for n, _, t in _wrapped_hits(body.split("\n"), number))
         for offset, part in enumerate(body.split("\n")):
             shown = _strip_invisible(part)
             if _rule_hits(part) or _DIRECTIVE.search(shown[:WINDOW]):
@@ -274,7 +323,9 @@ def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
     while stack:
         directory, rel = stack.pop()
         try:
-            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+            with os.scandir(directory) as listing:
+                # Read at most one more than the cap, so a huge directory is never loaded or sorted whole.
+                entries = sorted(itertools.islice(listing, MAX_ENTRIES - visited + 1), key=lambda e: e.name)
         except OSError as exc:
             err.write(f"safo-instruction-scan: {_safe(str(directory))}: cannot list ({type(exc).__name__})\n")
             cut = True
@@ -295,6 +346,10 @@ def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
             if is_link:
                 if wanted:
                     found.append(Path(entry.path))  # read_bounded refuses it: reported as unchecked, not followed
+                elif entry.name not in SKIP_DIRS and entry.is_dir():
+                    # A link out of the checkout can hide an instruction file; never a silent skip.
+                    err.write(f"safo-instruction-scan: {_safe(entry.path)}: symlinked directory not followed\n")
+                    cut = True
                 continue
             if is_dir:
                 if (entry.name in SKIP_DIRS and not under_tree(child)) or len(child) > MAX_DEPTH:
