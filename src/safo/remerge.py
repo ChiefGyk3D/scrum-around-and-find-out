@@ -64,10 +64,6 @@ def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.Co
     """git on an agent worktree through `safegit` (no fsmonitor, no hooks, pinned git, built environment). A timeout
     raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect."""
     try:
-        if args[:1] in (("fetch",), ("merge",), ("commit",)):
-            safegit.ensure_inert_config(
-                worktree, timeout=timeout
-            )  # a config key nobody listed is refused (fail closed)
         done = safegit.run(
             worktree,
             "-c",

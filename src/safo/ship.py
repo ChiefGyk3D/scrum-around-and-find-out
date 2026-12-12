@@ -227,12 +227,12 @@ class Gh:
         """git through `safegit` (#1024): its overrides and built environment; the ssh command and credential helpers
         come from the user's global config, never the repository's. A push first needs an inert repository config."""
         folder = self.cwd or os.getcwd()
-        if args[:1] == ("push",):
-            try:
-                safegit.ensure_inert_config(folder, git=self.git)
-            except gitconfig.GitConfigRefused as error:
-                raise ShipError(EXIT_ERROR, str(error)) from None
-        command, env = safegit.prepare(folder, *args, base=self.env, git=self.git, user_config=True, keep=GIT_KEEP_ENV)
+        try:
+            command, env = safegit.prepare(
+                folder, *args, base=self.env, git=self.git, user_config=True, keep=GIT_KEEP_ENV
+            )
+        except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
+            raise ShipError(EXIT_ERROR, str(error)) from None
         return self._call(command, env)
 
     def json(self, *args: str) -> Any:

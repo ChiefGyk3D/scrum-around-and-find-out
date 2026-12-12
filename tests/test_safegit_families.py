@@ -244,14 +244,16 @@ def test_the_helper_still_works_where_a_name_of_its_own_was_neutralised(tmp_path
 def test_a_filter_name_of_its_own_is_neutralised_and_add_still_succeeds(tmp_path: Path) -> None:
     world = make_world(tmp_path)
     _filter(world)
-    assert safegit.run(world.repo, "add", "a.txt", env=IDENT).returncode == 0
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(world.repo, "add", "a.txt", env=IDENT)
     assert not world.marker.exists()
 
 
 def test_a_merge_driver_name_of_its_own_is_neutralised(tmp_path: Path) -> None:
     world = make_world(tmp_path)
     _merge_driver(world)
-    safegit.run(world.repo, "merge", "-q", "--no-edit", "side", env=IDENT)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(world.repo, "merge", "-q", "--no-edit", "side", env=IDENT)
     assert not world.marker.exists()
 
 

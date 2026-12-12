@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from safo import action_trust, heavy, remerge, safegit
+from safo import action_trust, gitconfig, heavy, remerge, safegit
+from safo.errors import ConfigError
 
 IDENT = {
     "GIT_AUTHOR_NAME": "t",
@@ -23,15 +24,16 @@ IDENT = {
 }
 
 
-def plain(cwd: Path, *args: str) -> None:
+def plain(cwd: Path, *args: str) -> str:
     env = {**os.environ, **IDENT, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    subprocess.run(  # noqa: S603 - test setup, fixed argv
+    done = subprocess.run(  # noqa: S603 - test setup, fixed argv
         ["git", "-C", str(cwd), *args],  # noqa: S607 - test setup
         env=env,
         check=True,
         capture_output=True,
         stdin=subprocess.DEVNULL,
     )
+    return done.stdout.decode().strip()
 
 
 def booby_repo(root: Path) -> tuple[Path, Path]:
@@ -64,13 +66,14 @@ def test_the_attack_fires_without_the_helper(tmp_path: Path) -> None:
 
 def test_fsmonitor_does_not_fire_through_the_helper(tmp_path: Path) -> None:
     repo, marker = booby_repo(tmp_path)
-    done = safegit.run(repo, "status", "--porcelain")
-    assert done.returncode == 0
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "status", "--porcelain")
     assert not marker.exists()
 
 
 def test_a_hook_does_not_fire_through_the_helper(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
     marker = tmp_path / "hookmarker"
     add_pre_commit(repo, marker)
     safegit.run(repo, "add", "b.txt", env=IDENT)
@@ -147,6 +150,7 @@ def test_a_missing_git_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_a_timeout_is_bounded_and_reported(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
     with pytest.raises(safegit.GitUnavailable):
         safegit.run(repo, "status", timeout=0.0001)
 
@@ -156,13 +160,15 @@ def test_a_timeout_is_bounded_and_reported(tmp_path: Path) -> None:
 
 def test_heavy_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -> None:
     repo, marker = booby_repo(tmp_path)
-    assert heavy.git(repo, "status", "--porcelain") == ""
+    with pytest.raises(heavy.Refused):
+        heavy.git(repo, "status", "--porcelain")
     assert not marker.exists()
 
 
 def test_remerge_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -> None:
     repo, marker = booby_repo(tmp_path)
-    assert remerge.git(repo, "status", "--porcelain").returncode == 0
+    with pytest.raises(OSError):
+        remerge.git(repo, "status", "--porcelain")
     assert not marker.exists()
 
 
@@ -195,13 +201,15 @@ def test_heavy_git_refuses_a_config_key_nobody_listed_before_a_worktree_is_added
 
 def test_remerge_git_reports_a_timeout_as_the_callers_expect(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
     with pytest.raises(subprocess.TimeoutExpired):
         remerge.git(repo, "status", timeout=0.0001)
 
 
 def test_action_trust_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -> None:
     repo, marker = booby_repo(tmp_path)
-    assert action_trust._git(str(repo), "status", "--porcelain").returncode == 0
+    with pytest.raises(ConfigError):
+        action_trust._git(str(repo), "status", "--porcelain")
     assert not marker.exists()
 
 
@@ -210,3 +218,120 @@ def test_a_relative_directory_is_made_absolute(tmp_path: Path, monkeypatch: pyte
     monkeypatch.chdir(tmp_path)
     done = safegit.run(Path("repo"), "rev-parse", "--show-toplevel", text=True)
     assert Path(str(done.stdout).strip()).resolve() == repo.resolve()
+
+
+@pytest.mark.parametrize(
+    "listing", [None, "local\0", "unknown\0filter.x.clean\ncat\0", "local\0filter.x.clean=bad\ncat\0"]
+)
+def test_unreadable_or_malformed_config_listing_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: str | None
+) -> None:
+    repo, _ = booby_repo(tmp_path)
+    monkeypatch.setattr(safegit, "_quiet", lambda *_args: listing)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit._repo_settings(str(repo), safegit.git_path(), safegit.hardened_env())
+
+
+def test_status_refuses_unknown_repo_setting_before_running(tmp_path: Path) -> None:
+    repo, marker = booby_repo(tmp_path)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "status")
+    assert not marker.exists()
+
+
+def test_config_enumeration_failure_refuses_add(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, marker = booby_repo(tmp_path)
+    real_quiet = safegit._quiet
+
+    def no_scope(git: str, env: object, args: list[str], timeout: float) -> str | None:
+        if "--show-scope" in args:
+            return None
+        return real_quiet(git, env, args, timeout)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(safegit, "_quiet", no_scope)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "add", "a.txt")
+    assert not marker.exists()
+
+
+def test_git_without_show_scope_is_refused(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)
+    stub = tmp_path / "git-no-scope"
+    stub.write_text(
+        '#!/bin/sh\nfor arg do\n  if [ "$arg" = --show-scope ]; then exit 129; fi\ndone\n'
+        f'exec "{safegit.git_path()}" "$@"\n'
+    )
+    stub.chmod(0o755)
+    with pytest.raises(gitconfig.GitConfigRefused, match="could not read"):
+        safegit.ensure_inert_config(repo, git=str(stub))
+
+
+def test_local_remote_is_refused_without_owner_global_config(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    plain(repo, "config", "remote.origin.url", str(tmp_path / "origin"))
+    with pytest.raises(gitconfig.GitConfigRefused):
+        safegit.ensure_inert_config(repo)
+
+
+def test_owner_global_config_can_name_a_local_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    origin = str(tmp_path / "origin")
+    plain(repo, "config", "remote.origin.url", origin)
+    (tmp_path / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {origin}\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    safegit.ensure_inert_config(repo, user_config=True)
+
+
+def test_prepare_uses_the_callers_home_for_owner_remote(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    origin = str(tmp_path / "origin")
+    plain(repo, "config", "remote.origin.url", origin)
+    (tmp_path / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {origin}\n')
+    safegit.prepare(repo, "fetch", "origin", base={"HOME": str(tmp_path)}, user_config=True)
+
+
+def test_non_utf8_submodule_path_is_checked(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    name = os.fsdecode(b"sub-\xff")
+    nested = repo / name
+    nested.mkdir()
+    plain(nested, "init", "-q")
+    (nested / "a.txt").write_text("a\n")
+    plain(nested, "add", "a.txt")
+    plain(nested, "commit", "-q", "-m", "one")
+    plain(nested, "config", "filter.x.clean", "false")
+    oid = plain(nested, "rev-parse", "HEAD")
+    plain(repo, "update-index", "--add", "--cacheinfo", "160000", oid, name)
+    with pytest.raises(gitconfig.GitConfigRefused, match=r"filter\.x\.clean"):
+        safegit.ensure_inert_config(repo)
+
+
+def test_submodule_path_that_cannot_round_trip_is_refused(tmp_path: Path) -> None:
+    def listing(_folder: str, *args: str, **_kwargs: str) -> str:
+        if args[:1] == ("ls-files",):
+            return "160000 " + "a" * 40 + " 0\t" + "\ud800" + "\0"
+        return "local\0core.repositoryformatversion\n0\0"
+
+    with pytest.raises(gitconfig.GitConfigRefused, match="round trip"):
+        gitconfig.check_repo_config(listing, str(tmp_path), set())
+
+
+def test_missing_indexed_submodule_is_refused(tmp_path: Path) -> None:
+    def listing(_folder: str, *args: str, **_kwargs: str) -> str:
+        if args[:1] == ("ls-files",):
+            return "160000 " + "a" * 40 + " 0\tmissing\0"
+        return "local\0core.repositoryformatversion\n0\0"
+
+    with pytest.raises(gitconfig.GitConfigRefused, match="missing"):
+        gitconfig.check_repo_config(listing, str(tmp_path), set())
+
+
+def test_push_disables_file_transport(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    command, _ = safegit.prepare(repo, "push", "origin", base=os.environ, user_config=True)
+    assert "protocol.file.allow=never" in command

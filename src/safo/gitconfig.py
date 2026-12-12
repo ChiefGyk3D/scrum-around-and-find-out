@@ -60,7 +60,6 @@ URL_FORMS = (
     re.compile(r"^ssh://([\w.-]+@)?[\w.-]+(:\d+)?/[\w.~%+/-]*$"),
     re.compile(r"^[\w.-]+@[\w.-]+:(?!-)[\w.~/-]+$"),  # scp-like user@host:path
 )
-LOCAL_PATH_FORM = re.compile(r"^/[\w.~%+@:/-]*$")
 REFSPEC_FORM = re.compile(r"^\+?refs/[\w./*-]+:refs/[\w./*-]+$")
 REF_FORM = re.compile(r"^refs/[\w./-]+$")
 NAME_FORM = re.compile(r"^[\w./-]+$")
@@ -95,10 +94,10 @@ def config_key_is_inert(key: str) -> bool:
     return bool(dot and subsection and name in INERT_SUBSECTION_NAMES.get(section, ()))
 
 
-def config_value_is_inert(key: str, value: str, allow_local_paths: bool = False) -> bool:
+def config_value_is_inert(key: str, value: str, owner_local_paths: Container[str] = ()) -> bool:
     """A value must not carry a control byte or newline, name a helper (`::`) or look like an option (leading `-`,
     except the two tag options), and the subsection keys that move trust or traffic must have their exact shape.
-    Local paths and file:// are not accepted as URLs, unless `allow_local_paths` (an absolute path without `..`)."""
+    Local paths are accepted only when the owner's global config names that exact path."""
     key = key.lower()
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value) or "::" in value or ".." in value.split("/"):
         return False
@@ -107,8 +106,8 @@ def config_value_is_inert(key: str, value: str, allow_local_paths: bool = False)
     subsectioned = "." in rest
     if section in INERT_SUBSECTION_NAMES and subsectioned:
         if name in {"url", "pushurl"}:
-            return any(form.match(value) for form in URL_FORMS) or (
-                allow_local_paths and bool(LOCAL_PATH_FORM.match(value))
+            return any(form.fullmatch(value) for form in URL_FORMS) or (
+                value.startswith("/") and value in owner_local_paths
             )
         if name == "fetch":
             return bool(REFSPEC_FORM.match(value))
@@ -135,7 +134,11 @@ def check_git_version(version_output: str, minimum: tuple[int, int] = MIN_GIT_VE
 
 
 def check_config_keys(
-    run: Runner, folder: str, skip: Container[tuple[str, str]], submodule: bool = False, allow_local_paths: bool = False
+    run: Runner,
+    folder: str,
+    skip: Container[tuple[str, str]],
+    submodule: bool = False,
+    owner_local_paths: Container[str] = (),
 ) -> None:
     """Git prints `scope NUL key [NEWLINE value] NUL` per setting. Anything that does not fit that shape is refused, and
     only the (key, value) pairs in `skip`, in command scope, are passed over."""
@@ -166,7 +169,7 @@ def check_config_keys(
                 f"the repository config sets {output.line(key[:60])}, which is not on the list of inert settings; "
                 "nothing was run"
             )
-        if not config_value_is_inert(key, value, allow_local_paths):
+        if not config_value_is_inert(key, value, owner_local_paths):
             raise GitConfigRefused(
                 f"the repository config sets {output.line(key[:60])} to a value that is not an accepted form; "
                 "nothing was run"
@@ -180,6 +183,12 @@ def submodule_folders(run: Runner, folder: str) -> list[str]:
     for entry in raw.split("\0"):
         meta, _, name = entry.partition("\t")
         if meta.startswith("160000 ") and name:
+            try:
+                round_trip = os.fsdecode(os.fsencode(name)) == name
+            except UnicodeError:
+                round_trip = False
+            if not round_trip:
+                raise GitConfigRefused("a submodule path does not round trip through the filesystem; nothing was run")
             found.append(os.path.join(folder, name))
     return found
 
@@ -191,12 +200,12 @@ def check_repo_config(
     depth: int = 0,
     max_depth: int = MAX_SUBMODULE_DEPTH,
     submodules: Callable[[str], list[str]] | None = None,
-    allow_local_paths: bool = False,
+    owner_local_paths: Container[str] = (),
 ) -> None:
     """Refuse a repository whose own config has any key that is not known to be inert. The same check runs on every
     submodule, nested ones too, because a submodule keeps its own config. Listing config runs nothing."""
     find = submodules or (lambda folder: submodule_folders(run, folder))
-    check_config_keys(run, root, skip, submodule=depth > 0, allow_local_paths=allow_local_paths)
+    check_config_keys(run, root, skip, submodule=depth > 0, owner_local_paths=owner_local_paths)
     if depth >= max_depth:
         if find(root):
             raise GitConfigRefused("the repository nests submodules too deeply to check; nothing was run")
@@ -205,9 +214,9 @@ def check_repo_config(
         if os.path.islink(folder):
             raise GitConfigRefused("a submodule path is a symbolic link; nothing was run")
         if not os.path.lexists(folder):
-            continue  # not checked out: git has no repository of its own there
+            raise GitConfigRefused("a submodule path is missing from the worktree; nothing was run")
         if not os.path.isdir(folder):
             raise GitConfigRefused("a submodule path is not a folder; nothing was run")
         if os.path.realpath(folder) != os.path.join(os.path.realpath(root), os.path.relpath(folder, root)):
             raise GitConfigRefused("a submodule folder resolves outside its place in the worktree; nothing was run")
-        check_repo_config(run, folder, skip, depth + 1, max_depth, submodules, allow_local_paths)
+        check_repo_config(run, folder, skip, depth + 1, max_depth, submodules, owner_local_paths)

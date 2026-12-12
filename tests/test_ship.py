@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -14,7 +15,27 @@ from typing import Any
 
 import pytest
 
+from gitrepo import git as plain_git
+from gitrepo import make_repo
 from safo import safegit, ship
+
+
+def test_ship_push_refuses_a_local_remote_before_receive_hook(tmp_path: Path) -> None:
+    work, origin = tmp_path / "work", tmp_path / "origin.git"
+    make_repo(work, {"a.txt": "a\n"})
+    plain_git(tmp_path, "init", "-q", "--bare", str(origin))
+    plain_git(work, "remote", "add", "origin", str(origin))
+    marker = tmp_path / "marker"
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\necho ran > {marker}\n")
+    hook.chmod(0o755)
+    gh = ship.Gh("gh", safegit.git_path(), os.environ, cwd=str(work))
+    with pytest.raises(ship.ShipError):
+        gh.git_call("push", "origin", "main")
+    assert not marker.exists()
+    plain_git(work, "push", "origin", "main")
+    assert marker.exists()
+
 
 HEAD = "a" * 40
 MOVED = "b" * 40

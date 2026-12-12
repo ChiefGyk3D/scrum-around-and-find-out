@@ -52,11 +52,13 @@ def scene(
 
 
 def run(work: Path, test: str = PASS, *extra: str) -> subprocess.CompletedProcess[str]:
+    origin = work.parent / "origin"
+    (work.parent / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {origin}\n')
     return subprocess.run(  # noqa: S603 - fixed argv in a test, no shell
         [PY, "-m", "safo.remerge", "--worktree", str(work), "--test-argv", test, *extra],
         capture_output=True,
         text=True,
-        env={**os.environ, **IDENT, "PYTHONPATH": str(Path(remerge.__file__).parent.parent)},
+        env={**os.environ, **IDENT, "HOME": str(work.parent), "PYTHONPATH": str(Path(remerge.__file__).parent.parent)},
         stdin=subprocess.DEVNULL,
         timeout=120,
         check=False,
@@ -344,6 +346,8 @@ def test_a_git_timeout_mid_merge_restores_the_tree(tmp_path: Path, monkeypatch: 
     ours = {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- ours\n")}
     theirs = {"CHANGELOG.md": CHANGELOG.replace("- base entry\n", "- base entry\n- theirs\n")}
     _, work = scene(tmp_path, {"CHANGELOG.md": CHANGELOG}, ours, theirs)
+    (tmp_path / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {tmp_path / "origin"}\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
     for key, value in IDENT.items():
         monkeypatch.setenv(key, value)
     head = git(work, "rev-parse", "HEAD")

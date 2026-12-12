@@ -21,11 +21,11 @@ caller that runs git on a fork head, an agent worktree or a review export goes t
 - the child starts in `/` and the folder is passed as an absolute `-C`, so nothing in the caller's working directory
   (a `.env`, a planted file) is read by the child, and this module reads no file but through git;
 - every call has a timeout, and a start failure or a timeout is one `GitUnavailable` error;
-- `ensure_inert_config` runs the allowlist of `gitconfig.py` over the repository's own config (and its submodules')
-  for the calls that fetch, merge, commit, push or add a worktree.
+- `ensure_inert_config` runs the allowlist of `gitconfig.py` over the repository's own config and submodules before
+  status, diff, add, log, fetch, merge, commit, push and worktree add.
 
-Limits: a program named by a key this module does not know is only stopped by `ensure_inert_config`, which callers run
-before the calls that matter; `pager.<cmd>` is neutralised but cannot be shown to fire (output is a pipe). Nothing here
+Limits: a program named by a key this module does not know is stopped by `ensure_inert_config` on the guarded calls;
+`pager.<cmd>` is neutralised but cannot be shown to fire (output is a pipe). Nothing here
 makes it safe to run the repository's own code afterwards.
 """
 
@@ -173,7 +173,7 @@ def _quiet(git: str, env: Mapping[str, str], args: list[str], timeout: float) ->
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            errors="replace",
+            errors="surrogateescape",
             timeout=timeout,
             check=False,
         )
@@ -235,18 +235,30 @@ def neutral_setting(key: str) -> str | None:
 
 def _repo_settings(folder: str, git: str, env: Mapping[str, str]) -> list[str]:
     """An override for every program-naming key the repository's own config sets under a name of its own. Reading the
-    config starts nothing; a listing that cannot be read adds nothing (the real call then fails on its own)."""
+    config starts nothing; an unreadable or malformed listing is refused."""
     listing = _quiet(
         git,
         {**env, "GIT_CONFIG_GLOBAL": os.devnull},
         [*_flags(OVERRIDES), "-C", folder, "config", "--list", "--show-scope", "-z"],
         DEFAULT_TIMEOUT,
     )
+    if listing is None:
+        raise GitUnavailable("git could not enumerate repository config")
+    tokens = listing.split("\0")
+    if tokens[-1] != "":
+        raise GitUnavailable("git returned a malformed repository config listing")
+    tokens.pop()
+    if len(tokens) % 2:
+        raise GitUnavailable("git returned a malformed repository config listing")
     found: list[str] = []
-    tokens = (listing or "").split("\0")
-    for scope, record in zip(tokens[0::2], tokens[1::2], strict=False):
+    for scope, record in zip(tokens[0::2], tokens[1::2], strict=True):
+        if scope not in gitconfig.CONFIG_SCOPES or "\n" not in record:
+            raise GitUnavailable("git returned a malformed repository config listing")
+        key = record.partition("\n")[0]
+        if not key or any(ch in key for ch in "=\n\0"):
+            raise GitUnavailable("git returned a malformed repository config key")
         if scope in _REPOSITORY_SCOPES:
-            setting = neutral_setting(record.partition("\n")[0])
+            setting = neutral_setting(key)
             if setting and setting not in found:
                 found.append(setting)
     return found
@@ -290,7 +302,20 @@ def prepare(
     environment["GIT_SSH_COMMAND"] = ssh
     environment.update(extra_env or {})
     where = os.path.abspath(os.fspath(folder))
+    at = 0
+    while args[at : at + 1] == ("-c",):
+        at += 2
+    command = args[at : at + 1]
+    if command in (("status",), ("diff",), ("add",), ("log",), ("fetch",), ("merge",), ("commit",), ("push",)) or args[
+        at : at + 2
+    ] == ("worktree", "add"):
+        try:
+            ensure_inert_config(where, git=git or git_path(), user_config=user_config, base=base)
+        except gitconfig.GitConfigRefused as error:
+            raise GitUnavailable(str(error)) from None
     found = _repo_settings(where, git_path(), environment)
+    if command == ("push",):
+        settings.append("protocol.file.allow=never")
     return argv(
         "-C", where, *_transport_args(args, found), git=git or git_path(), settings=[*settings, *found]
     ), environment
@@ -337,11 +362,16 @@ def run(
 
 
 def ensure_inert_config(
-    folder: str | os.PathLike[str], *, git: str | None = None, timeout: float = DEFAULT_TIMEOUT
+    folder: str | os.PathLike[str],
+    *,
+    git: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    user_config: bool = False,
+    base: Mapping[str, str] | None = None,
 ) -> None:
     """Refuse (gitconfig.GitConfigRefused) a repository whose own config, or a submodule's, has a key that is not on
     the allowlist of inert keys. The user's global config is not read, so only what the repository controls is judged.
-    Local paths are accepted as remote URLs: the file transport's commands are overridden above."""
+    Local paths are accepted only when the owner's global config names them."""
     path = git or git_path()
     env = hardened_env()
     skip = {(k.lower(), v) for k, _, v in (s.partition("=") for s in OVERRIDES)}
@@ -352,4 +382,14 @@ def ensure_inert_config(
             raise gitconfig.GitConfigRefused("git could not read the repository config; nothing was run")
         return out
 
-    gitconfig.check_repo_config(listing, os.path.abspath(os.fspath(folder)), skip, allow_local_paths=True)
+    owner_paths: set[str] = set()
+    if user_config:
+        global_env = hardened_env(base, user_config=True)
+        global_listing = _quiet(path, global_env, ["config", "--global", "--list", "-z"], timeout)
+        for record in (global_listing or "").split("\0"):
+            key, sep, value = record.partition("\n")
+            if sep and value.startswith("/") and (key.endswith(".url") or key.endswith(".pushurl")):
+                owner_paths.add(value)
+            if sep and key.startswith("url./") and key.endswith(".insteadof"):
+                owner_paths.add(key[4:-10])
+    gitconfig.check_repo_config(listing, os.path.abspath(os.fspath(folder)), skip, owner_local_paths=owner_paths)
