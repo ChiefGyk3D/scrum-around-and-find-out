@@ -141,6 +141,8 @@ def _commit(workspace: str, name: str) -> str | None:
 
 
 def has_repository(workspace: str) -> bool:
+    if not os.path.lexists(os.path.join(workspace, ".git")):
+        return False  # no repository to judge: the config guard in safegit needs one to read
     return _git(workspace, "rev-parse", "--git-dir").returncode == 0
 
 

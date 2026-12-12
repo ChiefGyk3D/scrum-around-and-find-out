@@ -126,6 +126,9 @@ def git_path() -> str:
     raise GitUnavailable("git was not found in a trusted directory")
 
 
+UNGUARDED_COMMANDS = frozenset({("init",), ("clone",), ("--version",), ("version",)})
+
+
 def hardened_env(
     base: Mapping[str, str] | None = None, *, user_config: bool = False, keep: Iterable[str] = ()
 ) -> dict[str, str]:
@@ -140,6 +143,7 @@ def hardened_env(
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"  # a missing object in a partial clone must not start a fetch
     env["GIT_SSH_COMMAND"] = "ssh"  # beats core.sshCommand; `run` puts the user's own there for user_config
     env["GIT_PROXY_COMMAND"] = (
         ""  # core.gitProxy is first-wins, so the repository's would beat a -c; the variable beats it
@@ -306,9 +310,8 @@ def prepare(
     while args[at : at + 1] == ("-c",):
         at += 2
     command = args[at : at + 1]
-    if command in (("status",), ("diff",), ("add",), ("log",), ("fetch",), ("merge",), ("commit",), ("push",)) or args[
-        at : at + 2
-    ] == ("worktree", "add"):
+    # Every command judges the repository's config first; only these never read an existing repository's config.
+    if command not in UNGUARDED_COMMANDS:
         try:
             ensure_inert_config(where, git=git or git_path(), user_config=user_config, base=base)
         except gitconfig.GitConfigRefused as error:

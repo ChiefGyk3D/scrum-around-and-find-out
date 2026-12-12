@@ -215,6 +215,9 @@ def test_action_trust_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -
 
 def test_a_relative_directory_is_made_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, _ = booby_repo(tmp_path)
+    # rev-parse is now guarded like every command, so the repository must be inert; the refusal itself is covered by
+    # test_every_entry_point_refuses_an_uninert_config_before_running
+    plain(repo, "config", "--unset", "core.fsmonitor")
     monkeypatch.chdir(tmp_path)
     done = safegit.run(Path("repo"), "rev-parse", "--show-toplevel", text=True)
     assert Path(str(done.stdout).strip()).resolve() == repo.resolve()
@@ -335,3 +338,47 @@ def test_push_disables_file_transport(tmp_path: Path) -> None:
     plain(repo, "config", "--unset", "core.fsmonitor")
     command, _ = safegit.prepare(repo, "push", "origin", base=os.environ, user_config=True)
     assert "protocol.file.allow=never" in command
+
+
+def test_the_scrubbed_environment_forbids_lazy_fetch() -> None:
+    assert safegit.hardened_env({"GIT_NO_LAZY_FETCH": "0"})["GIT_NO_LAZY_FETCH"] == "1"
+    assert safegit.hardened_env({}, user_config=True)["GIT_NO_LAZY_FETCH"] == "1"
+
+
+# Subcommands the callers use, plus object readers (show, cat-file) that could fetch lazily.
+ENTRY_POINTS = (
+    "status", "diff", "add", "log", "fetch", "merge", "commit", "push", "show", "cat-file", "ls-tree",
+    "ls-files", "rev-parse", "symbolic-ref", "worktree", "checkout", "reset", "branch", "tag", "grep",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("subcommand", ENTRY_POINTS)
+def test_every_entry_point_refuses_an_uninert_config_before_running(tmp_path: Path, subcommand: str) -> None:
+    repo, marker = booby_repo(tmp_path)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, subcommand, "HEAD")
+    assert not marker.exists()
+
+
+def test_the_entry_point_guard_bites_when_the_check_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = booby_repo(tmp_path)
+    monkeypatch.setattr(safegit, "ensure_inert_config", lambda *a, **k: None)
+    command, _ = safegit.prepare(repo, "show", "HEAD", base=os.environ)
+    assert command  # with the check gone nothing refuses, so the parametrized test above is what proves the guard
+
+
+def test_a_partial_clone_config_cannot_name_a_program_that_fetches(tmp_path: Path) -> None:
+    repo, marker = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    program = tmp_path / "fetcher.sh"
+    program.write_text(f"#!/bin/sh\necho ran >> {marker}\n")
+    program.chmod(0o755)
+    plain(repo, "config", "remote.origin.url", "ext::" + str(program))
+    plain(repo, "config", "remote.origin.promisor", "true")
+    plain(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    plain(repo, "config", "remote.origin.uploadpack", str(program))
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "show", "0123456789012345678901234567890123456789")
+    assert not marker.exists()

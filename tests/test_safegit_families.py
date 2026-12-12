@@ -232,11 +232,29 @@ def test_no_program_starts_through_the_helper_or_any_call_site(
     assert not world.marker.exists(), f"{family.name} started a program through {site}"
 
 
-def test_the_helper_still_works_where_a_name_of_its_own_was_neutralised(tmp_path: Path) -> None:
-    """The neutral value must leave git usable: ls-remote through a local path with a custom uploadpack succeeds."""
+def test_a_repository_that_names_its_own_uploadpack_is_refused_before_ls_remote(tmp_path: Path) -> None:
+    """Every command now judges the repository's config first, so a program-naming key stops the run."""
     world = make_world(tmp_path)
     _uploadpack(world)
-    done = safegit.run(world.repo, "ls-remote", "origin", env=IDENT, text=True)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(world.repo, "ls-remote", "origin", env=IDENT, text=True)
+    assert not world.marker.exists()
+
+
+def test_the_helper_still_works_on_an_inert_repository_with_the_owners_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The neutral settings must leave git usable: ls-remote of a local origin the owner's global config names."""
+    home = tmp_path / "home"
+    home.mkdir()
+    world = make_world(tmp_path)
+    (home / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {world.origin}\n')
+    monkeypatch.setenv("HOME", str(home))
+    safegit._user_settings.cache_clear()
+    try:
+        done = safegit.run(world.repo, "ls-remote", "origin", env=IDENT, text=True, user_config=True)
+    finally:
+        safegit._user_settings.cache_clear()
     assert done.returncode == 0
     assert not world.marker.exists()
 
@@ -280,6 +298,11 @@ def test_the_users_own_global_ssh_command_and_helpers_are_used_not_the_repositor
     try:
         world = make_world(tmp_path)
         _ssh(world)  # the repository names its own program, the marker script
+        with pytest.raises(safegit.GitUnavailable):  # refused up front: nothing runs, neither program
+            safegit.run(world.repo, "ls-remote", "origin", user_config=True, timeout=20)
+        assert not world.marker.exists(), "the repository's ssh command must never run"
+        assert not users_marker.exists()
+        plain(world.repo, "config", "--unset", "core.sshCommand")  # an inert repository: only the user's is left
         safegit.run(world.repo, "ls-remote", "origin", user_config=True, timeout=20)
         assert users_marker.exists(), "the user's own ssh command must be the one used"
         assert not world.marker.exists(), "the repository's ssh command must never run"
