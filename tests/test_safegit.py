@@ -114,7 +114,8 @@ def test_the_environment_is_pinned_and_foreign_git_variables_are_dropped() -> No
     assert env["GIT_CONFIG_GLOBAL"] == os.devnull
     assert "/tmp/evil" not in env["PATH"]
     assert env["GIT_AUTHOR_NAME"] == "keep"
-    for gone in ("GIT_DIR", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH", "OTHER"):
+    assert env["GIT_SSH_COMMAND"] == "ssh"  # pinned, the caller's value is gone
+    for gone in ("GIT_DIR", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH", "OTHER"):
         assert gone not in env
     assert "GIT_CONFIG_GLOBAL" not in safegit.hardened_env(base, user_config=True)
 
@@ -169,11 +170,27 @@ def test_remerge_git_does_not_run_the_checkouts_hooks(tmp_path: Path, monkeypatc
     for key, value in IDENT.items():
         monkeypatch.setenv(key, value)
     repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")  # that key alone is refused before a commit (next test)
     marker = tmp_path / "hookmarker"
     add_pre_commit(repo, marker)
     assert remerge.git(repo, "add", "b.txt").returncode == 0
     assert remerge.git(repo, "commit", "-q", "-m", "two").returncode == 0
     assert not marker.exists()
+
+
+def test_remerge_git_refuses_a_config_key_nobody_listed_before_a_commit(tmp_path: Path) -> None:
+    repo, marker = booby_repo(tmp_path)
+    with pytest.raises(OSError, match="not on the list of inert settings"):
+        remerge.git(repo, "commit", "--allow-empty", "-q", "-m", "x")
+    assert not marker.exists()
+
+
+def test_heavy_git_refuses_a_config_key_nobody_listed_before_a_worktree_is_added(tmp_path: Path) -> None:
+    repo, marker = booby_repo(tmp_path)
+    with pytest.raises(heavy.Refused, match="not on the list of inert settings"):
+        heavy.git(repo, "worktree", "add", "--detach", str(tmp_path / "wt"), "HEAD")
+    assert not marker.exists()
+    assert not (tmp_path / "wt").exists()
 
 
 def test_remerge_git_reports_a_timeout_as_the_callers_expect(tmp_path: Path) -> None:

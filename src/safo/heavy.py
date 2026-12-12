@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import output, safegit
+from safo import gitconfig, output, safegit
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -392,7 +392,11 @@ def make_adapter(cfg: HeavyConfig) -> Adapter:
 def git(cwd: Path, *args: str) -> str:
     """git on a worktree that may be an untrusted checkout, through `safegit` (no fsmonitor, no hooks, pinned git)."""
     try:
+        if args[:1] == ("worktree",):
+            safegit.ensure_inert_config(cwd, timeout=GIT_TIMEOUT)  # a config key nobody listed is refused
         done = safegit.run(cwd, *args, timeout=GIT_TIMEOUT, text=True, user_config=True)
+    except gitconfig.GitConfigRefused as err:
+        refuse(str(err))
     except safegit.GitUnavailable as err:
         refuse(f"git could not run ({type(err).__name__})")
     if done.returncode != 0:

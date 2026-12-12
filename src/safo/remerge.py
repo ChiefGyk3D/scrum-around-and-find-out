@@ -32,7 +32,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from safo import bounded, output, safegit
+from safo import bounded, gitconfig, output, safegit
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_NEEDS_AGENT = 0, 2, 10, 11
 EXIT_TESTS_FAILED, EXIT_GIT, EXIT_NOT_RESTORED = 12, 13, 14
@@ -64,6 +64,10 @@ def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.Co
     """git on an agent worktree through `safegit` (no fsmonitor, no hooks, pinned git, built environment). A timeout
     raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect."""
     try:
+        if args[:1] in (("fetch",), ("merge",), ("commit",)):
+            safegit.ensure_inert_config(
+                worktree, timeout=timeout
+            )  # a config key nobody listed is refused (fail closed)
         done = safegit.run(
             worktree,
             "-c",
@@ -73,6 +77,8 @@ def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.Co
             user_config=True,  # the merge commit needs the user's identity; the repository still cannot reach it
             extra_env={"GIT_MERGE_AUTOEDIT": "no", "GIT_EDITOR": "true"},
         )
+    except gitconfig.GitConfigRefused as error:
+        raise OSError(str(error)) from None
     except safegit.GitUnavailable as error:
         if error.timed_out:
             raise subprocess.TimeoutExpired("git", timeout) from None

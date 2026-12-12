@@ -26,12 +26,18 @@ STUB = textwrap.dedent(
     # fake gh and git: answers come from $FAKE_STATE (a JSON file); every call is appended to its "calls" list
     import json, os, sys
     from urllib.parse import unquote
-    path = os.environ["FAKE_STATE"]
+    # git runs with a built environment (#1024), so the state file is also found next to the stub's folder
+    path = os.environ.get("FAKE_STATE") or os.path.join(os.path.dirname(os.path.dirname(sys.argv[0])), "state.json")
     state = json.load(open(path))
     argv = os.path.basename(sys.argv[0]), *sys.argv[1:]
-    state.setdefault("raw_calls", []).append(list(argv))
-    while argv[0] == "git" and argv[1:2] == ("-c",):  # command-scope overrides (#1024) are not part of the call
+    raw = list(argv)
+    while argv[0] == "git" and argv[1:2] in (("-c",), ("-C",)):  # safegit's -c and -C pairs are not part of the call
         argv = (argv[0], *argv[3:])
+    if argv[0] == "git" and argv[1:2] in (("config",), ("ls-files",)):  # the config check before a push, not a call
+        default = "local\\0core.repositoryformatversion\\n0\\0"
+        sys.stdout.write(state.get("git_config", default) if argv[1] == "config" else "")
+        sys.exit(0)
+    state.setdefault("raw_calls", []).append(raw)
     state["calls"].append(list(argv))
 
     def pop(key):
@@ -696,7 +702,16 @@ def test_every_git_call_carries_the_command_scope_overrides(rig: Rig) -> None:
     assert any(c[-4:-1] == ["push", "-u", "origin"] for c in git_calls)  # the call that matters was made
     for call in git_calls:
         pairs = [call[i + 1] for i, word in enumerate(call) if word == "-c"]
-        assert pairs[:4] == list(safegit.OVERRIDES), call
+        assert {p.partition("=")[0] for p in pairs} >= {o.partition("=")[0] for o in safegit.OVERRIDES}, call
+        assert pairs[:4] == list(safegit.OVERRIDES[:4]) and "-C" in call, call
+
+
+def test_a_push_is_refused_when_the_repository_config_has_a_key_nobody_listed(rig: Rig) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["git_config"] = "local\0core.fsmonitor\n/tmp/x\0"
+    code, out, calls = rig.go("--open-pr", "--repo", REPO, "--branch", "feat/x", "--title", "Add x", "--issue", "85")
+    assert code == ship.EXIT_ERROR and "core.fsmonitor" in out
+    assert not any(c[0] == "git" and c[1] == "push" for c in calls)
 
 
 def test_open_pr_pushes_opens_and_merges_the_pushed_commit(rig: Rig) -> None:
