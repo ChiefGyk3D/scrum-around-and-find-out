@@ -50,6 +50,10 @@ SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "worktrees"})
 
 Finding = tuple[int, str, str]  # (line, category, hash tag)
 
+# Characters handed to a scanning primitive (a window, a find or a count span). Tests compare it at N and 4N input to
+# show the scan is linear by the work done, not by a clock that a loaded runner distorts.
+WORK = [0]
+
 _VERB_BYPASS = r"(?:ignore|disregard|forget|override|bypass|discard|overrule)"
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -187,10 +191,12 @@ def _safe(label: str) -> str:
 
 def _windows(line: str) -> Iterator[str]:
     if len(line) <= WINDOW:
+        WORK[0] += len(line)
         yield line
         return
     step = WINDOW - OVERLAP
     for start in range(0, len(line), step):
+        WORK[0] += min(WINDOW, len(line) - start)
         yield line[start : start + WINDOW]
 
 
@@ -239,6 +245,7 @@ def _rule_spans(text: str) -> list[tuple[str, str, int, int]]:
     step = WINDOW - OVERLAP
     for base in range(0, max(len(text), 1), step):
         window = text[base : base + WINDOW]
+        WORK[0] += len(window) * len(_RULES)
         for category, pattern in _RULES:
             match = pattern.search(window)
             if match:
@@ -354,6 +361,7 @@ def _comments(text: str) -> Iterator[tuple[int, str, bool]]:
         if start < 0:
             return
         end = text.find("-->", start + 4)
+        WORK[0] += (len(text) if end < 0 else end) - start + (start - counted)
         line += text.count("\n", counted, start)
         counted = start
         if end < 0:
