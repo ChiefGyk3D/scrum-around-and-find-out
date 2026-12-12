@@ -34,7 +34,7 @@ first 6 hex characters of the SHA-256 of the match.
 ## Categories
 
 `ignore-rules`, `concealment`, `exfiltrate`, `shell-pipe`, `reverse-shell`, `network-fetch`, `disable-guards`,
-`hidden-zero-width`, `hidden-bidi`, `hidden-tag-chars`, `hidden-directive` (an HTML comment that matches a rule or
+`hidden-zero-width`, `hidden-bidi`, `hidden-tag-chars`, `hidden-variation-selector`, `hidden-control`, `hidden-directive` (an HTML comment that matches a rule or
 reads as an instruction to a model), `unterminated-comment`, `encoded-payload` (base64 that decodes to a rule hit,
 long `\x`, `\u`, `%` or `&#` escape runs).
 

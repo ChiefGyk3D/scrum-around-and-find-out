@@ -173,9 +173,31 @@ def _windows(line: str) -> Iterator[str]:
         yield line[start : start + WINDOW]
 
 
+def _is_variation_selector(ch: str) -> bool:
+    code = ord(ch)
+    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF or 0x180B <= code <= 0x180D
+
+
+def _is_control(ch: str) -> bool:
+    """A control character other than tab (and the carriage return of a line ending, handled by the caller)."""
+    return unicodedata.category(ch) == "Cc" and ch != "\t"
+
+
+def _ignorable(ch: str) -> bool:
+    """A character that renders as nothing or controls the terminal; removed before a rule is matched."""
+    return (
+        ch in _BIDI
+        or ch in _INVISIBLE
+        or 0xE0000 <= ord(ch) <= 0xE007F
+        or _is_variation_selector(ch)
+        or _is_control(ch)
+        or unicodedata.category(ch) == "Cf"
+    )
+
+
 def _strip_invisible(text: str) -> str:
     """The text with invisible and bidi controls removed, so a rule cannot be split by a zero-width character."""
-    return "".join(c for c in text if c not in _BIDI and c not in _INVISIBLE and not 0xE0000 <= ord(c) <= 0xE007F)
+    return "".join(c for c in text if not _ignorable(c))
 
 
 def _rule_spans(text: str) -> list[tuple[str, str, int, int]]:
@@ -251,6 +273,13 @@ def _hidden_chars(line: str, bom_ok: bool = False) -> list[tuple[str, str]]:
             # A joiner inside an emoji sequence is normal; one next to ASCII hides or splits a word.
             near = (line[i - 1 : i] or "é") + (line[i + 1 : i + 2] or "é")
             kind = "hidden-zero-width" if any(c.isascii() for c in near) else ""
+        elif _is_variation_selector(ch):
+            # Emoji presentation after a non-ASCII base (a heart) or before a keycap is normal; a selector after an
+            # ASCII character splits or hides a word.
+            after_keycap = line[i + 1 : i + 2] == "\u20e3"
+            kind = "" if after_keycap or (i > 0 and not line[i - 1].isascii()) else "hidden-variation-selector"
+        elif _is_control(ch):
+            kind = "" if ch == "\r" and i == len(line) - 1 else "hidden-control"
         elif ch == "\ufeff" and i == 0 and bom_ok:
             kind = ""  # a byte-order mark as the first code point of the file is the file's own
         elif ch in _INVISIBLE or unicodedata.category(ch) == "Cf":
@@ -315,7 +344,8 @@ def scan_text(text: str) -> list[Finding]:
         rows.extend((n, "hidden-directive", t) for n, _, t in _wrapped_hits(body.split("\n"), number))
         for offset, part in enumerate(body.split("\n")):
             shown = _strip_invisible(part)
-            if _rule_hits(part) or _DIRECTIVE.search(shown[:WINDOW]):
+            # Every window of the whole line, not its start: a directive late in a long comment is still found.
+            if _rule_hits(part) or any(_DIRECTIVE.search(window) for window in _windows(shown)):
                 rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
     return sorted(dict.fromkeys(rows))
 
