@@ -87,7 +87,7 @@ def test_the_pull_requests_read_guard_collects_the_ci_callers_and_bites() -> Non
 
 def test_the_ci_gates_are_named_ci_green_through_python_ci_and_bash_ci() -> None:
     jobs = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
-    assert set(jobs) == {"ci", "shell"}
+    assert set(jobs) == {"ci", "shell", "guard-gate"}
     assert "python-ci.yml@" in jobs["ci"]["uses"] and "bash-ci.yml@" in jobs["shell"]["uses"]
 
 

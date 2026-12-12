@@ -1,0 +1,35 @@
+{
+  "contracts": [
+    {
+      "name": "rmguard",
+      "guards": ["src/safo/rmguard.py"],
+      "companions": ["tests/test_rmguard*.py"],
+      "corpus": {"path": "tests/data/rmguard_replay/*/*.jsonl", "kind": "jsonl", "floor": 8}
+    },
+    {
+      "name": "dispatch-guard",
+      "guards": ["src/safo/guard.py", "src/safo/hooks.py", "src/safo/guardlog.py", "src/safo/guardcapture.py"],
+      "companions": ["tests/test_guard*.py", "tests/test_hooks*.py"]
+    },
+    {
+      "name": "pace-guard",
+      "guards": ["src/safo/pace_guard.py"],
+      "companions": ["tests/test_pace*.py"]
+    },
+    {
+      "name": "netguard",
+      "guards": ["src/safo/netguard.py"],
+      "companions": ["tests/test_netguard.py"]
+    },
+    {
+      "name": "detachguard",
+      "guards": ["src/safo/detachguard.py"],
+      "companions": ["tests/test_detachguard.py"]
+    },
+    {
+      "name": "idle-check",
+      "guards": ["src/safo/idlecheck.py", "src/safo/idlealarm.py"],
+      "companions": ["tests/test_idle*.py"]
+    }
+  ]
+}
