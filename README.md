@@ -263,6 +263,7 @@ replaced are gone.
 - [Gemini](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini)
 - [Decode-to-execution guard flow design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Decode-guard-flow): the proposed flow-based replacement for the decode-and-sink heuristic
 - [Guard command capture](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-capture): the off-by-default, redacted, local-only stage-0 command corpus and its count and wipe commands.
+- [Guard-fix gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-fix-gate): the CI check that a guard change brings a companion test and corpus case and that a corpus cannot shrink, plus the sanitized replay fixture.
 - [Gemini keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-keys)
 - [Gemini enrollment](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-enrollment)
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)
@@ -280,6 +281,7 @@ replaced are gone.
 - [Changelog](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/CHANGELOG): changes by release
 - [Shared venv](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Shared-venv): `safo-shared-venv`, one read-only, hash-locked venv per lockfile shared by every agent, with its trust boundary.
 - [Brief scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Brief-scan): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.
+- [Instruction scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Instruction-scan): `safo-instruction-scan`, a report-only scan of agent instruction files in an untrusted checkout, run before an agent loads them.
 - [Threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threat-model)
 - [Safo-threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Safo-threat-model)
 - [Agent-sandbox-policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agent-sandbox-policy)

@@ -1,0 +1,20 @@
+{
+  "contracts": [
+    {
+      "name": "lead-text-guard",
+      "guards": ["claude/tools/lead-text-guard"],
+      "companions": ["claude/tools/tests/test_lead_text_guard.py", "claude/tools/tests_g911/test_m6_text_guard.py"]
+    },
+    {
+      "name": "stop-idle-guard",
+      "guards": ["claude/tools/stop-idle-guard"],
+      "companions": ["claude/tools/test_stop_idle_guard*.py"],
+      "corpus": {"path": "claude/tools/fixtures/stop_idle_replay.json", "kind": "json-cases", "key": "cases", "floor": 16}
+    },
+    {
+      "name": "dispatch-and-no-weakening-guards",
+      "guards": ["claude/tools/agent-dispatch-guard", "claude/tools/no-weakening-guard"],
+      "companions": ["claude/tools/tests/test_guards.py", "claude/tools/tests/test_na_reason.py", "claude/tools/tests/test_subagent_type.py"]
+    }
+  ]
+}
