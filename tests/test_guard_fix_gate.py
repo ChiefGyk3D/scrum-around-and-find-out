@@ -3,17 +3,27 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
 
-import guard_fix_gate as gate  # noqa: E402  (tools/ is not a package; the path is set above)
+
+def load_tool(name: str) -> Any:
+    """tools/ is not a package: load a script by path."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = load_tool("guard_fix_gate")
 
 CONFIG = {
     "contracts": [
@@ -29,8 +39,8 @@ CONFIG = {
 
 
 def git(repo: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+    out = subprocess.run(  # noqa: S603 - fixed argv in a temporary repository, no shell
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],  # noqa: S607 - git on PATH
         check=True,
         capture_output=True,
         text=True,

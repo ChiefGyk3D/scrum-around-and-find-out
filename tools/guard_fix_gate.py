@@ -57,7 +57,8 @@ def validate(config: Any) -> dict[str, Any]:
                 raise ValueError(f"contract {contract['name']}: `{key}` must be a non-empty list of strings")
         corpus = contract.get("corpus")
         if corpus is not None:
-            if not isinstance(corpus, dict) or corpus.get("kind") not in KINDS or not isinstance(corpus.get("path"), str):
+            valid = isinstance(corpus, dict) and corpus.get("kind") in KINDS and isinstance(corpus.get("path"), str)
+            if not valid:
                 raise ValueError(f"contract {contract['name']}: corpus needs a path and a kind in {KINDS}")
             floor = corpus.get("floor")
             if not isinstance(floor, int) or isinstance(floor, bool) or floor < 1:
@@ -67,7 +68,13 @@ def validate(config: Any) -> dict[str, Any]:
 
 def run_git(repo: Path, *args: str) -> str:
     try:
-        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60, check=False)
+        done = subprocess.run(  # noqa: S603 - fixed argv of git plus this tool's own arguments, no shell, bounded time
+            ["git", "-C", str(repo), *args],  # noqa: S607 - git from the PATH of the CI runner or the developer
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GateError(f"git {args[0]}: {exc}") from exc
     if done.returncode != 0:

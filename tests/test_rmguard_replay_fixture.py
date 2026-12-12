@@ -3,16 +3,26 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
 
-import rmguard_replay  # noqa: E402  (tools/ is not a package; the path is set above)
+
+def load_tool(name: str) -> Any:
+    """tools/ is not a package: load a script by path."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rmguard_replay = load_tool("rmguard_replay")
 
 FIXTURE_DIR = ROOT / "tests" / "data" / "rmguard_replay"
 FAKE_HOME = "/home/dev"
@@ -21,9 +31,13 @@ FIXTURE_FLOOR = 8  # lines in the fixture; the same number is pinned in tools/gu
 # Private-looking text that must never be committed in a fixture. Each entry is (name, pattern).
 PRIVATE = {
     "a real home directory": re.compile(r"/home/(?!dev\b)[a-z][\w.-]*|/Users/(?!dev\b)\w+"),
-    "a secret-looking token": re.compile(r"gh[pousr]_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{10,}"),
+    "a secret-looking token": re.compile(
+        r"gh[pousr]_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{8,}|eyJ[A-Za-z0-9_-]{10,}"
+    ),
     "a private key block": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
-    "an address that is not a placeholder": re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|@(?!example\.(?:com|org))[\w-]+\.\w+"),
+    "an address that is not a placeholder": re.compile(
+        r"\b(?:\d{1,3}\.){3}\d{1,3}\b|@(?!example\.(?:com|org))[\w-]+\.\w+"
+    ),
     "a hostname": re.compile(r"\b[a-z0-9-]+\.(?:local|lan|internal|corp|home\.arpa)\b"),
 }
 
@@ -63,7 +77,9 @@ def test_the_sanitization_check_passes_the_placeholders() -> None:
     assert private_findings('{"cwd":"/home/dev/work","command":"mail a@example.com"}') == []
 
 
-def test_replay_counts_and_blocks_over_the_fixture(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_replay_counts_and_blocks_over_the_fixture(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setenv("HOME", FAKE_HOME)
     assert rmguard_replay.main(["--projects", str(FIXTURE_DIR)]) == 0
     out = capsys.readouterr().out
