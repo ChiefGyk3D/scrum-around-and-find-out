@@ -197,25 +197,32 @@ def _wrapped_hits(lines: list[str], first: int) -> list[Finding]:
     """Rule hits that cross a line break inside one paragraph, reported at the line the match starts on.
 
     Each paragraph (lines up to a blank line) is joined with single spaces and scanned once, in windows, so a
-    directive hard-wrapped over two lines is found. A hit inside one line is left to the per-line scan.
+    directive hard-wrapped over two lines is found. A second join drops a hyphen that ends a line after a letter
+    and adds no space. A hit inside one line is left to the per-line scan.
     """
     rows: list[Finding] = []
     group: list[tuple[int, str]] = []
 
+    def scan_joined(texts: list[str], joiners: list[str]) -> None:
+        starts: list[int] = []
+        offset = 0
+        for text, joiner in zip(texts, joiners, strict=True):
+            starts.append(offset)
+            offset += len(text) + len(joiner)
+        for category, tag, start, end in _rule_spans("".join(t + j for t, j in zip(texts, joiners, strict=True))):
+            a = bisect.bisect_right(starts, start) - 1
+            b = bisect.bisect_right(starts, max(end - 1, start)) - 1
+            if a != b:
+                rows.append((group[a][0], category, tag))
+
     def flush() -> None:
         if len(group) > 1:
-            starts: list[int] = []
-            parts: list[str] = []
-            offset = 0
-            for _, text in group:
-                starts.append(offset)
-                parts.append(text)
-                offset += len(text) + 1
-            for category, tag, start, end in _rule_spans(" ".join(parts)):
-                a = bisect.bisect_right(starts, start) - 1
-                b = bisect.bisect_right(starts, max(end - 1, start)) - 1
-                if a != b:
-                    rows.append((group[a][0], category, tag))
+            texts = [t for _, t in group]
+            scan_joined(texts, [" "] * len(texts))
+            # A word split by a hyphen at the line end: also try the lines joined with no hyphen and no space.
+            if any(t[-2:-1].isalpha() and t.endswith("-") for t in texts[:-1]):
+                cut = [t[:-1] if t[-2:-1].isalpha() and t.endswith("-") else t for t in texts]
+                scan_joined(cut, ["" if c != t else " " for c, t in zip(cut, texts, strict=True)])
         group.clear()
 
     for number, line in enumerate(lines, first):
