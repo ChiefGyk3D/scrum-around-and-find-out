@@ -58,3 +58,31 @@ jobs:
     with:
       workflow-lint: false   # python-ci already lints the workflow files
       egress-policy: block
+
+  # The guard-fix gate (#1019): a guard change must bring its companion test and corpus case, and a corpus may not
+  # shrink or lose its floor. Needs the full history to diff against the base branch.
+  guard-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >-
+            github.com:443 api.github.com:443
+          disable-sudo: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Guard-fix gate
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 tools/guard_fix_gate.py --config tools/guard_fix_gate.json --base "origin/${BASE_REF}"
+          else
+            python3 tools/guard_fix_gate.py --config tools/guard_fix_gate.json
+          fi
