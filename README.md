@@ -263,6 +263,7 @@ replaced are gone.
 - [Gemini](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini)
 - [Decode-to-execution guard flow design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Decode-guard-flow): the proposed flow-based replacement for the decode-and-sink heuristic
 - [Guard command capture](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-capture): the off-by-default, redacted, local-only stage-0 command corpus and its count and wipe commands.
+- [Guard-fix gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-fix-gate): the CI check that a guard change brings a companion test and corpus case and that a corpus cannot shrink, plus the sanitized replay fixture.
 - [Gemini keys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-keys)
 - [Gemini enrollment](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-enrollment)
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)

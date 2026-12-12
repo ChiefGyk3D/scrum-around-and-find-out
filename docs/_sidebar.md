@@ -50,6 +50,7 @@
 - [Key approval recovery](key-approval-recovery.md)
 - [Changelog](CHANGELOG.md)
 - [Guard command capture](guard-capture.md)
+- [Guard-fix gate](guard-fix-gate.md)
 - [Decode guard flow design](decode-guard-flow.md)
 - [Limits](limits.md)
 
