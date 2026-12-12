@@ -89,9 +89,9 @@ def test_trip_is_sticky_until_a_human_message_resets(folder: Path) -> None:
 
 def test_the_breakers_own_refusal_is_not_counted(folder: Path) -> None:
     feed(folder, ["deny"] * 3, ENFORCE)
+    db.reset(folder, SESSION)
     for _ in range(20):
         db.record(folder, SESSION, "deny", ENFORCE, now=1000.0, own=True)
-    db.reset(folder, SESSION)
     assert not db.check(folder, SESSION, ENFORCE, now=1000.0).tripped
 
 
