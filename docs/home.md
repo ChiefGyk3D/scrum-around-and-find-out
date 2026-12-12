@@ -70,6 +70,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Local LLM evaluation](local-eval.md): how well the local models do on the work SAFO routes to them, scored by code only, and the routing table.
 - [Testing model clients](testing-model-clients.md): test model clients against hostile replies without a real model or external network access.
 - [Brief scan](brief-scan.md): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.
+- [Instruction scan](instruction-scan.md): `safo-instruction-scan`, a report-only scan of agent instruction files in an untrusted checkout, run before an agent loads them.
 - [safo-remerge](remerge.md): merge `origin/main` into a branch, keep both sides of changelog, home and README list conflicts, hand anything else to an agent.
 - [Runner-first](runner-first.md): `safo-runner-check`, which keeps heavy work on a public repo for the runner and prints the ra-remote command.
 - [Heavy-work offload](heavy-offload.md): `safo-suite`, run a heavy command for a worktree on a configured target (the runner today, a pool later), optional, with one explicit local fallback.
