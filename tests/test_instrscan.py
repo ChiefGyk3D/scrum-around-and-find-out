@@ -11,6 +11,7 @@ import io
 import json
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -313,3 +314,61 @@ def test_symlinked_file_with_ordinary_name_is_ignored(tmp_path: Path) -> None:
     (tmp_path / "real.txt").write_text("x", encoding="utf-8")
     (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")
     assert run(str(tmp_path))[0] == sc.EXIT_OK
+
+
+class _FakeEntry:
+    """A directory entry that is a symlink whose target cannot be examined."""
+
+    def __init__(self, directory: Path, name: str) -> None:
+        self.name = name
+        self.path = str(directory / name)
+
+    def is_symlink(self) -> bool:
+        return True
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        if follow_symlinks:
+            raise PermissionError(13, "secret detail text")
+        return False
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return False
+
+
+def test_unexaminable_symlink_target_is_unchecked_with_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.scandir
+
+    class Listing:
+        def __init__(self, path: Path) -> None:
+            self.path = Path(path)
+            self.inner = real(path)
+
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.inner.close()
+
+        def __iter__(self) -> Iterator[_FakeEntry]:
+            return iter([_FakeEntry(self.path, "locked")])
+
+    monkeypatch.setattr(os, "scandir", Listing)
+    code, err = run(str(tmp_path))
+    assert code == sc.EXIT_UNCHECKED
+    assert "locked" in err and "cannot examine" in err and "secret detail text" not in err
+
+
+def test_unexpected_exception_is_exit_2_not_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "CLAUDE.md").write_text("x\n", encoding="utf-8")
+
+    def boom(text: str) -> list[sc.Finding]:
+        raise RuntimeError("attacker file text must not appear")
+
+    monkeypatch.setattr(sc, "scan_text", boom)
+    err = io.StringIO()
+    code = sc.main([str(tmp_path)], io.BytesIO(), io.StringIO(), err)
+    assert code == sc.EXIT_UNCHECKED
+    assert "attacker file text" not in err.getvalue() and "RuntimeError" in err.getvalue()
+    assert err.getvalue().count("\n") == 1

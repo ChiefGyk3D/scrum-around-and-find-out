@@ -346,10 +346,19 @@ def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
             if is_link:
                 if wanted:
                     found.append(Path(entry.path))  # read_bounded refuses it: reported as unchecked, not followed
-                elif entry.name not in SKIP_DIRS and entry.is_dir():
-                    # A link out of the checkout can hide an instruction file; never a silent skip.
-                    err.write(f"safo-instruction-scan: {_safe(entry.path)}: symlinked directory not followed\n")
-                    cut = True
+                elif entry.name not in SKIP_DIRS:
+                    try:
+                        linked_dir = entry.is_dir()
+                    except OSError as exc:
+                        err.write(
+                            f"safo-instruction-scan: {_safe(entry.path)}: cannot examine ({type(exc).__name__})\n"
+                        )
+                        cut = True
+                        continue
+                    if linked_dir:
+                        # A link out of the checkout can hide an instruction file; never a silent skip.
+                        err.write(f"safo-instruction-scan: {_safe(entry.path)}: symlinked directory not followed\n")
+                        cut = True
                 continue
             if is_dir:
                 if (entry.name in SKIP_DIRS and not under_tree(child)) or len(child) > MAX_DEPTH:
@@ -410,7 +419,7 @@ def _scan_paths(paths: Sequence[str], err: TextIO) -> tuple[list[tuple[str, list
     return results, unchecked
 
 
-def main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
+def _main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
     args = list(argv)
     hook = "--hook" in args
     strict = "--strict" in args or hook
@@ -447,6 +456,18 @@ def main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
     if unchecked or (strict and total):
         return EXIT_UNCHECKED
     return EXIT_FOUND if total else EXIT_OK
+
+
+def main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
+    """`_main`, with any unexpected exception turned into exit 2 and one line naming only the exception type.
+
+    Python's default for an uncaught exception is exit 1, which a caller would read as "findings".
+    """
+    try:
+        return _main(argv, stdin, out, err)
+    except Exception as exc:  # fail closed: every failure is "could not check", never a pass or a finding
+        err.write(f"safo-instruction-scan: internal error ({type(exc).__name__}); not checked\n")
+        return EXIT_UNCHECKED
 
 
 def entry(argv: Sequence[str] | None = None) -> int:
