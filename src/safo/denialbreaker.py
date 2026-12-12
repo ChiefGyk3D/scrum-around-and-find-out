@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +37,7 @@ STREAK_RANGE = (2, 20)
 WINDOW_RANGE = (10, 200)
 MAX_STATE_BYTES = 4096
 MAX_FILES = 200
+MAX_QUARANTINE = 5
 MAX_AGE_SECONDS = 7 * 24 * 3600
 MAX_SESSION_CHARS = 200
 LOCK_SECONDS = 0.5
@@ -132,7 +136,19 @@ def _load(path: Path) -> dict[str, Any]:
     return _parse(raw)
 
 
+def _is_tripped(path: Path) -> bool:
+    """True for a tripped or untrustworthy file. Pruning keeps both: dropping one would end a trip with no reset."""
+    try:
+        return bool(_load(path)["tripped"])
+    except CorruptState:
+        return True
+    except OSError:
+        return True
+
+
 def _prune(folder: Path, now: float) -> None:
+    """Drop stale untripped files, then the oldest untripped ones above the cap. A tripped, corrupt or unreadable file
+    is never dropped: it stays until a human message resets it (so the count can exceed the cap by the tripped ones)."""
     entries: list[tuple[float, Path]] = []
     for item in folder.glob("*.json"):
         try:
@@ -140,13 +156,37 @@ def _prune(folder: Path, now: float) -> None:
         except OSError:
             continue
     entries.sort(key=lambda e: e[0])
+    kept = len(entries)
     for mtime, item in entries:
-        if now - mtime > MAX_AGE_SECONDS or len(entries) > MAX_FILES:
-            try:
-                item.unlink()
-                entries = [e for e in entries if e[1] != item]
-            except OSError:
+        if now - mtime <= MAX_AGE_SECONDS and kept <= MAX_FILES:
+            break
+        if _is_tripped(item):
+            continue
+        try:
+            item.unlink()
+            kept -= 1
+        except OSError:
+            continue
+
+
+def _quarantine(folder: Path, path: Path) -> None:
+    """Set aside whatever is at `path` (a directory, symlink, FIFO or odd file) under a `.q-` name in the same
+    folder: one rename, never followed, never a recursive delete. Older quarantined objects beyond MAX_QUARANTINE are
+    removed only when they are plain files, symlinks or FIFOs we own, or empty directories; others stay."""
+    target = folder / f".q-{time.time_ns()}-{os.getpid()}"
+    os.rename(path, target)
+    old = sorted(folder.glob(".q-*"), key=lambda p: p.name)
+    for item in old[: max(0, len(old) - MAX_QUARANTINE)]:
+        try:
+            info = item.lstat()
+            if info.st_uid != os.geteuid():
                 continue
+            if stat.S_ISDIR(info.st_mode):
+                item.rmdir()
+            else:
+                item.unlink()
+        except OSError:
+            continue
 
 
 def _save(path: Path, state: dict[str, Any]) -> None:
@@ -194,6 +234,8 @@ def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
     try:
         if folder.exists() and not trusted_dir(folder):
             return Verdict(False, False, diagnostic="state-unavailable")
+        if folder.exists() and not os.access(folder, os.W_OK | os.X_OK):
+            return Verdict(False, False, diagnostic="state-unavailable")  # a reset could not clear a trip here
         state = _load(_path(folder, session))
     except CorruptState:
         return Verdict(True, cfg.mode == "enforce", TRIP_MESSAGE, "state-corrupt")
@@ -211,8 +253,12 @@ def reset(folder: Path, session: str) -> str:
     try:
         with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
             path = _path(folder, session)
-            if path.is_symlink():
-                path.unlink()
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None and not stat.S_ISREG(info.st_mode):
+                _quarantine(folder, path)
             _save(path, _fresh())
     except (OSError, TimeoutError, ValueError):
         return "state-unavailable"

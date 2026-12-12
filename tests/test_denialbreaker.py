@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -236,3 +237,100 @@ def test_replay_ignores_rows_it_cannot_read() -> None:
     junk: list[object] = [{"decision": 5}, "x", {}, {"decision": "deny"}]
     result = db.replay(junk, db.parse_config({}))
     assert result.decisions == 1
+
+
+# Daybreak round 1: a tripped state is never pruned, and a human message always clears a trip.
+def age_all(folder: Path) -> None:
+    for item in folder.glob("*.json"):
+        os.utime(item, (0, 0))
+
+
+def test_tripped_state_survives_age_pruning(folder: Path) -> None:
+    feed(folder, ["deny"] * 3, ENFORCE, "tripped")
+    feed(folder, ["allow"], ENFORCE, "quiet")
+    age_all(folder)
+    db.record(folder, "other", "allow", ENFORCE, now=time.time())
+    assert db.check(folder, "tripped", ENFORCE, now=time.time()).refuse
+    assert len(list(folder.glob("*.json"))) == 2  # the stale untripped one went; tripped and fresh stay
+
+
+def test_tripped_state_survives_count_pruning_and_untripped_go_first(folder: Path) -> None:
+    feed(folder, ["deny"] * 3, ENFORCE, "tripped")
+    os.utime(next(folder.glob("*.json")), (1, 1))  # the oldest file of all
+    for i in range(db.MAX_FILES + 25):
+        db.record(folder, f"s{i}", "allow", ENFORCE, now=time.time())
+    assert db.check(folder, "tripped", ENFORCE, now=time.time()).refuse
+    assert len(list(folder.glob("*.json"))) <= db.MAX_FILES
+
+
+def test_corrupt_file_is_not_pruned_either(folder: Path) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    path = next(folder.glob("*.json"))
+    path.write_text("{bad")
+    os.utime(path, (0, 0))
+    db.record(folder, "other", "allow", ENFORCE, now=time.time())
+    assert db.check(folder, SESSION, ENFORCE, now=time.time()).refuse
+
+
+def state_path_of(folder: Path) -> Path:
+    return next(folder.glob("*.json"))
+
+
+def make_directory(path: Path) -> None:
+    path.mkdir()
+    (path / "inner").write_text("x")
+
+
+def make_symlink(path: Path) -> None:
+    path.symlink_to(path.parent / "nowhere")
+
+
+def make_fifo(path: Path) -> None:
+    os.mkfifo(path)
+
+
+@pytest.mark.parametrize("make", [make_directory, make_symlink, make_fifo])
+def test_human_message_clears_a_non_regular_state_path(folder: Path, make: Callable[[Path], None]) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    path = state_path_of(folder)
+    path.unlink()
+    make(path)
+    assert db.check(folder, SESSION, ENFORCE, now=time.time()).refuse
+    assert db.reset(folder, SESSION) == ""
+    assert not db.check(folder, SESSION, ENFORCE, now=time.time()).tripped
+    assert path.is_file() and not path.is_symlink()
+    assert len(list(folder.glob(".q-*"))) == 1  # set aside, not deleted recursively
+    assert not (folder.parent / "nowhere").exists()
+
+
+def test_quarantine_is_bounded(folder: Path) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    path = state_path_of(folder)
+    for _ in range(db.MAX_QUARANTINE + 4):
+        path.unlink()
+        make_fifo(path)
+        assert db.reset(folder, SESSION) == ""
+    assert len(list(folder.glob(".q-*"))) <= db.MAX_QUARANTINE
+
+
+def test_reset_never_follows_a_symlink_to_a_directory(folder: Path, tmp_path: Path) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    path = state_path_of(folder)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("x")
+    path.unlink()
+    path.symlink_to(outside)
+    assert db.reset(folder, SESSION) == ""
+    assert (outside / "keep").read_text() == "x"
+
+
+def test_unwritable_folder_fails_open_so_a_trip_cannot_outlive_its_reset(folder: Path) -> None:
+    feed(folder, ["deny"] * 3, ENFORCE)
+    os.chmod(folder, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        assert db.reset(folder, SESSION) == "state-unavailable"
+        verdict = db.check(folder, SESSION, ENFORCE, now=time.time())
+        assert not verdict.refuse and verdict.diagnostic == "state-unavailable"
+    finally:
+        os.chmod(folder, stat.S_IRWXU)
