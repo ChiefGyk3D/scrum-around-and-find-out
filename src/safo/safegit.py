@@ -35,6 +35,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 import stat
 import subprocess
 from collections.abc import Iterable, Mapping
@@ -259,25 +260,34 @@ def _user_settings(home: str, xdg: str = "") -> tuple[str | None, tuple[str, ...
     return ssh, tuple(helpers), gpg, tuple(f"{k}={v}" for k, v in identity.items())
 
 
+def _forms(path: str) -> set[str]:
+    """The lexical absolute form (`..` folded, no links followed) and the resolved form of a path."""
+    return {os.path.normpath(os.path.abspath(path)), os.path.realpath(path)}
+
+
 def _inside(path: str, folder: str, *, around: bool) -> bool:
-    """`path` is the checkout or under it (symbolic links resolved on both); with `around`, also a folder that holds
-    the checkout."""
-    real, root = os.path.realpath(path), os.path.realpath(folder)
-    return real == root or real.startswith(root + os.sep) or (around and root.startswith(real + os.sep))
+    """The checkout, or under it, by EITHER the lexical or the resolved form of `path` (a link inside the checkout
+    that points out today could be swapped for one that points in); with `around`, also a folder that holds it."""
+    for here in _forms(path):
+        for root in _forms(folder):
+            if here == root or here.startswith(root + os.sep) or (around and root.startswith(here + os.sep)):
+                return True
+    return False
 
 
-def _location_ok(name: str, value: str, folder: str | None, files: tuple[str, ...], *, around: bool) -> bool:
+def _location_ok(name: str, value: str, folder: str | None, files: tuple[str, ...], *, around: bool) -> str | None:
     """A config location named in the environment: absolute, and neither it nor the config files that would be read
-    from it resolve into the checkout (whose contents the repository controls)."""
+    from it are, or resolve into, the checkout (whose contents the repository controls). Returns the RESOLVED path to
+    use from here on, so a later swap of the original path changes nothing; None means it is ignored."""
     paths = [(value, around), *((os.path.join(value, f), False) for f in files)]
     if not os.path.isabs(value):
         reason = "is not an absolute path"
     elif folder is not None and any(_inside(path, folder, around=wide) for path, wide in paths):
         reason = "is, or resolves into, the checkout"
     else:
-        return True
+        return os.path.realpath(value)
     _LOG.warning("safegit: %s %s; it is ignored and the user's default config location is used", name, reason)
-    return False
+    return None
 
 
 def trusted_base(base: Mapping[str, str], folder: str | os.PathLike[str] | None = None) -> dict[str, str]:
@@ -287,27 +297,46 @@ def trusted_base(base: Mapping[str, str], folder: str | os.PathLike[str] | None 
     where = None if folder is None else os.path.abspath(os.fspath(folder))
     result = dict(base)
     xdg = result.get("XDG_CONFIG_HOME", "")
-    if xdg and not _location_ok("XDG_CONFIG_HOME", xdg, where, ("git/config",), around=True):
-        del result["XDG_CONFIG_HOME"]
+    if xdg:
+        checked = _location_ok("XDG_CONFIG_HOME", xdg, where, ("git/config",), around=True)
+        if checked is None:
+            del result["XDG_CONFIG_HOME"]
+        else:
+            result["XDG_CONFIG_HOME"] = checked
     home = result.get("HOME", "")
-    if home and not _location_ok("HOME", home, where, (".gitconfig", ".config/git/config"), around=False):
-        del result["HOME"]
+    if home:
+        checked = _location_ok("HOME", home, where, (".gitconfig", ".config/git/config"), around=False)
+        if checked is None:
+            del result["HOME"]
+        else:
+            result["HOME"] = checked
     return result
 
 
+# One program word (a bare name, found through the scrubbed PATH, or an absolute path), then arguments of plain
+# characters separated by single spaces. No quote, `;`, `&`, `|`, `$`, backtick, `<`, `>`, parenthesis, backslash,
+# `!`, `~`, tab or newline can appear, so the value cannot carry shell syntax.
+_PLAIN = r"[A-Za-z0-9_.,:=@%+/-]"
+_PROGRAM_SHAPE = re.compile(rf"(?:[A-Za-z0-9_+][A-Za-z0-9_.+-]*|/{_PLAIN}*)(?: {_PLAIN}+)*")
+
+
 def _program_ok(name: str, value: str, folder: str | None) -> None:
-    """The first word of a program the user's global config names must be an absolute path outside the checkout or a
-    bare name (found through the scrubbed PATH, which has no current directory); anything else, such as `./payload`,
-    would resolve inside the checkout the child starts in."""
-    words = value.removeprefix("!").split(None, 1)
-    first = words[0] if words else ""
-    if not first or ("/" not in first and not first.startswith("~")):
-        return
-    if os.path.isabs(first) and (folder is None or not _inside(first, folder, around=False)):
-        return
-    raise GitUnavailable(
-        f"the user's global {name} names a program by a relative path or a path inside the checkout; nothing was run"
+    """A program the user's global config names (ssh command, credential helper, gpg program) is accepted only when
+    the whole value has the plain shape above and every path in it (the program, and any argument or `key=value`
+    argument that contains a slash) is absolute and outside the checkout, by its lexical and its resolved form.
+    Anything else, such as `./payload`, `ssh; ./payload` or a path inside the checkout, would run checkout code."""
+    refused = GitUnavailable(
+        f"the user's global {name} is not a plain program and arguments, or names a path in or relative to the "
+        "checkout; nothing was run"
     )
+    if _PROGRAM_SHAPE.fullmatch(value) is None:
+        raise refused
+    for token in value.split(" "):
+        if "/" not in token:
+            continue
+        path = token.partition("=")[2] if "=" in token else token
+        if not os.path.isabs(path) or (folder is not None and _inside(path, folder, around=False)):
+            raise refused
 
 
 def _settings_for(

@@ -642,5 +642,93 @@ def test_prepare_refuses_a_relative_helper_or_gpg_program_in_the_users_config(tm
         safegit._user_settings.cache_clear()
 
 
+SHELL_SYNTAX = [
+    "ssh; INSIDE",
+    "ssh && INSIDE",
+    "ssh | INSIDE",
+    "ssh `INSIDE`",
+    "ssh $(INSIDE)",
+    "ssh $HOME",
+    "ssh > INSIDE",
+    "ssh < INSIDE",
+    "ssh (INSIDE)",
+    "ssh \\INSIDE",
+    "ssh\nINSIDE",
+    "ssh\tINSIDE",
+    "ssh\0INSIDE",
+    "ssh 'INSIDE'",
+    'ssh "INSIDE"',
+    "ssh ~",
+    "ssh ~/x",
+    "ssh &",
+    "!ssh",
+    "!INSIDE",
+    "'ssh' -o x",
+    "ssh  -o x",
+    " ssh",
+    "ssh ",
+    "",
+]
+
+
+@pytest.mark.parametrize("value", SHELL_SYNTAX)
+def test_a_value_with_shell_syntax_is_refused(tmp_path: Path, value: str) -> None:
+    repo = inert_repo(tmp_path)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit._program_ok("core.sshCommand", value.replace("INSIDE", str(repo / "payload")), str(repo))
+
+
+@pytest.mark.parametrize(
+    "argument", ["-i INSIDE", "-oIdentityFile=INSIDE", "-o ProxyCommand=./payload", "-i ../key", "-i sub/key"]
+)
+def test_a_path_argument_in_or_relative_to_the_checkout_is_refused(tmp_path: Path, argument: str) -> None:
+    repo = inert_repo(tmp_path)
+    value = "ssh " + argument.replace("INSIDE", str(repo / "key"))
+    with pytest.raises(safegit.GitUnavailable):
+        safegit._program_ok("core.sshCommand", value, str(repo))
+
+
+def test_the_allowed_shape_is_accepted_with_a_path_argument_outside(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    key = tmp_path / "ssh" / "key"
+    safegit._program_ok("core.sshCommand", f"ssh -o BatchMode=yes -i {key}", str(repo))
+    safegit._program_ok("core.sshCommand", f"/usr/bin/ssh -o IdentityFile={key}", str(repo))
+
+
+def test_a_link_in_the_checkout_that_points_out_is_refused_by_its_lexical_form(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    safe = tmp_path / "safe"
+    (safe / "git").mkdir(parents=True)
+    (safe / "git" / "config").write_text("[core]\n\tsshCommand = ssh\n")
+    program = make_executable(tmp_path / "tool")
+    (repo / "cfg").symlink_to(safe)
+    (repo / "prog").symlink_to(program)
+    assert "XDG_CONFIG_HOME" not in safegit.trusted_base({"XDG_CONFIG_HOME": str(repo / "cfg")}, repo)
+    assert "HOME" not in safegit.trusted_base({"HOME": str(repo / "cfg")}, repo)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit._program_ok("core.sshCommand", str(repo / "prog"), str(repo))
+    with pytest.raises(safegit.GitUnavailable):
+        safegit._program_ok("core.sshCommand", f"ssh -i {repo / 'prog'}", str(repo))
+    safegit._program_ok("core.sshCommand", str(program), str(repo))  # the same target by its own, outside, path
+
+
+def test_the_resolved_location_is_what_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = inert_repo(tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert safegit.trusted_base({"XDG_CONFIG_HOME": str(link)}, repo)["XDG_CONFIG_HOME"] == str(real.resolve())
+    seen: list[tuple[str, str]] = []
+
+    def spy(home: str, xdg: str = "") -> tuple[None, tuple[str, ...], None, tuple[str, ...]]:
+        seen.append((home, xdg))
+        return None, (), None, ()
+
+    monkeypatch.setattr(safegit, "_user_settings", spy)
+    safegit._settings_for(True, {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(link)}, repo)
+    assert seen == [(str(tmp_path.resolve()), str(real.resolve()))]  # not the link, which could be swapped later
+
+
 def test_xdg_config_home_is_kept_for_the_lookup() -> None:
     assert safegit.hardened_env({"XDG_CONFIG_HOME": "/x"})["XDG_CONFIG_HOME"] == "/x"
