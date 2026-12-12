@@ -73,6 +73,12 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def set_floor(repo: Path, floor: int) -> None:
+    config = json.loads(json.dumps(CONFIG))
+    config["contracts"][0]["corpus"]["floor"] = floor
+    write(repo, "guard_gate.json", json.dumps(config))
+
+
 def commit(repo: Path, **files: str) -> None:
     for rel, text in files.items():
         write(repo, rel.replace("__", "/").replace("_dot_", "."), text)
@@ -112,6 +118,7 @@ def test_guard_change_with_a_new_corpus_case_and_test_passes(repo: Path) -> None
     write(repo, "guards/demo.py", "v = 2\n")
     write(repo, "tests/test_demo.py", "x = 2\n")
     write(repo, "corpus/demo.json", cases(4))
+    set_floor(repo, 4)
     git(repo, "commit", "-qam", "fix")
     code, text = run(repo)
     assert code == 0, text
@@ -203,6 +210,125 @@ def test_counting_kinds(tmp_path: Path) -> None:
         gate.count_entries(tmp_path, {"path": "a.jsonl", "kind": "bogus"})
     with pytest.raises(gate.GateError):
         gate.count_entries(tmp_path, {"path": "d/*.nothing", "kind": "files"})
+
+
+def test_a_grown_corpus_must_raise_the_floor(repo: Path) -> None:  # 6
+    write(repo, "guards/demo.py", "v = 2\n")
+    write(repo, "tests/test_demo.py", "x = 2\n")
+    write(repo, "corpus/demo.json", cases(4))
+    git(repo, "commit", "-qam", "grow without the pin")
+    code, text = run(repo)
+    assert code == 1 and "floor" in text and "4" in text
+    set_floor(repo, 4)
+    git(repo, "commit", "-qam", "pin")
+    assert run(repo)[0] == 0
+
+
+def test_replacing_a_case_is_not_an_added_case(repo: Path) -> None:  # 7
+    write(repo, "guards/demo.py", "v = 2\n")
+    write(repo, "tests/test_demo.py", "x = 2\n")
+    write(repo, "corpus/demo.json", json.dumps({"cases": [{"name": f"other{i}"} for i in range(3)]}))
+    git(repo, "commit", "-qam", "swap a case")
+    code, text = run(repo)
+    assert code == 1 and "added case" in text
+
+
+def mutate(repo: Path, key: str, value: object) -> None:
+    config = json.loads(json.dumps(CONFIG))
+    config["contracts"][0][key] = value
+    write(repo, "guard_gate.json", json.dumps(config))
+    git(repo, "commit", "-qam", "edit")
+
+
+def test_removing_a_guard_or_companion_pattern_fails(repo: Path) -> None:  # 1
+    mutate(repo, "guards", ["guards/other.py"])
+    code, text = run(repo)
+    assert code == 1 and "guards" in text and "guards/demo.py" in text
+    git(repo, "reset", "-q", "--hard", "base")
+    mutate(repo, "companions", ["tests/test_other.py"])
+    code, text = run(repo)
+    assert code == 1 and "companions" in text
+
+
+def test_adding_a_guard_pattern_is_allowed(repo: Path) -> None:
+    mutate(repo, "guards", ["guards/demo.py", "guards/new.py"])
+    assert run(repo)[0] == 0
+
+
+def test_changing_the_corpus_path_or_kind_fails(repo: Path) -> None:  # 2
+    config = json.loads(json.dumps(CONFIG))
+    config["contracts"][0]["corpus"]["path"] = "corpus/moved.json"
+    write(repo, "guard_gate.json", json.dumps(config))
+    write(repo, "corpus/moved.json", cases(3))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "move")
+    code, text = run(repo)
+    assert code == 1 and "corpus definition" in text
+    git(repo, "reset", "-q", "--hard", "base")
+    config["contracts"][0]["corpus"] = {"path": "corpus/demo.json", "kind": "jsonl", "floor": 1}
+    write(repo, "guard_gate.json", json.dumps(config))
+    git(repo, "commit", "-qam", "kind")
+    code, text = run(repo)
+    assert code == 1 and "corpus definition" in text
+
+
+def test_a_malformed_corpus_at_the_base_is_exit_2_not_a_skip(repo: Path) -> None:  # 3
+    write(repo, "corpus/demo.json", "{broken")
+    git(repo, "commit", "-qam", "break the base")
+    git(repo, "tag", "-f", "base")
+    write(repo, "corpus/demo.json", cases(3))
+    git(repo, "commit", "-qam", "repair")
+    lines: list[str] = []
+    code = gate.main(["--repo", str(repo), "--config", "guard_gate.json", "--base", "base"], out=lines.append)
+    assert code == 2 and "corpus" in "\n".join(lines)
+
+
+@pytest.mark.parametrize("key", [[], 5, None, {"a": 1}])
+def test_a_non_string_key_is_exit_2_not_a_traceback(repo: Path, key: object) -> None:  # 4
+    config = json.loads(json.dumps(CONFIG))
+    config["contracts"][0]["corpus"]["key"] = key
+    write(repo, "guard_gate.json", json.dumps(config))
+    lines: list[str] = []
+    assert gate.main(["--repo", str(repo), "--config", "guard_gate.json"], out=lines.append) == 2
+
+
+def test_an_unexpected_exception_is_exit_2(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object) -> int:
+        raise TypeError("boom")
+
+    monkeypatch.setattr(gate, "count_entries", boom)
+    lines: list[str] = []
+    assert gate.main(["--repo", str(repo), "--config", "guard_gate.json"], out=lines.append) == 2
+    assert "boom" in "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "name", "expected"),
+    [
+        ("src/**/tests/*.py", "src/a/tests/x.py", True),
+        ("src/**/tests/*.py", "src/a/b/tests/x.py", True),
+        ("src/**/tests/*.py", "src/tests/x.py", True),
+        ("src/**/tests/*.py", "src/other/not-tests/x.py", False),
+        ("src/**/tests/*.py", "src/a/tests/sub/x.py", False),
+        ("src/**", "src/a/b/c.py", True),
+        ("src/**", "src/c.py", True),
+        ("src/**", "other/c.py", False),
+        ("**/x.py", "x.py", True),
+        ("**/x.py", "a/b/x.py", True),
+        ("tests/test_*.py", "tests/sub/test_a.py", False),
+        ("tests/test_*.py", "tests/test_a.py", True),
+        ("a/b.py", "a/b.py", True),
+    ],
+)
+def test_glob_is_segment_aware(pattern: str, name: str, expected: bool) -> None:  # 5
+    assert gate.glob_match(name, pattern) is expected
+
+
+def test_trailing_double_star_counts_files_in_a_corpus(tmp_path: Path) -> None:
+    write(tmp_path, "c/a/1.txt", "x")
+    write(tmp_path, "c/b/d/2.txt", "x")
+    write(tmp_path, "other/3.txt", "x")
+    assert gate.count_entries(tmp_path, {"path": "c/**", "kind": "files"}) == 2
 
 
 # The repository's own contracts: collected loosely, asserted strictly.

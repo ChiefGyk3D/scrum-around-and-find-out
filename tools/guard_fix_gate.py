@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -60,6 +61,8 @@ def validate(config: Any) -> dict[str, Any]:
             valid = isinstance(corpus, dict) and corpus.get("kind") in KINDS and isinstance(corpus.get("path"), str)
             if not valid:
                 raise ValueError(f"contract {contract['name']}: corpus needs a path and a kind in {KINDS}")
+            if "key" in corpus and not isinstance(corpus["key"], str):
+                raise ValueError(f"contract {contract['name']}: corpus `key` must be a string")
             floor = corpus.get("floor")
             if not isinstance(floor, int) or isinstance(floor, bool) or floor < 1:
                 raise ValueError(f"contract {contract['name']}: corpus floor must be an integer of 1 or more")
@@ -100,7 +103,9 @@ def count_entries(root: Path, corpus: dict[str, Any]) -> int:
     if kind not in KINDS:
         raise GateError(f"unknown corpus kind {kind!r}")
     pattern = corpus["path"]
-    paths = sorted(p for p in root.glob(pattern) if p.is_file())
+    paths = sorted(
+        p for p in (root / n for n in _tree_files(root)) if glob_match(p.relative_to(root).as_posix(), pattern)
+    )
     if not paths:
         raise GateError(f"corpus {pattern}: no file found")
     if kind == "files":
@@ -111,9 +116,23 @@ def count_entries(root: Path, corpus: dict[str, Any]) -> int:
         raise GateError(f"corpus {pattern}: {exc}") from exc
 
 
+def _tree_files(root: Path) -> list[str]:
+    """Every regular file under `root` as a posix path, without descending into .git or following links."""
+    names: list[str] = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git" and not (Path(base) / d).is_symlink()]
+        for name in files:
+            full = Path(base) / name
+            if not full.is_symlink():
+                names.append(full.relative_to(root).as_posix())
+    return names
+
+
 def count_at(repo: Path, ref: str, corpus: dict[str, Any]) -> int | None:
     """Entries of the corpus at `ref`; None when it did not exist there (a new corpus cannot have shrunk)."""
-    names = [n for n in run_git(repo, "ls-tree", "-r", "--name-only", ref).splitlines() if _glob(n, corpus["path"])]
+    names = [
+        n for n in run_git(repo, "ls-tree", "-r", "--name-only", ref).splitlines() if glob_match(n, corpus["path"])
+    ]
     if not names:
         return None
     if corpus["kind"] == "files":
@@ -127,26 +146,36 @@ def count_at(repo: Path, ref: str, corpus: dict[str, Any]) -> int | None:
     return total
 
 
-def _glob(name: str, pattern: str) -> bool:
-    """fnmatch with `**` meaning any depth; a plain `*` stays inside one directory."""
-    if "**" in pattern:
-        head, _, tail = pattern.partition("**/")
-        return name.startswith(head) and fnmatch.fnmatch(name[len(head) :].split("/")[-1], tail.split("/")[-1])
-    return fnmatch.fnmatchcase(name, pattern) and name.count("/") == pattern.count("/")
+def _segments(parts: list[str], pats: list[str]) -> bool:
+    if not pats:
+        return not parts
+    head, rest = pats[0], pats[1:]
+    if head == "**":
+        # zero or more whole directories; a trailing `**` matches every file below
+        if not rest:
+            return bool(parts)
+        return any(_segments(parts[i:], rest) for i in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatchcase(parts[0], head) and _segments(parts[1:], rest)
+
+
+def glob_match(name: str, pattern: str) -> bool:
+    """Segment-aware glob: `*` and `?` stay inside one path segment, `**` stands for whole directories."""
+    return _segments(name.split("/"), pattern.split("/"))
 
 
 def matches(name: str, patterns: list[str]) -> bool:
-    return any(_glob(name, p) for p in patterns)
+    return any(glob_match(name, p) for p in patterns)
 
 
 def check(repo: Path, config: dict[str, Any], base: str | None) -> list[str]:
     findings: list[str] = []
     contracts = config["contracts"]
+    counts: dict[str, int] = {}
     for contract in contracts:
         corpus = contract.get("corpus")
         if corpus:
             try:
-                have = count_entries(repo, corpus)
+                have = counts[contract["name"]] = count_entries(repo, corpus)
             except GateError as exc:
                 findings.append(f"{contract['name']}: {exc}")
                 continue
@@ -175,20 +204,33 @@ def check(repo: Path, config: dict[str, Any], base: str | None) -> list[str]:
         if now is None:
             findings.append(f"{name}: contract removed; a guard keeps its gate")
             continue
+        for key in ("guards", "companions"):
+            gone = [x for x in was[key] if x not in now[key]]
+            if gone:
+                findings.append(f"{name}: {key} pattern removed ({', '.join(gone)}); a guard keeps its gate")
         if was.get("corpus") and not now.get("corpus"):
             findings.append(f"{name}: corpus removed from the contract")
-        elif was.get("corpus") and now["corpus"]["floor"] < was["corpus"]["floor"]:
-            findings.append(f"{name}: floor was lowered from {was['corpus']['floor']} to {now['corpus']['floor']}")
+        elif was.get("corpus"):
+            old_c, new_c = was["corpus"], now["corpus"]
+            if (old_c["path"], old_c["kind"], old_c.get("key")) != (new_c["path"], new_c["kind"], new_c.get("key")):
+                findings.append(f"{name}: corpus definition (path, kind or key) changed; keep it, add a new contract")
+            if new_c["floor"] < old_c["floor"]:
+                findings.append(f"{name}: floor was lowered from {old_c['floor']} to {new_c['floor']}")
     for contract in contracts:
         touched = sorted(n for n in changed if matches(n, contract["guards"]))
         corpus = contract.get("corpus")
-        if corpus:
-            try:
-                before, after = count_at(repo, base, corpus), count_entries(repo, corpus)
-            except GateError:
-                continue  # already reported above as a missing corpus
+        grown = False
+        if corpus and contract["name"] in counts:  # a corpus that could not be read was reported above
+            after = counts[contract["name"]]
+            before = count_at(repo, base, corpus)  # GateError here is exit 2: an unreadable base never passes
             if before is not None and after < before:
                 findings.append(f"{contract['name']}: corpus has fewer entries than the base ({after} < {before})")
+            grown = after > (before or 0)
+            if grown and corpus["floor"] < after:
+                findings.append(
+                    f"{contract['name']}: corpus grew to {after} entries; raise the floor to {after} "
+                    f"(it is {corpus['floor']})"
+                )
         if not touched:
             continue
         if not any(matches(n, contract["companions"]) for n in changed):
@@ -196,10 +238,10 @@ def check(repo: Path, config: dict[str, Any], base: str | None) -> list[str]:
                 f"{contract['name']}: {', '.join(touched)} changed without a change to a companion test "
                 f"({', '.join(contract['companions'])})"
             )
-        if corpus and not any(_glob(n, corpus["path"]) for n in changed):
+        if corpus and contract["name"] in counts and not grown:
             findings.append(
-                f"{contract['name']}: {', '.join(touched)} changed without a new or extended corpus case "
-                f"({corpus['path']})"
+                f"{contract['name']}: {', '.join(touched)} changed without an added case: the corpus "
+                f"({corpus['path']}) must hold more entries than the base"
             )
     return findings
 
@@ -218,6 +260,9 @@ def main(argv: list[str] | None = None, out: Callable[[str], object] | None = No
         findings = check(repo, config, args.base)
     except GateError as exc:
         emit(f"guard-fix-gate: could not run: {exc}")
+        return 2
+    except Exception as exc:  # any other failure is the gate not running, never a pass or a traceback
+        emit(f"guard-fix-gate: could not run: {type(exc).__name__}: {exc}")
         return 2
     for finding in findings:
         emit(f"guard-fix-gate: {finding}")

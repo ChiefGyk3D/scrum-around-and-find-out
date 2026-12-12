@@ -7,8 +7,16 @@ three rules in code, from a contracts file (`tools/guard_fix_gate.json`):
    the pinned `floor`. A fix that adds a case also raises the floor in the same change.
 2. **No silent shrink.** With `--base REF` the corpus may not have fewer entries than at the base, a floor may not be
    lowered, and a contract or its corpus may not be removed. Deleting a case and lowering the floor in one commit fails.
-3. **Companion.** A change to a guard file must come with a change to a companion test, and to the corpus when the
-   contract has one.
+3. **Companion.** A change to a guard file must come with a change to a companion test, and, when the contract has a
+   corpus, with an added case: the corpus must hold more entries than at the base. Swapping one case for another does
+   not count.
+4. **Pins move up.** When the corpus grows, the floor must be raised to the new count in the same change.
+5. **Contracts cannot be weakened.** Against the base, no `guards` or `companions` pattern may be removed, and a
+   corpus `path`, `kind` or `key` may not change (add a new contract instead).
+
+Patterns are segment-aware: `*` and `?` stay inside one path segment, `**` stands for whole directories
+(`src/**/tests/*.py`, or a trailing `src/**` for every file below). An unreadable or malformed corpus at the base, a
+non-string `key`, or any unexpected error is exit 2, never a pass.
 
 ```
 python tools/guard_fix_gate.py --config tools/guard_fix_gate.json --base origin/main   # CI: fetch-depth 0
