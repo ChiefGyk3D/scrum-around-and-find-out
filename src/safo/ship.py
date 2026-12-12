@@ -51,7 +51,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml
 
-from safo import bounded, output, shipscan
+from safo import bounded, output, safegit, shipscan
 from safo.credentials import find_executable, find_gh
 
 EXIT_MERGED = 0
@@ -220,7 +220,8 @@ class Gh:
         return self._call([self.gh, *args])
 
     def git_call(self, *args: str) -> tuple[int, str, str]:
-        return self._call([self.git, *args])
+        # command-scope overrides: the repository's own config cannot start a program on rev-parse or push (#1024)
+        return self._call([self.git, *safegit.override_flags(), *args])
 
     def json(self, *args: str) -> Any:
         code, out, err = self.gh_call(*args)

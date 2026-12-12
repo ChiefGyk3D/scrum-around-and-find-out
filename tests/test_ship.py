@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from safo import ship
+from safo import safegit, ship
 
 HEAD = "a" * 40
 MOVED = "b" * 40
@@ -29,6 +29,9 @@ STUB = textwrap.dedent(
     path = os.environ["FAKE_STATE"]
     state = json.load(open(path))
     argv = os.path.basename(sys.argv[0]), *sys.argv[1:]
+    state.setdefault("raw_calls", []).append(list(argv))
+    while argv[0] == "git" and argv[1:2] == ("-c",):  # command-scope overrides (#1024) are not part of the call
+        argv = (argv[0], *argv[3:])
     state["calls"].append(list(argv))
 
     def pop(key):
@@ -349,6 +352,7 @@ class Rig:
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         # the fake never hands out a tree that GitHub could not make, unless a test asks for one (allow_invalid_tree)
         assert not saved.get("impossible"), saved["impossible"]
+        self.raw_calls: list[list[str]] = saved.get("raw_calls", [])
         return code, out.getvalue() + err.getvalue(), saved["calls"]
 
 
@@ -681,6 +685,18 @@ def test_several_pull_requests_print_one_result_line_each_and_the_worst_code_win
     lines = out.strip().splitlines()
     assert [ln.split()[0] for ln in lines] == ["MERGED", "TIMEOUT"] and "#5" in lines[0] and "#6" in lines[1]
     assert code == ship.EXIT_TIMEOUT
+
+
+def test_every_git_call_carries_the_command_scope_overrides(rig: Rig) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["views"] = [view(GREEN), view(GREEN, state="MERGED")]
+    code, out, _ = rig.go("--open-pr", "--repo", REPO, "--branch", "feat/x", "--title", "Add x", "--issue", "85")
+    assert code == 0, out
+    git_calls = [c for c in rig.raw_calls if c[0] == "git"]
+    assert any(c[-4:-1] == ["push", "-u", "origin"] for c in git_calls)  # the call that matters was made
+    for call in git_calls:
+        pairs = [call[i + 1] for i, word in enumerate(call) if word == "-c"]
+        assert pairs[:4] == list(safegit.OVERRIDES), call
 
 
 def test_open_pr_pushes_opens_and_merges_the_pushed_commit(rig: Rig) -> None:

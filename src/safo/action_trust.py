@@ -20,8 +20,9 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
-from safo import output
+from safo import output, safegit
 from safo.errors import ConfigError
 
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -114,27 +115,23 @@ def classify(env: Mapping[str, str]) -> Trust:
 
 
 def _git(workspace: str, *args: str) -> subprocess.CompletedProcess[bytes]:
-    """git run against the workspace with no user, system or global configuration and no replacement objects."""
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "LC_ALL": "C",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_NO_REPLACE_OBJECTS": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CEILING_DIRECTORIES": os.path.dirname(workspace) or "/",
-    }
+    """git run against the workspace (a fork's head can be checked out there) through `safegit`: no fsmonitor, no
+    hooks, a pinned git, no user, system or global configuration, and no replacement objects."""
     try:
-        return subprocess.run(  # noqa: S603 - fixed argv of validated values, no shell, stdin closed, bounded time
-            ["git", "-c", f"safe.directory={workspace}", "-C", workspace, *args],  # noqa: S607 - git from the runner PATH
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        done = safegit.run(
+            workspace,
+            "-c",
+            f"safe.directory={workspace}",
+            *args,
             timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
+            extra_env={
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_CEILING_DIRECTORIES": os.path.dirname(workspace) or "/",
+            },
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except safegit.GitUnavailable:
         raise ConfigError("git could not be run to read the trusted revision") from None
+    return cast(subprocess.CompletedProcess[bytes], done)
 
 
 def _commit(workspace: str, name: str) -> str | None:

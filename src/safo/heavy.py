@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import output
+from safo import output, safegit
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -389,26 +389,15 @@ def make_adapter(cfg: HeavyConfig) -> Adapter:
 # -- git: the exact commit in a detached checkout -----------------------------------------------------------------
 
 
-def _git_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-
-
 def git(cwd: Path, *args: str) -> str:
+    """git on a worktree that may be an untrusted checkout, through `safegit` (no fsmonitor, no hooks, pinned git)."""
     try:
-        done = subprocess.run(  # noqa: S603 - fixed argument list, no shell
-            ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH, as everywhere in this repository
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT,
-            env=_git_env(),
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError) as err:
+        done = safegit.run(cwd, *args, timeout=GIT_TIMEOUT, text=True, user_config=True)
+    except safegit.GitUnavailable as err:
         refuse(f"git could not run ({type(err).__name__})")
     if done.returncode != 0:
         refuse(f"git {args[0]} failed")
-    return done.stdout.strip()
+    return str(done.stdout).strip()
 
 
 def resolve_worktree(arg: str) -> Path:
