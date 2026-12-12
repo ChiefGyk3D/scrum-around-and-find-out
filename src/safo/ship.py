@@ -228,9 +228,7 @@ class Gh:
         come from the user's global config, never the repository's. A push first needs an inert repository config."""
         folder = self.cwd or os.getcwd()
         try:
-            command, env = safegit.prepare(
-                folder, *args, base=self.env, git=self.git, user_config=True, keep=GIT_KEEP_ENV
-            )
+            command, env = safegit.prepare(folder, *args, base=self.env, user_config=True, keep=GIT_KEEP_ENV)
         except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
             raise ShipError(EXIT_ERROR, str(error)) from None
         return self._call(command, env)

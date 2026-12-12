@@ -16,13 +16,14 @@ caller that runs git on a fork head, an agent worktree or a review export goes t
 - git is one absolute path, resolved once from a short list of system directories (never the caller's PATH, never the
   current directory), and the child's PATH is that same list;
 - the environment is built, not inherited: every `GIT_*` variable is dropped except the author and committer
-  identity, the system config and system attributes are off, the user's global config is off unless the caller asks
-  for it, an ssh command and a terminal prompt are pinned;
+  identity, the system config and system attributes are off, the user's global config is never loaded by the
+  child (a checkout's .gitattributes could pick a filter or driver defined there); what the caller needs from it is
+  extracted and passed as `-c`, an ssh command and a terminal prompt are pinned, lazy fetch is off;
 - the child starts in `/` and the folder is passed as an absolute `-C`, so nothing in the caller's working directory
   (a `.env`, a planted file) is read by the child, and this module reads no file but through git;
 - every call has a timeout, and a start failure or a timeout is one `GitUnavailable` error;
 - `ensure_inert_config` runs the allowlist of `gitconfig.py` over the repository's own config and submodules before
-  status, diff, add, log, fetch, merge, commit, push and worktree add.
+  every git command except init, clone and version.
 
 Limits: a program named by a key this module does not know is stopped by `ensure_inert_config` on the guarded calls;
 `pager.<cmd>` is neutralised but cannot be shown to fire (output is a pipe). Nothing here
@@ -64,6 +65,7 @@ OVERRIDES: tuple[str, ...] = (
     "gpg.x509.program=gpgsm",
     "diff.external=",
     "uploadpack.packObjectsHook=",
+    "interactive.diffFilter=cat",  # `add -p` pipes the diff through this program; `cat` is the neutral filter
 )
 # Repository-set keys by (section, name), any subsection, and the harmless value to put over them.
 NEUTRAL: dict[tuple[str, str], str] = {
@@ -94,7 +96,7 @@ KEEP_GIT_VARS = frozenset(
     }
 )
 # Other variables that git needs from the caller and that choose nothing about what runs.
-KEEP_VARS = frozenset({"HOME", "LANG", "LC_ALL", "TZ", "SSH_AUTH_SOCK"})
+KEEP_VARS = frozenset({"HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "TZ", "SSH_AUTH_SOCK"})
 _REPOSITORY_SCOPES = frozenset({"local", "worktree", "submodule"})
 
 
@@ -106,14 +108,58 @@ class GitUnavailable(SafoError):
         self.timed_out = timed_out
 
 
-def _acceptable(path: str) -> bool:
+def _trusted_uids() -> tuple[int, ...]:
+    return (0, os.geteuid())
+
+
+def _links_ok(path: str) -> bool:
+    """Every symbolic link on the way to `path` (each component, checked without following) is owned by root or the
+    caller: a link someone else made could point anywhere."""
+    prefix = "/"
+    for part in path.split("/"):
+        if not part:
+            continue
+        prefix = os.path.join(prefix, part)
+        info = os.lstat(prefix)
+        if stat.S_ISLNK(info.st_mode) and info.st_uid not in _trusted_uids():
+            return False
+    return True
+
+
+def _parents_ok(path: str, below: str | None = None) -> bool:
+    """Every directory above `path` (up to the root, or up to but not including `below`) is owned by root or the
+    caller and is not writable by group or others, so nobody else can swap the file or a link in it."""
+    folder = os.path.dirname(path)
+    while True:
+        if folder == below:
+            return True
+        info = os.stat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in _trusted_uids():
+            return False
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return True
+        folder = parent
+
+
+def _acceptable(path: str, below: str | None = None) -> bool:
+    """`path` is an absolute, executable, regular file once links are resolved, owned by root or the caller and not
+    writable by others, reached through links and directories that only root or the caller control (`below` stops
+    the directory walk early; tests use it)."""
     try:
-        info = os.stat(path)
-    except OSError:
+        if not os.path.isabs(path) or not _links_ok(path):
+            return False
+        real = os.path.realpath(path, strict=True)
+        if not (_parents_ok(path, below) and _parents_ok(real, below) and _links_ok(real)):
+            return False
+        info = os.stat(real)
+        owner_ok = info.st_uid in _trusted_uids()
+        unwritable = not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        return stat.S_ISREG(info.st_mode) and owner_ok and unwritable and os.access(real, os.X_OK)
+    except (OSError, ValueError):
         return False
-    owner_ok = info.st_uid in (0, os.geteuid())
-    unwritable = not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    return stat.S_ISREG(info.st_mode) and owner_ok and unwritable and os.access(path, os.X_OK)
 
 
 @functools.lru_cache(maxsize=1)
@@ -187,13 +233,16 @@ def _quiet(git: str, env: Mapping[str, str], args: list[str], timeout: float) ->
 
 
 @functools.lru_cache(maxsize=8)
-def _user_settings(home: str) -> tuple[str | None, tuple[str, ...], str | None]:
-    """The user's own ssh command, credential helpers and gpg program from the global config only."""
-    env = hardened_env({"HOME": home}, user_config=True)
+def _user_settings(home: str, xdg: str = "") -> tuple[str | None, tuple[str, ...], str | None, tuple[str, ...]]:
+    """The user's own ssh command, credential helpers, gpg program and commit identity from the global config only
+    (`~/.gitconfig` under `home`, `git/config` under `xdg`); the cache is keyed on both locations."""
+    source = {"HOME": home, **({"XDG_CONFIG_HOME": xdg} if xdg else {})}
+    env = hardened_env(source, user_config=True)
     listing = _quiet(git_path(), env, ["config", "--global", "--list", "-z"], DEFAULT_TIMEOUT) or ""
     ssh: str | None = None
     gpg: str | None = None
     helpers: list[str] = []
+    identity: dict[str, str] = {}
     for record in listing.split("\0"):
         key, _, value = record.partition("\n")
         low = key.lower()
@@ -203,15 +252,18 @@ def _user_settings(home: str) -> tuple[str | None, tuple[str, ...], str | None]:
             helpers.append(value)
         elif low == "gpg.program" and value:
             gpg = value
-    return ssh, tuple(helpers), gpg
+        elif low in ("user.name", "user.email"):
+            identity[low] = value
+    return ssh, tuple(helpers), gpg, tuple(f"{k}={v}" for k, v in identity.items())
 
 
 def _settings_for(user_config: bool, env: Mapping[str, str]) -> tuple[list[str], str]:
-    """The fixed overrides, with the user's own values in place of the stock ones, and the ssh command to pin."""
+    """The fixed overrides, with the user's own values in place of the stock ones, and the ssh command to pin. The
+    global config itself is never loaded by the child: only these extracted values reach it."""
     if not user_config:
         return list(OVERRIDES), "ssh"
-    ssh, helpers, gpg = _user_settings(env.get("HOME", ""))
-    settings: list[str] = []
+    ssh, helpers, gpg, identity = _user_settings(env.get("HOME", ""), env.get("XDG_CONFIG_HOME", ""))
+    settings: list[str] = list(identity)
     for item in OVERRIDES:
         if item.startswith("core.sshCommand="):
             settings.append(f"core.sshCommand={ssh or 'ssh'}")
@@ -301,7 +353,7 @@ def prepare(
 ) -> tuple[list[str], dict[str, str]]:
     """The command line and environment for `git -C folder *args` with every protection above. `git` is the binary to
     run when the caller has its own trusted one; the config reads here always use the pinned one."""
-    environment = hardened_env(base, user_config=user_config, keep=keep)
+    environment = hardened_env(base, keep=keep)  # the global config stays off; `_settings_for` passes what is needed
     settings, ssh = _settings_for(user_config, environment)
     environment["GIT_SSH_COMMAND"] = ssh
     environment.update(extra_env or {})

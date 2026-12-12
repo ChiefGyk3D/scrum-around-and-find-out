@@ -360,9 +360,7 @@ def test_every_entry_point_refuses_an_uninert_config_before_running(tmp_path: Pa
     assert not marker.exists()
 
 
-def test_the_entry_point_guard_bites_when_the_check_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_entry_point_guard_bites_when_the_check_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, _ = booby_repo(tmp_path)
     monkeypatch.setattr(safegit, "ensure_inert_config", lambda *a, **k: None)
     command, _ = safegit.prepare(repo, "show", "HEAD", base=os.environ)
@@ -382,3 +380,156 @@ def test_a_partial_clone_config_cannot_name_a_program_that_fetches(tmp_path: Pat
     with pytest.raises(safegit.GitUnavailable):
         safegit.run(repo, "show", "0123456789012345678901234567890123456789")
     assert not marker.exists()
+
+
+# -- interactive.diffFilter (an executable key) -----------------------------------------------------------------------
+
+
+def test_the_interactive_diff_filter_is_neutralised_on_the_command_line() -> None:
+    assert "interactive.diffFilter=cat" in safegit.OVERRIDES
+    assert "-c interactive.diffFilter=cat" in " ".join(safegit.argv("add", "-p"))
+
+
+def test_a_repository_that_sets_an_interactive_diff_filter_is_refused(tmp_path: Path) -> None:
+    repo, marker = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    plain(repo, "config", "interactive.diffFilter", str(tmp_path / "hook.sh"))
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "add", "-p")
+    assert not marker.exists()
+
+
+# -- git_path: links and parent directories ---------------------------------------------------------------------------
+
+
+def make_executable(path: Path) -> Path:
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_a_closed_directory_and_file_are_acceptable(tmp_path: Path) -> None:
+    tmp_path.chmod(0o755)
+    binary = make_executable(tmp_path / "git")
+    assert safegit._acceptable(str(binary), below=str(tmp_path.parent))
+
+
+def test_a_group_or_world_writable_parent_is_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    binary = make_executable(folder / "git")
+    folder.chmod(0o775)
+    assert not safegit._acceptable(str(binary), below=str(tmp_path))
+    folder.chmod(0o757)
+    assert not safegit._acceptable(str(binary), below=str(tmp_path))
+    folder.chmod(0o755)
+    assert safegit._acceptable(str(binary), below=str(tmp_path))  # the negative case: the same file is fine closed
+
+
+def test_a_symlink_into_a_writable_directory_is_refused(tmp_path: Path) -> None:
+    closed, open_dir = tmp_path / "closed", tmp_path / "open"
+    closed.mkdir()
+    open_dir.mkdir()
+    target = make_executable(open_dir / "git")
+    link = closed / "git"
+    link.symlink_to(target)
+    open_dir.chmod(0o777)
+    assert not safegit._acceptable(str(link), below=str(tmp_path))
+    open_dir.chmod(0o755)
+    assert safegit._acceptable(str(link), below=str(tmp_path))
+
+
+def test_a_symlink_owned_by_someone_else_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = make_executable(tmp_path / "real-git")
+    link = tmp_path / "git"
+    link.symlink_to(real)
+    assert safegit._acceptable(str(link), below=str(tmp_path.parent))
+    monkeypatch.setattr(safegit, "_trusted_uids", lambda: (os.geteuid() + 1,))  # the link's owner is no longer trusted
+    assert not safegit._acceptable(str(link), below=str(tmp_path.parent))
+
+
+def test_a_dangling_symlink_is_refused(tmp_path: Path) -> None:
+    link = tmp_path / "git"
+    link.symlink_to(tmp_path / "missing")
+    assert not safegit._acceptable(str(link), below=str(tmp_path.parent))
+
+
+# -- the user's global config: never loaded by the child, only extracted --------------------------------------------
+
+
+def global_filter_world(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A repository whose .gitattributes picks filter `x`, defined only in the user's global config."""
+    repo, marker = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    home = tmp_path / "home"
+    home.mkdir()
+    program = tmp_path / "filter.sh"
+    program.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+    program.chmod(0o755)
+    (home / ".gitconfig").write_text(f'[filter "x"]\n\tclean = {program}\n')
+    (repo / ".gitattributes").write_text("a.txt filter=x\n")
+    (repo / "a.txt").write_text("changed\n")
+    return repo, marker, home
+
+
+def test_a_global_filter_fires_for_plain_git_with_the_users_config(tmp_path: Path) -> None:
+    repo, marker, home = global_filter_world(tmp_path)  # the control: the attack needs nothing from the repository
+    env = {**os.environ, "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    subprocess.run(  # noqa: S603 - test control, fixed argv
+        ["git", "-C", str(repo), "add", "a.txt"],  # noqa: S607 - test control
+        env=env,
+        check=False,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert marker.exists()
+
+
+def test_the_users_global_filter_is_not_loaded_by_the_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, marker, home = global_filter_world(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    safegit._user_settings.cache_clear()
+    try:
+        _, environment = safegit.prepare(repo, "add", "a.txt", base=os.environ, user_config=True)
+        assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
+        safegit.run(repo, "add", "a.txt", user_config=True, env=IDENT)
+    finally:
+        safegit._user_settings.cache_clear()
+    assert not marker.exists()
+
+
+def test_the_users_identity_is_extracted_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n")
+    safegit._user_settings.cache_clear()
+    try:
+        settings, _ = safegit._settings_for(True, {"HOME": str(home)})
+    finally:
+        safegit._user_settings.cache_clear()
+    assert "user.name=Someone" in settings
+    assert "user.email=someone@example.com" in settings
+
+
+# -- the XDG location of the global config -------------------------------------------------------------------------
+
+
+def test_the_xdg_config_location_is_read_and_part_of_the_cache_key(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    xdg = tmp_path / "xdg"
+    (xdg / "git").mkdir(parents=True)
+    (xdg / "git" / "config").write_text("[core]\n\tsshCommand = /opt/xdg-ssh\n")
+    safegit._user_settings.cache_clear()
+    try:
+        assert safegit._user_settings(str(home), str(xdg))[0] == "/opt/xdg-ssh"
+        assert safegit._user_settings(str(home), "")[0] is None  # a different location is a different cache entry
+        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
+        assert ssh == "/opt/xdg-ssh"
+    finally:
+        safegit._user_settings.cache_clear()
+
+
+def test_xdg_config_home_is_kept_for_the_lookup() -> None:
+    assert safegit.hardened_env({"XDG_CONFIG_HOME": "/x"})["XDG_CONFIG_HOME"] == "/x"

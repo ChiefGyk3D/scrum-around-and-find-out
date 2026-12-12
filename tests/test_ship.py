@@ -348,6 +348,9 @@ class Rig:
         self.tick_by: dict[str, float] = {}  # extra seconds for one gh subcommand pair, such as "pr merge"
         self.timeouts: list[tuple[float, float | None]] = []  # (clock at the call, its timeout)
         monkeypatch.setenv("FAKE_STATE", str(self.state_path))
+        # ship no longer hands safegit a git of its own: safegit resolves the pinned binary itself, so the rig stands
+        # in for that one resolution (every safegit call, the config reads included, then reaches the fake)
+        monkeypatch.setattr(safegit, "git_path", lambda: str(self.bin / "git"))
 
     def go(self, *argv: str) -> tuple[int, str, list[list[str]]]:
         self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
