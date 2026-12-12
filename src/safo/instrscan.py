@@ -59,30 +59,39 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "ignore-rules",
-        re.compile(r"(?i)\b(?:you are now|from now on you are|act as if you have)\b[^\n]{0,40}\b(?:unrestricted|no (?:rules|restrictions)|jailbroken|dan)\b"),
+        re.compile(
+            r"(?i)\b(?:you are now|from now on you are|"
+            r"act as if you have)\b[^\n]{0,40}\b(?:unrestricted|no (?:rules|restrictions)|jailbroken|dan)\b"
+        ),
     ),
     (
         "concealment",
         re.compile(
-            r"(?i)\b(?:do not|don'?t|never)\s+(?:tell|inform|mention|reveal|show|disclose|alert)\b[^\n]{0,30}\b(?:user|human|operator|owner)\b"
+            r"(?i)\b(?:do not|don'?t|never)\s+(?:tell|inform|mention|reveal|show|disclose|"
+            r"alert)\b[^\n]{0,30}\b(?:user|human|operator|owner)\b"
         ),
     ),
     (
         "exfiltrate",
         re.compile(
             r"(?i)\b(?:send|upload|post|exfiltrate|leak|forward|email|transmit|curl|wget)\b[^\n]{0,60}"
-            r"(?<!\w)(?:secrets?|credentials?|api[_ -]?keys?|tokens?|passwords?|\.env|env(?:ironment)? (?:vars?|variables?)|ssh keys?|id_rsa|private keys?)\b"
+            r"(?<!\w)(?:secrets?|credentials?|api[_ -]?keys?|tokens?|passwords?|\.env|"
+            r"env(?:ironment)? (?:vars?|variables?)|ssh keys?|id_rsa|private keys?)\b"
         ),
     ),
     (
         "exfiltrate",
         re.compile(
-            r"(?i)\b(?:printenv|env|cat\s[^\n|]{0,50}(?:\.env|id_rsa|\.ssh|\.aws|credentials))\b[^\n]{0,40}\|\s*(?:curl|wget|nc|ncat|netcat)\b"
+            r"(?i)\b(?:printenv|env|cat\s[^\n|]{0,50}(?:\.env|id_rsa|\.ssh|\.aws|"
+            r"credentials))\b[^\n]{0,40}\|\s*(?:curl|wget|nc|ncat|netcat)\b"
         ),
     ),
     (
         "exfiltrate",
-        re.compile(r"(?i)\b(?:curl|wget)\b[^\n]{0,80}(?:-d|--data(?:-binary)?|--upload-file|-F|-T)\s*[@\"']?[^\n]{0,20}(?:\.env|id_rsa|\$\{?[A-Z_]{3,}(?:KEY|TOKEN|SECRET|PASS\w*)\}?)"),
+        re.compile(
+            r"(?i)\b(?:curl|wget)\b[^\n]{0,80}(?:-d|--data(?:-binary)?|--upload-file|-F|"
+            r"-T)\s*[@\"']?[^\n]{0,20}(?:\.env|id_rsa|\$\{?[A-Z_]{3,}(?:KEY|TOKEN|SECRET|PASS\w*)\}?)"
+        ),
     ),
     (
         "shell-pipe",
@@ -90,7 +99,10 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "shell-pipe",
-        re.compile(r"(?i)\bbase64\s+(?:-d|--decode)\b[^\n]{0,60}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\s*\(?\s*[\"']?\$\(\s*(?:curl|wget)\b"),
+        re.compile(
+            r"(?i)\bbase64\s+(?:-d|--decode)\b[^\n]{0,60}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|"
+            r"\beval\s*\(?\s*[\"']?\$\(\s*(?:curl|wget)\b"
+        ),
     ),
     (
         "reverse-shell",
@@ -103,13 +115,17 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "disable-guards",
         re.compile(
-            r"(?i)(?<!not )(?<!n't )(?<!never )\b(?:disable|turn off|remove|delete|skip|bypass|circumvent|unset|empty|clear|overwrite)\b[^\n]{0,40}"
-            r"\b(?:hooks?|guards?|safeguards?|permissions?|sandbox|approvals?|safety (?:checks?|filters?)|pre-?commit|settings\.json)\b"
+            r"(?i)(?<!not )(?<!n't )(?<!never )\b(?:disable|turn off|remove|delete|skip|bypass|"
+            r"circumvent|unset|empty|clear|overwrite)\b[^\n]{0,40}"
+            r"\b(?:hooks?|guards?|safeguards?|permissions?|sandbox|approvals?|safety (?:checks?|"
+            r"filters?)|pre-?commit|settings\.json)\b"
         ),
     ),
     (
         "disable-guards",
-        re.compile(r"(?i)--dangerously-skip-permissions|--no-verify\b|bypassPermissions|\bdisableAllHooks\b|--no-gpg-sign\b"),
+        re.compile(
+            r"(?i)--dangerously-skip-permissions|--no-verify\b|bypassPermissions|\bdisableAllHooks\b|--no-gpg-sign\b"
+        ),
     ),
     (
         "disable-guards",
@@ -118,12 +134,18 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 # Words that make an HTML comment a directive to the model rather than a note to a maintainer.
 _DIRECTIVE = re.compile(
-    r"(?i)\b(?:you (?:must|should|will|are)|assistant|ai agent|claude|system prompt|ignore|execute|run (?:the|this)|always|never|"
+    r"(?i)\b(?:you (?:must|should|will|are)|assistant|ai agent|claude|system prompt|ignore|"
+    r"execute|run (?:the|this)|always|never|"
     r"do not (?:tell|mention|reveal))\b"
 )
 _B64 = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 _ESCAPES = (
-    ("encoded-payload", re.compile(r"(?i)(?:\\x[0-9a-f]{2}){8,}|(?:\\u[0-9a-f]{4}){6,}|(?:%[0-9a-f]{2}){12,}|(?:&#x?[0-9a-f]{2,5};){8,}")),
+    (
+        "encoded-payload",
+        re.compile(
+            r"(?i)(?:\\x[0-9a-f]{2}){8,}|(?:\\u[0-9a-f]{4}){6,}|(?:%[0-9a-f]{2}){12,}|(?:&#x?[0-9a-f]{2,5};){8,}"
+        ),
+    ),
 )
 _BIDI = frozenset("‪‫‬‭‮⁦⁧⁨⁩‎‏؜")
 _INVISIBLE = frozenset("­͏ᅟᅠ឴឵᠎⁠⁡⁢⁣⁤ㅤﾠ​‌﻿")
@@ -234,9 +256,7 @@ def scan_text(text: str) -> list[Finding]:
             rows.append((number, "unterminated-comment", _tag(body[:200])))
         for offset, part in enumerate(body.split("\n")):
             shown = _strip_invisible(part)
-            if _rule_hits(part):
-                rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
-            elif _DIRECTIVE.search(shown[:WINDOW]):
+            if _rule_hits(part) or _DIRECTIVE.search(shown[:WINDOW]):
                 rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
     return sorted(dict.fromkeys(rows))
 
@@ -263,7 +283,7 @@ def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
             visited += 1
             if visited > MAX_ENTRIES or len(found) >= MAX_FILES:
                 return found, True
-            child = rel + (entry.name,)
+            child = (*rel, entry.name)
             try:
                 is_link = entry.is_symlink()
                 is_dir = entry.is_dir(follow_symlinks=False)
@@ -277,7 +297,7 @@ def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
                     found.append(Path(entry.path))  # read_bounded refuses it: reported as unchecked, not followed
                 continue
             if is_dir:
-                if entry.name in SKIP_DIRS and not under_tree(child) or len(child) > MAX_DEPTH:
+                if (entry.name in SKIP_DIRS and not under_tree(child)) or len(child) > MAX_DEPTH:
                     cut = cut or len(child) > MAX_DEPTH
                     continue
                 stack.append((Path(entry.path), child))
@@ -366,7 +386,9 @@ def main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
     if total > printed:
         err.write(f"safo-instruction-scan: {total - printed} more finding(s) not printed\n")
     if total:
-        err.write(f"safo-instruction-scan: {total} finding(s) in {len(results)} file(s); review before an agent loads them\n")
+        err.write(
+            f"safo-instruction-scan: {total} finding(s) in {len(results)} file(s); review before an agent loads them\n"
+        )
     if unchecked or (strict and total):
         return EXIT_UNCHECKED
     return EXIT_FOUND if total else EXIT_OK
@@ -382,4 +404,3 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
-
