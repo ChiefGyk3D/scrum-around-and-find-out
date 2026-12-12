@@ -280,6 +280,7 @@ replaced are gone.
 - [Changelog](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/CHANGELOG): changes by release
 - [Shared venv](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Shared-venv): `safo-shared-venv`, one read-only, hash-locked venv per lockfile shared by every agent, with its trust boundary.
 - [Brief scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Brief-scan): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.
+- [Instruction scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Instruction-scan): `safo-instruction-scan`, a report-only scan of agent instruction files in an untrusted checkout, run before an agent loads them.
 - [Threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threat-model)
 - [Safo-threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Safo-threat-model)
 - [Agent-sandbox-policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agent-sandbox-policy)
