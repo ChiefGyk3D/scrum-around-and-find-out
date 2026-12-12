@@ -94,6 +94,7 @@
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)
+- [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
 
 ## Practice

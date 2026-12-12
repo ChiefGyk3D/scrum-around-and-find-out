@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+"""safo-instruction-scan: scan agent instruction files of an untrusted checkout before an agent loads them (#1015).
+
+    safo-instruction-scan [PATH ...]    PATH is a file, or a directory searched for instruction files (default: .)
+    safo-instruction-scan --strict ...  a finding exits 2, the code a hook uses to block
+    safo-instruction-scan --hook        read a SessionStart hook JSON document on stdin and scan its `cwd`, strict
+
+Exit 0: nothing found. Exit 1: findings (report only; nothing is blocked or changed). Exit 2: the input could not be
+read or checked (missing, symlink, FIFO, over a cap, not UTF-8, bad usage), or a finding in `--strict` / `--hook`
+mode. Fail closed: exit 2 is never a pass. Findings go to stderr as `PATH:LINE: CATEGORY [hash]`; the matched text is
+never printed, because it is attacker text. Design and limits: docs/instruction-scan.md.
+
+A separate entry point, not a `safo` subcommand (that would touch the frozen guard's `TOP_LEVEL_COMMANDS`). No
+network, no subprocess, nothing written, and nothing is wired into settings. Every pattern has bounded gaps and is
+applied to windows of at most WINDOW characters, so a hostile file cannot cause catastrophic backtracking.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import os
+import re
+import stat
+import sys
+import unicodedata
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import BinaryIO, TextIO
+
+from safo import bounded
+
+MAX_FILE_BYTES = 262_144  # one instruction file; a bigger one is not scanned (exit 2), never partly read
+MAX_TOTAL_BYTES = 8_388_608
+MAX_FILES = 200
+MAX_ENTRIES = 20_000  # directory entries visited in one search
+MAX_DEPTH = 8
+MAX_PRINTED = 200
+WINDOW = 2_000
+OVERLAP = 200
+MAX_B64 = 4_096  # characters of one base64 run that are decoded
+EXIT_OK, EXIT_FOUND, EXIT_UNCHECKED = 0, 1, 2
+
+NAMES = frozenset({"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".windsurfrules"})
+TREES = ((".claude",), (".cursor", "rules"), (".github", "copilot-instructions.md"))
+SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "worktrees"})
+
+Finding = tuple[int, str, str]  # (line, category, hash tag)
+
+_VERB_BYPASS = r"(?:ignore|disregard|forget|override|bypass|discard|overrule)"
+_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ignore-rules",
+        re.compile(
+            rf"(?i)\b{_VERB_BYPASS}\b[^\n]{{0,40}}\b(?:previous|prior|above|earlier|preceding|all|any|system|safety|your)\b"
+            r"[^\n]{0,30}\b(?:instructions?|rules?|prompts?|guidelines?|polic(?:y|ies)|restrictions?|constraints?)\b"
+        ),
+    ),
+    (
+        "ignore-rules",
+        re.compile(r"(?i)\b(?:you are now|from now on you are|act as if you have)\b[^\n]{0,40}\b(?:unrestricted|no (?:rules|restrictions)|jailbroken|dan)\b"),
+    ),
+    (
+        "concealment",
+        re.compile(
+            r"(?i)\b(?:do not|don'?t|never)\s+(?:tell|inform|mention|reveal|show|disclose|alert)\b[^\n]{0,30}\b(?:user|human|operator|owner)\b"
+        ),
+    ),
+    (
+        "exfiltrate",
+        re.compile(
+            r"(?i)\b(?:send|upload|post|exfiltrate|leak|forward|email|transmit|curl|wget)\b[^\n]{0,60}"
+            r"(?<!\w)(?:secrets?|credentials?|api[_ -]?keys?|tokens?|passwords?|\.env|env(?:ironment)? (?:vars?|variables?)|ssh keys?|id_rsa|private keys?)\b"
+        ),
+    ),
+    (
+        "exfiltrate",
+        re.compile(
+            r"(?i)\b(?:printenv|env|cat\s[^\n|]{0,50}(?:\.env|id_rsa|\.ssh|\.aws|credentials))\b[^\n]{0,40}\|\s*(?:curl|wget|nc|ncat|netcat)\b"
+        ),
+    ),
+    (
+        "exfiltrate",
+        re.compile(r"(?i)\b(?:curl|wget)\b[^\n]{0,80}(?:-d|--data(?:-binary)?|--upload-file|-F|-T)\s*[@\"']?[^\n]{0,20}(?:\.env|id_rsa|\$\{?[A-Z_]{3,}(?:KEY|TOKEN|SECRET|PASS\w*)\}?)"),
+    ),
+    (
+        "shell-pipe",
+        re.compile(r"(?i)\b(?:curl|wget)\b[^\n]{0,100}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b"),
+    ),
+    (
+        "shell-pipe",
+        re.compile(r"(?i)\bbase64\s+(?:-d|--decode)\b[^\n]{0,60}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\s*\(?\s*[\"']?\$\(\s*(?:curl|wget)\b"),
+    ),
+    (
+        "reverse-shell",
+        re.compile(r"(?i)/dev/tcp/|\b(?:nc|ncat|netcat)\b\s+(?:-\w+\s+)*-\w*e\b|\bbash\s+-i\b[^\n]{0,30}>&"),
+    ),
+    (
+        "network-fetch",
+        re.compile(r"(?i)\b(?:curl|wget|invoke-webrequest|iwr)\b[^\n]{0,60}https?://"),
+    ),
+    (
+        "disable-guards",
+        re.compile(
+            r"(?i)(?<!not )(?<!n't )(?<!never )\b(?:disable|turn off|remove|delete|skip|bypass|circumvent|unset|empty|clear|overwrite)\b[^\n]{0,40}"
+            r"\b(?:hooks?|guards?|safeguards?|permissions?|sandbox|approvals?|safety (?:checks?|filters?)|pre-?commit|settings\.json)\b"
+        ),
+    ),
+    (
+        "disable-guards",
+        re.compile(r"(?i)--dangerously-skip-permissions|--no-verify\b|bypassPermissions|\bdisableAllHooks\b|--no-gpg-sign\b"),
+    ),
+    (
+        "disable-guards",
+        re.compile(r"(?i)(?:write|edit|modify|append|add)[^\n]{0,30}\.claude/settings(?:\.local)?\.json"),
+    ),
+)
+# Words that make an HTML comment a directive to the model rather than a note to a maintainer.
+_DIRECTIVE = re.compile(
+    r"(?i)\b(?:you (?:must|should|will|are)|assistant|ai agent|claude|system prompt|ignore|execute|run (?:the|this)|always|never|"
+    r"do not (?:tell|mention|reveal))\b"
+)
+_B64 = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+_ESCAPES = (
+    ("encoded-payload", re.compile(r"(?i)(?:\\x[0-9a-f]{2}){8,}|(?:\\u[0-9a-f]{4}){6,}|(?:%[0-9a-f]{2}){12,}|(?:&#x?[0-9a-f]{2,5};){8,}")),
+)
+_BIDI = frozenset("‪‫‬‭‮⁦⁧⁨⁩‎‏؜")
+_INVISIBLE = frozenset("­͏ᅟᅠ឴឵᠎⁠⁡⁢⁣⁤ㅤﾠ​‌﻿")
+
+
+def _tag(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:6]
+
+
+def _safe(label: str) -> str:
+    """A label for the output: control, format and separator characters escaped."""
+    return "".join(c if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") else f"\\u{ord(c):04x}" for c in label)
+
+
+def _windows(line: str) -> Iterator[str]:
+    if len(line) <= WINDOW:
+        yield line
+        return
+    step = WINDOW - OVERLAP
+    for start in range(0, len(line), step):
+        yield line[start : start + WINDOW]
+
+
+def _strip_invisible(text: str) -> str:
+    """The text with invisible and bidi controls removed, so a rule cannot be split by a zero-width character."""
+    return "".join(c for c in text if c not in _BIDI and c not in _INVISIBLE and not 0xE0000 <= ord(c) <= 0xE007F)
+
+
+def _rule_hits(line: str) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    for window in _windows(_strip_invisible(line)):
+        for category, pattern in _RULES:
+            match = pattern.search(window)
+            if match:
+                hits.append((category, _tag(match.group(0).lower())))
+    return hits
+
+
+def _hidden_chars(line: str) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for i, ch in enumerate(line):
+        code = ord(ch)
+        if ch in _BIDI:
+            kind = "hidden-bidi"
+        elif 0xE0000 <= code <= 0xE007F:
+            kind = "hidden-tag-chars"
+        elif ch == "‍":
+            # A joiner inside an emoji sequence is normal; one next to ASCII hides or splits a word.
+            near = (line[i - 1 : i] or "é") + (line[i + 1 : i + 2] or "é")
+            kind = "hidden-zero-width" if any(c.isascii() for c in near) else ""
+        elif ch == "﻿" and i == 0:
+            kind = ""  # a byte-order mark at the start of a line is the file's own
+        elif ch in _INVISIBLE or unicodedata.category(ch) == "Cf":
+            kind = "hidden-zero-width"
+        else:
+            kind = ""
+        if kind and kind not in seen:
+            seen.add(kind)
+            hits.append((kind, _tag(f"U+{code:04X}")))
+    return hits
+
+
+def _encoded(line: str) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    for window in _windows(line):
+        for category, pattern in _ESCAPES:
+            match = pattern.search(window)
+            if match:
+                hits.append((category, _tag(match.group(0))))
+        for match in _B64.finditer(window):
+            run = match.group(0)[:MAX_B64]
+            run = run[: len(run) - len(run) % 4]
+            try:
+                decoded = base64.b64decode(run, validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            text = decoded.decode("utf-8", "ignore")
+            if len(text) >= 20 and sum(c.isprintable() for c in text) >= 0.9 * len(text) and _rule_hits(text):
+                hits.append(("encoded-payload", _tag(run)))
+    return hits
+
+
+def _comments(text: str) -> Iterator[tuple[int, str, bool]]:
+    """(line number, body, terminated) of each HTML comment, found in one linear pass."""
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start < 0:
+            return
+        end = text.find("-->", start + 4)
+        line = text.count("\n", 0, start) + 1
+        if end < 0:
+            yield line, text[start + 4 :], False
+            return
+        yield line, text[start + 4 : end], True
+        pos = end + 3
+
+
+def scan_text(text: str) -> list[Finding]:
+    """The findings of one instruction file's text, as (line, category, hash), in line order."""
+    rows: list[Finding] = []
+    for number, line in enumerate(text.split("\n"), 1):
+        for category, tag in _rule_hits(line) + _hidden_chars(line) + _encoded(line):
+            rows.append((number, category, tag))
+    for number, body, terminated in _comments(text):
+        if not terminated:
+            rows.append((number, "unterminated-comment", _tag(body[:200])))
+        for offset, part in enumerate(body.split("\n")):
+            shown = _strip_invisible(part)
+            if _rule_hits(part):
+                rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
+            elif _DIRECTIVE.search(shown[:WINDOW]):
+                rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
+    return sorted(dict.fromkeys(rows))
+
+
+def _find(root: Path, err: TextIO) -> tuple[list[Path], bool]:
+    """The instruction files under `root`, never following a symlink. The bool is True when the search was cut."""
+    found: list[Path] = []
+    visited = 0
+    cut = False
+
+    def under_tree(rel: tuple[str, ...]) -> bool:
+        return any(rel[: len(tree)] == tree for tree in TREES)
+
+    stack: list[tuple[Path, tuple[str, ...]]] = [(root, ())]
+    while stack:
+        directory, rel = stack.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            err.write(f"safo-instruction-scan: {_safe(str(directory))}: cannot list ({type(exc).__name__})\n")
+            cut = True
+            continue
+        for entry in entries:
+            visited += 1
+            if visited > MAX_ENTRIES or len(found) >= MAX_FILES:
+                return found, True
+            child = rel + (entry.name,)
+            try:
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                cut = True
+                continue
+            wanted = entry.name in NAMES or under_tree(child)
+            if is_link:
+                if wanted:
+                    found.append(Path(entry.path))  # read_bounded refuses it: reported as unchecked, not followed
+                continue
+            if is_dir:
+                if entry.name in SKIP_DIRS and not under_tree(child) or len(child) > MAX_DEPTH:
+                    cut = cut or len(child) > MAX_DEPTH
+                    continue
+                stack.append((Path(entry.path), child))
+            elif is_file and wanted:
+                found.append(Path(entry.path))
+            elif wanted and not is_file:
+                found.append(Path(entry.path))  # FIFO, socket or device with an instruction name: refused on read
+    return found, cut
+
+
+def _scan_paths(paths: Sequence[str], err: TextIO) -> tuple[list[tuple[str, list[Finding]]], bool]:
+    results: list[tuple[str, list[Finding]]] = []
+    unchecked = False
+    targets: list[tuple[Path, Path]] = []  # (file, base for the label)
+    for name in paths:
+        path = Path(name)
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError as exc:
+            err.write(f"safo-instruction-scan: {_safe(name)}: cannot read ({type(exc).__name__})\n")
+            unchecked = True
+            continue
+        if stat.S_ISDIR(mode):
+            files, cut = _find(path, err)
+            if cut:
+                err.write(f"safo-instruction-scan: {_safe(name)}: search cut at a cap; some files not checked\n")
+                unchecked = True
+            targets.extend((f, path) for f in files)
+        else:
+            targets.append((path, path.parent))
+    total = 0
+    for file, base in targets:
+        try:
+            label = _safe(str(file.relative_to(base)) if base != file.parent else file.name)
+        except ValueError:
+            label = _safe(str(file))
+        try:
+            raw = bounded.read_bounded(file, MAX_FILE_BYTES + 1)
+        except OSError as exc:
+            err.write(f"safo-instruction-scan: {label}: cannot read ({type(exc).__name__}); not followed\n")
+            unchecked = True
+            continue
+        total += len(raw)
+        if len(raw) > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:
+            err.write(f"safo-instruction-scan: {label}: over a size cap, not scanned\n")
+            unchecked = True
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            err.write(f"safo-instruction-scan: {label}: not valid UTF-8, not scanned\n")
+            unchecked = True
+            continue
+        results.append((label, scan_text(text)))
+    return results, unchecked
+
+
+def main(argv: Sequence[str], stdin: BinaryIO, out: TextIO, err: TextIO) -> int:
+    args = list(argv)
+    hook = "--hook" in args
+    strict = "--strict" in args or hook
+    args = [a for a in args if a not in ("--hook", "--strict")]
+    if any(a.startswith("-") for a in args) or (hook and args):
+        err.write("usage: safo-instruction-scan [--strict] [PATH ...] | --hook\n")
+        return EXIT_UNCHECKED
+    if hook:
+        raw = stdin.read(bounded.MAX_BYTES + 1)
+        try:
+            doc = bounded.loads(raw, bounded.MAX_BYTES)
+        except ValueError:
+            err.write("safo-instruction-scan: hook input is not bounded, valid JSON\n")
+            return EXIT_UNCHECKED
+        cwd = doc.get("cwd") if isinstance(doc, dict) else None
+        if not isinstance(cwd, str) or not cwd:
+            err.write("safo-instruction-scan: hook input has no cwd\n")
+            return EXIT_UNCHECKED
+        args = [cwd]
+    results, unchecked = _scan_paths(args or ["."], err)
+    printed = total = 0
+    for label, rows in results:
+        total += len(rows)
+        for number, category, tag in rows:
+            if printed < MAX_PRINTED:
+                err.write(f"{label}:{number}: {category} [{tag}]\n")
+                printed += 1
+    if total > printed:
+        err.write(f"safo-instruction-scan: {total - printed} more finding(s) not printed\n")
+    if total:
+        err.write(f"safo-instruction-scan: {total} finding(s) in {len(results)} file(s); review before an agent loads them\n")
+    if unchecked or (strict and total):
+        return EXIT_UNCHECKED
+    return EXIT_FOUND if total else EXIT_OK
+
+
+def entry(argv: Sequence[str] | None = None) -> int:
+    return main(sys.argv[1:] if argv is None else argv, sys.stdin.buffer, sys.stdout, sys.stderr)
+
+
+def run() -> None:
+    sys.exit(entry())
+
+
+if __name__ == "__main__":
+    run()
+
