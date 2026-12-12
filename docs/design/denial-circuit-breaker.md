@@ -78,17 +78,21 @@ with the 0.5 s guard-log default and does one small read and one small write.
     directory the user does not own) **fails open** with a visible diagnostic, never silently. Refusing every tool call
     because a disk is full is the false trip this rule forbids. The gap: during such a failure the breaker is off.
   - A session id that is missing or malformed gets no state and a diagnostic; it is never shared with another session.
-  - **A tripped session is never pruned.** Pruning drops only stale (over 7 days) or surplus untripped files, oldest
-    first. A tripped, corrupt or unreadable file stays until a human message resets it, because deleting it would read
-    as a fresh start and silently end the trip. The file count can therefore exceed 200 by the number of tripped
-    sessions; each is 4 KB at most.
+  - **A tripped session is never pruned, and never counts against the cap.** Pruning drops only untripped files: those
+    over 7 days old, then the oldest above the 200-file cap. The cap counts untripped files only, so tripped sessions
+    cannot crowd out new ones. A tripped, corrupt or unreadable file stays until a human message resets it. The
+    session being recorded is never pruned in its own call.
+  - **Hard ceiling on tripped files: 2,000.** At the ceiling a new session (one with no state file) gets no state and
+    the `state-capacity` diagnostic: it runs without the breaker, visibly, rather than evicting a tripped state or
+    growing the disk without bound. Sessions that already have a file keep recording. Clearing a trip makes room.
+    Worst case disk: about 2,200 files of 4 KB.
   - **A human message always clears a trip.** `reset()` finds whatever sits at the state path. A directory, symlink,
     FIFO or other non-regular object is renamed aside to `.q-<time>-<pid>` in the same state folder (one rename; never
     followed, never a recursive delete), then a fresh state file is written. At most 5 quarantined objects are kept;
     older ones are removed only when we own them and they are plain files, links, FIFOs or empty directories.
   - If the state folder is not writable by the user, a reset could not clear a trip, so `check()` fails open with the
     `state-unavailable` diagnostic instead of refusing calls that no message could free.
-  - Bounded: 4 KB per file, 200 untripped session files, files over 7 days old pruned (untripped only), 5
+  - Bounded: 4 KB per file, 200 untripped session files, 2,000 tripped files, files over 7 days old pruned (untripped only), 5
     quarantined objects, one lock per folder.
 
 ## Port to the portable edition (SHIT)

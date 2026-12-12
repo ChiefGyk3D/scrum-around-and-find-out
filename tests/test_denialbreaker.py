@@ -260,7 +260,7 @@ def test_tripped_state_survives_count_pruning_and_untripped_go_first(folder: Pat
     for i in range(db.MAX_FILES + 25):
         db.record(folder, f"s{i}", "allow", ENFORCE, now=time.time())
     assert db.check(folder, "tripped", ENFORCE, now=time.time()).refuse
-    assert len(list(folder.glob("*.json"))) <= db.MAX_FILES
+    assert len(list(folder.glob("*.json"))) <= db.MAX_FILES + 1
 
 
 def test_corrupt_file_is_not_pruned_either(folder: Path) -> None:
@@ -334,3 +334,40 @@ def test_unwritable_folder_fails_open_so_a_trip_cannot_outlive_its_reset(folder:
         assert not verdict.refuse and verdict.diagnostic == "state-unavailable"
     finally:
         os.chmod(folder, stat.S_IRWXU)
+
+
+# Daybreak round 2: the cap counts untripped files only, the recorded session is never pruned, tripped files have a
+# hard ceiling beyond which new sessions fail open.
+def test_tripped_files_do_not_count_against_the_cap(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(db, "MAX_FILES", 3)
+    monkeypatch.setattr(db, "MAX_TRIPPED", 50)
+    for i in range(6):
+        feed(folder, ["deny"] * 3, ENFORCE, f"t{i}")  # more tripped files than the cap
+    now = time.time()
+    for _ in range(2):
+        db.record(folder, "new", "deny", ENFORCE, now=now)
+    db.record(folder, "new", "deny", ENFORCE, now=now)
+    assert db.check(folder, "new", ENFORCE, now=now).refuse  # its streak was not pruned away
+    assert all(db.check(folder, f"t{i}", ENFORCE, now=now).refuse for i in range(6))
+
+
+def test_the_session_being_recorded_is_not_pruned_in_the_same_call(folder: Path) -> None:
+    far = time.time() + 30 * 24 * 3600  # its own fresh file looks stale at this clock
+    for _ in range(3):
+        db.record(folder, SESSION, "deny", ENFORCE, now=far)
+    assert db.check(folder, SESSION, ENFORCE, now=far).refuse
+
+
+def test_tripped_ceiling_fails_open_for_new_sessions_and_evicts_nothing(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db, "MAX_TRIPPED", 3)
+    for i in range(3):
+        feed(folder, ["deny"] * 3, ENFORCE, f"t{i}")
+    now = time.time()
+    assert db.record(folder, "extra", "deny", ENFORCE, now=now) == "state-capacity"
+    assert len(list(folder.glob("*.json"))) == 3
+    assert all(db.check(folder, f"t{i}", ENFORCE, now=now).refuse for i in range(3))
+    assert db.record(folder, "t0", "deny", ENFORCE, now=now) == ""  # an existing session keeps recording
+    db.reset(folder, "t1")
+    assert db.record(folder, "extra", "deny", ENFORCE, now=now) == ""  # room again once a trip is cleared

@@ -38,6 +38,7 @@ WINDOW_RANGE = (10, 200)
 MAX_STATE_BYTES = 4096
 MAX_FILES = 200
 MAX_QUARANTINE = 5
+MAX_TRIPPED = 2000
 MAX_AGE_SECONDS = 7 * 24 * 3600
 MAX_SESSION_CHARS = 200
 LOCK_SECONDS = 0.5
@@ -146,9 +147,7 @@ def _is_tripped(path: Path) -> bool:
         return True
 
 
-def _prune(folder: Path, now: float) -> None:
-    """Drop stale untripped files, then the oldest untripped ones above the cap. A tripped, corrupt or unreadable file
-    is never dropped: it stays until a human message resets it (so the count can exceed the cap by the tripped ones)."""
+def _state_files(folder: Path) -> list[tuple[float, Path]]:
     entries: list[tuple[float, Path]] = []
     for item in folder.glob("*.json"):
         try:
@@ -156,17 +155,30 @@ def _prune(folder: Path, now: float) -> None:
         except OSError:
             continue
     entries.sort(key=lambda e: e[0])
-    kept = len(entries)
+    return entries
+
+
+def _prune(folder: Path, now: float, keep: Path) -> None:
+    """Drop stale untripped files, then the oldest untripped ones above the cap. The cap counts untripped files only.
+    A tripped, corrupt or unreadable file is never dropped (it stays until a human message resets it, bounded by
+    MAX_TRIPPED), and neither is `keep`, the file of the session being recorded."""
+    entries = [e for e in _state_files(folder) if e[1] != keep and not _is_tripped(e[1])]
+    untripped = len(entries) + 1  # plus `keep`, which is untripped or is not ours to judge here
     for mtime, item in entries:
-        if now - mtime <= MAX_AGE_SECONDS and kept <= MAX_FILES:
+        if now - mtime <= MAX_AGE_SECONDS and untripped <= MAX_FILES:
             break
-        if _is_tripped(item):
-            continue
         try:
             item.unlink()
-            kept -= 1
+            untripped -= 1
         except OSError:
             continue
+
+
+def _tripped_count(folder: Path) -> int:
+    files = _state_files(folder)
+    if len(files) < MAX_TRIPPED:
+        return len(files)  # cannot reach the ceiling: no need to read them
+    return sum(1 for _, item in files if _is_tripped(item))
 
 
 def _quarantine(folder: Path, path: Path) -> None:
@@ -208,6 +220,8 @@ def record(folder: Path, session: str, decision: str, cfg: Config, now: float, o
     path = _path(folder, session)
     try:
         with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
+            if not path.exists() and not path.is_symlink() and _tripped_count(folder) >= MAX_TRIPPED:
+                return "state-capacity"  # a tripped state is never evicted: new sessions go without the breaker
             try:
                 state = _load(path)
             except CorruptState:
@@ -221,7 +235,7 @@ def record(folder: Path, session: str, decision: str, cfg: Config, now: float, o
                 tripped=state["tripped"] or streak >= cfg.streak or sum(outcomes) >= cfg.window_denials,
             )
             _save(path, state)
-            _prune(folder, now)
+            _prune(folder, now, path)
     except (OSError, TimeoutError, ValueError, PermissionError):
         return "state-unavailable"
     return ""
