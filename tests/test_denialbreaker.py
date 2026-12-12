@@ -410,3 +410,34 @@ def test_reset_rewrite_applies_pruning_and_spares_other_tripped_files(
     assert db.check(folder, "keeper", ENFORCE, now=now).refuse
     assert not db.check(folder, "mine", ENFORCE, now=now).tripped
     assert len(list(folder.glob("*.json"))) <= 3 + 2  # untripped under the cap, plus the tripped keeper and mine
+
+
+# Copilot threads on PR 1043: exact schema version, closed set of decisions, no per-guard claim.
+@pytest.mark.parametrize("version", [True, 1.0, "1", None, [1]])
+def test_schema_version_must_be_an_exact_int(folder: Path, version: object) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    path = next(folder.glob("*.json"))
+    path.write_text(json.dumps({"v": version, "outcomes": [], "streak": 0, "tripped": False}))
+    verdict = db.check(folder, SESSION, ENFORCE, now=time.time())
+    assert verdict.refuse and verdict.diagnostic == "state-corrupt"
+
+
+@pytest.mark.parametrize("decision", ["denied", "DENY", "Deny", "", "block", "denny"])
+def test_unknown_decision_is_rejected_and_changes_nothing(folder: Path, decision: str) -> None:
+    feed(folder, ["deny", "deny"], ENFORCE)
+    before = next(folder.glob("*.json")).read_text()
+    assert db.record(folder, SESSION, decision, ENFORCE, now=1000.0) == "decision-unknown"
+    assert next(folder.glob("*.json")).read_text() == before  # the streak was not reset
+    feed(folder, ["deny"], ENFORCE)
+    assert db.check(folder, SESSION, ENFORCE, now=1000.0).tripped
+
+
+def test_unknown_decision_on_a_new_session_creates_no_file(folder: Path) -> None:
+    assert db.record(folder, SESSION, "denied", ENFORCE, now=1000.0) == "decision-unknown"
+    assert not folder.exists() or not list(folder.glob("*.json"))
+
+
+def test_replay_reports_and_skips_unknown_decisions() -> None:
+    log = rows(["deny", "deny", "denied", "deny"])  # the typo must not end the streak
+    result = db.replay(log, db.parse_config({}))
+    assert result.unknown == 1 and result.decisions == 3 and result.streak_trips == 1

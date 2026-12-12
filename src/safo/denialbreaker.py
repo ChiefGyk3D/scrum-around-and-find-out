@@ -44,6 +44,7 @@ MAX_SESSION_CHARS = 200
 LOCK_SECONDS = 0.5
 SCHEMA = 1
 DENY, PASS, SKIP = "deny", "pass", "skip"
+DECISIONS = frozenset({"allow", "warn", "deny", "error"})
 TRIP_MESSAGE = (
     "Denial circuit breaker: several of your recent actions were denied. Stop now. Do not retry, reword or split the "
     "denied action. Report to the owner what was denied and why, and wait for their message."
@@ -109,7 +110,8 @@ def _parse(raw: bytes) -> dict[str, Any]:
         raise CorruptState("shape")
     outcomes, streak = data["outcomes"], data["streak"]
     if (
-        data["v"] != SCHEMA
+        type(data["v"]) is not int  # exact int: JSON true and 1.0 compare equal to 1 but are not a version
+        or data["v"] != SCHEMA
         or not isinstance(outcomes, list)
         or len(outcomes) > WINDOW_RANGE[1]
         or any(type(x) is not int or x not in (0, 1) for x in outcomes)
@@ -214,6 +216,8 @@ def record(folder: Path, session: str, decision: str, cfg: Config, now: float, o
         return "session-invalid"
     if own:
         return ""
+    if decision not in DECISIONS:
+        return "decision-unknown"  # a typo or a new outcome must not silently end a streak
     kind = DENY if decision == "deny" else SKIP if decision == "error" else PASS
     if kind == SKIP:
         return ""
@@ -288,6 +292,7 @@ class Replay:
     decisions: int
     streak_trips: int
     window_trips: int
+    unknown: int = 0  # rows whose decision is a string outside DECISIONS: reported and skipped, never counted
 
 
 def replay(rows: list[object], cfg: Config) -> Replay:
@@ -295,11 +300,14 @@ def replay(rows: list[object], cfg: Config) -> Replay:
     `decision` field and nothing else, and skips rows it cannot read. Used to measure a log before wiring."""
     outcomes: list[int] = []
     streak = 0
-    seen = streak_trips = window_trips = 0
+    seen = streak_trips = window_trips = unknown = 0
     in_streak = in_window = False
     for row in rows:
         decision = row.get("decision") if isinstance(row, dict) else None
         if not isinstance(decision, str):
+            continue
+        if decision not in DECISIONS:
+            unknown += 1
             continue
         seen += 1
         if decision == "error":
@@ -316,7 +324,7 @@ def replay(rows: list[object], cfg: Config) -> Replay:
             in_window = True
         else:
             in_window = False
-    return Replay(seen, streak_trips, window_trips)
+    return Replay(seen, streak_trips, window_trips, unknown)
 
 
 __all__ = ["TRIP_MESSAGE", "Config", "Replay", "Verdict", "check", "parse_config", "record", "replay", "reset"]

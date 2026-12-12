@@ -32,12 +32,15 @@ finds none. Each guard decides one call; the Stop hook flags a relayed "not foun
 
 Reading: repeated denial is routine (87 runs of 3 or more in 63 days, about one every 17 hours). A threshold of 3 would
 trip often if the runs are one session's; the default stays at 3 only because the first rollout is report-only. The
-report-only data collected by the module (trip counts per guard) is the evidence for moving it.
+report-only data collected by the module (aggregate trip counts per session) is the evidence for moving it. `record()`
+and `replay()` carry no guard identifier, so per-guard counts are not available; see Limits.
 
 ## Behavior
 
 State per session: the last `window` (default 50) outcomes, and the current streak of consecutive denials.
 
+- Only the decisions allow, warn, deny and error are accepted. Anything else (a typo, a new outcome) is rejected with
+  the `decision-unknown` diagnostic and changes no counter; `replay()` counts and skips such rows.
 - A **deny** from any guard adds a denial. An **allow** or **warn** (the call went ahead) adds a non-denial and ends the
   streak. An **error** (a guard failed, not the agent) is neutral: it neither counts nor resets.
 - **Trip** when the streak reaches N (default 3), or M denials (default 10) sit in the last W outcomes (default 50).
@@ -109,6 +112,8 @@ SHIT's session id source may differ by AI tool, so the module takes the id as a 
 
 - The dispatch log has no session id, so thresholds cannot yet be tuned per session. Wiring in report mode records the
   per-session figures needed; that is the first deliverable of the rollout, and enforce waits on it.
+- Per-guard trip counts need a guard field passed to `record()` and stored (or logged) with each trip. Follow-up, not
+  built.
 - Only the dispatch guard's denials are measured. Other guards need to log decisions, or call `record()`, to count.
 - Subagents may share or not share the parent's session id; unverified. If they have their own, a subagent can trip
   alone and the lead is not told. Verify in the live hook payload before enforce.
