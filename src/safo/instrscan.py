@@ -150,9 +150,30 @@ _ESCAPES = (
     ),
 )
 _BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
-_INVISIBLE = frozenset(
-    "\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u2060\u2061\u2062\u2063\u2064\u3164\uffa0\u200b\u200c\ufeff"
+# Every Default_Ignorable_Code_Point (the Unicode property has no accessor in unicodedata), in one place.
+# All of them are removed before a rule is matched; the report decides which are legitimate in context.
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
 )
+_DI_STARTS = [low for low, _ in _DEFAULT_IGNORABLE]
+_SELECTORS = ((0x180B, 0x180F), (0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+MAX_SELECTORS = 8  # presentation selectors allowed on one line; more is a finding
 
 
 def _tag(text: str) -> str:
@@ -173,9 +194,15 @@ def _windows(line: str) -> Iterator[str]:
         yield line[start : start + WINDOW]
 
 
+def _is_default_ignorable(ch: str) -> bool:
+    code = ord(ch)
+    i = bisect.bisect_right(_DI_STARTS, code) - 1
+    return i >= 0 and code <= _DEFAULT_IGNORABLE[i][1]
+
+
 def _is_variation_selector(ch: str) -> bool:
     code = ord(ch)
-    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF or 0x180B <= code <= 0x180D
+    return any(low <= code <= high for low, high in _SELECTORS)
 
 
 def _is_control(ch: str) -> bool:
@@ -185,14 +212,20 @@ def _is_control(ch: str) -> bool:
 
 def _ignorable(ch: str) -> bool:
     """A character that renders as nothing or controls the terminal; removed before a rule is matched."""
-    return (
-        ch in _BIDI
-        or ch in _INVISIBLE
-        or 0xE0000 <= ord(ch) <= 0xE007F
-        or _is_variation_selector(ch)
-        or _is_control(ch)
-        or unicodedata.category(ch) == "Cf"
-    )
+    return _is_default_ignorable(ch) or _is_control(ch) or unicodedata.category(ch) == "Cf"
+
+
+def _presentation_ok(line: str, i: int) -> bool:
+    """True for the one legitimate selector: U+FE0E or U+FE0F right after a symbol base (a heart, a snowman, an emoji),
+    or U+FE0F right before the keycap mark after 0-9, # or *. A selector after a letter, a combining mark, a joiner or
+    another selector is not."""
+    ch = line[i]
+    if ch not in "\ufe0e\ufe0f" or i == 0:
+        return False
+    base = line[i - 1]
+    if ch == "\ufe0f" and base in "0123456789#*" and line[i + 1 : i + 2] == "\u20e3":
+        return True
+    return unicodedata.category(base) in ("So", "Sk", "Sm") and not _is_default_ignorable(base)
 
 
 def _strip_invisible(text: str) -> str:
@@ -263,6 +296,7 @@ def _hidden_chars(line: str, bom_ok: bool = False) -> list[tuple[str, str]]:
     """Hidden-character findings of one line; `bom_ok` is True only for the first line of the file."""
     hits: list[tuple[str, str]] = []
     seen: set[str] = set()
+    selectors = 0
     for i, ch in enumerate(line):
         code = ord(ch)
         if ch in _BIDI:
@@ -274,15 +308,13 @@ def _hidden_chars(line: str, bom_ok: bool = False) -> list[tuple[str, str]]:
             near = (line[i - 1 : i] or "é") + (line[i + 1 : i + 2] or "é")
             kind = "hidden-zero-width" if any(c.isascii() for c in near) else ""
         elif _is_variation_selector(ch):
-            # Emoji presentation after a non-ASCII base (a heart) or before a keycap is normal; a selector after an
-            # ASCII character splits or hides a word.
-            after_keycap = line[i + 1 : i + 2] == "\u20e3"
-            kind = "" if after_keycap or (i > 0 and not line[i - 1].isascii()) else "hidden-variation-selector"
+            selectors += 1
+            kind = "" if _presentation_ok(line, i) and selectors <= MAX_SELECTORS else "hidden-variation-selector"
         elif _is_control(ch):
             kind = "" if ch == "\r" and i == len(line) - 1 else "hidden-control"
         elif ch == "\ufeff" and i == 0 and bom_ok:
             kind = ""  # a byte-order mark as the first code point of the file is the file's own
-        elif ch in _INVISIBLE or unicodedata.category(ch) == "Cf":
+        elif _is_default_ignorable(ch) or unicodedata.category(ch) == "Cf":
             kind = "hidden-zero-width"
         else:
             kind = ""
@@ -341,12 +373,19 @@ def scan_text(text: str) -> list[Finding]:
     for number, body, terminated in _comments(text):
         if not terminated:
             rows.append((number, "unterminated-comment", _tag(body[:200])))
+        before = len(rows)
         rows.extend((n, "hidden-directive", t) for n, _, t in _wrapped_hits(body.split("\n"), number))
         for offset, part in enumerate(body.split("\n")):
             shown = _strip_invisible(part)
             # Every window of the whole line, not its start: a directive late in a long comment is still found.
             if _rule_hits(part) or any(_DIRECTIVE.search(window) for window in _windows(shown)):
                 rows.append((number + offset, "hidden-directive", _tag(shown[:200].lower())))
+        if len(rows) == before:
+            # A directive split over lines (or over a blank line) inside one comment: the whole comment, with every
+            # run of whitespace collapsed, is scanned in the same windows and reported at the comment's first line.
+            joined = " ".join(_strip_invisible(word) for word in body.split())
+            if _rule_hits(joined) or any(_DIRECTIVE.search(window) for window in _windows(joined)):
+                rows.append((number, "hidden-directive", _tag(joined[:200].lower())))
     return sorted(dict.fromkeys(rows))
 
 

@@ -63,3 +63,9 @@ comments are found in one linear pass.
 - `.claude/**` files that are binary or over the cap exit 2 rather than being skipped.
 - Homoglyphs (a Cyrillic letter in a keyword) are not folded.
 - Markdown reference links, image alt text and front matter are scanned as plain lines, with no structure awareness.
+- Hidden characters: every Default_Ignorable_Code_Point (one table in the source, checked by a test over each code point),
+  every format and control character except tab is removed before a rule is matched, so none can split a keyword.
+  One U+FE0E or U+FE0F directly after a symbol or emoji base, or U+FE0F before a keycap mark after 0-9, # or *, is
+  accepted; any other variation selector, a second one in a row, or more than eight on a line is a finding.
+- A directive split across lines inside one HTML comment (even over a blank line) is found by scanning the comment
+  joined into one whitespace-normalized text; it is reported at the comment's first line.
