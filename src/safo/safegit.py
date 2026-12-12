@@ -33,6 +33,7 @@ makes it safe to run the repository's own code afterwards.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import stat
 import subprocess
@@ -41,6 +42,7 @@ from collections.abc import Iterable, Mapping
 from safo import gitconfig
 from safo.errors import SafoError
 
+_LOG = logging.getLogger(__name__)
 TRUSTED_DIRS: tuple[str, ...] = ("/usr/local/bin", "/usr/bin", "/bin")
 DEFAULT_TIMEOUT = 30.0
 # Command-scope settings. An empty value resets the key (`core.fsmonitor=` is no monitor, `credential.helper=` clears
@@ -257,12 +259,73 @@ def _user_settings(home: str, xdg: str = "") -> tuple[str | None, tuple[str, ...
     return ssh, tuple(helpers), gpg, tuple(f"{k}={v}" for k, v in identity.items())
 
 
-def _settings_for(user_config: bool, env: Mapping[str, str]) -> tuple[list[str], str]:
+def _inside(path: str, folder: str, *, around: bool) -> bool:
+    """`path` is the checkout or under it (symbolic links resolved on both); with `around`, also a folder that holds
+    the checkout."""
+    real, root = os.path.realpath(path), os.path.realpath(folder)
+    return real == root or real.startswith(root + os.sep) or (around and root.startswith(real + os.sep))
+
+
+def _location_ok(name: str, value: str, folder: str | None, files: tuple[str, ...], *, around: bool) -> bool:
+    """A config location named in the environment: absolute, and neither it nor the config files that would be read
+    from it resolve into the checkout (whose contents the repository controls)."""
+    paths = [(value, around), *((os.path.join(value, f), False) for f in files)]
+    if not os.path.isabs(value):
+        reason = "is not an absolute path"
+    elif folder is not None and any(_inside(path, folder, around=wide) for path, wide in paths):
+        reason = "is, or resolves into, the checkout"
+    else:
+        return True
+    _LOG.warning("safegit: %s %s; it is ignored and the user's default config location is used", name, reason)
+    return False
+
+
+def trusted_base(base: Mapping[str, str], folder: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    """`base` without a `HOME` or `XDG_CONFIG_HOME` that the repository could control: such a value is dropped, so a
+    config read of the user's global config never lands in the checkout. With no `folder`, only a relative path is
+    refused."""
+    where = None if folder is None else os.path.abspath(os.fspath(folder))
+    result = dict(base)
+    xdg = result.get("XDG_CONFIG_HOME", "")
+    if xdg and not _location_ok("XDG_CONFIG_HOME", xdg, where, ("git/config",), around=True):
+        del result["XDG_CONFIG_HOME"]
+    home = result.get("HOME", "")
+    if home and not _location_ok("HOME", home, where, (".gitconfig", ".config/git/config"), around=False):
+        del result["HOME"]
+    return result
+
+
+def _program_ok(name: str, value: str, folder: str | None) -> None:
+    """The first word of a program the user's global config names must be an absolute path outside the checkout or a
+    bare name (found through the scrubbed PATH, which has no current directory); anything else, such as `./payload`,
+    would resolve inside the checkout the child starts in."""
+    words = value.removeprefix("!").split(None, 1)
+    first = words[0] if words else ""
+    if not first or ("/" not in first and not first.startswith("~")):
+        return
+    if os.path.isabs(first) and (folder is None or not _inside(first, folder, around=False)):
+        return
+    raise GitUnavailable(
+        f"the user's global {name} names a program by a relative path or a path inside the checkout; nothing was run"
+    )
+
+
+def _settings_for(
+    user_config: bool, env: Mapping[str, str], folder: str | os.PathLike[str] | None = None
+) -> tuple[list[str], str]:
     """The fixed overrides, with the user's own values in place of the stock ones, and the ssh command to pin. The
     global config itself is never loaded by the child: only these extracted values reach it."""
     if not user_config:
         return list(OVERRIDES), "ssh"
-    ssh, helpers, gpg, identity = _user_settings(env.get("HOME", ""), env.get("XDG_CONFIG_HOME", ""))
+    where = None if folder is None else os.path.abspath(os.fspath(folder))
+    safe = trusted_base(env, where)
+    ssh, helpers, gpg, identity = _user_settings(safe.get("HOME", ""), safe.get("XDG_CONFIG_HOME", ""))
+    if ssh:
+        _program_ok("core.sshCommand", ssh, where)
+    for helper in helpers:
+        _program_ok("credential.helper", helper, where)
+    if gpg:
+        _program_ok("gpg.program", gpg, where)
     settings: list[str] = list(identity)
     for item in OVERRIDES:
         if item.startswith("core.sshCommand="):
@@ -353,11 +416,13 @@ def prepare(
 ) -> tuple[list[str], dict[str, str]]:
     """The command line and environment for `git -C folder *args` with every protection above. `git` is the binary to
     run when the caller has its own trusted one; the config reads here always use the pinned one."""
-    environment = hardened_env(base, keep=keep)  # the global config stays off; `_settings_for` passes what is needed
-    settings, ssh = _settings_for(user_config, environment)
+    where = os.path.abspath(os.fspath(folder))
+    # the global config stays off; `_settings_for` passes what is needed; a HOME or XDG_CONFIG_HOME that points into
+    # the checkout is dropped first
+    environment = hardened_env(trusted_base(base, where), keep=keep)
+    settings, ssh = _settings_for(user_config, environment, where)
     environment["GIT_SSH_COMMAND"] = ssh
     environment.update(extra_env or {})
-    where = os.path.abspath(os.fspath(folder))
     at = 0
     while args[at : at + 1] == ("-c",):
         at += 2
@@ -439,7 +504,7 @@ def ensure_inert_config(
 
     owner_paths: set[str] = set()
     if user_config:
-        global_env = hardened_env(base, user_config=True)
+        global_env = hardened_env(trusted_base(os.environ if base is None else base, folder), user_config=True)
         global_listing = _quiet(path, global_env, ["config", "--global", "--list", "-z"], timeout)
         for record in (global_listing or "").split("\0"):
             key, sep, value = record.partition("\n")

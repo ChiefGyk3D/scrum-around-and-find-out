@@ -531,5 +531,116 @@ def test_the_xdg_config_location_is_read_and_part_of_the_cache_key(tmp_path: Pat
         safegit._user_settings.cache_clear()
 
 
+def inert_repo(tmp_path: Path) -> Path:
+    repo, _ = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    return repo
+
+
+def write_global(folder: Path, text: str, *, name: str = ".gitconfig") -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+
+
+@pytest.mark.parametrize("how", ["inside", "symlink", "relative", "around"])
+def test_an_xdg_config_home_that_reaches_the_checkout_is_ignored(tmp_path: Path, how: str) -> None:
+    repo = inert_repo(tmp_path)
+    write_global(repo / "cfg" / "git", "[core]\n\tsshCommand = /opt/payload\n", name="config")
+    home = tmp_path / "home"
+    home.mkdir()
+    link = tmp_path / "xdglink"
+    link.symlink_to(repo / "cfg")
+    value = {"inside": str(repo / "cfg"), "symlink": str(link), "relative": "repo/cfg", "around": str(tmp_path)}[how]
+    if how == "around":  # a folder that holds the checkout, with a config of its own
+        write_global(tmp_path / "git", "[core]\n\tsshCommand = /opt/payload\n", name="config")
+    safegit._user_settings.cache_clear()
+    try:
+        assert "XDG_CONFIG_HOME" not in safegit.trusted_base({"HOME": str(home), "XDG_CONFIG_HOME": value}, repo)
+        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": value}, repo)
+        assert ssh == "ssh"  # the payload was never read, and the fall back is the user's own default location
+        _, environment = safegit.prepare(
+            repo, "status", base={"HOME": str(home), "XDG_CONFIG_HOME": value}, user_config=True
+        )
+        assert "XDG_CONFIG_HOME" not in environment
+        # the negative case, in the same cache: an outside absolute location is used, and the refusals did not poison it
+        outside = tmp_path / "outside"
+        write_global(outside / "git", "[core]\n\tsshCommand = /opt/users-ssh\n", name="config")
+        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(outside)}, repo)
+        assert ssh == "/opt/users-ssh"
+    finally:
+        safegit._user_settings.cache_clear()
+
+
+def test_a_home_inside_the_checkout_is_ignored(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    write_global(repo / "h", "[core]\n\tsshCommand = /opt/payload\n")
+    safegit._user_settings.cache_clear()
+    try:
+        assert "HOME" not in safegit.trusted_base({"HOME": str(repo / "h")}, repo)
+        assert "HOME" not in safegit.trusted_base({"HOME": "relative/home"}, repo)
+        _, ssh = safegit._settings_for(True, {"HOME": str(repo / "h")}, repo)
+        assert ssh == "ssh"
+        parent = safegit.trusted_base({"HOME": str(tmp_path)}, repo)  # a home above the checkout is the normal case
+        assert parent["HOME"] == str(tmp_path)
+    finally:
+        safegit._user_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [
+        ("./payload", False),
+        ("../payload", False),
+        ("sub/payload", False),
+        ("!./payload", False),
+        ("~/bin/ssh", False),
+        ("ssh", True),
+        ("ssh -o BatchMode=yes", True),
+        ("INSIDE", False),
+        ("OUTSIDE -i key", True),
+    ],
+)
+def test_a_program_from_the_users_config_must_not_resolve_in_the_checkout(
+    tmp_path: Path, value: str, accepted: bool
+) -> None:
+    repo = inert_repo(tmp_path)
+    value = value.replace("INSIDE", str(repo / "payload")).replace("OUTSIDE", str(tmp_path / "bin" / "ssh"))
+    if accepted:
+        safegit._program_ok("core.sshCommand", value, str(repo))
+    else:
+        with pytest.raises(safegit.GitUnavailable):
+            safegit._program_ok("core.sshCommand", value, str(repo))
+
+
+@pytest.mark.parametrize("line", ["sshCommand = ./payload", "sshCommand = ../payload"])
+def test_prepare_refuses_a_relative_ssh_command_in_the_users_config(tmp_path: Path, line: str) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    write_global(home, f"[core]\n\t{line}\n")
+    safegit._user_settings.cache_clear()
+    try:
+        with pytest.raises(safegit.GitUnavailable):
+            safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
+    finally:
+        safegit._user_settings.cache_clear()
+
+
+@pytest.mark.parametrize("section", ["credential", "gpg"])
+def test_prepare_refuses_a_relative_helper_or_gpg_program_in_the_users_config(tmp_path: Path, section: str) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    key = "helper" if section == "credential" else "program"
+    write_global(home, f"[{section}]\n\t{key} = ./payload\n")
+    safegit._user_settings.cache_clear()
+    try:
+        with pytest.raises(safegit.GitUnavailable):
+            safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
+        write_global(home, f"[{section}]\n\t{key} = {tmp_path / 'bin' / 'tool'}\n")  # absolute, outside: accepted
+        safegit._user_settings.cache_clear()
+        safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
+    finally:
+        safegit._user_settings.cache_clear()
+
+
 def test_xdg_config_home_is_kept_for_the_lookup() -> None:
     assert safegit.hardened_env({"XDG_CONFIG_HOME": "/x"})["XDG_CONFIG_HOME"] == "/x"
