@@ -32,7 +32,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from safo import bounded, output
+from safo import bounded, gitconfig, output, safegit
 
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_NEEDS_AGENT = 0, 2, 10, 11
 EXIT_TESTS_FAILED, EXIT_GIT, EXIT_NOT_RESTORED = 12, 13, 14
@@ -60,22 +60,26 @@ _REDIRECTS = (  # variables that point git at another repository, index, config 
 )  # fmt: skip
 
 
-def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _REDIRECTS and not k.startswith("GIT_CONFIG_KEY_")}
-    env = {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG_VALUE_")}
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_MERGE_AUTOEDIT": "no", "LC_ALL": "C", "GIT_EDITOR": "true"})
-    return env
-
-
 def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(  # noqa: S603 - argv list, no shell; `git` is looked up on PATH like every tool here
-        ["git", "-c", "rerere.enabled=false", "-c", "core.fsmonitor=false", "-C", str(worktree), *args],  # noqa: S607
-        env=_git_env(),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    """git on an agent worktree through `safegit` (no fsmonitor, no hooks, pinned git, built environment). A timeout
+    raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect."""
+    try:
+        done = safegit.run(
+            worktree,
+            "-c",
+            "rerere.enabled=false",
+            *args,
+            timeout=timeout,
+            user_config=True,  # the merge commit needs the user's identity; the repository still cannot reach it
+            extra_env={"GIT_MERGE_AUTOEDIT": "no", "GIT_EDITOR": "true"},
+        )
+    except gitconfig.GitConfigRefused as error:
+        raise OSError(str(error)) from None
+    except safegit.GitUnavailable as error:
+        if error.timed_out:
+            raise subprocess.TimeoutExpired("git", timeout) from None
+        raise OSError(str(error)) from None
+    return done  # type: ignore[return-value]  # bytes mode: `text` is not set
 
 
 def _text(done: subprocess.CompletedProcess[bytes]) -> str:

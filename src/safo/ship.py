@@ -51,7 +51,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml
 
-from safo import bounded, output, shipscan
+from safo import bounded, gitconfig, output, safegit, shipscan
 from safo.credentials import find_executable, find_gh
 
 EXIT_MERGED = 0
@@ -179,6 +179,10 @@ class PrCtx:
     head_branch: str
 
 
+# What a credential helper (the CLI's own `auth git-credential`) needs from the environment; git gets nothing else.
+GIT_KEEP_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR")
+
+
 @dataclass
 class Gh:
     """`gh` and `git` as fixed argument lists, no shell, stdin closed, output captured."""
@@ -191,7 +195,7 @@ class Gh:
     clock: Clock = time.monotonic
     limit: float | None = None  # absolute clock time the whole run must end by; caps each call's time
 
-    def _call(self, argv: list[str]) -> tuple[int, str, str]:
+    def _call(self, argv: list[str], env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
         wait = float(CALL_TIMEOUT)
         if self.limit is not None:
             left = self.limit - self.clock()
@@ -206,7 +210,7 @@ class Gh:
                 text=True,
                 check=False,
                 timeout=wait,
-                env=dict(self.env),
+                env=dict(self.env if env is None else env),
                 cwd=self.cwd,
             )
         except subprocess.TimeoutExpired:
@@ -220,7 +224,16 @@ class Gh:
         return self._call([self.gh, *args])
 
     def git_call(self, *args: str) -> tuple[int, str, str]:
-        return self._call([self.git, *args])
+        """git through `safegit` (#1024): its overrides and built environment; the ssh command and credential helpers
+        come from the user's global config, never the repository's. A push first needs an inert repository config."""
+        folder = self.cwd or os.getcwd()
+        try:
+            command, env = safegit.prepare(
+                folder, *args, base=self.env, git=self.git, user_config=True, keep=GIT_KEEP_ENV
+            )
+        except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
+            raise ShipError(EXIT_ERROR, str(error)) from None
+        return self._call(command, env)
 
     def json(self, *args: str) -> Any:
         code, out, err = self.gh_call(*args)

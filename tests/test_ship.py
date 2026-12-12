@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -14,7 +15,27 @@ from typing import Any
 
 import pytest
 
-from safo import ship
+from gitrepo import git as plain_git
+from gitrepo import make_repo
+from safo import safegit, ship
+
+
+def test_ship_push_refuses_a_local_remote_before_receive_hook(tmp_path: Path) -> None:
+    work, origin = tmp_path / "work", tmp_path / "origin.git"
+    make_repo(work, {"a.txt": "a\n"})
+    plain_git(tmp_path, "init", "-q", "--bare", str(origin))
+    plain_git(work, "remote", "add", "origin", str(origin))
+    marker = tmp_path / "marker"
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\necho ran > {marker}\n")
+    hook.chmod(0o755)
+    gh = ship.Gh("gh", safegit.git_path(), os.environ, cwd=str(work))
+    with pytest.raises(ship.ShipError):
+        gh.git_call("push", "origin", "main")
+    assert not marker.exists()
+    plain_git(work, "push", "origin", "main")
+    assert marker.exists()
+
 
 HEAD = "a" * 40
 MOVED = "b" * 40
@@ -26,9 +47,18 @@ STUB = textwrap.dedent(
     # fake gh and git: answers come from $FAKE_STATE (a JSON file); every call is appended to its "calls" list
     import json, os, sys
     from urllib.parse import unquote
-    path = os.environ["FAKE_STATE"]
+    # git runs with a built environment (#1024), so the state file is also found next to the stub's folder
+    path = os.environ.get("FAKE_STATE") or os.path.join(os.path.dirname(os.path.dirname(sys.argv[0])), "state.json")
     state = json.load(open(path))
     argv = os.path.basename(sys.argv[0]), *sys.argv[1:]
+    raw = list(argv)
+    while argv[0] == "git" and argv[1:2] in (("-c",), ("-C",)):  # safegit's -c and -C pairs are not part of the call
+        argv = (argv[0], *argv[3:])
+    if argv[0] == "git" and argv[1:2] in (("config",), ("ls-files",)):  # the config check before a push, not a call
+        default = "local\\0core.repositoryformatversion\\n0\\0"
+        sys.stdout.write(state.get("git_config", default) if argv[1] == "config" else "")
+        sys.exit(0)
+    state.setdefault("raw_calls", []).append(raw)
     state["calls"].append(list(argv))
 
     def pop(key):
@@ -349,6 +379,7 @@ class Rig:
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         # the fake never hands out a tree that GitHub could not make, unless a test asks for one (allow_invalid_tree)
         assert not saved.get("impossible"), saved["impossible"]
+        self.raw_calls: list[list[str]] = saved.get("raw_calls", [])
         return code, out.getvalue() + err.getvalue(), saved["calls"]
 
 
@@ -681,6 +712,27 @@ def test_several_pull_requests_print_one_result_line_each_and_the_worst_code_win
     lines = out.strip().splitlines()
     assert [ln.split()[0] for ln in lines] == ["MERGED", "TIMEOUT"] and "#5" in lines[0] and "#6" in lines[1]
     assert code == ship.EXIT_TIMEOUT
+
+
+def test_every_git_call_carries_the_command_scope_overrides(rig: Rig) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["views"] = [view(GREEN), view(GREEN, state="MERGED")]
+    code, out, _ = rig.go("--open-pr", "--repo", REPO, "--branch", "feat/x", "--title", "Add x", "--issue", "85")
+    assert code == 0, out
+    git_calls = [c for c in rig.raw_calls if c[0] == "git"]
+    assert any(c[-4:-1] == ["push", "-u", "origin"] for c in git_calls)  # the call that matters was made
+    for call in git_calls:
+        pairs = [call[i + 1] for i, word in enumerate(call) if word == "-c"]
+        assert {p.partition("=")[0] for p in pairs} >= {o.partition("=")[0] for o in safegit.OVERRIDES}, call
+        assert pairs[:4] == list(safegit.OVERRIDES[:4]) and "-C" in call, call
+
+
+def test_a_push_is_refused_when_the_repository_config_has_a_key_nobody_listed(rig: Rig) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["git_config"] = "local\0core.fsmonitor\n/tmp/x\0"
+    code, out, calls = rig.go("--open-pr", "--repo", REPO, "--branch", "feat/x", "--title", "Add x", "--issue", "85")
+    assert code == ship.EXIT_ERROR and "core.fsmonitor" in out
+    assert not any(c[0] == "git" and c[1] == "push" for c in calls)
 
 
 def test_open_pr_pushes_opens_and_merges_the_pushed_commit(rig: Rig) -> None:
