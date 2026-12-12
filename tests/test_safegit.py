@@ -165,6 +165,17 @@ def test_remerge_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -> Non
     assert not marker.exists()
 
 
+def test_remerge_git_does_not_run_the_checkouts_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in IDENT.items():
+        monkeypatch.setenv(key, value)
+    repo, _ = booby_repo(tmp_path)
+    marker = tmp_path / "hookmarker"
+    add_pre_commit(repo, marker)
+    assert remerge.git(repo, "add", "b.txt").returncode == 0
+    assert remerge.git(repo, "commit", "-q", "-m", "two").returncode == 0
+    assert not marker.exists()
+
+
 def test_remerge_git_reports_a_timeout_as_the_callers_expect(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
     with pytest.raises(subprocess.TimeoutExpired):
