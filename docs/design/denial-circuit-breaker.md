@@ -86,6 +86,10 @@ with the 0.5 s guard-log default and does one small read and one small write.
     the `state-capacity` diagnostic: it runs without the breaker, visibly, rather than evicting a tripped state or
     growing the disk without bound. Sessions that already have a file keep recording. Clearing a trip makes room.
     Worst case disk: about 2,200 files of 4 KB.
+  - **A human message creates no state.** `reset()` for a session with no state file writes nothing (a missing file
+    already means clean), and does nothing when the state folder does not exist, so ordinary messages across many new
+    sessions cannot fill the disk. Only an existing file (tripped, corrupt or clean) or a non-regular object is
+    replaced, and that rewrite prunes the same way `record()` does (never the session itself, never tripped files).
   - **A human message always clears a trip.** `reset()` finds whatever sits at the state path. A directory, symlink,
     FIFO or other non-regular object is renamed aside to `.q-<time>-<pid>` in the same state folder (one rename; never
     followed, never a recursive delete), then a fresh state file is written. At most 5 quarantined objects are kept;

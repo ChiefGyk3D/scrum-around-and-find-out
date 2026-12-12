@@ -261,19 +261,23 @@ def check(folder: Path, session: str, cfg: Config, now: float) -> Verdict:
 
 
 def reset(folder: Path, session: str) -> str:
-    """A human message: write a clean state (also replaces a corrupt file). Returns "" or a diagnostic."""
+    """A human message: clear this session's state. A session with no state file stays without one; an existing file
+    (tripped, corrupt or clean) or a non-regular object is replaced by a fresh state. Returns "" or a diagnostic."""
     if not _session_ok(session):
         return "session-invalid"
+    if not folder.exists():
+        return ""  # nothing was ever recorded: clean already, and a message must not create state
     try:
         with file_lock(folder / ".lock", timeout=LOCK_SECONDS):
             path = _path(folder, session)
             try:
                 info = path.lstat()
             except FileNotFoundError:
-                info = None
-            if info is not None and not stat.S_ISREG(info.st_mode):
+                return ""  # a missing file already means clean; writing one per session would fill the disk
+            if not stat.S_ISREG(info.st_mode):
                 _quarantine(folder, path)
             _save(path, _fresh())
+            _prune(folder, time.time(), path)
     except (OSError, TimeoutError, ValueError):
         return "state-unavailable"
     return ""

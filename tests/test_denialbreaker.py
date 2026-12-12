@@ -371,3 +371,42 @@ def test_tripped_ceiling_fails_open_for_new_sessions_and_evicts_nothing(
     assert db.record(folder, "t0", "deny", ENFORCE, now=now) == ""  # an existing session keeps recording
     db.reset(folder, "t1")
     assert db.record(folder, "extra", "deny", ENFORCE, now=now) == ""  # room again once a trip is cleared
+
+
+# Daybreak round 3: a human message for a session with no state writes nothing, so ordinary use cannot fill the disk.
+def test_resets_of_new_sessions_leave_the_folder_empty(folder: Path) -> None:
+    feed(folder, ["allow"], ENFORCE, "seed")  # the folder exists, so resets reach the lock and the file check
+    for i in range(5000):
+        assert db.reset(folder, f"new-{i}") == ""
+    assert len(list(folder.glob("*.json"))) == 1 and not list(folder.glob(".q-*"))  # only the seed's own file
+    assert not db.check(folder, "new-0", ENFORCE, now=time.time()).tripped
+
+
+def test_reset_with_no_folder_creates_nothing(tmp_path: Path) -> None:
+    missing = tmp_path / "never"
+    assert db.reset(missing, SESSION) == ""
+    assert not missing.exists()
+
+
+def test_reset_of_an_existing_clean_file_does_not_grow_the_folder(folder: Path) -> None:
+    feed(folder, ["allow"], ENFORCE)
+    for _ in range(5):
+        assert db.reset(folder, SESSION) == ""
+    assert len(list(folder.glob("*.json"))) == 1
+
+
+def test_reset_rewrite_applies_pruning_and_spares_other_tripped_files(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db, "MAX_FILES", 3)
+    feed(folder, ["deny"] * 3, ENFORCE, "keeper")
+    feed(folder, ["allow"], ENFORCE, "seed")
+    feed(folder, ["deny"] * 3, ENFORCE, "mine")
+    clean = next(p for p in folder.glob("*.json") if p.read_text().endswith('"tripped":false}'))
+    for i in range(10):  # surplus untripped files that no record() call has pruned
+        (folder / f"{i:032x}.json").write_text(clean.read_text())
+    db.reset(folder, "mine")  # rewrites an existing tripped file, then prunes the others
+    now = time.time()
+    assert db.check(folder, "keeper", ENFORCE, now=now).refuse
+    assert not db.check(folder, "mine", ENFORCE, now=now).tripped
+    assert len(list(folder.glob("*.json"))) <= 3 + 2  # untripped under the cap, plus the tripped keeper and mine
