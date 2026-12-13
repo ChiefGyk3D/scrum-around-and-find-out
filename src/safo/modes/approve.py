@@ -196,7 +196,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
-    parser.add_argument("--key", default="")
+    parser.add_argument("--key", default=None)
     parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
@@ -293,19 +293,74 @@ def _usable_signing_path(key: str) -> bool:
 
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
-    key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
-    if not key and agents_path(ctx, args).is_file():
-        key = load_agents_for(ctx, args).hooks.approval_key_file
+    # A source that is present counts, even when empty: an empty value fails below and never reaches the scan.
+    if args.key is not None:
+        key = args.key
+    elif "SAFO_APPROVAL_KEY" in ctx.env:
+        key = ctx.env["SAFO_APPROVAL_KEY"]
+    else:
+        key = ""
+        if agents_path(ctx, args).is_file():
+            key = load_agents_for(ctx, args).hooks.approval_key_file
     if not _usable_signing_path(key):
         raise ConfigError(message)
     return key
 
 
 def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
-    """Whether any of --key, SAFO_APPROVAL_KEY or hooks.approval_key_file names a key."""
-    if args.key or ctx.env.get("SAFO_APPROVAL_KEY", ""):
+    """Whether --key, SAFO_APPROVAL_KEY or hooks.approval_key_file is present (even if empty or unusable).
+
+    An unset hooks.approval_key_file and an explicitly empty one read the same, so it counts only if nonempty."""
+    if args.key is not None or "SAFO_APPROVAL_KEY" in ctx.env:
         return True
     return bool(agents_path(ctx, args).is_file() and load_agents_for(ctx, args).hooks.approval_key_file)
+
+
+_PUB_MAX_BYTES = 4096
+
+
+def _ssh_dir_problem(ssh: Path) -> str | None:
+    try:
+        info = ssh.lstat()
+    except OSError:
+        return "no usable ~/.ssh directory"
+    if not stat.S_ISDIR(info.st_mode):
+        return "~/.ssh is not a plain directory (symlink or other)"
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return "~/.ssh is not owned by you or is group/other-writable"
+    return None
+
+
+def _read_pub_blob(pub: Path, real_ssh: Path) -> bytes | str:
+    """Return the key blob of a public handle, or the reason it was skipped. Never follows a symlink, never blocks on
+    a FIFO, never reads more than _PUB_MAX_BYTES."""
+    try:
+        before = pub.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return "public handle is not a regular file"
+        if pub.resolve().parent != real_ssh:
+            return "public handle resolves outside ~/.ssh"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(pub, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+                return "public handle is not a regular file"
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return "public handle is not owned by you or is group/other-writable"
+            if info.st_size > _PUB_MAX_BYTES:
+                return "public handle is too large"
+            data = os.read(fd, _PUB_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > _PUB_MAX_BYTES:
+            return "public handle is too large"
+        parts = data.decode("ascii").split()
+        if len(parts) < 2:
+            return "public handle is malformed"
+        return base64.b64decode(parts[1], validate=True)
+    except (OSError, ValueError, UnicodeError):
+        return "public handle is unreadable or malformed"
 
 
 def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[tuple[str, str]], list[str]]:
@@ -324,17 +379,25 @@ def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[
         )
     except (OSError, ValueError, gemini.RefusedError):
         raise ConfigError(message) from None
+    ssh = ctx.home / ".ssh"
+    skipped: list[str] = []
     handles: dict[bytes, str] = {}
-    for pub in sorted((ctx.home / ".ssh").glob("safo-model-approval*.pub")):
-        try:
-            parts = pub.read_text(encoding="ascii").split()
-            if len(parts) >= 2:
-                handles.setdefault(base64.b64decode(parts[1], validate=True), str(pub)[:-4])
-        except (OSError, ValueError, UnicodeError):
-            continue
+    problem = _ssh_dir_problem(ssh)
+    if problem:
+        raise ConfigError(message + "; " + problem)
+    try:
+        real_ssh = ssh.resolve(strict=True)
+        names = sorted(ssh.glob("safo-model-approval*.pub"))
+    except OSError:
+        raise ConfigError(message) from None
+    for pub in names:
+        blob = _read_pub_blob(pub, real_ssh)
+        if isinstance(blob, str):
+            skipped.append(f"{pub.name}: {blob}")
+        else:
+            handles.setdefault(blob, str(pub)[:-4])
     now = _clock()
     candidates: list[tuple[str, str]] = []
-    skipped: list[str] = []
     for key in roster.keys:
         handle = handles.get(key.blob)
         if handle is None:

@@ -134,3 +134,52 @@ def test_all_revoked_is_an_error_naming_reason(tmp_path: Path, monkeypatch: pyte
     s.sign_with(monkeypatch, {"safo-model-approval-1"})
     code, out, err = s.run()
     assert code != 0 and not s.calls and "revoked" in out + err
+
+
+def test_fifo_pub_does_not_block_and_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    os.mkfifo(tmp_path / ".ssh/safo-model-approval-block.pub")
+    s.sign_with(monkeypatch, {"safo-model-approval-2"})
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-1", "safo-model-approval-2"]
+
+
+def test_oversized_pub_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    big = tmp_path / ".ssh/safo-model-approval-big.pub"
+    big.write_text("x" * 100_000)
+    s.revoked.write_text("".join(p + "\n" for p in s.prints.values()))
+    code, out, err = s.run()
+    assert code != 0 and "safo-model-approval-big.pub: public handle is too large" in out + err and not s.calls
+
+
+def test_symlinked_ssh_directory_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    real = tmp_path / "elsewhere"
+    (tmp_path / ".ssh").rename(real)
+    (tmp_path / ".ssh").symlink_to(real)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    code = s.run()[0]
+    assert code != 0 and not s.calls and not s.puts
+
+
+def test_symlinked_pub_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    ssh = tmp_path / ".ssh"
+    other = tmp_path / "other.pub"
+    (ssh / "safo-model-approval-1.pub").rename(other)
+    (ssh / "safo-model-approval-1.pub").symlink_to(other)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-2"]
+
+
+@pytest.mark.parametrize("via", ["flag", "env"])
+def test_empty_explicit_key_never_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via: str) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    code, out, err = s.run(["--key", ""] if via == "flag" else [], {} if via == "flag" else {"SAFO_APPROVAL_KEY": ""})
+    assert code != 0 and not s.calls and not s.puts
+    assert "Set a valid signing key" in out + err
