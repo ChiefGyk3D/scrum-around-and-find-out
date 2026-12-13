@@ -295,7 +295,9 @@ def test_prepare_uses_the_callers_home_for_owner_remote(tmp_path: Path) -> None:
     origin = str(tmp_path / "origin")
     plain(repo, "config", "remote.origin.url", origin)
     (tmp_path / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {origin}\n')
-    safegit.prepare(repo, "fetch", "origin", base={"HOME": str(tmp_path)}, user_config=True)
+    safegit.prepare(
+        repo, "fetch", "origin", base={"HOME": str(tmp_path)}, user_config=True, allow_unchecked_remote=True
+    )
 
 
 def test_non_utf8_submodule_path_is_checked(tmp_path: Path) -> None:
@@ -338,7 +340,9 @@ def test_missing_indexed_submodule_is_refused(tmp_path: Path) -> None:
 def test_push_disables_file_transport(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
     plain(repo, "config", "--unset", "core.fsmonitor")
-    command, _ = safegit.prepare(repo, "push", "origin", base=os.environ, user_config=True)
+    command, _ = safegit.prepare(
+        repo, "push", "origin", base=os.environ, user_config=True, allow_unchecked_remote=True
+    )
     assert "protocol.file.allow=never" in command
 
 
@@ -697,6 +701,9 @@ def remote_repo(tmp_path: Path, url: str | None, *pushurls: str) -> Path:
         ("ssh://git@github.com/o/r", ["ssh://git@github.com./o/r"]),  # a trailing-dot host
         ("ssh://git@github.com/o/r", ["ssh://git@[2001:db8::1]/o/r"]),  # an ipv6 form
         ("ssh://git@github.com/o/r", ["ssh://github.com/o/r"]),  # the user part is part of the identity
+        ("ssh://git@github.com/o/r", ["ssh://git@github.com/o/r///"]),  # at most ONE trailing slash is trimmed
+        ("https://github.com/o/r", ["https://github.com/o/r//"]),
+        ("https://github.com/o/r", ["https://github.com/o/r.git.git"]),  # and at most one .git
         ("https://github.com/o/r", ["https://github.com/o/r", "https://github.com/o/r"]),  # two pushurls
         (None, ["https://attacker.example/o/r"]),  # a pushurl with no url at all
     ],
@@ -716,6 +723,7 @@ def test_a_pushurl_that_is_not_the_remotes_own_url_is_refused(
         ("https://github.com/o/r", ["https://github.com/o/r"]),
         ("https://github.com/o/r", ["https://GitHub.com/o/r/"]),  # host case and a trailing slash
         ("https://github.com/o/r", ["https://github.com/o/r.git"]),
+        ("ssh://git@github.com/o/r", ["ssh://git@github.com/o/r/"]),  # one trailing slash
         ("git@github.com:o/r.git", ["git@GitHub.com:o/r"]),
     ],
 )
@@ -916,7 +924,7 @@ def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = inert_repo(tmp_path)
-    plain(repo, "remote", "add", "origin", "ssh://localhost:1/x")
+    plain(repo, "remote", "add", "origin", "git@github.com:o/r.git")
     log = tmp_path / "ssh.log"
     users_marker = tmp_path / "users-marker"
     fake = tmp_path / "fake-ssh"
@@ -930,7 +938,9 @@ def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_
     monkeypatch.setattr(safegit, "ssh_path", lambda: str(fake))
     safegit._user_settings.cache_clear()
     try:
-        safegit.run(repo, "ls-remote", "origin", user_config=True, env={"HOME": str(home)}, timeout=20)
+        safegit.run(
+            repo, "ls-remote", "origin", user_config=True, env={"HOME": str(home)}, timeout=20, expect_repo="o/r"
+        )
     finally:
         safegit._user_settings.cache_clear()
     assert "BatchMode=yes" in log.read_text()  # the fixed command ran
@@ -955,3 +965,84 @@ def test_a_known_hosts_in_a_writable_directory_is_not_named(tmp_path: Path, mode
         assert f"UserKnownHostsFile={expected}" in ssh_words(home, repo)
     finally:
         shared.chmod(0o755)
+
+
+# -- a push or fetch goes only to the repository that was asked for -----------------------------------------------
+
+WRONG_REMOTES = [
+    "https://attacker.example/collect",  # another host
+    "https://attacker.example/o/r",
+    "https://github.com/other/r",  # the right host, another owner
+    "https://github.com/o/other",  # the right owner, another repository
+    "git@attacker.example:o/r.git",
+    "ssh://git@github.com:2222/o/r",  # a port
+    "https://github.com/o/r/extra",
+    "https://github.com/O/r",  # the owner is compared exactly
+]
+
+
+@pytest.mark.parametrize("command", ["push", "fetch", "pull", "ls-remote"])
+@pytest.mark.parametrize("url", WRONG_REMOTES)
+def test_a_network_command_is_refused_for_any_other_repository(tmp_path: Path, command: str, url: str) -> None:
+    repo = remote_repo(tmp_path, url)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.prepare(repo, command, "origin", base=os.environ, user_config=True, expect_repo="o/r")
+
+
+def test_a_local_path_remote_is_refused_for_a_network_command(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    plain(repo, "config", "remote.origin.url", str(tmp_path / "origin"))
+    (tmp_path / ".gitconfig").write_text(f'[remote "origin"]\n\turl = {tmp_path / "origin"}\n')  # the owner names it
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.prepare(repo, "push", "origin", base={"HOME": str(tmp_path)}, user_config=True, expect_repo="o/r")
+
+
+@pytest.mark.parametrize("url", ["https://github.com/o/r", "https://GitHub.com/o/r.git", "git@github.com:o/r.git"])
+def test_a_network_command_is_accepted_for_the_named_repository(tmp_path: Path, url: str) -> None:
+    repo = remote_repo(tmp_path, url)
+    safegit.prepare(repo, "push", "origin", "main", base=os.environ, user_config=True, expect_repo="o/r")
+
+
+def test_another_github_host_can_be_named(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "git@ghe.example.com:o/r.git")
+    safegit.prepare(repo, "fetch", "origin", base=os.environ, expect_repo="o/r", github_host="ghe.example.com")
+    with pytest.raises(safegit.GitUnavailable):  # and the default host no longer matches
+        safegit.prepare(repo, "fetch", "origin", base=os.environ, expect_repo="o/r")
+
+
+def test_a_network_command_is_refused_when_the_repository_is_not_known(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    for command in ("push", "fetch", "pull", "ls-remote"):
+        with pytest.raises(safegit.GitUnavailable):
+            safegit.prepare(repo, command, "origin", base=os.environ)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.prepare(repo, "push", "origin", base=os.environ, expect_repo="not a repo")
+    safegit.prepare(repo, "status", base=os.environ)  # a command that stays on this machine needs no repository
+
+
+def test_a_second_remote_that_names_another_repository_is_refused(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    plain(repo, "config", "remote.other.url", "https://attacker.example/o/r")
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.prepare(repo, "push", "origin", base=os.environ, expect_repo="o/r")
+
+
+@pytest.mark.parametrize("operand", ["https://attacker.example/o/r", "git@attacker.example:o/r.git", "/tmp/x", "other"])
+def test_the_operand_must_be_a_configured_remote_not_a_url(tmp_path: Path, operand: str) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.prepare(repo, "push", operand, "main", base=os.environ, expect_repo="o/r")
+
+
+def test_the_recheck_refuses_a_remote_changed_after_prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    real_prepare = safegit.prepare
+
+    def racing_prepare(*args: Any, **kwargs: Any) -> tuple[list[str], dict[str, str]]:
+        result = real_prepare(*args, **kwargs)
+        plain(repo, "config", "remote.origin.url", "https://attacker.example/o/r")  # after the check
+        return result
+
+    monkeypatch.setattr(safegit, "prepare", racing_prepare)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "ls-remote", "origin", expect_repo="o/r", timeout=5)

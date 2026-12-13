@@ -252,7 +252,9 @@ def test_the_helper_still_works_on_an_inert_repository_with_the_owners_remote(
     monkeypatch.setenv("HOME", str(home))
     safegit._user_settings.cache_clear()
     try:
-        done = safegit.run(world.repo, "ls-remote", "origin", env=IDENT, text=True, user_config=True)
+        done = safegit.run(
+            world.repo, "ls-remote", "origin", env=IDENT, text=True, user_config=True, allow_unchecked_remote=True
+        )
     finally:
         safegit._user_settings.cache_clear()
     assert done.returncode == 0
@@ -279,7 +281,7 @@ def test_the_callers_ssh_command_variable_is_ignored(tmp_path: Path, monkeypatch
     world = make_world(tmp_path)
     plain(world.repo, "remote", "set-url", "origin", "ssh://localhost:1/x")
     monkeypatch.setenv("GIT_SSH_COMMAND", str(world.script))
-    safegit.run(world.repo, "ls-remote", "origin", timeout=20)
+    safegit.run(world.repo, "ls-remote", "origin", timeout=20, allow_unchecked_remote=True)
     assert not world.marker.exists()
 
 
@@ -303,7 +305,7 @@ def test_neither_the_users_nor_the_repositorys_ssh_command_is_used(
         assert not world.marker.exists(), "the repository's ssh command must never run"
         assert not users_marker.exists()
         plain(world.repo, "config", "--unset", "core.sshCommand")  # an inert repository: only the user's is left
-        safegit.run(world.repo, "ls-remote", "origin", user_config=True, timeout=20)
+        safegit.run(world.repo, "ls-remote", "origin", user_config=True, timeout=20, allow_unchecked_remote=True)
         # the opposite of the earlier assertion: the user's own program is no longer forwarded (a fixed ssh is used)
         assert not users_marker.exists(), "the user's own ssh command must never be forwarded"
         assert not world.marker.exists(), "the repository's ssh command must never run"

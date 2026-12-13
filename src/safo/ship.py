@@ -223,13 +223,17 @@ class Gh:
     def gh_call(self, *args: str) -> tuple[int, str, str]:
         return self._call([self.gh, *args])
 
-    def git_call(self, *args: str) -> tuple[int, str, str]:
+    def git_call(self, *args: str, repo: str | None = None) -> tuple[int, str, str]:
         """git through `safegit` (#1024): its overrides and built environment; the ssh command and credential helpers
         come from the user's global config, never the repository's. A push first needs an inert repository config."""
         folder = self.cwd or os.getcwd()
         try:
-            command, env = safegit.prepare(folder, *args, base=self.env, user_config=True, keep=GIT_KEEP_ENV)
-            safegit.recheck(folder, *args, user_config=True, base=self.env)  # the narrowest window before the exec
+            host = self.env.get("GH_HOST") or safegit.DEFAULT_GITHUB_HOST
+            command, env = safegit.prepare(
+                folder, *args, base=self.env, user_config=True, keep=GIT_KEEP_ENV, expect_repo=repo, github_host=host
+            )
+            # the narrowest window before the exec
+            safegit.recheck(folder, *args, user_config=True, base=self.env, expect_repo=repo, github_host=host)
         except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
             raise ShipError(EXIT_ERROR, str(error)) from None
         return self._call(command, env)
@@ -1560,7 +1564,7 @@ def open_pr(gh: Gh, repo: str, branch: str, base: str, title: str, issue: str) -
     sha = sha.strip()
     if code != 0 or not SHA.fullmatch(sha):
         raise ShipError(EXIT_ERROR, f"cannot read branch {branch}: {err.strip()[:200]}")
-    code, _o, err = gh.git_call("push", "-u", "origin", branch)
+    code, _o, err = gh.git_call("push", "-u", "origin", branch, repo=repo)
     if code != 0:
         raise ShipError(EXIT_ERROR, f"push failed: {err.strip()[:200]}")
     existing = gh.json("pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number")

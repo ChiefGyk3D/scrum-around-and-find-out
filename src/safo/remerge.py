@@ -60,9 +60,13 @@ _REDIRECTS = (  # variables that point git at another repository, index, config 
 )  # fmt: skip
 
 
-def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
+def git(
+    worktree: Path, *args: str, timeout: int = GIT_TIMEOUT, repo: str | None = None
+) -> subprocess.CompletedProcess[bytes]:
     """git on an agent worktree through `safegit` (no fsmonitor, no hooks, pinned git, built environment). A timeout
-    raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect."""
+    raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect. With `repo` (`owner/name`),
+    a fetch is refused unless every remote names that repository. Without it the remote is NOT checked: safo-remerge
+    has no repository to name unless it is given `--repo` (the one named opt-out; see docs/git-hardening.md)."""
     try:
         done = safegit.run(
             worktree,
@@ -72,6 +76,8 @@ def git(worktree: Path, *args: str, timeout: int = GIT_TIMEOUT) -> subprocess.Co
             timeout=timeout,
             user_config=True,  # the merge commit needs the user's identity; the repository still cannot reach it
             extra_env={"GIT_MERGE_AUTOEDIT": "no", "GIT_EDITOR": "true"},
+            expect_repo=repo,
+            allow_unchecked_remote=repo is None,
         )
     except gitconfig.GitConfigRefused as error:
         raise OSError(str(error)) from None
@@ -340,7 +346,12 @@ def _parse_argv(text: str) -> list[str] | None:
 
 
 def remerge(
-    worktree: Path, test_argv: list[str], test_timeout: int, *, resolvers: Mapping[str, Resolver] = RESOLVERS
+    worktree: Path,
+    test_argv: list[str],
+    test_timeout: int,
+    *,
+    resolvers: Mapping[str, Resolver] = RESOLVERS,
+    repo: str | None = None,
 ) -> int:
     out, err = sys.stdout, sys.stderr
     reason = _refusal(worktree)
@@ -350,7 +361,7 @@ def remerge(
         return EXIT_REFUSED
     head = _text(git(worktree, "rev-parse", "HEAD"))
     try:
-        return _transaction(worktree, head, test_argv, test_timeout, resolvers)
+        return _transaction(worktree, head, test_argv, test_timeout, resolvers, repo)
     except subprocess.TimeoutExpired:
         output.write(out, "a git step timed out; merge aborted")
         try:
@@ -360,10 +371,15 @@ def remerge(
 
 
 def _transaction(
-    worktree: Path, head: str, test_argv: list[str], test_timeout: int, resolvers: Mapping[str, Resolver]
+    worktree: Path,
+    head: str,
+    test_argv: list[str],
+    test_timeout: int,
+    resolvers: Mapping[str, Resolver],
+    repo: str | None = None,
 ) -> int:
     out = sys.stdout
-    if git(worktree, "fetch", "origin", "--quiet").returncode != 0:
+    if git(worktree, "fetch", "origin", "--quiet", repo=repo).returncode != 0:
         output.write(out, "git fetch origin failed; nothing changed")
         return EXIT_GIT
     merge = git(worktree, "merge", "--no-ff", "--no-commit", "origin/main")
@@ -412,6 +428,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--test-timeout", type=int, default=DEFAULT_TEST_TIMEOUT, help="seconds before the tests are killed"
     )
+    ap.add_argument("--repo", help="owner/name that every remote must name before the fetch (default: not checked)")
     try:
         args = ap.parse_args(argv)
     except SystemExit as stop:
@@ -432,7 +449,7 @@ def entry(argv: Sequence[str] | None = None) -> int:
         output.write(sys.stderr, "safo-remerge: the worktree is not a directory")
         return EXIT_USAGE
     try:
-        return remerge(args.worktree, test_argv, args.test_timeout)
+        return remerge(args.worktree, test_argv, args.test_timeout, repo=args.repo)
     except subprocess.TimeoutExpired:
         output.write(sys.stderr, "safo-remerge: a git step timed out")
         return EXIT_GIT

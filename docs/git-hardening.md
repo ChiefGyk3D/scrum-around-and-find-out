@@ -44,13 +44,35 @@ a checkout included, is refused. (`/usr/local/bin` is often group-writable, whic
 
 - a remote with more than one `url`, or more than one `pushurl`;
 - a `pushurl` with no `url`;
-- a `pushurl` that is not the same string as the `url`. Only a trailing slash, a trailing `.git` and the case of the
-  host may differ. Nothing else is normalized: `git@host:o/r` is not equated with `ssh://git@host/o/r` (git sends `o/r`,
+- a `pushurl` that is not the same string as the `url`. Only ONE trailing slash, then one trailing `.git`, and the case
+  of the host may differ (`.../o/r///` is not `.../o/r`). Nothing else is normalized: `git@host:o/r` is not equated with `ssh://git@host/o/r` (git sends `o/r`,
   relative to the home, for one and `/o/r` for the other), the user part is part of the identity (another account on
   the same host is another target), and a trailing-dot host, another port or an ipv6 form is a different url.
 
 `url.<base>.insteadOf` and `pushInsteadOf` are not on the inert list at all, so any repository that sets them is refused
 as an unknown key before this check.
+
+## A push or fetch goes only to the repository you asked for
+
+A repository's own config can name any host as `origin`. So `safegit.prepare` (and `recheck`, the last step before the
+exec) refuses `push`, `fetch`, `pull`, `ls-remote`, `remote`, `submodule`, `maintenance`, `fetch-pack` and `send-pack`
+unless the caller names the repository (`expect_repo`, `owner/name`) and EVERY `url` and `pushurl` of EVERY remote is
+exactly that repository on the GitHub host (`github.com`, or the `GH_HOST` the caller has): https, `ssh://` or scp-like
+ssh, no port, host compared case-insensitively, owner and name compared exactly, one optional `.git`. The repository
+operand of the command must be a configured remote, never a url. A local path, another host, another owner, another
+repository or an unknown repository is refused with the remote's name, before any network call.
+
+Call sites that reach another machine through git:
+
+- `ship.open_pr` pushes the branch through `Gh.git_call("push", ..., repo=repo)`. This is the only push in the code.
+  `Gh.git_call` always passes the selected repository and `GH_HOST`, so a caller that forgets `repo` is refused.
+- `remerge._transaction` runs `git fetch origin`. `safo-remerge` has no repository to name unless it is given
+  `--repo owner/name`, so by default its remote is **not checked** (`allow_unchecked_remote`, the one named opt-out,
+  set only there). A worktree whose `origin` was changed by untrusted code can therefore be fetched from and merged
+  until `--repo` is passed; use it. This is stated as a residual, not as fixed.
+- `heavy` and `action_trust` start no network command; if one is added, the default refuses it.
+- Other modules that run git for their own purposes (the runner check's anonymous `ls-remote` of a fixed URL) do not
+  use `safegit` and are not covered here.
 
 ## Residual risks, stated plainly
 

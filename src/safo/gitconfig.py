@@ -187,11 +187,11 @@ _HOST_SPLIT = re.compile(r"((?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^@/\s]*@)?)(\[[^\
 
 
 def url_target(value: str) -> str:
-    """The url as one comparable string: whitespace trimmed, then at most one trailing `/` run and one `.git` removed,
+    """The url as one comparable string: whitespace trimmed, then at most ONE trailing `/` and then at most one `.git`,
     and the host (only) lower-cased. Nothing else is normalized: scp-like `host:o/r` is never equated with
     `ssh://host/o/r` (git sends `o/r`, relative to the home, for one and `/o/r` for the other), the user part is part
     of the identity, a trailing-dot host or a port is a different target, and a local path is its own value."""
-    trimmed = value.strip().rstrip("/").removesuffix(".git")
+    trimmed = value.strip().removesuffix("/").removesuffix(".git")
     found = _HOST_SPLIT.fullmatch(trimmed)
     if found is None:
         return trimmed
@@ -259,3 +259,37 @@ def check_repo_config(
         if os.path.realpath(folder) != os.path.join(os.path.realpath(root), os.path.relpath(folder, root)):
             raise GitConfigRefused("a submodule folder resolves outside its place in the worktree; nothing was run")
         check_repo_config(run, folder, skip, depth + 1, max_depth, submodules, owner_local_paths)
+
+
+# The one shape a remote may have to be used for a push or fetch: github-style, no port, no query, no local path.
+_REPO_PART = r"[\w.-]+"
+_REMOTE_REPO_FORMS = (
+    re.compile(rf"https://(?P<host>[\w.-]+)/(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+    re.compile(rf"ssh://(?:[\w.-]+@)?(?P<host>[\w.-]+)/(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+    re.compile(rf"[\w.-]+@(?P<host>[\w.-]+):(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+)
+REPO_FORM = re.compile(r"[\w.-]+/[\w.-]+")
+
+
+def remote_url_is_repo(url: str, repo: str, host: str) -> bool:
+    """`url` names `repo` (exactly `owner/name`, one optional `.git`) on `host` (case-insensitive), over https, ssh://
+    or scp-like ssh, with no port. A local path, another host, another owner or another repository is not."""
+    for form in _REMOTE_REPO_FORMS:
+        found = form.fullmatch(url)
+        if found:
+            named = f"{found.group('owner')}/{found.group('name')}"
+            return found.group("host").lower() == host.lower() and named == repo
+    return False
+
+
+def check_remotes_match_repo(remotes: dict[str, list[str]], repo: str | None, host: str) -> None:
+    """Every url and pushurl of every configured remote must be `repo` on `host`, so whichever remote a push or fetch
+    uses (named, default, or all of them) it reaches the repository that was asked for and nothing else. Refuses, with
+    the remote's name, when `repo` is unknown or malformed."""
+    if repo is None or REPO_FORM.fullmatch(repo) is None:
+        raise GitConfigRefused("the repository to push to or fetch from is not known; nothing was run")
+    for name, urls in remotes.items():
+        for url in urls:
+            if not remote_url_is_repo(url, repo, host):
+                wanted = f"{output.line(repo[:80])} on {output.line(host[:80])}"
+                raise GitConfigRefused(f"remote {output.line(name[:60])} does not name {wanted}; nothing was run")

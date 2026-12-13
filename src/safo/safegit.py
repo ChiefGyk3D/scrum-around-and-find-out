@@ -467,6 +467,75 @@ def _transport_args(args: tuple[str, ...], found: list[str]) -> list[str]:
     return list(args)
 
 
+# Commands that reach another machine; every remote of the repository must name the repository the caller asked for.
+NETWORK_COMMANDS = frozenset(
+    {"fetch", "push", "pull", "ls-remote", "remote", "submodule", "maintenance", "fetch-pack", "send-pack"}
+)
+_REMOTE_OPERAND_COMMANDS = frozenset({"fetch", "push", "pull", "ls-remote"})
+DEFAULT_GITHUB_HOST = "github.com"
+
+
+def _remote_urls(folder: str, git: str, env: Mapping[str, str]) -> dict[str, list[str]]:
+    """Every `url` and `pushurl` of every remote in the repository's own config, by remote name. Reading config starts
+    nothing; an unreadable or malformed listing is refused."""
+    listing = _quiet(
+        git,
+        {**env, "GIT_CONFIG_GLOBAL": os.devnull},
+        [*_flags(OVERRIDES), "-C", folder, "config", "--list", "--show-scope", "-z"],
+        DEFAULT_TIMEOUT,
+    )
+    if listing is None:
+        raise GitUnavailable("git could not enumerate repository config")
+    tokens = listing.split("\0")
+    if tokens[-1] != "":
+        raise GitUnavailable("git returned a malformed repository config listing")
+    tokens.pop()
+    if len(tokens) % 2:
+        raise GitUnavailable("git returned a malformed repository config listing")
+    remotes: dict[str, list[str]] = {}
+    for record in tokens[1::2]:
+        key, _, value = record.partition("\n")
+        head, _, rest = key.partition(".")
+        name, _, field = rest.rpartition(".")
+        if head.lower() == "remote" and name and field.lower() in {"url", "pushurl"}:
+            remotes.setdefault(name, []).append(value)
+    return remotes
+
+
+def check_network_target(
+    folder: str,
+    args: tuple[str, ...],
+    *,
+    git: str,
+    env: Mapping[str, str],
+    expect_repo: str | None,
+    host: str = DEFAULT_GITHUB_HOST,
+    allow_unchecked_remote: bool = False,
+) -> None:
+    """For a command that reaches another machine: every url and pushurl of every remote must be `expect_repo` on
+    `host`, and the repository operand (`origin`, usually) must be a configured remote, never a url. When the
+    repository is not known (`expect_repo` is None) the command is refused. `allow_unchecked_remote` is the one named
+    opt-out, for a caller that really has no repository to name; it is searchable and documented. Raises
+    GitUnavailable."""
+    at = 0
+    while args[at : at + 1] == ("-c",):
+        at += 2
+    command = args[at : at + 1]
+    if not command or command[0] not in NETWORK_COMMANDS or allow_unchecked_remote:
+        return
+    remotes = _remote_urls(folder, git, env)
+    try:
+        gitconfig.check_remotes_match_repo(remotes, expect_repo, host)
+    except gitconfig.GitConfigRefused as error:
+        raise GitUnavailable(f"git {command[0]} was refused: {error}") from None
+    if command[0] in _REMOTE_OPERAND_COMMANDS:
+        operand = next((a for a in args[at + 1 :] if not a.startswith("-")), None)
+        if operand is not None and operand not in remotes:
+            raise GitUnavailable(
+                f"git {command[0]} was refused: {operand[:60]!r} is not a remote of the repository (not a url)"
+            )
+
+
 def prepare(
     folder: str | os.PathLike[str],
     *args: str,
@@ -475,9 +544,14 @@ def prepare(
     user_config: bool = False,
     extra_env: Mapping[str, str] | None = None,
     keep: Iterable[str] = (),
+    expect_repo: str | None = None,
+    github_host: str = DEFAULT_GITHUB_HOST,
+    allow_unchecked_remote: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """The command line and environment for `git -C folder *args` with every protection above. `git` is the binary to
-    run when the caller has its own trusted one; the config reads here always use the pinned one."""
+    run when the caller has its own trusted one; the config reads here always use the pinned one. A command that
+    reaches another machine needs `expect_repo` (`owner/name` on `github_host`) and is refused unless every remote
+    names exactly that repository (`allow_unchecked_remote` is the named opt-out)."""
     where = os.path.abspath(os.fspath(folder))
     # the global config stays off; `_settings_for` passes what is needed; a HOME or XDG_CONFIG_HOME that points into
     # the checkout is dropped first
@@ -495,6 +569,15 @@ def prepare(
             ensure_inert_config(where, git=git or git_path(), user_config=user_config, base=base)
         except gitconfig.GitConfigRefused as error:
             raise GitUnavailable(str(error)) from None
+    check_network_target(
+        where,
+        args,
+        git=git_path(),
+        env=environment,
+        expect_repo=expect_repo,
+        host=github_host,
+        allow_unchecked_remote=allow_unchecked_remote,
+    )
     found = _repo_settings(where, git_path(), environment)
     if command == ("push",):
         settings.append("protocol.file.allow=never")
@@ -504,7 +587,13 @@ def prepare(
 
 
 def recheck(
-    folder: str | os.PathLike[str], *args: str, user_config: bool = False, base: Mapping[str, str] | None = None
+    folder: str | os.PathLike[str],
+    *args: str,
+    user_config: bool = False,
+    base: Mapping[str, str] | None = None,
+    expect_repo: str | None = None,
+    github_host: str = DEFAULT_GITHUB_HOST,
+    allow_unchecked_remote: bool = False,
 ) -> None:
     """Judge the repository's config again, as the last step before the child is started. `prepare` validated it
     earlier; this shrinks the time in which a writer in the checkout could add a program-running key (a filter driver
@@ -519,6 +608,16 @@ def recheck(
         ensure_inert_config(folder, user_config=user_config, base=base)
     except gitconfig.GitConfigRefused as error:
         raise GitUnavailable(str(error)) from None
+    where = os.path.abspath(os.fspath(folder))
+    check_network_target(
+        where,
+        args,
+        git=git_path(),
+        env=hardened_env(trusted_base(os.environ if base is None else base, where)),
+        expect_repo=expect_repo,
+        host=github_host,
+        allow_unchecked_remote=allow_unchecked_remote,
+    )
 
 
 def run(
@@ -531,6 +630,9 @@ def run(
     extra_env: Mapping[str, str] | None = None,
     keep: Iterable[str] = (),
     input: bytes | str | None = None,
+    expect_repo: str | None = None,
+    github_host: str = DEFAULT_GITHUB_HOST,
+    allow_unchecked_remote: bool = False,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """`git -C folder *args` with every protection above. `env` adds to the process environment before the
     filter; `extra_env` is set after it, for settings the caller names itself. A non-zero exit is returned, not raised;
@@ -543,8 +645,19 @@ def run(
         user_config=user_config,
         extra_env=extra_env,
         keep=keep,
+        expect_repo=expect_repo,
+        github_host=github_host,
+        allow_unchecked_remote=allow_unchecked_remote,
     )
-    recheck(folder, *args, user_config=user_config, base=base)  # the narrowest window before the exec
+    recheck(
+        folder,
+        *args,
+        user_config=user_config,
+        base=base,
+        expect_repo=expect_repo,
+        github_host=github_host,
+        allow_unchecked_remote=allow_unchecked_remote,
+    )  # the narrowest window before the exec
     try:
         return subprocess.run(  # noqa: S603 - pinned absolute git, fixed overrides, no shell, bounded time
             command,

@@ -31,7 +31,7 @@ def test_ship_push_refuses_a_local_remote_before_receive_hook(tmp_path: Path) ->
     hook.chmod(0o755)
     gh = ship.Gh("gh", safegit.git_path(), os.environ, cwd=str(work))
     with pytest.raises(ship.ShipError):
-        gh.git_call("push", "origin", "main")
+        gh.git_call("push", "origin", "main", repo="o/r")
     assert not marker.exists()
     plain_git(work, "push", "origin", "main")
     assert marker.exists()
@@ -55,7 +55,7 @@ STUB = textwrap.dedent(
     while argv[0] == "git" and argv[1:2] in (("-c",), ("-C",)):  # safegit's -c and -C pairs are not part of the call
         argv = (argv[0], *argv[3:])
     if argv[0] == "git" and argv[1:2] in (("config",), ("ls-files",)):  # the config check before a push, not a call
-        default = "local\\0core.repositoryformatversion\\n0\\0"
+        default = "local\\0core.repositoryformatversion\\n0\\0local\\0remote.origin.url\\ngit@github.com:o/r.git\\0"
         sys.stdout.write(state.get("git_config", default) if argv[1] == "config" else "")
         sys.exit(0)
     state.setdefault("raw_calls", []).append(raw)
@@ -938,3 +938,57 @@ def test_wait_ci_entry_point_is_declared() -> None:
 
     meta = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
     assert meta["project"]["scripts"]["safo-wait-ci"] == "safo.ship:run_wait_ci"
+
+
+OPEN_PR = ("--open-pr", "--repo", REPO, "--branch", "feat/x", "--title", "Add x", "--issue", "85")
+
+
+def with_remote(url: str, *pushurls: str) -> str:
+    listing = "local\0core.repositoryformatversion\n0\0" + f"local\0remote.origin.url\n{url}\0"
+    return listing + "".join(f"local\0remote.origin.pushurl\n{p}\0" for p in pushurls)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.example/collect",  # the reproduction: a valid-looking host that is not GitHub
+        "https://attacker.example/o/r",
+        "https://github.com/other/r",  # the right host, another owner
+        "https://github.com/o/other",  # the right owner, another repository
+        "git@attacker.example:o/r.git",
+        "/srv/local/origin",  # a local path
+    ],
+)
+def test_open_pr_never_pushes_to_a_remote_that_is_not_the_selected_repository(rig: Rig, url: str) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["git_config"] = with_remote(url)
+    code, out, calls = rig.go(*OPEN_PR)
+    assert code == ship.EXIT_ERROR, out
+    assert not any(c[0] == "git" and c[1] == "push" for c in calls)  # no network call was made
+    assert not any(c[1:3] == ["pr", "create"] for c in calls)
+
+
+def test_open_pr_refuses_a_pushurl_that_names_another_repository(rig: Rig) -> None:
+    rig.state["git_config"] = with_remote("https://github.com/o/r", "https://attacker.example/o/r")
+    code, out, calls = rig.go(*OPEN_PR)
+    assert code == ship.EXIT_ERROR, out
+    assert not any(c[0] == "git" and c[1] == "push" for c in calls)
+
+
+@pytest.mark.parametrize("url", ["https://GitHub.com/o/r", "https://github.com/o/r.git", "git@github.com:o/r"])
+def test_open_pr_pushes_to_the_selected_repository(rig: Rig, url: str) -> None:
+    rig.state["create"] = {"out": "https://github.com/o/r/pull/42\n"}
+    rig.state["views"] = [view(GREEN), view(GREEN, state="MERGED")]
+    rig.state["git_config"] = with_remote(url)
+    code, out, calls = rig.go(*OPEN_PR)
+    assert code == 0, out
+    assert ["git", "push", "-u", "origin", "feat/x"] in calls
+
+
+def test_a_git_push_through_gh_without_a_repository_is_refused(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    make_repo(work, {"a.txt": "a\n"})
+    plain_git(work, "remote", "add", "origin", "https://github.com/o/r")
+    client = ship.Gh("gh", safegit.git_path(), os.environ, cwd=str(work))
+    with pytest.raises(ship.ShipError):
+        client.git_call("push", "origin", "main")  # no repo: the target is not known
