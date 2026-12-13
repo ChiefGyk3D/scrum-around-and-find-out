@@ -59,6 +59,7 @@
 - [Local LLM](local-llm.md)
 - [Local drafts](local-draft.md)
 - [Local evaluation](local-eval.md)
+- [Coding model benchmark design](model-benchmark.md)
 - [Testing model clients](testing-model-clients.md)
 - [Heavy-work offload](heavy-offload.md)
 - [Gemini](gemini.md)
