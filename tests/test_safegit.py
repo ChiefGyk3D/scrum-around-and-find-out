@@ -340,9 +340,7 @@ def test_missing_indexed_submodule_is_refused(tmp_path: Path) -> None:
 def test_push_disables_file_transport(tmp_path: Path) -> None:
     repo, _ = booby_repo(tmp_path)
     plain(repo, "config", "--unset", "core.fsmonitor")
-    command, _ = safegit.prepare(
-        repo, "push", "origin", base=os.environ, user_config=True, allow_unchecked_remote=True
-    )
+    command, _ = safegit.prepare(repo, "push", "origin", base=os.environ, user_config=True, allow_unchecked_remote=True)
     assert "protocol.file.allow=never" in command
 
 
