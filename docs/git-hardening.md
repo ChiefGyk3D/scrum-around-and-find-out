@@ -62,6 +62,15 @@ ssh, no port, host compared case-insensitively, owner and name compared exactly,
 operand of the command must be a configured remote, never a url. A local path, another host, another owner, another
 repository or an unknown repository is refused with the remote's name, before any network call.
 
+Submodules have remotes of their own (`.gitmodules`, `submodule.<n>.url`, the remotes inside each submodule's git
+directory), and a fetch, pull or push that recurses would reach them. Chasing those urls is a losing game, so the
+recursion is removed by construction: the child always carries `fetch.recurseSubmodules=false`, `submodule.recurse=false`
+and `push.recurseSubmodules=no` (and `protocol.file.allow=never` on a checked network command); `git submodule` is refused
+with the reason "submodule operations are not allowed through safegit"; so is any `--recurse-submodules` or
+`--recurse-submodules=...` argument on fetch, pull or push, and so is a caller `-c` that turns recursion back on.
+`--no-recurse-submodules` is fine. These refusals apply wherever the network check is active, which is everywhere except
+the named remerge opt-out below; the forced overrides apply to every call.
+
 Call sites that reach another machine through git:
 
 - `ship.open_pr` pushes the branch through `Gh.git_call("push", ..., repo=repo)`. This is the only push in the code.

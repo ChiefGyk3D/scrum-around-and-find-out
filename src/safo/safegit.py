@@ -71,6 +71,10 @@ OVERRIDES: tuple[str, ...] = (
     "diff.external=",
     "uploadpack.packObjectsHook=",
     "interactive.diffFilter=cat",  # `add -p` pipes the diff through this program; `cat` is the neutral filter
+    # a submodule has remotes of its own that no check of this repository's remotes covers: never recurse into them
+    "fetch.recurseSubmodules=false",
+    "submodule.recurse=false",
+    "push.recurseSubmodules=no",
 )
 # Repository-set keys by (section, name), any subsection, and the harmless value to put over them.
 NEUTRAL: dict[tuple[str, str], str] = {
@@ -523,6 +527,15 @@ def check_network_target(
     command = args[at : at + 1]
     if not command or command[0] not in NETWORK_COMMANDS or allow_unchecked_remote:
         return
+    # a submodule has remotes of its own that the check below does not see: no submodule command, no recursion flag,
+    # and no caller `-c` that turns recursion back on (the forced overrides already switch it off)
+    if command[0] == "submodule":
+        raise GitUnavailable("git submodule was refused: submodule operations are not allowed through safegit")
+    for key in args[1:at:2]:
+        if "recurse" in key.partition("=")[0].lower() and "submodule" in key.lower():
+            raise GitUnavailable(f"git {command[0]} was refused: submodule operations are not allowed through safegit")
+    if any(a.startswith("--recurse-submodules") for a in args[at + 1 :]):
+        raise GitUnavailable(f"git {command[0]} was refused: submodule operations are not allowed through safegit")
     remotes = _remote_urls(folder, git, env)
     try:
         gitconfig.check_remotes_match_repo(remotes, expect_repo, host)
@@ -579,8 +592,8 @@ def prepare(
         allow_unchecked_remote=allow_unchecked_remote,
     )
     found = _repo_settings(where, git_path(), environment)
-    if command == ("push",):
-        settings.append("protocol.file.allow=never")
+    if command == ("push",) or (command and command[0] in NETWORK_COMMANDS and not allow_unchecked_remote):
+        settings.append("protocol.file.allow=never")  # a checked remote is never a local path
     return argv(
         "-C", where, *_transport_args(args, found), git=git or git_path(), settings=[*settings, *found]
     ), environment

@@ -1046,3 +1046,49 @@ def test_the_recheck_refuses_a_remote_changed_after_prepare(tmp_path: Path, monk
     monkeypatch.setattr(safegit, "prepare", racing_prepare)
     with pytest.raises(safegit.GitUnavailable):
         safegit.run(repo, "ls-remote", "origin", expect_repo="o/r", timeout=5)
+
+
+# -- submodules have remotes of their own -------------------------------------------------------------------------
+
+NO_RECURSION = ("fetch.recurseSubmodules=false", "submodule.recurse=false", "push.recurseSubmodules=no")
+
+
+@pytest.mark.parametrize("command", ["fetch", "push", "pull"])
+def test_the_forced_config_switches_submodule_recursion_off(tmp_path: Path, command: str) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    built, _ = safegit.prepare(repo, command, "origin", base=os.environ, expect_repo="o/r")
+    pairs = [built[i + 1] for i, word in enumerate(built) if word == "-c"]
+    for setting in (*NO_RECURSION, "protocol.file.allow=never"):
+        assert setting in pairs, setting
+    assert built.index("origin") > max(i for i, word in enumerate(built) if word == "-c")  # before the arguments
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("submodule", "update", "--init"),
+        ("submodule", "status"),
+        ("fetch", "--recurse-submodules", "origin"),
+        ("fetch", "--recurse-submodules=yes", "origin"),
+        ("fetch", "origin", "--recurse-submodules=on-demand"),
+        ("pull", "--recurse-submodules", "origin"),
+        ("push", "--recurse-submodules=on-demand", "origin", "main"),
+        ("-c", "fetch.recurseSubmodules=true", "fetch", "origin"),
+        ("-c", "submodule.recurse=true", "pull", "origin"),
+    ],
+)
+def test_submodule_operations_are_refused_with_a_named_reason(tmp_path: Path, args: tuple[str, ...]) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    with pytest.raises(safegit.GitUnavailable, match="submodule operations are not allowed through safegit"):
+        safegit.prepare(repo, *args, base=os.environ, expect_repo="o/r")
+
+
+def test_a_normal_fetch_pull_and_push_are_unaffected_by_the_submodule_rules(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    for args in (
+        ("fetch", "origin", "--quiet"),
+        ("fetch", "--no-recurse-submodules", "origin"),
+        ("pull", "--ff-only", "origin"),
+        ("push", "-u", "origin", "feat/x"),
+    ):
+        safegit.prepare(repo, *args, base=os.environ, expect_repo="o/r")
