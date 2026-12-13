@@ -505,7 +505,7 @@ def test_approval_key_sources_and_invalid_paths(tmp_path: Path, monkeypatch: pyt
         io.StringIO(), {"HOME": str(tmp_path), "SAFO_APPROVAL_KEY": str(keys[1])}, dt.datetime.now(dt.UTC)
     )
     assert _signing_key(ctx, args) == str(keys[0])
-    args.key = ""
+    args.key = None  # absent; an empty --key is now explicit and invalid (see test_approve_scan.py)
     assert _signing_key(ctx, args) == str(keys[1])
     ctx = LocalContext(io.StringIO(), {"HOME": str(tmp_path)}, dt.datetime.now(dt.UTC))
     assert _signing_key(ctx, args) == str(keys[2])
