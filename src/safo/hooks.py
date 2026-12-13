@@ -821,7 +821,8 @@ def check_dispatch(
         rules.append(paceroute.PACE_ROUTE)
         reasons.append("pace-route: the routing check failed, so the brief is blocked")
     try:
-        gemini_findings = findings(prompt, approval_check, terms, deadline)
+        # #1059: an Agent prompt is prose, never run; the surface-less shell-line rule is for commands only
+        gemini_findings = findings(prompt, approval_check, terms, deadline, prose=True)
     except Exception:  # a check that cannot finish blocks: it never allows
         gemini_findings = [
             (GEMINI_PAID, "the Gemini check failed, so the brief is blocked"),

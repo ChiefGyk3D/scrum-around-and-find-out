@@ -1375,7 +1375,11 @@ def gemini_reasons(ctx: LocalContext, tool_input: dict[str, Any], deadline: floa
         from safo.geminibrief import findings  # deferred: it loads the Gemini mode, which the entry must not at import
 
         found = findings(
-            prompt if isinstance(prompt, str) else "", approval_checker(ctx), private_terms_provider, deadline
+            prompt if isinstance(prompt, str) else "",
+            approval_checker(ctx),
+            private_terms_provider,
+            deadline,
+            prose=True,  # #1059: an Agent prompt is text, never run; only a Bash command is executed
         )
     except Exception:
         return GEMINI_CHECK_FAILED

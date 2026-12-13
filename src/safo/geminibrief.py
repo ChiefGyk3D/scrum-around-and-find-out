@@ -224,12 +224,16 @@ def findings(
     check: ApprovalCheck | None = None,
     terms: TermsSource = (),
     deadline: float | None = None,
+    prose: bool = False,
 ) -> list[tuple[str, str]]:
-    """(rule, reason) for each Gemini rule the brief breaks, at most one entry per rule. Fails closed on a timeout."""
-    if not relevant(prompt):
+    """(rule, reason) for each Gemini rule the brief breaks, at most one entry per rule. Fails closed on a timeout.
+    `prose=True` (#1059) is for the text of an Agent prompt, which is never run: the rule that reads a risk word on a
+    line built by an expansion, with no Gemini word on the page, is skipped. In that mode a flow denial also names the
+    matched text (a truncated token); the default keeps every message free of brief text (#264)."""
+    if not relevant(prompt, prose):
         return []  # nothing in the brief can name Gemini, so there is nothing to time out on
     try:
-        return _findings(prompt, check, terms, deadline)
+        return _findings(prompt, check, terms, deadline, prose)
     except TimeoutError:
         return list(_FAIL_CLOSED)
 
@@ -277,7 +281,7 @@ def normalized(text: str) -> str:
     return "\n".join(_views(line)[2] for line in _join(text).splitlines())
 
 
-def relevant(text: str) -> bool:
+def relevant(text: str, prose: bool = False) -> bool:
     """False only when no detector could possibly fire. It runs the detector patterns over the very views `_scan_line`
     builds, link targets included: the decode detector reads the text with its backslashes, every other one the cleaned
     lower case text. Words built with escapes (ANSI-C quoting, `printf -v`, hex or octal escapes) make a brief relevant
@@ -286,7 +290,8 @@ def relevant(text: str) -> bool:
     for line in _join(text).splitlines():
         norm, _, low, pre_low, pre_raw = _views(line)
         raw = norm.lower()
-        if _risk_line(norm, low) or has_route_hint(low) or has_route_hint(pre_low):
+        # #1059: in prose (an Agent prompt) the surface-less risk line is no prefilter: it is never run
+        if (not prose and _risk_line(norm, low)) or has_route_hint(low) or has_route_hint(pre_low):
             return True
         for name, pattern in PREFILTER:
             if name == "conceal":
@@ -1224,8 +1229,11 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
     return marker and _expands(text)
 
 
-def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
-    """The constructs that hide where a command comes from. Time is checked once per line; nothing is expanded."""
+def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> list[Construct]:
+    """The constructs that hide where a command comes from. Time is checked once per line; nothing is expanded.
+    `prose` is True only for the text of an Agent prompt (#1059), which is never run: the one line rule that needs no
+    Gemini word on the page (a risk word on a line whose command is built by an expansion) is skipped then. Every
+    rule that names the provider, the broker client, the paid config, the vendor host or the SDK still applies."""
     found: list[Construct] = []
     stripped: list[str] = []
     names: set[str] = set()
@@ -1261,7 +1269,7 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else ""):
                 found.append(("an assignment from an expansion", number, "standalone"))
         at_command = _expansion_at_command(views[0])
-        if _risk_line(views[0], low):
+        if not prose and _risk_line(views[0], low):
             found.append(
                 ("a Gemini option or action on a line whose command is built by an expansion", number, "always")
             )
@@ -1288,8 +1296,35 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
     return found
 
 
+TOKEN_CAP = 40  # the most characters of matched brief text a denial shows
+_TOKEN_PATTERNS = (
+    _RISK_OPTION,
+    re.compile(r"\$\{[^}\s]{0,30}\}?|\$\([^)]{0,30}\)?|\$[\w@*#?!-]{1,30}"),
+    re.compile(r"`[^`]{0,30}`?"),
+    re.compile(r"\{[^{}\s]{0,30}\}?"),
+)
+
+
+def _token_note(lines: list[str], number: int) -> str:
+    """` (matched text "...")` naming the first token of the line that a line rule reads (#1059), so the denial says
+    what matched and not only the line. Truncated to TOKEN_CAP characters, printable ASCII only, and left out when the
+    token or its line is shaped like a secret, so a denial never prints a secret value."""
+    if not 1 <= number <= len(lines) or len(lines[number - 1]) > LINE_CAP:
+        return ""
+    line = lines[number - 1]
+    if has_secret_shape(line):
+        return ""
+    text = _views(line)[0]
+    for pattern in _TOKEN_PATTERNS:
+        found = pattern.search(text)
+        if found:
+            token = "".join(c if " " <= c <= "~" and c != '"' else "?" for c in found.group(0)[:TOKEN_CAP])
+            return f' (matched text "{token}")'
+    return ""
+
+
 def _findings(
-    prompt: str, check: ApprovalCheck | None, terms: TermsSource, deadline: float | None
+    prompt: str, check: ApprovalCheck | None, terms: TermsSource, deadline: float | None, prose: bool = False
 ) -> list[tuple[str, str]]:
     def tick() -> None:
         if deadline is not None and time.monotonic() > deadline:
@@ -1306,7 +1341,7 @@ def _findings(
     flags: dict[str, int] = {}
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
-    constructs = _flows(lines, tick)
+    constructs = _flows(lines, tick, prose)
     named = bool(re.search(r"\bsafo\b", whole) and re.search(r"\bgemini\b", whole))
     surface = bool(
         re.search(r"\b(?:safo|gemini)\b", whole)
@@ -1324,12 +1359,14 @@ def _findings(
             or (kind == "weak" and weak_on)
             or (kind == "standalone" and standalone_on)
         ):
+            note = _token_note(lines, number) if prose else ""
             steps.append(
                 Step(
                     unreadable=True,
                     line=number,
-                    why=f"the brief uses {name}, so it cannot be read as one command; a Gemini command built from "
-                    "variables, escapes or substitutions is blocked by design: write one plain command",
+                    why=f"the brief uses {name}{note}, so it cannot be read as one command; "
+                    "a Gemini command built from variables, escapes or substitutions is blocked by design: write one "
+                    "plain command",
                 )
             )
             break
