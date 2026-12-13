@@ -2,12 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
+unsafe=0
+if [[ ${1:-} == --allow-network-unsafe ]]; then
+    unsafe=1
+    shift
+fi
 if [[ $# -lt 3 || $# -gt 4 ]]; then
-    printf 'Usage: %s START_COMMIT FIX_COMMIT "SCORING COMMAND" [TEST_PATHS]\n' "$0" >&2
+    printf 'Usage: %s [--allow-network-unsafe] START_COMMIT FIX_COMMIT "SCORING COMMAND" [TEST_PATHS]\n' "$0" >&2
     exit 2
 fi
 if [[ $3 =~ (^|[^[:alnum:]_])(curl|wget|nc|ssh|gh)([^[:alnum:]_]|$) ]]; then
     printf 'Scoring command contains a prohibited network tool.\n' >&2
+    exit 2
+fi
+isolation=()
+if unshare -rn true >/dev/null 2>&1; then
+    isolation=(unshare -rn)
+elif ((unsafe == 0)); then
+    printf 'Network isolation unavailable; use --allow-network-unsafe to run without it.\n' >&2
     exit 2
 fi
 root=$(git rev-parse --show-toplevel)
@@ -19,6 +31,20 @@ case ${TMPDIR:-.} in
         exit 2
         ;;
 esac
+resolved=$(realpath -m -- "$base")
+if [[ $resolved != "$root/"* ]]; then
+    printf 'TMPDIR resolves outside the worktree.\n' >&2
+    exit 2
+fi
+component=$root
+IFS=/ read -r -a scratch_components <<<"${TMPDIR:-.}/.scratch-bench"
+for part in "${scratch_components[@]}"; do
+    component="$component/$part"
+    if [[ -L $component ]]; then
+        printf 'Symlink in TMPDIR scratch path.\n' >&2
+        exit 2
+    fi
+done
 mkdir -p "$base"
 scratch=$(mktemp -d "$base/task.XXXXXXXX")
 cleanup() {
@@ -66,7 +92,7 @@ run_one() {
         done
     fi
     set +e
-    (cd "$dir" && env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir" timeout "${BENCH_TIMEOUT:-300}" bash -c "$3") >"$dir.output" 2>&1
+    (cd "$dir" && env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir" timeout "${BENCH_TIMEOUT:-300}" "${isolation[@]}" bash -c "$3") >"$dir.output" 2>&1
     code=$?
     set -e
     last=$(tail -n 1 "$dir.output")

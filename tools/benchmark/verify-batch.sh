@@ -18,6 +18,10 @@ fi
 input=$1
 output=$2
 cap=${3:-5400}
+if [[ $(realpath -m -- "$input") == "$(realpath -m -- "$output")" ]]; then
+    printf 'Candidates and results must be different paths.\n' >&2
+    exit 2
+fi
 verifier=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/verify-task.sh
 root=$(git rev-parse --show-toplevel)
 cd "$root"

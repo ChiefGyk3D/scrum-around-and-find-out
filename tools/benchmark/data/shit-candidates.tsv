@@ -1,7 +1,6 @@
 6792e4660ac8ee349de36338f4cc7a87aea05a61	6b64222bdcf77b62a8292dfa601341a792435701	test	185	python3 -m unittest discover -s tests -p test_store.py -q	tests/test_store.py	shit/store.py
 d103754a319d3b3e8e740c18a5d4c27a1ce3e130	f02b0d0de0420716df9b47f2c5c638b82bd8cfeb	test	270	python3 -m unittest discover -s tests -p test_gate_signature.py -q	tests/test_gate_signature.py	shit/gate_store.py,shit/store.py
 2c16c3c1f8f52ac1bfe43d44533ee3751218a413	cb856e31fc0803ec1da1b1d6f4e0ef89b7ba9185	fix	353	python3 -m unittest discover -s tests -p test_docs.py -q	tests/test_docs.py	tools/mvp_percent.py
-b9d50bdd6b5b6810831a386a4f5a626813422936	99afb6e140f0e2c38d1ec10081eee0f720e1283a	docs	178	python3 -m unittest discover -s tests -p _helpers.py -q	tests/_helpers.py	shit/modelout.py
 d43fc63c0f2b294a50dbbcf5deb02f2a44a8c2ee	a7a061e94a364c3e690cdad6060faaa6a251f47f	fix	312	python3 -m unittest discover -s tests -p test_attach.py -q	tests/test_attach.py	shit/cli.py,shit/cli_attach.py,shit/cli_tasks.py,shit/store.py
 73c1aff2d734a1c4e68106e2254772eff0f86671	cbcc492d7eccde654cfc19f27c51046b0e08f539	fix	190	python3 -m unittest discover -s tests -p test_doctor.py -q	tests/test_doctor.py	shit/cli_doctor.py
 cbcc492d7eccde654cfc19f27c51046b0e08f539	1c29cf75ecbbb53b395c47a0a0f9308f041d35b1	fix	377	python3 -m unittest discover -s tests -p test_doctor.py -q	tests/test_doctor.py	shit/cli.py,shit/cli_doctor.py
@@ -26,4 +25,3 @@ c82b37a00153999f17a65d4c86342923652692bc	4b5f3eca7aeb25f2bf5dcad260c21d93fb67d2f
 905fd235d92b002d4ec2c59c9d0cdd782a7b2559	bd47c00ab327939e257cf5bf035578e65615077e	feature	309	python3 -m unittest discover -s tests -p test_yardstick.py -q	tests/test_yardstick.py	shit/config.py,shit/yardstick.py
 0575499056bc2dc8342057e1ffa21f93928f3f29	f04aa093330631e971f0f782911ae1293bc7aa72	docs	36	python3 -m unittest discover -s tests -p test_adapters.py -q	tests/test_adapters.py	shit/adapters/copilot.py
 f04aa093330631e971f0f782911ae1293bc7aa72	072afdd3344224a11959e2ae6c8a474e239e8c26	feature	303	python3 -m unittest discover -s tests -p test_config.py -q	tests/test_config.py	shit/check.py,shit/config.py
-3b294a53c019466e25febce93a74baf4a8f235cf	2388b3dd18301afc202de109e20eccd4986ffb20	test	347	python3 -m unittest discover -s tests -p _helpers.py -q	tests/_helpers.py	shit/log.py,shit/project.py,shit/task.py

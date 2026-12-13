@@ -23,7 +23,7 @@ max_lines, max_commits = map(int, sys.argv[3:])
 def git(*args):
     return subprocess.check_output(["git", *args], text=True, errors="surrogateescape")
 def is_test(path):
-    return path.startswith("tests/") or re.search(r"(^|/)test_[^/]*\.py$|\.bats$", path) is not None
+    return re.fullmatch(r"(?:test_.*\.py|.*_test\.py|.*\.bats|test_.*\.sh|.*_test\.sh)", path.rsplit("/", 1)[-1]) is not None
 def blocked(path):
     return re.search(r"hooks|guard|approval|token|secret|credential|\.github/workflows|agents\.yaml|settings", path, re.I) is not None
 
@@ -70,7 +70,9 @@ with open(output, "w", encoding="utf-8") as out:
                     command = 'python3 -m pytest -x -q ' + test
                 else:
                     continue
-            elif test.endswith(('.sh', '.bash')):
+            elif test.endswith('.bats'):
+                command = 'bats ' + test
+            elif test.endswith('.sh'):
                 command = 'bash ' + test
             else:
                 continue
