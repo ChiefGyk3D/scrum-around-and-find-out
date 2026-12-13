@@ -534,7 +534,10 @@ def check_network_target(
     for key in args[1:at:2]:
         if "recurse" in key.partition("=")[0].lower() and "submodule" in key.lower():
             raise GitUnavailable(f"git {command[0]} was refused: submodule operations are not allowed through safegit")
-    if any(a.startswith("--recurse-submodules") for a in args[at + 1 :]):
+    # git accepts any unambiguous abbreviation of a long option, so the whole `--rec...` family is refused (not just the
+    # full spelling), and `--no-rec...` is accepted only when it is exactly `--no-recurse-submodules`
+    recursion_words = [a for a in args[at + 1 :] if a.startswith("--rec") or a.startswith("--no-rec")]
+    if any(a != "--no-recurse-submodules" for a in recursion_words):
         raise GitUnavailable(f"git {command[0]} was refused: submodule operations are not allowed through safegit")
     remotes = _remote_urls(folder, git, env)
     try:

@@ -1071,6 +1071,13 @@ def test_the_forced_config_switches_submodule_recursion_off(tmp_path: Path, comm
         ("fetch", "--recurse-submodules", "origin"),
         ("fetch", "--recurse-submodules=yes", "origin"),
         ("fetch", "origin", "--recurse-submodules=on-demand"),
+        ("fetch", "--rec", "origin"),  # git accepts any unambiguous abbreviation of a long option
+        ("fetch", "--recurse", "origin"),
+        ("fetch", "--recurse-sub=yes", "origin"),
+        ("pull", "--recurse-submodule", "origin"),
+        ("push", "--rec=on-demand", "origin", "main"),
+        ("fetch", "--no-rec", "origin"),
+        ("fetch", "--no-recurse-sub", "origin"),
         ("pull", "--recurse-submodules", "origin"),
         ("push", "--recurse-submodules=on-demand", "origin", "main"),
         ("-c", "fetch.recurseSubmodules=true", "fetch", "origin"),
@@ -1087,7 +1094,7 @@ def test_a_normal_fetch_pull_and_push_are_unaffected_by_the_submodule_rules(tmp_
     repo = remote_repo(tmp_path, "https://github.com/o/r")
     for args in (
         ("fetch", "origin", "--quiet"),
-        ("fetch", "--no-recurse-submodules", "origin"),
+        ("fetch", "--no-recurse-submodules", "origin"),  # only the full spelling of the negative form
         ("pull", "--ff-only", "origin"),
         ("push", "-u", "origin", "feat/x"),
     ):

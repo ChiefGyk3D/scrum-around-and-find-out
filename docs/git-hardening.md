@@ -68,7 +68,7 @@ recursion is removed by construction: the child always carries `fetch.recurseSub
 and `push.recurseSubmodules=no` (and `protocol.file.allow=never` on a checked network command); `git submodule` is refused
 with the reason "submodule operations are not allowed through safegit"; so is any `--recurse-submodules` or
 `--recurse-submodules=...` argument on fetch, pull or push, and so is a caller `-c` that turns recursion back on.
-`--no-recurse-submodules` is fine. These refusals apply wherever the network check is active, which is everywhere except
+only the exact `--no-recurse-submodules` is accepted, because git takes any unambiguous abbreviation of a long option and so the whole `--rec...` and `--no-rec...` families are refused. These refusals apply wherever the network check is active, which is everywhere except
 the named remerge opt-out below; the forced overrides apply to every call.
 
 Call sites that reach another machine through git:

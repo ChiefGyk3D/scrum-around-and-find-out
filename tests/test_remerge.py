@@ -353,10 +353,12 @@ def test_a_git_timeout_mid_merge_restores_the_tree(tmp_path: Path, monkeypatch: 
     head = git(work, "rev-parse", "HEAD")
     real = remerge.git
 
-    def slow(worktree: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+    def slow(
+        worktree: Path, *args: str, timeout: int = 120, repo: str | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
         if args[:1] == ("ls-files",):
             raise subprocess.TimeoutExpired("git", timeout)
-        return real(worktree, *args, timeout=timeout)
+        return real(worktree, *args, timeout=timeout, repo=repo)
 
     monkeypatch.setattr(remerge, "git", slow)
     code = remerge.remerge(work, [PY, "-c", "pass"], 5)
