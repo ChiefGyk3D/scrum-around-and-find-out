@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Approve with no key named tries every enrolled, unrevoked key that has a local handle."""
+
+import base64
+import datetime as dt
+import io
+import os
+from pathlib import Path
+
+import pytest
+
+from safo import cli, geminisign, hooks, keyapproval
+from safo.agentsfile import AgentsFile
+from safo.modes import approve
+
+
+class Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _field(value: bytes) -> bytes:
+    return len(value).to_bytes(4, "big") + value
+
+
+class Setup:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path.chmod(0o700)
+        self.home = tmp_path
+        ssh = tmp_path / ".ssh"
+        ssh.mkdir(mode=0o700)
+        self.now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        self.prints: dict[str, str] = {}
+        lines = []
+        for n in (1, 2):
+            blob = _field(b"sk-ssh-ed25519@openssh.com") + _field(bytes([n]) * 32) + _field(b"ssh:test")
+            enc = base64.b64encode(blob).decode()
+            self.prints[f"key{n}"] = geminisign.fingerprint_of(blob)
+            lines.append(
+                f'# safo: key{n} require-pin\nkey{n} namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" '
+                f"sk-ssh-ed25519@openssh.com {enc} user@host\n"
+            )
+            (ssh / f"safo-model-approval-{n}").write_text("handle")
+            (ssh / f"safo-model-approval-{n}").chmod(0o600)
+            (ssh / f"safo-model-approval-{n}.pub").write_text(f"sk-ssh-ed25519@openssh.com {enc} user@host\n")
+        self.signers = tmp_path / "signers"
+        self.revoked = tmp_path / "revoked"
+        self.signers.write_text("".join(lines))
+        self.revoked.write_text("")
+        monkeypatch.setattr(hooks, "MODEL_SIGNERS", self.signers)
+        monkeypatch.setattr(hooks, "MODEL_REVOKED", self.revoked)
+        monkeypatch.setattr(approve, "TRUST_OWNER_UID", os.getuid())
+        monkeypatch.setattr(approve, "TRUST_WALK_ROOT", tmp_path)
+        monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+        monkeypatch.setattr(approve, "load_agents_for", lambda *args: AgentsFile((), (), (), ()))
+        monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+        monkeypatch.setattr(approve, "_clock", lambda: self.now)
+        self.store = keyapproval.Store(tmp_path / ".local/state/safo/model-approvals", self.signers, self.revoked)
+        self.challenge = self.store.challenge("model-a", "brief", self.now)
+        self.calls: list[str] = []
+        self.puts: list[str] = []
+        monkeypatch.setattr(keyapproval.Store, "put", lambda s, payload, sig: self.puts.append(sig) or "id1")
+
+    def sign_with(self, monkeypatch: pytest.MonkeyPatch, working: set[str]) -> None:
+        def sign(key: str, payload: bytes, *args: object) -> str:
+            self.calls.append(Path(key).name)
+            if Path(key).name not in working:
+                raise geminisign.WrongSecurityKey.for_label(None)
+            return "signature"
+
+        monkeypatch.setattr(geminisign, "sign", sign)
+
+    def run(self, extra: list[str] | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        out, err = Terminal(), io.StringIO()
+        code = cli.main(
+            ["approve", self.challenge.id, *(extra or [])],
+            env={"HOME": str(self.home), **(env or {})},
+            out=out,
+            err=err,
+            stdin=Terminal("y\nreason\n"),
+            now=self.now,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+
+def test_second_key_signs_without_key_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-2"})
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-1", "safo-model-approval-2"]
+    assert s.puts == ["signature"]  # exactly one approval record
+
+
+def test_first_success_stops_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    assert s.run()[0] == 0
+    assert s.calls == ["safo-model-approval-1"] and len(s.puts) == 1
+
+
+def test_explicit_key_is_not_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-2"})
+    first = str(tmp_path / ".ssh/safo-model-approval-1")
+    for extra, env in ((["--key", first], {}), ([], {"SAFO_APPROVAL_KEY": first})):
+        s.calls.clear()
+        code = s.run(extra, env)[0]
+        assert code != 0 and s.calls == ["safo-model-approval-1"] and not s.puts
+
+
+def test_revoked_key_is_skipped_never_signed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.revoked.write_text(s.prints["key1"] + "\n")
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-2"]
+
+
+def test_all_failing_names_each_and_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, set())
+    code, out, err = s.run()
+    assert code != 0 and not s.puts
+    text = out + err
+    assert "key1" in text and "key2" in text and "does not hold it" in text
+    assert str(tmp_path / ".ssh") not in text
+
+
+def test_all_revoked_is_an_error_naming_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.revoked.write_text("".join(p + "\n" for p in s.prints.values()))
+    s.sign_with(monkeypatch, {"safo-model-approval-1"})
+    code, out, err = s.run()
+    assert code != 0 and not s.calls and "revoked" in out + err

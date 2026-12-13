@@ -301,12 +301,91 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     return key
 
 
+def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
+    """Whether any of --key, SAFO_APPROVAL_KEY or hooks.approval_key_file names a key."""
+    if args.key or ctx.env.get("SAFO_APPROVAL_KEY", ""):
+        return True
+    return bool(agents_path(ctx, args).is_file() and load_agents_for(ctx, args).hooks.approval_key_file)
+
+
+def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[tuple[str, str]], list[str]]:
+    """With no key named, list enrolled keys that have a local handle, in roster order.
+
+    Returns (candidates as (handle path, label), skipped as "label: reason"). A revoked, expired, unreadable or
+    untrusted-path key is only named in the skipped list and is never signed with."""
+    message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
+    for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+        if trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT):
+            raise ConfigError(message)
+    try:
+        roster = geminisign.load_roster(
+            geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+            enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        )
+    except (OSError, ValueError, gemini.RefusedError):
+        raise ConfigError(message) from None
+    handles: dict[bytes, str] = {}
+    for pub in sorted((ctx.home / ".ssh").glob("safo-model-approval*.pub")):
+        try:
+            parts = pub.read_text(encoding="ascii").split()
+            if len(parts) >= 2:
+                handles.setdefault(base64.b64decode(parts[1], validate=True), str(pub)[:-4])
+        except (OSError, ValueError, UnicodeError):
+            continue
+    now = _clock()
+    candidates: list[tuple[str, str]] = []
+    skipped: list[str] = []
+    for key in roster.keys:
+        handle = handles.get(key.blob)
+        if handle is None:
+            continue
+        if roster.is_revoked(key):
+            skipped.append(f"{key.label}: revoked")
+        elif (window := geminisign._window_problem(key, now)) is not None:
+            skipped.append(f"{key.label}: {window}")
+        elif not _usable_signing_path(handle):
+            skipped.append(f"{key.label}: handle unreadable or on an untrusted path")
+        else:
+            candidates.append((handle, key.label))
+    if not candidates:
+        raise ConfigError(message + ("; skipped: " + "; ".join(skipped) if skipped else ""))
+    return candidates, skipped
+
+
 _PASSWORDLESS = (
     "sudo runs the key update shell without a password here; "
     "any program running as you can then change the key files as root, "
     "so the key gate protects nothing. Require a password for sudo (see docs/key-approval.md) or pass "
     "--accept-passwordless-sudo and type: passwordless sudo accepted"
 )
+
+
+def _sign_first(
+    ctx: LocalContext,
+    candidates: list[tuple[str, str]],
+    skipped: list[str],
+    payload: bytes,
+    sign_env: Mapping[str, str],
+    expiry: dt.datetime,
+) -> str:
+    """Try each candidate in order and return the first signature. The token asks for PIN and touch on every attempt;
+    no PIN is read, kept or passed here. A sign failure moves on; if none signs, one error names every key tried."""
+    tried = list(skipped)
+    for handle, label in candidates:
+        if _clock() >= expiry:
+            tried.append(f"{label}: not tried, challenge expired")
+            continue
+        ctx.say(f"trying key {label}")
+        try:
+            return geminisign.sign(handle, payload, geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except gemini.RefusedError as failure:
+            reason = (
+                "the attached token does not hold it"
+                if isinstance(failure, geminisign.WrongSecurityKey)
+                else (str(failure).split(";")[0])
+            )
+            tried.append(f"{label}: {reason}")
+    raise ConfigError("no enrolled key signed; no approval was written; tried: " + "; ".join(tried))
 
 
 def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
@@ -2004,7 +2083,22 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ConfigError(f"challenge {challenge.id[:8]} expired{age}: ask for a new one")
         if created > now:
             raise ConfigError("no challenge matches that prefix; use --list")
-    key = _signing_key(ctx, args)
+    scan = not _explicit_key(ctx, args)
+    candidates: list[tuple[str, str]] = []
+    skipped: list[str] = []
+    if scan:
+        try:
+            candidates, skipped = _scan_candidates(ctx, args)
+            key = candidates[0][0]
+        except ConfigError as scan_failure:
+            # Nothing to scan: fall back to the plain lookup, and keep the scan's message (it names skipped keys).
+            scan = False
+            try:
+                key = _signing_key(ctx, args)
+            except ConfigError:
+                raise scan_failure from None
+    else:
+        key = _signing_key(ctx, args)
     excerpt = challenge.excerpt.replace("\\\\n", "\\n").replace("\\n", "\n")
     lines = excerpt.split("\n")
     created = parse_stamp(challenge.created)
@@ -2055,7 +2149,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     )
     try:
         try:
-            signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+            if scan:
+                signature = _sign_first(ctx, candidates, skipped, payload.encode("ascii"), sign_env, expiry)
+            else:
+                signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
         except gemini.RefusedError as failure:
             if isinstance(failure, geminisign.WrongSecurityKey):
                 try:
