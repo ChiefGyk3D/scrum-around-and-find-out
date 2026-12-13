@@ -92,6 +92,15 @@ SPLIT_ACTIONS = [
     '$BIN as"k"',  # a risk action split by quotes, directly after the built word
     '$BIN appro"ve"',
     "$BIN 'approve'",  # quoted whole
+    "$BIN a$'s'k",  # an ANSI-C piece inside the action word
+    "$BIN a${EMPTY}sk",  # an empty expansion inside it
+    "$BIN a$(true)sk",  # a command substitution inside it
+    "$BIN as$X",  # an expansion that may supply the rest of it
+    "$BIN a$Xs$Yk",  # two expansions
+    "$BIN appro$'ve'",
+    "\"$BIN\" a$'s'k",  # a quoted built word still anchors
+    "$BIN $'ask'",  # a whole ANSI-C word
+    "use $BIN as$HOME today",  # ACCEPTED fail-closed cost: a glued expansion may spell the rest of an action
 ]
 
 
@@ -101,7 +110,10 @@ def test_a_risk_action_split_by_quotes_after_a_built_word_is_blocked(brief: str)
     assert relevant(brief, prose=True)
 
 
-@pytest.mark.parametrize("sentence", ['say "ask" to $USER later', '$USER and "ask"'])
+@pytest.mark.parametrize(
+    "sentence",
+    ['say "ask" to $USER later', '$USER and "ask"', "keep $VAR and ask$SUFFIX later", '"$BIN" and then a$X'],
+)
 def test_a_quoted_action_word_that_is_not_adjacent_stays_allowed(sentence: str) -> None:
     assert findings(sentence, prose=True) == []
     assert not relevant(sentence, prose=True)

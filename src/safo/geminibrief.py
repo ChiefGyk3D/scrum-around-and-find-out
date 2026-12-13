@@ -1076,6 +1076,40 @@ def _dequoted(text: str) -> str:
     return re.sub(r"['\"\\]", "", re.sub(r"\$\{\}|\$''|\$\"\"", "", text))
 
 
+# an expansion that can sit inside a word; `$'..'` and `$".."` are handled first, as their literal text
+_GLUED_WORDS = r"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_]\w*|\$[0-9@*#?!$-]|`[^`]*`|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}"
+_WILD = "\0"  # stands for whatever a glued expansion may expand to (including nothing)
+
+
+def _collapsed(text: str) -> str:
+    """The line as the shell may assemble a word from it (#1059): `$'..'` and `$".."` become their literal text, every
+    other expansion glued to a word (a letter, digit, underscore or dash directly beside it, quotes skipped) becomes a
+    wildcard, then every quote and backslash goes. A standalone expansion is kept as it is."""
+    text = re.sub(r"\$'([^']*)'|\$\"([^\"]*)\"", lambda m: m.group(1) or m.group(2) or "", text)
+
+    def glue(m: re.Match[str]) -> str:
+        # quotes around the expansion are skipped: `"$BIN" x` stands alone, `a"$X"sk` is glued to its word
+        before = text[: m.start()].rstrip("'\"\\")[-1:]
+        after = text[m.end() :].lstrip("'\"\\")[:1]
+        if any(c and (c.isalnum() or c in "_-") for c in (before, after)):
+            return _WILD
+        return m.group(0)
+
+    return _dequoted(re.sub(_GLUED_WORDS, glue, text))
+
+
+def _action_after(text: str, end: int) -> bool:
+    """Whether a risk action word, or a word that may expand to one (its wildcards read as any letters), directly
+    follows offset `end`, past whitespace, quotes and the shell separators."""
+    pos = re.compile(r"[\s|;&()<>`'\"]*").match(text, end)
+    token = re.compile(r"[\w\0-]+").match(text, pos.end() if pos else end)
+    if token is None:
+        return False
+    parts = [re.escape(part) for part in token.group(0).split(_WILD)]
+    shape = re.compile("[A-Za-z-]*".join(parts), re.IGNORECASE)
+    return any(shape.fullmatch(word) for word in ("ask", "approve", "paid", "paid-dryrun"))
+
+
 def _adjacent_length(norm: str) -> int:
     """The length of a built word that makes the line a risk line, or 0 (#1059). Judged from the line alone, so a quote
     marker, a list bullet, a fence or a lead-in cannot hide it. Only a length is returned, never any text."""
@@ -1104,6 +1138,12 @@ def _adjacent_length(norm: str) -> int:
     if plain != norm:
         for start, end, _ in sorted(set(_built_spans(plain))):
             if adjacent.match(plain, end):
+                return max(1, end - start)
+    # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
+    collapsed = _collapsed(norm)
+    if collapsed != plain:
+        for start, end, _ in sorted(set(_built_spans(collapsed))):
+            if _action_after(collapsed, end):
                 return max(1, end - start)
     # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
