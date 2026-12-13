@@ -304,7 +304,7 @@ def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
             key = load_agents_for(ctx, args).hooks.approval_key_file
     if not _usable_signing_path(key):
         raise ConfigError(message)
-    return key
+    return str(key)
 
 
 def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
@@ -319,29 +319,15 @@ def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
 _PUB_MAX_BYTES = 4096
 
 
-def _ssh_dir_problem(ssh: Path) -> str | None:
+def _read_pub_blob(dir_fd: int, name: str) -> bytes | str:
+    """Return the key blob of a public handle, read relative to the open ~/.ssh descriptor, or the reason it was
+    skipped. Never follows a symlink, never blocks on a FIFO, never reads more than _PUB_MAX_BYTES."""
     try:
-        info = ssh.lstat()
-    except OSError:
-        return "no usable ~/.ssh directory"
-    if not stat.S_ISDIR(info.st_mode):
-        return "~/.ssh is not a plain directory (symlink or other)"
-    if info.st_uid != os.getuid() or info.st_mode & 0o022:
-        return "~/.ssh is not owned by you or is group/other-writable"
-    return None
-
-
-def _read_pub_blob(pub: Path, real_ssh: Path) -> bytes | str:
-    """Return the key blob of a public handle, or the reason it was skipped. Never follows a symlink, never blocks on
-    a FIFO, never reads more than _PUB_MAX_BYTES."""
-    try:
-        before = pub.lstat()
+        before = os.lstat(name, dir_fd=dir_fd)
         if not stat.S_ISREG(before.st_mode):
             return "public handle is not a regular file"
-        if pub.resolve().parent != real_ssh:
-            return "public handle resolves outside ~/.ssh"
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        fd = os.open(pub, flags)
+        fd = os.open(name, flags, dir_fd=dir_fd)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
@@ -363,11 +349,21 @@ def _read_pub_blob(pub: Path, real_ssh: Path) -> bytes | str:
         return "public handle is unreadable or malformed"
 
 
-def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[tuple[str, str]], list[str]]:
+def _handle_path_problem(handle: str) -> str | None:
+    """Re-check a private handle right before use: it must still be a plain file whose real path is itself."""
+    if os.path.realpath(handle) != handle or not _usable_signing_path(handle):
+        return "handle unreadable or on an untrusted path"
+    return None
+
+
+def _scan_candidates(
+    ctx: LocalContext, args: argparse.Namespace
+) -> tuple[list[tuple[str, str, geminisign.Enrolled]], list[str]]:
     """With no key named, list enrolled keys that have a local handle, in roster order.
 
-    Returns (candidates as (handle path, label), skipped as "label: reason"). A revoked, expired, unreadable or
-    untrusted-path key is only named in the skipped list and is never signed with."""
+    Returns (candidates as (handle path, label, roster key), skipped as "label: reason"). A revoked, expired,
+    unreadable or untrusted-path key is only named in the skipped list and is never signed with. ~/.ssh is opened
+    once (no symlink) and every public handle is read relative to that descriptor."""
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
     for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
         if trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT):
@@ -382,22 +378,35 @@ def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[
     ssh = ctx.home / ".ssh"
     skipped: list[str] = []
     handles: dict[bytes, str] = {}
-    problem = _ssh_dir_problem(ssh)
-    if problem:
-        raise ConfigError(message + "; " + problem)
     try:
-        real_ssh = ssh.resolve(strict=True)
-        names = sorted(ssh.glob("safo-model-approval*.pub"))
+        dir_fd = os.open(ssh, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
-        raise ConfigError(message) from None
-    for pub in names:
-        blob = _read_pub_blob(pub, real_ssh)
+        raise ConfigError(message + "; no usable ~/.ssh directory (missing or a symlink)") from None
+    try:
+        info = os.fstat(dir_fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ConfigError(message + "; ~/.ssh is not owned by you or is group/other-writable")
+        try:
+            names = sorted(n for n in os.listdir(dir_fd) if n.startswith("safo-model-approval") and n.endswith(".pub"))
+        except OSError:
+            raise ConfigError(message) from None
+        blobs = [(name, _read_pub_blob(dir_fd, name)) for name in names]
+        real_ssh = os.path.realpath(ssh)
+        try:
+            now_stat = os.stat(real_ssh)
+        except OSError:
+            now_stat = None
+        if now_stat is None or not os.path.samestat(now_stat, info):
+            raise ConfigError(message + "; ~/.ssh changed while it was being read")
+    finally:
+        os.close(dir_fd)
+    for name, blob in blobs:
         if isinstance(blob, str):
-            skipped.append(f"{pub.name}: {blob}")
+            skipped.append(f"{name}: {blob}")
         else:
-            handles.setdefault(blob, str(pub)[:-4])
+            handles.setdefault(blob, os.path.join(real_ssh, name[:-4]))
     now = _clock()
-    candidates: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str, geminisign.Enrolled]] = []
     for key in roster.keys:
         handle = handles.get(key.blob)
         if handle is None:
@@ -406,10 +415,10 @@ def _scan_candidates(ctx: LocalContext, args: argparse.Namespace) -> tuple[list[
             skipped.append(f"{key.label}: revoked")
         elif (window := geminisign._window_problem(key, now)) is not None:
             skipped.append(f"{key.label}: {window}")
-        elif not _usable_signing_path(handle):
-            skipped.append(f"{key.label}: handle unreadable or on an untrusted path")
+        elif (problem := _handle_path_problem(handle)) is not None:
+            skipped.append(f"{key.label}: {problem}")
         else:
-            candidates.append((handle, key.label))
+            candidates.append((handle, key.label, key))
     if not candidates:
         raise ConfigError(message + ("; skipped: " + "; ".join(skipped) if skipped else ""))
     return candidates, skipped
@@ -425,29 +434,55 @@ _PASSWORDLESS = (
 
 def _sign_first(
     ctx: LocalContext,
-    candidates: list[tuple[str, str]],
+    candidates: list[tuple[str, str, geminisign.Enrolled]],
     skipped: list[str],
     payload: bytes,
     sign_env: Mapping[str, str],
     expiry: dt.datetime,
 ) -> str:
-    """Try each candidate in order and return the first signature. The token asks for PIN and touch on every attempt;
-    no PIN is read, kept or passed here. A sign failure moves on; if none signs, one error names every key tried."""
+    """Try each candidate in order and return the first signature that verifies as that candidate's enrolled key.
+    The token asks for PIN and touch on every attempt; no PIN is read, kept or passed here. A sign failure, or a
+    signature that does not verify against the roster key it was selected for, moves on; if none signs, one error
+    names every key tried."""
     tried = list(skipped)
-    for handle, label in candidates:
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    for handle, label, enrolled in candidates:
         if _clock() >= expiry:
             tried.append(f"{label}: not tried, challenge expired")
             continue
+        problem = _handle_path_problem(handle)
+        if problem is not None:
+            tried.append(f"{label}: {problem}")
+            continue
         ctx.say(f"trying key {label}")
         try:
-            return geminisign.sign(handle, payload, geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+            signature = geminisign.sign(handle, payload, geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
         except gemini.RefusedError as failure:
             reason = (
                 "the attached token does not hold it"
                 if isinstance(failure, geminisign.WrongSecurityKey)
-                else (str(failure).split(";")[0])
+                else str(failure).split(";")[0]
             )
             tried.append(f"{label}: {reason}")
+            continue
+        # Never write an approval the verifier would reject: check the signature against the roster key it was for,
+        # at the current time (this also rechecks the signer's validity window after signing).
+        try:
+            verified = geminisign.verify(
+                trust, payload, signature, namespace=geminisign.MODEL_APPROVAL_NAMESPACE, now=_clock()
+            )
+        except gemini.RefusedError as failure:
+            window = geminisign._window_problem(enrolled, _clock())
+            tried.append(
+                f"{label}: signer expired while signing: {window}"
+                if window
+                else f"{label}: does not match its enrolled key ({str(failure).split(';')[0]})"
+            )
+            continue
+        if verified.fingerprint != enrolled.fingerprint:
+            tried.append(f"{label}: does not match its enrolled key")
+            continue
+        return signature
     raise ConfigError("no enrolled key signed; no approval was written; tried: " + "; ".join(tried))
 
 
@@ -2147,7 +2182,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         if created > now:
             raise ConfigError("no challenge matches that prefix; use --list")
     scan = not _explicit_key(ctx, args)
-    candidates: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str, geminisign.Enrolled]] = []
     skipped: list[str] = []
     if scan:
         try:

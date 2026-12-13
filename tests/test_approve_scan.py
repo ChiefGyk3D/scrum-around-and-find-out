@@ -6,11 +6,13 @@ import datetime as dt
 import io
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from safo import cli, geminisign, hooks, keyapproval
 from safo.agentsfile import AgentsFile
+from safo.gemini import RefusedError
 from safo.modes import approve
 
 
@@ -59,16 +61,31 @@ class Setup:
         self.challenge = self.store.challenge("model-a", "brief", self.now)
         self.calls: list[str] = []
         self.puts: list[str] = []
-        monkeypatch.setattr(keyapproval.Store, "put", lambda s, payload, sig: self.puts.append(sig) or "id1")
+
+        def put(store: object, payload: str, sig: str) -> str:
+            self.puts.append(sig)
+            return "id1"
+
+        monkeypatch.setattr(keyapproval.Store, "put", put)
 
     def sign_with(self, monkeypatch: pytest.MonkeyPatch, working: set[str]) -> None:
         def sign(key: str, payload: bytes, *args: object) -> str:
             self.calls.append(Path(key).name)
             if Path(key).name not in working:
                 raise geminisign.WrongSecurityKey.for_label(None)
-            return "signature"
+            return "signature:" + Path(key).name
 
+        def verify(trust: object, payload: bytes, armor: str, **kwargs: object) -> geminisign.Verified:
+            if self.late:
+                raise RefusedError("the signing key key1 cannot approve: expired")
+            name = armor.split(":", 1)[1]
+            label = self.signed_as.get(name, "key" + name[-1])
+            return geminisign.Verified(label, self.prints.get(label, "SHA256:other"), "sk", True, True, True)
+
+        self.signed_as: dict[str, str] = {}
+        self.late = False
         monkeypatch.setattr(geminisign, "sign", sign)
+        monkeypatch.setattr(geminisign, "verify", verify)
 
     def run(self, extra: list[str] | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
         out, err = Terminal(), io.StringIO()
@@ -89,7 +106,7 @@ def test_second_key_signs_without_key_flag(tmp_path: Path, monkeypatch: pytest.M
     code, out, err = s.run()
     assert code == 0, out + err
     assert s.calls == ["safo-model-approval-1", "safo-model-approval-2"]
-    assert s.puts == ["signature"]  # exactly one approval record
+    assert s.puts == ["signature:safo-model-approval-2"]  # exactly one approval record
 
 
 def test_first_success_stops_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,3 +200,64 @@ def test_empty_explicit_key_never_scans(tmp_path: Path, monkeypatch: pytest.Monk
     code, out, err = s.run(["--key", ""] if via == "flag" else [], {} if via == "flag" else {"SAFO_APPROVAL_KEY": ""})
     assert code != 0 and not s.calls and not s.puts
     assert "Set a valid signing key" in out + err
+
+
+def test_planted_pub_with_unrelated_key_moves_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    ssh = tmp_path / ".ssh"
+    # key1's public line planted first, beside an unrelated private key that signs happily
+    (ssh / "safo-model-approval-0.pub").write_text((ssh / "safo-model-approval-1.pub").read_text())
+    (ssh / "safo-model-approval-0").write_text("unrelated")
+    (ssh / "safo-model-approval-0").chmod(0o600)
+    s.sign_with(monkeypatch, {"safo-model-approval-0", "safo-model-approval-2"})
+    s.signed_as["safo-model-approval-0"] = "unrelated"
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-0", "safo-model-approval-2"]
+    assert s.puts == ["signature:safo-model-approval-2"]
+
+
+def test_mismatched_signature_everywhere_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    s.signed_as.update({"safo-model-approval-1": "x", "safo-model-approval-2": "x"})
+    code, out, err = s.run()
+    assert code != 0 and not s.puts and out.count("does not match its enrolled key") + err.count("does not match") >= 2
+
+
+def test_signer_expiring_during_signing_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    until = f"{s.now + dt.timedelta(minutes=10):%Y%m%d%H%M%S}Z"
+    s.signers.write_text(s.signers.read_text().replace('namespaces="', f'valid-before="{until}",namespaces="'))
+    s.sign_with(monkeypatch, {"safo-model-approval-1"})
+    clock = {"t": s.now}
+    monkeypatch.setattr(approve, "_clock", lambda: clock["t"])
+    original: Any = geminisign.sign
+
+    def sign_then_time_passes(*args: object) -> str:
+        result: str = original(*args)
+        clock["t"] = s.now + dt.timedelta(minutes=11)
+        s.late = True
+        return result
+
+    monkeypatch.setattr(geminisign, "sign", sign_then_time_passes)
+    code, out, err = s.run()
+    assert code != 0 and not s.puts and "expired while signing" in out + err
+
+
+def test_ssh_dir_swapped_after_listing_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    real_listdir: Any = os.listdir
+
+    def swapping(path: object = ".") -> list[str]:
+        names: list[str] = real_listdir(path)
+        if isinstance(path, int):
+            (tmp_path / ".ssh").rename(tmp_path / "moved")
+            (tmp_path / "evil").mkdir()
+            (tmp_path / ".ssh").symlink_to(tmp_path / "evil")
+        return names
+
+    monkeypatch.setattr(os, "listdir", swapping)
+    code = s.run()[0]
+    assert code != 0 and not s.calls and not s.puts
