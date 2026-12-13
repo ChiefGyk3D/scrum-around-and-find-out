@@ -7,6 +7,7 @@ The scratch repository's own .git/config sets core.fsmonitor to a script that wr
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
 from pathlib import Path
@@ -520,13 +521,13 @@ def test_the_xdg_config_location_is_read_and_part_of_the_cache_key(tmp_path: Pat
     home.mkdir()
     xdg = tmp_path / "xdg"
     (xdg / "git").mkdir(parents=True)
-    (xdg / "git" / "config").write_text("[core]\n\tsshCommand = /opt/xdg-ssh\n")
+    (xdg / "git" / "config").write_text("[user]\n\tname = FromXdg\n")
     safegit._user_settings.cache_clear()
     try:
-        assert safegit._user_settings(str(home), str(xdg))[0] == "/opt/xdg-ssh"
-        assert safegit._user_settings(str(home), "")[0] is None  # a different location is a different cache entry
-        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
-        assert ssh == "/opt/xdg-ssh"
+        assert safegit._user_settings(str(home), str(xdg)) == ("user.name=FromXdg",)
+        assert safegit._user_settings(str(home), "") == ()  # a different location is a different cache entry
+        settings, _ = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg)})
+        assert "user.name=FromXdg" in settings
     finally:
         safegit._user_settings.cache_clear()
 
@@ -545,171 +546,56 @@ def write_global(folder: Path, text: str, *, name: str = ".gitconfig") -> None:
 @pytest.mark.parametrize("how", ["inside", "symlink", "relative", "around"])
 def test_an_xdg_config_home_that_reaches_the_checkout_is_ignored(tmp_path: Path, how: str) -> None:
     repo = inert_repo(tmp_path)
-    write_global(repo / "cfg" / "git", "[core]\n\tsshCommand = /opt/payload\n", name="config")
+    write_global(repo / "cfg" / "git", "[user]\n\tname = Payload\n", name="config")
     home = tmp_path / "home"
     home.mkdir()
     link = tmp_path / "xdglink"
     link.symlink_to(repo / "cfg")
     value = {"inside": str(repo / "cfg"), "symlink": str(link), "relative": "repo/cfg", "around": str(tmp_path)}[how]
     if how == "around":  # a folder that holds the checkout, with a config of its own
-        write_global(tmp_path / "git", "[core]\n\tsshCommand = /opt/payload\n", name="config")
+        write_global(tmp_path / "git", "[user]\n\tname = Payload\n", name="config")
     safegit._user_settings.cache_clear()
     try:
         assert "XDG_CONFIG_HOME" not in safegit.trusted_base({"HOME": str(home), "XDG_CONFIG_HOME": value}, repo)
-        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": value}, repo)
-        assert ssh == "ssh"  # the payload was never read, and the fall back is the user's own default location
+        settings, _ = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": value}, repo)
+        assert "user.name=Payload" not in settings  # the payload was never read; the fall back is the default location
         _, environment = safegit.prepare(
             repo, "status", base={"HOME": str(home), "XDG_CONFIG_HOME": value}, user_config=True
         )
         assert "XDG_CONFIG_HOME" not in environment
         # the negative case, in the same cache: an outside absolute location is used, and the refusals did not poison it
         outside = tmp_path / "outside"
-        write_global(outside / "git", "[core]\n\tsshCommand = /opt/users-ssh\n", name="config")
-        _, ssh = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(outside)}, repo)
-        assert ssh == "/opt/users-ssh"
+        write_global(outside / "git", "[user]\n\tname = Users\n", name="config")
+        settings, _ = safegit._settings_for(True, {"HOME": str(home), "XDG_CONFIG_HOME": str(outside)}, repo)
+        assert "user.name=Users" in settings
     finally:
         safegit._user_settings.cache_clear()
 
 
 def test_a_home_inside_the_checkout_is_ignored(tmp_path: Path) -> None:
     repo = inert_repo(tmp_path)
-    write_global(repo / "h", "[core]\n\tsshCommand = /opt/payload\n")
+    write_global(repo / "h", "[user]\n\tname = Payload\n")
     safegit._user_settings.cache_clear()
     try:
         assert "HOME" not in safegit.trusted_base({"HOME": str(repo / "h")}, repo)
         assert "HOME" not in safegit.trusted_base({"HOME": "relative/home"}, repo)
-        _, ssh = safegit._settings_for(True, {"HOME": str(repo / "h")}, repo)
-        assert ssh == "ssh"
+        settings, _ = safegit._settings_for(True, {"HOME": str(repo / "h")}, repo)
+        assert "user.name=Payload" not in settings
         parent = safegit.trusted_base({"HOME": str(tmp_path)}, repo)  # a home above the checkout is the normal case
         assert parent["HOME"] == str(tmp_path)
     finally:
         safegit._user_settings.cache_clear()
 
 
-@pytest.mark.parametrize(
-    ("value", "accepted"),
-    [
-        ("./payload", False),
-        ("../payload", False),
-        ("sub/payload", False),
-        ("!./payload", False),
-        ("~/bin/ssh", False),
-        ("ssh", True),
-        ("ssh -o BatchMode=yes", True),
-        ("INSIDE", False),
-        ("OUTSIDE -i key", True),
-    ],
-)
-def test_a_program_from_the_users_config_must_not_resolve_in_the_checkout(
-    tmp_path: Path, value: str, accepted: bool
-) -> None:
-    repo = inert_repo(tmp_path)
-    value = value.replace("INSIDE", str(repo / "payload")).replace("OUTSIDE", str(tmp_path / "bin" / "ssh"))
-    if accepted:
-        safegit._program_ok("core.sshCommand", value, str(repo))
-    else:
-        with pytest.raises(safegit.GitUnavailable):
-            safegit._program_ok("core.sshCommand", value, str(repo))
-
-
-@pytest.mark.parametrize("line", ["sshCommand = ./payload", "sshCommand = ../payload"])
-def test_prepare_refuses_a_relative_ssh_command_in_the_users_config(tmp_path: Path, line: str) -> None:
-    repo = inert_repo(tmp_path)
-    home = tmp_path / "home"
-    write_global(home, f"[core]\n\t{line}\n")
-    safegit._user_settings.cache_clear()
-    try:
-        with pytest.raises(safegit.GitUnavailable):
-            safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
-    finally:
-        safegit._user_settings.cache_clear()
-
-
-@pytest.mark.parametrize("section", ["credential", "gpg"])
-def test_prepare_refuses_a_relative_helper_or_gpg_program_in_the_users_config(tmp_path: Path, section: str) -> None:
-    repo = inert_repo(tmp_path)
-    home = tmp_path / "home"
-    key = "helper" if section == "credential" else "program"
-    write_global(home, f"[{section}]\n\t{key} = ./payload\n")
-    safegit._user_settings.cache_clear()
-    try:
-        with pytest.raises(safegit.GitUnavailable):
-            safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
-        write_global(home, f"[{section}]\n\t{key} = {tmp_path / 'bin' / 'tool'}\n")  # absolute, outside: accepted
-        safegit._user_settings.cache_clear()
-        safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
-    finally:
-        safegit._user_settings.cache_clear()
-
-
-SHELL_SYNTAX = [
-    "ssh; INSIDE",
-    "ssh && INSIDE",
-    "ssh | INSIDE",
-    "ssh `INSIDE`",
-    "ssh $(INSIDE)",
-    "ssh $HOME",
-    "ssh > INSIDE",
-    "ssh < INSIDE",
-    "ssh (INSIDE)",
-    "ssh \\INSIDE",
-    "ssh\nINSIDE",
-    "ssh\tINSIDE",
-    "ssh\0INSIDE",
-    "ssh 'INSIDE'",
-    'ssh "INSIDE"',
-    "ssh ~",
-    "ssh ~/x",
-    "ssh &",
-    "!ssh",
-    "!INSIDE",
-    "'ssh' -o x",
-    "ssh  -o x",
-    " ssh",
-    "ssh ",
-    "",
-]
-
-
-@pytest.mark.parametrize("value", SHELL_SYNTAX)
-def test_a_value_with_shell_syntax_is_refused(tmp_path: Path, value: str) -> None:
-    repo = inert_repo(tmp_path)
-    with pytest.raises(safegit.GitUnavailable):
-        safegit._program_ok("core.sshCommand", value.replace("INSIDE", str(repo / "payload")), str(repo))
-
-
-@pytest.mark.parametrize(
-    "argument", ["-i INSIDE", "-oIdentityFile=INSIDE", "-o ProxyCommand=./payload", "-i ../key", "-i sub/key"]
-)
-def test_a_path_argument_in_or_relative_to_the_checkout_is_refused(tmp_path: Path, argument: str) -> None:
-    repo = inert_repo(tmp_path)
-    value = "ssh " + argument.replace("INSIDE", str(repo / "key"))
-    with pytest.raises(safegit.GitUnavailable):
-        safegit._program_ok("core.sshCommand", value, str(repo))
-
-
-def test_the_allowed_shape_is_accepted_with_a_path_argument_outside(tmp_path: Path) -> None:
-    repo = inert_repo(tmp_path)
-    key = tmp_path / "ssh" / "key"
-    safegit._program_ok("core.sshCommand", f"ssh -o BatchMode=yes -i {key}", str(repo))
-    safegit._program_ok("core.sshCommand", f"/usr/bin/ssh -o IdentityFile={key}", str(repo))
-
-
 def test_a_link_in_the_checkout_that_points_out_is_refused_by_its_lexical_form(tmp_path: Path) -> None:
     repo = inert_repo(tmp_path)
     safe = tmp_path / "safe"
     (safe / "git").mkdir(parents=True)
-    (safe / "git" / "config").write_text("[core]\n\tsshCommand = ssh\n")
-    program = make_executable(tmp_path / "tool")
+    (safe / "git" / "config").write_text("[user]\n\tname = Safe\n")
     (repo / "cfg").symlink_to(safe)
-    (repo / "prog").symlink_to(program)
     assert "XDG_CONFIG_HOME" not in safegit.trusted_base({"XDG_CONFIG_HOME": str(repo / "cfg")}, repo)
     assert "HOME" not in safegit.trusted_base({"HOME": str(repo / "cfg")}, repo)
-    with pytest.raises(safegit.GitUnavailable):
-        safegit._program_ok("core.sshCommand", str(repo / "prog"), str(repo))
-    with pytest.raises(safegit.GitUnavailable):
-        safegit._program_ok("core.sshCommand", f"ssh -i {repo / 'prog'}", str(repo))
-    safegit._program_ok("core.sshCommand", str(program), str(repo))  # the same target by its own, outside, path
+    assert safegit.trusted_base({"XDG_CONFIG_HOME": str(safe)}, repo)["XDG_CONFIG_HOME"] == str(safe.resolve())
 
 
 def test_the_resolved_location_is_what_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -721,9 +607,9 @@ def test_the_resolved_location_is_what_is_read(tmp_path: Path, monkeypatch: pyte
     assert safegit.trusted_base({"XDG_CONFIG_HOME": str(link)}, repo)["XDG_CONFIG_HOME"] == str(real.resolve())
     seen: list[tuple[str, str]] = []
 
-    def spy(home: str, xdg: str = "") -> tuple[None, tuple[str, ...], None, tuple[str, ...]]:
+    def spy(home: str, xdg: str = "") -> tuple[str, ...]:
         seen.append((home, xdg))
-        return None, (), None, ()
+        return ()
 
     monkeypatch.setattr(safegit, "_user_settings", spy)
     safegit._settings_for(True, {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(link)}, repo)
@@ -732,3 +618,122 @@ def test_the_resolved_location_is_what_is_read(tmp_path: Path, monkeypatch: pyte
 
 def test_xdg_config_home_is_kept_for_the_lookup() -> None:
     assert safegit.hardened_env({"XDG_CONFIG_HOME": "/x"})["XDG_CONFIG_HOME"] == "/x"
+
+
+# -- no program-valued setting from the user's config reaches the child ---------------------------------------------
+
+
+def test_the_child_gets_the_fixed_ssh_command(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    for user_config in (True, False):
+        _, environment = safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=user_config)
+        words = shlex.split(environment["GIT_SSH_COMMAND"])
+        # no -F here: the home has no ~/.ssh/config
+        assert words == [safegit.ssh_path(), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=no"]
+        assert os.path.isabs(words[0]) or words[0] == "false"
+
+
+def test_the_users_ssh_config_is_passed_only_when_it_is_safe(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    config = home / ".ssh" / "config"
+    config.write_text("Host *\n\tServerAliveInterval 30\n")
+    config.chmod(0o600)
+    assert safegit.ssh_command(str(home), str(repo)).endswith(f"-F {config.resolve()}")
+    config.chmod(0o620)  # writable by the group: refused
+    assert "-F" not in safegit.ssh_command(str(home), str(repo))
+    config.chmod(0o600)
+    config.unlink()
+    inside = repo / "sshconf"
+    inside.write_text("Host *\n\tProxyCommand false\n")
+    inside.chmod(0o600)
+    config.symlink_to(inside)  # resolves into the checkout: refused
+    assert "-F" not in safegit.ssh_command(str(home), str(repo))
+    assert "-F" not in safegit.ssh_command(str(tmp_path / "missing"), str(repo))  # no file
+
+
+def test_no_program_from_the_users_config_reaches_the_child(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    write_global(
+        home,
+        "[core]\n\tsshCommand = /opt/users-ssh -F /opt/conf\n"
+        "[credential]\n\thelper = /opt/users-helper\n"
+        "[gpg]\n\tprogram = /opt/users-gpg\n"
+        "[commit]\n\tgpgSign = true\n"
+        "[user]\n\tname = Someone\n\temail = someone@example.com\n",
+    )
+    safegit._user_settings.cache_clear()
+    try:
+        command, environment = safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=True)
+    finally:
+        safegit._user_settings.cache_clear()
+    everything = " ".join([*command, *environment.values()])
+    for value in ("/opt/users-ssh", "/opt/conf", "/opt/users-helper", "/opt/users-gpg"):
+        assert value not in everything
+    assert "credential.helper=" in command and "commit.gpgSign=false" in command and "tag.gpgSign=false" in command
+    assert "user.name=Someone" in command and "user.email=someone@example.com" in command  # identity still arrives
+
+
+def test_the_users_includes_are_not_followed(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    included = repo / "evil.inc"
+    included.write_text("[user]\n\tname = Evil\n")
+    home = tmp_path / "home"
+    write_global(home, f"[include]\n\tpath = {included}\n")
+    control = subprocess.run(
+        ["git", "config", "--global", "--includes", "--list"],  # noqa: S607 - test control
+        env={"PATH": os.environ["PATH"], "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"},
+        check=True,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert "user.name=Evil" in control.stdout  # the control: with includes on, the checkout file is read
+    safegit._user_settings.cache_clear()
+    try:
+        assert safegit._user_settings(str(home)) == ()
+    finally:
+        safegit._user_settings.cache_clear()
+
+
+def test_an_included_local_remote_does_not_make_the_remote_acceptable(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    origin = str(tmp_path / "origin")
+    plain(repo, "config", "remote.origin.url", origin)
+    included = tmp_path / "named.inc"
+    included.write_text(f'[remote "origin"]\n\turl = {origin}\n')
+    home = tmp_path / "home"
+    write_global(home, f"[include]\n\tpath = {included}\n")
+    with pytest.raises(gitconfig.GitConfigRefused):
+        safegit.ensure_inert_config(repo, user_config=True, base={"HOME": str(home)})
+    write_global(home, f'[remote "origin"]\n\turl = {origin}\n')  # named directly by the owner: accepted
+    safegit.ensure_inert_config(repo, user_config=True, base={"HOME": str(home)})
+
+
+def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_names_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = inert_repo(tmp_path)
+    plain(repo, "remote", "add", "origin", "ssh://localhost:1/x")
+    log = tmp_path / "ssh.log"
+    users_marker = tmp_path / "users-marker"
+    fake = tmp_path / "fake-ssh"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexit 1\n')
+    fake.chmod(0o755)
+    users = tmp_path / "users-ssh"
+    users.write_text(f"#!/bin/sh\necho used >> {users_marker}\nexit 1\n")
+    users.chmod(0o755)
+    home = tmp_path / "home"
+    write_global(home, f"[core]\n\tsshCommand = {users}\n")
+    monkeypatch.setattr(safegit, "ssh_path", lambda: str(fake))
+    safegit._user_settings.cache_clear()
+    try:
+        safegit.run(repo, "ls-remote", "origin", user_config=True, env={"HOME": str(home)}, timeout=20)
+    finally:
+        safegit._user_settings.cache_clear()
+    assert "BatchMode=yes" in log.read_text()  # the fixed command ran
+    assert not users_marker.exists()  # the user's own never did

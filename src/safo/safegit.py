@@ -11,14 +11,16 @@ caller that runs git on a fork head, an agent worktree or a review export goes t
   fixed list for the keys that name a program (OVERRIDES), plus one override for every program-naming key the
   repository's own config actually sets under a name of its own (filters, diff and merge drivers, remote commands,
   url-scoped credential helpers, pagers; see `_repo_settings`);
-- a setting the caller legitimately needs from the user (ssh command, credential helpers, gpg program) is read from the
-  user's own global config and passed explicitly (`user_config=True`), never from the repository's config;
+- no program-valued setting from the user's own global config is forwarded (no ssh command, credential helper or gpg
+  program): the child gets a fixed ssh command (the pinned ssh, batch mode, and the user's `~/.ssh/config` when that
+  file is safe), no credential helper and no signing; `user_config=True` only adds the user's name and email, read
+  with includes off;
 - git is one absolute path, resolved once from a short list of system directories (never the caller's PATH, never the
   current directory), and the child's PATH is that same list;
 - the environment is built, not inherited: every `GIT_*` variable is dropped except the author and committer
   identity, the system config and system attributes are off, the user's global config is never loaded by the
-  child (a checkout's .gitattributes could pick a filter or driver defined there); what the caller needs from it is
-  extracted and passed as `-c`, an ssh command and a terminal prompt are pinned, lazy fetch is off;
+  child (a checkout's .gitattributes could pick a filter or driver defined there); the identity is extracted and
+  passed as `-c`, the ssh command and a terminal prompt are pinned, lazy fetch is off;
 - the child starts in `/` and the folder is passed as an absolute `-C`, so nothing in the caller's working directory
   (a `.env`, a planted file) is read by the child, and this module reads no file but through git;
 - every call has a timeout, and a start failure or a timeout is one `GitUnavailable` error;
@@ -35,7 +37,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
-import re
+import shlex
 import stat
 import subprocess
 from collections.abc import Iterable, Mapping
@@ -193,7 +195,7 @@ def hardened_env(
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_NO_LAZY_FETCH"] = "1"  # a missing object in a partial clone must not start a fetch
-    env["GIT_SSH_COMMAND"] = "ssh"  # beats core.sshCommand; `run` puts the user's own there for user_config
+    env["GIT_SSH_COMMAND"] = "ssh"  # beats core.sshCommand; `prepare` replaces it with the fixed `ssh_command()`
     env["GIT_PROXY_COMMAND"] = (
         ""  # core.gitProxy is first-wins, so the repository's would beat a -c; the variable beats it
     )
@@ -236,28 +238,19 @@ def _quiet(git: str, env: Mapping[str, str], args: list[str], timeout: float) ->
 
 
 @functools.lru_cache(maxsize=8)
-def _user_settings(home: str, xdg: str = "") -> tuple[str | None, tuple[str, ...], str | None, tuple[str, ...]]:
-    """The user's own ssh command, credential helpers, gpg program and commit identity from the global config only
-    (`~/.gitconfig` under `home`, `git/config` under `xdg`); the cache is keyed on both locations."""
+def _user_settings(home: str, xdg: str = "") -> tuple[str, ...]:
+    """The user's commit identity (`user.name`, `user.email`) as `key=value` settings, from the global config only
+    (`~/.gitconfig` under `home`, `git/config` under `xdg`; includes are not followed); the cache is keyed on both
+    locations. No program-valued setting (ssh command, credential helper, gpg program) is ever read or forwarded."""
     source = {"HOME": home, **({"XDG_CONFIG_HOME": xdg} if xdg else {})}
     env = hardened_env(source, user_config=True)
-    listing = _quiet(git_path(), env, ["config", "--global", "--list", "-z"], DEFAULT_TIMEOUT) or ""
-    ssh: str | None = None
-    gpg: str | None = None
-    helpers: list[str] = []
+    listing = _quiet(git_path(), env, ["config", "--global", "--no-includes", "--list", "-z"], DEFAULT_TIMEOUT) or ""
     identity: dict[str, str] = {}
     for record in listing.split("\0"):
         key, _, value = record.partition("\n")
-        low = key.lower()
-        if low == "core.sshcommand":
-            ssh = value
-        elif low == "credential.helper" and value:
-            helpers.append(value)
-        elif low == "gpg.program" and value:
-            gpg = value
-        elif low in ("user.name", "user.email"):
-            identity[low] = value
-    return ssh, tuple(helpers), gpg, tuple(f"{k}={v}" for k, v in identity.items())
+        if key.lower() in ("user.name", "user.email"):
+            identity[key.lower()] = value
+    return tuple(f"{k}={v}" for k, v in identity.items())
 
 
 def _forms(path: str) -> set[str]:
@@ -313,59 +306,60 @@ def trusted_base(base: Mapping[str, str], folder: str | os.PathLike[str] | None 
     return result
 
 
-# One program word (a bare name, found through the scrubbed PATH, or an absolute path), then arguments of plain
-# characters separated by single spaces. No quote, `;`, `&`, `|`, `$`, backtick, `<`, `>`, parenthesis, backslash,
-# `!`, `~`, tab or newline can appear, so the value cannot carry shell syntax.
-_PLAIN = r"[A-Za-z0-9_.,:=@%+/-]"
-_PROGRAM_SHAPE = re.compile(rf"(?:[A-Za-z0-9_+][A-Za-z0-9_.+-]*|/{_PLAIN}*)(?: {_PLAIN}+)*")
+@functools.lru_cache(maxsize=1)
+def ssh_path() -> str:
+    """The absolute path of ssh, resolved once from TRUSTED_DIRS with the same checks as git; `false` (which makes
+    every ssh transport fail visibly and starts nothing else) when no trusted ssh exists."""
+    for folder in TRUSTED_DIRS:
+        candidate = os.path.join(folder, "ssh")
+        if _acceptable(candidate):
+            return candidate
+    return "false"
 
 
-def _program_ok(name: str, value: str, folder: str | None) -> None:
-    """A program the user's global config names (ssh command, credential helper, gpg program) is accepted only when
-    the whole value has the plain shape above and every path in it (the program, and any argument or `key=value`
-    argument that contains a slash) is absolute and outside the checkout, by its lexical and its resolved form.
-    Anything else, such as `./payload`, `ssh; ./payload` or a path inside the checkout, would run checkout code."""
-    refused = GitUnavailable(
-        f"the user's global {name} is not a plain program and arguments, or names a path in or relative to the "
-        "checkout; nothing was run"
-    )
-    if _PROGRAM_SHAPE.fullmatch(value) is None:
-        raise refused
-    for token in value.split(" "):
-        if "/" not in token:
-            continue
-        path = token.partition("=")[2] if "=" in token else token
-        if not os.path.isabs(path) or (folder is not None and _inside(path, folder, around=False)):
-            raise refused
+def _ssh_config(home: str, folder: str | None) -> str | None:
+    """`<home>/.ssh/config` when it is the user's own safe file: a regular file owned by the user, not writable by
+    group or others, and neither it nor its resolved path is in the checkout; None otherwise (ssh then uses its
+    defaults)."""
+    if not home:
+        return None
+    path = os.path.join(home, ".ssh", "config")
+    try:
+        real = os.path.realpath(path, strict=True)
+        info = os.stat(real)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None
+    if folder is not None and (_inside(path, folder, around=False) or _inside(real, folder, around=False)):
+        return None
+    return real
+
+
+def ssh_command(home: str = "", folder: str | None = None) -> str:
+    """The one ssh command the child gets: the pinned ssh, batch mode, and the user's own `~/.ssh/config` when that
+    file is safe. Whatever the user's or the repository's git config says about ssh is not consulted."""
+    parts = [ssh_path(), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=no"]
+    config = _ssh_config(home, folder)
+    if config:
+        parts += ["-F", config]
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 def _settings_for(
     user_config: bool, env: Mapping[str, str], folder: str | os.PathLike[str] | None = None
 ) -> tuple[list[str], str]:
-    """The fixed overrides, with the user's own values in place of the stock ones, and the ssh command to pin. The
-    global config itself is never loaded by the child: only these extracted values reach it."""
-    if not user_config:
-        return list(OVERRIDES), "ssh"
+    """The fixed overrides (no credential helper, no signing, no editor, a fixed ssh) and the ssh command to pin. With
+    `user_config`, the user's name and email from the global config are added; nothing else from it reaches the
+    child, which never loads it."""
     where = None if folder is None else os.path.abspath(os.fspath(folder))
     safe = trusted_base(env, where)
-    ssh, helpers, gpg, identity = _user_settings(safe.get("HOME", ""), safe.get("XDG_CONFIG_HOME", ""))
-    if ssh:
-        _program_ok("core.sshCommand", ssh, where)
-    for helper in helpers:
-        _program_ok("credential.helper", helper, where)
-    if gpg:
-        _program_ok("gpg.program", gpg, where)
-    settings: list[str] = list(identity)
-    for item in OVERRIDES:
-        if item.startswith("core.sshCommand="):
-            settings.append(f"core.sshCommand={ssh or 'ssh'}")
-        elif item.startswith("gpg.program=") and gpg:
-            settings.append(f"gpg.program={gpg}")
-        else:
-            settings.append(item)
-            if item == "credential.helper=":
-                settings += [f"credential.helper={h}" for h in helpers]
-    return settings, ssh or "ssh"
+    ssh = ssh_command(safe.get("HOME", ""), where) if user_config else ssh_command()
+    settings: list[str] = []
+    if user_config:
+        settings += _user_settings(safe.get("HOME", ""), safe.get("XDG_CONFIG_HOME", ""))
+    settings += OVERRIDES
+    return settings, ssh
 
 
 def neutral_setting(key: str) -> str | None:
@@ -534,7 +528,7 @@ def ensure_inert_config(
     owner_paths: set[str] = set()
     if user_config:
         global_env = hardened_env(trusted_base(os.environ if base is None else base, folder), user_config=True)
-        global_listing = _quiet(path, global_env, ["config", "--global", "--list", "-z"], timeout)
+        global_listing = _quiet(path, global_env, ["config", "--global", "--no-includes", "--list", "-z"], timeout)
         for record in (global_listing or "").split("\0"):
             key, sep, value = record.partition("\n")
             if sep and value.startswith("/") and (key.endswith(".url") or key.endswith(".pushurl")):

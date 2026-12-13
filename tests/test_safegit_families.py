@@ -283,7 +283,7 @@ def test_the_callers_ssh_command_variable_is_ignored(tmp_path: Path, monkeypatch
     assert not world.marker.exists()
 
 
-def test_the_users_own_global_ssh_command_and_helpers_are_used_not_the_repositorys(
+def test_neither_the_users_nor_the_repositorys_ssh_command_is_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -304,7 +304,8 @@ def test_the_users_own_global_ssh_command_and_helpers_are_used_not_the_repositor
         assert not users_marker.exists()
         plain(world.repo, "config", "--unset", "core.sshCommand")  # an inert repository: only the user's is left
         safegit.run(world.repo, "ls-remote", "origin", user_config=True, timeout=20)
-        assert users_marker.exists(), "the user's own ssh command must be the one used"
+        # the opposite of the earlier assertion: the user's own program is no longer forwarded (a fixed ssh is used)
+        assert not users_marker.exists(), "the user's own ssh command must never be forwarded"
         assert not world.marker.exists(), "the repository's ssh command must never run"
     finally:
         safegit._user_settings.cache_clear()
