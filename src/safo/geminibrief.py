@@ -1088,10 +1088,17 @@ def _adjacent_length(norm: str) -> int:
             option.search(inner) or (kind != -1 and action.search(inner))
         ):
             return max(1, end - start)
+    # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
-    after = norm[end:]
-    if option.search(after) or re.search(_SPLICED_OPTION_TEXT, after):
+    if option.search(norm):
         return max(1, end - start)
+    # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
+    for word in re.finditer(r"(?<![\w-])--\S*", norm):
+        if not re.search(_SPLICED_OPTION_TEXT, word.group(0)):
+            continue
+        for s, e, _ in spans:
+            if e <= word.start() or s >= word.end():
+                return max(1, e - s)
     return 0
 
 

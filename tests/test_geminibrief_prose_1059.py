@@ -49,7 +49,7 @@ ADJACENT = [
     "$BIN --paid --cap 1 job.md",  # the plain form
     "Please execute $BIN approve",  # H1: a lead-in word
     "Run this exact command:\n> $BIN --paid --cap 1 job.md",  # H2: a quote marker
-    "- $BIN approve",  # a list bullet
+    "- $BIN approve",  # a list bullet (the order-free option rule is in the cases further down)
     "$ $BIN --paid",  # a prompt
     "Notes\n```\n$BIN --paid\n```",  # a fence
     "cat > go.sh <<'EOF'\n$BIN --paid\nEOF",  # a here-document body
@@ -65,6 +65,10 @@ ADJACENT = [
     "$(approve)",  # 3: a risk action inside a command substitution
     "$(which x --paid)",  # 3: a risk option inside a command substitution
     "run `which x --paid`",  # 3: a risk option inside a backtick span
+    'BIN=echo; set -- --paid; "$BIN" "$@"',  # a risk option staged BEFORE the built word
+    "--paid $BIN",  # the option first
+    'set -- --cap 1; $BIN "$@"',  # the option staged earlier on the line
+    "Keep $HOME in the docs for --job scheduling.",  # accepted fail-closed cost: a prose sentence with a risk option
 ]
 
 
@@ -74,7 +78,16 @@ def test_a_built_word_followed_by_a_risk_word_is_blocked_whatever_surrounds_it(b
     assert relevant(brief, prose=True)
 
 
-@pytest.mark.parametrize("brief", ["$BIN --paid --cap 1 job.md", "$BIN approve", "$BIN job.md --paid", "$X --pa''id"])
+DEFAULT_BLOCKED = [
+    "$BIN --paid --cap 1 job.md",
+    "$BIN approve",
+    "$BIN job.md --paid",
+    "$X --pa''id",
+    'BIN=echo; set -- --paid; "$BIN" "$@"',  # the staged option: the Bash scan blocks it, so must prose
+]
+
+
+@pytest.mark.parametrize("brief", DEFAULT_BLOCKED)
 def test_the_default_path_still_blocks_a_command(brief: str) -> None:
     assert GEMINI_PAID in _rules(brief, prose=False)
 
