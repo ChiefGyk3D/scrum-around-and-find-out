@@ -124,6 +124,10 @@ EXIT_TIMEOUT = 124  # the code coreutils `timeout` uses
 # The general model for implementer, review and copy: the default Codex lists first in its model cache
 # (`~/.codex/models_cache.json`, priority 1, read 2026-11-24). Pinned here on purpose (design Q6); re-verify monthly.
 GENERAL_MODEL = "gpt-6.1-terra"
+WEB_DISABLED_FEATURES = (
+    "shell_tool", "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
+    "computer_use", "in_app_browser", "view_image", "image_generation", "multi_agent", "goals",
+)
 DAYBREAK_MODEL = CYBER_MODEL
 DAYBREAK_TIER = "daybreak_blue"
 
@@ -907,8 +911,8 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
         key = setting.partition("=")[0].strip().strip("\"'").strip().casefold()
         if key == "web_search" and (cls != "web" or arg != "-c" or setting != 'web_search="live"'):
             raise CodexRunError(f"class {cls!r}: noncanonical web search setting; nothing was run")
-        if key == "features.shell_tool" and (cls != "web" or arg != "-c" or setting != "features.shell_tool=false"):
-            raise CodexRunError(f"class {cls!r}: noncanonical shell tool setting; nothing was run")
+        if key.startswith("features.") and (cls != "web" or arg != "-c" or setting not in {f"features.{name}=false" for name in WEB_DISABLED_FEATURES}):
+            raise CodexRunError(f"class {cls!r}: noncanonical feature setting; nothing was run")
         if key == "daybreak" and not (arg == "-c" and ((security and setting == "daybreak=true") or (cls == "web" and setting == "daybreak=false"))):
             raise CodexRunError(f"class {cls!r}: noncanonical daybreak setting; nothing was run")
     models = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-m"]
@@ -916,7 +920,7 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
         raise CodexRunError("retired Daybreak model alias; use gpt-6-sol with the cyber flags; nothing was run")
     model = argv[argv.index("-m") + 1] if "-m" in argv and argv.index("-m") + 1 < len(argv) else ""
     settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
-    if cls == "web" and (settings != ['web_search="live"', "daybreak=false", "features.shell_tool=false"] or models != [GENERAL_MODEL]):
+    if cls == "web" and (settings != ['web_search="live"', "daybreak=false", *(f"features.{name}=false" for name in WEB_DISABLED_FEATURES)] or models != [GENERAL_MODEL]):
         raise CodexRunError("class web requires its fixed model and web settings; nothing was run")
     if security:
         ok = (
@@ -958,7 +962,9 @@ def build_argv(codex: str, cls: str, root: str, out: str) -> list[str]:
     if spec.tier:
         argv += ["--cyber-access-program", spec.tier, "-c", "daybreak=true"]
     if spec.web_search:
-        argv += ["-c", 'web_search="live"', "-c", "daybreak=false", "-c", "features.shell_tool=false"]
+        argv += ["-c", 'web_search="live"', "-c", "daybreak=false"]
+        for name in WEB_DISABLED_FEATURES:
+            argv += ["-c", f"features.{name}=false"]
     if spec.network_off:
         argv += ["-c", "sandbox_workspace_write.network_access=false"]
     argv += ["-C", root, "-o", out, "-"]
@@ -1386,8 +1392,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             try:
                 _prepend_web_warning(result)
             except OSError:
-                final = EXIT_INCOMPLETE
-                reason = "the untrusted content warning could not be written"
+                warning_reason = "the untrusted content warning could not be written"
+                if code == 0 and not timed_out and not filtered:
+                    final = EXIT_INCOMPLETE
+                    reason = f"{reason}; {warning_reason}" if reason else warning_reason
+                else:
+                    output.write(sys.stderr, f"safo-codex-run: {warning_reason}")
         if empty and os.listdir(empty):
             output.write(sys.stderr, "safo-codex-run: warning: the empty working folder was written to during the run")
         row = ledger_row(

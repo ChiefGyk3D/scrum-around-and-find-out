@@ -1590,14 +1590,26 @@ def test_security_tier_rejects_ambiguous_flags(flags: list[str]) -> None:
 
 
 def test_web_exact_argv_and_other_classes_exclude_web_settings() -> None:
+    features = ("shell_tool", "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
+                "computer_use", "in_app_browser", "view_image", "image_generation", "multi_agent", "goals")
+    assert codexrun.WEB_DISABLED_FEATURES == features
     argv = codexrun.build_argv("/codex", "web", "/empty", "/result")
     assert argv == ["/codex", *COMMON, "-s", "read-only", "-m", codexrun.GENERAL_MODEL,
-                    "-c", 'web_search="live"', "-c", "daybreak=false", "-c", "features.shell_tool=false", "-C", "/empty", "-o", "/result", "-"]
+                    "-c", 'web_search="live"', "-c", "daybreak=false", *[item for name in features for item in ("-c", f"features.{name}=false")], "-C", "/empty", "-o", "/result", "-"]
     for cls in codexrun.SPECS:
         if cls != "web":
             other = codexrun.build_argv("/codex", cls, "/root", "/result")
             assert 'web_search="live"' not in other and "daybreak=false" not in other
-            assert not any("features.shell_tool" in arg for arg in other)
+            assert not any("features." in arg for arg in other)
+
+
+@pytest.mark.parametrize("feature", ("shell_tool", "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "view_image", "image_generation", "multi_agent", "goals"))
+def test_web_requires_each_disabled_feature(feature: str) -> None:
+    argv = codexrun.build_argv("/codex", "web", "/empty", "/result")
+    index = argv.index(f"features.{feature}=false")
+    del argv[index - 1:index + 1]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("web", argv)
 
 
 def test_web_refuses_missing_public_only(world: World) -> None:
@@ -1630,7 +1642,7 @@ def test_web_refuses_cyber_tier() -> None:
 def test_web_settings_refused_for_other_classes() -> None:
     for cls in codexrun.SPECS:
         if cls != "web":
-            for setting in ('web_search="live"', "daybreak=false", "features.shell_tool=false"):
+            for setting in ('web_search="live"', "daybreak=false", *(f"features.{name}=false" for name in codexrun.WEB_DISABLED_FEATURES), "features.unknown=false"):
                 with pytest.raises(codexrun.CodexRunError):
                     codexrun.check_tier(cls, [*codexrun.build_argv("/codex", cls, "/root", "/out"), "-c", setting])
 
@@ -1678,6 +1690,18 @@ def test_web_result_symlink_refused(world: World, capsys: pytest.CaptureFixture[
     assert go(world, "web", prompt=prompt) == 60
     assert target.read_text() == "unchanged result\n"
     assert "warning could not be written" in capsys.readouterr().err
+
+
+def test_web_failed_codex_result_symlink_preserves_failure(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    target = world.bin / "state" / "target"
+    target.write_text("unchanged result\n")
+    world.mode("result-symlink-fail")
+    prompt = world.write_prompt("public-only: docs\n")
+    assert go(world, "web", prompt=prompt) == codexrun.EXIT_CODEX_FAILED
+    assert target.read_text() == "unchanged result\n"
+    captured = capsys.readouterr()
+    assert "warning could not be written" in captured.err
+    assert "codex exited 0" not in captured.err
 
 
 def test_web_warning_short_write_detected(world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
