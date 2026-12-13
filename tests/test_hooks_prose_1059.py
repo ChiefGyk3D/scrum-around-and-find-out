@@ -14,6 +14,7 @@ import io
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -102,9 +103,9 @@ def test_the_default_reading_stays_strict_so_the_flag_is_agent_only(monkeypatch:
 
 def test_dispatch_passes_prose_mode_to_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, object]] = []
-    original = dispatch_hooks.findings
+    original = findings
 
-    def record(*args: object, **kwargs: object) -> list[tuple[str, str]]:
+    def record(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:
         calls.append(kwargs)
         return original(*args, **kwargs)
 
@@ -120,7 +121,7 @@ def test_isolated_check_passes_prose_mode_to_gemini(monkeypatch: pytest.MonkeyPa
     calls: list[dict[str, object]] = []
     original = geminibrief.findings
 
-    def record(*args: object, **kwargs: object) -> list[tuple[str, str]]:
+    def record(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:
         calls.append(kwargs)
         return original(*args, **kwargs)
 
