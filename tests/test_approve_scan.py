@@ -213,7 +213,7 @@ def test_planted_pub_with_unrelated_key_moves_on(tmp_path: Path, monkeypatch: py
     s.signed_as["safo-model-approval-0"] = "unrelated"
     code, out, err = s.run()
     assert code == 0, out + err
-    assert s.calls == ["safo-model-approval-0", "safo-model-approval-2"]
+    assert s.calls == ["safo-model-approval-0", "safo-model-approval-1", "safo-model-approval-2"]
     assert s.puts == ["signature:safo-model-approval-2"]
 
 
@@ -261,3 +261,40 @@ def test_ssh_dir_swapped_after_listing_is_refused(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(os, "listdir", swapping)
     code = s.run()[0]
     assert code != 0 and not s.calls and not s.puts
+
+
+def test_every_matching_handle_is_tried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    ssh = tmp_path / ".ssh"
+    # -0 matches key1 but its private file is unusable (a directory); -1 is the working handle for key1
+    (ssh / "safo-model-approval-0.pub").write_text((ssh / "safo-model-approval-1.pub").read_text())
+    (ssh / "safo-model-approval-0").mkdir()
+    s.sign_with(monkeypatch, {"safo-model-approval-1"})
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-1"] and s.puts == ["signature:safo-model-approval-1"]
+
+
+def test_public_only_handle_for_agent_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    ssh = tmp_path / ".ssh"
+    (ssh / "safo-model-approval-agent.pub").write_text((ssh / "safo-model-approval-1.pub").read_text())
+    for n in ("safo-model-approval-1", "safo-model-approval-1.pub", "safo-model-approval-2.pub"):
+        (ssh / n).unlink()
+    (ssh / "safo-model-approval-2").unlink()
+    s.revoked.write_text(s.prints["key2"] + "\n")
+    s.sign_with(monkeypatch, {"safo-model-approval-agent.pub"})
+    s.signed_as["safo-model-approval-agent.pub"] = "key1"
+    code, out, err = s.run()
+    assert code == 0, out + err
+    assert s.calls == ["safo-model-approval-agent.pub"] and len(s.puts) == 1
+
+
+def test_swapped_handle_signing_as_unenrolled_key_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = Setup(tmp_path, monkeypatch)
+    s.sign_with(monkeypatch, {"safo-model-approval-1", "safo-model-approval-2"})
+    s.signed_as.update({"safo-model-approval-1": "attacker", "safo-model-approval-2": "attacker"})
+    code = s.run()[0]
+    assert code != 0 and not s.puts

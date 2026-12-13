@@ -377,7 +377,7 @@ def _scan_candidates(
         raise ConfigError(message) from None
     ssh = ctx.home / ".ssh"
     skipped: list[str] = []
-    handles: dict[bytes, str] = {}
+    handles: dict[bytes, list[str]] = {}
     try:
         dir_fd = os.open(ssh, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
@@ -404,21 +404,26 @@ def _scan_candidates(
         if isinstance(blob, str):
             skipped.append(f"{name}: {blob}")
         else:
-            handles.setdefault(blob, os.path.join(real_ssh, name[:-4]))
+            private = os.path.join(real_ssh, name[:-4])
+            # No private file beside the public one: the key is held by ssh-agent, so the public path is the handle
+            # (the same rule explicit --key follows).
+            handles.setdefault(blob, []).append(private if os.path.lexists(private) else os.path.join(real_ssh, name))
     now = _clock()
     candidates: list[tuple[str, str, geminisign.Enrolled]] = []
     for key in roster.keys:
-        handle = handles.get(key.blob)
-        if handle is None:
+        key_handles = handles.get(key.blob)
+        if key_handles is None:
             continue
         if roster.is_revoked(key):
             skipped.append(f"{key.label}: revoked")
         elif (window := geminisign._window_problem(key, now)) is not None:
             skipped.append(f"{key.label}: {window}")
-        elif (problem := _handle_path_problem(handle)) is not None:
-            skipped.append(f"{key.label}: {problem}")
         else:
-            candidates.append((handle, key.label, key))
+            for handle in key_handles:  # every matching handle, in name order, each with its own reason
+                if (problem := _handle_path_problem(handle)) is not None:
+                    skipped.append(f"{key.label} ({os.path.basename(handle)}): {problem}")
+                else:
+                    candidates.append((handle, key.label, key))
     if not candidates:
         raise ConfigError(message + ("; skipped: " + "; ".join(skipped) if skipped else ""))
     return candidates, skipped
