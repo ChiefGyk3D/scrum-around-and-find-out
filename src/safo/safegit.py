@@ -117,29 +117,37 @@ def _trusted_uids() -> tuple[int, ...]:
     return (0, os.geteuid())
 
 
-def _links_ok(path: str) -> bool:
+def _binary_owners() -> tuple[int, ...]:
+    """Who may own git, ssh, the links to them and the directories they sit in: root only. (Tests stand in for it.)"""
+    return (0,)
+
+
+def _links_ok(path: str, uids: tuple[int, ...] | None = None) -> bool:
     """Every symbolic link on the way to `path` (each component, checked without following) is owned by root or the
-    caller: a link someone else made could point anywhere."""
+    caller (or by `uids`): a link someone else made could point anywhere."""
+    owners = _trusted_uids() if uids is None else uids
     prefix = "/"
     for part in path.split("/"):
         if not part:
             continue
         prefix = os.path.join(prefix, part)
         info = os.lstat(prefix)
-        if stat.S_ISLNK(info.st_mode) and info.st_uid not in _trusted_uids():
+        if stat.S_ISLNK(info.st_mode) and info.st_uid not in owners:
             return False
     return True
 
 
-def _parents_ok(path: str, below: str | None = None) -> bool:
+def _parents_ok(path: str, below: str | None = None, uids: tuple[int, ...] | None = None) -> bool:
     """Every directory above `path` (up to the root, or up to but not including `below`) is owned by root or the
-    caller and is not writable by group or others, so nobody else can swap the file or a link in it."""
+    caller (or by `uids`) and is not writable by group or others (a sticky bit does not excuse it), so nobody else can
+    swap the file or a link in it."""
+    owners = _trusted_uids() if uids is None else uids
     folder = os.path.dirname(path)
     while True:
         if folder == below:
             return True
         info = os.stat(folder)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in _trusted_uids():
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
             return False
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return False
@@ -149,32 +157,47 @@ def _parents_ok(path: str, below: str | None = None) -> bool:
         folder = parent
 
 
-def _acceptable(path: str, below: str | None = None) -> bool:
+def _acceptable(path: str, below: str | None = None, *, binary_dirs: tuple[str, ...] | None = None) -> bool:
     """`path` is an absolute, executable, regular file once links are resolved, owned by root or the caller and not
     writable by others, reached through links and directories that only root or the caller control (`below` stops
-    the directory walk early; tests use it)."""
+    the directory walk early; tests use it). With `binary_dirs` (git and ssh) the rules are stricter: everything on the
+    way, the real file and each of its parent directories must be owned by root (`_binary_owners`), and the real file
+    must sit directly in the real form of one of those directories, so a link in a trusted directory that points
+    anywhere else, a checkout included, is refused."""
+    owners = _trusted_uids() if binary_dirs is None else _binary_owners()
     try:
-        if not os.path.isabs(path) or not _links_ok(path):
+        if not os.path.isabs(path) or not _links_ok(path, owners):
             return False
         real = os.path.realpath(path, strict=True)
-        if not (_parents_ok(path, below) and _parents_ok(real, below) and _links_ok(real)):
+        if not (_parents_ok(path, below, owners) and _parents_ok(real, below, owners) and _links_ok(real, owners)):
+            return False
+        if binary_dirs is not None and os.path.dirname(real) not in {os.path.realpath(d) for d in binary_dirs}:
             return False
         info = os.stat(real)
-        owner_ok = info.st_uid in _trusted_uids()
+        owner_ok = info.st_uid in owners
         unwritable = not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         return stat.S_ISREG(info.st_mode) and owner_ok and unwritable and os.access(real, os.X_OK)
     except (OSError, ValueError):
         return False
 
 
+def _trusted_binary(name: str, below: str | None = None) -> str | None:
+    """The absolute path of `name` in the first of TRUSTED_DIRS that passes the strict checks, or None. One helper for
+    git and ssh."""
+    for folder in TRUSTED_DIRS:
+        candidate = os.path.join(folder, name)
+        if _acceptable(candidate, below, binary_dirs=TRUSTED_DIRS):
+            return candidate
+    return None
+
+
 @functools.lru_cache(maxsize=1)
 def git_path() -> str:
     """The absolute path of git, resolved once from TRUSTED_DIRS; a file others can write is not accepted."""
-    for folder in TRUSTED_DIRS:
-        candidate = os.path.join(folder, "git")
-        if os.path.isabs(candidate) and _acceptable(candidate):
-            return candidate
-    raise GitUnavailable("git was not found in a trusted directory")
+    found = _trusted_binary("git")
+    if found is None:
+        raise GitUnavailable("git was not found in a trusted directory")
+    return found
 
 
 UNGUARDED_COMMANDS = frozenset({("init",), ("clone",), ("--version",), ("version",)})
@@ -310,16 +333,13 @@ def trusted_base(base: Mapping[str, str], folder: str | os.PathLike[str] | None 
 def ssh_path() -> str:
     """The absolute path of ssh, resolved once from TRUSTED_DIRS with the same checks as git; `false` (which makes
     every ssh transport fail visibly and starts nothing else) when no trusted ssh exists."""
-    for folder in TRUSTED_DIRS:
-        candidate = os.path.join(folder, "ssh")
-        if _acceptable(candidate):
-            return candidate
-    return "false"
+    return _trusted_binary("ssh") or "false"
 
 
 def _known_hosts(home: str, folder: str | None) -> str:
     """The user's `<home>/.ssh/known_hosts` as a resolved path when it is the user's own safe file (a regular file
-    owned by the user, not writable by group or others, neither it nor its resolved path in the checkout), else
+    owned by the user, not writable by group or others, neither it nor its resolved path in the checkout, and every
+    directory above the resolved file and the link closed to group and others), else
     `/dev/null`: an unreadable host-key file makes ssh refuse an unknown host in batch mode, which fails closed. The
     file is data (host keys), never a program, but a checkout-planted one could pre-trust another host."""
     if not home:
@@ -333,6 +353,15 @@ def _known_hosts(home: str, folder: str | None) -> str:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return os.devnull
     if folder is not None and (_inside(path, folder, around=False) or _inside(real, folder, around=False)):
+        return os.devnull
+    # the resolved file's directories, up to and including the home when it lives there (else up to the root), are
+    # the user's or root's and closed to group and others: a sticky bit does not excuse a writable one
+    home_real = os.path.realpath(home)
+    below = os.path.dirname(home_real) if real.startswith(home_real + os.sep) else None
+    try:
+        if not (_parents_ok(real, below) and _parents_ok(path, below)):  # the link's folder too
+            return os.devnull
+    except OSError:
         return os.devnull
     return real
 

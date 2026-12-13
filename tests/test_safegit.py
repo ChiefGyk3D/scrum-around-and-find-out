@@ -456,6 +456,55 @@ def test_a_dangling_symlink_is_refused(tmp_path: Path) -> None:
     assert not safegit._acceptable(str(link), below=str(tmp_path.parent))
 
 
+@pytest.mark.parametrize("name", ["git", "ssh"])
+def test_a_trusted_directory_link_into_the_checkout_is_not_a_trusted_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    trusted = tmp_path / "bin"
+    trusted.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    planted = make_executable(checkout / name)
+    (trusted / name).symlink_to(planted)  # the link sits in a trusted directory; its target is in the checkout
+    monkeypatch.setattr(safegit, "TRUSTED_DIRS", (str(trusted),))
+    monkeypatch.setattr(safegit, "_binary_owners", lambda: (os.geteuid(),))  # the test files are the user's own
+    assert safegit._trusted_binary(name, below=str(tmp_path.parent)) is None
+    (trusted / name).unlink()
+    (trusted / name).write_text(planted.read_text())  # the negative case: a real file in the trusted directory
+    (trusted / name).chmod(0o755)
+    assert safegit._trusted_binary(name, below=str(tmp_path.parent)) == str(trusted / name)
+
+
+def test_git_and_ssh_paths_both_go_through_the_one_strict_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+
+    def stub(name: str, below: str | None = None) -> str | None:
+        asked.append(name)
+        return None
+
+    monkeypatch.setattr(safegit, "_trusted_binary", stub)
+    safegit.git_path.cache_clear()
+    safegit.ssh_path.cache_clear()
+    try:
+        with pytest.raises(safegit.GitUnavailable):
+            safegit.git_path()
+        assert safegit.ssh_path() == "false"
+    finally:
+        monkeypatch.undo()
+        safegit.git_path.cache_clear()
+        safegit.ssh_path.cache_clear()
+    assert asked == ["git", "ssh"]
+
+
+def test_a_binary_not_owned_by_root_is_not_trusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    trusted = tmp_path / "bin"
+    trusted.mkdir()
+    make_executable(trusted / "git")
+    monkeypatch.setattr(safegit, "TRUSTED_DIRS", (str(trusted),))
+    monkeypatch.setattr(safegit, "_binary_owners", lambda: (os.geteuid() + 1,))  # "root" is someone else here
+    assert safegit._trusted_binary("git", below=str(tmp_path.parent)) is None
+
+
 # -- the user's global config: never loaded by the child, only extracted --------------------------------------------
 
 
@@ -641,11 +690,18 @@ def remote_repo(tmp_path: Path, url: str | None, *pushurls: str) -> Path:
         ("https://github.com/o/r", ["ssh://git@github.com/o/r"]),  # another transport
         ("ssh://git@github.com/o/r", ["ssh://git@github.com:2222/o/r"]),  # another port
         ("git@github.com:o/r.git", ["git@attacker.example:o/r.git"]),
+        ("git@github.com:o/r", ["ssh://git@github.com/o/r"]),  # scp-like is relative to the home, ssh:// is absolute
+        ("ssh://git@github.com/o/r", ["git@github.com:o/r"]),
+        ("git@github.com:o/r", ["deploy@github.com:o/r"]),  # another account on one host
+        ("ssh://git@github.com/o/r", ["ssh://deploy@github.com/o/r"]),
+        ("ssh://git@github.com/o/r", ["ssh://git@github.com./o/r"]),  # a trailing-dot host
+        ("ssh://git@github.com/o/r", ["ssh://git@[2001:db8::1]/o/r"]),  # an ipv6 form
+        ("ssh://git@github.com/o/r", ["ssh://github.com/o/r"]),  # the user part is part of the identity
         ("https://github.com/o/r", ["https://github.com/o/r", "https://github.com/o/r"]),  # two pushurls
         (None, ["https://attacker.example/o/r"]),  # a pushurl with no url at all
     ],
 )
-def test_a_pushurl_that_is_not_the_remotes_own_target_is_refused(
+def test_a_pushurl_that_is_not_the_remotes_own_url_is_refused(
     tmp_path: Path, url: str | None, pushurls: list[str]
 ) -> None:
     repo = remote_repo(tmp_path, url, *pushurls)
@@ -658,11 +714,12 @@ def test_a_pushurl_that_is_not_the_remotes_own_target_is_refused(
     [
         ("https://github.com/o/r", []),
         ("https://github.com/o/r", ["https://github.com/o/r"]),
-        ("https://github.com/o/r", ["https://GitHub.com:443/o/r/"]),
-        ("git@github.com:o/r.git", ["ssh://git@github.com/o/r"]),  # two spellings of one target
+        ("https://github.com/o/r", ["https://GitHub.com/o/r/"]),  # host case and a trailing slash
+        ("https://github.com/o/r", ["https://github.com/o/r.git"]),
+        ("git@github.com:o/r.git", ["git@GitHub.com:o/r"]),
     ],
 )
-def test_a_pushurl_that_is_the_remotes_own_target_is_accepted(tmp_path: Path, url: str, pushurls: list[str]) -> None:
+def test_a_pushurl_that_is_the_remotes_own_url_is_accepted(tmp_path: Path, url: str, pushurls: list[str]) -> None:
     safegit.ensure_inert_config(remote_repo(tmp_path, url, *pushurls))
 
 
@@ -879,3 +936,22 @@ def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_
     assert "BatchMode=yes" in log.read_text()  # the fixed command ran
     assert "-F /dev/null" in log.read_text()  # with an empty ssh config
     assert not users_marker.exists()  # the user's own never did
+
+
+@pytest.mark.parametrize(("mode", "named"), [(0o777, False), (0o1777, False), (0o775, False), (0o755, True)])
+def test_a_known_hosts_in_a_writable_directory_is_not_named(tmp_path: Path, mode: int, named: bool) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    shared = home / "shared"
+    shared.mkdir()
+    real = shared / "hosts"
+    real.write_text("example.com ssh-ed25519 AAAA\n")
+    real.chmod(0o600)
+    (home / ".ssh" / "known_hosts").symlink_to(real)
+    shared.chmod(mode)  # sticky or not, a directory others can write lets them replace the file
+    try:
+        expected = str(real.resolve()) if named else os.devnull
+        assert f"UserKnownHostsFile={expected}" in ssh_words(home, repo)
+    finally:
+        shared.chmod(0o755)

@@ -16,8 +16,10 @@ link checks as git) as:
   checkout, so no check on the main file is enough. This is the secure default, not a preference.
 - `SSH_AUTH_SOCK` stays in the child's environment, so a key held by your agent works.
 - `UserKnownHostsFile` is `~/.ssh/known_hosts` only when it is a regular file you own, not writable by group or others,
-  and neither it nor its resolved path is in the checkout. Otherwise it is `/dev/null`, and ssh in batch mode then
-  refuses an unknown host (it fails closed).
+  neither it nor its resolved path is in the checkout, and every directory above the resolved file and above the link
+  (up to your home, or to the root when the file lives outside it) is owned by you or root and closed to group and
+  others. A sticky bit does not excuse a writable directory: another user could still replace your file in it.
+  Otherwise it is `/dev/null`, and ssh in batch mode then refuses an unknown host (it fails closed).
 - `core.sshCommand` from your git config, from the repository, or from `GIT_SSH_COMMAND` in the caller's environment is
   never used. The same goes for credential helpers and signing programs: nothing program-valued from your global config
   reaches the child. Only `user.name` and `user.email` are read from it (with includes off).
@@ -27,14 +29,25 @@ longer apply to ship's push or fetch. Remotes must be plain host URLs (`git@host
 the key. A key that is not in the agent, or a host that is not in a safe `known_hosts`, fails with a visible ssh error.
 HTTPS remotes also have no credential helper in the child; give the caller an explicit, absolute helper if you need one.
 
+## git and ssh themselves
+
+`git_path` and `ssh_path` use one helper (`_trusted_binary`). The binary is looked up in `/usr/local/bin`, `/usr/bin` and
+`/bin`, and it is accepted only when the real path (links resolved) sits directly in the real form of one of those
+directories, is a regular executable owned by root and closed to group and others, and every link and parent directory
+on the way is owned by root and closed to group and others. A link in a trusted directory that points anywhere else,
+a checkout included, is refused. (`/usr/local/bin` is often group-writable, which also refuses it; git then comes from
+`/usr/bin`.)
+
 ## Remote urls: one url, and a push goes where the url says
 
 `gitconfig.check_config_keys` refuses, with the remote's name in the message:
 
 - a remote with more than one `url`, or more than one `pushurl`;
 - a `pushurl` with no `url`;
-- a `pushurl` that is not the same target as the `url`. Two spellings of one target compare equal
-  (`git@host:o/r.git` and `ssh://git@host/o/r`); another host, port, path or transport does not.
+- a `pushurl` that is not the same string as the `url`. Only a trailing slash, a trailing `.git` and the case of the
+  host may differ. Nothing else is normalized: `git@host:o/r` is not equated with `ssh://git@host/o/r` (git sends `o/r`,
+  relative to the home, for one and `/o/r` for the other), the user part is part of the identity (another account on
+  the same host is another target), and a trailing-dot host, another port or an ipv6 form is a different url.
 
 `url.<base>.insteadOf` and `pushInsteadOf` are not on the inert list at all, so any repository that sets them is refused
 as an unknown key before this check.
