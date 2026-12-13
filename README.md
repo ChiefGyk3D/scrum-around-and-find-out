@@ -261,6 +261,7 @@ replaced are gone.
 - [Branch-protection-baseline](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Branch-protection-baseline): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning and the owner-run rollout plan
 - [safo-file](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/File): the idea gate and the cross-project line for filing work
 - [Gemini](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini)
+- [Coding model benchmark design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Model-benchmark)
 - [Decode-to-execution guard flow design](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Decode-guard-flow): the proposed flow-based replacement for the decode-and-sink heuristic
 - [Guard command capture](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-capture): the off-by-default, redacted, local-only stage-0 command corpus and its count and wipe commands.
 - [Guard-fix gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Guard-fix-gate): the CI check that a guard change brings a companion test and corpus case and that a corpus cannot shrink, plus the sanitized replay fixture.
