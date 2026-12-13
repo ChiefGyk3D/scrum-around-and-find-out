@@ -1592,11 +1592,12 @@ def test_security_tier_rejects_ambiguous_flags(flags: list[str]) -> None:
 def test_web_exact_argv_and_other_classes_exclude_web_settings() -> None:
     argv = codexrun.build_argv("/codex", "web", "/empty", "/result")
     assert argv == ["/codex", *COMMON, "-s", "read-only", "-m", codexrun.GENERAL_MODEL,
-                    "-c", 'web_search="live"', "-c", "daybreak=false", "-C", "/empty", "-o", "/result", "-"]
+                    "-c", 'web_search="live"', "-c", "daybreak=false", "-c", "features.shell_tool=false", "-C", "/empty", "-o", "/result", "-"]
     for cls in codexrun.SPECS:
         if cls != "web":
             other = codexrun.build_argv("/codex", cls, "/root", "/result")
             assert 'web_search="live"' not in other and "daybreak=false" not in other
+            assert not any("features.shell_tool" in arg for arg in other)
 
 
 def test_web_refuses_missing_public_only(world: World) -> None:
@@ -1615,7 +1616,9 @@ def test_web_refuses_secret_assignment(world: World) -> None:
 
 def test_web_refuses_caller_config(world: World) -> None:
     prompt = world.write_prompt("public-only: docs\n")
+    before = codexrun.build_argv("/codex", "web", "/empty", "/result")
     refused(world, go(world, "web", "-c", 'web_search="live"', prompt=prompt))
+    assert codexrun.build_argv("/codex", "web", "/empty", "/result") == before
 
 
 def test_web_refuses_cyber_tier() -> None:
@@ -1627,7 +1630,7 @@ def test_web_refuses_cyber_tier() -> None:
 def test_web_settings_refused_for_other_classes() -> None:
     for cls in codexrun.SPECS:
         if cls != "web":
-            for setting in ('web_search="live"', "daybreak=false"):
+            for setting in ('web_search="live"', "daybreak=false", "features.shell_tool=false"):
                 with pytest.raises(codexrun.CodexRunError):
                     codexrun.check_tier(cls, [*codexrun.build_argv("/codex", cls, "/root", "/out"), "-c", setting])
 
@@ -1651,7 +1654,7 @@ def test_web_marker_guard_direct(text: str) -> None:
         codexrun.scan_web_prompt(codexrun.Prompt(text.encode(), ""), "/home/example")
 
 
-@pytest.mark.parametrize("path", ["/home/example/private", "~/.ssh/key", "~/.config/app"])
+@pytest.mark.parametrize("path", ["/home/example/private", "~/.ssh/key", "~/.config/app", "$HOME", "${HOME}", "%USERPROFILE%", "/home/other/file", "/root", "/ROOT/file", "/Users/name/file", "FILE://example", "~alice/file", "../file", "a/../file"])
 def test_web_home_guard_direct(path: str) -> None:
     with pytest.raises(codexrun.CodexRunError, match="home paths"):
         codexrun.scan_web_prompt(codexrun.Prompt(("public-only: docs\n" + path).encode(), ""), "/home/example")
@@ -1665,3 +1668,61 @@ def test_web_assignment_guard_direct() -> None:
 def test_web_caller_config_guard_direct() -> None:
     with pytest.raises(codexrun.CodexRunError, match="not accepted"):
         codexrun.parse(["--class", "web", "--prompt-file", "x", "-c", 'web_search="live"'])
+
+
+def test_web_result_symlink_refused(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    target = world.bin / "state" / "target"
+    target.write_text("unchanged result\n")
+    world.mode("result-symlink")
+    prompt = world.write_prompt("public-only: docs\n")
+    assert go(world, "web", prompt=prompt) == 60
+    assert target.read_text() == "unchanged result\n"
+    assert "warning could not be written" in capsys.readouterr().err
+
+
+def test_web_warning_short_write_detected(world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    original = os.write
+    writes = 0
+    def short_write(fd: int, data: bytes) -> int:
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            return original(fd, data[:3])
+        return 0
+    # Patch only the warning step, after the ledger has been written.
+    prepend = codexrun._prepend_web_warning
+    def patched(path: str) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "write", short_write)
+            prepend(path)
+    monkeypatch.setattr(codexrun, "_prepend_web_warning", patched)
+    prompt = world.write_prompt("public-only: docs\n")
+    assert go(world, "web", prompt=prompt) == 60
+    argv = world.calls()[0]["argv"]
+    assert Path(argv[argv.index("-o") + 1]).read_bytes() == b""
+    assert "warning could not be written" in capsys.readouterr().err
+
+
+def test_web_warning_rejects_symlink_direct(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.write_text("unchanged")
+    link = tmp_path / "result"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        codexrun._prepend_web_warning(str(link))
+    assert target.read_text() == "unchanged"
+
+
+def test_web_warning_short_write_direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = tmp_path / "result"
+    result.write_bytes(b"original")
+    real_write = os.write
+    count = 0
+    def short_write(fd: int, data: bytes) -> int:
+        nonlocal count
+        count += 1
+        return real_write(fd, data[:3]) if count == 1 else 0
+    monkeypatch.setattr(os, "write", short_write)
+    with pytest.raises(OSError):
+        codexrun._prepend_web_warning(str(result))
+    assert result.read_bytes() == b""

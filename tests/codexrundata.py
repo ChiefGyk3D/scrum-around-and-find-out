@@ -49,6 +49,9 @@ with open(base + "/calls.jsonl", "a") as handle:
 out = argv[argv.index("-o") + 1]
 if mode == "ok":
     open(out, "w").write("{output} done\\n")
+elif mode == "result-symlink":
+    os.unlink(out)
+    os.symlink(base + "/target", out)
 elif mode == "filter":
     sys.stderr.write("This request was flagged for possible cybersecurity risk.\\n")
     sys.exit(1)
