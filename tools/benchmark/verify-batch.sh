@@ -34,7 +34,7 @@ trap 'exit 143' TERM
 start=$SECONDS
 count=0
 flipped=0
-while IFS=$'\t' read -r fix parent kind changed command test_file sources; do
+while IFS=$'\t' read -r fix parent kind _ command test_file _; do
     [[ -n $fix ]] || continue
     ((limit == 0 || count < limit)) || break
     remaining=$((cap - (SECONDS - start)))
