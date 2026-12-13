@@ -224,12 +224,16 @@ def findings(
     check: ApprovalCheck | None = None,
     terms: TermsSource = (),
     deadline: float | None = None,
+    prose: bool = False,
 ) -> list[tuple[str, str]]:
-    """(rule, reason) for each Gemini rule the brief breaks, at most one entry per rule. Fails closed on a timeout."""
-    if not relevant(prompt):
+    """(rule, reason) for each Gemini rule the brief breaks, at most one entry per rule. Fails closed on a timeout.
+    `prose=True` (#1059) is for the text of an Agent prompt, which is never run: the rule that reads a risk word on a
+    line built by an expansion, with no Gemini word on the page, is skipped. In that mode a flow denial also names the
+    matched text (a truncated token); the default keeps every message free of brief text (#264)."""
+    if not relevant(prompt, prose):
         return []  # nothing in the brief can name Gemini, so there is nothing to time out on
     try:
-        return _findings(prompt, check, terms, deadline)
+        return _findings(prompt, check, terms, deadline, prose)
     except TimeoutError:
         return list(_FAIL_CLOSED)
 
@@ -277,7 +281,7 @@ def normalized(text: str) -> str:
     return "\n".join(_views(line)[2] for line in _join(text).splitlines())
 
 
-def relevant(text: str) -> bool:
+def relevant(text: str, prose: bool = False) -> bool:
     """False only when no detector could possibly fire. It runs the detector patterns over the very views `_scan_line`
     builds, link targets included: the decode detector reads the text with its backslashes, every other one the cleaned
     lower case text. Words built with escapes (ANSI-C quoting, `printf -v`, hex or octal escapes) make a brief relevant
@@ -286,7 +290,9 @@ def relevant(text: str) -> bool:
     for line in _join(text).splitlines():
         norm, _, low, pre_low, pre_raw = _views(line)
         raw = norm.lower()
-        if _risk_line(norm, low) or has_route_hint(low) or has_route_hint(pre_low):
+        # #1059: in prose (an Agent prompt) the surface-less rule is the adjacency rule, on every line, with no context
+        risky = _adjacent_length(norm) > 0 if prose else _risk_line(norm, low)
+        if risky or has_route_hint(low) or has_route_hint(pre_low):
             return True
         for name, pattern in PREFILTER:
             if name == "conceal":
@@ -1022,6 +1028,137 @@ def _risk_line(norm: str, low: str) -> bool:
     return word and bool(_SHELL_C.search(low) and _DOLLAR.search(norm))
 
 
+# The adjacency rule (#1059), for the text of an Agent prompt. No context is read (no fence, quote marker, bullet,
+# lead-in or prompt matters): a line counts when a word built at run time (an expansion, a brace list, a command
+# substitution, a backtick span, a spliced quote) is IMMEDIATELY followed on the same line, past whitespace, quotes and
+# the shell separators, by a risk option or a risk action word. A risk word BEFORE the built word does not count.
+# Kept as pattern TEXT, not compiled module attributes: it is not a detector of the Gemini surface itself.
+_BUILT_WORDS = (
+    r"\$(?:\{[^}]*\}|\([^)]*\)|'[^']*'|[A-Za-z_]\w*|[0-9@*#?!$-])",  # an expansion, a substitution, an ANSI-C word
+    r"\$[({']",  # the opener alone, so an unclosed one is judged too
+    r"\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}",  # a brace list or range
+    r"[\w./-]*(?:''|\"\")[\w./-]*",  # a word with quotes spliced into it
+    r"[\w./-]+\\[\w./-]*",  # a word with a backslash inside it
+)
+_ADJACENT_RISK = (
+    r"[\s|;&()<>`'\"]*(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-])"
+    r"|(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-]))"
+)
+
+
+_RISK_OPTION_TEXT = r"(?<![\w-])(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-]))"
+_RISK_ACTION_TEXT = r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])"
+# a `--` word that is itself spliced or built (a quote pair, a backslash, an expansion), so it may spell a risk option
+_SPLICED_OPTION_TEXT = r"(?<![\w-])--[^\s]*(?:''|\"\"|\\|\$|`|\{)"
+# Three more cases, all on one line (#1059): a risk OPTION anywhere after a built word (`$BIN job.md --paid`); a built
+# or spliced `--` word after one; and a risk option or action INSIDE a built word (`$(approve)`, `$(which x --paid)`;
+# a backtick span counts for an option only, since `ask` in backticks is ordinary prose). A bare risk ACTION after a
+# built word counts only when adjacent. Residuals, stated and not read: arithmetic `$((..))` and process substitution
+# `<(..)` forms, and a risk word on another physical line than the built word. Everything that names the provider
+# (safo, gemini, the broker client, the vendor host, an SDK, the paid config) is still caught by the other rules.
+
+
+def _built_spans(text: str) -> list[tuple[int, int, int]]:
+    """(start, end, kind) of every built word; overlapping matches are all kept. The kind is the index of the pattern
+    in _BUILT_WORDS, or -1 for a backtick span. Backticks are paired in order, and only a complete span counts, so the
+    closing and the next opening backtick never pair into a span of prose."""
+    spans: list[tuple[int, int, int]] = []
+    for kind, pattern in enumerate(_BUILT_WORDS):
+        spans.extend((m.start(1), m.end(1), kind) for m in re.finditer(r"(?=(" + pattern + r"))", text))
+    ticks = [i for i, c in enumerate(text) if c == "`"]
+    spans.extend((ticks[i], ticks[i + 1] + 1, -1) for i in range(0, len(ticks) - 1, 2))
+    return spans
+
+
+def _dequoted(text: str) -> str:
+    """The text as the shell joins it: empty `${}`, `$''` and `$""` dropped, then every quote and backslash removed, so
+    a risk option split by quotes or a backslash (`--pa"i"d`, `--p\\aid`) reads as the option (#1059)."""
+    return re.sub(r"['\"\\]", "", re.sub(r"\$\{\}|\$''|\$\"\"", "", text))
+
+
+# an expansion that can sit inside a word; `$'..'` and `$".."` are handled first, as their literal text
+_GLUED_WORDS = r"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_]\w*|\$[0-9@*#?!$-]|`[^`]*`|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}"
+_WILD = "\0"  # stands for whatever a glued expansion may expand to (including nothing)
+
+
+def _collapsed(text: str) -> str:
+    """The line as the shell may assemble a word from it (#1059): `$'..'` and `$".."` become their literal text, every
+    other expansion glued to a word (a letter, digit, underscore or dash directly beside it, quotes skipped) becomes a
+    wildcard, then every quote and backslash goes. A standalone expansion is kept as it is."""
+    text = re.sub(r"\$'([^']*)'|\$\"([^\"]*)\"", lambda m: m.group(1) or m.group(2) or "", text)
+
+    def glue(m: re.Match[str]) -> str:
+        # quotes around the expansion are skipped: `"$BIN" x` stands alone, `a"$X"sk` is glued to its word
+        before = text[: m.start()].rstrip("'\"\\")[-1:]
+        after = text[m.end() :].lstrip("'\"\\")[:1]
+        if any(c and (c.isalnum() or c in "_-") for c in (before, after)):
+            return _WILD
+        return m.group(0)
+
+    return _dequoted(re.sub(_GLUED_WORDS, glue, text))
+
+
+def _action_after(text: str, end: int) -> bool:
+    """Whether a risk action word, or a word that may expand to one (its wildcards read as any letters), directly
+    follows offset `end`, past whitespace, quotes and the shell separators."""
+    pos = re.compile(r"[\s|;&()<>`'\"]*").match(text, end)
+    token = re.compile(r"[\w\0-]+").match(text, pos.end() if pos else end)
+    if token is None:
+        return False
+    parts = [re.escape(part) for part in token.group(0).split(_WILD)]
+    shape = re.compile("[A-Za-z-]*".join(parts), re.IGNORECASE)
+    return any(shape.fullmatch(word) for word in ("ask", "approve", "paid", "paid-dryrun"))
+
+
+def _adjacent_length(norm: str) -> int:
+    """The length of a built word that makes the line a risk line, or 0 (#1059). Judged from the line alone, so a quote
+    marker, a list bullet, a fence or a lead-in cannot hide it. Only a length is returned, never any text."""
+    spans = sorted(set(_built_spans(norm)))
+    if not spans:
+        return 0
+    flags = re.IGNORECASE
+    adjacent = re.compile(_ADJACENT_RISK, flags)
+    risk_option = re.compile(_RISK_OPTION_TEXT, flags)
+    action = re.compile(_RISK_ACTION_TEXT, flags)
+
+    def option(text: str) -> bool:
+        """A risk option in the text as written or with every quote and backslash removed (`--pa"i"d` is `--paid`)."""
+        return bool(risk_option.search(text) or risk_option.search(_dequoted(text)))
+
+    for start, end, kind in spans:
+        if adjacent.match(norm, end):
+            return max(1, end - start)
+        inner = norm[start:end]
+        if (kind == -1 or inner.startswith(("$(", "${", "$'", "{"))) and (
+            option(inner) or (kind != -1 and action.search(inner))
+        ):
+            return max(1, end - start)
+    # the same adjacency on the dequoted line, for an action split by quotes (`$BIN as"k"`); adjacency only
+    plain = _dequoted(norm)
+    if plain != norm:
+        for start, end, _ in sorted(set(_built_spans(plain))):
+            if adjacent.match(plain, end):
+                return max(1, end - start)
+    # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
+    collapsed = _collapsed(norm)
+    if collapsed != plain:
+        for start, end, _ in sorted(set(_built_spans(collapsed))):
+            if _action_after(collapsed, end):
+                return max(1, end - start)
+    # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
+    start, end, _ = min(spans, key=lambda span: span[1])
+    if option(norm):
+        return max(1, end - start)
+    # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
+    for word in re.finditer(r"(?<![\w-])--\S*", norm):
+        if not re.search(_SPLICED_OPTION_TEXT, word.group(0)):
+            continue
+        for s, e, _ in spans:
+            if e <= word.start() or s >= word.end():
+                return max(1, e - s)
+    return 0
+
+
 _SURFACE_WORDS = ("gemini", "safo", "genai", "generativelanguage", "googleapis", "google", "prd_paid")
 _LITERAL_VALUE = re.compile(r"[A-Za-z0-9_.:+,@%-]*(?=\s|$)")  # no slash: a path could end in a surface word
 _WHOLE_REFERENCE = re.compile(r"\$[A-Za-z_]\w*")
@@ -1224,8 +1361,13 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
     return marker and _expands(text)
 
 
-def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
-    """The constructs that hide where a command comes from. Time is checked once per line; nothing is expanded."""
+def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> list[Construct]:
+    """The constructs that hide where a command comes from. Time is checked once per line; nothing is expanded.
+    `prose` is True only for the text of an Agent prompt (#1059). The one line rule that needs no Gemini word on the
+    page is then the adjacency rule (`_adjacent_length`): a word built at run time immediately followed by a risk
+    option or action, on any line, whatever surrounds it. A `$HOME`, a backtick or a regex inside a sentence is not
+    that. Every rule that names the provider, the broker client, the paid config, the vendor host or the SDK applies
+    as before."""
     found: list[Construct] = []
     stripped: list[str] = []
     names: set[str] = set()
@@ -1261,10 +1403,8 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
             elif _expands(text[m.end() :].split(None, 1)[0] if text[m.end() :].strip() else ""):
                 found.append(("an assignment from an expansion", number, "standalone"))
         at_command = _expansion_at_command(views[0])
-        if _risk_line(views[0], low):
-            found.append(
-                ("a Gemini option or action on a line whose command is built by an expansion", number, "always")
-            )
+        if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
+            found.append((RISK_LINE, number, "always"))
         concealed = bool(CONCEAL.search(text.lower()))
         expands = _expands(text)
         option = bool(_GEMINI_OPTION.search(low))
@@ -1288,8 +1428,20 @@ def _flows(lines: list[str], tick: Callable[[], None]) -> list[Construct]:
     return found
 
 
+RISK_LINE = "a Gemini option or action on a line whose command is built by an expansion"
+
+
+def _length_note(lines: list[str], number: int) -> str:
+    """` (a token of N characters)` for the built word the adjacency rule matched on line `number` (#1059). Only the
+    length is named, never any text of the brief, so a denial can neither disclose nor re-trigger anything."""
+    if not 1 <= number <= len(lines) or len(lines[number - 1]) > LINE_CAP:
+        return ""
+    size = _adjacent_length(_views(lines[number - 1])[0])
+    return f" (a token of {size} characters)" if size else ""
+
+
 def _findings(
-    prompt: str, check: ApprovalCheck | None, terms: TermsSource, deadline: float | None
+    prompt: str, check: ApprovalCheck | None, terms: TermsSource, deadline: float | None, prose: bool = False
 ) -> list[tuple[str, str]]:
     def tick() -> None:
         if deadline is not None and time.monotonic() > deadline:
@@ -1306,7 +1458,7 @@ def _findings(
     flags: dict[str, int] = {}
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
-    constructs = _flows(lines, tick)
+    constructs = _flows(lines, tick, prose)
     named = bool(re.search(r"\bsafo\b", whole) and re.search(r"\bgemini\b", whole))
     surface = bool(
         re.search(r"\b(?:safo|gemini)\b", whole)
@@ -1324,19 +1476,21 @@ def _findings(
             or (kind == "weak" and weak_on)
             or (kind == "standalone" and standalone_on)
         ):
+            note = _length_note(lines, number) if prose and name == RISK_LINE else ""
             steps.append(
                 Step(
                     unreadable=True,
                     line=number,
-                    why=f"the brief uses {name}, so it cannot be read as one command; a Gemini command built from "
-                    "variables, escapes or substitutions is blocked by design: write one plain command",
+                    why=f"the brief uses {name}{note}, so it cannot be read as one command; "
+                    "a Gemini command built from variables, escapes or substitutions is blocked by design: write one "
+                    "plain command",
                 )
             )
             break
     for number, line in enumerate(lines, 1):
         tick()
         if len(line) > LINE_CAP:
-            if relevant(line):
+            if relevant(line, prose):
                 steps.append(
                     Step(
                         unreadable=True,
