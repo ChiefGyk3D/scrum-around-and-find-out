@@ -12,9 +12,9 @@ caller that runs git on a fork head, an agent worktree or a review export goes t
   repository's own config actually sets under a name of its own (filters, diff and merge drivers, remote commands,
   url-scoped credential helpers, pagers; see `_repo_settings`);
 - no program-valued setting from the user's own global config is forwarded (no ssh command, credential helper or gpg
-  program): the child gets a fixed ssh command (the pinned ssh, batch mode, and the user's `~/.ssh/config` when that
-  file is safe), no credential helper and no signing; `user_config=True` only adds the user's name and email, read
-  with includes off;
+  program): the child gets a fixed ssh command (the pinned ssh with an empty config `-F /dev/null`, batch mode, and the
+  user's known_hosts when safe; see docs/git-hardening.md), no credential helper and no signing; `user_config=True`
+  only adds the user's name and email, read with includes off;
 - git is one absolute path, resolved once from a short list of system directories (never the caller's PATH, never the
   current directory), and the child's PATH is that same list;
 - the environment is built, not inherited: every `GIT_*` variable is dropped except the author and committer
@@ -317,32 +317,42 @@ def ssh_path() -> str:
     return "false"
 
 
-def _ssh_config(home: str, folder: str | None) -> str | None:
-    """`<home>/.ssh/config` when it is the user's own safe file: a regular file owned by the user, not writable by
-    group or others, and neither it nor its resolved path is in the checkout; None otherwise (ssh then uses its
-    defaults)."""
+def _known_hosts(home: str, folder: str | None) -> str:
+    """The user's `<home>/.ssh/known_hosts` as a resolved path when it is the user's own safe file (a regular file
+    owned by the user, not writable by group or others, neither it nor its resolved path in the checkout), else
+    `/dev/null`: an unreadable host-key file makes ssh refuse an unknown host in batch mode, which fails closed. The
+    file is data (host keys), never a program, but a checkout-planted one could pre-trust another host."""
     if not home:
-        return None
-    path = os.path.join(home, ".ssh", "config")
+        return os.devnull
+    path = os.path.join(home, ".ssh", "known_hosts")
     try:
         real = os.path.realpath(path, strict=True)
         info = os.stat(real)
     except (OSError, ValueError):
-        return None
+        return os.devnull
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return None
+        return os.devnull
     if folder is not None and (_inside(path, folder, around=False) or _inside(real, folder, around=False)):
-        return None
+        return os.devnull
     return real
 
 
 def ssh_command(home: str = "", folder: str | None = None) -> str:
-    """The one ssh command the child gets: the pinned ssh, batch mode, and the user's own `~/.ssh/config` when that
-    file is safe. Whatever the user's or the repository's git config says about ssh is not consulted."""
-    parts = [ssh_path(), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=no"]
-    config = _ssh_config(home, folder)
-    if config:
-        parts += ["-F", config]
+    """The one ssh command the child gets: the pinned ssh with an EMPTY config (`-F /dev/null`, so neither
+    `~/.ssh/config` nor any file it includes is ever read, whoever owns it or wherever it points), batch mode, the
+    agent (`SSH_AUTH_SOCK` stays in the environment) and the user's own known_hosts when it is safe. Whatever the
+    user's or the repository's git config says about ssh is not consulted."""
+    parts = [
+        ssh_path(),
+        "-F",
+        os.devnull,
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=no",
+        "-o",
+        f"UserKnownHostsFile={_known_hosts(home, folder)}",
+    ]
     return " ".join(shlex.quote(part) for part in parts)
 
 
@@ -464,6 +474,24 @@ def prepare(
     ), environment
 
 
+def recheck(
+    folder: str | os.PathLike[str], *args: str, user_config: bool = False, base: Mapping[str, str] | None = None
+) -> None:
+    """Judge the repository's config again, as the last step before the child is started. `prepare` validated it
+    earlier; this shrinks the time in which a writer in the checkout could add a program-running key (a filter driver
+    named by a tracked `.gitattributes`, say) after the check. It cannot close that window: git reads the config
+    itself, later still (see docs/git-hardening.md, residual risks). Raises GitUnavailable."""
+    at = 0
+    while args[at : at + 1] == ("-c",):
+        at += 2
+    if args[at : at + 1] in UNGUARDED_COMMANDS:
+        return
+    try:
+        ensure_inert_config(folder, user_config=user_config, base=base)
+    except gitconfig.GitConfigRefused as error:
+        raise GitUnavailable(str(error)) from None
+
+
 def run(
     folder: str | os.PathLike[str],
     *args: str,
@@ -478,14 +506,16 @@ def run(
     """`git -C folder *args` with every protection above. `env` adds to the process environment before the
     filter; `extra_env` is set after it, for settings the caller names itself. A non-zero exit is returned, not raised;
     a start failure or a timeout raises."""
+    base = {**os.environ, **(env or {})}
     command, environment = prepare(
         folder,
         *args,
-        base={**os.environ, **(env or {})},
+        base=base,
         user_config=user_config,
         extra_env=extra_env,
         keep=keep,
     )
+    recheck(folder, *args, user_config=user_config, base=base)  # the narrowest window before the exec
     try:
         return subprocess.run(  # noqa: S603 - pinned absolute git, fixed overrides, no shell, bounded time
             command,

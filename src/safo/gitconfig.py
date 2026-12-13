@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Container
+from urllib.parse import urlsplit
 
 from safo import output
 from safo.errors import SafoError
@@ -148,6 +149,7 @@ def check_config_keys(
         tokens.pop()
     if not tokens or len(tokens) % 2:
         raise GitConfigRefused("the repository config listing is not in the expected form; nothing was run")
+    urls: dict[str, dict[str, list[str]]] = {}  # remote name -> {"url": [...], "pushurl": [...]}
     for scope, record in zip(tokens[0::2], tokens[1::2], strict=True):
         key, _, value = record.partition("\n")
         key = key.lower()
@@ -155,6 +157,10 @@ def check_config_keys(
             raise GitConfigRefused("the repository config listing is not in the expected form; nothing was run")
         if scope == "command" and (key, value) in skip:
             continue
+        head, _, tail = key.partition(".")
+        remote_name, _, field = tail.rpartition(".")
+        if head == "remote" and remote_name and field in {"url", "pushurl"}:
+            urls.setdefault(remote_name, {"url": [], "pushurl": []})[field].append(value)
         if submodule and key == "core.worktree":
             # git writes a relative path from the submodule's git directory to its working folder. Resolve it the way
             # git does and require it to be exactly that folder; anything else moves the worktree somewhere unchecked.
@@ -174,6 +180,44 @@ def check_config_keys(
                 f"the repository config sets {output.line(key[:60])} to a value that is not an accepted form; "
                 "nothing was run"
             )
+    for name, found in urls.items():
+        check_remote_targets(name, found["url"], found["pushurl"])
+
+
+def url_target(value: str) -> tuple[str, str, int, str]:
+    """(transport family, lower-case host, port, path without slashes or a `.git` tail) of an accepted url, so two
+    spellings of one target compare equal (`git@host:o/r.git` and `ssh://git@host/o/r`); a local path is its own
+    target. Anything that does not parse is its own value, equal only to itself."""
+    if value.startswith("/"):
+        return ("file", "", 0, value)
+    if "://" not in value:
+        host, _, path = value.rpartition("@")[2].partition(":")
+        return ("ssh", host.lower(), 22, path.strip("/").removesuffix(".git"))
+    parts = urlsplit(value)
+    try:
+        port = parts.port
+    except ValueError:
+        return ("?", value, 0, value)
+    family = "ssh" if parts.scheme == "ssh" else parts.scheme
+    default = 22 if family == "ssh" else 443
+    return (family, (parts.hostname or "").lower(), port or default, parts.path.strip("/").removesuffix(".git"))
+
+
+def check_remote_targets(name: str, urls: list[str], pushurls: list[str]) -> None:
+    """A remote has one url; its pushurl is absent or names exactly that target (same transport, host, port and
+    path), so a branch can only be pushed where the validated url says. A second url, a second pushurl, a pushurl
+    with no url, or another target is refused. (`url.<base>.insteadOf` and `pushInsteadOf` are not on the inert list
+    at all, so they are refused as unknown keys before this point.)"""
+    label = output.line(name[:60])
+    if len(urls) > 1:
+        raise GitConfigRefused(f"the repository config gives remote {label} more than one url; nothing was run")
+    if len(pushurls) > 1:
+        raise GitConfigRefused(f"the repository config gives remote {label} more than one pushurl; nothing was run")
+    if pushurls and (not urls or url_target(pushurls[0]) != url_target(urls[0])):
+        raise GitConfigRefused(
+            f"the repository config gives remote {label} a pushurl that is not the same target as its url; "
+            "nothing was run"
+        )
 
 
 def submodule_folders(run: Runner, folder: str) -> list[str]:

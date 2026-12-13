@@ -229,6 +229,7 @@ class Gh:
         folder = self.cwd or os.getcwd()
         try:
             command, env = safegit.prepare(folder, *args, base=self.env, user_config=True, keep=GIT_KEEP_ENV)
+            safegit.recheck(folder, *args, user_config=True, base=self.env)  # the narrowest window before the exec
         except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
             raise ShipError(EXIT_ERROR, str(error)) from None
         return self._call(command, env)

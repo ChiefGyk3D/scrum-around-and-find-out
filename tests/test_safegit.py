@@ -11,6 +11,7 @@ import shlex
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -623,6 +624,105 @@ def test_xdg_config_home_is_kept_for_the_lookup() -> None:
 # -- no program-valued setting from the user's config reaches the child ---------------------------------------------
 
 
+def remote_repo(tmp_path: Path, url: str | None, *pushurls: str) -> Path:
+    repo = inert_repo(tmp_path)
+    if url is not None:
+        plain(repo, "config", "remote.origin.url", url)
+    for pushurl in pushurls:
+        plain(repo, "config", "--add", "remote.origin.pushurl", pushurl)
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("url", "pushurls"),
+    [
+        ("https://github.com/o/r", ["https://attacker.example/o/r"]),  # another host
+        ("https://github.com/o/r", ["https://github.com/o/other"]),  # the same host, another path
+        ("https://github.com/o/r", ["ssh://git@github.com/o/r"]),  # another transport
+        ("ssh://git@github.com/o/r", ["ssh://git@github.com:2222/o/r"]),  # another port
+        ("git@github.com:o/r.git", ["git@attacker.example:o/r.git"]),
+        ("https://github.com/o/r", ["https://github.com/o/r", "https://github.com/o/r"]),  # two pushurls
+        (None, ["https://attacker.example/o/r"]),  # a pushurl with no url at all
+    ],
+)
+def test_a_pushurl_that_is_not_the_remotes_own_target_is_refused(
+    tmp_path: Path, url: str | None, pushurls: list[str]
+) -> None:
+    repo = remote_repo(tmp_path, url, *pushurls)
+    with pytest.raises(gitconfig.GitConfigRefused):
+        safegit.ensure_inert_config(repo)
+
+
+@pytest.mark.parametrize(
+    ("url", "pushurls"),
+    [
+        ("https://github.com/o/r", []),
+        ("https://github.com/o/r", ["https://github.com/o/r"]),
+        ("https://github.com/o/r", ["https://GitHub.com:443/o/r/"]),
+        ("git@github.com:o/r.git", ["ssh://git@github.com/o/r"]),  # two spellings of one target
+    ],
+)
+def test_a_pushurl_that_is_the_remotes_own_target_is_accepted(tmp_path: Path, url: str, pushurls: list[str]) -> None:
+    safegit.ensure_inert_config(remote_repo(tmp_path, url, *pushurls))
+
+
+def test_a_second_url_on_one_remote_is_refused(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    plain(repo, "config", "--add", "remote.origin.url", "https://attacker.example/o/r")
+    with pytest.raises(gitconfig.GitConfigRefused):
+        safegit.ensure_inert_config(repo)
+
+
+@pytest.mark.parametrize(
+    "key", ["url.https://attacker.example/.insteadOf", "url.https://attacker.example/.pushInsteadOf"]
+)
+def test_a_url_rewrite_in_the_repository_is_refused(tmp_path: Path, key: str) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r")
+    plain(repo, "config", key, "https://github.com/")
+    with pytest.raises(gitconfig.GitConfigRefused):
+        safegit.ensure_inert_config(repo)
+
+
+def test_a_pushurl_to_another_host_is_refused_through_run(tmp_path: Path) -> None:
+    repo = remote_repo(tmp_path, "https://github.com/o/r", "https://attacker.example/o/r")
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "push", "origin", "HEAD:refs/heads/x")
+
+
+# -- the check and the exec are separate reads ------------------------------------------------------------------------
+
+
+def test_a_filter_added_after_prepare_is_caught_by_the_recheck_before_the_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, marker = booby_repo(tmp_path)
+    plain(repo, "config", "--unset", "core.fsmonitor")
+    program = tmp_path / "filter.sh"
+    program.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+    program.chmod(0o755)
+    (repo / ".gitattributes").write_text("a.txt filter=evil\n")
+    (repo / "a.txt").write_text("changed\n")
+    real_prepare = safegit.prepare
+
+    def racing_prepare(*args: Any, **kwargs: Any) -> tuple[list[str], dict[str, str]]:
+        result = real_prepare(*args, **kwargs)  # the validation has passed...
+        plain(repo, "config", "filter.evil.clean", str(program))  # ...and now the key appears
+        return result
+
+    monkeypatch.setattr(safegit, "prepare", racing_prepare)
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.run(repo, "add", "a.txt", env=IDENT)
+    assert not marker.exists()
+
+
+def test_recheck_is_skipped_only_for_the_commands_that_read_no_repository(tmp_path: Path) -> None:
+    repo, _ = booby_repo(tmp_path)  # an un-inert config
+    safegit.recheck(repo, "init")
+    safegit.recheck(repo, "-c", "x.y=z", "--version")
+    with pytest.raises(safegit.GitUnavailable):
+        safegit.recheck(repo, "-c", "x.y=z", "status")
+
+
 def test_the_child_gets_the_fixed_ssh_command(tmp_path: Path) -> None:
     repo = inert_repo(tmp_path)
     home = tmp_path / "home"
@@ -630,29 +730,70 @@ def test_the_child_gets_the_fixed_ssh_command(tmp_path: Path) -> None:
     for user_config in (True, False):
         _, environment = safegit.prepare(repo, "status", base={"HOME": str(home)}, user_config=user_config)
         words = shlex.split(environment["GIT_SSH_COMMAND"])
-        # no -F here: the home has no ~/.ssh/config
-        assert words == [safegit.ssh_path(), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=no"]
+        # an empty ssh config always; the home has no known_hosts, so none is named
+        assert words == [
+            safegit.ssh_path(),
+            "-F",
+            os.devnull,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=no",
+            "-o",
+            f"UserKnownHostsFile={os.devnull}",
+        ]
         assert os.path.isabs(words[0]) or words[0] == "false"
 
 
-def test_the_users_ssh_config_is_passed_only_when_it_is_safe(tmp_path: Path) -> None:
+def ssh_words(home: Path | str, repo: Path) -> list[str]:
+    return shlex.split(safegit.ssh_command(str(home), str(repo)))
+
+
+@pytest.mark.parametrize("how", ["plain", "include", "match_exec", "proxy_command", "symlink_into_checkout", "missing"])
+def test_the_users_ssh_config_is_never_read(tmp_path: Path, how: str) -> None:
     repo = inert_repo(tmp_path)
+    marker = tmp_path / "ssh-ran"
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     config = home / ".ssh" / "config"
-    config.write_text("Host *\n\tServerAliveInterval 30\n")
-    config.chmod(0o600)
-    assert safegit.ssh_command(str(home), str(repo)).endswith(f"-F {config.resolve()}")
-    config.chmod(0o620)  # writable by the group: refused
-    assert "-F" not in safegit.ssh_command(str(home), str(repo))
-    config.chmod(0o600)
-    config.unlink()
-    inside = repo / "sshconf"
-    inside.write_text("Host *\n\tProxyCommand false\n")
-    inside.chmod(0o600)
-    config.symlink_to(inside)  # resolves into the checkout: refused
-    assert "-F" not in safegit.ssh_command(str(home), str(repo))
-    assert "-F" not in safegit.ssh_command(str(tmp_path / "missing"), str(repo))  # no file
+    hostile = repo / "ssh.conf"
+    hostile.write_text(f'Match exec "touch {marker}"\n\tProxyCommand touch {marker}\n')
+    hostile.chmod(0o600)
+    bodies = {
+        "plain": "Host *\n\tServerAliveInterval 30\n",
+        "include": f"Include {hostile}\n",
+        "match_exec": f'Match exec "touch {marker}"\n\tUser x\n',
+        "proxy_command": f"Host *\n\tProxyCommand touch {marker}\n",
+    }
+    if how == "symlink_into_checkout":
+        config.symlink_to(hostile)  # a 0600 file the user "owns", resolving into the checkout
+    elif how != "missing":
+        config.write_text(bodies[how])
+        config.chmod(0o600)  # owned by the user, not group or world writable: the old check accepted these
+    words = ssh_words(home, repo)
+    assert words[1:3] == ["-F", os.devnull]  # an empty config, always; ssh never opens the user's file
+    assert str(config) not in words and str(config.resolve()) not in words and str(hostile) not in " ".join(words)
+    assert not marker.exists()
+
+
+def test_the_users_known_hosts_is_named_only_when_it_is_safe(tmp_path: Path) -> None:
+    repo = inert_repo(tmp_path)
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    known = home / ".ssh" / "known_hosts"
+    known.write_text("example.com ssh-ed25519 AAAA\n")
+    known.chmod(0o600)
+    assert f"UserKnownHostsFile={known.resolve()}" in ssh_words(home, repo)
+    known.chmod(0o620)  # writable by the group: not named, and the default file is switched off too
+    assert f"UserKnownHostsFile={os.devnull}" in ssh_words(home, repo)
+    known.chmod(0o600)
+    known.unlink()
+    planted = repo / "known_hosts"
+    planted.write_text("evil.example ssh-ed25519 AAAA\n")
+    planted.chmod(0o600)
+    known.symlink_to(planted)  # resolves into the checkout: a planted host key
+    assert f"UserKnownHostsFile={os.devnull}" in ssh_words(home, repo)
+    assert f"UserKnownHostsFile={os.devnull}" in ssh_words(tmp_path / "missing", repo)
 
 
 def test_no_program_from_the_users_config_reaches_the_child(tmp_path: Path) -> None:
@@ -736,4 +877,5 @@ def test_a_push_or_fetch_over_ssh_runs_the_fixed_ssh_even_when_the_users_config_
     finally:
         safegit._user_settings.cache_clear()
     assert "BatchMode=yes" in log.read_text()  # the fixed command ran
+    assert "-F /dev/null" in log.read_text()  # with an empty ssh config
     assert not users_marker.exists()  # the user's own never did
