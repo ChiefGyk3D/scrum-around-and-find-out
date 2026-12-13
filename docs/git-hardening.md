@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Running git on a checkout you do not trust (`safo.safegit`)
+# Running git on a checkout you do not trust (the safegit module)
 
 Issue #1024. Every caller that runs git on a fork head, an agent worktree or a review export goes through
 `src/safo/safegit.py`. The module docstring lists the protections; this page records the decisions that cost something.
@@ -20,12 +20,12 @@ link checks as git) as:
   (up to your home, or to the root when the file lives outside it) is owned by you or root and closed to group and
   others. A sticky bit does not excuse a writable directory: another user could still replace your file in it.
   Otherwise it is `/dev/null`, and ssh in batch mode then refuses an unknown host (it fails closed).
-- `core.sshCommand` from your git config, from the repository, or from `GIT_SSH_COMMAND` in the caller's environment is
+- The `sshCommand` setting (core section) from your git config, from the repository, or from `GIT_SSH_COMMAND` in the caller's environment is
   never used. The same goes for credential helpers and signing programs: nothing program-valued from your global config
   reaches the child. Only `user.name` and `user.email` are read from it (with includes off).
 
 What you lose: ssh `Host` aliases, `ProxyJump`, `ProxyCommand` and per-host `IdentityFile` lines from your ssh config no
-longer apply to ship's push or fetch. Remotes must be plain host URLs (`git@host:owner/repo.git`) with the agent holding
+longer apply to ship's push or fetch. Remotes must be plain host URLs (`git@host:owner/name`) with the agent holding
 the key. A key that is not in the agent, or a host that is not in a safe `known_hosts`, fails with a visible ssh error.
 HTTPS remotes also have no credential helper in the child; give the caller an explicit, absolute helper if you need one.
 
@@ -54,7 +54,7 @@ as an unknown key before this check.
 
 ## A push or fetch goes only to the repository you asked for
 
-A repository's own config can name any host as `origin`. So `safegit.prepare` (and `recheck`, the last step before the
+A repository's own config can name any host as `origin`. So `prepare` in the safegit module (and `recheck`, the last step before the
 exec) refuses `push`, `fetch`, `pull`, `ls-remote`, `remote`, `submodule`, `maintenance`, `fetch-pack` and `send-pack`
 unless the caller names the repository (`expect_repo`, `owner/name`) and EVERY `url` and `pushurl` of EVERY remote is
 exactly that repository on the GitHub host (`github.com`, or the `GH_HOST` the caller has): https, `ssh://` or scp-like
@@ -64,8 +64,9 @@ repository or an unknown repository is refused with the remote's name, before an
 
 Submodules have remotes of their own (`.gitmodules`, `submodule.<n>.url`, the remotes inside each submodule's git
 directory), and a fetch, pull or push that recurses would reach them. Chasing those urls is a losing game, so the
-recursion is removed by construction: the child always carries `fetch.recurseSubmodules=false`, `submodule.recurse=false`
-and `push.recurseSubmodules=no` (and `protocol.file.allow=never` on a checked network command); `git submodule` is refused
+recursion is removed by construction: the child always carries `recurseSubmodules` set to false in the fetch section, `recurse` set to false in the
+submodule section and `recurseSubmodules` set to no in the push section (and the file protocol set to never allowed on a
+checked network command); `git submodule` is refused
 with the reason "submodule operations are not allowed through safegit"; so is any `--recurse-submodules` or
 `--recurse-submodules=...` argument on fetch, pull or push, and so is a caller `-c` that turns recursion back on.
 only the exact `--no-recurse-submodules` is accepted, because git takes any unambiguous abbreviation of a long option and so the whole `--rec...` and `--no-rec...` families are refused. These refusals apply wherever the network check is active, which is everywhere except

@@ -95,6 +95,7 @@
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)
 - [Pre-clone check](precheck.md)
+- [Git on an untrusted checkout](git-hardening.md)
 
 ## Practice
 

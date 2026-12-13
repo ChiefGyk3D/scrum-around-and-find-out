@@ -297,8 +297,8 @@ def _inside(path: str, folder: str, *, around: bool) -> bool:
 
 def _location_ok(name: str, value: str, folder: str | None, files: tuple[str, ...], *, around: bool) -> str | None:
     """A config location named in the environment: absolute, and neither it nor the config files that would be read
-    from it are, or resolve into, the checkout (whose contents the repository controls). Returns the RESOLVED path to
-    use from here on, so a later swap of the original path changes nothing; None means it is ignored."""
+    beneath it are, or resolve into, the checkout (whose contents the repository controls). Returns the RESOLVED path
+    to use from here on, so a later swap of the original path changes nothing; None means it is ignored."""
     paths = [(value, around), *((os.path.join(value, f), False) for f in files)]
     if not os.path.isabs(value):
         reason = "is not an absolute path"

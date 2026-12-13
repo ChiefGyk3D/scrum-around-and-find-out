@@ -755,7 +755,7 @@ def test_a_pushurl_to_another_host_is_refused_through_run(tmp_path: Path) -> Non
 # -- the check and the exec are separate reads ------------------------------------------------------------------------
 
 
-def test_a_filter_added_after_prepare_is_caught_by_the_recheck_before_the_exec(
+def test_a_filter_added_after_prepare_is_caught_by_the_recheck_before_git_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, marker = booby_repo(tmp_path)

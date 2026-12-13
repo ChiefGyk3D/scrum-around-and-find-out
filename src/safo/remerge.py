@@ -61,7 +61,7 @@ _REDIRECTS = (  # variables that point git at another repository, index, config 
 
 
 def git(
-    worktree: Path, *args: str, timeout: int = GIT_TIMEOUT, repo: str | None = None
+    worktree: Path, *args: str, timeout: float = GIT_TIMEOUT, repo: str | None = None
 ) -> subprocess.CompletedProcess[bytes]:
     """git on an agent worktree through `safegit` (no fsmonitor, no hooks, pinned git, built environment). A timeout
     raises subprocess.TimeoutExpired and a start failure OSError, as callers here expect. With `repo` (`owner/name`),
