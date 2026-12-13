@@ -241,7 +241,7 @@ def test_codex_other_classes_never_carry_it(cls: str) -> None:
 
 
 def test_codex_every_spec_is_in_the_table() -> None:
-    assert set(codexrun.SPECS) == {"implementer", "review", "copy"} | {c for c in CYBER_CLASSES if c in codexrun.SPECS}
+    assert set(codexrun.SPECS) == {"implementer", "review", "copy", "web"} | {c for c in CYBER_CLASSES if c in codexrun.SPECS}
     for cls, spec in codexrun.SPECS.items():
         assert bool(spec.tier) == may_use_cyber_tier(cls)
 
