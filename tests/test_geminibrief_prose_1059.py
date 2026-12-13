@@ -78,6 +78,48 @@ def test_a_built_word_followed_by_a_risk_word_is_blocked_whatever_surrounds_it(b
     assert relevant(brief, prose=True)
 
 
+SPLIT_OPTIONS = [
+    '$BIN --pa"i"d',  # a risk option split by quotes
+    '$BIN --ca"p" 1',
+    '--app"roval" x $BIN',  # the option first
+    "$BIN --pa'i'd",  # single quotes
+    "$BIN --pa\\id",  # a backslash
+    '$BIN --p""aid',  # an empty quote pair
+    '$BIN -"-"paid',  # a single dash and a quoted dash: `--paid` once the quotes are gone
+]
+
+SPLIT_ACTIONS = [
+    '$BIN as"k"',  # a risk action split by quotes, directly after the built word
+    '$BIN appro"ve"',
+    "$BIN 'approve'",  # quoted whole
+]
+
+
+@pytest.mark.parametrize("brief", SPLIT_ACTIONS)
+def test_a_risk_action_split_by_quotes_after_a_built_word_is_blocked(brief: str) -> None:
+    assert GEMINI_PAID in _rules(brief, prose=True)
+    assert relevant(brief, prose=True)
+
+
+@pytest.mark.parametrize("sentence", ['say "ask" to $USER later', '$USER and "ask"'])
+def test_a_quoted_action_word_that_is_not_adjacent_stays_allowed(sentence: str) -> None:
+    assert findings(sentence, prose=True) == []
+    assert not relevant(sentence, prose=True)
+
+
+@pytest.mark.parametrize("brief", SPLIT_OPTIONS)
+def test_a_risk_option_split_by_quotes_or_a_backslash_is_blocked(brief: str) -> None:
+    assert GEMINI_PAID in _rules(brief, prose=True)
+    assert relevant(brief, prose=True)
+    assert GEMINI_PAID in _rules(brief, prose=False)
+
+
+def test_ordinary_quoted_words_beside_an_expansion_stay_allowed() -> None:
+    sentence = "say \"hello\" to $USER and 'goodbye' to $HOME"
+    assert findings(sentence, prose=True) == []
+    assert not relevant(sentence, prose=True)
+
+
 DEFAULT_BLOCKED = [
     "$BIN --paid --cap 1 job.md",
     "$BIN approve",

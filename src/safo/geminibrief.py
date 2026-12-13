@@ -1049,7 +1049,7 @@ _ADJACENT_RISK = (
 _RISK_OPTION_TEXT = r"(?<![\w-])(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-]))"
 _RISK_ACTION_TEXT = r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])"
 # a `--` word that is itself spliced or built (a quote pair, a backslash, an expansion), so it may spell a risk option
-_SPLICED_OPTION_TEXT = r"(?<![\w-])--[^\s]*(?:''|\"\"|\\|\$)"
+_SPLICED_OPTION_TEXT = r"(?<![\w-])--[^\s]*(?:''|\"\"|\\|\$|`|\{)"
 # Three more cases, all on one line (#1059): a risk OPTION anywhere after a built word (`$BIN job.md --paid`); a built
 # or spliced `--` word after one; and a risk option or action INSIDE a built word (`$(approve)`, `$(which x --paid)`;
 # a backtick span counts for an option only, since `ask` in backticks is ordinary prose). A bare risk ACTION after a
@@ -1070,6 +1070,12 @@ def _built_spans(text: str) -> list[tuple[int, int, int]]:
     return spans
 
 
+def _dequoted(text: str) -> str:
+    """The text as the shell joins it: empty `${}`, `$''` and `$""` dropped, then every quote and backslash removed, so
+    a risk option split by quotes or a backslash (`--pa"i"d`, `--p\\aid`) reads as the option (#1059)."""
+    return re.sub(r"['\"\\]", "", re.sub(r"\$\{\}|\$''|\$\"\"", "", text))
+
+
 def _adjacent_length(norm: str) -> int:
     """The length of a built word that makes the line a risk line, or 0 (#1059). Judged from the line alone, so a quote
     marker, a list bullet, a fence or a lead-in cannot hide it. Only a length is returned, never any text."""
@@ -1078,19 +1084,30 @@ def _adjacent_length(norm: str) -> int:
         return 0
     flags = re.IGNORECASE
     adjacent = re.compile(_ADJACENT_RISK, flags)
-    option = re.compile(_RISK_OPTION_TEXT, flags)
+    risk_option = re.compile(_RISK_OPTION_TEXT, flags)
     action = re.compile(_RISK_ACTION_TEXT, flags)
+
+    def option(text: str) -> bool:
+        """A risk option in the text as written or with every quote and backslash removed (`--pa"i"d` is `--paid`)."""
+        return bool(risk_option.search(text) or risk_option.search(_dequoted(text)))
+
     for start, end, kind in spans:
         if adjacent.match(norm, end):
             return max(1, end - start)
         inner = norm[start:end]
         if (kind == -1 or inner.startswith(("$(", "${", "$'", "{"))) and (
-            option.search(inner) or (kind != -1 and action.search(inner))
+            option(inner) or (kind != -1 and action.search(inner))
         ):
             return max(1, end - start)
+    # the same adjacency on the dequoted line, for an action split by quotes (`$BIN as"k"`); adjacency only
+    plain = _dequoted(norm)
+    if plain != norm:
+        for start, end, _ in sorted(set(_built_spans(plain))):
+            if adjacent.match(plain, end):
+                return max(1, end - start)
     # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
-    if option.search(norm):
+    if option(norm):
         return max(1, end - start)
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
