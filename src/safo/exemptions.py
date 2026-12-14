@@ -456,11 +456,17 @@ def load_state(path: Path) -> State:
     return State(data["generation"], True)
 
 
-def save_state(path: Path, state: State) -> None:
+def save_state(path: Path, state: State, *, deadline: float | None = None) -> None:
     from safo.guardlog import write_text
 
     text = json.dumps({"version": 1, "generation": state.generation}, sort_keys=True)
-    write_text(path, text + "\n", 0o600, check_dir=False)
+
+    def check_deadline() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("exemption state deadline expired")
+
+    check_deadline()  # the lock or the read under it may have blocked
+    write_text(path, text + "\n", 0o600, before_replace=check_deadline, check_dir=False)
 
 
 def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
@@ -476,7 +482,7 @@ def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
     return manifest.generation > 1
 
 
-def pin(path: Path, generation: int, *, create: bool = False) -> None:
+def pin(path: Path, generation: int, *, create: bool = False, deadline: float | None = None) -> None:
     """Under a lock: raise the pinned generation to `generation` (never lower it). ExemptionFileError when the state
     is damaged or the pin is already higher than `generation` (a rolled-back file). A missing state file is created
     only when `create` is set (the owner's commands, or a first-generation file)."""
@@ -490,7 +496,7 @@ def pin(path: Path, generation: int, *, create: bool = False) -> None:
             raise ExemptionFileError("the file is older than the pinned generation")
         updated = State(max(current.generation, generation))
         if updated != current or not current.present:
-            save_state(path, updated)
+            save_state(path, updated, deadline=deadline)
 
 
 # -- the key touch at use: one-shot exemptions (asked for by the guard; nothing is written to disk) -------------
@@ -716,7 +722,12 @@ def apply(
     if not covered:
         return Outcome(verdict, (), tuple(notices))
     try:
-        pin(saved, loaded.manifest.generation, create=not needs_state(loaded, where))
+        pin(
+            saved,
+            loaded.manifest.generation,
+            create=not needs_state(loaded, where),
+            deadline=touch_deadline if touch_deadline is not None else deadline,
+        )
     except (ExemptionFileError, OSError, TimeoutError):
         return _fail(verdict, notices, NOTICE_SAVE)
     remaining = [i for i, rule in enumerate(rules) if rule not in covered]

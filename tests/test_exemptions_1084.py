@@ -1226,3 +1226,37 @@ def test_protected_names_with_dots_dashes_and_concatenation_characters_are_match
     env = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": f"/x/{name}"}
     assert exemptions.writes_exemptions(call("Bash", command=command), env) is True
     assert exemptions.writes_exemptions(call("Bash", command="ls /tmp"), env) is False
+
+
+@pytest.mark.parametrize("stall", ["locked_read", "fsync"])
+def test_expired_worker_cannot_advance_the_pin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall: str) -> None:
+    path = write(tmp_path / "e.yaml", [make()])
+    saved = exemptions.state_path(path)
+    original = saved.read_bytes()
+    now = 1.0
+    reads = 0
+    manifest = exemptions.parse(path.read_text(), TODAY)
+    monkeypatch.setattr(exemptions, "load", lambda where, today: manifest)
+    sync = os.fsync
+
+    def read_state(target: Path) -> State:
+        nonlocal reads, now
+        reads += 1
+        if reads == 2 and stall == "locked_read":
+            now = 2.0
+        assert target == saved
+        return State(0, True)
+
+    def delayed_sync(fd: int) -> None:
+        nonlocal now
+        assert stall == "fsync", "started writing after the locked read exhausted the budget"
+        sync(fd)
+        now = 2.0
+
+    monkeypatch.setattr(exemptions.time, "monotonic", lambda: now)
+    monkeypatch.setattr(exemptions, "load_state", read_state)
+    monkeypatch.setattr(os, "fsync", delayed_sync)
+    result = run_apply(path, verdict("no-issue"), deadline=2.0)
+    assert reads == 2 and now == 2.0
+    assert saved.read_bytes() == original
+    assert not result.exempted and result.verdict.rules == ("no-issue",)

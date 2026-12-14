@@ -172,6 +172,15 @@ def test_a_forced_scan_overrun_through_the_real_hook_is_a_deny_inside_the_budget
             raise ConfigError("no keys")
         time.sleep(60)  # the use-time scan ignores every deadline
 
+    records = []
+    log_record = mode_hooks.log_record
+
+    def capture_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        record = log_record(*args, **kwargs)
+        records.append(record)
+        return record
+
+    monkeypatch.setattr(mode_hooks, "log_record", capture_record)
     monkeypatch.setattr(approve, "_scan_candidates", overrunning_scan)
     prompt = PAID_BRIEF
     value = exemptions.brief_digest(prompt, "sonnet", "general-purpose")
@@ -189,7 +198,8 @@ def test_a_forced_scan_overrun_through_the_real_hook_is_a_deny_inside_the_budget
     elapsed = time.monotonic() - began
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert elapsed < mode_hooks.limit_point(0.0), elapsed  # written before the host would have killed the hook
-    assert log[-1]["decision"] == "deny" and "gemini-paid" in log[-1]["rules"]
+    assert records[-1]["decision"] == "deny" and "gemini-paid" in records[-1]["rules"]
+    assert log == []  # the guard must exit immediately after emitting the denial
 
 
 # -- the signer is killed whole ----------------------------------------------------------------------------------------
@@ -306,3 +316,72 @@ def test_touches_that_outlast_the_watchdog_point_still_exempt_through_the_real_h
         {"SAFO_EXEMPTIONS": str(path), "SAFO_GUARD_TIMEOUT": "60"},
     )
     assert time.monotonic() - began > 12.0 and "permissionDecision" not in out, out[:300]
+
+
+@pytest.mark.parametrize("missing", [None, "pidfd_open", "pidfd_send_signal"])
+def test_terminal_signer_only_signals_its_tree_through_pidfds(
+    monkeypatch: pytest.MonkeyPatch, missing: str | None
+) -> None:
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    proc = Mock(pid=101)
+    parents = {101: 1, 102: 101, 103: 102, 104: 1, 105: 101, 106: 101}
+    sent: list[tuple[int, int]] = []
+    opened: list[int] = []
+    closed: list[int] = []
+
+    def read_stat(path: str, mode: str) -> BytesIO:
+        pid = int(Path(path).parent.name)
+        assert str(path) == f"/proc/{pid}/stat" and mode == "rb"
+        started = pid + 500 + int(pid == 106 and 1106 in opened)
+        stat = f"{pid} (helper ) name) S {parents[pid]}" + " 0" * 17 + f" {started}" + " 0" * 30
+        return BytesIO(stat.encode())
+
+    def pin(pid: int, flags: int = 0) -> int:
+        if pid == 105:
+            raise ProcessLookupError
+        opened.append(pid + 1000)
+        return opened[-1]
+
+    def send(fd: int, sig: int, *args: Any) -> None:
+        assert fd not in closed
+        sent.append((fd, sig))
+        if fd == 1103:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(geminisign, "open", read_stat, raising=False)
+    monkeypatch.setattr(os, "listdir", lambda path: list(map(str, parents)))
+    monkeypatch.setattr(os, "kill", lambda *a: pytest.fail("numeric PID kill"))
+    monkeypatch.setattr(os, "killpg", lambda *a: pytest.fail("terminal group kill"))
+    monkeypatch.setattr(os, "pidfd_open", pin, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+    if missing:
+        monkeypatch.delattr(os if missing == "pidfd_open" else signal, missing)
+    monkeypatch.setattr(os, "close", closed.append)
+    geminisign._kill_signer(proc, group=False)
+    expected = [] if missing else [1101, 1102, 1103]
+    assert sorted(sent) == [(fd, signal.SIGKILL) for fd in expected]
+    assert sorted(closed) == sorted(opened)
+    # The unreaped signer keeps its PID, so Popen.kill cannot hit a reused one; it is the no-pidfd fallback.
+    proc.kill.assert_called_once_with()
+    proc.communicate.assert_called_once()
+
+
+@pytest.mark.parametrize("api", ["pidfd_open", "pidfd_send_signal"])
+def test_dialog_signer_only_kills_its_group_without_pidfds(monkeypatch: pytest.MonkeyPatch, api: str) -> None:
+    from unittest.mock import Mock
+
+    proc = Mock(pid=101)
+    killpg = Mock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "kill", lambda *a: pytest.fail("numeric PID kill"))
+    monkeypatch.setattr(os, "pidfd_open", Mock(side_effect=ProcessLookupError), raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", Mock(side_effect=AssertionError), raising=False)
+    monkeypatch.delattr(os if api == "pidfd_open" else signal, api, raising=False)
+    monkeypatch.setattr(os, "listdir", lambda path: [])
+    geminisign._kill_signer(proc, group=True)
+    killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+    # The unreaped signer keeps its PID, so Popen.kill cannot hit a reused one; it is the no-pidfd fallback.
+    proc.kill.assert_called_once_with()
+    proc.communicate.assert_called_once()

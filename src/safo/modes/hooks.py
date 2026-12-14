@@ -1584,6 +1584,10 @@ def apply_exemptions(
         worker = threading.Thread(target=work, name="safo-exemptions", daemon=True)
         worker.start()
         worker.join(max(0.0, until - time.monotonic()) + EXEMPT_JOIN_GRACE_SECONDS)
+        if worker.is_alive():
+            if run is not None:
+                run.overran = True  # emit the original decision and exit without persistence
+            raise TimeoutError("the exemptions worker overran")
         if not found or found[0] is None:
             raise TimeoutError("the exemptions check did not finish")
         result = found[0]
@@ -1785,7 +1789,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # No state I/O at all after a slow state folder.
     seen = (
         Seen()
-        if slow
+        if slow or run.overran
         else read_notices(
             folder, path, health != "healthy", run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None
         )

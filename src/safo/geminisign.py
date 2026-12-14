@@ -650,40 +650,68 @@ class WrongSecurityKey(RefusedError):
         )
 
 
-def _descendants(root: int) -> list[int]:
-    """Every process below `root` (Linux /proc), found before anything is killed so a re-parented child is not lost."""
-    parents: dict[int, list[int]] = {}
+def _process_identity(pid: int) -> tuple[int, int]:
+    """Parent and start time (fields 4 and 22). The command can contain closing parentheses."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        fields = handle.read().rsplit(b")", 1)[1].split()
+    return int(fields[1]), int(fields[19])
+
+
+def _descendants(root: int, stack: contextlib.ExitStack) -> list[int]:
+    """Pin descendants before signaling anything. The caller owns the descriptors through stack."""
+    parents: dict[int, list[tuple[int, int]]] = {}
     try:
         names = [n for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
         return []
     for name in names[:65536]:
         try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                fields = handle.read().rsplit(b")", 1)[1].split()
-            parents.setdefault(int(fields[1]), []).append(int(name))
+            pid = int(name)
+            parent, started = _process_identity(pid)
+            parents.setdefault(parent, []).append((pid, started))
         except (OSError, IndexError, ValueError):
             continue
     found: list[int] = []
     todo = [root]
     while todo and len(found) < 4096:
-        for child in parents.get(todo.pop(), []):
-            found.append(child)
+        parent = todo.pop()
+        for child, started in parents.get(parent, []):
+            try:
+                fd = os.pidfd_open(child)
+                stack.callback(os.close, fd)
+                # Reject a changed process between the /proc scan and pidfd_open.
+                if _process_identity(child) != (parent, started):
+                    continue
+            except (OSError, IndexError, ValueError):
+                continue
+            found.append(fd)
             todo.append(child)
+            if len(found) == 4096:
+                break
     return found
 
 
 def _kill_signer(proc: subprocess.Popen[bytes], group: bool) -> None:
-    """On a timeout: kill the signer AND everything it started (the askpass helper and its dialog), then reap it.
-    Bounded: nothing here waits longer than a couple of seconds."""
-    below = _descendants(proc.pid)
-    if group:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    for pid in below:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
-    proc.kill()
+    """Stop the private dialog group and pinned processes, then bound the wait for their pipes."""
+    with contextlib.ExitStack() as stack:
+        targets: list[int] = []
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            if not group:  # the terminal signer shares our foreground group
+                with contextlib.suppress(OSError):
+                    fd = os.pidfd_open(proc.pid)
+                    stack.callback(os.close, fd)
+                    targets.append(fd)
+            targets.extend(_descendants(proc.pid, stack))
+        if group:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        for fd in targets:  # also covers a helper that left the dialog group
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+    # The signer itself is our unreaped child, so its PID cannot be reused yet: a direct kill is safe and covers a
+    # system without pidfd support in terminal mode.
+    with contextlib.suppress(OSError):
+        proc.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.communicate(timeout=2)
 

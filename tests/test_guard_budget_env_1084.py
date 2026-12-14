@@ -4,15 +4,19 @@ entry, else the old 10 s), plans every deadline inside it, and never starts a ke
 
 from __future__ import annotations
 
+import datetime as dt
+import io
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from hooksdata import agents_file, dispatch, hooks, set_mode, set_probe
 from safo import exempt_touch, exemptions, geminisign
 from safo import hooks as dispatch_hooks
+from safo.context import LocalContext
 from safo.modes import hooks as mode_hooks
 from test_exemptions_1084 import (
     PAID_BRIEF,
@@ -117,6 +121,32 @@ def test_the_old_budget_still_writes_its_decision_by_8_s_and_the_state_is_cleare
     path, _ = _setup(_private_home, tmp_path)
     _hook(_private_home, tmp_path, path, SAFO_GUARD_TIMEOUT="10")
     assert mode_hooks._installed_timeout is None  # a run does not leak its budget into the next
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_exemption_worker_alive_after_join_marks_overrun_and_keeps_denial(
+    monkeypatch: pytest.MonkeyPatch, published: bool
+) -> None:
+    ctx = LocalContext(io.StringIO(), {}, dt.datetime.now(dt.UTC))
+    run = mode_hooks.Run()
+    denial = dispatch_hooks.Verdict(("rule",), ("reason",), "sonnet", False, False)
+    allowed = dispatch_hooks.Verdict((), (), "sonnet", False, False)
+    monkeypatch.setattr(exemptions, "apply", Mock(return_value=exemptions.Outcome(allowed, denial.rules)))
+    worker = Mock()
+    worker.is_alive.return_value = True
+
+    def thread(*, target: Any, **kwargs: Any) -> Mock:
+        # A worker can publish its result just before join returns and still be alive.
+        if published:
+            worker.join.side_effect = lambda timeout: target()
+        return worker
+
+    monkeypatch.setattr(mode_hooks.threading, "Thread", thread)
+    verdict, exempted, notices = mode_hooks.apply_exemptions(ctx, {}, denial, 10.0, run=run)
+    worker.join.assert_called_once()
+    assert run.overran
+    assert verdict is denial and exempted == ()
+    assert [code for _, code in notices] == ["exemption-ignored"]
 
 
 SETTINGS_OLD = {
