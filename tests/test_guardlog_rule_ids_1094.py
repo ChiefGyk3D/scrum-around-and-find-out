@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+"""#1094: every rule id the guard can emit must be accepted by the audit log, or the row is lost."""
+
+import re
+from pathlib import Path
+
+from safo import guardlog, hooks, paceroute
+
+SRC = Path(hooks.__file__).resolve().parent
+
+
+def _literal_ids() -> set[str]:
+    """Literal ids passed to rules.append(...) or written as Verdict((...,), ...) in the hook sources."""
+    found: set[str] = set()
+    for path in (SRC / "hooks.py", SRC / "modes" / "hooks.py"):
+        text = path.read_text(encoding="utf-8")
+        found.update(re.findall(r'rules\.append\("([a-z][a-z-]+)"\)', text))
+        found.update(re.findall(r'Verdict\(\("([a-z][a-z-]+)",\)', text))
+    return found
+
+
+def _emitted_ids() -> set[str]:
+    constants = {
+        hooks.NO_MODEL,
+        hooks.UNKNOWN_MODEL,
+        hooks.APPROVAL,
+        hooks.NO_LOCAL_STEP,
+        hooks.NO_ISSUE,
+        hooks.ISSUE_UNUSABLE,
+        hooks.ISSUE_UNVERIFIED,
+        hooks.LEAD_WAITS,
+        hooks.RESEARCH_ROUTE,
+        hooks.RESEARCH_LADDER,
+        hooks.GEMINI_PAID,
+        hooks.GEMINI_MATERIAL,
+        paceroute.PACE_ROUTE,
+    }
+    return set(hooks.ALWAYS_BLOCK) | constants | _literal_ids()
+
+
+def test_every_emitted_rule_id_is_in_guardlog_rule_ids() -> None:
+    emitted = _emitted_ids()
+    # loose collection, strict assertion: the scan must find the known literal ids, or the scan is broken
+    assert {"approval-unavailable", "approval-required"} <= emitted
+    assert len(emitted) >= 10
+    assert sorted(emitted - set(guardlog.RULE_IDS)) == []
+
+
+def test_scan_bites_on_an_unknown_id() -> None:
+    assert "not-a-rule" not in guardlog.RULE_IDS
+    assert "not-a-rule" not in _emitted_ids()
+
+
+def test_approval_required_record_is_valid_and_written(tmp_path: Path) -> None:
+    verdict = hooks.Verdict(("approval-required",), ("a key approval is required",), "", False, False)
+    row = hooks.log_record("2026-11-30T12:00:00", "deny", "block", verdict, True)
+    assert row["rules"] == ["approval-required"]
+    assert guardlog.valid_record(row)
+    path = tmp_path / "log.jsonl"
+    hooks.append_log(path, row)
+    assert guardlog.read_log(path)[0]["rules"] == ["approval-required"]
