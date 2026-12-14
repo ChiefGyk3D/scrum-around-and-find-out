@@ -317,6 +317,10 @@ def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
 
 
 _PUB_MAX_BYTES = 4096
+# The guard's use-time scan of ~/.ssh (an agent can write there): at most this many handles, and this many directory
+# entries of any kind, and it stops at its deadline. Past any of them the scan is REFUSED, never cut short.
+GUARD_SCAN_MAX_HANDLES = 16
+GUARD_SCAN_MAX_ENTRIES = 2048
 
 
 def _read_pub_blob(dir_fd: int, name: str) -> bytes | str:
@@ -357,7 +361,11 @@ def _handle_path_problem(handle: str) -> str | None:
 
 
 def _scan_candidates(
-    ctx: LocalContext, args: argparse.Namespace
+    ctx: LocalContext,
+    args: argparse.Namespace | None,
+    *,
+    deadline: float | None = None,
+    max_handles: int | None = None,
 ) -> tuple[list[tuple[str, str, geminisign.Enrolled]], list[str]]:
     """With no key named, list enrolled keys that have a local handle, in roster order.
 
@@ -365,9 +373,15 @@ def _scan_candidates(
     unreadable or untrusted-path key is only named in the skipped list and is never signed with. ~/.ssh is opened
     once (no symlink) and every public handle is read relative to that descriptor."""
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
+
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
     for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
         if trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT):
             raise ConfigError(message)
+    if out_of_time():
+        raise ConfigError(message + "; ran out of time before the key scan")
     try:
         roster = geminisign.load_roster(
             geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
@@ -386,11 +400,28 @@ def _scan_candidates(
         info = os.fstat(dir_fd)
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ConfigError(message + "; ~/.ssh is not owned by you or is group/other-writable")
+        names: list[str] = []
+        seen = 0
         try:
-            names = sorted(n for n in os.listdir(dir_fd) if n.startswith("safo-model-approval") and n.endswith(".pub"))
+            with os.scandir(dir_fd) as entries:
+                for entry in entries:
+                    seen += 1
+                    if max_handles is not None and seen > GUARD_SCAN_MAX_ENTRIES:
+                        raise ConfigError(message + "; too many entries in ~/.ssh to scan safely")
+                    if seen % 64 == 0 and out_of_time():
+                        raise ConfigError(message + "; ran out of time scanning ~/.ssh")
+                    if entry.name.startswith("safo-model-approval") and entry.name.endswith(".pub"):
+                        names.append(entry.name)
+                        if max_handles is not None and len(names) > max_handles:
+                            raise ConfigError(message + "; too many key handles in ~/.ssh to scan safely")
         except OSError:
             raise ConfigError(message) from None
-        blobs = [(name, _read_pub_blob(dir_fd, name)) for name in names]
+        names.sort()
+        blobs = []
+        for name in names:
+            if out_of_time():
+                raise ConfigError(message + "; ran out of time reading key handles")
+            blobs.append((name, _read_pub_blob(dir_fd, name)))
         real_ssh = os.path.realpath(ssh)
         try:
             now_stat = os.stat(real_ssh)
@@ -411,6 +442,8 @@ def _scan_candidates(
     now = _clock()
     candidates: list[tuple[str, str, geminisign.Enrolled]] = []
     for key in roster.keys:
+        if out_of_time():
+            raise ConfigError(message + "; ran out of time checking key handles")
         key_handles = handles.get(key.blob)
         if key_handles is None:
             continue

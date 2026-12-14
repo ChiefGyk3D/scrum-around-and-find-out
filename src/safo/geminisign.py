@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -27,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -648,6 +650,44 @@ class WrongSecurityKey(RefusedError):
         )
 
 
+def _descendants(root: int) -> list[int]:
+    """Every process below `root` (Linux /proc), found before anything is killed so a re-parented child is not lost."""
+    parents: dict[int, list[int]] = {}
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return []
+    for name in names[:65536]:
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                fields = handle.read().rsplit(b")", 1)[1].split()
+            parents.setdefault(int(fields[1]), []).append(int(name))
+        except (OSError, IndexError, ValueError):
+            continue
+    found: list[int] = []
+    todo = [root]
+    while todo and len(found) < 4096:
+        for child in parents.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def _kill_signer(proc: subprocess.Popen[bytes], group: bool) -> None:
+    """On a timeout: kill the signer AND everything it started (the askpass helper and its dialog), then reap it.
+    Bounded: nothing here waits longer than a couple of seconds."""
+    below = _descendants(proc.pid)
+    if group:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    for pid in below:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.communicate(timeout=2)
+
+
 def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], timeout: float = 300) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
@@ -658,12 +698,17 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], 
     child["PATH"] = "/usr/bin:/bin"
     tail = bytearray()
     try:
+        # With a dialog (askpass forced) nothing reads the terminal, so the signer gets its own process group and a
+        # timeout kills the whole group. With a terminal prompt it must stay in the terminal's foreground group (a
+        # background group is stopped when it reads the PIN), and a timeout kills the signer's descendants instead.
+        group = child.get("SSH_ASKPASS_REQUIRE") == "force"
         proc = subprocess.Popen(  # noqa: S603 - absolute system tool, fixed arguments
             [ssh_keygen(), "-Y", "sign", "-f", key_path, "-n", namespace],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=child,
+            **({"process_group": 0} if group else {}),
         )
         stderr = proc.stderr
         if stderr is None:
@@ -688,8 +733,7 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], 
         try:
             stdout, _ = proc.communicate(input=payload, timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            _kill_signer(proc, group)
             raise
         finally:
             reader.join(timeout=2)

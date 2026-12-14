@@ -43,11 +43,14 @@ FILE_NAME = "exemptions.yaml"
 ENV_PATH = "SAFO_EXEMPTIONS"
 MAX_FILE_BYTES = 262_144
 MAX_STATE_BYTES = 262_144
-# The key prompt at use runs inside the guard hook, whose host timeout is 10 s (safo.hooks.GUARD_TIMEOUT_SECONDS);
-# the decision is written by 8 s and the exemption check ends at 7 s. The prompt never runs longer than TOUCH_SECONDS,
-# is not started with less than TOUCH_MIN_SECONDS left, and always stops TOUCH_MARGIN_SECONDS before the check's end.
-TOUCH_SECONDS = 5.0
-TOUCH_MIN_SECONDS = 2.0
+# The key prompt at use runs inside the guard hook, whose host timeout is 20 s (safo.hooks.GUARD_TIMEOUT_SECONDS):
+# lookups stop at 17 s, the decision is due at 18 s (written by then or not at all), and a key touch may run to 17 s
+# (safo.modes.hooks.touch_point), which leaves a second to check the signature and write the decision. The prompt
+# never runs longer than TOUCH_SECONDS, is not started with less than TOUCH_MIN_SECONDS left, and always stops
+# TOUCH_MARGIN_SECONDS before the touch deadline. The key scan and every other step before the prompt count against
+# the same window.
+TOUCH_SECONDS = 15.0
+TOUCH_MIN_SECONDS = 5.0
 TOUCH_MARGIN_SECONDS = 0.5
 MAX_ENTRIES = 64  # live (not yet expired) entries
 MAX_ROWS = 256  # every row, expired ones included, until the next add or remove prunes them
@@ -644,6 +647,7 @@ def apply(
     subagent_type: str = "",
     now: dt.datetime | None = None,
     touch: Callable[[str, str, float], str | None] | None = None,
+    touch_deadline: float | None = None,
 ) -> Outcome:
     """Remove from `verdict` the rules an owner-signed entry exempts. Does nothing, and costs nothing, for a clean
     verdict. A rule that can never be exempted, or an approval gate that would deny, leaves the whole verdict alone.
@@ -698,7 +702,11 @@ def apply(
     if one_shot:
         request = brief_digest(prompt, model, subagent_type)
         at = now or dt.datetime.now(dt.UTC)
-        later = {k: v for k, v in kwargs.items() if k != "now"}
+        later: dict[str, Any] = {}
+        if touch_deadline is not None:
+            later["deadline"] = touch_deadline  # a long touch is checked against its own deadline, not the lookups'
+        elif "deadline" in kwargs:
+            later["deadline"] = kwargs["deadline"]
         for rule in one_shot:  # all or nothing: the first refused touch leaves every one-shot rule denied
             why = touched(matches[rule], request, at, touch, verify, **later)
             if why is not None:

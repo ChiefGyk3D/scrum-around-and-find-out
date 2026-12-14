@@ -23,6 +23,7 @@ from safo import gemini, geminisign
 from safo.errors import ConfigError
 from safo.exemptions import TouchRefused
 
+SCAN_SECONDS = 2.0  # the key scan of ~/.ssh gets at most this long, inside the touch window
 MIN_ATTEMPT_SECONDS = 0.5  # a candidate key is not tried with less than this left
 LOCK_NAME = "safo-key-prompt.lock"
 LEAD = "EXEMPTION USE for one dispatch (not a model approval, not a manifest change)"
@@ -31,7 +32,8 @@ TITLE = "SAFO exemption use"
 
 @contextlib.contextmanager
 def _one_prompt(env: Any) -> Iterator[None]:
-    """Hold the user's prompt lock while a key prompt is open, or refuse: an agent cannot stack prompts on the owner.
+    """Hold the user's prompt lock while a key prompt is open, or refuse, so two guard hooks do not stack prompts by
+    accident. This is a nuisance guard, NOT a security barrier: a same-user program can remove it.
     The lock lives in the user's runtime directory (private, ours), is opened without following links and is dropped
     by the system if this process dies."""
     folder = env.get("XDG_RUNTIME_DIR") or ""
@@ -45,12 +47,21 @@ def _one_prompt(env: Any) -> Iterator[None]:
     except OSError:
         raise TouchRefused("the prompt lock cannot be opened safely") from None
     try:
-        if os.fstat(fd).st_uid != os.getuid():
+        held = os.fstat(fd)
+        if held.st_uid != os.getuid():
             raise TouchRefused("the prompt lock is not yours")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise TouchRefused("another SAFO key prompt is already showing") from None
+        # The lock is a nuisance guard against accidental stacking, not a barrier: a program running as you can
+        # unlink it. Notice the cheap case, where the file in place is no longer the one we hold.
+        try:
+            placed = os.stat(Path(folder) / LOCK_NAME)
+        except OSError:
+            raise TouchRefused("the prompt lock was replaced while it was being taken") from None
+        if (placed.st_dev, placed.st_ino) != (held.st_dev, held.st_ino):
+            raise TouchRefused("the prompt lock was replaced while it was being taken")
         yield
     finally:
         os.close(fd)
@@ -88,7 +99,12 @@ def sign(ctx: Any, payload: str, label: str, timeout: float) -> str | None:
             no_gui=False,
             tty=tty,
         )
-        candidates, _ = approve._scan_candidates(ctx, argparse.Namespace())
+        candidates, _ = approve._scan_candidates(
+            ctx,
+            argparse.Namespace(),
+            deadline=min(end, time.monotonic() + SCAN_SECONDS),
+            max_handles=approve.GUARD_SCAN_MAX_HANDLES,
+        )
     except ConfigError:
         return None
     env = dict(env)

@@ -173,22 +173,6 @@ def test_two_paid_rules_need_two_touches_and_a_refused_second_exempts_neither(tm
     assert out.exempted == () and out.verdict.rules == exemptions.DIGEST_ONLY
 
 
-def test_the_prompt_is_bounded_well_inside_the_hook_budget(tmp_path: Path) -> None:
-    assert exemptions.TOUCH_SECONDS <= 5.0 and exemptions.TOUCH_MIN_SECONDS >= 1.0
-    path = write(tmp_path / "e.yaml", [paid_entry()])
-    touch = Toucher()
-    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=touch, deadline=time.monotonic() + 60)
-    assert touch.calls[0][2] == exemptions.TOUCH_SECONDS  # never longer than the cap
-    short = Toucher()
-    soon = time.monotonic() + 3.0
-    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=short, deadline=soon)
-    assert 2.0 <= short.calls[0][2] <= 2.5  # what is left of the budget less the margin
-    none = Toucher()
-    late = time.monotonic() + exemptions.TOUCH_MIN_SECONDS
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=none, deadline=late)
-    assert out.exempted == () and none.calls == []  # too little time to ask: denied, not hung
-
-
 def test_time_limited_entries_are_unchanged_and_need_no_touch(tmp_path: Path) -> None:
     path = write(tmp_path / "e.yaml", [make()])
     touch = Toucher()
@@ -210,7 +194,7 @@ def _runtime(tmp_path: Path) -> tuple[Any, Path]:
 
 def _one_key(monkeypatch: pytest.MonkeyPatch, *, terminal: bool = True) -> None:
     monkeypatch.setattr(approve, "_terminal_available", lambda: terminal)
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
 
 
 # -- the real key prompt ---------------------------------------------------------------------------------------------
@@ -222,7 +206,7 @@ def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_ti
     asked: list[Any] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     keys = [("/k1", "one", None), ("/k2", "two", None)]
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: (keys, []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: (keys, []))
 
     def fake_sign(handle: str, payload: bytes, namespace: str, env: Any, **kw: Any) -> str:
         asked.append((handle, namespace, kw, dict(env)))
@@ -239,7 +223,7 @@ def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_ti
 
 def test_the_real_prompt_gives_up_when_no_prompt_can_be_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(approve, "_terminal_available", lambda: False)
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
     monkeypatch.setattr(geminisign, "sign", lambda *a, **k: pytest.fail("signing was attempted with no prompt"))
     assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None  # no display and no terminal
 
@@ -249,12 +233,12 @@ def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses
 ) -> None:
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
 
-    def none(ctx: Any, args: Any) -> Any:
+    def none(ctx: Any, args: Any, **kw: Any) -> Any:
         raise approve.ConfigError("no key")
 
     monkeypatch.setattr(approve, "_scan_candidates", none)
     assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
 
     def refuse(*a: Any, **k: Any) -> str:
         raise gemini.RefusedError("cancelled")

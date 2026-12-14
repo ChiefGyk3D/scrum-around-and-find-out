@@ -127,6 +127,8 @@ MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; a
 SIDE_PREFIX = ".log-failed.junk."
 SIDE_NAME = re.compile(re.escape(SIDE_PREFIX) + r"[0-9]+-[0-9a-f]{12}")  # exactly what remove_junk names a side object
 SIDE_PRUNE_AGE_SECONDS = 300.0  # an object younger than this (by ctime, which a rename updates) is never pruned
+EXEMPT_JOIN_GRACE_SECONDS = 0.25  # the guard waits this long past the touch deadline for the exemptions worker
+TOUCH_TAIL_SECONDS = 1.0  # a key touch ends this long before decide_by: time to check it and write the decision
 LIMIT_MARGIN_SECONDS = 0.25  # no wait ends later than this before the host's timeout, measured from process start
 POST_GRACE_SECONDS = 0.5  # after the hard limit the post-delivery work gets this long, still inside the host timeout
 NOTICE_IO_MIN_SECONDS = 0.25  # and at least this long, even when the clock is already past its limit
@@ -143,7 +145,7 @@ STDIN_TIMEOUT_SECONDS = 5.0  # a host writes the event at once; a silent standar
 HARD_LIMIT_BYTES = 8 * 1024 * 1024  # the most of an oversized event that is read and checked for Gemini markers
 ISOLATED_CHECK_SECONDS = 1.5  # the separate Gemini check run when another rule raised
 SHELL_CHECK_FLOOR_SECONDS = 3.0  # the shell check's budget on an idle machine (was a fixed 1.5 s before #615)
-SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: half the 10 s hook timeout, so a decision is still written
+SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: a quarter of the 20 s hook timeout, so a decision is written
 DRAIN_SECONDS = 4.0  # the most time reading and checking the rest of an oversized event may take
 _COMMAND_EXPANSION = re.compile(
     r"(?m)(?:^|[;&|(`]|\b(?:env|exec|eval|do|then|else|command|nohup|sudo)\s)\s*[\"']?\$[\w{(@*#?!\\\\-]"
@@ -490,6 +492,7 @@ class Run:
     failed: bool = False  # the decision could not be delivered (write or flush failed)
     deny: bool = False  # the decision that was attempted was a denial
     decide_by: float | None = None  # the decision must be written by here (monotonic)
+    wake_at: float = 0.0  # the watchdog does not fire before this: a key touch for an exemption may need the time
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
@@ -944,14 +947,22 @@ class Seen:
 
 
 def decision_margin(total: float) -> float:
-    """How long before the host's timeout the decision must be out: a fifth of it, never under 2 s for a real timeout
-    (the 10 s the installed settings give is 8 s), and never more than 40% of a very small scaled one."""
-    return min(max(2.0, 0.2 * total), 0.4 * total)
+    """How long before the host's timeout the decision must be out: a tenth of it, never under 2 s for a real timeout
+    (the 20 s the installed settings give is 18 s; the former 10 s was 8 s), and never more than 40% of a very small
+    scaled one."""
+    return min(max(2.0, 0.1 * total), 0.4 * total)
 
 
 def limit_point(begun: float) -> float:
     """No wait of the guard ends after this: the host's timeout less LIMIT_MARGIN_SECONDS, from the process start."""
     return begun + float(GUARD_TIMEOUT_SECONDS) - LIMIT_MARGIN_SECONDS
+
+
+def touch_point(begun: float) -> float:
+    """The latest a key touch for a one-shot exemption may end: TOUCH_TAIL_SECONDS before decide_by (20 s host timeout:
+    17 s from the process start). The decision is written by decide_by or not at all (a denial then becomes an exit
+    2 with nothing written), so a touch must end before it; the signature check after it takes a few milliseconds."""
+    return budget_points(begun)[1] - TOUCH_TAIL_SECONDS
 
 
 def budget_points(begun: float) -> tuple[float, float, float]:
@@ -1506,7 +1517,12 @@ def refuse_oversized_exemption_write(ctx: LocalContext, raw: bytes) -> None:
 
 
 def apply_exemptions(
-    ctx: LocalContext, tool_input: dict[str, Any], verdict: Any, decide_by: float
+    ctx: LocalContext,
+    tool_input: dict[str, Any],
+    verdict: Any,
+    decide_by: float,
+    touch_by: float | None = None,
+    run: Run | None = None,
 ) -> tuple[Any, tuple[str, ...], list[tuple[str, str]]]:
     """The verdict less the rules an owner-signed exemption covers, the rules it covered, and the notices (text, code).
     Any failure leaves the verdict as it was and says so: an exemption can only remove a finding, never add one."""
@@ -1516,17 +1532,38 @@ def apply_exemptions(
         prompt = tool_input.get("prompt")
         today = ctx.now.astimezone(dt.UTC).date()
         model, kind = tool_input.get("model"), tool_input.get("subagent_type")
-        result = exemptions.apply(
-            verdict,
-            prompt if isinstance(prompt, str) else "",
-            ctx.env,
-            today,
-            deadline=decide_by - 1.0,
-            model=model if isinstance(model, str) else "",
-            subagent_type=kind if isinstance(kind, str) else "",
-            now=ctx.now,
-            touch=lambda payload, label, timeout: exempt_touch.sign(ctx, payload, label, timeout),
-        )
+        until = touch_by if touch_by is not None else decide_by
+        found: list[Any] = []
+        if run is not None:  # the watchdog waits for the touch, but never past the point the decision is due
+            run.wake_at = max(run.wake_at, min(until + EXEMPT_JOIN_GRACE_SECONDS + 0.25, decide_by - 0.25))
+
+        def work() -> None:
+            try:
+                found.append(
+                    exemptions.apply(
+                        verdict,
+                        prompt if isinstance(prompt, str) else "",
+                        ctx.env,
+                        today,
+                        deadline=decide_by - 1.0,
+                        model=model if isinstance(model, str) else "",
+                        subagent_type=kind if isinstance(kind, str) else "",
+                        now=ctx.now,
+                        touch=lambda payload, label, timeout: exempt_touch.sign(ctx, payload, label, timeout),
+                        touch_deadline=until,
+                    )
+                )
+            except Exception:
+                found.append(None)
+
+        # The whole exemption path runs in a worker the guard waits for only until the touch deadline plus a short
+        # grace: whatever blocks in it (a key scan, a signer, a lock), the guard still writes its denial in time.
+        worker = threading.Thread(target=work, name="safo-exemptions", daemon=True)
+        worker.start()
+        worker.join(max(0.0, until - time.monotonic()) + EXEMPT_JOIN_GRACE_SECONDS)
+        if not found or found[0] is None:
+            raise TimeoutError("the exemptions check did not finish")
+        result = found[0]
         return result.verdict, result.exempted, list(result.notices)
     except Exception:
         return (
@@ -1714,7 +1751,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     exempt_notices: list[tuple[str, str]] = []
     exempted: tuple[str, ...] = ()
     if verdict.rules:  # nothing is read, imported or verified for a clean brief
-        verdict, exempted, exempt_notices = apply_exemptions(ctx, payload["tool_input"], verdict, decide_by)
+        verdict, exempted, exempt_notices = apply_exemptions(
+            ctx, payload["tool_input"], verdict, decide_by, touch_point(begun), run
+        )
     decision = decide(verdict, mode)
     if decision == "allow":
         run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
@@ -1921,7 +1960,13 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
     wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
 
     def watch() -> None:
-        if run.decided.wait(max(0.0, wake - time.monotonic())) or not watchdog_potential(run.raw_prefix):
+        while True:
+            target = max(wake, run.wake_at)  # an exemption's key touch may move it later, never past decide_by
+            if run.decided.wait(max(0.0, target - time.monotonic())):
+                return
+            if time.monotonic() >= max(wake, run.wake_at):
+                break
+        if not watchdog_potential(run.raw_prefix):
             return
         verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
         data = json.loads(guard_output("deny", verdict))

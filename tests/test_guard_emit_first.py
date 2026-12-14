@@ -2929,9 +2929,10 @@ def test_the_budget_points_keep_their_order_for_any_host_timeout(monkeypatch: py
 
 
 def test_the_installed_hook_timeout_gives_the_documented_budget_points() -> None:
-    """The real timeout (10 s): lookups stop at 7 s, the decision is due at 8 s, the log wait ends at 9 s."""
-    assert float(cast(Any, mod).GUARD_TIMEOUT_SECONDS) == 10.0
-    assert mod.budget_points(100.0) == (107.0, 108.0, 109.0)
+    """The real timeout (20 s, the owner's decision of 2026-12-14): lookups stop at 17 s, the decision is due at 18 s,
+    the log wait ends at 19 s."""
+    assert float(cast(Any, mod).GUARD_TIMEOUT_SECONDS) == 20.0
+    assert mod.budget_points(100.0) == (117.0, 118.0, 119.0)
 
 
 def test_a_start_older_than_the_whole_budget_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
