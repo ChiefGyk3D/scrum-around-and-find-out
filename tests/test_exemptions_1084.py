@@ -1030,7 +1030,6 @@ def test_a_digest_entry_applies_to_one_exact_dispatch(tmp_path: Path) -> None:
         "dd if=/dev/null of=~/.config/s*/exemptions.state",
         "tee ~/.config/s*/exemptions.yaml < /dev/null",
         "rm exemptions.state",
-        "git rm src/safo/exemptions.py",
         "echo '{}' > ./exemptions.st*",
         ": > $D/exempt*",
         "echo x >> exemptions.sta?",
@@ -1051,3 +1050,125 @@ def test_a_deleted_state_file_with_backups_present_fails_closed_even_at_generati
     assert out.exempted == () and out.verdict.rules == ("no-issue",)
     assert out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
     assert exemptions.needs_state(exemptions.load(path, TODAY), path)
+
+
+# -- round 4 --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp docs/exemptions.md /tmp/copy.md",
+        "mkdir tests/exempt_fixtures",
+        "sed -i s/a/b/ src/safo/exemptions.py",
+        "python3 -c 'import safo.exemptions'",
+        "git mv src/safo/exemptions.py src/safo/exemptions_old.py",
+        "git rm src/safo/exemptions.py",
+        "touch tests/test_exemptions_1084.py",
+        "echo x > docs/exemptions.md",
+    ],
+)
+def test_repository_work_on_files_named_exemptions_is_not_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "safo exempt add --rule no-issue",
+        "safo 'exempt' 'add' --rule no-issue",
+        "safo ex\\empt re\\move abcdef",
+        "s'a'fo exempt   add",
+        "safo exempt\tadd --rule no-issue",
+        "cd /tmp; safo --x exempt remove abc",
+    ],
+)
+def test_exempt_add_and_remove_are_found_on_the_squeezed_text(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command", ["safo exempt list", "safo exempt; add", "safo status; exempt-notes add", "echo exempt add"]
+)
+def test_other_safo_commands_are_not_taken_for_exempt_add(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+def test_the_text_checks_stay_fast_on_a_megabyte_of_hostile_text() -> None:
+    import time
+
+    size = 1_048_576
+    shapes = [
+        "x" * size,
+        "cd " * (size // 3),
+        ".config" * (size // 7),
+        "1" * size,
+        "safo " * (size // 5),
+        "&1" * (size // 2),
+        "exempt*" * (size // 7),
+        "sh " * (size // 3),
+    ]
+    started = time.monotonic()
+    for text in shapes:
+        exemptions.writes_exemptions(call("Bash", command=text), HOME)
+        exemptions.oversized_event_writes(text.encode(), HOME)
+    assert time.monotonic() - started < 10
+
+
+def test_an_oversized_bash_event_is_denied_outright_while_an_exemptions_file_exists(tmp_path: Path) -> None:
+    path = write(tmp_path / "policy.yaml", [make()])
+    env = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": str(path)}
+    # the protected name comes after the first megabyte, so nothing in the readable part names it
+    late = bash_event("ls /tmp", d=big_pad(), more="rm policy.state")
+    assert exemptions.oversized_event_writes(late.encode()[: dispatch_max()], env) is False
+    assert exemptions.oversized_event_refusal(late.encode()[: dispatch_max()], env) == exemptions.TOO_LARGE_DENIAL
+    assert exemptions.oversized_event_refusal(bash_event("rm policy.yaml", d=big_pad()).encode(), env) != ""
+    other = json.dumps({"tool_name": "Agent", "tool_input": {"prompt": "x", "d": big_pad()}})
+    assert exemptions.oversized_event_refusal(other.encode(), env) == ""
+    path.unlink()
+    exemptions.state_path(path).unlink()
+    assert exemptions.oversized_event_refusal(late.encode()[: dispatch_max()], env) == ""  # no files, nothing to guard
+
+
+def dispatch_max() -> int:
+    from safo.bounded import MAX_BYTES
+
+    return MAX_BYTES + 1
+
+
+def test_the_real_hook_denies_an_oversized_bash_event_with_a_custom_path_and_says_why(
+    _private_home: Path, tmp_path: Path
+) -> None:
+    path = write(tmp_path / "policy.yaml", [make()])
+    named = bash_event("ls /tmp", description=big_pad(), late="rm policy.state")
+    out, log = run_real(_private_home, tmp_path, named, {"SAFO_EXEMPTIONS": str(path)})
+    data = json.loads(out)["hookSpecificOutput"]
+    assert data["permissionDecision"] == "deny" and "too large to check" in data["permissionDecisionReason"]
+    assert log[-1]["diagnostic"] == "exemption-write"
+    out, _ = run_real(_private_home, tmp_path, bash_event("ls /tmp", description=big_pad()))
+    assert "permissionDecision" not in out  # no exemptions file there: the degraded allow is unchanged
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u202e",
+        "\u200b",
+        "\u2028",
+        "\u2029",
+        "\u0085",
+        "\u2066",
+        "\u00ad",
+        "\u034f",
+        "\ufe0f",
+        "\u3164",
+        "\ufeff",
+        "\U000e0100",
+    ],
+)
+@pytest.mark.parametrize("field", ["value", "reason"])
+def test_hidden_and_direction_control_characters_are_refused_in_text(tmp_path: Path, char: str, field: str) -> None:
+    over = {field: f"visible{char}text"}
+    path = write(tmp_path / "e.yaml", [make(**over)])
+    assert exemptions.load(path, TODAY).file_problem
+    assert not exemptions.load(write(tmp_path / "ok.yaml", [make(**{field: "visible text"})]), TODAY).file_problem

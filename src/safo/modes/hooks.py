@@ -1477,7 +1477,7 @@ def quiet_outage_reminder(
 
 def refuse_exemption_write(ctx: LocalContext, payload: dict[str, Any]) -> None:
     """Deny a tool call that would change the owner's exemptions file (#1084). Defense in depth only: an exemption
-    counts when an enrolled key signed it, which no agent can do, so a failure of this check allows the call."""
+    counts only when an enrolled key signed it (a touch the owner makes), so a failure of this check allows the call."""
     if payload.get("tool_name") not in (BASH_TOOL, "Edit", "Write", "MultiEdit", "NotebookEdit"):
         return
     try:
@@ -1498,11 +1498,11 @@ def refuse_oversized_exemption_write(ctx: LocalContext, raw: bytes) -> None:
     try:
         from safo import exemptions
 
-        refused = exemptions.oversized_event_writes(raw, ctx.env)
+        refused = exemptions.oversized_event_refusal(raw, ctx.env)
     except Exception:
         return
     if refused:
-        raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
+        raise GeminiEventDeny(EXEMPTION_DENIAL, refused)
 
 
 def apply_exemptions(

@@ -211,11 +211,41 @@ def _date(value: object) -> dt.date:
         raise ExemptionFileError("a date is not a real date") from None
 
 
+_DEFAULT_IGNORABLE = (
+    0x034F,
+    0x061C,
+    0x115F,
+    0x1160,
+    0x17B4,
+    0x17B5,
+    0x3164,
+    0xFFA0,
+    *range(0x180B, 0x1810),
+    *range(0xFE00, 0xFE10),
+    *range(0xE0100, 0xE01F0),
+)
+
+
+def _hidden(char: str) -> bool:
+    """A character that can hide or reorder text on screen: format controls (bidi marks, zero-width and joiners),
+    default-ignorable fillers and variation selectors, and the line and paragraph separators (U+0085, U+2028,
+    U+2029)."""
+    import unicodedata
+
+    return (
+        unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs")
+        or ord(char) in _DEFAULT_IGNORABLE
+        or ord(char) == 0x85
+    )
+
+
 def _text(value: object, name: str, limit: int, *, allow_empty: bool = False) -> str:
     if type(value) is not str or len(value) > limit or (not value and not allow_empty):
         raise ExemptionFileError(f"{name} is missing, not text, empty or too long")
     if any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ExemptionFileError(f"{name} holds a control character")
+    if any(_hidden(c) for c in value):
+        raise ExemptionFileError(f"{name} holds an invisible, direction-control or line-separator character")
     return value
 
 
@@ -635,11 +665,45 @@ _PLAIN_READ = re.compile(
 # removed first): a glob or variable segment under .config, and a cd into .config, are refused on their own.
 _DIR_WORDS = (".config/safo", "XDG_CONFIG_HOME", "SAFO_EXEMPTIONS")
 _PROTECTED_NAMES = (FILE_NAME, "exemptions.state", "exemptions.bak")  # the lock files carry these as a prefix
-_GLOB_UNDER_CONFIG = re.compile(r"\.config\b[^\s;&|]*[*?\[{$]")
-_CD_INTO_CONFIG = re.compile(r"\b(?:cd|pushd)\s+[^;&|]*\.config")
-# An agent has no business signing or removing exemptions: the command is refused outright when it runs `safo exempt
-# add` or `safo exempt remove` (the command itself also refuses a session that looks like an agent's).
-_EXEMPT_CHANGE = re.compile(r"\bsafo(?:\.cli)?\b[^;&|\n]*\bexempt\s+(?:add|remove)\b")
+# The text checks below are linear in the command's length (token and substring scans, no nested quantifiers): the
+# same code runs on the first megabyte of an oversized event.
+_SEGMENT = re.compile(r"[;&|\n]")
+_TOKEN = re.compile(r"[^\s;&|]+")
+_GLOB_CHARS = "*?[{$"
+_CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd)\s")
+
+
+def _glob_under_config(command: str) -> bool:
+    """A path token with a glob or variable character after `.config`."""
+    for token in _TOKEN.findall(command):
+        at = token.find(".config")
+        if at >= 0 and any(ch in token[at:] for ch in _GLOB_CHARS):
+            return True
+    return False
+
+
+def _cd_into_config(command: str) -> bool:
+    """A statement that is a cd or pushd and names `.config`."""
+    return any(".config" in seg and _CD_WORD.search(seg) for seg in _SEGMENT.split(command))
+
+
+def _changes_exemptions(squeezed: str) -> bool:
+    """`safo ... exempt add|remove` in one statement, on text with quotes, backslashes and whitespace removed."""
+    for word in ("exemptadd", "exemptremove"):
+        at = squeezed.find(word)
+        while at >= 0:
+            start = squeezed.rfind("safo", 0, at)
+            if start >= 0 and _SEGMENT.search(squeezed, start, at) is None:
+                return True
+            at = squeezed.find(word, at + 1)
+    return False
+
+
+def _exempt_glob(loose: str) -> bool:
+    """A path token that says exempt and holds a glob or variable character."""
+    return any(
+        "exempt" in token and any(ch in token for ch in _GLOB_CHARS) for token in re.findall(r"\S{1,4096}", loose)
+    )
 
 
 def _same(candidate: object, targets: list[Path], folder: Path | None) -> bool:
@@ -670,8 +734,9 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     quotes and backslashes removed so that splitting a name does not hide it: a command naming one of the files, or the
     config directory in any spelling found (a path, $XDG_CONFIG_HOME, SAFO_EXEMPTIONS, a glob or variable segment under
     .config, a cd into it), is refused unless it is one plain read of one literal path. A speed bump for an honest
-    agent, not a sandbox: a spelling this text match does not see gets through. The signed manifest is what an agent
-    cannot get around; the state file is protected only by these refusals and the owner's permission rules."""
+    agent, not a sandbox: a spelling this text match does not see gets through. The barrier for entries is the owner's reading of the key prompt and touching the key; the manifest
+    signature makes a hand-made entry worthless. The state file is protected only by these refusals and the
+    owner's permission rules."""
     files, folder = protected_paths(env)
     name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -695,7 +760,7 @@ _WRITE_VERB = re.compile(
     r"|(?<![\w.-])perl\s+-\w*i"
     r"|(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
 )
-_FD_REDIRECT = re.compile(r"[0-9]*>&[0-9-]+|[0-9&]*>>?\s*/dev/null")
+_FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
 _REDIRECT = re.compile(r">>?\s*([^\s;&|<>]*)")
 
 
@@ -710,24 +775,48 @@ def _redirects_into_exempt(text: str) -> bool:
 
 def command_writes(command: str, files: list[Path], folder: Path | None) -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
-    if _EXEMPT_CHANGE.search(command):
-        return True
     loose = re.sub(r"[\"'\\]", "", command)
     squeezed = re.sub(r"\s", "", loose)
-    if "exempt" in squeezed and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
+    if _changes_exemptions(squeezed):
         return True
     words = {*_DIR_WORDS, *_PROTECTED_NAMES}
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}
         words |= {str(p) for p in (*files, folder)}
     named = any(word in squeezed for word in words)
-    if not (named or _GLOB_UNDER_CONFIG.search(command) or _CD_INTO_CONFIG.search(command)):
+    # A write verb or redirect counts only beside the config directory, a protected name or a glob or variable in a
+    # path that says exempt: `cp docs/exemptions.md /tmp` or `sed -i` on src/safo/exemptions.py is repository work.
+    scoped = named or _exempt_glob(loose)
+    if "exempt" in squeezed and scoped and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
+        return True
+    if not (named or _glob_under_config(command) or _cd_into_config(command)):
         return False
     return _PLAIN_READ.fullmatch(command.strip()) is None
 
 
 _BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
 _U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+TOO_LARGE_DENIAL = (
+    "safo exemptions: this Bash command was too large to check against the owner's guard exemptions files, and those "
+    "files exist, so it is denied; send a smaller command"
+)
+
+
+def oversized_event_refusal(raw: bytes, env: Mapping[str, str]) -> str:
+    """The denial text for an event over the size cap, or "". A Bash event naming the protected files is denied as a
+    write. Any other oversized Bash event is denied outright while an exemptions file or its state file exists, because
+    only the first megabyte can be read and the rest may name them."""
+    if oversized_event_writes(raw, env):
+        return FILE_WRITE_DENIAL
+    text = raw.decode("utf-8", "replace")
+    if _BASH_EVENT.search(text) is None:
+        return ""
+    files, _ = protected_paths(env)
+    if any(os.path.lexists(path) for path in files[:2]):
+        return TOO_LARGE_DENIAL
+    return ""
 
 
 def oversized_event_writes(raw: bytes, env: Mapping[str, str]) -> bool:

@@ -3,8 +3,8 @@
 
 `add` and `remove` need a real terminal and a touch of an enrolled approval key. Each one writes a new signed manifest
 (a generation number and the identifiers of every live entry) and the key signs that; the guard honors only entries the
-current manifest lists, and pins the highest generation it has seen. `list` reads only. Nothing here is reachable by an
-agent: signing needs a touch of the owner's key.
+current manifest lists, and pins the highest generation it has seen. `list` reads only. The barrier is the owner's
+reading of the key prompt and touching the key; the refusal inside an agent session is a speed bump.
 """
 
 from __future__ import annotations
@@ -102,11 +102,12 @@ def _today(ctx: LocalContext) -> dt.date:
     return ctx.now.astimezone(dt.UTC).date()
 
 
-AGENT_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")  # set by Claude Code in every shell it starts
+AGENT_PREFIX = "CLAUDE"  # CLAUDECODE, CLAUDE_CODE_ENTRYPOINT, CLAUDE_PID, CLAUDE_CODE_SESSION_ID and the rest
 _CLAUDE_NAMES = {"claude", "claude.exe", "claude-code"}
 AGENT_REFUSAL = (
-    "safo exempt add and remove cannot run inside an agent session (an agent can allocate a terminal, so a terminal "
-    "proves nothing); run it from your own terminal"
+    "safo exempt add and remove refuse to run inside what looks like an agent session; run it from your own "
+    "terminal. This check is a speed bump, not a barrier: the barrier is your reading the key prompt and touching "
+    "the key"
 )
 
 
@@ -138,10 +139,10 @@ def _is_claude(names: list[str]) -> bool:
     return False
 
 
-def _agent_ancestor(root: str = "/proc", start: int | None = None) -> bool:
+def _agent_ancestor(root: str = "/proc", start: int | None = None, *, include_start: bool = False) -> bool:
     """True when the claude CLI is among this process's ancestors, or the chain cannot be read (then refuse)."""
     pid = os.getpid() if start is None else start
-    first, seen = pid, set()
+    first, seen = (-1 if include_start else pid), set()
     try:
         for _ in range(128):
             if pid <= 1:
@@ -159,7 +160,16 @@ def _agent_ancestor(root: str = "/proc", start: int | None = None) -> bool:
 
 
 def _refuse_agent(ctx: LocalContext) -> None:
-    if any(ctx.env.get(name) for name in AGENT_MARKERS) or _agent_ancestor():
+    """Refuse inside what looks like an agent session: any CLAUDE-prefixed variable (a process that unset the two
+    best-known ones with `env -u` and reparented itself with setsid still carries the rest), a claude process among
+    the ancestors, or among the ancestors of the process CLAUDE_PID names. A speed bump only: the owner's reading of
+    the key prompt and touching the key is the barrier."""
+    if any(name.startswith(AGENT_PREFIX) for name in ctx.env):
+        raise ConfigError(AGENT_REFUSAL)
+    named = ctx.env.get("CLAUDE_PID", "")
+    if named.isdigit() and _agent_ancestor(start=int(named), include_start=True):
+        raise ConfigError(AGENT_REFUSAL)
+    if _agent_ancestor():
         raise ConfigError(AGENT_REFUSAL)
 
 
@@ -344,6 +354,17 @@ def _write(path: Path, entries: list[Entry], manifest: Manifest, ctx: LocalConte
         raise ConfigError("the file was written but its generation could not be pinned; run safo exempt list") from None
 
 
+def _cap(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _prompt_label(entry: Entry, days: int) -> str:
+    """What the touch prompt shows, in the order a person reads it: the rule and days, the scope kind, the scope value
+    (capped at 60 characters), the reason (capped). The 12 character digest of the full payload follows in the
+    dialog."""
+    return f"{entry.rule} {days}d {entry.match}: {_cap(entry.value, 60)} | {_cap(entry.reason, 60)}"
+
+
 def _summary(entry: Entry) -> str:
     value = entry.value if len(entry.value) <= 60 else entry.value[:57] + "..."
     return f"{entry.short} rule={entry.rule} {entry.match}={value!r} expires={entry.expires} by={entry.created_by}"
@@ -405,7 +426,7 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
     if stream.readline().strip().lower() != "y":
         raise ConfigError("exemption declined")
     entries = [*live, entry]
-    what = f"exempt {entry.rule} {match}={value} for {args.days}d: {reason}"
+    what = _prompt_label(entry, args.days)
     manifest = _manifest_for(ctx, args, {e.ident for e in entries}, _next_generation(loaded, state), what)
     _write(path, entries, manifest, ctx)
     check = exemptions.load(path, today)

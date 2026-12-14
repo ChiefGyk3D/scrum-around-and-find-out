@@ -423,7 +423,8 @@ def test_the_touch_prompt_shows_what_is_signed(
     argv = ("add", "--rule", "no-issue", "--contains", "needle text", "--reason", "because of this", "--days", "3")
     assert run(tmp_path, *argv, answers="y\n")[0] == 0
     label, digest = shown[0][1], shown[0][2]
-    assert all(word in label for word in ("no-issue", "substring=needle text", "3d", "because of this"))
+    order = [label.index(word) for word in ("no-issue", "3d", "substring", "needle text", "because of this")]
+    assert order == sorted(order)  # rule and days, then the scope kind and value, then the reason
     assert len(digest) == 64  # the dialog shows its first 12 characters beside the expiry
 
 
@@ -461,3 +462,45 @@ def test_add_and_remove_refuse_when_the_process_tree_shows_the_claude_cli(
     argv = ADD if action == "add" else ("remove", stored(tmp_path).entries[0].short)
     code, _, err = run(tmp_path, *argv, answers="y\n")
     assert code != 0 and "agent session" in err and len(signed) == count
+
+
+def test_a_long_scope_value_is_capped_in_the_prompt_and_the_digest_covers_the_whole(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(approve, "_signing_environment", lambda *a, **k: shown.append(a) or {})
+    long_value = "a" * 90 + "TAIL"
+    argv = ("add", "--rule", "no-issue", "--contains", long_value, "--reason", "r", "--days", "3")
+    assert run(tmp_path, *argv, answers="y\n")[0] == 0
+    label = shown[0][1]
+    assert "a" * 57 + "..." in label and "TAIL" not in label and "a" * 61 not in label
+    assert len(shown[0][2]) == 64 and shown[0][2] == __import__("hashlib").sha256(signed[0].encode()).hexdigest()
+
+
+@pytest.mark.parametrize("flag", ["--contains", "--reason"])
+@pytest.mark.parametrize("char", ["\u202e", "\u200b", "\u2028", "\u0085"])
+def test_add_rejects_hidden_characters_before_asking_the_key(
+    tmp_path: Path, signed: list[str], flag: str, char: str
+) -> None:
+    argv = ["add", "--rule", "no-issue", "--contains", "needle", "--reason", "why"]
+    argv[argv.index(flag) + 1] = f"vis{char}ible"
+    code, _, err = run(tmp_path, *argv, answers="y\n")
+    assert code != 0 and "invisible" in err and signed == []
+
+
+@pytest.mark.parametrize("env", [{"CLAUDE_PID": "123"}, {"CLAUDE_CODE_SESSION_ID": "x"}, {"CLAUDE_FOO": "1"}])
+def test_a_session_that_removed_the_two_known_markers_is_still_refused(
+    tmp_path: Path, signed: list[str], env: dict[str, str]
+) -> None:
+    """The setsid shape: `env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT` leaves the other CLAUDE variables."""
+    full = {"HOME": str(tmp_path), "SAFO_EXEMPTIONS": str(tmp_path / FILE), **env}
+    err = io.StringIO()
+    code = cli.main(["exempt", *ADD], env=full, out=Terminal(), err=err, stdin=Terminal("y\n"), now=NOW)
+    assert code != 0 and "agent session" in err.getvalue() and signed == []
+
+
+def test_a_walk_that_includes_the_start_judges_the_named_process_itself(tmp_path: Path) -> None:
+    root = tmp_path / "proc"
+    _proc(root, 4242, 1, "claude", ("claude",))
+    assert exempt._agent_ancestor(str(root), 4242, include_start=True) is True
+    assert exempt._agent_ancestor(str(root), 4242) is False  # without include_start the process itself is skipped
