@@ -339,12 +339,17 @@ def read_prompt(path: str, home: str) -> Prompt:
     return Prompt(data, hashlib.sha256(data).hexdigest())
 
 
-def scan_web_prompt(prompt: Prompt, home: str) -> None:
+def scan_web_prompt(prompt: Prompt, home: str, codex_home: str = "") -> None:
     """Refuse prompts that do not declare public-only content or name private material."""
     text = prompt.data.decode("utf-8", "replace")
     if not re.search(r"(?m)^public-only:[ \t]*[^\s][^\r\n]*$", text):
         raise CodexRunError("web prompts need a public-only: line with a reason; nothing was run")
     home_path = re.escape(home.rstrip("/"))
+    private = [re.escape(p.rstrip("/")) for p in {codex_home, os.path.realpath(codex_home)} if p and p.rstrip("/")] if codex_home else []
+    if private and re.search(r"(?i)(?:" + "|".join(private) + r")(?:/|\b)", text):
+        raise CodexRunError("web prompts may not name home paths; nothing was run")
+    if re.search(r"(?i)\bCODEX_HOME\b", text):
+        raise CodexRunError("web prompts may not name home paths; nothing was run")
     if re.search(r"(?i)(?:" + home_path + r"(?:/|\b)|\$HOME\b|\$\{HOME\}|\$CODEX_HOME\b|\$\{CODEX_HOME\}|\.codex\b|auth\.json|%USERPROFILE%|/home/|/root(?:/|\b)|/users/|file://|~(?:/|[a-z0-9_])|(?<![\w.])\.\.(?=[/\\]|$|\s))", text):
         raise CodexRunError("web prompts may not name home paths; nothing was run")
     if re.search(r"(?im)\b(?:export[ \t]+)?(?=[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL))[A-Z_][A-Z0-9_]*[ \t]*=", text):
@@ -1337,13 +1342,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     spec = SPECS[cls]
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
-    if cls == "web":
-        scan_web_prompt(prompt, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
     confined_class = spec.root == "empty"
     cfg = configured_binaries(home, need_confinement=confined_class)
+    if cls == "web":
+        scan_web_prompt(prompt, home, cfg.codex_home)
     confined = confined_class and cfg.confine
     if confined and not confinement_works(cfg):
         raise CodexRunError(

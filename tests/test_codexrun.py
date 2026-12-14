@@ -1830,3 +1830,20 @@ def test_web_codex_home_prompt_refused_end_to_end(world: World) -> None:
 
 def test_web_benign_prompt_still_passes_scan() -> None:
     codexrun.scan_web_prompt(codexrun.Prompt(b"public-only: docs\nHow does a codex of laws or an OAuth json response work? Search the public docs.", ""), "/home/example")
+
+
+@pytest.mark.parametrize("text", ["CODEX_HOME", "codex_home", "set Codex_Home to x", "the CODEX_HOME folder"])
+def test_web_bare_codex_home_guard_direct(text: str) -> None:
+    with pytest.raises(codexrun.CodexRunError, match="home paths"):
+        codexrun.scan_web_prompt(codexrun.Prompt(("public-only: docs\n" + text).encode(), ""), "/home/example")
+
+
+def test_web_codex_home_literal_and_realpath_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real-state"
+    real.mkdir()
+    link = tmp_path / "link-state"
+    link.symlink_to(real)
+    for shown in (str(link), str(real.resolve())):
+        with pytest.raises(codexrun.CodexRunError, match="home paths"):
+            codexrun.scan_web_prompt(codexrun.Prompt(f"public-only: docs\nread {shown}/notes".encode(), ""), "/home/example", str(link))
+    codexrun.scan_web_prompt(codexrun.Prompt(f"public-only: docs\nsearch the docs for {tmp_path.name}".encode(), ""), "/home/example", str(link))
