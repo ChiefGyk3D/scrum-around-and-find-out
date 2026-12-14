@@ -1087,7 +1087,7 @@ def test_exempt_add_and_remove_are_found_on_the_squeezed_text(command: str) -> N
 
 
 @pytest.mark.parametrize(
-    "command", ["safo exempt list", "safo exempt; add", "safo status; exempt-notes add", "echo exempt add"]
+    "command", ["safo exempt list", "safo status", "echo exempt add", "safo exempt digest --brief-file b.txt"]
 )
 def test_other_safo_commands_are_not_taken_for_exempt_add(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
@@ -1222,3 +1222,33 @@ def test_protected_names_are_found_with_concatenation_characters_removed(command
 )
 def test_an_interpreter_running_a_file_or_a_module_is_not_refused(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "safo exempt --rule no-issue --contains x --reason y add",
+        "safo --json exempt --file /tmp/x remove abcdef",
+        "safo exempt --days 3 --reason 'a;b' add --rule no-issue",
+        "safo exempt -- add",
+    ],
+)
+def test_options_between_exempt_and_add_do_not_hide_it(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("p-a.t_h.yaml", "rm /x/p-a.t_h.yaml"),
+        ("p-a.t_h.yaml", "rm /x/p-a.t_h.state"),
+        ("p+a,t(h).yaml", "rm /x/p+a,t(h).yaml"),  # the raw name is matched against the unsqueezed text
+        ("p+a,t(h).yaml", "rm /x/p'a'th.yaml"),  # and its normalized form against the squeezed text
+        ("p{a}th.yaml", "cp /tmp/x /x/p{a}th.yaml"),
+        ("p-a.t_h.yaml", "cat /tmp/x > /x/p-a.t_h.yaml.bak/old"),
+    ],
+)
+def test_protected_names_with_dots_dashes_and_concatenation_characters_are_matched(name: str, command: str) -> None:
+    env = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": f"/x/{name}"}
+    assert exemptions.writes_exemptions(call("Bash", command=command), env) is True
+    assert exemptions.writes_exemptions(call("Bash", command="ls /tmp"), env) is False

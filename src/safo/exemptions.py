@@ -688,9 +688,12 @@ def _cd_into_config(command: str) -> bool:
 
 
 def _changes_exemptions(squeezed: str) -> bool:
-    """`safo` and `exempt add` or `exempt remove` anywhere in the text, with quotes, backslashes, whitespace and
-    concatenation characters removed. No statement-separator exception: a quoted separator would fool it."""
-    return "safo" in squeezed and ("exemptadd" in squeezed or "exemptremove" in squeezed)
+    """`safo`, then `exempt`, then `add` or `remove` anywhere after it, on text with quotes, backslashes, whitespace
+    and concatenation characters removed. No statement-separator exception and no adjacency (options may sit between
+    the words): a quoted separator or `safo exempt --rule x add` would fool a stricter match. Over-matching text that
+    merely contains these words is accepted; it fails closed."""
+    at = squeezed.find("exempt")
+    return at >= 0 and "safo" in squeezed and ("add" in squeezed[at:] or "remove" in squeezed[at:])
 
 
 def _exempt_glob(loose: str) -> bool:
@@ -784,7 +787,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None) -> bool
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}
         words |= {str(p) for p in (*files, folder)}
-    named = any(word in squeezed for word in words)
+    named = any(word in squeezed or _CONCAT.sub("", word) in squeezed or word in loose for word in words)
     # A write verb or redirect counts only beside the config directory, a protected name or a glob or variable in a
     # path that says exempt: `cp docs/exemptions.md /tmp` or `sed -i` on src/safo/exemptions.py is repository work.
     scoped = named or _exempt_glob(loose)
