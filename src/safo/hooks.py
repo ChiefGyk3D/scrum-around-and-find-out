@@ -70,6 +70,7 @@ GUARD_TIMEOUT_SECONDS = 20
 # guard run under an old 10 s entry never plans a 15 s key touch it would be killed in the middle of.
 OLD_GUARD_TIMEOUT_SECONDS = 10
 GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HINT_TIMEOUT_SECONDS = 10  # the merge hint is a quick check; it keeps the timeout it always had
 
 
 def installed_guard_timeout(env: Mapping[str, str]) -> int:
@@ -1420,7 +1421,7 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
             hooks,
             "PreToolUse",
             "Bash",
-            hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
+            hook_entry(hint_command, HINT_TIMEOUT_SECONDS),
             "merge-hint",
             signature=merge_hint_signature,
         )

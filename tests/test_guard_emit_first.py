@@ -2937,9 +2937,9 @@ def test_the_installed_hook_timeout_gives_the_documented_budget_points() -> None
 
 def test_a_start_older_than_the_whole_budget_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
     now = time.monotonic()
-    monkeypatch.setattr(mod, "process_started", now - 9.9)
-    assert mod.process_begun(now) == now - 9.9, "recent: inside one budget"
-    monkeypatch.setattr(mod, "process_started", now - 10.1)
+    monkeypatch.setattr(mod, "process_started", now - 19.9)
+    assert mod.process_begun(now) == now - 19.9, "recent: inside one budget"
+    monkeypatch.setattr(mod, "process_started", now - 20.1)
     assert mod.process_begun(now) == now, "older than the budget: the process is not a fresh hook"
     monkeypatch.setattr(mod, "process_started", None)
     assert mod.process_begun(now) == now, "never armed (a test process): now"

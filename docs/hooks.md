@@ -597,10 +597,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   a difference of two boot-time values, so a suspend does not distort it. The real entry
   (the module form and the console script, through the `run` function of the cli module) arms the guard with it; a test calling `main()` in a
   long-lived process does not, so its budget starts when the guard does. Interpreter start-up, package imports, the
-  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (10 s in the installed
-  settings, scaled in tests) the points are all measured from the process start:
-  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.2 T)`, clamped to 40% of T for a
-    very small scaled budget: 8 s for T = 10, 3 s for T = 5;
+  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (20 s in the installed
+  settings since #1084, which the guard learns from `SAFO_GUARD_TIMEOUT` and assumes to be 10 s when it is not set; scaled in tests) the points are all measured from the process start:
+  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.1 T)`, clamped to 40% of T for a
+    very small scaled budget: 8 s for T = 10, 18 s for T = 20, 3 s for T = 5;
   - lookups, the re-probe and every other pre-decision wait stop one reserve earlier, at `decide_by - min(1 s, 0.1 T)`
     (7 s for T = 10), so there is time to compute and write the line;
   - the post-delivery work (the log and the markers) is waited for until `T - 1 s`, plus 0.5 s, still before T (9.5 s).
@@ -771,7 +771,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   against accidents.
 - A denial that was computed survives a log failure.
 - stdout is exactly one JSON line or nothing. `probe` and `guard` never exit 2 (a host reads that as a denial), even for a bad flag. The one exception: a guard denial whose line could not be delivered exits 2 so the host blocks (see Failing safe).
-- The host's own timeout (15 s for the probe, 10 s for the guard in the installed settings) is the last backstop. How a
+- The host's own timeout (15 s for the probe, 20 s for the guard in the installed settings; the guard assumes 10 s until `SAFO_GUARD_TIMEOUT` says otherwise) is the last backstop. How a
   given Claude Code version treats a timed-out or crashed hook is not verified here.
 
 ## What is stored
@@ -843,7 +843,7 @@ the maximum of `5` is clamped to 5. A bad value never stops `safo` from starting
 The value is read with Python's `float` syntax, so `1_0`, non-ASCII digits and tiny values such as `1e-5` count as
 numbers; anything above 5 (including the underscore forms) is clamped.
 
-Budget: the host gives the guard 10 s, and the guard runs on one clock from the start of the process (see Failing safe
+Budget: the host gives the guard 20 s (10 s for an entry installed before #1084, see docs/exemptions.md), and the guard runs on one clock from the start of the process (see Failing safe
 for the arithmetic: the decision is out by 8 s). The decision is written and flushed first. The append then waits for the lock for the setting or for what is left until 9 s,
 whichever is less. If less than 0.05 s is left, or the clock is already past 9 s, the append is skipped: it is never
 started late and never stretched past 9 s. A longer setting therefore does not extend the hook. A skipped or failed
