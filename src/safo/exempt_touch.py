@@ -8,16 +8,52 @@ than the time it is given; every failure is None, which the caller turns into a 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import os
+import stat
 import time
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 from safo import gemini, geminisign
 from safo.errors import ConfigError
+from safo.exemptions import TouchRefused
 
 MIN_ATTEMPT_SECONDS = 0.5  # a candidate key is not tried with less than this left
+LOCK_NAME = "safo-key-prompt.lock"
+LEAD = "EXEMPTION USE for one dispatch (not a model approval, not a manifest change)"
+TITLE = "SAFO exemption use"
+
+
+@contextlib.contextmanager
+def _one_prompt(env: Any) -> Iterator[None]:
+    """Hold the user's prompt lock while a key prompt is open, or refuse: an agent cannot stack prompts on the owner.
+    The lock lives in the user's runtime directory (private, ours), is opened without following links and is dropped
+    by the system if this process dies."""
+    folder = env.get("XDG_RUNTIME_DIR") or ""
+    if not folder or not os.path.isabs(folder):
+        raise TouchRefused("no private runtime directory for the prompt lock")
+    try:
+        info = os.stat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise TouchRefused("the runtime directory is not private to you")
+        fd = os.open(Path(folder) / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise TouchRefused("the prompt lock cannot be opened safely") from None
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise TouchRefused("the prompt lock is not yours")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise TouchRefused("another SAFO key prompt is already showing") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def _show(label: str) -> None:
@@ -27,7 +63,7 @@ def _show(label: str) -> None:
     except OSError:
         return
     try:
-        os.write(fd, f"SAFO: touch your key to exempt one dispatch: {label}\n".encode("ascii", "replace"))
+        os.write(fd, f"SAFO: {label}\n".encode("ascii", "replace"))
     except OSError:
         pass
     finally:
@@ -45,7 +81,7 @@ def sign(ctx: Any, payload: str, label: str, timeout: float) -> str | None:
     try:
         env = approve._signing_environment(
             ctx.env,
-            f"exemption {label}"[:180],
+            f"{TITLE}: {label}"[:180],
             hashlib.sha256(data).hexdigest(),
             expiry,
             gui=False,
@@ -55,14 +91,18 @@ def sign(ctx: Any, payload: str, label: str, timeout: float) -> str | None:
         candidates, _ = approve._scan_candidates(ctx, argparse.Namespace())
     except ConfigError:
         return None
-    if tty:
-        _show(label)
-    for handle, _name, _key in candidates:
-        left = end - time.monotonic()
-        if left < MIN_ATTEMPT_SECONDS:
-            return None
-        try:
-            return geminisign.sign(handle, data, geminisign.MODEL_APPROVAL_NAMESPACE, env, timeout=left)
-        except gemini.RefusedError:
-            continue
+    env = dict(env)
+    env["SAFO_ASKPASS_TITLE"] = TITLE
+    env["SAFO_ASKPASS_CONTEXT"] = f"{LEAD}: {label}"[:300]
+    with _one_prompt(ctx.env):
+        if tty:
+            _show(f"{LEAD}: {label}")
+        for handle, _name, _key in candidates:
+            left = end - time.monotonic()
+            if left < MIN_ATTEMPT_SECONDS:
+                return None
+            try:
+                return geminisign.sign(handle, data, geminisign.EXEMPT_USE_NAMESPACE, env, timeout=left)
+            except gemini.RefusedError:
+                continue
     return None

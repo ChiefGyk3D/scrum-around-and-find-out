@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from geminidata import fake_sk_armor, fake_sk_key
 from safo import exempt_touch, exemptions, gemini, geminisign
 from safo.modes import approve, exempt
 from test_exemptions_1084 import (
@@ -30,6 +31,8 @@ from test_exemptions_1084 import (
     verdict,
     write,
 )
+
+REAL_VERIFY = geminisign.verify  # the fixture below replaces it by name for each test
 
 
 @pytest.fixture(autouse=True)
@@ -199,11 +202,18 @@ def test_a_one_shot_entry_does_not_make_a_missing_state_file_fatal_at_the_first_
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher()).exempted == ("gemini-paid",)
 
 
+def _runtime(tmp_path: Path) -> tuple[Any, Path]:
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700, exist_ok=True)
+    return SimpleNamespace(home=tmp_path, env={"HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(run)}), run
+
+
+def _one_key(monkeypatch: pytest.MonkeyPatch, *, terminal: bool = True) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: terminal)
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+
+
 # -- the real key prompt ---------------------------------------------------------------------------------------------
-
-
-def _ctx(tmp_path: Path) -> Any:
-    return SimpleNamespace(home=tmp_path, env={"HOME": str(tmp_path)})
 
 
 def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_time_limit(
@@ -221,8 +231,8 @@ def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_ti
         return "SIG-ok"
 
     monkeypatch.setattr(geminisign, "sign", fake_sign)
-    assert exempt_touch.sign(_ctx(tmp_path), '{"a": 1}', "label", 4.0) == "SIG-ok"
-    assert [a[0] for a in asked] == ["/k1", "/k2"] and asked[0][1] == geminisign.MODEL_APPROVAL_NAMESPACE
+    assert exempt_touch.sign(_runtime(tmp_path)[0], '{"a": 1}', "label", 4.0) == "SIG-ok"
+    assert [a[0] for a in asked] == ["/k1", "/k2"] and asked[0][1] == geminisign.EXEMPT_USE_NAMESPACE
     assert 0 < asked[0][2]["timeout"] <= 4.0 and asked[1][2]["timeout"] <= asked[0][2]["timeout"]
     assert asked[0][3]["SSH_ASKPASS_REQUIRE"] == "never"  # a terminal is available: ssh-keygen asks on it
 
@@ -231,7 +241,7 @@ def test_the_real_prompt_gives_up_when_no_prompt_can_be_shown(tmp_path: Path, mo
     monkeypatch.setattr(approve, "_terminal_available", lambda: False)
     monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
     monkeypatch.setattr(geminisign, "sign", lambda *a, **k: pytest.fail("signing was attempted with no prompt"))
-    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None  # no display and no terminal
+    assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None  # no display and no terminal
 
 
 def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses(
@@ -243,14 +253,14 @@ def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses
         raise approve.ConfigError("no key")
 
     monkeypatch.setattr(approve, "_scan_candidates", none)
-    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None
+    assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None
     monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
 
     def refuse(*a: Any, **k: Any) -> str:
         raise gemini.RefusedError("cancelled")
 
     monkeypatch.setattr(geminisign, "sign", refuse)
-    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None
+    assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None
 
 
 def test_ssh_keygen_is_killed_when_the_touch_time_runs_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -272,3 +282,110 @@ def test_the_use_command_the_token_directory_and_the_nonce_record_are_gone() -> 
     for name in ("use_dir", "find_use_token", "USE_TTL_SECONDS", "MAX_USED", "MAX_USE_FILES"):
         assert not hasattr(exemptions, name), name
     assert "exemptions.use" not in exemptions._PROTECTED_NAMES
+
+
+# -- a namespace of its own, one prompt at a time, a plain first line ------------------------------------------------
+
+BLOB = fake_sk_key()[0]
+TRUST = geminisign.Trust(Path("/nonexistent/signers"), Path("/nonexistent/revoked"))
+USE_NS = geminisign.EXEMPT_USE_NAMESPACE
+OTHERS = (geminisign.MODEL_APPROVAL_NAMESPACE, geminisign.NAMESPACE)
+
+
+def test_the_use_namespace_is_its_own() -> None:
+    assert USE_NS == "safo-exemption-use-v1" and USE_NS not in (*OTHERS, geminisign.DRYRUN_NAMESPACE)
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_a_signature_made_in_another_namespace_is_refused_as_a_use_touch(other: str) -> None:
+    armor = fake_sk_armor(BLOB, 0x01, namespace=other)
+    with pytest.raises(gemini.RefusedError, match="wrong namespace"):
+        REAL_VERIFY(TRUST, b"{}", armor, namespace=USE_NS)
+    assert exemptions.signature_ok("{}", armor, REAL_VERIFY, namespace=USE_NS) is False
+
+
+@pytest.mark.parametrize("other", OTHERS)
+def test_a_use_signature_is_refused_by_the_model_approval_and_manifest_verifiers(other: str) -> None:
+    armor = fake_sk_armor(BLOB, 0x01, namespace=USE_NS)
+    with pytest.raises(gemini.RefusedError, match="wrong namespace"):
+        REAL_VERIFY(TRUST, b"{}", armor, namespace=other)
+    entry = paid_entry()
+    manifest = exemptions.Manifest(1, (entry.ident,))
+    assert exemptions.signature_ok(manifest.payload(), armor, REAL_VERIFY) is False  # the manifest verifier
+    assert exemptions.signature_ok(entry.payload(), armor, REAL_VERIFY) is False  # and the entry verifier
+
+
+def test_the_use_namespace_is_accepted_by_the_verifier_up_to_the_roster() -> None:
+    armor = fake_sk_armor(BLOB, 0x01, namespace=USE_NS)
+    with pytest.raises(gemini.RefusedError) as failure:
+        REAL_VERIFY(TRUST, b"{}", armor, namespace=USE_NS)
+    assert "wrong namespace" not in str(failure.value) and "unknown verification namespace" not in str(failure.value)
+
+
+def test_the_real_prompt_signs_in_the_use_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    _one_key(monkeypatch)
+    monkeypatch.setattr(geminisign, "sign", lambda handle, payload, ns, env, **kw: seen.append(ns) or "SIG")
+    ctx, _ = _runtime(tmp_path)
+    assert exempt_touch.sign(ctx, "{}", "label", 4.0) == "SIG" and seen == [USE_NS]
+
+
+def test_a_second_prompt_is_refused_while_one_is_showing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, run = _runtime(tmp_path)
+    _one_key(monkeypatch)
+    inner: list[int] = []
+
+    def first_prompt(handle: str, payload: bytes, ns: str, env: Any, **kw: Any) -> str:
+        with pytest.raises(exemptions.TouchRefused, match="already showing"):
+            exempt_touch.sign(ctx, "{}", "label", 4.0)  # the second one, while the first is open
+        inner.append(1)
+        return "SIG"
+
+    monkeypatch.setattr(geminisign, "sign", first_prompt)
+    assert exempt_touch.sign(ctx, "{}", "label", 4.0) == "SIG" and inner == [1]
+    assert exempt_touch.sign(ctx, "{}", "label", 4.0) == "SIG"  # the lock is released after each prompt
+    assert (run / "safo-key-prompt.lock").exists()
+
+
+def test_a_prompt_is_refused_when_a_lock_cannot_be_taken_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _one_key(monkeypatch)
+    monkeypatch.setattr(geminisign, "sign", lambda *a, **k: pytest.fail("signed without the lock"))
+    ctx, run = _runtime(tmp_path)
+    run.chmod(0o777)  # a runtime directory others can write to
+    with pytest.raises(exemptions.TouchRefused):
+        exempt_touch.sign(ctx, "{}", "label", 4.0)
+    run.chmod(0o700)
+    (run / "safo-key-prompt.lock").symlink_to(tmp_path / "elsewhere")  # a planted link
+    with pytest.raises(exemptions.TouchRefused):
+        exempt_touch.sign(ctx, "{}", "label", 4.0)
+    with pytest.raises(exemptions.TouchRefused):
+        exempt_touch.sign(SimpleNamespace(home=tmp_path, env={}), "{}", "label", 4.0)  # no runtime directory at all
+
+
+def test_a_refused_prompt_is_a_denial_with_its_reason(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+
+    def busy(payload: str, label: str, timeout: float) -> str:
+        raise exemptions.TouchRefused("another SAFO key prompt is already showing")
+
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=busy)
+    assert out.exempted == () and "already showing" in out.notices[-1][0]
+
+
+def test_the_prompt_says_plainly_it_is_an_exemption_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, _ = _runtime(tmp_path)
+    ctx.env["DISPLAY"] = ":0"
+    seen: list[dict[str, str]] = []
+    _one_key(monkeypatch, terminal=False)
+    monkeypatch.setattr(approve.askpass, "askpass_path", lambda: "/usr/bin/safo-askpass")
+    monkeypatch.setattr(approve.askpass, "choose_backend", lambda *a: "zenity")
+    monkeypatch.setattr(approve.sys, "platform", "linux")
+    monkeypatch.setattr(geminisign, "sign", lambda h, p, ns, env, **kw: seen.append(dict(env)) or "SIG")
+    assert exempt_touch.sign(ctx, "{}", "gemini-paid once digest: abc | entry 1234", 4.0) == "SIG"
+    env = seen[0]
+    assert env["SAFO_ASKPASS_TITLE"].startswith("SAFO exemption use")
+    assert env["SAFO_ASKPASS_CONTEXT"].startswith("EXEMPTION USE for one dispatch")
+    assert "not a model approval" in env["SAFO_ASKPASS_CONTEXT"] and "gemini-paid" in env["SAFO_ASKPASS_CONTEXT"]
+    assert len(env["SAFO_ASKPASS_CONTEXT"]) <= 300

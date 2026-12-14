@@ -114,9 +114,8 @@ def main(
             stdout.write("ok\n" if answer is not None else "cancelled\n")
             return 0 if answer is not None else 1
         backend = choose_backend(platform, which, sys.stdin.isatty())
-        answer = run_dialog(
-            backend, f"SAFO {_kind(raw)}", prompt_text(raw, environ.get("SAFO_ASKPASS_CONTEXT", "")), runner
-        )
+        title = _clean(environ.get("SAFO_ASKPASS_TITLE", ""), 60) or f"SAFO {_kind(raw)}"
+        answer = run_dialog(backend, title, prompt_text(raw, environ.get("SAFO_ASKPASS_CONTEXT", "")), runner)
         if answer is not None and answer.strip() and "\n" not in answer and "\r" not in answer:
             stdout.write(answer + "\n")
             return 0

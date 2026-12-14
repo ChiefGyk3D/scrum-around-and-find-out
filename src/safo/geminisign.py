@@ -41,6 +41,9 @@ from safo.gemini import RefusedError
 
 NAMESPACE = "safo-gemini-approval"
 MODEL_APPROVAL_NAMESPACE = "safo-model-approval-v1"
+# A key touch that lets ONE dispatch past a one-shot guard rule (#1084). A signature made here is refused by every
+# other verifier (model approval, manifest, gemini approval) and the reverse. The keys are the model-approval keys.
+EXEMPT_USE_NAMESPACE = "safo-exemption-use-v1"
 ENROLL_NAMESPACES = (NAMESPACE, MODEL_APPROVAL_NAMESPACE)
 DRYRUN_NAMESPACE = "safo-gemini-approval-dryrun"
 HARDWARE_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
@@ -65,6 +68,7 @@ _SIGNING_ENV = (
     "WAYLAND_DISPLAY",
     "TERM",
     "SAFO_ASKPASS_CONTEXT",
+    "SAFO_ASKPASS_TITLE",
     "XAUTHORITY",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
@@ -587,14 +591,17 @@ def verify(
     deadline: float | None = None,
 ) -> Verified:
     """Who signed `payload`, or why nobody who counts did. Every refusal is a RefusedError."""
-    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE):
+    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE, EXEMPT_USE_NAMESPACE):
         raise RefusedError("unknown verification namespace")
     info = parse_signature(armor)
     if info.namespace != namespace:
         raise RefusedError("the signature was made for another purpose (wrong namespace)")
     if info.hashalg not in ("sha256", "sha512"):
         raise RefusedError("the signature uses a hash that is not accepted")
-    roster = load_roster(trust, enroll_namespace=NAMESPACE if namespace == DRYRUN_NAMESPACE else namespace)
+    enrolled_for = {DRYRUN_NAMESPACE: NAMESPACE, EXEMPT_USE_NAMESPACE: MODEL_APPROVAL_NAMESPACE}.get(
+        namespace, namespace
+    )
+    roster = load_roster(trust, enroll_namespace=enrolled_for)
     key = next((k for k in roster.keys if k.blob == info.blob), None)
     if key is None:
         raise RefusedError("the approval was not signed by an enrolled key")

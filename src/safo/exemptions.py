@@ -513,6 +513,10 @@ def use_payload(*, rule: str, value: str, entry: str, request: str, nonce: str, 
     )
 
 
+class TouchRefused(Exception):
+    """The key prompt was not shown, and why (another prompt is showing, no safe place for its lock): a denial."""
+
+
 def touched(
     entry: Entry,
     request: str,
@@ -520,19 +524,20 @@ def touched(
     touch: Callable[[str, str, float], str | None] | None,
     verify: Callable[..., Any] | None = None,
     **kwargs: Any,
-) -> bool:
+) -> str | None:
     """Ask the owner for a key touch that signs THIS dispatch, and check the answer at once, in this process. The
     signature binds the rule, the scope value, the entry, the exact request, a fresh nonce and the time, so it cannot
-    be used for anything else, and it is never written anywhere. No way to ask, no time to ask, a refusal, a crash or
-    a signature that does not verify all mean False."""
+    be used for anything else, and it is never written anywhere. None when the touch was given and verified; otherwise
+    the reason (possibly empty): no way to ask, no time to ask, a refusal, a crash or a signature that does not verify.
+    The signature is in its own namespace, so no model approval or manifest signature can stand in for it."""
     if touch is None:
-        return False
+        return ""
     left = TOUCH_SECONDS
     deadline = kwargs.get("deadline")
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining < TOUCH_MIN_SECONDS:
-            return False
+            return "there was too little time left to ask"
         left = min(TOUCH_SECONDS, remaining - TOUCH_MARGIN_SECONDS)
     payload = use_payload(
         rule=entry.rule,
@@ -545,13 +550,19 @@ def touched(
     label = f"{entry.rule} once digest: {entry.value[:60]} | entry {entry.short} | request {request[:12]}"
     try:
         armor = touch(payload, label, left)
+    except TouchRefused as why:
+        return str(why)
     except Exception:
-        return False
+        return ""
     if type(armor) is not str or not armor:
-        return False
-    return signature_ok(
-        payload, armor, verify, now=dt.datetime.now(dt.UTC), **{k: v for k, v in kwargs.items() if k != "now"}
+        return ""
+    from safo import geminisign
+
+    wanted = {k: v for k, v in kwargs.items() if k != "now"}
+    ok = signature_ok(
+        payload, armor, verify, now=dt.datetime.now(dt.UTC), namespace=geminisign.EXEMPT_USE_NAMESPACE, **wanted
     )
+    return None if ok else ""
 
 
 def brief_digest(prompt: str, model: str = "", subagent_type: str = "") -> str:
@@ -582,8 +593,10 @@ def signature_ok(
     *,
     deadline: float | None = None,
     now: dt.datetime | None = None,
+    namespace: str | None = None,
 ) -> bool:
-    """True only when an enrolled approval key signed exactly this payload. Every refusal is False; none escapes."""
+    """True only when an enrolled approval key signed exactly this payload, in `namespace` (the model-approval one
+    unless a use touch says otherwise). Every refusal is False; none escapes."""
     from safo import gemini, geminisign
 
     check = verify or geminisign.verify
@@ -593,7 +606,7 @@ def signature_ok(
             trust,
             payload.encode("ascii"),
             armor,
-            namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+            namespace=namespace or geminisign.MODEL_APPROVAL_NAMESPACE,
             **({"deadline": deadline} if deadline is not None else {}),
             **({"now": now} if now is not None else {}),
         )
@@ -687,8 +700,9 @@ def apply(
         at = now or dt.datetime.now(dt.UTC)
         later = {k: v for k, v in kwargs.items() if k != "now"}
         for rule in one_shot:  # all or nothing: the first refused touch leaves every one-shot rule denied
-            if not touched(matches[rule], request, at, touch, verify, **later):
-                notices.append((NOTICE_NEEDS_TOUCH.format(rule), "exemption-ignored"))
+            why = touched(matches[rule], request, at, touch, verify, **later)
+            if why is not None:
+                notices.append((NOTICE_NEEDS_TOUCH.format(rule) + (f" ({why})" if why else ""), "exemption-ignored"))
                 covered -= set(one_shot)
                 break
     if not covered:

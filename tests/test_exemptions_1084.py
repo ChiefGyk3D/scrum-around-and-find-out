@@ -38,7 +38,8 @@ def armor_for(payload: str) -> str:
 
 
 def stand_in_verify(trust: object, payload: bytes, armor: str, **kwargs: Any) -> geminisign.Verified:
-    assert kwargs["namespace"] == geminisign.MODEL_APPROVAL_NAMESPACE
+    use = exemptions.USE_PURPOSE.encode() in payload  # a use touch has its own namespace
+    assert kwargs["namespace"] == (geminisign.EXEMPT_USE_NAMESPACE if use else geminisign.MODEL_APPROVAL_NAMESPACE)
     if armor != armor_for(payload.decode("ascii")):
         raise RefusedError("the approval's signature does not verify")
     return geminisign.Verified("owner-key", "fp", "sk-ssh-ed25519@openssh.com", True, True, True)
