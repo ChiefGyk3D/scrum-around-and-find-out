@@ -240,7 +240,7 @@ def _load_for_change(path: Path, today: dt.date) -> tuple[Loaded, exemptions.Sta
             f"the exemptions file is rolled back (generation {loaded.manifest.generation}, already seen "
             f"{state.generation}); restore the newest backup from {exemptions.backup_dir(path)} or start over"
         )
-    if not state.present and exemptions.needs_state(loaded):
+    if not state.present and exemptions.needs_state(loaded, path):
         raise ConfigError(
             "the exemptions state file is missing, so used-up entries cannot be told from unused ones; restore it, "
             "or start over by removing the exemptions file"
@@ -443,7 +443,7 @@ def _list(ctx: LocalContext, args: argparse.Namespace) -> int:
     except exemptions.ExemptionFileError as err:
         ctx.say(f"the exemptions state file is unusable, so NO exemption applies: {err}")
         state = None
-    if state is not None and not state.present and exemptions.needs_state(loaded):
+    if state is not None and not state.present and exemptions.needs_state(loaded, path):
         ctx.say("the exemptions state file is missing, so NO exemption applies (add or remove an entry to recreate it)")
         state = None
     if loaded.manifest is not None:

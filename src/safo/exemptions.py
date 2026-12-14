@@ -424,12 +424,15 @@ def save_state(path: Path, state: State) -> None:
     write_text(path, text + "\n", 0o600, check_dir=False)
 
 
-def needs_state(loaded: Loaded) -> bool:
+def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
     """Whether a missing state file must stop every exemption: the file has moved past its first generation, or lists a
-    one-shot entry, so a deleted state file would otherwise hide a used entry or a newer generation."""
+    one-shot entry, or a backup directory exists beside it (an older signed file may be waiting there), so a deleted
+    state file would otherwise hide a used entry, a newer generation or a rollback."""
     manifest = loaded.manifest
     if manifest is None:
         return False
+    if path is not None and os.path.lexists(backup_dir(path)):
+        return True
     listed = set(manifest.idents)
     return manifest.generation > 1 or any(e.rule in DIGEST_ONLY and e.ident in listed for e in loaded.everything)
 
@@ -581,7 +584,7 @@ def apply(
         state = load_state(saved)
     except ExemptionFileError:
         return _fail(verdict, notices, NOTICE_STATE)
-    if not state.present and needs_state(loaded):
+    if not state.present and needs_state(loaded, where):
         return _fail(verdict, notices, NOTICE_STATE)  # a deleted state file must not reset the pin or a used entry
     if loaded.manifest.generation < state.generation:
         return _fail(verdict, notices, NOTICE_ROLLED_BACK)
@@ -600,7 +603,7 @@ def apply(
             saved,
             loaded.manifest.generation,
             tuple(matches[rule].ident for rule in one_shot),
-            create=not needs_state(loaded),
+            create=not needs_state(loaded, where),
         ):
             return _fail(verdict, notices, NOTICE_USED)  # another guard process used it first
     except (ExemptionFileError, OSError, TimeoutError):
@@ -684,11 +687,35 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     return command_writes(command, files, folder)
 
 
+# A write verb or redirect in a command that also says "exempt" (any spelling of the file names, a glob that expands
+# to them, or a script that opens them) is refused: `rm ~/.config/s?fe/exemptions.st*` names no protected file.
+_WRITE_VERB = re.compile(
+    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir)(?![\w-])"
+    r"|(?<![\w.-])sed\s+(?:-\w*i|--in-place)"
+    r"|(?<![\w.-])perl\s+-\w*i"
+    r"|(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
+)
+_FD_REDIRECT = re.compile(r"[0-9]*>&[0-9-]+|[0-9&]*>>?\s*/dev/null")
+_REDIRECT = re.compile(r">>?\s*([^\s;&|<>]*)")
+
+
+def _redirects_into_exempt(text: str) -> bool:
+    """A `>` or `>>` whose target names an exempt file, the config directory or a glob. A log file given by a plain
+    variable (`> "$LOG" 2>&1`) is allowed: refusing it would block every test run that is logged."""
+    for target in _REDIRECT.findall(_FD_REDIRECT.sub(" ", text)):
+        if "exempt" in target or ".config" in target or any(ch in target for ch in "*?[{"):
+            return True
+    return False
+
+
 def command_writes(command: str, files: list[Path], folder: Path | None) -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
     if _EXEMPT_CHANGE.search(command):
         return True
-    squeezed = re.sub(r"[\"'\\\s]", "", command)
+    loose = re.sub(r"[\"'\\]", "", command)
+    squeezed = re.sub(r"\s", "", loose)
+    if "exempt" in squeezed and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
+        return True
     words = {*_DIR_WORDS, *_PROTECTED_NAMES}
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}

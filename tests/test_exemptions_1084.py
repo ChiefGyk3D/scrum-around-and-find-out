@@ -895,6 +895,10 @@ def big_pad() -> str:
         "git -C /home/owner/.local/share/safo-dev/wt-1084 status",
         "safo exempt list",
         "safo exempt digest --brief-file brief.txt",
+        'pytest -q tests/test_exemptions_1084.py > "$LOG" 2>&1',
+        "python3 -m pytest tests/test_exemptions_1084.py > /tmp/out.log 2>&1; echo done",
+        "cat docs/exemptions.md",
+        "ls tests | grep exemptions",
     ],
 )
 def test_ordinary_repo_work_is_not_refused(command: str) -> None:
@@ -1000,3 +1004,50 @@ def test_a_digest_entry_applies_to_one_exact_dispatch(tmp_path: Path) -> None:
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
     same = {"model": "sonnet", "subagent_type": "general-purpose"}
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ("gemini-paid",)
+
+
+# -- a write verb beside the word exempt, and a deleted state file with backups present -------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm ~/.config/s?fe/exemptions.st*",
+        "rm ~/.config/saf[o]/exemptions.*",
+        "cd ~/.config/s?fe && rm exempt*",
+        "cd ~/.config; cd sa*; mv exemptions.state /tmp/x",
+        "/bin/rm /h/.config/s*/exemptions.state",
+        "echo '{}' > ~/.config/s*/exemptions.state",
+        "echo x >> $D/exemptions.state",
+        "truncate -s 0 ~/.config/sa*/exemptions.state",
+        "sed -i s/a/b/ ~/.config/sa*/exemptions.yaml",
+        "perl -pi -e 's/a/b/' ~/.config/sa*/exemptions.yaml",
+        "python3 -c \"import os; os.remove('exemptions.state')\"",
+        "bash -c 'rm exemptions.st*'",
+        "cp /tmp/old ~/.config/s*/exemptions.yaml",
+        "ln -sf /tmp/x ~/.config/s*/exemptions.yaml",
+        "shred -u ~/.config/s*/exemptions.state",
+        "dd if=/dev/null of=~/.config/s*/exemptions.state",
+        "tee ~/.config/s*/exemptions.yaml < /dev/null",
+        "rm exemptions.state",
+        "git rm src/safo/exemptions.py",
+        "echo '{}' > ./exemptions.st*",
+        ": > $D/exempt*",
+        "echo x >> exemptions.sta?",
+    ],
+)
+def test_glob_and_relative_forms_that_delete_the_state_are_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_a_deleted_state_file_with_backups_present_fails_closed_even_at_generation_one(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], generation=1)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+    exemptions.state_path(path).unlink()
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)  # no backup directory: the first-install case
+    exemptions.state_path(path).unlink()
+    exemptions.backup_dir(path).mkdir(mode=0o700)  # a backup exists, so an older signed file may be waiting in it
+    out = run_apply(path, verdict("no-issue"))
+    assert out.exempted == () and out.verdict.rules == ("no-issue",)
+    assert out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
+    assert exemptions.needs_state(exemptions.load(path, TODAY), path)
