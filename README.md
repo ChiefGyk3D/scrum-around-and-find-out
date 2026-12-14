@@ -250,6 +250,7 @@ replaced are gone.
 - [Act-then-report](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Act-then-report)
 - [Security-findings](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Security-findings)
 - [Orchestrator](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Orchestrator)
+- [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
 - [Sprint plan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Sprint-plan)
 - [Codex-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Codex-run)
 - [safo-ship](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ship): the tested merge watcher, with a queue mode

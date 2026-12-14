@@ -53,6 +53,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.
+- [Dispatch guard exemptions](exemptions.md): owner-signed exemptions for known guard false positives, one rule and scope each, 30 days at most.
 - [Sprint plan](sprint-plan.md): plan sprint work with board metadata.
 - [Protection audit](protection-audit.md): `safo protection --all` audits every board repository's default branch against the standard.
 - [Branch-protection baseline](branch-protection-baseline.md): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning, and the owner-run rollout plan.
