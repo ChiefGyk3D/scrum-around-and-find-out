@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -141,7 +142,7 @@ def test_exemption_worker_alive_after_join_marks_overrun_and_keeps_denial(
             worker.join.side_effect = lambda timeout: target()
         return worker
 
-    monkeypatch.setattr(mode_hooks.threading, "Thread", thread)
+    monkeypatch.setattr(threading, "Thread", thread)
     verdict, exempted, notices = mode_hooks.apply_exemptions(ctx, {}, denial, 10.0, run=run)
     worker.join.assert_called_once()
     assert run.overran

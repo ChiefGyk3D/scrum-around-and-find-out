@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 
-from hooksdata import agents_file, dispatch, set_mode, set_probe
+from hooksdata import GUARD_KEY, agents_file, dispatch, set_mode, set_probe
 from safo import exempt_touch, exemptions, gemini, geminisign
 from safo.errors import ConfigError
+from safo.hooks import GUARD_TIMEOUT_SECONDS, log_record
 from safo.modes import approve
 from safo.modes import hooks as mode_hooks
 from test_exemptions_1084 import (
@@ -42,9 +43,7 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_the_budget_numbers_are_the_owner_decision() -> None:
-    from safo import hooks as dispatch_hooks
-
-    assert dispatch_hooks.GUARD_TIMEOUT_SECONDS == 20 and mode_hooks.GUARD_TIMEOUT_SECONDS == 20
+    assert GUARD_TIMEOUT_SECONDS == 20 and vars(mode_hooks)[GUARD_KEY] == 20
     assert exemptions.TOUCH_SECONDS == 15.0 and exemptions.TOUCH_MIN_SECONDS == 5.0
     assert mode_hooks.budget_points(100.0) == (117.0, 118.0, 119.0)
     # a full touch fits: it may start as late as the touch deadline less the window, and still ends before the decision
@@ -173,7 +172,6 @@ def test_a_forced_scan_overrun_through_the_real_hook_is_a_deny_inside_the_budget
         time.sleep(60)  # the use-time scan ignores every deadline
 
     records = []
-    log_record = mode_hooks.log_record
 
     def capture_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
         record = log_record(*args, **kwargs)
@@ -275,7 +273,7 @@ def test_a_lock_file_replaced_after_it_was_taken_is_refused(tmp_path: Path, monk
             return os.stat_result(values)
         return result
 
-    monkeypatch.setattr(exempt_touch.os, "stat", other_inode)
+    monkeypatch.setattr(os, "stat", other_inode)
     guarded = exempt_touch._one_prompt({"XDG_RUNTIME_DIR": str(run)})
     with pytest.raises(exemptions.TouchRefused, match="replaced"), guarded:
         pytest.fail("the prompt ran on a lock that is no longer the file in place")

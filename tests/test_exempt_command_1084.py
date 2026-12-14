@@ -411,11 +411,21 @@ def test_the_claude_cli_is_recognized_by_name_or_script(tmp_path: Path, argv: tu
     assert exempt._agent_ancestor(str(root), 500) is True
 
 
+def _capture_prompt(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    shown: list[tuple[Any, ...]] = []
+
+    def capture(*args: Any, **kwargs: Any) -> dict[str, str]:
+        shown.append(args)
+        return {}
+
+    monkeypatch.setattr(approve, "_signing_environment", capture)
+    return shown
+
+
 def test_the_touch_prompt_shows_what_is_signed(
     tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shown: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(approve, "_signing_environment", lambda *a, **k: shown.append(a) or {})
+    shown = _capture_prompt(monkeypatch)
     argv = ("add", "--rule", "no-issue", "--contains", "needle text", "--reason", "because of this", "--days", "3")
     assert run(tmp_path, *argv, answers="y\n")[0] == 0
     label, digest = shown[0][1], shown[0][2]
@@ -463,8 +473,7 @@ def test_add_and_remove_refuse_when_the_process_tree_shows_the_claude_cli(
 def test_a_long_scope_value_is_capped_in_the_prompt_and_the_digest_covers_the_whole(
     tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shown: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(approve, "_signing_environment", lambda *a, **k: shown.append(a) or {})
+    shown = _capture_prompt(monkeypatch)
     long_value = "a" * 90 + "TAIL"
     argv = ("add", "--rule", "no-issue", "--contains", long_value, "--reason", "r", "--days", "3")
     assert run(tmp_path, *argv, answers="y\n")[0] == 0

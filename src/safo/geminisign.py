@@ -736,7 +736,7 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], 
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=child,
-            **({"process_group": 0} if group else {}),
+            process_group=0 if group else None,
         )
         stderr = proc.stderr
         if stderr is None:

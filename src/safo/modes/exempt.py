@@ -92,10 +92,10 @@ def _path(ctx: LocalContext, args: argparse.Namespace) -> Path:
         if not path.is_absolute() or "\x00" in args.file:
             raise ConfigError("--file must be an absolute path")
         return path
-    path = exemptions.default_path(ctx.env)
-    if path is None:
+    default = exemptions.default_path(ctx.env)
+    if default is None:
         raise ConfigError("no exemptions path: set HOME or SAFO_EXEMPTIONS")
-    return path
+    return default
 
 
 def _today(ctx: LocalContext) -> dt.date:

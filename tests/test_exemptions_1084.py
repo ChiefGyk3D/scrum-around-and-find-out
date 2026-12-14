@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from safo import exempt_touch, exemptions, geminisign, guardlog
 from safo import hooks as dispatch_hooks
 from safo.exemptions import Entry, Manifest, State
 from safo.gemini import RefusedError
+from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
 from safo.modes.exempt import _dump
 
 TODAY = dt.date(2026, 12, 13)
@@ -83,9 +85,24 @@ def write(
     return path
 
 
-def verdict(*rules: str, **flags: bool) -> dispatch_hooks.Verdict:
-    base = dispatch_hooks.Verdict(rules, tuple(f"why {r}" for r in rules), "sonnet", False, False)
-    return dataclasses.replace(base, **flags)
+def verdict(
+    *rules: str,
+    gate_block_deny: bool = False,
+    gate_warn_deny: bool = False,
+    key_approval_blocking: bool = False,
+    policy_invalid: bool = False,
+) -> dispatch_hooks.Verdict:
+    return dispatch_hooks.Verdict(
+        rules,
+        tuple(f"why {r}" for r in rules),
+        "sonnet",
+        False,
+        False,
+        gate_block_deny=gate_block_deny,
+        gate_warn_deny=gate_warn_deny,
+        key_approval_blocking=key_approval_blocking,
+        policy_invalid=policy_invalid,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +192,7 @@ def test_the_never_exempt_set() -> None:
     never = set(exemptions.NEVER_EXEMPT)
     assert set(dispatch_hooks.ALWAYS_BLOCK) - set(exemptions.DIGEST_ONLY) <= never
     assert {dispatch_hooks.APPROVAL, dispatch_hooks.UNKNOWN_MODEL, dispatch_hooks.NO_MODEL} <= never
-    assert set(exemptions.DIGEST_ONLY) == {dispatch_hooks.GEMINI_PAID, dispatch_hooks.GEMINI_MATERIAL}
+    assert set(exemptions.DIGEST_ONLY) == {GEMINI_PAID, GEMINI_MATERIAL}
     assert not never & set(exemptions.DIGEST_ONLY)
     assert exemptions.EXEMPTABLE and not set(exemptions.EXEMPTABLE) & never
     assert set(exemptions.DIGEST_ONLY) <= set(exemptions.EXEMPTABLE)
@@ -1253,7 +1270,7 @@ def test_expired_worker_cannot_advance_the_pin(tmp_path: Path, monkeypatch: pyte
         sync(fd)
         now = 2.0
 
-    monkeypatch.setattr(exemptions.time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(exemptions, "load_state", read_state)
     monkeypatch.setattr(os, "fsync", delayed_sync)
     result = run_apply(path, verdict("no-issue"), deadline=2.0)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,8 @@ from typing import Any
 import pytest
 
 from geminidata import fake_sk_armor, fake_sk_key
-from safo import exempt_touch, exemptions, gemini, geminisign
+from safo import askpass, exempt_touch, exemptions, gemini, geminisign
+from safo.errors import ConfigError
 from safo.modes import approve, exempt
 from test_exemptions_1084 import (
     PAID_BRIEF,
@@ -234,7 +236,7 @@ def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
 
     def none(ctx: Any, args: Any, **kw: Any) -> Any:
-        raise approve.ConfigError("no key")
+        raise ConfigError("no key")
 
     monkeypatch.setattr(approve, "_scan_candidates", none)
     assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None
@@ -309,7 +311,12 @@ def test_the_use_namespace_is_accepted_by_the_verifier_up_to_the_roster() -> Non
 def test_the_real_prompt_signs_in_the_use_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
     _one_key(monkeypatch)
-    monkeypatch.setattr(geminisign, "sign", lambda handle, payload, ns, env, **kw: seen.append(ns) or "SIG")
+
+    def fake_sign(handle: str, payload: bytes, ns: str, env: Any, **kw: Any) -> str:
+        seen.append(ns)
+        return "SIG"
+
+    monkeypatch.setattr(geminisign, "sign", fake_sign)
     ctx, _ = _runtime(tmp_path)
     assert exempt_touch.sign(ctx, "{}", "label", 4.0) == "SIG" and seen == [USE_NS]
 
@@ -363,10 +370,15 @@ def test_the_prompt_says_plainly_it_is_an_exemption_use(tmp_path: Path, monkeypa
     ctx.env["DISPLAY"] = ":0"
     seen: list[dict[str, str]] = []
     _one_key(monkeypatch, terminal=False)
-    monkeypatch.setattr(approve.askpass, "askpass_path", lambda: "/usr/bin/safo-askpass")
-    monkeypatch.setattr(approve.askpass, "choose_backend", lambda *a: "zenity")
-    monkeypatch.setattr(approve.sys, "platform", "linux")
-    monkeypatch.setattr(geminisign, "sign", lambda h, p, ns, env, **kw: seen.append(dict(env)) or "SIG")
+    monkeypatch.setattr(askpass, "askpass_path", lambda: "/usr/bin/safo-askpass")
+    monkeypatch.setattr(askpass, "choose_backend", lambda *a: "zenity")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def fake_sign(h: str, p: bytes, ns: str, env: Any, **kw: Any) -> str:
+        seen.append(dict(env))
+        return "SIG"
+
+    monkeypatch.setattr(geminisign, "sign", fake_sign)
     assert exempt_touch.sign(ctx, "{}", "gemini-paid once digest: abc | entry 1234", 4.0) == "SIG"
     env = seen[0]
     assert env["SAFO_ASKPASS_TITLE"].startswith("SAFO exemption use")
