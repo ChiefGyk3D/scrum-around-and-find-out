@@ -4,7 +4,9 @@
 import re
 from pathlib import Path
 
-from safo import geminibrief, guardlog, hooks, paceroute
+import pytest
+
+from safo import guardlog, hooks
 
 SRC = Path(hooks.__file__).resolve().parent
 
@@ -20,22 +22,8 @@ def _literal_ids() -> set[str]:
 
 
 def _emitted_ids() -> set[str]:
-    constants = {
-        hooks.NO_MODEL,
-        hooks.UNKNOWN_MODEL,
-        hooks.APPROVAL,
-        hooks.NO_LOCAL_STEP,
-        hooks.NO_ISSUE,
-        hooks.ISSUE_UNUSABLE,
-        hooks.ISSUE_UNVERIFIED,
-        hooks.LEAD_WAITS,
-        hooks.RESEARCH_ROUTE,
-        hooks.RESEARCH_LADDER,
-        geminibrief.GEMINI_PAID,
-        geminibrief.GEMINI_MATERIAL,
-        paceroute.PACE_ROUTE,
-    }
-    return set(hooks.ALWAYS_BLOCK) | constants | _literal_ids()
+    """The canonical registry (hooks.RULES) plus the ids emitted outside it: approval ids and the literal scan."""
+    return set(hooks.RULES) | set(hooks.ALWAYS_BLOCK) | _literal_ids()
 
 
 def test_every_emitted_rule_id_is_in_guardlog_rule_ids() -> None:
@@ -44,6 +32,12 @@ def test_every_emitted_rule_id_is_in_guardlog_rule_ids() -> None:
     assert {"approval-unavailable", "approval-required"} <= emitted
     assert len(emitted) >= 10
     assert sorted(emitted - set(guardlog.RULE_IDS)) == []
+
+
+def test_new_registry_rule_missing_from_rule_ids_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "RULES", (*hooks.RULES, "fake-new-rule"))
+    assert "fake-new-rule" in _emitted_ids()
+    assert sorted(_emitted_ids() - set(guardlog.RULE_IDS)) == ["fake-new-rule"]
 
 
 def test_scan_bites_on_an_unknown_id() -> None:
