@@ -2,7 +2,7 @@
 """#1084: owner-signed exemptions for the dispatch guard.
 
 The signature check is stood in for by a function that accepts an armor only when it is the SHA-256 of the exact payload
-it covers, so a test shows both that a valid entry is honored and that changing any signed field voids it. The real
+it covers, so a test shows both that a valid manifest is honored and that changing any signed field voids it. The real
 verifier (ssh-keygen against the enrolled roster) is what runs in production; see docs/exemptions.md.
 """
 
@@ -18,17 +18,19 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, set_probe
 from meterdata import NOW
 from safo import exemptions, geminisign, guardlog
 from safo import hooks as dispatch_hooks
-from safo.exemptions import Entry
+from safo.exemptions import Entry, Manifest, State
 from safo.gemini import RefusedError
 from safo.modes.exempt import _dump
 
 TODAY = dt.date(2026, 12, 13)
 BRIEF = "issue: acme/widgets#12\nlocal-llm: n/a - code\nfetch the page with the web-fetch helper"
+PAID_BRIEF = "issue: TEST-1\nlocal-llm: n/a - code work\n$BIN --paid --cap 1 job.md"
 
 
 def armor_for(payload: str) -> str:
@@ -42,7 +44,7 @@ def stand_in_verify(trust: object, payload: bytes, armor: str, **kwargs: Any) ->
     return geminisign.Verified("owner-key", "fp", "sk-ssh-ed25519@openssh.com", True, True, True)
 
 
-def make(signed: bool = True, **over: Any) -> Entry:
+def make(**over: Any) -> Entry:
     base = Entry(
         rule="no-issue",
         match="substring",
@@ -51,25 +53,35 @@ def make(signed: bool = True, **over: Any) -> Entry:
         expires=TODAY + dt.timedelta(days=7),
         created=TODAY,
         created_by="owner",
-        signature="",
+        nonce="a" * 32,
         position=1,
     )
-    entry = dataclasses.replace(base, **over)
-    return (
-        dataclasses.replace(entry, signature=armor_for(entry.payload()))
-        if signed and "signature" not in over
-        else entry
-    )
+    return dataclasses.replace(base, **over)
 
 
-def write(path: Path, entries: list[Entry]) -> Path:
-    path.write_text(_dump(entries))
+def write(
+    path: Path,
+    entries: list[Entry],
+    *,
+    generation: int = 1,
+    listed: list[str] | None = None,
+    signed: bool = True,
+    pinned: int | None = None,
+) -> Path:
+    """A file with a manifest. `listed` overrides the idents the manifest names; `pinned` writes the state file."""
+    idents = tuple([e.ident for e in entries] if listed is None else listed)
+    manifest = Manifest(generation, idents)
+    manifest = dataclasses.replace(manifest, signature=armor_for(manifest.payload()) if signed else "SIG-forged")
+    path.write_text(_dump(entries, manifest))
     path.chmod(0o600)
+    if pinned is not None:
+        exemptions.save_state(exemptions.state_path(path), State(pinned))
     return path
 
 
-def verdict(*rules: str) -> dispatch_hooks.Verdict:
-    return dispatch_hooks.Verdict(rules, tuple(f"why {r}" for r in rules), "sonnet", False, False)
+def verdict(*rules: str, **flags: bool) -> dispatch_hooks.Verdict:
+    base = dispatch_hooks.Verdict(rules, tuple(f"why {r}" for r in rules), "sonnet", False, False)
+    return dataclasses.replace(base, **flags)
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +91,10 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF) -> exemptions.Outcome:
     return exemptions.apply(v, prompt, {}, TODAY, path=path)
+
+
+def paid_entry(rule: str = "gemini-paid", prompt: str = PAID_BRIEF, **over: Any) -> Entry:
+    return make(rule=rule, match="digest", value=exemptions.brief_digest(prompt), **over)
 
 
 # -- honored only for its rule and scope ----------------------------------------------------------------------------
@@ -137,16 +153,18 @@ def test_a_clean_verdict_reads_nothing(tmp_path: Path) -> None:
 # -- never exempted --------------------------------------------------------------------------------------------------
 
 
-def test_the_never_exempt_set_covers_the_always_block_rules() -> None:
-    assert set(dispatch_hooks.ALWAYS_BLOCK) <= set(exemptions.NEVER_EXEMPT)
-    assert {dispatch_hooks.GEMINI_PAID, dispatch_hooks.APPROVAL, dispatch_hooks.UNKNOWN_MODEL} <= set(
-        exemptions.NEVER_EXEMPT
-    )
-    assert exemptions.EXEMPTABLE and not set(exemptions.EXEMPTABLE) & set(exemptions.NEVER_EXEMPT)
+def test_the_never_exempt_set() -> None:
+    never = set(exemptions.NEVER_EXEMPT)
+    assert set(dispatch_hooks.ALWAYS_BLOCK) - set(exemptions.DIGEST_ONLY) <= never
+    assert {dispatch_hooks.APPROVAL, dispatch_hooks.UNKNOWN_MODEL, dispatch_hooks.NO_MODEL} <= never
+    assert set(exemptions.DIGEST_ONLY) == {dispatch_hooks.GEMINI_PAID, dispatch_hooks.GEMINI_MATERIAL}
+    assert not never & set(exemptions.DIGEST_ONLY)
+    assert exemptions.EXEMPTABLE and not set(exemptions.EXEMPTABLE) & never
+    assert set(exemptions.DIGEST_ONLY) <= set(exemptions.EXEMPTABLE)
 
 
 @pytest.mark.parametrize("rule", exemptions.NEVER_EXEMPT)
-def test_a_never_exempt_rule_is_ignored_even_with_a_valid_signature(tmp_path: Path, rule: str) -> None:
+def test_a_never_exempt_rule_is_ignored_even_with_a_valid_manifest(tmp_path: Path, rule: str) -> None:
     path = write(tmp_path / "e.yaml", [make(rule=rule)])
     loaded = exemptions.load(path, TODAY)
     want = "can never be exempted" if rule in guardlog.RULE_IDS else "unknown rule"  # some are not logged rule ids
@@ -162,6 +180,175 @@ def test_a_verdict_holding_a_never_exempt_rule_is_left_whole_even_if_another_rul
     assert run_apply(path, v).verdict == v
 
 
+@pytest.mark.parametrize("flag", ["gate_block_deny", "gate_warn_deny", "key_approval_blocking", "policy_invalid"])
+def test_nothing_is_exempted_when_the_approval_gate_would_deny(tmp_path: Path, flag: str) -> None:
+    path = write(tmp_path / "e.yaml", [make()])
+    v = verdict("no-issue", **{flag: True})
+    out = run_apply(path, v)
+    assert out.verdict == v and out.exempted == ()
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)  # the same entry works with the gate quiet
+
+
+def test_no_model_cannot_stand_in_for_the_approval_gate(tmp_path: Path) -> None:
+    """A brief with no model may be a gated model: the verdict carries no-model and the gate would deny."""
+    path = write(tmp_path / "e.yaml", [make(rule="no-model", match="substring", value="web-fetch")])
+    v = verdict("no-model", gate_block_deny=True)
+    out = run_apply(path, v)
+    assert out.verdict == v and out.exempted == ()
+    assert "no-model" in exemptions.NEVER_EXEMPT
+    assert "can never be exempted" in " ".join(exemptions.load(path, TODAY).problems)
+
+
+# -- the two paid-use rules: one exact brief, one dispatch ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("rule", exemptions.DIGEST_ONLY)
+def test_a_paid_use_rule_is_exempted_for_its_digest_only(tmp_path: Path, rule: str) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry(rule)])
+    other = run_apply(path, verdict(rule), PAID_BRIEF + " changed")
+    assert other.verdict.rules == (rule,) and other.exempted == ()
+    out = run_apply(path, verdict(rule), PAID_BRIEF)
+    assert out.verdict.rules == () and out.exempted == (rule,)
+
+
+@pytest.mark.parametrize("rule", exemptions.DIGEST_ONLY)
+@pytest.mark.parametrize(("match", "value"), [("substring", "--paid"), ("issue", "acme/widgets#12")])
+def test_a_paid_use_rule_refuses_an_issue_or_substring_scope(tmp_path: Path, rule: str, match: str, value: str) -> None:
+    path = write(tmp_path / "e.yaml", [make(rule=rule, match=match, value=value)])
+    loaded = exemptions.load(path, TODAY)
+    assert loaded.entries == () and "exact brief only" in " ".join(loaded.problems)
+    assert run_apply(path, verdict(rule), BRIEF + "\n--paid").exempted == ()
+
+
+@pytest.mark.parametrize("rule", exemptions.DIGEST_ONLY)
+def test_a_paid_use_exemption_is_used_up_by_the_first_dispatch(tmp_path: Path, rule: str) -> None:
+    entry = paid_entry(rule)
+    path = write(tmp_path / "e.yaml", [entry])
+    first = run_apply(path, verdict(rule), PAID_BRIEF)
+    assert first.exempted == (rule,)
+    assert entry.ident in exemptions.load_state(exemptions.state_path(path)).consumed
+    again = run_apply(path, verdict(rule), PAID_BRIEF)
+    assert again.verdict.rules == (rule,) and again.exempted == ()
+    assert again.notices[-1] == (exemptions.NOTICE_USED, "exemption-ignored")
+
+
+def test_a_one_shot_is_not_used_up_by_a_dispatch_that_stays_denied(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    out = run_apply(path, verdict("gemini-paid", "no-local-step"), PAID_BRIEF)
+    assert out.exempted == () and out.verdict.rules == ("gemini-paid", "no-local-step")
+    assert entry.ident not in exemptions.load_state(exemptions.state_path(path)).consumed
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+
+
+def test_a_used_up_entry_is_not_revived_by_the_file_being_put_back(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    saved = path.read_text()
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+    path.write_text(saved)  # the identical signed file, restored
+    path.chmod(0o600)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
+
+
+def test_a_one_shot_that_cannot_be_recorded_is_not_honored(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    exemptions.state_path(path).mkdir()  # the state file cannot be written or read
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    assert out.exempted == () and out.notices[-1][0] == exemptions.NOTICE_STATE
+
+
+# -- removal revokes; an older file is refused -----------------------------------------------------------------------
+
+
+def test_an_entry_copied_back_after_removal_is_not_honored(tmp_path: Path) -> None:
+    kept = make(value="kept helper", nonce="b" * 32)
+    removed = make()
+    path = write(tmp_path / "e.yaml", [kept], generation=2, pinned=2)
+    text = yaml.safe_load(path.read_text())
+    text["exemptions"].append(
+        {
+            k: (v.isoformat() if isinstance(v, dt.date) else v)
+            for k, v in dataclasses.asdict(removed).items()
+            if k != "position"
+        }
+    )
+    path.write_text(yaml.safe_dump(text, sort_keys=False))
+    loaded = exemptions.load(path, TODAY)
+    assert [e.value for e in loaded.entries] == ["kept helper"]
+    assert "not in the signed manifest" in " ".join(loaded.problems)
+    out = run_apply(path, verdict("no-issue"), BRIEF)
+    assert out.exempted == ()
+    assert run_apply(path, verdict("no-issue"), "the kept helper").exempted == ("no-issue",)
+
+
+def test_a_signed_older_file_is_refused_once_a_newer_one_was_seen(tmp_path: Path) -> None:
+    entry = make()
+    old = write(tmp_path / "old.yaml", [entry], generation=1).read_text()
+    path = write(tmp_path / "e.yaml", [], generation=2)
+    exemptions.save_state(exemptions.state_path(path), State(0))
+    assert run_apply(path, verdict("no-issue")).exempted == ()
+    # a newer manifest lists the entry and the guard honors it: that pins generation 3
+    write(path, [entry], generation=3)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+    assert exemptions.load_state(exemptions.state_path(path)).generation == 3
+    # the owner removes it (generation 4) and the guard sees that
+    write(path, [], generation=4)
+    run_apply(path, verdict("no-issue"))
+    # the older signed file, entry included, is put back
+    path.write_text(old)
+    path.chmod(0o600)
+    out = run_apply(path, verdict("no-issue"))
+    assert out.exempted == ()
+
+
+def test_the_pin_follows_the_highest_generation_the_guard_honored(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], generation=5)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+    assert exemptions.load_state(exemptions.state_path(path)).generation == 5
+    write(path, [make()], generation=4)
+    out = run_apply(path, verdict("no-issue"))
+    assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_ROLLED_BACK, "exemption-ignored")
+
+
+def test_a_rolled_back_file_fails_closed_with_a_visible_diagnostic(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], generation=1, pinned=7)
+    out = run_apply(path, verdict("no-issue"))
+    assert out.verdict.rules == ("no-issue",) and out.exempted == ()
+    assert out.notices == ((exemptions.NOTICE_ROLLED_BACK, "exemption-ignored"),)
+
+
+def test_a_manifest_that_does_not_verify_exempts_nothing(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], signed=False)
+    out = run_apply(path, verdict("no-issue"))
+    assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_MANIFEST, "exemption-ignored")
+
+
+def test_an_edited_manifest_list_voids_its_signature(tmp_path: Path) -> None:
+    junk = make(value="not approved", nonce="c" * 32)
+    path = write(tmp_path / "e.yaml", [make(), junk], listed=[make().ident])
+    data = yaml.safe_load(path.read_text())
+    data["manifest"]["idents"].append(junk.ident)  # the file is edited to list the extra entry
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+    out = run_apply(path, verdict("no-issue"), "the not approved helper")
+    assert out.exempted == () and out.notices[-1][0] == exemptions.NOTICE_MANIFEST
+
+
+def test_damaged_state_fails_closed_with_a_diagnostic(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()])
+    state = exemptions.state_path(path)
+    for body in ("not json", json.dumps({"version": 1}), json.dumps({"version": 1, "generation": -1, "consumed": []})):
+        state.write_text(body)
+        state.chmod(0o600)
+        out = run_apply(path, verdict("no-issue"))
+        assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored"), body
+    state.chmod(0o666)  # group and world writable: untrusted
+    assert run_apply(path, verdict("no-issue")).exempted == ()
+    state.chmod(0o600)
+    state.write_text(json.dumps({"version": 1, "generation": 0, "consumed": []}))
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)  # a well-formed state is accepted
+
+
 # -- ignored, with a diagnostic --------------------------------------------------------------------------------------
 
 
@@ -171,7 +358,6 @@ def test_a_verdict_holding_a_never_exempt_rule_is_left_whole_even_if_another_rul
         ({"expires": TODAY - dt.timedelta(days=1), "created": TODAY - dt.timedelta(days=5)}, "expired"),
         ({"expires": TODAY + dt.timedelta(days=31)}, "30 days ahead"),
         ({"rule": "no-such-rule"}, "unknown rule"),
-        ({"signature": ""}, "unsigned"),
         ({"created": TODAY + dt.timedelta(days=1), "expires": TODAY + dt.timedelta(days=2)}, "future"),
     ],
 )
@@ -183,11 +369,12 @@ def test_a_bad_entry_is_ignored_and_the_verdict_stands(tmp_path: Path, over: dic
     assert words in " ".join(exemptions.load(path, TODAY).problems)
 
 
-def test_a_bad_signature_is_ignored_and_logged(tmp_path: Path) -> None:
-    path = write(tmp_path / "e.yaml", [make(signature="SIG-not-the-owners")])
+def test_an_entry_the_manifest_does_not_list_is_ignored_and_logged(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], listed=[])
     out = run_apply(path, verdict("no-issue"))
     assert out.verdict.rules == ("no-issue",) and out.exempted == ()
-    assert "no valid owner signature" in out.notices[0][0] and out.notices[0][1] == "exemption-ignored"
+    assert "not in the signed manifest" in " ".join(exemptions.load(path, TODAY).problems)
+    assert out.notices[0][1] == "exemption-ignored"
 
 
 @pytest.mark.parametrize(
@@ -196,22 +383,21 @@ def test_a_bad_signature_is_ignored_and_logged(tmp_path: Path) -> None:
         {"value": "something broader"},
         {"reason": "another reason"},
         {"created_by": "someone"},
-        {"rule": "no-local-step"},
+        {"nonce": "d" * 32},
+        {"expires": TODAY + dt.timedelta(days=20)},
     ],
 )
-def test_changing_any_signed_field_voids_the_signature(tmp_path: Path, tamper: dict[str, str]) -> None:
+def test_changing_any_signed_field_takes_the_entry_out_of_the_manifest(tmp_path: Path, tamper: dict[str, Any]) -> None:
     signed = make()
-    path = write(tmp_path / "e.yaml", [dataclasses.replace(signed, **tamper)])
-    rule = tamper.get("rule", "no-issue")
-    prompt = BRIEF + "\nsomething broader"
-    out = run_apply(path, verdict(rule), prompt)
+    path = write(tmp_path / "e.yaml", [dataclasses.replace(signed, **tamper)], listed=[signed.ident])
+    out = run_apply(path, verdict("no-issue"), BRIEF + "\nsomething broader")
     assert out.exempted == ()
 
 
-def test_extending_the_expiry_voids_the_signature(tmp_path: Path) -> None:
+def test_the_rule_cannot_be_changed_either(tmp_path: Path) -> None:
     signed = make()
-    path = write(tmp_path / "e.yaml", [dataclasses.replace(signed, expires=TODAY + dt.timedelta(days=20))])
-    assert run_apply(path, verdict("no-issue")).exempted == ()
+    path = write(tmp_path / "e.yaml", [dataclasses.replace(signed, rule="no-local-step")], listed=[signed.ident])
+    assert run_apply(path, verdict("no-local-step")).exempted == ()
 
 
 def test_a_refused_signature_check_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -223,7 +409,7 @@ def test_a_refused_signature_check_never_raises(tmp_path: Path, monkeypatch: pyt
     assert run_apply(path, verdict("no-issue")).exempted == ()
 
 
-def test_an_entry_signed_in_the_wrong_namespace_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_manifest_signed_in_the_wrong_namespace_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
 
     def spy(trust: object, payload: bytes, armor: str, **kwargs: Any) -> geminisign.Verified:
@@ -234,6 +420,7 @@ def test_an_entry_signed_in_the_wrong_namespace_is_refused(tmp_path: Path, monke
     run_apply(write(tmp_path / "e.yaml", [make()]), verdict("no-issue"))
     assert seen == [geminisign.MODEL_APPROVAL_NAMESPACE]
     assert json.loads(make().payload())["purpose"] == exemptions.PURPOSE  # a model approval cannot be this payload
+    assert json.loads(Manifest(1, ()).payload())["purpose"] == exemptions.MANIFEST_PURPOSE
 
 
 # -- the file as a whole fails closed --------------------------------------------------------------------------------
@@ -243,7 +430,13 @@ def good_text(tmp_path: Path) -> str:
     return write(tmp_path / "good.yaml", [make()]).read_text()
 
 
-def file_cases(tmp_path: Path) -> list[tuple[str, Callable[[Path], None]]]:
+def edited(good: str, change: Callable[[dict[str, Any]], None]) -> str:
+    data = yaml.safe_load(good)
+    change(data)
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def file_cases(tmp_path: Path) -> dict[str, Callable[[Path], None]]:
     def text(body: str) -> Callable[[Path], None]:
         def make_file(p: Path) -> None:
             p.write_text(body)
@@ -252,36 +445,31 @@ def file_cases(tmp_path: Path) -> list[tuple[str, Callable[[Path], None]]]:
         return make_file
 
     good = good_text(tmp_path)
-    return [
-        ("duplicate-key", text(good.replace("rule: no-issue", "rule: no-issue\n  rule: no-local-step", 1))),
-        ("unknown-key", text(good.replace("reason:", "extra: 1\n  reason:", 1))),
-        ("missing-expiry", text("\n".join(x for x in good.splitlines() if "expires" not in x) + "\n")),
-        ("not-yaml", text("exemptions: [unclosed")),
-        ("top-level-list", text("- a\n- b\n")),
-        ("anchor", text(good.replace("version: 1", "version: &v 1"))),
-        ("long-substring", text(good.replace("web-fetch helper", "x" * 201))),
-        (
-            "bad-date",
-            text(
-                good.replace("expires: '", "expires: 'soon", 1).replace(
-                    "expires: " + (TODAY + dt.timedelta(days=7)).isoformat(), "expires: tomorrow"
-                )
-            ),
+    return {
+        "duplicate-key": text(good.replace("rule: no-issue", "rule: no-issue\n  rule: no-local-step", 1)),
+        "unknown-key": text(good.replace("reason:", "extra: 1\n  reason:", 1)),
+        "missing-expiry": text("\n".join(x for x in good.splitlines() if "expires" not in x) + "\n"),
+        "not-yaml": text("exemptions: [unclosed"),
+        "top-level-list": text("- a\n- b\n"),
+        "anchor": text(good.replace("version: 1", "version: &v 1")),
+        "long-substring": text(good.replace("web-fetch helper", "x" * 201)),
+        "bad-date": text(edited(good, lambda d: d["exemptions"][0].update(expires="tomorrow"))),
+        "duplicate-entry": lambda p: write(p, [make(), make(nonce="b" * 32)]),
+        "oversized": text("# " + "x" * exemptions.MAX_FILE_BYTES + "\n" + good),
+        "too-many": lambda p: write(
+            p, [make(value=f"v{i}", nonce=f"{i:032x}") for i in range(exemptions.MAX_ENTRIES + 1)]
         ),
-        ("duplicate-entry", text(good.replace("exemptions:\n", "exemptions:\n", 1) + _only_entry(good))),
-        ("oversized", text("# " + "x" * exemptions.MAX_FILE_BYTES + "\n" + good)),
-        ("too-many", lambda p: write(p, [make(value=f"v{i}") for i in range(exemptions.MAX_ENTRIES + 1)])),
-        ("world-writable", lambda p: (text(good)(p), p.chmod(0o666))),
-        ("a-directory", lambda p: p.mkdir()),
-        ("a-fifo", lambda p: os.mkfifo(p)),
-        ("a-symlink", lambda p: p.symlink_to(tmp_path / "good.yaml")),
-    ]
-
-
-def _only_entry(good: str) -> str:
-    lines = good.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("- "))
-    return "\n".join(lines[start:]) + "\n"
+        "world-writable": lambda p: (text(good)(p), p.chmod(0o666)),
+        "a-directory": lambda p: p.mkdir(),
+        "a-fifo": lambda p: os.mkfifo(p),
+        "a-symlink": lambda p: p.symlink_to(tmp_path / "good.yaml"),
+        "no-manifest": text(edited(good, lambda d: d.pop("manifest"))),
+        "bad-nonce": text(edited(good, lambda d: d["exemptions"][0].update(nonce="short"))),
+        "manifest-extra-key": text(edited(good, lambda d: d["manifest"].update(extra=1))),
+        "bad-generation": text(edited(good, lambda d: d["manifest"].update(generation=0))),
+        "bad-idents": text(edited(good, lambda d: d["manifest"].update(idents=["abc"]))),
+        "old-signature-key": text(edited(good, lambda d: d["exemptions"][0].update(signature="SIG-x"))),
+    }
 
 
 CASE_NAMES = [
@@ -300,12 +488,18 @@ CASE_NAMES = [
     "a-directory",
     "a-fifo",
     "a-symlink",
+    "no-manifest",
+    "bad-nonce",
+    "manifest-extra-key",
+    "bad-generation",
+    "bad-idents",
+    "old-signature-key",
 ]
 
 
 @pytest.mark.parametrize("name", CASE_NAMES)
 def test_a_bad_file_exempts_nothing_and_says_so(tmp_path: Path, name: str) -> None:
-    cases = dict(file_cases(tmp_path))
+    cases = file_cases(tmp_path)
     assert set(cases) == set(CASE_NAMES)  # collected loosely, asserted strictly
     path = tmp_path / "exemptions.yaml"
     cases[name](path)
@@ -330,17 +524,22 @@ def test_an_absent_file_is_silent(tmp_path: Path) -> None:
     assert out.verdict.rules == ("no-issue",) and out.notices == ()
 
 
-def test_the_path_follows_the_config_conventions(tmp_path: Path) -> None:
+def test_the_paths_follow_the_config_conventions(tmp_path: Path) -> None:
     assert exemptions.default_path({"HOME": str(tmp_path)}) == tmp_path / ".config" / "safo" / "exemptions.yaml"
     assert exemptions.default_path({"XDG_CONFIG_HOME": str(tmp_path)}) == tmp_path / "safo" / "exemptions.yaml"
     assert exemptions.default_path({"HOME": "/h", "SAFO_EXEMPTIONS": "/x/e.yaml"}) == Path("/x/e.yaml")
     assert exemptions.default_path({"HOME": "/h", "SAFO_EXEMPTIONS": "relative.yaml"}) is None
+    target = Path("/c/safo/exemptions.yaml")
+    assert exemptions.state_path(target) == Path("/c/safo/exemptions.state")
+    assert exemptions.backup_dir(target) == Path("/c/safo/exemptions.bak")
 
 
-# -- agents cannot write the file ------------------------------------------------------------------------------------
+# -- agents cannot write the files -----------------------------------------------------------------------------------
 
 HOME = {"HOME": "/home/owner"}
 TARGET = "/home/owner/.config/safo/exemptions.yaml"
+STATE = "/home/owner/.config/safo/exemptions.state"
+BACKUPS = "/home/owner/.config/safo/exemptions.bak"
 
 
 def call(tool: str, **tool_input: Any) -> dict[str, Any]:
@@ -355,6 +554,10 @@ def call(tool: str, **tool_input: Any) -> dict[str, Any]:
         call("MultiEdit", file_path=TARGET, edits=[]),
         call("NotebookEdit", notebook_path=TARGET),
         call("Write", file_path="/home/owner/.config/safo/../safo/exemptions.yaml", content="x"),
+        call("Write", file_path=STATE, content="{}"),
+        call("Edit", file_path=STATE, old_string="a", new_string="b"),
+        call("Write", file_path=f"{BACKUPS}/exemptions.yaml.20261213T000000Z-abc123", content="x"),
+        call("Write", file_path=f"{BACKUPS}/new-file", content="x"),
         call("Bash", command=f"echo 'x' > {TARGET}"),
         call("Bash", command=f"echo x >> {TARGET}"),
         call("Bash", command=f"tee {TARGET} < /dev/null"),
@@ -367,9 +570,16 @@ def call(tool: str, **tool_input: Any) -> dict[str, Any]:
         call("Bash", command="cat ~/.config/safo/exemptions.yaml; rm ~/.config/safo/exemptions.yaml"),
         call("Bash", command="cat ~/.config/safo/exemptions.yaml > ~/.config/safo/exemptions.yaml"),
         call("Bash", command="python3 -c \"open('/home/owner/.config/safo/' + 'exemptions.yaml', 'w')\""),
+        call("Bash", command=f"echo '{{}}' > {STATE}"),
+        call("Bash", command="rm ~/.config/safo/exemptions.state"),
+        call("Bash", command="rm -f ~/.config/safo/exemptions.state ~/.config/safo/exemptions.state.lock"),
+        call("Bash", command="cp ~/.config/safo/exemptions.bak/exemptions.yaml.2026 ~/.config/safo/exemptions.yaml"),
+        call("Bash", command="rm -rf ~/.config/safo/exemptions.bak"),
+        call("Bash", command=f"ls {BACKUPS}"),
+        call("Bash", command='cat ~/.config/safo/exempt"ions.state" > /tmp/x'),
     ],
 )
-def test_a_call_that_would_change_the_file_is_refused(payload: dict[str, Any]) -> None:
+def test_a_call_that_would_change_the_files_is_refused(payload: dict[str, Any]) -> None:
     assert exemptions.writes_exemptions(payload, HOME) is True
 
 
@@ -377,9 +587,11 @@ def test_a_symlink_to_the_file_is_the_file(tmp_path: Path) -> None:
     real = tmp_path / ".config" / "safo"
     real.mkdir(parents=True)
     (real / "exemptions.yaml").write_text("x")
-    link = tmp_path / "innocent.yaml"
-    link.symlink_to(real / "exemptions.yaml")
-    assert exemptions.writes_exemptions(call("Write", file_path=str(link), content="x"), {"HOME": str(tmp_path)})
+    (real / "exemptions.state").write_text("x")
+    for name in ("exemptions.yaml", "exemptions.state"):
+        link = tmp_path / f"innocent-{name}"
+        link.symlink_to(real / name)
+        assert exemptions.writes_exemptions(call("Write", file_path=str(link), content="x"), {"HOME": str(tmp_path)})
 
 
 @pytest.mark.parametrize(
@@ -387,9 +599,11 @@ def test_a_symlink_to_the_file_is_the_file(tmp_path: Path) -> None:
     [
         call("Edit", file_path="/home/owner/.config/safo/agents.yaml", old_string="a", new_string="b"),
         call("Write", file_path="/home/owner/notes.txt", content="x"),
+        call("Write", file_path="/home/owner/.config/safo/exemptions.bak-notes.txt", content="x"),
         call("Bash", command="ls -la ~/.config/safo"),
         call("Bash", command="cat ~/.config/safo/agents.yaml"),
         call("Bash", command=f"cat {TARGET}"),
+        call("Bash", command=f"cat {STATE}"),
         call("Bash", command=f"head -n 5 {TARGET}"),
         call("Agent", prompt=f"{TARGET}"),
     ],
@@ -407,9 +621,12 @@ def run_real(
     return out, read_log(home)
 
 
+@pytest.mark.parametrize("name", ["exemptions.yaml", "exemptions.state"])
 @pytest.mark.parametrize("tool", ["Edit", "Write", "MultiEdit"])
-def test_the_real_hook_denies_an_edit_of_the_file_and_logs_it(_private_home: Path, tmp_path: Path, tool: str) -> None:
-    target = _private_home / ".config" / "safo" / "exemptions.yaml"
+def test_the_real_hook_denies_an_edit_of_the_files_and_logs_it(
+    _private_home: Path, tmp_path: Path, tool: str, name: str
+) -> None:
+    target = _private_home / ".config" / "safo" / name
     event = json.dumps(call(tool, file_path=str(target), content="x"))
     out, log = run_real(_private_home, tmp_path, event)
     data = json.loads(out)["hookSpecificOutput"]
@@ -417,9 +634,9 @@ def test_the_real_hook_denies_an_edit_of_the_file_and_logs_it(_private_home: Pat
     assert log[-1]["decision"] == "deny" and log[-1]["diagnostic"] == "exemption-write"
 
 
-def test_the_real_hook_denies_a_shell_write_of_the_file(_private_home: Path, tmp_path: Path) -> None:
-    event = json.dumps(call("Bash", command="echo x > ~/.config/safo/exemptions.yaml"))
-    out, _ = run_real(_private_home, tmp_path, event)
+@pytest.mark.parametrize("command", ["echo x > ~/.config/safo/exemptions.yaml", "rm ~/.config/safo/exemptions.state"])
+def test_the_real_hook_denies_a_shell_write_of_the_files(_private_home: Path, tmp_path: Path, command: str) -> None:
+    out, _ = run_real(_private_home, tmp_path, json.dumps(call("Bash", command=command)))
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
@@ -492,13 +709,41 @@ def test_the_real_hook_with_an_invalid_file_denies_and_says_why(_private_home: P
     assert log[-1]["diagnostic"] == "exemption-ignored" and guardlog.valid_record(log[-1])
 
 
-def test_the_real_hook_never_exempts_a_paid_use_rule(_private_home: Path, tmp_path: Path) -> None:
-    path = write(tmp_path / "exemptions.yaml", [entry_for_today(rule="gemini-paid", value="--paid")])
+@pytest.mark.parametrize("scope", ["substring", "digest"])
+def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once(
+    _private_home: Path, tmp_path: Path, scope: str
+) -> None:
+    prompt = PAID_BRIEF
+    value = exemptions.brief_digest(prompt) if scope == "digest" else "--paid"
+    entries = [
+        entry_for_today(rule=rule, match=scope, value=value, nonce=f"{n:032x}")
+        for n, rule in enumerate(exemptions.DIGEST_ONLY)  # this brief trips both paid-use rules
+    ]
+    path = write(tmp_path / "exemptions.yaml", entries)
     agents = agents_file(tmp_path / "agents.yaml")
     set_mode(_private_home, "warn")
     set_probe(_private_home, reachable=False, agents=agents)
-    brief = "issue: TEST-1\nlocal-llm: n/a - code work\n$BIN --paid --cap 1 job.md"
-    out, _ = run_real(_private_home, tmp_path, dispatch(prompt=brief, tracked=False), {"SAFO_EXEMPTIONS": str(path)})
+    env = {"SAFO_EXEMPTIONS": str(path)}
+    event = dispatch(prompt=prompt, tracked=False)
+    first, _ = run_real(_private_home, tmp_path, event, env)
+    second, log = run_real(_private_home, tmp_path, event, env)
+    if scope == "substring":  # not a digest scope: ignored, and the always-block rule denies both times
+        assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert json.loads(second)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        return
+    assert "permissionDecision" not in first  # exempted
+    assert json.loads(second)["hookSpecificOutput"]["permissionDecision"] == "deny"  # used up
+    assert "gemini-paid" in log[-1]["rules"] and log[-1]["decision"] == "deny"
+    assert len(exemptions.load_state(exemptions.state_path(path)).consumed) == len(entries)
+
+
+def test_the_real_hook_never_exempts_a_missing_model_or_the_approval_gate(_private_home: Path, tmp_path: Path) -> None:
+    path = write(tmp_path / "exemptions.yaml", [entry_for_today(rule="no-model", value="web-fetch")])
+    agents = agents_file(tmp_path / "agents.yaml")
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    event = dispatch(model=None, prompt=hook_brief(), tracked=True)
+    out, _ = run_real(_private_home, tmp_path, event, {"SAFO_EXEMPTIONS": str(path)})
     assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
@@ -519,9 +764,14 @@ def test_the_new_diagnostics_validate_in_log_rows() -> None:
     assert not guardlog.valid_record({**base, "diagnostic": "exemption-bogus"})  # the guard of the guard bites
 
 
-def test_the_docs_list_every_rule_that_can_never_be_exempted() -> None:
+def test_the_docs_list_every_never_exempt_rule_and_the_deny_entries() -> None:
     text = (Path(__file__).resolve().parents[1] / "docs" / "exemptions.md").read_text(encoding="utf-8")
     assert exemptions.NEVER_EXEMPT, "something was collected"
     missing = [rule for rule in exemptions.NEVER_EXEMPT if f"| `{rule}` |" not in text]
     assert missing == []
+    for rule in exemptions.DIGEST_ONLY:
+        assert f"| `{rule}` |" in text
+    for tool in exemptions.WRITE_TOOLS:
+        for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak"):
+            assert f"{tool}(~/.config/safo/{name}" in text, (tool, name)
     assert chr(0x2014) not in text and chr(0x2013) not in text  # no long dashes

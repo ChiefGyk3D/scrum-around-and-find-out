@@ -3,14 +3,17 @@
 
 The file is `~/.config/safo/exemptions.yaml` (`$SAFO_EXEMPTIONS` names another absolute path). Each entry
 exempts ONE guard rule for ONE scope (an exact brief digest, an issue reference, or a literal substring of the brief)
-until a date at most 30 days ahead. An entry counts only when it carries an OpenSSH signature by an enrolled approval
-key, made over every field of the entry. The code that adds entries (`safo exempt add`) needs a terminal and a key
-touch, and the guard verifies the signature each time it honors an entry, so a file edited by anything else grants
-nothing.
+until a date at most 30 days ahead. The file also holds a manifest: a generation number and the identifiers (full
+SHA-256 of every field) of the live entries, signed by an enrolled approval key. An entry counts only when its
+identifier is in a manifest whose signature verifies, so a file edited by anything else grants nothing, and an entry
+copied back after `remove`, or an older file put back, is not in (or is older than) the current manifest.
 
-Fail closed, never silent: a file that cannot be read or does not parse exempts nothing and says so; an entry that is
-expired, unsigned, badly signed, for an unknown rule or for a rule that can never be exempted is ignored and logged.
-No message made here carries a value from the file, only fixed words and positions.
+State beside the file (`exemptions.state`, JSON, mode 0600) pins the highest generation the guard has seen and lists the
+one-shot entries already used. A manifest older than the pin makes the file fail closed.
+
+Fail closed, never silent: a file or state that cannot be read or does not parse exempts nothing and says so; an entry
+that is expired, outside the manifest, for an unknown rule or for a rule that can never be exempted is ignored and
+logged. No message made here carries a value from the file, only fixed words and positions.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 import time
@@ -27,38 +31,64 @@ from typing import Any
 
 from safo import hooks
 from safo.errors import ConfigError
+from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
 from safo.guardlog import RULE_IDS, config_dir
 
 PURPOSE = "safo-exemption-v1"
+MANIFEST_PURPOSE = "safo-exemption-manifest-v1"
 FILE_NAME = "exemptions.yaml"
 ENV_PATH = "SAFO_EXEMPTIONS"
 MAX_FILE_BYTES = 262_144
+MAX_STATE_BYTES = 262_144
+MAX_CONSUMED = 1024
 MAX_ENTRIES = 64
 MAX_SUBSTRING = 200
 MAX_REASON = 300
 MAX_DAYS = 30
+MAX_GENERATION = 10**9
 SIGNATURE_BYTES = 4096
 MATCH_KINDS = ("digest", "issue", "substring")
-TOP_KEYS = {"version", "exemptions"}
-ENTRY_KEYS = {"rule", "match", "value", "reason", "expires", "created", "created_by", "signature"}
-REQUIRED_KEYS = ENTRY_KEYS - {"signature"}
+TOP_KEYS = {"version", "exemptions", "manifest"}
+ENTRY_KEYS = {"rule", "match", "value", "reason", "expires", "created", "created_by", "nonce"}
+MANIFEST_KEYS = {"generation", "idents", "signature"}
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_NONCE = re.compile(r"[0-9a-f]{32}")
 _CREATOR = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
-# Rules that no entry can ever exempt: the guard's always-block set (paid use of the vendor API, private material for
-# the free tier, an unavailable or missing approval) plus the two rules that stand in for an approval check: the
-# maintainer's recorded OK for a gated model, and a model the guard cannot name (which might be a gated one).
-NEVER_EXEMPT = (*hooks.ALWAYS_BLOCK, hooks.APPROVAL, hooks.UNKNOWN_MODEL)
+# The two paid-use rules can be exempted for ONE exact brief (a digest scope) and ONE dispatch: the entry is used up by
+# the first exempted dispatch. Every other rule that nothing may exempt is listed in NEVER_EXEMPT.
+DIGEST_ONLY = (GEMINI_PAID, GEMINI_MATERIAL)
+# Rules that no entry can ever exempt: the rest of the guard's always-block set (an unavailable or missing approval),
+# plus the rules that stand in for an approval check: the maintainer's recorded OK for a gated model, a model the
+# guard cannot name (which might be a gated one), and a missing model (which may be one too).
+NEVER_EXEMPT = (
+    *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
+    hooks.APPROVAL,
+    hooks.UNKNOWN_MODEL,
+    hooks.NO_MODEL,
+)
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 
 NOTICE_INVALID = (
     "SAFO exemptions: the exemptions file is unreadable or invalid, so no exemption applies (run safo exempt list)"
 )
+NOTICE_STATE = (
+    "SAFO exemptions: the exemptions state file is unreadable or invalid, so no exemption applies "
+    "(run safo exempt list)"
+)
+NOTICE_ROLLED_BACK = (
+    "SAFO exemptions: the exemptions file is older than one the guard has already seen (rolled back or restored), "
+    "so no exemption applies (run safo exempt list)"
+)
+NOTICE_MANIFEST = "SAFO exemptions: the signed manifest of the exemptions file does not verify, so no exemption applies"
+NOTICE_USED = "SAFO exemptions: a one-shot exemption was already used, so it does not apply"
 NOTICE_IGNORED = "SAFO exemptions: {} entr{} in the exemptions file ignored (run safo exempt list)"
 NOTICE_EXEMPTED = "SAFO exemptions: rule {} allowed by an owner-signed exemption"
+NOTICE_TIME = "SAFO exemptions: ran out of time checking a signature, so none applies"
+NOTICE_SAVE = "SAFO exemptions: the exemptions state could not be saved, so no exemption applies"
 FILE_WRITE_DENIAL = (
-    "safo exemptions: this call would change the owner's guard exemptions file; only the owner changes it, at a "
+    "safo exemptions: this call would change the owner's guard exemptions files; only the owner changes them, at a "
     "terminal, with safo exempt, so the call is denied"
 )
 DENIAL_CODE = "exemption-write"  # the guard diagnostic of that denial
@@ -77,8 +107,8 @@ class Entry:
     expires: dt.date
     created: dt.date
     created_by: str
-    signature: str
-    position: int
+    nonce: str
+    position: int = 0
 
     def payload(self) -> str:
         from safo import geminisign
@@ -94,25 +124,57 @@ class Entry:
                 "expires": self.expires.isoformat(),
                 "created": self.created.isoformat(),
                 "created_by": self.created_by,
+                "nonce": self.nonce,
             }
         )
 
     @property
     def ident(self) -> str:
-        return hashlib.sha256(self.payload().encode("ascii")).hexdigest()[:12]
+        """The full SHA-256 of every signed field: what a manifest lists."""
+        return hashlib.sha256(self.payload().encode("ascii")).hexdigest()
+
+    @property
+    def short(self) -> str:
+        return self.ident[:12]
+
+
+@dataclasses.dataclass(frozen=True)
+class Manifest:
+    generation: int
+    idents: tuple[str, ...]
+    signature: str = ""
+
+    def payload(self) -> str:
+        from safo import geminisign
+
+        return geminisign.canonical(
+            {
+                "version": 1,
+                "purpose": MANIFEST_PURPOSE,
+                "generation": self.generation,
+                "idents": sorted(self.idents),
+            }
+        )
 
 
 @dataclasses.dataclass(frozen=True)
 class Loaded:
-    entries: tuple[Entry, ...] = ()  # the entries that may apply (their signatures are still unchecked)
+    entries: tuple[Entry, ...] = ()  # the entries that may apply (the manifest signature is still unchecked)
     everything: tuple[Entry, ...] = ()  # every entry that parsed, ignored ones too (for list and remove)
     ignored: tuple[tuple[int, str], ...] = ()  # (position, fixed reason) of each entry left out of `entries`
     file_problem: str = ""  # file-level: nothing applies
     present: bool = False
+    manifest: Manifest | None = None
 
     @property
     def problems(self) -> tuple[str, ...]:
         return tuple(f"entry {number}: {why}, ignored" for number, why in self.ignored)
+
+
+@dataclasses.dataclass(frozen=True)
+class State:
+    generation: int = 0
+    consumed: frozenset[str] = frozenset()
 
 
 def default_path(env: Mapping[str, str]) -> Path | None:
@@ -122,6 +184,16 @@ def default_path(env: Mapping[str, str]) -> Path | None:
         return path if path.is_absolute() and "\x00" not in given else None
     folder = config_dir(env)
     return folder / FILE_NAME if folder else None
+
+
+def state_path(path: Path) -> Path:
+    """`exemptions.state` beside `exemptions.yaml`."""
+    return path.with_suffix(".state")
+
+
+def backup_dir(path: Path) -> Path:
+    """`exemptions.bak/` beside `exemptions.yaml`: a 0700 directory of 0600 files."""
+    return path.with_suffix(".bak")
 
 
 def _date(value: object) -> dt.date:
@@ -146,15 +218,10 @@ def _text(value: object, name: str, limit: int, *, allow_empty: bool = False) ->
 def _parse_entry(raw: object, position: int) -> Entry:
     if type(raw) is not dict:
         raise ExemptionFileError(f"entry {position} is not a mapping")
-    extra = set(raw) - ENTRY_KEYS
-    if extra:
+    if set(raw) - ENTRY_KEYS:
         raise ExemptionFileError(f"entry {position} has an unknown key")
-    missing = REQUIRED_KEYS - set(raw)
-    if missing:
+    if ENTRY_KEYS - set(raw):
         raise ExemptionFileError(f"entry {position} lacks a required key (expires is required)")
-    signature = raw.get("signature", "")
-    if type(signature) is not str or len(signature) > SIGNATURE_BYTES:
-        raise ExemptionFileError(f"entry {position}: the signature is not text or is too long")
     match = raw["match"]
     if match not in MATCH_KINDS:
         raise ExemptionFileError(f"entry {position}: match must be digest, issue or substring")
@@ -172,6 +239,9 @@ def _parse_entry(raw: object, position: int) -> Entry:
     creator = _text(raw["created_by"], f"entry {position}: created_by", 64)
     if _CREATOR.fullmatch(creator) is None:
         raise ExemptionFileError(f"entry {position}: created_by is one plain lowercase name")
+    nonce = raw["nonce"]
+    if type(nonce) is not str or _NONCE.fullmatch(nonce) is None:
+        raise ExemptionFileError(f"entry {position}: nonce is 32 lowercase hex characters")
     return Entry(
         rule=rule,
         match=match,
@@ -180,15 +250,34 @@ def _parse_entry(raw: object, position: int) -> Entry:
         expires=_date(raw["expires"]),
         created=_date(raw["created"]),
         created_by=creator,
-        signature=signature,
+        nonce=nonce,
         position=position,
     )
 
 
+def _parse_manifest(raw: object) -> Manifest:
+    if type(raw) is not dict or set(raw) != MANIFEST_KEYS:
+        raise ExemptionFileError("the manifest must hold exactly generation, idents and signature")
+    generation, idents, signature = raw["generation"], raw["idents"], raw["signature"]
+    if type(generation) is not int or not 1 <= generation <= MAX_GENERATION:
+        raise ExemptionFileError("the manifest generation is not a positive whole number")
+    if (
+        type(idents) is not list
+        or len(idents) > MAX_ENTRIES
+        or any(type(i) is not str or _HEX64.fullmatch(i) is None for i in idents)
+        or len(set(idents)) != len(idents)
+    ):
+        raise ExemptionFileError("the manifest idents are not a list of distinct 64-character hex identifiers")
+    if type(signature) is not str or not signature or len(signature) > SIGNATURE_BYTES:
+        raise ExemptionFileError("the manifest signature is missing, not text or too long")
+    return Manifest(generation, tuple(idents), signature)
+
+
 def parse(text: str, today: dt.date) -> Loaded:
-    """Entries from the file's text. A structural problem anywhere raises nothing: it returns `file_problem`, and no
-    entry applies. A problem with one entry's meaning (expired, unknown or never-exempt rule, dated too far ahead)
-    drops that entry and is listed in `problems`; signatures are checked later, only for an entry that could apply."""
+    """Entries from the file's text. A structural problem anywhere returns `file_problem`, and no entry applies. A
+    problem with one entry's meaning (expired, unknown or never-exempt rule, dated too far ahead, not in the manifest)
+    drops that entry and is listed in `problems`; the manifest signature is checked later, only when an entry could
+    apply."""
     from safo.schema import _safe_load
 
     try:
@@ -197,35 +286,50 @@ def parse(text: str, today: dt.date) -> Loaded:
         return Loaded(
             file_problem="the file is not valid YAML, or repeats a key, or uses an alias or anchor", present=True
         )
-    if type(data) is not dict or set(data) != TOP_KEYS or data["version"] != 1 or type(data["version"]) is not int:
-        return Loaded(file_problem="the top level must be exactly version: 1 and exemptions: [...]", present=True)
+    if (
+        type(data) is not dict
+        or not {"version", "exemptions"} <= set(data)
+        or set(data) - TOP_KEYS
+        or type(data["version"]) is not int
+        or data["version"] != 1
+    ):
+        return Loaded(
+            file_problem="the top level must be version: 1, exemptions: [...] and the signed manifest", present=True
+        )
     rows = data["exemptions"]
     if type(rows) is not list or len(rows) > MAX_ENTRIES:
         return Loaded(file_problem=f"exemptions must be a list of at most {MAX_ENTRIES} entries", present=True)
-    entries: list[Entry] = []
-    ignored: list[tuple[int, str]] = []
+    manifest: Manifest | None = None
     try:
         parsed = [_parse_entry(row, number) for number, row in enumerate(rows, 1)]
+        if "manifest" in data:
+            manifest = _parse_manifest(data["manifest"])
     except ExemptionFileError as err:
         return Loaded(file_problem=str(err), present=True)
+    if parsed and manifest is None:
+        return Loaded(file_problem="entries need a signed manifest, and there is none", present=True)
     keys = [(e.rule, e.match, e.value) for e in parsed]
-    if len(set(keys)) != len(keys):
+    if len(set(keys)) != len(keys) or len({e.ident for e in parsed}) != len(parsed):
         return Loaded(file_problem="two entries repeat the same rule, match and value", present=True)
+    entries: list[Entry] = []
+    ignored: list[tuple[int, str]] = []
     for entry in parsed:
-        why = problem_with(entry, today)
+        why = problem_with(entry, today, manifest)
         if why:
             ignored.append((entry.position, why))
         else:
             entries.append(entry)
-    return Loaded(tuple(entries), tuple(parsed), tuple(ignored), "", True)
+    return Loaded(tuple(entries), tuple(parsed), tuple(ignored), "", True, manifest)
 
 
-def problem_with(entry: Entry, today: dt.date) -> str:
+def problem_with(entry: Entry, today: dt.date, manifest: Manifest | None) -> str:
     """Why an entry that parsed cannot apply today, in fixed words, or "" when nothing is wrong with it."""
     if entry.rule not in RULE_IDS:
         return "unknown rule"
     if entry.rule in NEVER_EXEMPT:
         return "this rule can never be exempted"
+    if entry.rule in DIGEST_ONLY and entry.match != "digest":
+        return "this rule is exempted for one exact brief only (a digest scope)"
     if entry.created > today:
         return "created in the future"
     if entry.expires < entry.created:
@@ -236,21 +340,21 @@ def problem_with(entry: Entry, today: dt.date) -> str:
         days=MAX_DAYS
     ):
         return f"expires more than {MAX_DAYS} days ahead"
-    if not entry.signature:
-        return "unsigned"
+    if manifest is None or entry.ident not in manifest.idents:
+        return "not in the signed manifest"
     return ""
 
 
-def _read_file(path: Path) -> bytes:
+def _read_checked(path: Path, limit: int, what: str) -> bytes:
     from safo.trust import TooLargeError, read_trusted_regular_file
 
     try:
-        return read_trusted_regular_file(path, MAX_FILE_BYTES)
+        return read_trusted_regular_file(path, limit)
     except TooLargeError:
-        raise ExemptionFileError("the file is larger than the size limit") from None
+        raise ExemptionFileError(f"the {what} is larger than the size limit") from None
     except (ConfigError, OSError):
         raise ExemptionFileError(
-            "the file cannot be read, or is not a regular file owned by you and closed to others"
+            f"the {what} cannot be read, or is not a regular file owned by you and closed to others"
         ) from None
 
 
@@ -265,13 +369,72 @@ def load(path: Path | None, today: dt.date) -> Loaded:
     except OSError:
         return Loaded(file_problem="the file cannot be read", present=True)
     try:
-        raw = _read_file(path)
-        text = raw.decode("utf-8")
+        text = _read_checked(path, MAX_FILE_BYTES, "file").decode("utf-8")
     except ExemptionFileError as err:
         return Loaded(file_problem=str(err), present=True)
     except UnicodeError:
         return Loaded(file_problem="the file is not UTF-8 text", present=True)
     return parse(text, today)
+
+
+def load_state(path: Path) -> State:
+    """The pin and the used one-shot entries. An absent state file is the empty state; a damaged one raises."""
+    from safo.bounded import loads
+
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return State()
+    except OSError:
+        raise ExemptionFileError("the state file cannot be read") from None
+    raw = _read_checked(path, MAX_STATE_BYTES, "state file")
+    try:
+        data = loads(raw, MAX_STATE_BYTES)
+    except (ValueError, UnicodeError):
+        raise ExemptionFileError("the state file is not valid JSON") from None
+    if (
+        type(data) is not dict
+        or set(data) != {"version", "generation", "consumed"}
+        or type(data["version"]) is not int
+        or data["version"] != 1
+        or type(data["generation"]) is not int
+        or not 0 <= data["generation"] <= MAX_GENERATION
+        or type(data["consumed"]) is not list
+        or len(data["consumed"]) > MAX_CONSUMED
+        or any(type(i) is not str or _HEX64.fullmatch(i) is None for i in data["consumed"])
+    ):
+        raise ExemptionFileError("the state file has the wrong shape")
+    return State(data["generation"], frozenset(data["consumed"]))
+
+
+def save_state(path: Path, state: State) -> None:
+    from safo.guardlog import write_text
+
+    text = json.dumps(
+        {"version": 1, "generation": state.generation, "consumed": sorted(state.consumed)}, sort_keys=True
+    )
+    write_text(path, text + "\n", 0o600, check_dir=False)
+
+
+def pin(path: Path, generation: int, consume: tuple[str, ...] = (), keep: frozenset[str] | None = None) -> bool:
+    """Under a lock: raise the pinned generation to `generation` (never lower it) and mark `consume` as used. False
+    when one of them was already used (nothing is changed then); ExemptionFileError when the state is damaged or the
+    pin is already higher than `generation` (a rolled-back file). `keep` drops used idents that are no longer live."""
+    from safo.guardlog import file_lock
+
+    with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
+        current = load_state(path)
+        if generation < current.generation:
+            raise ExemptionFileError("the file is older than the pinned generation")
+        if any(ident in current.consumed for ident in consume):
+            return False
+        used = current.consumed | frozenset(consume)
+        if keep is not None:
+            used &= keep | frozenset(consume)
+        updated = State(max(current.generation, generation), used)
+        if updated != current or not os.path.lexists(path):
+            save_state(path, updated)
+    return True
 
 
 def brief_digest(prompt: str) -> str:
@@ -292,13 +455,14 @@ def applies(entry: Entry, prompt: str) -> bool:
 
 
 def signature_ok(
-    entry: Entry,
+    payload: str,
+    armor: str,
     verify: Callable[..., Any] | None = None,
     *,
     deadline: float | None = None,
     now: dt.datetime | None = None,
 ) -> bool:
-    """True only when an enrolled approval key signed exactly this entry. Every refusal is False; none escapes."""
+    """True only when an enrolled approval key signed exactly this payload. Every refusal is False; none escapes."""
     from safo import gemini, geminisign
 
     check = verify or geminisign.verify
@@ -306,8 +470,8 @@ def signature_ok(
     try:
         check(
             trust,
-            entry.payload().encode("ascii"),
-            entry.signature,
+            payload.encode("ascii"),
+            armor,
             namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
             **({"deadline": deadline} if deadline is not None else {}),
             **({"now": now} if now is not None else {}),
@@ -317,11 +481,20 @@ def signature_ok(
     return True
 
 
+def manifest_ok(manifest: Manifest | None, verify: Callable[..., Any] | None = None, **kwargs: Any) -> bool:
+    return manifest is not None and signature_ok(manifest.payload(), manifest.signature, verify, **kwargs)
+
+
 @dataclasses.dataclass(frozen=True)
 class Outcome:
     verdict: hooks.Verdict
     exempted: tuple[str, ...] = ()
     notices: tuple[tuple[str, str], ...] = ()  # (visible text, log diagnostic)
+
+
+def _fail(verdict: hooks.Verdict, notices: list[tuple[str, str]], text: str) -> Outcome:
+    notices.append((text, "exemption-ignored"))
+    return Outcome(verdict, (), tuple(notices))
 
 
 def apply(
@@ -335,37 +508,59 @@ def apply(
     path: Path | None = None,
 ) -> Outcome:
     """Remove from `verdict` the rules an owner-signed entry exempts. Does nothing, and costs nothing, for a clean
-    verdict. Any rule that can never be exempted leaves the whole verdict alone. Every failure leaves it alone too."""
+    verdict. A rule that can never be exempted, or an approval gate that would deny, leaves the whole verdict alone.
+    Every failure leaves it alone too."""
     rules = verdict.rules
     if not rules:
         return Outcome(verdict)
+    if verdict.gate_block_deny or verdict.gate_warn_deny or verdict.key_approval_blocking or verdict.policy_invalid:
+        return Outcome(verdict)  # the approval gate would deny: nothing here may stand in for it
     if any(rule in NEVER_EXEMPT for rule in rules):
         return Outcome(verdict)
-    loaded = load(path if path is not None else default_path(env), today)
+    where = path if path is not None else default_path(env)
+    loaded = load(where, today)
     notices: list[tuple[str, str]] = []
     if loaded.file_problem:
-        return Outcome(verdict, (), ((NOTICE_INVALID, "exemption-ignored"),))
+        return _fail(verdict, notices, NOTICE_INVALID)
     if loaded.problems:
         count = len(loaded.problems)
         notices.append((NOTICE_IGNORED.format(count, "y" if count == 1 else "ies"), "exemption-ignored"))
-    covered: set[str] = set()
+    matches: dict[str, Entry] = {}
     for rule in rules:
-        for entry in loaded.entries:
-            if entry.rule != rule or not applies(entry, prompt):
-                continue
-            if deadline is not None and time.monotonic() >= deadline:
-                notices.append(
-                    ("SAFO exemptions: ran out of time checking a signature, so none applies", "exemption-ignored")
-                )
-                return Outcome(verdict, (), tuple(notices))
-            if signature_ok(entry, verify, deadline=deadline, now=dt.datetime.now(dt.UTC)):
-                covered.add(rule)
-                break
-            notices.append(
-                (f"SAFO exemptions: entry {entry.position} has no valid owner signature, ignored", "exemption-ignored")
-            )
+        found = next((e for e in loaded.entries if e.rule == rule and applies(e, prompt)), None)
+        if found is not None:
+            matches[rule] = found
+    if not matches or where is None or loaded.manifest is None:
+        return Outcome(verdict, (), tuple(notices))
+    if deadline is not None and time.monotonic() >= deadline:
+        return _fail(verdict, notices, NOTICE_TIME)
+    kwargs: dict[str, Any] = {"now": dt.datetime.now(dt.UTC)}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if not manifest_ok(loaded.manifest, verify, **kwargs):
+        return _fail(verdict, notices, NOTICE_MANIFEST)
+    saved = state_path(where)
+    try:
+        state = load_state(saved)
+    except ExemptionFileError:
+        return _fail(verdict, notices, NOTICE_STATE)
+    if loaded.manifest.generation < state.generation:
+        return _fail(verdict, notices, NOTICE_ROLLED_BACK)
+    covered = set(matches)
+    uncovered = [rule for rule in rules if rule not in covered]
+    one_shot = [rule for rule in covered if rule in DIGEST_ONLY]
+    if one_shot and uncovered:
+        covered -= set(one_shot)  # a dispatch still denied for another rule must not use an entry up
+        one_shot = []
     if not covered:
         return Outcome(verdict, (), tuple(notices))
+    if any(matches[rule].ident in state.consumed for rule in one_shot):
+        return _fail(verdict, notices, NOTICE_USED)
+    try:
+        if not pin(saved, loaded.manifest.generation, tuple(matches[rule].ident for rule in one_shot)):
+            return _fail(verdict, notices, NOTICE_USED)  # another guard process used it first
+    except (ExemptionFileError, OSError, TimeoutError):
+        return _fail(verdict, notices, NOTICE_SAVE)
     remaining = [i for i, rule in enumerate(rules) if rule not in covered]
     exempted = tuple(rule for rule in rules if rule in covered)
     if not remaining:
@@ -382,45 +577,61 @@ def apply(
     return Outcome(kept, exempted, tuple(notices))
 
 
-# -- refusing agent writes to the file -----------------------------------------------------------------------------
+# -- refusing agent writes to the files ----------------------------------------------------------------------------
 
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 _READ_ONLY = re.compile(
     r"(?:cat|head|tail|less|stat|wc|ls)(?: +-[A-Za-z0-9]+(?: +[0-9]+)?)* +"
-    r"[^\s;&|<>`$()\\'\"*?\[\]{}~!]*exemptions\.yaml"
+    r"[^\s;&|<>`$()\\'\"*?\[\]{}~!]*exemptions\.(?:yaml|state)"
 )
 
 
-def _same(candidate: object, target: Path) -> bool:
+def _same(candidate: object, targets: list[Path], folder: Path | None) -> bool:
     if type(candidate) is not str or not candidate or "\x00" in candidate:
         return False
     try:
-        return os.path.realpath(os.path.expanduser(candidate)) == os.path.realpath(target)
+        real = os.path.realpath(os.path.expanduser(candidate))
+        if any(real == os.path.realpath(target) for target in targets):
+            return True
+        return folder is not None and (real + os.sep).startswith(os.path.realpath(folder) + os.sep)
     except (OSError, ValueError):
         return False
 
 
-def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
-    """True when this tool call would change the exemptions file. Edit-style tools are judged by the resolved path (a
-    symlink to the file counts); a Bash command by its text, with quotes and backslashes removed so that splitting the
-    name does not hide it: any command naming the file is refused unless it is one plain read of it. A speed bump for an
-    honest agent, not a sandbox: the signature check is what an agent cannot get around."""
+def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
+    """The exemptions file, its state file and lock files, and the backup directory (every path beneath it)."""
     target = default_path(env)
+    if target is None:
+        return [], None
+    state = state_path(target)
+    files = [target, state, state.with_name(state.name + ".lock"), target.with_name(target.name + ".lock")]
+    return files, backup_dir(target)
+
+
+def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
+    """True when this tool call would change the exemptions file, its state file or its backup directory. Edit-style
+    tools are judged by the resolved path (a symlink to a file counts); a Bash command by its text, with quotes and
+    backslashes removed so that splitting a name does not hide it: any command naming one of them is refused unless it
+    is one plain read of the file or its state. A speed bump for an honest agent, not a sandbox: the signed manifest is
+    what an agent cannot get around (the state file is the one thing only these refusals and the owner's permission
+    rules protect)."""
+    files, folder = protected_paths(env)
     name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return False
     if name in WRITE_TOOLS:
-        if target is None:
-            return False
-        return any(_same(tool_input.get(key), target) for key in ("file_path", "notebook_path", "path"))
+        return any(_same(tool_input.get(key), files, folder) for key in ("file_path", "notebook_path", "path"))
     if name != hooks.BASH_TOOL:
         return False
     command = tool_input.get("command")
     if not isinstance(command, str):
         return False
     squeezed = re.sub(r"[\"'\\\s]", "", command)
-    mentions = FILE_NAME in squeezed or (target is not None and str(target) in squeezed)
-    if not mentions:
+    words = {FILE_NAME, "exemptions.state", "exemptions.bak"}
+    if files and folder is not None:
+        words |= {files[0].name, files[1].name, folder.name}
+        words |= {str(p) for p in (*files, folder)}
+    if not any(word in squeezed for word in words):
         return False
     return _READ_ONLY.fullmatch(command.strip()) is None

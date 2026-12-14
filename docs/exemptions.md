@@ -1,6 +1,6 @@
 # Guard exemptions
 
-The dispatch guard has a few known false positives, and the guard itself is frozen except for bug fixes. An exemption is the narrow, owner-only way to say "this one finding is fine, for this brief, until this date" without editing guard code. It can only remove a finding. It never adds one, and it cannot touch a rule that guards money, private material or an approval.
+The dispatch guard has a few known false positives, and the guard itself is frozen except for bug fixes. An exemption is the narrow, owner-only way to say "this one finding is fine, for this brief, until this date" without editing guard code. It can only remove a finding. It never adds one, and it cannot touch a rule that stands in for an approval. The two paid-use rules can be exempted only for one exact brief and one dispatch.
 
 ## What an entry is
 
@@ -16,6 +16,11 @@ exemptions:
   expires: '2026-12-20'
   created: '2026-12-13'
   created_by: owner
+  nonce: 0123456789abcdef0123456789abcdef
+manifest:
+  generation: 3
+  idents:
+  - 4b0c...   # the full SHA-256 of each live entry, 64 hex characters
   signature: '-----BEGIN SSH SIGNATURE-----...'
 ```
 
@@ -25,31 +30,45 @@ exemptions:
 | `match` and `value` | The scope. `digest`: the SHA-256 of the exact brief text (64 lowercase hex). `issue`: `OWNER/REPO#N`, matched against the brief's `issue:` line. `substring`: a literal piece of the brief, at most 200 characters. Never a pattern: `.*` is three literal characters, and case counts. |
 | `reason` | Why, at most 300 characters. Shown by `safo exempt list`. |
 | `expires` | Required. An ISO date at most 30 days ahead (and at most 30 days after `created`). It is valid through that day, UTC. |
-| `created`, `created_by` | When and by whom. |
-| `signature` | An OpenSSH signature by an enrolled approval key over every field above (see below). |
+| `created`, `created_by`, `nonce` | When, by whom, and a random value that makes every entry's identifier unique. |
+| `manifest` | A generation number, the identifiers of every live entry, and an OpenSSH signature by an enrolled approval key over both. |
+
+An entry counts only when its identifier (a SHA-256 over every field above) is listed in a manifest whose signature verifies. The entries carry no signature of their own: the one signature on the manifest covers all of them, so adding or removing an entry is one key touch.
 
 ## Adding, listing and removing
 
 ```
 safo exempt add --rule no-issue --contains 'web-fetch helper' --reason 'public pages only' --days 14
 safo exempt add --rule no-local-step --issue ChiefGyk3D/example#12 --reason 'one-off' --days 3
-safo exempt add --rule no-issue --brief-file brief.txt --reason 'this exact brief' --days 1
+safo exempt add --rule gemini-paid --brief-file brief.txt --reason 'this exact brief' --days 1
 safo exempt list
 safo exempt remove ID
 ```
 
-`add` and `remove` need a real terminal for input and output (they refuse with `--dry-run`, with a pipe, or from an agent session). `add` prints the rule, scope, reason and expiry, asks for `y`, and then asks your enrolled approval key to sign: the same key and touch that `safo approve` uses, any enrolled key works, and the signature is made in the model approval namespace over a payload that carries its own purpose field (`safo-exemption-v1`), so an approval record and an exemption can never stand in for each other. Before it writes, `add` keeps a private dated backup of the old file (`exemptions.yaml.bak-<UTC stamp>`, mode 0600), prints a diff of what changes, writes atomically, reads the file back and verifies the new entry. `remove` takes the id from `list` and needs the same key touch. `list` reads only: it shows each entry as `valid` or as `ignored` with the reason, and says plainly when the whole file is unusable.
+`add` and `remove` need a real terminal for input and output (they refuse with `--dry-run`, with a pipe, or from an agent session). `add` prints the rule, scope, reason and expiry, asks for `y`, and then asks your enrolled approval key to sign the new manifest: the same key and touch that `safo approve` uses, and any enrolled key works. The signature is made in the model approval namespace over a payload that carries its own purpose field (`safo-exemption-manifest-v1`), so an approval record and an exemption can never stand in for each other.
+
+Every `add` and `remove` writes a new manifest with a higher generation number. Entries that the old manifest did not list are not carried over. Before it writes, the command keeps a private dated copy of the old file in `~/.config/safo/exemptions.bak/` (a mode 0700 directory of mode 0600 files), prints a diff of what changes, writes atomically, reads the file back and verifies the new manifest, and records the new generation in the state file. `remove` takes the id from `list` and needs the same key touch. `list` reads only: it shows each entry as `valid`, `used up (one-shot)` or `ignored` with the reason, the manifest generation and the pinned one, and says plainly when the whole file or the state is unusable.
 
 The signing key must already be enrolled (see [Key approval](key-approval.md)). A machine with no enrolled key cannot add exemptions.
 
+## Removal revokes, and an older file is refused
+
+A copy of a removed entry, whether pasted back into the file or restored from a backup, is not listed in the current manifest and is ignored. An older signed file put back whole carries an older generation. The guard records the highest generation it has honored in `~/.config/safo/exemptions.state` (JSON, mode 0600, opened with the same checks as the file) and treats a manifest older than that as a rolled-back file: no exemption applies, and the notice says so. The pin rises whenever the guard honors an entry, and `add` and `remove` set it. The state file also lists the one-shot entries already used.
+
+A state file that is damaged, not yours, or writable by others also makes every exemption fail closed with a visible notice. An absent state file is the empty state (nothing pinned, nothing used), which is why the install below denies agent writes to it: the state file is the one piece that no signature protects.
+
 ## What the guard does
 
-When a dispatch is flagged, and only then, the guard reads the file. For each flagged rule it looks for an entry for that rule whose scope covers the brief, and verifies that entry's signature against the enrolled roster. If every flagged rule is covered, the dispatch is allowed. If only some are, the covered ones are dropped and the rest still decide. The decision is logged with the rules that were exempted and the diagnostic `exempted`, and the session sees a one-line note naming the rule. The brief itself never reaches the log.
+When a dispatch is flagged, and only then, the guard reads the file. For each flagged rule it looks for an entry for that rule whose scope covers the brief, verifies the manifest signature against the enrolled roster, checks the state, and honors the entry. If every flagged rule is covered, the dispatch is allowed. If only some are, the covered ones are dropped and the rest still decide. The decision is logged with the rules that were exempted and the diagnostic `exempted`, and the session sees a one-line note naming the rule. The brief itself never reaches the log.
+
+An exemption is never applied to a dispatch where the approval gate would deny, whatever the other rules say.
 
 Nothing applies silently the other way either. These are logged (diagnostic `exemption-ignored`) and shown as a notice, and the finding stands:
 
-- the file is unreadable, a link, not yours, writable by others, too large, not YAML, uses an alias or anchor, repeats a key, has an unknown key, lacks `expires`, has a bad date, an over-long substring, more than 64 entries or a repeated entry: **no** exemption applies at all (fail closed);
-- one entry is expired, dated more than 30 days ahead, created in the future, unsigned, signed by a key that is not enrolled or is revoked, or its signature does not match its fields (any change to any field, including the expiry, voids it), names an unknown rule, or names a rule that can never be exempted: that entry is ignored.
+- the file is unreadable, a link, not yours, writable by others, too large, not YAML, uses an alias or anchor, repeats a key, has an unknown key, lacks `expires`, has a bad date, an over-long substring, more than 64 entries, a repeated entry, or entries with no manifest: **no** exemption applies at all (fail closed);
+- the manifest signature does not verify, its generation is older than the pinned one, or the state file is unusable: **no** exemption applies;
+- one entry is expired, dated more than 30 days ahead, created in the future, not listed in the manifest (any change to any field changes its identifier), names an unknown rule, names a rule that can never be exempted, or is a paid-use rule without a digest scope: that entry is ignored;
+- a one-shot entry that was already used: ignored.
 
 ## Rules that can never be exempted
 
@@ -57,29 +76,55 @@ An entry for one of these is ignored, and `add` refuses to make one. If a flagge
 
 | Rule | Why |
 |---|---|
-| `gemini-paid` | Paid use of the vendor API. |
-| `gemini-material` | Private material for the free tier. |
 | `approval-required` | A required approval is missing. |
 | `approval-unavailable` | The approval check could not run. |
 | `approval` | The maintainer's recorded OK for a gated model. |
 | `unknown-model` | A model the guard cannot name might be a gated one. |
+| `no-model` | A brief with no model may run on a gated one; this rule stands in for the approval gate. |
 
-Any rule added to the always-block set in the guard becomes unexemptable by that fact: the list above is built from it.
+Any rule added to the always-block set in the guard becomes unexemptable by that fact, except the two below: the list above is built from it.
 
-## Agents cannot write the file
+## Paid-use rules: one exact brief, one dispatch
 
-The guard refuses `Edit`, `Write`, `MultiEdit` and `NotebookEdit` calls that resolve to the exemptions file (a symlink to it counts), and any Bash command that names it (quotes and backslashes inside the name do not hide it) other than one plain read such as `cat` or `head`. This is a speed bump for an honest agent. The security boundary is the signature: an entry counts only if an enrolled key signed it, and an agent has no terminal and no key.
+| Rule | Why it can be exempted at all |
+|---|---|
+| `gemini-paid` | A false positive on a brief that does not run a paid call. |
+| `gemini-material` | A false positive on a brief that names no private material. |
 
-For the Edit and Write refusal to run, the guard must be invoked for those tools. The installed hook matcher today is `Agent|Task|Bash`; until the owner extends it (and re-runs `safo hooks install`), only the Bash part is live. The platform's own permission rules are a second layer the owner can add in the Claude Code settings: deny `Edit` and `Write` on the file's path.
+These two can be exempted only with `match: digest`: the exact text of one brief. `add` refuses an issue or substring scope for them, and the guard ignores such an entry. Each such entry is one-shot: the first dispatch it exempts uses it up (recorded in the state file under a lock, before the dispatch is allowed; if it cannot be recorded, nothing is exempted), and a second dispatch of the same brief is flagged again. A one-shot entry is not used up by a dispatch that is still denied for another rule. To exempt the same brief again, remove the entry and add a new one.
+
+## Agents cannot write the files
+
+The guard refuses `Edit`, `Write`, `MultiEdit` and `NotebookEdit` calls that resolve to the exemptions file, its state file or anything under its backup directory (a symlink to any of them counts), and any Bash command that names one of them (quotes and backslashes inside the name do not hide it) other than one plain read such as `cat` or `head`. This is a speed bump for an honest agent. The security boundary for entries is the manifest signature: an agent has no terminal and no key.
+
+The guard hook is installed for `Agent`, `Task` and `Bash` only, and the matcher is not widened for this. The Edit and Write refusal is therefore the owner's Claude Code permission rule, applied when the exemptions are put live. Add these deny entries to the user settings (`permissions.deny`):
+
+```
+Edit(~/.config/safo/exemptions.yaml)
+Write(~/.config/safo/exemptions.yaml)
+MultiEdit(~/.config/safo/exemptions.yaml)
+NotebookEdit(~/.config/safo/exemptions.yaml)
+Edit(~/.config/safo/exemptions.state)
+Write(~/.config/safo/exemptions.state)
+MultiEdit(~/.config/safo/exemptions.state)
+NotebookEdit(~/.config/safo/exemptions.state)
+Edit(~/.config/safo/exemptions.bak/**)
+Write(~/.config/safo/exemptions.bak/**)
+MultiEdit(~/.config/safo/exemptions.bak/**)
+NotebookEdit(~/.config/safo/exemptions.bak/**)
+```
+
+If the exemptions file is somewhere else (`$SAFO_EXEMPTIONS`), deny that path, its `.state` sibling and its `.bak/` directory instead.
 
 ## Threats this is built against
 
-- An agent adds its own exemption: it cannot sign (no terminal, no key touch), cannot write the file (guard refusal), and a hand-written entry fails verification and is logged.
-- An agent edits a signed entry (widening the scope, extending the expiry, changing the rule): every field is in the signed payload, so the signature no longer verifies.
-- Replay of an old or copied entry: it carries its own expiry, never more than 30 days, and the guard checks the date on every use. A revoked or removed key stops verifying at once.
+- An agent adds its own exemption: it cannot sign (no terminal, no key touch), cannot write the files (guard and permission refusals), and a hand-written entry is not in the signed manifest.
+- An agent edits a signed entry (widening the scope, extending the expiry, changing the rule): every field is in the identifier the manifest lists, so the edited entry is not listed.
+- Replay of a removed entry, a backup or an older signed file: the entry is not in the current manifest, or the file's generation is older than the pinned one. A revoked or removed key stops verifying at once.
+- Reuse of a one-shot entry: its use is recorded under a lock in the state file before the dispatch is allowed.
 - A hostile or damaged file (a symlink or FIFO in its place, a huge file, deep nesting, aliases, duplicate keys that hide an entry): bounded, regular-file-only, duplicate-key-safe loading, and any failure exempts nothing.
 - A broad pattern slipping through: no patterns exist; substrings are literal and at most 200 characters.
-- A real gate weakened by default: the paid-use and approval rules are not exemptable, an exemption only removes a finding it names, and an absent file changes nothing.
+- A real gate weakened: the approval rules are not exemptable, nothing is exempted where the approval gate would deny, the paid-use rules need an exact digest and are used up once, and an absent file changes nothing.
 - A silent failure: every failure to load, parse or verify is shown and logged with a fixed diagnostic that quotes nothing from the file.
 
-Known limit: an exemption on a substring covers every future brief containing that text until it expires, so choose the narrowest scope that works (an issue or a digest when you can) and the shortest expiry.
+Known limits: an exemption on a substring covers every future brief containing that text until it expires, so choose the narrowest scope that works (an issue or a digest when you can) and the shortest expiry. The state file is protected by the write refusals and the permission rules, not by a signature: someone who can write it can lower the pin or clear the used list, so keep the deny entries above in place. Deleting the state file and restoring an older signed file together defeats the rollback pin for the same reason.
