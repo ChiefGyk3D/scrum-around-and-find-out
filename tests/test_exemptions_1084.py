@@ -92,8 +92,8 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(geminisign, "verify", stand_in_verify)
 
 
-def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF) -> exemptions.Outcome:
-    return exemptions.apply(v, prompt, {}, TODAY, path=path)
+def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF, **brief: str) -> exemptions.Outcome:
+    return exemptions.apply(v, prompt, {}, TODAY, path=path, **brief)
 
 
 def paid_entry(rule: str = "gemini-paid", prompt: str = PAID_BRIEF, **over: Any) -> Entry:
@@ -108,7 +108,7 @@ def paid_entry(rule: str = "gemini-paid", prompt: str = PAID_BRIEF, **over: Any)
     [
         ("substring", "web-fetch helper"),
         ("issue", "acme/widgets#12"),
-        ("digest", hashlib.sha256(BRIEF.encode()).hexdigest()),
+        ("digest", exemptions.brief_digest(BRIEF)),
     ],
 )
 def test_a_valid_entry_is_honored_for_its_rule_and_scope(tmp_path: Path, match: str, value: str) -> None:
@@ -369,7 +369,7 @@ def test_a_bad_entry_is_ignored_and_the_verdict_stands(tmp_path: Path, over: dic
     path = write(tmp_path / "e.yaml", [make(**over)])
     out = run_apply(path, verdict("no-issue"))
     assert out.verdict.rules == ("no-issue",) and out.exempted == ()
-    assert any(code == "exemption-ignored" for _, code in out.notices)
+    assert any(code == "exemption-ignored" for _, code in out.notices) == (words != "expired")  # not news
     assert words in " ".join(exemptions.load(path, TODAY).problems)
 
 
@@ -762,7 +762,7 @@ def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once
     _private_home: Path, tmp_path: Path, scope: str
 ) -> None:
     prompt = PAID_BRIEF
-    value = exemptions.brief_digest(prompt) if scope == "digest" else "--paid"
+    value = exemptions.brief_digest(prompt, "sonnet", "general-purpose") if scope == "digest" else "--paid"
     entries = [
         entry_for_today(rule=rule, match=scope, value=value, nonce=f"{n:032x}")
         for n, rule in enumerate(exemptions.DIGEST_ONLY)  # this brief trips both paid-use rules
@@ -873,3 +873,130 @@ def test_a_first_generation_file_with_a_one_shot_entry_needs_its_state(tmp_path:
     out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
     assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
     assert exemptions.needs_state(exemptions.load(path, TODAY))
+
+
+# -- round 3 --------------------------------------------------------------------------------------------------------
+
+
+def big_pad() -> str:
+    from safo.bounded import MAX_BYTES
+
+    return "x" * (MAX_BYTES + 10)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/test_exemptions_1084.py",
+        "pytest -q tests/test_exempt_command_1084.py tests/test_exemptions_1084.py",
+        "git add src/safo/exemptions.py",
+        "git log -- docs/exemptions.md",
+        "grep -n apply src/safo/exemptions.py",
+        "git -C /home/owner/.local/share/safo-dev/wt-1084 status",
+        "safo exempt list",
+        "safo exempt digest --brief-file brief.txt",
+    ],
+)
+def test_ordinary_repo_work_is_not_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "safo exempt add --rule no-issue --contains x --reason y",
+        "safo exempt remove abcdef",
+        "cd /tmp && safo exempt add --rule no-issue --contains x --reason y",
+        "safo --json exempt remove abcdef",
+        "python3 -m safo.cli exempt add --rule no-issue",
+        "yes y | safo exempt add --rule no-issue --contains x --reason y",
+    ],
+)
+def test_an_agent_command_that_signs_or_removes_exemptions_is_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def bash_event(command: str, **extra: Any) -> str:
+    return json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "session-a",
+            "tool_name": "Bash",
+            "tool_input": {"command": command, **extra},
+        }
+    )
+
+
+def test_an_oversized_bash_event_naming_the_files_is_refused_and_one_that_does_not_is_not() -> None:
+    pad = big_pad()
+    bad = bash_event("rm ~/.config/safo/exemptions.state", d=pad)
+    split = bash_event("rm ~/.config/safo/exempt" + chr(34) + "ions.state", d=pad)
+    escaped = bad.replace("exemptions", "\\u0065xemptions")
+    fine = bash_event("ls /tmp", d=pad)
+    other = json.dumps({"tool_name": "Agent", "tool_input": {"prompt": "rm exemptions.state", "d": pad}})
+    refused = [exemptions.oversized_event_writes(x.encode(), HOME) for x in (bad, split, escaped, fine, other)]
+    assert refused == [True, True, True, False, False]
+
+
+def test_the_real_hook_denies_an_oversized_bash_event_that_names_the_files(_private_home: Path, tmp_path: Path) -> None:
+    named = bash_event("cd ~/.config/saf*; rm exemptions.state", description=big_pad())  # no marker word
+    out, log = run_real(_private_home, tmp_path, named)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert log[-1]["diagnostic"] == "exemption-write"
+    out, _ = run_real(_private_home, tmp_path, bash_event("ls /tmp", description=big_pad()))
+    assert "permissionDecision" not in out  # the degraded allow is unchanged for an oversized event that is fine
+
+
+@pytest.mark.parametrize("bad", ["2026-13-45", "2026-02-30", "0000-00-00"])
+def test_an_impossible_date_is_a_file_problem_not_a_crash(tmp_path: Path, bad: str) -> None:
+    good = write(tmp_path / "e.yaml", [make()]).read_text()
+    expires = str(TODAY + dt.timedelta(days=7))
+    assert expires in good
+    path = tmp_path / "bad.yaml"
+    path.write_text(good.replace(f"'{expires}'", bad))  # unquoted, so the YAML loader reads it as a date
+    path.chmod(0o600)
+    loaded = exemptions.load(path, TODAY)
+    assert loaded.file_problem and not loaded.entries
+    out = exemptions.apply(verdict("no-issue"), BRIEF, {}, TODAY, path=path)
+    assert out.verdict.rules == ("no-issue",) and out.notices[-1][1] == "exemption-ignored"
+
+
+def test_expired_rows_do_not_count_against_the_cap_and_are_not_reported(tmp_path: Path) -> None:
+    old = TODAY - dt.timedelta(days=40)
+    expired = [
+        make(value=f"old{i}", nonce=f"{i:032x}", created=old, expires=old + dt.timedelta(days=7)) for i in range(70)
+    ]
+    live = [make(value=f"v{i}", nonce=f"{i + 100:032x}") for i in range(exemptions.MAX_ENTRIES)]
+    path = write(tmp_path / "e.yaml", [*expired, *live])
+    loaded = exemptions.load(path, TODAY)
+    assert not loaded.file_problem and len(loaded.entries) == exemptions.MAX_ENTRIES
+    out = run_apply(path, verdict("no-issue"), "the brief says v1 here")
+    assert out.exempted == ("no-issue",) or out.exempted == ()
+    assert not any(code == "exemption-ignored" for _, code in out.notices)  # 70 expired rows are not news
+    rows = [make(value=f"v{i}", nonce=f"{i:032x}") for i in range(exemptions.MAX_ENTRIES + 1)]
+    assert exemptions.load(write(tmp_path / "o.yaml", rows), TODAY).file_problem
+
+
+def test_a_digest_covers_the_prompt_the_model_and_the_subagent_type() -> None:
+    variants = {
+        exemptions.brief_digest("p", "sonnet", "general"),
+        exemptions.brief_digest("p", "opus", "general"),
+        exemptions.brief_digest("p", "sonnet", "x"),
+        exemptions.brief_digest("q", "sonnet", "general"),
+        exemptions.brief_digest("p"),
+    }
+    assert len(variants) == 5
+    assert exemptions.brief_digest("ab", "c", "") != exemptions.brief_digest("a", "bc", "")  # no joining ambiguity
+
+
+def test_a_digest_entry_applies_to_one_exact_dispatch(tmp_path: Path) -> None:
+    digest = exemptions.brief_digest(PAID_BRIEF, "sonnet", "general-purpose")
+    path = write(tmp_path / "e.yaml", [make(rule="gemini-paid", match="digest", value=digest)])
+    assert (
+        run_apply(path, verdict("gemini-paid"), PAID_BRIEF, model="opus", subagent_type="general-purpose").exempted
+        == ()
+    )
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, model="sonnet", subagent_type="x").exempted == ()
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
+    same = {"model": "sonnet", "subagent_type": "general-purpose"}
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ("gemini-paid",)

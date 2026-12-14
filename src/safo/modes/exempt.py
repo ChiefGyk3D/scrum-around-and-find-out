@@ -4,7 +4,7 @@
 `add` and `remove` need a real terminal and a touch of an enrolled approval key. Each one writes a new signed manifest
 (a generation number and the identifiers of every live entry) and the key signs that; the guard honors only entries the
 current manifest lists, and pins the highest generation it has seen. `list` reads only. Nothing here is reachable by an
-agent: with no terminal there is no way to sign.
+agent: signing needs a touch of the owner's key.
 """
 
 from __future__ import annotations
@@ -44,17 +44,29 @@ HEADER = (
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("action", choices=("add", "list", "remove"))
+    parser.add_argument("action", choices=("add", "list", "remove", "digest"))
     parser.add_argument("ident", nargs="?", help="remove: the entry id shown by list (at least 6 characters)")
     parser.add_argument("--rule", default="", help="add: the guard rule id to exempt")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--issue", default="", help="add: scope to briefs whose issue line is OWNER/REPO#N")
-    scope.add_argument("--digest", default="", help="add: scope to one brief by its SHA-256 (64 lowercase hex)")
-    scope.add_argument("--brief-file", default="", help="add: scope to the exact brief text in this file")
+    scope.add_argument(
+        "--digest",
+        default="",
+        help="add: scope to one dispatch by its digest (64 lowercase hex; `safo exempt digest` prints it)",
+    )
+    scope.add_argument(
+        "--brief-file",
+        default="",
+        help="add and digest: scope to the exact brief text in this file (with --model and --subagent-type)",
+    )
     scope.add_argument(
         "--contains",
         default="",
         help=f"add: scope to briefs containing this text (at most {exemptions.MAX_SUBSTRING} characters, literal)",
+    )
+    parser.add_argument("--model", default="", help="add and digest, with --brief-file: the dispatch's model field")
+    parser.add_argument(
+        "--subagent-type", default="", help="add and digest, with --brief-file: the dispatch's subagent_type field"
     )
     parser.add_argument("--reason", default="", help="add: why the exemption is right")
     parser.add_argument(
@@ -90,7 +102,69 @@ def _today(ctx: LocalContext) -> dt.date:
     return ctx.now.astimezone(dt.UTC).date()
 
 
+AGENT_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")  # set by Claude Code in every shell it starts
+_CLAUDE_NAMES = {"claude", "claude.exe", "claude-code"}
+AGENT_REFUSAL = (
+    "safo exempt add and remove cannot run inside an agent session (an agent can allocate a terminal, so a terminal "
+    "proves nothing); run it from your own terminal"
+)
+
+
+def _proc_info(pid: int, root: str = "/proc") -> tuple[int, list[str]]:
+    """(parent pid, [process name, argument 0, argument 1, executable path]) of `pid`; OSError when unreadable."""
+    if not os.path.isdir(root):
+        raise OSError("the process tree cannot be read here")  # no /proc: the chain is unreadable, so refuse
+    base = f"{root}/{pid}"
+    with open(f"{base}/stat", "rb") as handle:
+        stat_text = handle.read().decode("utf-8", "replace")
+    parent = int(stat_text.rpartition(")")[2].split()[1])
+    with open(f"{base}/comm", "rb") as handle:
+        comm = handle.read().decode("utf-8", "replace").strip()
+    with open(f"{base}/cmdline", "rb") as handle:
+        argv = handle.read().decode("utf-8", "replace").split("\0")
+    try:
+        exe = os.readlink(f"{base}/exe")
+    except OSError:
+        exe = ""
+    return parent, [comm, *argv[:2], exe]
+
+
+def _is_claude(names: list[str]) -> bool:
+    for name in names:
+        base = os.path.basename(name).lower()
+        parts = {part.lower() for part in name.split("/")}
+        if base in _CLAUDE_NAMES or parts & {"claude", "claude-code"} or "@anthropic-ai/claude-code" in name:
+            return True
+    return False
+
+
+def _agent_ancestor(root: str = "/proc", start: int | None = None) -> bool:
+    """True when the claude CLI is among this process's ancestors, or the chain cannot be read (then refuse)."""
+    pid = os.getpid() if start is None else start
+    first, seen = pid, set()
+    try:
+        for _ in range(128):
+            if pid <= 1:
+                return False
+            if pid in seen:
+                return True
+            seen.add(pid)
+            parent, names = _proc_info(pid, root)
+            if pid != first and _is_claude(names):  # this process itself is judged by its ancestors
+                return True
+            pid = parent
+    except (OSError, ValueError, IndexError):
+        return True
+    return True
+
+
+def _refuse_agent(ctx: LocalContext) -> None:
+    if any(ctx.env.get(name) for name in AGENT_MARKERS) or _agent_ancestor():
+        raise ConfigError(AGENT_REFUSAL)
+
+
 def _terminal(ctx: LocalContext) -> Any:
+    _refuse_agent(ctx)
     stream = ctx.stdin if ctx.stdin is not None else sys.stdin
     try:
         ok = stream.isatty() and ctx.out.isatty() and approve._terminal_available()
@@ -143,7 +217,7 @@ def _scope(args: argparse.Namespace) -> tuple[str, str]:
         if len(raw) > MAX_BRIEF_BYTES:
             raise ConfigError("the brief file is too large")
         try:
-            return "digest", exemptions.brief_digest(raw.decode("utf-8"))
+            return "digest", exemptions.brief_digest(raw.decode("utf-8"), args.model, args.subagent_type)
         except UnicodeError:
             raise ConfigError("the brief file is not UTF-8 text") from None
     if args.contains:
@@ -151,30 +225,45 @@ def _scope(args: argparse.Namespace) -> tuple[str, str]:
     raise ConfigError("add needs one scope: --issue, --digest, --brief-file or --contains")
 
 
-def _load_for_change(path: Path, today: dt.date) -> Loaded:
-    """The file as it stands, which must be usable and (when it has entries) carry a manifest that verifies."""
+def _load_for_change(path: Path, today: dt.date) -> tuple[Loaded, exemptions.State]:
+    """The file as it stands, which must be usable, carry a manifest that verifies (when it has entries), be no older
+    than the pinned generation, and have its state file beside it. A new signature over a rolled-back file would bless
+    the removed and used-up entries in it again, so none is made."""
     loaded = exemptions.load(path, today)
     if loaded.file_problem:
         raise ConfigError(f"the exemptions file is not usable ({loaded.file_problem}); fix or remove it first")
     if loaded.everything and not exemptions.manifest_ok(loaded.manifest):
         raise ConfigError("the manifest of the exemptions file does not verify; fix or remove the file first")
-    return loaded
-
-
-def _live(ctx: LocalContext, loaded: Loaded, state: exemptions.State) -> list[Entry]:
-    """The entries the current manifest lists. Anything else in the file is not blessed again. With the state file
-    missing (and the file past its first generation or holding a one-shot entry) nobody can say which one-shot entries
-    were used, so those are left out of the new manifest rather than revived."""
-    listed = set(loaded.manifest.idents) if loaded.manifest else set()
-    live = [e for e in loaded.everything if e.ident in listed]
+    state = _state(path)
+    if loaded.manifest is not None and loaded.manifest.generation < state.generation:
+        raise ConfigError(
+            f"the exemptions file is rolled back (generation {loaded.manifest.generation}, already seen "
+            f"{state.generation}); restore the newest backup from {exemptions.backup_dir(path)} or start over"
+        )
     if not state.present and exemptions.needs_state(loaded):
-        dropped = [e for e in live if e.rule in exemptions.DIGEST_ONLY]
-        if dropped:
-            ctx.say(
-                f"the state file is missing: {len(dropped)} one-shot entries cannot be shown unused and are dropped"
-            )
-        live = [e for e in live if e not in dropped]
-    return live
+        raise ConfigError(
+            "the exemptions state file is missing, so used-up entries cannot be told from unused ones; restore it, "
+            "or start over by removing the exemptions file"
+        )
+    return loaded, state
+
+
+def _live(loaded: Loaded, today: dt.date) -> list[Entry]:
+    """The entries the current manifest lists and that have not expired. Anything else in the file is not blessed
+    again, and expired entries are dropped with this change."""
+    listed = set(loaded.manifest.idents) if loaded.manifest else set()
+    return [e for e in loaded.everything if e.ident in listed and e.expires >= today]
+
+
+def _show_kept(ctx: LocalContext, live: list[Entry], state: exemptions.State, dropped: int) -> None:
+    """Every entry this signature will carry, in full: the owner signs what is listed."""
+    ctx.say(f"The new manifest keeps {len(live)} existing entr{'y' if len(live) == 1 else 'ies'}:")
+    for entry in live:
+        used = " [used up]" if entry.ident in state.consumed else ""
+        ctx.say(f"  keep {_summary(entry)}{used}")
+        ctx.say(f"       reason: {entry.reason}")
+    if dropped:
+        ctx.say(f"  ({dropped} expired entr{'y is' if dropped == 1 else 'ies are'} dropped)")
 
 
 def _state(path: Path) -> exemptions.State:
@@ -193,7 +282,7 @@ def _sign(ctx: LocalContext, args: argparse.Namespace, payload: str, label: str)
     expiry = approve._clock() + dt.timedelta(minutes=10)
     env = approve._signing_environment(
         ctx.env,
-        f"exemption {label}"[:60],
+        f"exemption {label}"[:180],
         hashlib.sha256(payload.encode("ascii")).hexdigest(),
         expiry.isoformat(timespec="seconds"),
         gui=args.gui,
@@ -246,7 +335,7 @@ def _write(path: Path, entries: list[Entry], manifest: Manifest, ctx: LocalConte
                 handle.write(raw)
             ctx.say(f"backup: {backup}")
         diff = difflib.unified_diff(old.splitlines(), text.splitlines(), "before", "after", lineterm="", n=0)
-        for line in [x for x in diff if "signature" not in x and "nonce" not in x][:40]:
+        for line in [x for x in diff if "signature" not in x and "nonce" not in x]:
             ctx.say(line[:160])
         write_text(path, text, 0o600, check_dir=False)
     try:
@@ -282,9 +371,8 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
     match, value = _scope(args)
     if args.rule in exemptions.DIGEST_ONLY and match != "digest":
         raise ConfigError(f"{args.rule} is exempted for one exact brief only: use --digest or --brief-file")
-    loaded = _load_for_change(path, today)
-    state = _state(path)
-    live = _live(ctx, loaded, state)
+    loaded, state = _load_for_change(path, today)
+    live = _live(loaded, today)
     if len(live) >= exemptions.MAX_ENTRIES:
         raise ConfigError(f"the file already holds {exemptions.MAX_ENTRIES} entries; remove some first")
     entry = Entry(
@@ -312,11 +400,13 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
     if entry.rule in exemptions.DIGEST_ONLY:
         ctx.say("  one-shot: the first exempted dispatch uses this entry up")
     ctx.say(f"  never exemptable: {', '.join(exemptions.NEVER_EXEMPT)}")
+    _show_kept(ctx, live, state, len(loaded.everything) - len(live))
     ctx.say("Type y to sign with your approval key:")
     if stream.readline().strip().lower() != "y":
         raise ConfigError("exemption declined")
     entries = [*live, entry]
-    manifest = _manifest_for(ctx, args, {e.ident for e in entries}, _next_generation(loaded, state), entry.rule)
+    what = f"exempt {entry.rule} {match}={value} for {args.days}d: {reason}"
+    manifest = _manifest_for(ctx, args, {e.ident for e in entries}, _next_generation(loaded, state), what)
     _write(path, entries, manifest, ctx)
     check = exemptions.load(path, today)
     if entry.ident not in {e.ident for e in check.entries} or not exemptions.manifest_ok(check.manifest):
@@ -375,28 +465,44 @@ def _remove(ctx: LocalContext, args: argparse.Namespace) -> int:
     ident = (args.ident or "").lower()
     if not re.fullmatch(r"[0-9a-f]{6,64}", ident):
         raise ConfigError("remove needs the entry id from safo exempt list (at least 6 hex characters)")
-    loaded = _load_for_change(path, _today(ctx))
-    state = _state(path)
-    live = _live(ctx, loaded, state)
+    today = _today(ctx)
+    loaded, state = _load_for_change(path, today)
+    live = _live(loaded, today)
     found = [e for e in live if e.ident.startswith(ident)]
     if len(found) != 1:
         raise ConfigError("no entry, or more than one entry, matches that id")
     ctx.say(f"Remove {_summary(found[0])}?")
+    _show_kept(ctx, [e for e in live if e is not found[0]], state, len(loaded.everything) - len(live))
     ctx.say("Type y to confirm with your approval key:")
     if stream.readline().strip().lower() != "y":
         raise ConfigError("removal declined")
     entries = [e for e in live if e is not found[0]]
-    manifest = _manifest_for(ctx, args, {e.ident for e in entries}, _next_generation(loaded, state), "remove")
+    manifest = _manifest_for(
+        ctx,
+        args,
+        {e.ident for e in entries},
+        _next_generation(loaded, state),
+        f"remove {found[0].short} {found[0].rule}",
+    )
     _write(path, entries, manifest, ctx)
     ctx.say(f"removed {found[0].short}")
     return 0
 
 
+def _digest(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if not args.brief_file:
+        raise ConfigError("digest needs --brief-file (and --model and --subagent-type when the dispatch has them)")
+    ctx.say(_scope(args)[1])
+    return 0
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
-    if args.action != "add" and (
-        args.rule or args.issue or args.digest or args.brief_file or args.contains or args.reason
-    ):
+    if args.action != "add" and (args.rule or args.issue or args.digest or args.contains or args.reason):
         raise ConfigError("scope, rule and reason options are for add only")
+    if args.action not in ("add", "digest") and (args.brief_file or args.model or args.subagent_type):
+        raise ConfigError("--brief-file, --model and --subagent-type are for add and digest only")
+    if args.action == "digest":
+        return _digest(ctx, args)
     if args.action != "remove" and args.ident:
         raise ConfigError("an id is for remove only")
     if args.action == "add":

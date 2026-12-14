@@ -16,7 +16,7 @@ from meterdata import NOW
 from safo import cli, exemptions, geminisign
 from safo import hooks as dispatch_hooks
 from safo.gemini import RefusedError
-from safo.modes import approve
+from safo.modes import approve, exempt
 from test_exemptions_1084 import armor_for, stand_in_verify
 
 
@@ -30,6 +30,7 @@ def signed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """A terminal, one enrolled key that answers on request, and the stand-in verifier. Returns the payloads covered."""
     covered: list[str] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    monkeypatch.setattr(exempt, "_agent_ancestor", lambda *a, **k: False)  # the test run is itself under an agent
     monkeypatch.setattr(geminisign, "verify", stand_in_verify)
     monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k", "key-a", None)], []))
 
@@ -270,13 +271,18 @@ def test_add_recreates_a_missing_state_file(tmp_path: Path, signed: list[str]) -
     assert state(tmp_path).generation == 2 and len(stored(tmp_path).entries) == 2
 
 
-def test_add_does_not_revive_a_one_shot_entry_when_the_state_file_is_missing(tmp_path: Path, signed: list[str]) -> None:
+def test_add_and_remove_refuse_when_the_state_file_is_missing_and_a_one_shot_entry_is_listed(
+    tmp_path: Path, signed: list[str]
+) -> None:
     code, _, _ = run(tmp_path, "add", "--rule", "gemini-paid", "--digest", DIGEST, "--reason", "r", answers="y\n")
     assert code == 0
     exemptions.state_path(tmp_path / FILE).unlink()  # whether it was used is now unknown
-    code, out, _ = run(tmp_path, *ADD, answers="y\n")
-    assert code == 0 and "one-shot entries cannot be shown unused" in out
-    assert [e.rule for e in stored(tmp_path).everything] == ["no-issue"]
+    before = (tmp_path / FILE).read_bytes()
+    code, _, err = run(tmp_path, *ADD, answers="y\n")
+    assert code != 0 and "state file is missing" in err
+    code, _, err = run(tmp_path, "remove", stored(tmp_path).entries[0].short, answers="y\n")
+    assert code != 0 and "state file is missing" in err
+    assert (tmp_path / FILE).read_bytes() == before and len(signed) == 1  # nothing new was signed
 
 
 def test_list_says_when_the_state_file_is_missing_and_everything_is_off(tmp_path: Path, signed: list[str]) -> None:
@@ -285,3 +291,173 @@ def test_list_says_when_the_state_file_is_missing_and_everything_is_off(tmp_path
     exemptions.state_path(tmp_path / FILE).unlink()
     code, out, _ = run(tmp_path, "list", tty=False)
     assert code == 1 and "state file is missing" in out and "NO exemption applies" in out
+
+
+# -- round 3: a rolled-back file is never signed again ---------------------------------------------------------------
+
+
+def _paid(tmp_path: Path) -> list[str]:
+    argv = ("add", "--rule", "gemini-paid", "--digest", DIGEST, "--reason", "this brief")
+    assert run(tmp_path, *argv, answers="y\n")[0] == 0
+    return [e.short for e in stored(tmp_path).entries]
+
+
+def test_an_add_after_a_rollback_is_refused_so_removed_and_used_entries_stay_gone(
+    tmp_path: Path, signed: list[str]
+) -> None:
+    """The reproduction: add a one-shot entry, keep its bytes, use it up, remove it, put the old bytes back."""
+    path = tmp_path / FILE
+    (entry_id,) = _paid(tmp_path)
+    old_bytes = path.read_bytes()
+    brief = "any brief"
+    value = DIGEST
+    consumed = exemptions.pin(exemptions.state_path(path), 1, (stored(tmp_path).entries[0].ident,))
+    assert consumed and value and brief  # the dispatch used it up
+    assert run(tmp_path, "remove", entry_id, answers="y\n")[0] == 0
+    path.write_bytes(old_bytes)
+    path.chmod(0o600)
+    signed_before = len(signed)
+    code, out, err = run(tmp_path, "add", "--rule", "no-local-step", "--contains", "x", "--reason", "r", answers="y\n")
+    assert code != 0 and "rolled back" in err and "newest backup" in err
+    assert len(signed) == signed_before  # the key was never asked
+    assert path.read_bytes() == old_bytes and "Type y" not in out
+    code, _, err = run(tmp_path, "remove", entry_id, answers="y\n")
+    assert code != 0 and "rolled back" in err and len(signed) == signed_before
+
+
+def test_the_confirmation_lists_every_entry_the_signature_carries(tmp_path: Path, signed: list[str]) -> None:
+    for number in range(30):  # more than 40 lines of carried-over entries
+        argv = ("add", "--rule", "no-issue", "--contains", f"text {number}", "--reason", f"reason number {number}")
+        assert run(tmp_path, *argv, answers="y\n")[0] == 0
+    ids = [e.short for e in stored(tmp_path).entries]
+    code, out, _ = run(tmp_path, "add", "--rule", "no-local-step", "--contains", "new", "--reason", "r", answers="y\n")
+    assert code == 0 and len(ids) == 30
+    assert all(f"keep {entry_id}" in out for entry_id in ids)
+    assert all(f"reason number {number}" in out for number in range(30))
+    code, out, _ = run(tmp_path, "remove", ids[0], answers="y\n")
+    assert code == 0 and all(f"keep {entry_id}" in out for entry_id in ids[1:])
+
+
+def test_expired_entries_are_dropped_by_the_next_change_and_do_not_count_against_the_cap(
+    tmp_path: Path, signed: list[str]
+) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    later = NOW + dt.timedelta(days=9)  # past the 7 day expiry
+    code = cli.main(
+        ["exempt", "add", "--rule", "no-local-step", "--contains", "y", "--reason", "r"],
+        env={"HOME": str(tmp_path), "SAFO_EXEMPTIONS": str(tmp_path / FILE)},
+        out=Terminal(),
+        err=io.StringIO(),
+        stdin=Terminal("y\n"),
+        now=later,
+    )
+    assert code == 0
+    assert [e.rule for e in exemptions.load(tmp_path / FILE, later.date()).everything] == ["no-local-step"]
+
+
+# -- round 3: an agent session cannot sign ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("marker", ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"])
+@pytest.mark.parametrize("action", ["add", "remove"])
+def test_add_and_remove_refuse_inside_an_agent_session(
+    tmp_path: Path, signed: list[str], marker: str, action: str
+) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    before, count = (tmp_path / FILE).read_bytes(), len(signed)
+    argv = ADD if action == "add" else ("remove", stored(tmp_path).entries[0].short)
+    env = {"HOME": str(tmp_path), "SAFO_EXEMPTIONS": str(tmp_path / FILE), marker: "1"}
+    err = io.StringIO()
+    code = cli.main(["exempt", *argv], env=env, out=Terminal(), err=err, stdin=Terminal("y\n"), now=NOW)
+    assert code != 0 and "agent session" in err.getvalue()
+    assert (tmp_path / FILE).read_bytes() == before and len(signed) == count
+
+
+def test_list_still_works_inside_an_agent_session(tmp_path: Path, signed: list[str]) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    env = {"HOME": str(tmp_path), "SAFO_EXEMPTIONS": str(tmp_path / FILE), "CLAUDECODE": "1"}
+    out = io.StringIO()
+    assert cli.main(["exempt", "list"], env=env, out=out, err=io.StringIO(), now=NOW) == 0
+
+
+def _proc(root: Path, pid: int, parent: int, comm: str, argv: tuple[str, ...] = (), exe: str = "") -> None:
+    folder = root / str(pid)
+    folder.mkdir(parents=True)
+    (folder / "stat").write_text(f"{pid} ({comm}) S {parent} 1 1 0\n")
+    (folder / "comm").write_text(comm + "\n")
+    (folder / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv))
+    if exe:
+        (folder / "exe").symlink_to(exe)
+
+
+def test_the_ancestor_walk_finds_the_claude_cli_and_refuses_an_unreadable_chain(tmp_path: Path) -> None:
+    root = tmp_path / "proc"
+    _proc(root, 500, 400, "python3", ("python3", "-m", "safo"))
+    _proc(root, 400, 300, "bash", ("-bash",))
+    _proc(root, 300, 200, "2.1.5", ("2.1.5",), "/home/u/.local/share/claude/versions/2.1.5")
+    _proc(root, 200, 1, "tmux", ("tmux",))
+    assert exempt._agent_ancestor(str(root), 500) is True  # a claude binary, named by its install directory
+    (root / "300" / "exe").unlink()
+    (root / "300" / "exe").symlink_to("/usr/bin/zsh")
+    (root / "300" / "comm").write_text("zsh\n")
+    (root / "300" / "cmdline").write_bytes(b"zsh")
+    assert exempt._agent_ancestor(str(root), 500) is False  # a plain login chain
+    (root / "400" / "stat").unlink()
+    assert exempt._agent_ancestor(str(root), 500) is True  # unreadable: refuse
+    assert exempt._agent_ancestor(str(tmp_path / "missing"), 500) is True
+
+
+@pytest.mark.parametrize("argv", [("node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"), ("claude",)])
+def test_the_claude_cli_is_recognized_by_name_or_script(tmp_path: Path, argv: tuple[str, ...]) -> None:
+    root = tmp_path / "proc"
+    _proc(root, 500, 400, "python3")
+    _proc(root, 400, 1, argv[0], argv)
+    assert exempt._agent_ancestor(str(root), 500) is True
+
+
+def test_the_touch_prompt_shows_what_is_signed(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(approve, "_signing_environment", lambda *a, **k: shown.append(a) or {})
+    argv = ("add", "--rule", "no-issue", "--contains", "needle text", "--reason", "because of this", "--days", "3")
+    assert run(tmp_path, *argv, answers="y\n")[0] == 0
+    label, digest = shown[0][1], shown[0][2]
+    assert all(word in label for word in ("no-issue", "substring=needle text", "3d", "because of this"))
+    assert len(digest) == 64  # the dialog shows its first 12 characters beside the expiry
+
+
+# -- round 3: one digest is one exact dispatch -----------------------------------------------------------------------
+
+
+def test_the_digest_command_prints_the_digest_the_guard_compares(tmp_path: Path) -> None:
+    brief = tmp_path / "brief.txt"
+    brief.write_text("issue: a/b#1\nrun it\n")
+    code, out, _ = run(
+        tmp_path, "digest", "--brief-file", str(brief), "--model", "sonnet", "--subagent-type", "general"
+    )
+    assert code == 0
+    assert out.strip() == exemptions.brief_digest("issue: a/b#1\nrun it\n", "sonnet", "general")
+    assert out.strip() != exemptions.brief_digest("issue: a/b#1\nrun it\n")  # the model and type are part of it
+    assert run(tmp_path, "digest")[0] != 0
+
+
+def test_add_with_a_brief_file_scopes_to_the_prompt_model_and_subagent_type(tmp_path: Path, signed: list[str]) -> None:
+    brief = tmp_path / "brief.txt"
+    brief.write_text("run it")
+    argv = ("add", "--rule", "gemini-paid", "--brief-file", str(brief), "--model", "sonnet", "--subagent-type", "g")
+    assert run(tmp_path, *argv, "--reason", "r", answers="y\n")[0] == 0
+    (entry,) = stored(tmp_path).entries
+    assert entry.value == exemptions.brief_digest("run it", "sonnet", "g")
+
+
+@pytest.mark.parametrize("action", ["add", "remove"])
+def test_add_and_remove_refuse_when_the_process_tree_shows_the_claude_cli(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    count = len(signed)
+    monkeypatch.setattr(exempt, "_agent_ancestor", lambda *a, **k: True)
+    argv = ADD if action == "add" else ("remove", stored(tmp_path).entries[0].short)
+    code, _, err = run(tmp_path, *argv, answers="y\n")
+    assert code != 0 and "agent session" in err and len(signed) == count

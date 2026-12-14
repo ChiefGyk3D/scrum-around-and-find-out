@@ -36,12 +36,14 @@ from safo.guardlog import RULE_IDS, config_dir
 
 PURPOSE = "safo-exemption-v1"
 MANIFEST_PURPOSE = "safo-exemption-manifest-v1"
+BRIEF_PURPOSE = "safo-exemption-brief-v1"
 FILE_NAME = "exemptions.yaml"
 ENV_PATH = "SAFO_EXEMPTIONS"
 MAX_FILE_BYTES = 262_144
 MAX_STATE_BYTES = 262_144
 MAX_CONSUMED = 1024
-MAX_ENTRIES = 64
+MAX_ENTRIES = 64  # live (not yet expired) entries
+MAX_ROWS = 256  # every row, expired ones included, until the next add or remove prunes them
 MAX_SUBSTRING = 200
 MAX_REASON = 300
 MAX_DAYS = 30
@@ -70,6 +72,7 @@ NEVER_EXEMPT = (
 )
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 
+EXPIRED = "expired"
 NOTICE_INVALID = (
     "SAFO exemptions: the exemptions file is unreadable or invalid, so no exemption applies (run safo exempt list)"
 )
@@ -264,7 +267,7 @@ def _parse_manifest(raw: object) -> Manifest:
         raise ExemptionFileError("the manifest generation is not a positive whole number")
     if (
         type(idents) is not list
-        or len(idents) > MAX_ENTRIES
+        or len(idents) > MAX_ROWS
         or any(type(i) is not str or _HEX64.fullmatch(i) is None for i in idents)
         or len(set(idents)) != len(idents)
     ):
@@ -283,9 +286,11 @@ def parse(text: str, today: dt.date) -> Loaded:
 
     try:
         data = _safe_load(text, "exemptions file")
-    except ConfigError:
+    except (ConfigError, ValueError, UnicodeError):  # an impossible date (2026-13-45) is a ValueError from the loader
         return Loaded(
-            file_problem="the file is not valid YAML, or repeats a key, or uses an alias or anchor", present=True
+            file_problem="the file is not valid YAML, or repeats a key, or uses an alias or anchor, or has an "
+            "impossible date",
+            present=True,
         )
     if (
         type(data) is not dict
@@ -298,8 +303,8 @@ def parse(text: str, today: dt.date) -> Loaded:
             file_problem="the top level must be version: 1, exemptions: [...] and the signed manifest", present=True
         )
     rows = data["exemptions"]
-    if type(rows) is not list or len(rows) > MAX_ENTRIES:
-        return Loaded(file_problem=f"exemptions must be a list of at most {MAX_ENTRIES} entries", present=True)
+    if type(rows) is not list or len(rows) > MAX_ROWS:
+        return Loaded(file_problem=f"exemptions must be a list of at most {MAX_ROWS} entries", present=True)
     manifest: Manifest | None = None
     try:
         parsed = [_parse_entry(row, number) for number, row in enumerate(rows, 1)]
@@ -307,6 +312,8 @@ def parse(text: str, today: dt.date) -> Loaded:
             manifest = _parse_manifest(data["manifest"])
     except ExemptionFileError as err:
         return Loaded(file_problem=str(err), present=True)
+    if sum(1 for e in parsed if e.expires >= today) > MAX_ENTRIES:
+        return Loaded(file_problem=f"the file holds more than {MAX_ENTRIES} live entries", present=True)
     if parsed and manifest is None:
         return Loaded(file_problem="entries need a signed manifest, and there is none", present=True)
     keys = [(e.rule, e.match, e.value) for e in parsed]
@@ -336,7 +343,7 @@ def problem_with(entry: Entry, today: dt.date, manifest: Manifest | None) -> str
     if entry.expires < entry.created:
         return "expires before it was created"
     if entry.expires < today:
-        return "expired"
+        return EXPIRED
     if entry.expires > today + dt.timedelta(days=MAX_DAYS) or entry.expires > entry.created + dt.timedelta(
         days=MAX_DAYS
     ):
@@ -458,15 +465,19 @@ def pin(
     return True
 
 
-def brief_digest(prompt: str) -> str:
-    """The digest an entry's `digest` scope names: SHA-256 of the exact prompt text, UTF-8, as lowercase hex."""
-    return hashlib.sha256(prompt.encode("utf-8", "surrogatepass")).hexdigest()
+def brief_digest(prompt: str, model: str = "", subagent_type: str = "") -> str:
+    """The digest an entry's `digest` scope names: SHA-256, as lowercase hex, of the prompt, the model and the subagent
+    type exactly as the dispatch carries them (an absent field is the empty string), so one digest is one exact
+    dispatch. The three are joined as length-prefixed UTF-8, so no text in one can pass for another."""
+    parts = (BRIEF_PURPOSE, prompt, model, subagent_type)
+    blob = b"".join(len(raw).to_bytes(8, "big") + raw for raw in (p.encode("utf-8", "surrogatepass") for p in parts))
+    return hashlib.sha256(blob).hexdigest()
 
 
-def applies(entry: Entry, prompt: str) -> bool:
+def applies(entry: Entry, prompt: str, model: str = "", subagent_type: str = "") -> bool:
     """Whether the entry's scope covers this brief. A literal compare in every case; no pattern is ever compiled."""
     if entry.match == "digest":
-        return brief_digest(prompt) == entry.value
+        return brief_digest(prompt, model, subagent_type) == entry.value
     if entry.match == "substring":
         return entry.value in prompt
     from safo import tracking
@@ -527,6 +538,8 @@ def apply(
     deadline: float | None = None,
     verify: Callable[..., Any] | None = None,
     path: Path | None = None,
+    model: str = "",
+    subagent_type: str = "",
 ) -> Outcome:
     """Remove from `verdict` the rules an owner-signed entry exempts. Does nothing, and costs nothing, for a clean
     verdict. A rule that can never be exempted, or an approval gate that would deny, leaves the whole verdict alone.
@@ -543,12 +556,15 @@ def apply(
     notices: list[tuple[str, str]] = []
     if loaded.file_problem:
         return _fail(verdict, notices, NOTICE_INVALID)
-    if loaded.problems:
-        count = len(loaded.problems)
+    shown = [
+        item for item in loaded.ignored if item[1] != EXPIRED
+    ]  # an expired entry is not news: count live ones only
+    if shown:
+        count = len(shown)
         notices.append((NOTICE_IGNORED.format(count, "y" if count == 1 else "ies"), "exemption-ignored"))
     matches: dict[str, Entry] = {}
     for rule in rules:
-        found = next((e for e in loaded.entries if e.rule == rule and applies(e, prompt)), None)
+        found = next((e for e in loaded.entries if e.rule == rule and applies(e, prompt, model, subagent_type)), None)
         if found is not None:
             matches[rule] = found
     if not matches or where is None or loaded.manifest is None:
@@ -614,9 +630,13 @@ _PLAIN_READ = re.compile(
 )
 # Spellings of the config directory or the files in it, found in the command text (quotes, backslashes and spaces
 # removed first): a glob or variable segment under .config, and a cd into .config, are refused on their own.
-_DIR_WORDS = ("exemptions", ".config/safo", "XDG_CONFIG_HOME", "SAFO_EXEMPTIONS")
+_DIR_WORDS = (".config/safo", "XDG_CONFIG_HOME", "SAFO_EXEMPTIONS")
+_PROTECTED_NAMES = (FILE_NAME, "exemptions.state", "exemptions.bak")  # the lock files carry these as a prefix
 _GLOB_UNDER_CONFIG = re.compile(r"\.config\b[^\s;&|]*[*?\[{$]")
 _CD_INTO_CONFIG = re.compile(r"\b(?:cd|pushd)\s+[^;&|]*\.config")
+# An agent has no business signing or removing exemptions: the command is refused outright when it runs `safo exempt
+# add` or `safo exempt remove` (the command itself also refuses a session that looks like an agent's).
+_EXEMPT_CHANGE = re.compile(r"\bsafo(?:\.cli)?\b[^;&|\n]*\bexempt\s+(?:add|remove)\b")
 
 
 def _same(candidate: object, targets: list[Path], folder: Path | None) -> bool:
@@ -661,8 +681,15 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     command = tool_input.get("command")
     if not isinstance(command, str):
         return False
+    return command_writes(command, files, folder)
+
+
+def command_writes(command: str, files: list[Path], folder: Path | None) -> bool:
+    """The Bash text check on one command string (see writes_exemptions)."""
+    if _EXEMPT_CHANGE.search(command):
+        return True
     squeezed = re.sub(r"[\"'\\\s]", "", command)
-    words = set(_DIR_WORDS)
+    words = {*_DIR_WORDS, *_PROTECTED_NAMES}
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}
         words |= {str(p) for p in (*files, folder)}
@@ -670,3 +697,19 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     if not (named or _GLOB_UNDER_CONFIG.search(command) or _CD_INTO_CONFIG.search(command)):
         return False
     return _PLAIN_READ.fullmatch(command.strip()) is None
+
+
+_BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
+_U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def oversized_event_writes(raw: bytes, env: Mapping[str, str]) -> bool:
+    """For an event over the size cap, whose JSON cannot be parsed whole: True when its bytes are a Bash event that
+    names the protected files, by the same text check as a parsed command (\\uXXXX escapes are undone first, and
+    quotes and backslashes are squeezed out as always). An oversized event is not read past its first bytes here."""
+    text = raw.decode("utf-8", "replace")
+    if _BASH_EVENT.search(text) is None:
+        return False
+    text = _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    files, folder = protected_paths(env)
+    return command_writes(text, files, folder)

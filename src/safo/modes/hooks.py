@@ -1490,6 +1490,21 @@ def refuse_exemption_write(ctx: LocalContext, payload: dict[str, Any]) -> None:
         raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
 
 
+def refuse_oversized_exemption_write(ctx: LocalContext, raw: bytes) -> None:
+    """An event over the size cap that is a Bash call naming the owner's exemptions files is denied, not let through on
+    the degraded path. Same defense in depth as `refuse_exemption_write`: its own failure allows the call."""
+    if len(raw) <= MAX_BYTES:
+        return
+    try:
+        from safo import exemptions
+
+        refused = exemptions.oversized_event_writes(raw, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
+
+
 def apply_exemptions(
     ctx: LocalContext, tool_input: dict[str, Any], verdict: Any, decide_by: float
 ) -> tuple[Any, tuple[str, ...], list[tuple[str, str]]]:
@@ -1500,8 +1515,15 @@ def apply_exemptions(
 
         prompt = tool_input.get("prompt")
         today = ctx.now.astimezone(dt.UTC).date()
+        model, kind = tool_input.get("model"), tool_input.get("subagent_type")
         result = exemptions.apply(
-            verdict, prompt if isinstance(prompt, str) else "", ctx.env, today, deadline=decide_by - 1.0
+            verdict,
+            prompt if isinstance(prompt, str) else "",
+            ctx.env,
+            today,
+            deadline=decide_by - 1.0,
+            model=model if isinstance(model, str) else "",
+            subagent_type=kind if isinstance(kind, str) else "",
         )
         return result.verdict, result.exempted, list(result.notices)
     except Exception:
@@ -1551,6 +1573,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise GeminiEventDeny("input-oversize", _TOO_LARGE) from None
         if found == "slow":
             raise GeminiEventDeny("input-oversize", _UNVERIFIABLE) from None
+        refuse_oversized_exemption_write(ctx, raw)
         raise
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
