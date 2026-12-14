@@ -14,6 +14,8 @@ METER_LABELS = {
 
 FINAL_ROUTING_TABLE = """## Routing table
 
+Use `class: live-host` only for work that needs network access, a live host, or a real install. Keep ordinary code work in its usual class. `live-host` routes to Claude (C) in every pace mode and never reaches the cyber tier.
+
 Screening evidence below is from five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
 
 | Task class | Recommended | Fallback | Pace rule (0.9x or higher) | Evidence |

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from safo import bounded, pace
+from safo.cyber_tier import may_use_cyber_tier
 
 RESETS = 1_800_000_000.0
 STEP = pace.STEP_DOWN_GAP_SECONDS
@@ -708,3 +709,24 @@ def test_concurrent_decisions_serialize_state(tmp_path: Path, monkeypatch: pytes
     second.join(3)
     assert not first.is_alive() and not second.is_alive()
     assert pace.read_json(state) == {"updated": 2}
+
+
+@pytest.mark.parametrize("mode", [*pace.MODES, "invalid"])
+def test_live_host_stays_on_claude(mode: str) -> None:
+    assert not may_use_cyber_tier("live-host")
+    assert pace.route("live-host", mode) == "C"
+
+
+def test_existing_pace_routes() -> None:
+    expected = {
+        "public-copy": "XXXXX",
+        "text-local": "LLLLL",
+        "implementer-specified": "CXXXX",
+        "second-review": "CXXXX",
+        "mechanical": "CCCLX",
+        "design-judgment": "CCCCC",
+        "web-read": "CCCCC",
+        "merge-ci-wait": "SSSSS",
+    }
+    for cls, letters in expected.items():
+        assert "".join(pace.route(cls, mode) for mode in pace.LADDER) == letters

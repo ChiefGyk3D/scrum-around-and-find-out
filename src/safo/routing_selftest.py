@@ -72,6 +72,7 @@ CASES = (
         "C",
         subagent_type="implementer",
     ),
+    Case("live-host", "lockdown", "class: live-host", "sonnet", "allow", (), "C", subagent_type="implementer"),
     Case("type-reviewer", "normal", "class: second-review", "sonnet", "allow", (), "C", subagent_type="reviewer"),
     Case(
         "type-unlisted",
@@ -103,6 +104,7 @@ PINNED_ROUTES = {
     "second-review": ("C", "X", "X", "X", "X"),
     "mechanical": ("C", "C", "C", "L", "X"),
     "design-judgment": ("C", "C", "C", "C", "C"),
+    "live-host": ("C", "C", "C", "C", "C"),
     "web-read": ("C", "C", "C", "C", "C"),
     "merge-ci-wait": ("S", "S", "S", "S", "S"),
 }
