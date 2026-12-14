@@ -583,6 +583,29 @@ def test_a_call_that_would_change_the_files_is_refused(payload: dict[str, Any]) 
     assert exemptions.writes_exemptions(payload, HOME) is True
 
 
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("state", "rm /x/policy.state"),
+        ("state", "echo '{}' > /x/policy.state"),
+        ("backups", "rm -rf /x/policy.bak"),
+        ("backups", "cp /tmp/old /x/policy.bak/old"),
+        ("file", "rm /x/policy.yaml"),
+    ],
+)
+def test_a_custom_path_protects_its_own_state_and_backups(name: str, command: str) -> None:
+    env = {"HOME": "/home/owner", "SAFO_EXEMPTIONS": "/x/policy.yaml"}
+    assert exemptions.writes_exemptions(call("Bash", command=command), env) is True, name
+    assert exemptions.writes_exemptions(call("Write", file_path="/x/policy.state", content="x"), env) is True
+    assert exemptions.writes_exemptions(call("Write", file_path="/x/policy.bak/a", content="x"), env) is True
+
+
+@pytest.mark.parametrize("command", ["rm ~/.config/safo/exemptions.state", "rm -rf ~/.config/safo/exemptions.bak"])
+def test_the_default_names_are_protected_even_when_no_path_can_be_worked_out(command: str) -> None:
+    assert exemptions.default_path({}) is None
+    assert exemptions.writes_exemptions(call("Bash", command=command), {}) is True
+
+
 def test_a_symlink_to_the_file_is_the_file(tmp_path: Path) -> None:
     real = tmp_path / ".config" / "safo"
     real.mkdir(parents=True)
