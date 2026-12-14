@@ -183,7 +183,7 @@ def test_a_forced_scan_overrun_through_the_real_hook_is_a_deny_inside_the_budget
     agents = agents_file(tmp_path / "agents.yaml")
     set_mode(_private_home, "warn")
     set_probe(_private_home, reachable=False, agents=agents)
-    env = {"SAFO_EXEMPTIONS": str(path), "XDG_RUNTIME_DIR": str(run)}
+    env = {"SAFO_EXEMPTIONS": str(path), "XDG_RUNTIME_DIR": str(run), "SAFO_GUARD_TIMEOUT": "60"}
     began = time.monotonic()
     out, log = run_real(_private_home, tmp_path, dispatch(prompt=prompt, tracked=False), env)
     elapsed = time.monotonic() - began
@@ -300,6 +300,9 @@ def test_touches_that_outlast_the_watchdog_point_still_exempt_through_the_real_h
     monkeypatch.setattr(exempt_touch, "sign", slow_touch)
     began = time.monotonic()
     out, _ = run_real(
-        _private_home, tmp_path, dispatch(prompt=PAID_BRIEF, tracked=False), {"SAFO_EXEMPTIONS": str(path)}
+        _private_home,
+        tmp_path,
+        dispatch(prompt=PAID_BRIEF, tracked=False),
+        {"SAFO_EXEMPTIONS": str(path), "SAFO_GUARD_TIMEOUT": "60"},
     )
     assert time.monotonic() - began > 12.0 and "permissionDecision" not in out, out[:300]

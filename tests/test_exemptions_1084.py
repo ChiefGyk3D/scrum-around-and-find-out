@@ -756,7 +756,7 @@ def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once
     agents = agents_file(tmp_path / "agents.yaml")
     set_mode(_private_home, "warn")
     set_probe(_private_home, reachable=False, agents=agents)
-    env = {"SAFO_EXEMPTIONS": str(path)}
+    env = {"SAFO_EXEMPTIONS": str(path), "SAFO_GUARD_TIMEOUT": "20"}
     event = dispatch(prompt=prompt, tracked=False)
     first, _ = run_real(_private_home, tmp_path, event, env)
     assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"  # no key prompt can be shown here

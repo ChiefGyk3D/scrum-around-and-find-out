@@ -80,6 +80,8 @@ from safo.hooks import (
     decide,
     guard_forms,
     guard_output,
+    guard_timeout_report,
+    installed_guard_timeout,
     is_safo_path,
     log_record,
     merge_hint_signature,
@@ -953,9 +955,19 @@ def decision_margin(total: float) -> float:
     return min(max(2.0, 0.1 * total), 0.4 * total)
 
 
+_installed_timeout: int | None = None  # what the installed entry declares, set for the life of one guard run
+
+
+def budget_total() -> float:
+    """The hook's whole budget in seconds: GUARD_TIMEOUT_SECONDS, or less when the installed entry declares less (an
+    old 10 s entry). Every deadline of a guard run is measured from this, never from the constant alone."""
+    total = float(GUARD_TIMEOUT_SECONDS)
+    return total if _installed_timeout is None else min(float(_installed_timeout), total)
+
+
 def limit_point(begun: float) -> float:
     """No wait of the guard ends after this: the host's timeout less LIMIT_MARGIN_SECONDS, from the process start."""
-    return begun + float(GUARD_TIMEOUT_SECONDS) - LIMIT_MARGIN_SECONDS
+    return begun + budget_total() - LIMIT_MARGIN_SECONDS
 
 
 def touch_point(begun: float) -> float:
@@ -973,7 +985,7 @@ def budget_points(begun: float) -> tuple[float, float, float]:
       (a tenth of a small budget) is left to compute and write the line (10 s: 7 s);
     - hard: the post-delivery work (log, markers) is waited for until here: total - 1 s (10 s: 9 s), plus
       POST_GRACE_SECONDS, which is still before the host's timeout."""
-    total = float(GUARD_TIMEOUT_SECONDS)
+    total = budget_total()
     decide_by = begun + total - decision_margin(total)
     return decide_by - min(1.0, 0.1 * total), decide_by, begun + total - LOG_MARGIN_SECONDS
 
@@ -1534,6 +1546,17 @@ def apply_exemptions(
         model, kind = tool_input.get("model"), tool_input.get("subagent_type")
         until = touch_by if touch_by is not None else decide_by
         found: list[Any] = []
+
+        def ask(payload: str, label: str, timeout: float) -> str | None:
+            needed = dispatch_hooks.GUARD_TIMEOUT_SECONDS
+            if _installed_timeout is not None and _installed_timeout < needed:  # never start a prompt that cannot end
+                raise exemptions.TouchRefused(
+                    f"the installed guard hook allows {_installed_timeout} s, not the {needed} s a key touch needs; "
+                    f'set "timeout": {needed} on the guard hook and "env": {{"SAFO_GUARD_TIMEOUT": "{needed}"}} in '
+                    "settings.json (safo hooks status shows it)"
+                )
+            return exempt_touch.sign(ctx, payload, label, timeout)
+
         if run is not None:  # the watchdog waits for the touch, but never past the point the decision is due
             run.wake_at = max(run.wake_at, min(until + EXEMPT_JOIN_GRACE_SECONDS + 0.25, decide_by - 0.25))
 
@@ -1549,7 +1572,7 @@ def apply_exemptions(
                         model=model if isinstance(model, str) else "",
                         subagent_type=kind if isinstance(kind, str) else "",
                         now=ctx.now,
-                        touch=lambda payload, label, timeout: exempt_touch.sign(ctx, payload, label, timeout),
+                        touch=ask,
                         touch_deadline=until,
                     )
                 )
@@ -1724,14 +1747,14 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 repo,
                 approval_check=approval_checker(ctx),
                 terms=private_terms_provider,
-                deadline=min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)),
+                deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
                 confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
             )
 
         if approval_may_be_required(payload["tool_input"], doc):
             done, result = run_bounded(
                 check,
-                max(0.0, min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)) - time.monotonic()),
+                max(0.0, min(decide_by - 1.5, begun + 0.6 * budget_total()) - time.monotonic()),
                 run,
             )
             if not done or result is None:
@@ -1957,7 +1980,7 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
     if not WATCHDOG_ENABLED:
         return
     decide_by = run.decide_by if run.decide_by is not None else begun
-    wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
+    wake = min(decide_by - 1.0, begun + 0.7 * budget_total())
 
     def watch() -> None:
         while True:
@@ -1989,6 +2012,15 @@ def delivery_warning(ctx: LocalContext) -> None:
 
 
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
+    global _installed_timeout
+    _installed_timeout = installed_guard_timeout(ctx.env)
+    try:
+        return _run_guard(ctx, args, begun, run)
+    finally:
+        _installed_timeout = None
+
+
+def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
     begun = time.monotonic() if begun is None else begun
     run = run or Run()
     _, run.decide_by, run.hard = budget_points(begun)
@@ -2065,7 +2097,7 @@ def process_begun(now: float) -> float:
     """Where the guard's budget starts: the process start when the real entry armed the clock and that start is recent
     (under one whole budget old), otherwise now (a test calling main() in a long-lived process)."""
     started = process_started
-    if started is not None and 0.0 <= now - started <= float(GUARD_TIMEOUT_SECONDS):
+    if started is not None and 0.0 <= now - started <= budget_total():
         return started
     return now
 
@@ -2390,6 +2422,11 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
+    try:
+        _matches, text = guard_timeout_report(read_settings(given.resolve()), ctx.env)
+        ctx.say(f"  guard timeout: {text}")
+    except (ConfigError, OSError, AttributeError, TypeError):
+        ctx.say("  guard timeout: unknown (settings unreadable)")
     try:
         settings = read_settings(given.resolve())
         groups = settings.get("hooks", {}).get("PreToolUse", [])
