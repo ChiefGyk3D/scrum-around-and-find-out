@@ -38,9 +38,9 @@ COMMON += ["--color", "never", "--json"]
 
 def expected(cls: str, root: str, out: str) -> list[str]:
     sandbox, model, tier, net = {
-        "implementer": ("workspace-write", "gpt-6.1-terra", [], ["-c", "sandbox_workspace_write.network_access=false"]),
-        "review": ("read-only", "gpt-6.1-terra", [], []),
-        "copy": ("read-only", "gpt-6.1-terra", [], []),
+        "implementer": ("workspace-write", "gpt-6.3-astra", [], ["-c", "sandbox_workspace_write.network_access=false"]),
+        "review": ("read-only", "gpt-6.3-astra", [], []),
+        "copy": ("read-only", "gpt-6.3-astra", [], []),
         "security": ("read-only", "gpt-6-sol", ["--cyber-access-program", "daybreak_blue", "-c", "daybreak=true"], []),
         "security-report": (
             "read-only",
@@ -1135,7 +1135,7 @@ def test_one_ledger_row_per_run_with_counts_and_a_hash_only(world: World) -> Non
         "ts", "class", "model", "sandbox", "tier", "exit", "codex_exit", "seconds", "prompt_bytes", "prompt_sha256",
         "run", "status", "confined",
     }  # fmt: skip
-    assert first["class"] == "review" and first["model"] == "gpt-6.1-terra" and first["tier"] == "none"
+    assert first["class"] == "review" and first["model"] == "gpt-6.3-astra" and first["tier"] == "none"
     assert second["class"] == "security" and second["tier"] == "daybreak_blue"
     assert first["prompt_bytes"] == len(data)
     assert first["prompt_sha256"] == hashlib.sha256(data).hexdigest()
