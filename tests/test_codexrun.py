@@ -1626,11 +1626,24 @@ def test_web_refuses_secret_assignment(world: World) -> None:
     refused(world, go(world, "web", prompt=world.write_prompt("public-only: docs\nAPI_TOKEN=value")))
 
 
-def test_web_refuses_caller_config(world: World) -> None:
-    prompt = world.write_prompt("public-only: docs\n")
-    before = codexrun.build_argv("/codex", "web", "/empty", "/result")
-    refused(world, go(world, "web", "-c", 'web_search="live"', prompt=prompt))
-    assert codexrun.build_argv("/codex", "web", "/empty", "/result") == before
+@pytest.mark.parametrize("extra", [
+    ["-c", 'web_search="live"'],
+    ["-c", "features.shell_tool=true"],
+    ["-c", "daybreak=true"],
+])
+def test_web_check_tier_refuses_caller_web_setting(extra: list[str]) -> None:
+    """Calls check_tier directly, past the parser: only its own web-setting guard can stop a tampered argv."""
+    argv = codexrun.build_argv("/codex", "web", "/empty", "/result")
+    codexrun.check_tier("web", argv)
+    tampered = [*argv[: argv.index("-C")], *extra, *argv[argv.index("-C") :]]
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.check_tier("web", tampered)
+
+
+def test_web_check_tier_refuses_caller_web_search_for_other_class() -> None:
+    argv = codexrun.build_argv("/codex", "implementer", "/empty", "/result")
+    with pytest.raises(codexrun.CodexRunError, match="web search"):
+        codexrun.check_tier("implementer", [*argv[:1], "-c", 'web_search="live"', *argv[1:]])
 
 
 def test_web_refuses_cyber_tier() -> None:
