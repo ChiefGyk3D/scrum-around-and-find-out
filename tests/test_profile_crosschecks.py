@@ -117,7 +117,7 @@ def test_a_gated_agent_in_a_shape_needs_a_reviewer_that_is_not_itself() -> None:
     d["shapes"]["small-mechanical-pr"]["reviewer"] = []
     rejects(d, r"shapes\.small-mechanical-pr\.reviewer: needs a reviewer because copilot has a review_gate")
     d["shapes"]["small-mechanical-pr"]["reviewer"] = ["copilot"]
-    rejects(d, r"shapes\.small-mechanical-pr\.reviewer: copilot cannot review its own work")
+    rejects(d, r"shapes\.small-mechanical-pr\.reviewer: copilot has no distinct reviewer")
     d["shapes"]["small-mechanical-pr"]["reviewer"] = ["claude-sonnet", "copilot"]
     rejects(d, r"cannot review its own work")
 

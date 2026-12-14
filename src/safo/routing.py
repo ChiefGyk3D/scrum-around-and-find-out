@@ -199,18 +199,17 @@ def recommend(
         shape.note,
         CARD_LABELS[chosen.kind],
         chain,
-        tuple(
-            ReviewGate(
-                candidate,
-                candidate != chosen.id and not tripped(doc, candidate, headroom),
-                "independent reviewer"
-                if candidate != chosen.id and not tripped(doc, candidate, headroom)
-                else "required gate unavailable: ask for a fresh identity or wait",
-            )
-            for candidate in shape.reviewer
-        ),
+        tuple(_review_gate(doc, candidate, chosen, headroom) for candidate in shape.reviewer),
         shape.local_role,
     )
+
+
+def _review_gate(doc: AgentsFile, candidate: str, author: Agent, headroom: Mapping[str, float | None]) -> ReviewGate:
+    if candidate == author.id:
+        return ReviewGate(candidate, False, "same as the author")
+    if tripped(doc, candidate, headroom):
+        return ReviewGate(candidate, False, "short of headroom: wait for a reset")
+    return ReviewGate(candidate, True, "independent reviewer")
 
 
 def _reviewer(
@@ -225,6 +224,8 @@ def _reviewer(
         return candidate, "a fresh reviewer: not the author, with headroom"
     if not shape.reviewer:
         return None, "no review is defined for this shape"
+    if all(candidate == author.id for candidate in shape.reviewer):
+        return None, "every configured reviewer is the author"
     return None, "no other reviewer has headroom: ask the maintainer or wait for a reset"
 
 
