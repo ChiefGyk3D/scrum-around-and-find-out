@@ -35,6 +35,7 @@ from test_exemptions_1084 import (
 )
 
 REAL_VERIFY = geminisign.verify  # the fixture below replaces it by name for each test
+HARDWARE = geminisign.Enrolled("owner", geminisign.HARDWARE_TYPES[0], b"", "", "fp")
 
 
 @pytest.fixture(autouse=True)
@@ -196,7 +197,7 @@ def _runtime(tmp_path: Path) -> tuple[Any, Path]:
 
 def _one_key(monkeypatch: pytest.MonkeyPatch, *, terminal: bool = True) -> None:
     monkeypatch.setattr(approve, "_terminal_available", lambda: terminal)
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", HARDWARE)], []))
 
 
 # -- the real key prompt ---------------------------------------------------------------------------------------------
@@ -207,7 +208,7 @@ def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_ti
 ) -> None:
     asked: list[Any] = []
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
-    keys = [("/k1", "one", None), ("/k2", "two", None)]
+    keys = [("/k1", "one", HARDWARE), ("/k2", "two", HARDWARE)]
     monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: (keys, []))
 
     def fake_sign(handle: str, payload: bytes, namespace: str, env: Any, **kw: Any) -> str:
@@ -225,7 +226,7 @@ def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_ti
 
 def test_the_real_prompt_gives_up_when_no_prompt_can_be_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(approve, "_terminal_available", lambda: False)
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", HARDWARE)], []))
     monkeypatch.setattr(geminisign, "sign", lambda *a, **k: pytest.fail("signing was attempted with no prompt"))
     assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None  # no display and no terminal
 
@@ -240,7 +241,7 @@ def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses
 
     monkeypatch.setattr(approve, "_scan_candidates", none)
     assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) is None
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args, **kw: ([("/k1", "one", HARDWARE)], []))
 
     def refuse(*a: Any, **k: Any) -> str:
         raise gemini.RefusedError("cancelled")
@@ -385,3 +386,12 @@ def test_the_prompt_says_plainly_it_is_an_exemption_use(tmp_path: Path, monkeypa
     assert env["SAFO_ASKPASS_CONTEXT"].startswith("EXEMPTION USE for one dispatch")
     assert "not a model approval" in env["SAFO_ASKPASS_CONTEXT"] and "gemini-paid" in env["SAFO_ASKPASS_CONTEXT"]
     assert len(env["SAFO_ASKPASS_CONTEXT"]) <= 300
+
+
+def test_use_skips_software_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _one_key(monkeypatch)
+    software = geminisign.Enrolled("soft", "ssh-ed25519", b"", "", "fp", allow_software=True)
+    keys = [("/soft", "soft", software), ("/k1", "one", HARDWARE)]
+    monkeypatch.setattr(approve, "_scan_candidates", lambda *a, **kw: (keys, []))
+    monkeypatch.setattr(geminisign, "sign", lambda handle, *a, **kw: handle)
+    assert exempt_touch.sign(_runtime(tmp_path)[0], "{}", "label", 4.0) == "/k1"

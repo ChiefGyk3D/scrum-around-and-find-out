@@ -113,7 +113,9 @@ def sign(ctx: Any, payload: str, label: str, timeout: float) -> str | None:
     with _one_prompt(ctx.env):
         if tty:
             _show(f"{LEAD}: {label}")
-        for handle, _name, _key in candidates:
+        for handle, _name, key in candidates:
+            if not key.hardware:
+                continue
             left = end - time.monotonic()
             if left < MIN_ATTEMPT_SECONDS:
                 return None

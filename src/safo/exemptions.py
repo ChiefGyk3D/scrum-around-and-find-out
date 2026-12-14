@@ -604,8 +604,7 @@ def signature_ok(
     now: dt.datetime | None = None,
     namespace: str | None = None,
 ) -> bool:
-    """True only when an enrolled approval key signed exactly this payload, in `namespace` (the model-approval one
-    unless a use touch says otherwise). Every refusal is False; none escapes."""
+    """Require an enrolled hardware key and user presence for both manifests and per-dispatch signatures."""
     from safo import gemini, geminisign
 
     check = verify or geminisign.verify
@@ -616,7 +615,7 @@ def signature_ok(
     if now is not None:
         extra["now"] = now
     try:
-        check(
+        signer = check(
             trust,
             payload.encode("ascii"),
             armor,
@@ -625,7 +624,13 @@ def signature_ok(
         )
     except (gemini.RefusedError, OSError, ValueError, UnicodeError):
         return False
-    return True
+    # The shared approval roster also permits opted-in software keys. Exemptions never do.
+    return (
+        isinstance(signer, geminisign.Verified)
+        and signer.key_type in geminisign.HARDWARE_TYPES
+        and signer.hardware
+        and signer.user_present is True
+    )
 
 
 def manifest_ok(manifest: Manifest | None, verify: Callable[..., Any] | None = None, **kwargs: Any) -> bool:

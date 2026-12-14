@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from safo import exemptions, gemini, geminisign, hooks
+from safo import exemptions, gemini, geminisign
 from safo.bounded import read_bounded
 from safo.context import LocalContext
 from safo.errors import ConfigError
@@ -302,16 +302,28 @@ def _sign(ctx: LocalContext, args: argparse.Namespace, payload: str, label: str)
     try:
         if approve._explicit_key(ctx, args):
             key = approve._signing_key(ctx, args)
+            # Screen the public handle before asking. Only the verified signature below is authoritative.
+            public = Path(key if key.endswith(".pub") else key + ".pub")
+            try:
+                directory = os.open(public.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    blob = approve._read_pub_blob(directory, public.name)
+                finally:
+                    os.close(directory)
+            except OSError:
+                raise ConfigError("cannot read the hardware key's public handle") from None
+            if not isinstance(blob, bytes) or geminisign._blob_type(blob) not in geminisign.HARDWARE_TYPES:
+                raise ConfigError("an enrolled hardware key is required; nothing was written")
             signature = geminisign.sign(key, data, geminisign.MODEL_APPROVAL_NAMESPACE, env)
-            geminisign.verify(
-                geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
-                data,
-                signature,
-                namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
-            )
-            return signature
-        candidates, skipped = approve._scan_candidates(ctx, args)
-        return approve._sign_first(ctx, candidates, skipped, data, env, expiry)
+        else:
+            candidates, skipped = approve._scan_candidates(ctx, args)
+            hardware = [candidate for candidate in candidates if candidate[2].hardware]
+            if not hardware:
+                raise ConfigError("no enrolled hardware key available; nothing was written")
+            signature = approve._sign_first(ctx, hardware, skipped, data, env, expiry)
+        if not exemptions.signature_ok(payload, signature):
+            raise ConfigError("a verified hardware key touch is required; nothing was written")
+        return signature
     except gemini.RefusedError as failure:
         raise ConfigError(f"not signed; nothing was written: {str(failure).split(';')[0]}") from None
 

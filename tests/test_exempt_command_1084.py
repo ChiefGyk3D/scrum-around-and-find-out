@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import io
 import stat
@@ -32,7 +33,14 @@ def signed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(approve, "_terminal_available", lambda: True)
     monkeypatch.setattr(exempt, "_agent_ancestor", lambda *a, **k: False)  # the test run is itself under an agent
     monkeypatch.setattr(geminisign, "verify", stand_in_verify)
-    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k", "key-a", None)], []))
+    monkeypatch.setattr(
+        approve,
+        "_scan_candidates",
+        lambda ctx, args: (
+            [("/k", "key-a", geminisign.Enrolled("key-a", geminisign.HARDWARE_TYPES[0], b"", "", "fp"))],
+            [],
+        ),
+    )
 
     def first(ctx: Any, candidates: Any, skipped: Any, payload: bytes, env: Any, expiry: Any) -> str:
         covered.append(payload.decode("ascii"))
@@ -575,3 +583,51 @@ def test_there_is_no_use_action_any_more(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         run(tmp_path, "use", "--rule", "gemini-paid", "--digest", DIGEST)
     assert not exemptions.state_path(tmp_path / FILE).parent.joinpath("exemptions.use").exists()
+
+
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_software_signature_never_written(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch, remove: bool, explicit: bool
+) -> None:
+    from test_exemptions_1084 import entry_for_today
+
+    entry = entry_for_today(value="existing scope")
+    loaded = exemptions.Loaded(entries=(entry,), everything=(entry,), manifest=exemptions.Manifest(1, (entry.ident,)))
+    monkeypatch.setattr(exempt, "_load_for_change", lambda *a: (loaded, exemptions.State()))
+    monkeypatch.setattr(exempt, "_write", lambda *a: pytest.fail("software signature reached the writer"))
+    args = ("remove", entry.short) if remove else ADD
+    if explicit:
+        # A hardware public handle must not excuse a different key actually signing.
+        public = tmp_path / "owner.pub"
+        kind = geminisign.HARDWARE_TYPES[0].encode()
+        blob = len(kind).to_bytes(4, "big") + kind + b"\x00\x00\x00\x20" + bytes(32) + b"\x00\x00\x00\x04ssh:"
+        public.write_bytes(kind + b" " + base64.b64encode(blob))
+        args = (*args, "--key", str(public))
+        monkeypatch.setattr(geminisign, "sign", lambda key, data, *a: armor_for(data.decode("ascii")))
+
+    def verify(trust: object, payload: bytes, armor: str, **kwargs: Any) -> geminisign.Verified:
+        stand_in_verify(trust, payload, armor, **kwargs)
+        return geminisign.Verified("opted-in", "fp", "ssh-ed25519", False, None, None)
+
+    monkeypatch.setattr(geminisign, "verify", verify)
+    code, _, err = run(tmp_path, *args, answers="y\n")
+    assert code != 0 and "hardware" in err
+
+
+def test_add_skips_software_keys(tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    software = geminisign.Enrolled("soft", "ssh-ed25519", b"", "", "fp", allow_software=True)
+    monkeypatch.setattr(approve, "_scan_candidates", lambda *a: ([("/soft", "soft", software)], []))
+    code, _, err = run(tmp_path, *ADD, answers="y\n")
+    assert not signed and code != 0 and "hardware" in err
+
+
+def test_explicit_software_handle_is_never_asked_to_sign(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    public = tmp_path / "software.pub"
+    blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(32)
+    public.write_bytes(b"ssh-ed25519 " + base64.b64encode(blob))
+    monkeypatch.setattr(geminisign, "sign", lambda *a: pytest.fail("software key asked to sign"))
+    code, _, err = run(tmp_path, *ADD, "--key", str(public), answers="y\n")
+    assert code != 0 and "hardware" in err

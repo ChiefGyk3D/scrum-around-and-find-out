@@ -294,6 +294,7 @@ def finite_time(value: Any) -> bool:
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
     optional = {
+        "notice_diagnostic",
         "check_ms",
         "class",
         "pace_mode",
@@ -309,6 +310,11 @@ def valid_record(row: Any) -> bool:
         "outage_exception",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "notice_diagnostic" in row and (
+        row["diagnostic"] != "exempted"
+        or row["notice_diagnostic"] not in ("mode", "timeout", "log-write", "probe", "exemption-ignored")
+    ):
         return False
     if "signer" in row and (
         type(row["signer"]) is not str

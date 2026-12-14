@@ -1283,3 +1283,49 @@ def test_expired_worker_cannot_advance_the_pin(tmp_path: Path, monkeypatch: pyte
     assert reads == 2 and now == 2.0
     assert saved.read_bytes() == original
     assert not result.exempted and result.verdict.rules == ("no-issue",)
+
+
+@pytest.mark.parametrize("use", [False, True])
+@pytest.mark.parametrize("key_type, present", [("ssh-ed25519", None), (geminisign.HARDWARE_TYPES[0], False)])
+def test_exemption_requires_touched_hardware(use: bool, key_type: str, present: bool | None) -> None:
+    def verify(trust: object, payload: bytes, armor: str, **kwargs: Any) -> geminisign.Verified:
+        result = stand_in_verify(trust, payload, armor, **kwargs)
+        return dataclasses.replace(result, key_type=key_type, hardware=key_type.startswith("sk-"), user_present=present)
+
+    entry = paid_entry()
+    if use:
+        assert exemptions.touched(entry, entry.value, NOW, Toucher(), verify) is not None
+    else:
+        manifest = Manifest(1, (entry.ident,))
+        signed = dataclasses.replace(manifest, signature=armor_for(manifest.payload()))
+        assert not exemptions.manifest_ok(signed, verify)
+
+
+@pytest.mark.parametrize("channel", ["context", "log"])
+def test_exemption_alongside_ignored_entry(
+    _private_home: Path, tmp_path: Path, channel: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.agentsfile import load_agents
+    from safo.modes import hooks as mode_hooks
+
+    agents = agents_file(tmp_path / "agents.yaml")
+    doc = load_agents(agents)
+    monkeypatch.setattr(mode_hooks, "load_config", lambda *a: doc)
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    notices = [
+        (exemptions.NOTICE_IGNORED.format(1, "y"), "exemption-ignored"),
+        (exemptions.NOTICE_EXEMPTED.format("no-issue"), "exempted"),
+    ]
+    monkeypatch.setattr(mode_hooks, "apply_exemptions", lambda *a: (verdict(), ("no-issue",), notices))
+    out, rows = run_real(_private_home, tmp_path, dispatch(prompt=hook_brief(), tracked=False))
+    assert "permissionDecision" not in out
+    if channel == "context":
+        context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        assert "ignored" in context
+        assert "owner-signed exemption" in context and "no-issue" in context
+    else:
+        row = rows[-1]
+        assert row["diagnostic"] == "exempted"
+        assert row["notice_diagnostic"] == "exemption-ignored" and guardlog.valid_record(row)
+        assert not guardlog.valid_record(dict(row, notice_diagnostic="arbitrary"))

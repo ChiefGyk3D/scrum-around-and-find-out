@@ -1123,7 +1123,7 @@ def finish(
         data["hookSpecificOutput"]["additionalContext"] = (
             WARNING + " " + json.dumps({"health": "degraded", "diagnostic": shown})
         )
-    elif note:
+    if note:
         context = data["hookSpecificOutput"].get("additionalContext")
         data["hookSpecificOutput"]["additionalContext"] = f"{context} {note}" if context else note
     emit_then_persist(
@@ -1825,7 +1825,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             "configuration: until the next session start no repository is exempt, and a brief without an open issue "
             "line is flagged."
         )
-    if exempt_note and not notices:
+    if exempt_note:
         note = f"{note} {exempt_note}".strip()
     code = notices[0][1] if notices else ""
     record = log_record(
@@ -1833,7 +1833,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     )
     if exempted:  # the row names the rules that were exempted too, so the owner can see each one fire
         record["rules"] = [*record["rules"], *exempted]
-        record["diagnostic"] = code or "exempted"
+        if code:
+            record["notice_diagnostic"] = code
+        record["diagnostic"] = "exempted"
     finish(
         ctx,
         run,
