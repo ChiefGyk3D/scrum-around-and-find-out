@@ -4,7 +4,7 @@
 import re
 from pathlib import Path
 
-from safo import guardlog, hooks, paceroute
+from safo import geminibrief, guardlog, hooks, paceroute
 
 SRC = Path(hooks.__file__).resolve().parent
 
@@ -31,8 +31,8 @@ def _emitted_ids() -> set[str]:
         hooks.LEAD_WAITS,
         hooks.RESEARCH_ROUTE,
         hooks.RESEARCH_LADDER,
-        hooks.GEMINI_PAID,
-        hooks.GEMINI_MATERIAL,
+        geminibrief.GEMINI_PAID,
+        geminibrief.GEMINI_MATERIAL,
         paceroute.PACE_ROUTE,
     }
     return set(hooks.ALWAYS_BLOCK) | constants | _literal_ids()
