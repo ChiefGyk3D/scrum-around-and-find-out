@@ -1061,7 +1061,6 @@ def test_a_deleted_state_file_with_backups_present_fails_closed_even_at_generati
         "cp docs/exemptions.md /tmp/copy.md",
         "mkdir tests/exempt_fixtures",
         "sed -i s/a/b/ src/safo/exemptions.py",
-        "python3 -c 'import safo.exemptions'",
         "git mv src/safo/exemptions.py src/safo/exemptions_old.py",
         "git rm src/safo/exemptions.py",
         "touch tests/test_exemptions_1084.py",
@@ -1172,3 +1171,54 @@ def test_hidden_and_direction_control_characters_are_refused_in_text(tmp_path: P
     path = write(tmp_path / "e.yaml", [make(**over)])
     assert exemptions.load(path, TODAY).file_problem
     assert not exemptions.load(write(tmp_path / "ok.yaml", [make(**{field: "visible text"})]), TODAY).file_problem
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "safo ';' exempt add --rule no-issue",
+        "safo 'a;b' exempt remove abcdef",
+        'safo "|" exempt add',
+        "safo --note '&' exempt   remove abc",
+        "echo safo; safo exempt add --rule no-issue",
+    ],
+)
+def test_exempt_add_is_refused_whatever_separators_are_quoted_around_it(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c 'import safo.exemptions as e; print(e.MAX_DAYS)'",  # a known nuisance: refused
+        "python3 -c \"open('ex'+'emptions.state','w')\"",
+        "python3 -c \"import os; os.remove('exe' 'mpt.state')\"",
+        "perl -e 'unlink glob(\"*/exempt*\")'",
+        "node -e \"require('fs').unlinkSync('exemptions.state')\"",
+        "python3 --version; bash -c 'rm *exempt*'",
+        "python3 -c 'print(1)' # exempt",
+    ],
+)
+def test_an_interpreter_given_code_beside_the_word_exempt_is_refused_whatever_the_scope(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp /tmp/old exempt'ions'.s+tate",
+        "rm exempt,ions.state",
+        'mv x exemp\\tions.st""ate',
+        "rm exemptions.(state)",
+        "cp /tmp/x exempt+ions.yaml",
+    ],
+)
+def test_protected_names_are_found_with_concatenation_characters_removed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    "command", ["python3 -m pytest tests/test_exemptions_1084.py -x", "python3 tests/run.py exemptions"]
+)
+def test_an_interpreter_running_a_file_or_a_module_is_not_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False

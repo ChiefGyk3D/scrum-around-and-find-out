@@ -688,15 +688,9 @@ def _cd_into_config(command: str) -> bool:
 
 
 def _changes_exemptions(squeezed: str) -> bool:
-    """`safo ... exempt add|remove` in one statement, on text with quotes, backslashes and whitespace removed."""
-    for word in ("exemptadd", "exemptremove"):
-        at = squeezed.find(word)
-        while at >= 0:
-            start = squeezed.rfind("safo", 0, at)
-            if start >= 0 and _SEGMENT.search(squeezed, start, at) is None:
-                return True
-            at = squeezed.find(word, at + 1)
-    return False
+    """`safo` and `exempt add` or `exempt remove` anywhere in the text, with quotes, backslashes, whitespace and
+    concatenation characters removed. No statement-separator exception: a quoted separator would fool it."""
+    return "safo" in squeezed and ("exemptadd" in squeezed or "exemptremove" in squeezed)
 
 
 def _exempt_glob(loose: str) -> bool:
@@ -733,10 +727,10 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
     quotes and backslashes removed so that splitting a name does not hide it: a command naming one of the files, or the
     config directory in any spelling found (a path, $XDG_CONFIG_HOME, SAFO_EXEMPTIONS, a glob or variable segment under
-    .config, a cd into it), is refused unless it is one plain read of one literal path. A speed bump for an honest
-    agent, not a sandbox: a spelling this text match does not see gets through. The barrier for entries is the owner's reading of the key prompt and touching the key; the manifest
-    signature makes a hand-made entry worthless. The state file is protected only by these refusals and the
-    owner's permission rules."""
+    .config, a cd into it), is refused unless it is one plain read of one literal path. A speed bump, not a sandbox:
+    a spelling this text match does not see gets through. The barrier for entries is the owner's reading of the key
+    prompt and touching the key; the manifest signature makes a hand-made entry worthless. The state file is
+    protected only by these refusals and the owner's permission rules."""
     files, folder = protected_paths(env)
     name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -758,8 +752,13 @@ _WRITE_VERB = re.compile(
     r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir)(?![\w-])"
     r"|(?<![\w.-])sed\s+(?:-\w*i|--in-place)"
     r"|(?<![\w.-])perl\s+-\w*i"
-    r"|(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
 )
+# An interpreter given code on its command line can build any file name at run time: with "exempt" anywhere in the
+# command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
+_INTERPRETER_CODE = re.compile(
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
+)
+_CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
 _FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
 _REDIRECT = re.compile(r">>?\s*([^\s;&|<>]*)")
 
@@ -776,8 +775,10 @@ def _redirects_into_exempt(text: str) -> bool:
 def command_writes(command: str, files: list[Path], folder: Path | None) -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
     loose = re.sub(r"[\"'\\]", "", command)
-    squeezed = re.sub(r"\s", "", loose)
+    squeezed = _CONCAT.sub("", command)  # quotes, backslashes, spaces and concatenation characters do not hide a name
     if _changes_exemptions(squeezed):
+        return True
+    if "exempt" in squeezed and _INTERPRETER_CODE.search(loose):
         return True
     words = {*_DIR_WORDS, *_PROTECTED_NAMES}
     if files and folder is not None:
