@@ -504,3 +504,60 @@ def test_a_walk_that_includes_the_start_judges_the_named_process_itself(tmp_path
     _proc(root, 4242, 1, "claude", ("claude",))
     assert exempt._agent_ancestor(str(root), 4242, include_start=True) is True
     assert exempt._agent_ancestor(str(root), 4242) is False  # without include_start the process itself is skipped
+
+
+# -- round 5: a change signed against an older generation is refused, not written -------------------------------------
+
+
+def manifest_generation(tmp_path: Path) -> int:
+    manifest = stored(tmp_path).manifest
+    assert manifest is not None
+    return manifest.generation
+
+
+def _interleave(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, other: tuple[str, ...]) -> None:
+    """Run `other` as a complete second command right after the next command has read the file (before it prompts)."""
+    real = exempt._load_for_change
+    state_box = {"armed": True}
+
+    def load_then_let_another_change_win(path: Path, today: dt.date) -> Any:
+        result = real(path, today)
+        if state_box["armed"]:
+            state_box["armed"] = False
+            assert run(tmp_path, *other, answers="y\n")[0] == 0
+        return result
+
+    monkeypatch.setattr(exempt, "_load_for_change", load_then_let_another_change_win)
+
+
+def test_a_stale_add_cannot_restore_an_entry_a_removal_just_deleted(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    first = stored(tmp_path).entries[0]
+    _interleave(monkeypatch, tmp_path, ("remove", first.short))
+    more = ("add", "--rule", "no-local-step", "--contains", "second", "--reason", "r")
+    code, _, err = run(tmp_path, *more, answers="y\n")
+    assert code != 0 and "changed" in err and "Run it again" in err
+    after = stored(tmp_path)
+    assert [e.ident for e in after.everything] == []  # the removed entry stays removed, the stale add wrote nothing
+    assert manifest_generation(tmp_path) == 2 and state(tmp_path).generation == 2
+
+
+def test_a_stale_remove_cannot_drop_an_entry_a_newer_add_just_signed(
+    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    first = stored(tmp_path).entries[0]
+    _interleave(monkeypatch, tmp_path, ("add", "--rule", "no-local-step", "--contains", "second", "--reason", "r"))
+    code, _, err = run(tmp_path, "remove", first.short, answers="y\n")
+    assert code != 0 and "changed" in err
+    assert sorted(e.rule for e in stored(tmp_path).entries) == ["no-issue", "no-local-step"]
+    assert manifest_generation(tmp_path) == 2
+
+
+def test_a_change_with_no_competing_change_still_writes(tmp_path: Path, signed: list[str]) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    more = ("add", "--rule", "no-local-step", "--contains", "second", "--reason", "r")
+    assert run(tmp_path, *more, answers="y\n")[0] == 0
+    assert manifest_generation(tmp_path) == 2

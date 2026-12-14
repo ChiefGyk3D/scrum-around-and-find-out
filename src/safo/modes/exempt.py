@@ -326,12 +326,37 @@ def _private_dir(folder: Path) -> None:
         raise ConfigError("the exemptions backup directory is not a private directory of yours")
 
 
+STALE = (
+    "the exemptions file changed while you were deciding (another add or remove was made), so nothing was written; "
+    "your signature covered the older list. Run it again and read what it shows now"
+)
+
+
+def _refuse_if_changed(path: Path, today: dt.date, signed_over: int) -> None:
+    """Under the write lock: the generation on disk (file and pin) must still be the one this change was signed over.
+    A change made in between would otherwise be overwritten, and a removed entry could come back."""
+    try:
+        loaded = exemptions.load(path, today)
+        if loaded.file_problem:
+            raise ConfigError(STALE)
+        now = max(
+            loaded.manifest.generation if loaded.manifest else 0,
+            exemptions.load_state(exemptions.state_path(path)).generation,
+        )
+    except exemptions.ExemptionFileError:
+        raise ConfigError(STALE) from None
+    if now != signed_over:
+        raise ConfigError(STALE)
+
+
 def _write(path: Path, entries: list[Entry], manifest: Manifest, ctx: LocalContext) -> None:
     """Replace the file atomically, after a private dated backup of the old one (in the backup directory) and a shown
-    diff, then pin the new generation in the state file and forget used one-shot entries that are gone."""
+    diff, then pin the new generation in the state file and forget used one-shot entries that are gone. Refuses, under
+    the lock, when the generation changed since the file was read (`manifest.generation` is that one plus one)."""
     text = _dump(entries, manifest)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
+        _refuse_if_changed(path, _today(ctx), manifest.generation - 1)
         old = ""
         if os.path.lexists(path):
             raw = read_bounded(path, exemptions.MAX_FILE_BYTES + 1)
