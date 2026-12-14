@@ -66,6 +66,7 @@ NEVER_EXEMPT = (
     *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
     hooks.APPROVAL,
     hooks.UNKNOWN_MODEL,
+    hooks.NO_MODEL,
 )
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 
