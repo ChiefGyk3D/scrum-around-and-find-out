@@ -155,3 +155,12 @@ def test_status_reports_a_match_when_the_hook_and_the_env_block_agree(_private_h
     del only_hook["env"]
     line = next(ln for ln in _status(_private_home, tmp_path, only_hook).splitlines() if "guard timeout" in ln)
     assert "MISMATCH" in line and "unset" in line
+
+
+def test_status_reports_a_hook_timeout_that_is_still_10_even_when_the_env_says_20(
+    _private_home: Path, tmp_path: Path
+) -> None:
+    half = json.loads(json.dumps(SETTINGS_OLD))
+    half["env"] = {"SAFO_GUARD_TIMEOUT": "20"}
+    line = next(ln for ln in _status(_private_home, tmp_path, half).splitlines() if "guard timeout" in ln)
+    assert "MISMATCH" in line and "hook timeout 10" in line
