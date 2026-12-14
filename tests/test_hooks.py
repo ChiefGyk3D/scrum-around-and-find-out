@@ -95,7 +95,7 @@ def test_install_adds_the_session_probe_and_the_agent_guard_to_a_new_settings_fi
         }
     ]
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 10}]},
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 20}]},
         {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
     assert "Start with warn" in out and not (_private_home / ".config" / "safo" / "mode").exists()
@@ -1304,7 +1304,7 @@ def test_owned_duplicates_are_collapsed_and_all_required_fields_normalized() -> 
     }
     data, _ = merge_settings({"hooks": {"PreToolUse": [group, group]}}, "safo hooks probe", "safo hooks guard")
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 10}]},
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 20}]},
         {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
 

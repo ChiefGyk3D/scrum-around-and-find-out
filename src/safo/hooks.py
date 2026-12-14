@@ -61,7 +61,28 @@ FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to 
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
-GUARD_TIMEOUT_SECONDS = 10  # room for one lazy re-probe: two requests per endpoint at REPROBE_TIMEOUT_SECONDS
+# The host gives the guard hook this long (the installed settings.json hook `timeout` must be this value). Room for
+# one lazy re-probe (two requests per endpoint at REPROBE_TIMEOUT_SECONDS) and, for a one-shot exemption, a key
+# touch of up to 15 s (safo.exemptions.TOUCH_SECONDS): the owner's decision of 2026-12-14 raised it from 10 s.
+GUARD_TIMEOUT_SECONDS = 20
+# What the guard assumes the host gives it until it is told otherwise: the timeout the installers wrote before the
+# raise to 20. The installed entry (settings.json) says so with `env.SAFO_GUARD_TIMEOUT`, next to its `timeout`, so a
+# guard run under an old 10 s entry never plans a 15 s key touch it would be killed in the middle of.
+OLD_GUARD_TIMEOUT_SECONDS = 10
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HINT_TIMEOUT_SECONDS = 10  # the merge hint is a quick check; it keeps the timeout it always had
+
+
+def installed_guard_timeout(env: Mapping[str, str]) -> int:
+    """The hook timeout the installed entry declares: SAFO_GUARD_TIMEOUT as a whole number from 1 to 60, else the old
+    10 s. Anything else (empty, signed, fractional, non-ASCII digits, out of range) is not believed."""
+    raw = env.get(GUARD_TIMEOUT_ENV, "")
+    if re.fullmatch(r"[0-9]{1,2}", raw.strip()) is None:
+        return OLD_GUARD_TIMEOUT_SECONDS
+    value = int(raw.strip())
+    return value if 1 <= value <= 60 else OLD_GUARD_TIMEOUT_SECONDS
+
+
 REPROBE_INTERVAL_SECONDS = 60  # a stale state is refreshed at most this often per session and configuration
 REPROBE_TIMEOUT_SECONDS = 1.5  # per request; the guard sits in front of every dispatch, so this stays short
 REPROBE_SLACK_SECONDS = 0.25  # a re-probe is cut off at twice its per-request timeout plus this
@@ -1243,6 +1264,37 @@ def guard_form(command: str) -> str | None:
     return "legacy" if command_signature(plain, "guard") is not None else None
 
 
+def guard_timeout_report(settings: Any, env: Mapping[str, str]) -> tuple[bool, str]:
+    """(matches, text): whether the installed guard hook's `timeout` and SAFO_GUARD_TIMEOUT (from the settings `env`
+    block or this process) both equal GUARD_TIMEOUT_SECONDS, and what to tell the owner. Read only."""
+    timeouts: list[Any] = []
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    for group in groups if isinstance(groups, list) else []:
+        inner = group.get("hooks") if isinstance(group, dict) else None
+        for entry in inner if isinstance(inner, list) else []:
+            command = entry.get("command") if isinstance(entry, dict) else None
+            if isinstance(command, str) and guard_form(command):
+                timeouts.append(entry.get("timeout"))
+    block = settings.get("env") if isinstance(settings, dict) else None
+    from_env = env.get(GUARD_TIMEOUT_ENV)
+    declared: dict[str, str] = {GUARD_TIMEOUT_ENV: from_env} if from_env else {}
+    if isinstance(block, dict) and isinstance(block.get(GUARD_TIMEOUT_ENV), str):
+        declared = {GUARD_TIMEOUT_ENV: block[GUARD_TIMEOUT_ENV]}
+    seen_env = installed_guard_timeout(declared) if declared else None
+    hook_ok = bool(timeouts) and all(t == GUARD_TIMEOUT_SECONDS for t in timeouts)
+    env_ok = seen_env == GUARD_TIMEOUT_SECONDS
+    if hook_ok and env_ok:
+        return True, f"ok ({GUARD_TIMEOUT_SECONDS} s, hook timeout and {GUARD_TIMEOUT_ENV} agree)"
+    shown = ", ".join(str(t) for t in timeouts) if timeouts else "no guard entry"
+    return False, (
+        f"MISMATCH: hook timeout {shown}, {GUARD_TIMEOUT_ENV} {seen_env if seen_env is not None else 'unset'}; "
+        f"expected {GUARD_TIMEOUT_SECONDS} for both; until then the guard plans for {OLD_GUARD_TIMEOUT_SECONDS} s "
+        f'and refuses key-touch exemptions (set "timeout": {GUARD_TIMEOUT_SECONDS} on the guard hook and '
+        f'"env": {{"{GUARD_TIMEOUT_ENV}": "{GUARD_TIMEOUT_SECONDS}"}} in settings.json)'
+    )
+
+
 def entry_problems(group: dict[str, Any], entry: Any, matcher: str, legacy_matchers: tuple[str, ...]) -> list[str]:
     """Why an entry that is ours (its command is recognised) would not run as the hook install writes, else []. The ONE
     rule: install refuses on any problem (it will not guess), and `status` reports the same problems, so the two cannot
@@ -1370,7 +1422,7 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
             hooks,
             "PreToolUse",
             "Bash",
-            hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
+            hook_entry(hint_command, HINT_TIMEOUT_SECONDS),
             "merge-hint",
             signature=merge_hint_signature,
         )

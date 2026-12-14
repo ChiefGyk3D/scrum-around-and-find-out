@@ -80,6 +80,8 @@ from safo.hooks import (
     decide,
     guard_forms,
     guard_output,
+    guard_timeout_report,
+    installed_guard_timeout,
     is_safo_path,
     log_record,
     merge_hint_signature,
@@ -127,6 +129,8 @@ MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; a
 SIDE_PREFIX = ".log-failed.junk."
 SIDE_NAME = re.compile(re.escape(SIDE_PREFIX) + r"[0-9]+-[0-9a-f]{12}")  # exactly what remove_junk names a side object
 SIDE_PRUNE_AGE_SECONDS = 300.0  # an object younger than this (by ctime, which a rename updates) is never pruned
+EXEMPT_JOIN_GRACE_SECONDS = 0.25  # the guard waits this long past the touch deadline for the exemptions worker
+TOUCH_TAIL_SECONDS = 1.0  # a key touch ends this long before decide_by: time to check it and write the decision
 LIMIT_MARGIN_SECONDS = 0.25  # no wait ends later than this before the host's timeout, measured from process start
 POST_GRACE_SECONDS = 0.5  # after the hard limit the post-delivery work gets this long, still inside the host timeout
 NOTICE_IO_MIN_SECONDS = 0.25  # and at least this long, even when the clock is already past its limit
@@ -143,7 +147,7 @@ STDIN_TIMEOUT_SECONDS = 5.0  # a host writes the event at once; a silent standar
 HARD_LIMIT_BYTES = 8 * 1024 * 1024  # the most of an oversized event that is read and checked for Gemini markers
 ISOLATED_CHECK_SECONDS = 1.5  # the separate Gemini check run when another rule raised
 SHELL_CHECK_FLOOR_SECONDS = 3.0  # the shell check's budget on an idle machine (was a fixed 1.5 s before #615)
-SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: half the 10 s hook timeout, so a decision is still written
+SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: a quarter of the 20 s hook timeout, so a decision is written
 DRAIN_SECONDS = 4.0  # the most time reading and checking the rest of an oversized event may take
 _COMMAND_EXPANSION = re.compile(
     r"(?m)(?:^|[;&|(`]|\b(?:env|exec|eval|do|then|else|command|nohup|sudo)\s)\s*[\"']?\$[\w{(@*#?!\\\\-]"
@@ -183,6 +187,7 @@ class EventTimeout(TimeoutError):
         self.partial = partial
 
 
+EXEMPTION_DENIAL = "exemption-write"  # a call that would change the owner's exemptions file (#1084), same shape
 SERVICE_DENIAL = "gemini-deny"  # the diagnostic and decision code of a denial by the model-service rules (#364)
 
 
@@ -489,6 +494,7 @@ class Run:
     failed: bool = False  # the decision could not be delivered (write or flush failed)
     deny: bool = False  # the decision that was attempted was a denial
     decide_by: float | None = None  # the decision must be written by here (monotonic)
+    wake_at: float = 0.0  # the watchdog does not fire before this: a key touch for an exemption may need the time
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
@@ -500,6 +506,8 @@ class Run:
     outage_note: str = ""
     decision_lock: Any = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
+    watchdog_done: threading.Event | None = None  # set up only when the watchdog claims the line
+    watchdog_code: int = EXIT_BLOCK
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -542,7 +550,9 @@ class EmitResult(Enum):
         return self is EmitResult.DELIVERED
 
 
-def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
+def emit(
+    ctx: LocalContext, run: Run, data: dict[str, Any], *, watchdog_done: threading.Event | None = None
+) -> EmitResult:
     """Write the whole line and flush it, in a worker thread that the main thread waits for until `decide_by` (and never
     past run.limit). A reader that never drains a full pipe cannot hold the decision past the host's timeout: at the
     deadline the line counts as undelivered, and the entry ends the process with the exit code of an undelivered
@@ -557,8 +567,9 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
         hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
     text = output.line(json.dumps(data)) + "\n"
     with run.decision_lock:
-        if run.attempted:
+        if run.attempted or run.decided.is_set():
             return EmitResult.LOST_RACE
+        run.watchdog_done = watchdog_done
         run.attempted = True
         run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
         run.decided.set()
@@ -603,7 +614,10 @@ def diagnostic(
     run = run or Run()
     folder = state_dir(ctx.env)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
-    if code == SERVICE_DENIAL:  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
+    if code in (
+        SERVICE_DENIAL,
+        EXEMPTION_DENIAL,
+    ):  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
         record = log_record(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
         denial: dict[str, Any] = {
             "hookEventName": event,
@@ -940,14 +954,32 @@ class Seen:
 
 
 def decision_margin(total: float) -> float:
-    """How long before the host's timeout the decision must be out: a fifth of it, never under 2 s for a real timeout
-    (the 10 s the installed settings give is 8 s), and never more than 40% of a very small scaled one."""
-    return min(max(2.0, 0.2 * total), 0.4 * total)
+    """How long before the host's timeout the decision must be out: a tenth of it, never under 2 s for a real timeout
+    (the 20 s the installed settings give is 18 s; the former 10 s was 8 s), and never more than 40% of a very small
+    scaled one."""
+    return min(max(2.0, 0.1 * total), 0.4 * total)
+
+
+_installed_timeout: int | None = None  # what the installed entry declares, set for the life of one guard run
+
+
+def budget_total() -> float:
+    """The hook's whole budget in seconds: GUARD_TIMEOUT_SECONDS, or less when the installed entry declares less (an
+    old 10 s entry). Every deadline of a guard run is measured from this, never from the constant alone."""
+    total = float(GUARD_TIMEOUT_SECONDS)
+    return total if _installed_timeout is None else min(float(_installed_timeout), total)
 
 
 def limit_point(begun: float) -> float:
     """No wait of the guard ends after this: the host's timeout less LIMIT_MARGIN_SECONDS, from the process start."""
-    return begun + float(GUARD_TIMEOUT_SECONDS) - LIMIT_MARGIN_SECONDS
+    return begun + budget_total() - LIMIT_MARGIN_SECONDS
+
+
+def touch_point(begun: float) -> float:
+    """The latest a key touch for a one-shot exemption may end: TOUCH_TAIL_SECONDS before decide_by (20 s host timeout:
+    17 s from the process start). The decision is written by decide_by or not at all (a denial then becomes an exit
+    2 with nothing written), so a touch must end before it; the signature check after it takes a few milliseconds."""
+    return budget_points(begun)[1] - TOUCH_TAIL_SECONDS
 
 
 def budget_points(begun: float) -> tuple[float, float, float]:
@@ -958,7 +990,7 @@ def budget_points(begun: float) -> tuple[float, float, float]:
       (a tenth of a small budget) is left to compute and write the line (10 s: 7 s);
     - hard: the post-delivery work (log, markers) is waited for until here: total - 1 s (10 s: 9 s), plus
       POST_GRACE_SECONDS, which is still before the host's timeout."""
-    total = float(GUARD_TIMEOUT_SECONDS)
+    total = budget_total()
     decide_by = begun + total - decision_margin(total)
     return decide_by - min(1.0, 0.1 * total), decide_by, begun + total - LOG_MARGIN_SECONDS
 
@@ -1055,6 +1087,11 @@ def load_or_degrade(
         return load_config(ctx, args, deadline, run)
     except TimeoutError:
         timed_out = True
+        # On a legacy 10 s budget the loader and watchdog both wake at 7 s. A wedged
+        # Agent load must get the same denial even if the loader's join returns first.
+        if tool_input is not None and run.overran:
+            emit(ctx, run, watchdog_denial())
+            return None
     except Exception:
         timed_out = False
     if tool_input is not None and approval_may_be_required(tool_input, None):
@@ -1096,7 +1133,7 @@ def finish(
         data["hookSpecificOutput"]["additionalContext"] = (
             WARNING + " " + json.dumps({"health": "degraded", "diagnostic": shown})
         )
-    elif note:
+    if note:
         context = data["hookSpecificOutput"].get("additionalContext")
         data["hookSpecificOutput"]["additionalContext"] = f"{context} {note}" if context else note
     emit_then_persist(
@@ -1123,6 +1160,7 @@ TOP_LEVEL_COMMANDS = (
     "bootstrap",
     "card",
     "doctor",
+    "exempt",
     "gemini",
     "handoff",
     "hooks",
@@ -1470,6 +1508,108 @@ def quiet_outage_reminder(
         return ""
 
 
+def refuse_exemption_write(ctx: LocalContext, payload: dict[str, Any]) -> None:
+    """Deny a tool call that would change the owner's exemptions file (#1084). Defense in depth only: an exemption
+    counts only when an enrolled key signed it (a touch the owner makes), so a failure of this check allows the call."""
+    if payload.get("tool_name") not in (BASH_TOOL, "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return
+    try:
+        from safo import exemptions  # deferred: nothing is loaded for a call this does not concern
+
+        refused = exemptions.writes_exemptions(payload, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
+
+
+def refuse_oversized_exemption_write(ctx: LocalContext, raw: bytes) -> None:
+    """An event over the size cap that is a Bash call naming the owner's exemptions files is denied, not let through on
+    the degraded path. Same defense in depth as `refuse_exemption_write`: its own failure allows the call."""
+    if len(raw) <= MAX_BYTES:
+        return
+    try:
+        from safo import exemptions
+
+        refused = exemptions.oversized_event_refusal(raw, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, refused)
+
+
+def apply_exemptions(
+    ctx: LocalContext,
+    tool_input: dict[str, Any],
+    verdict: Any,
+    decide_by: float,
+    touch_by: float | None = None,
+    run: Run | None = None,
+) -> tuple[Any, tuple[str, ...], list[tuple[str, str]]]:
+    """The verdict less the rules an owner-signed exemption covers, the rules it covered, and the notices (text, code).
+    Any failure leaves the verdict as it was and says so: an exemption can only remove a finding, never add one."""
+    try:
+        from safo import exempt_touch, exemptions
+
+        prompt = tool_input.get("prompt")
+        today = ctx.now.astimezone(dt.UTC).date()
+        model, kind = tool_input.get("model"), tool_input.get("subagent_type")
+        until = touch_by if touch_by is not None else decide_by
+        found: list[Any] = []
+
+        def ask(payload: str, label: str, timeout: float) -> str | None:
+            needed = dispatch_hooks.GUARD_TIMEOUT_SECONDS
+            if _installed_timeout is not None and _installed_timeout < needed:  # never start a prompt that cannot end
+                raise exemptions.TouchRefused(
+                    f"the installed guard hook allows {_installed_timeout} s, not the {needed} s a key touch needs; "
+                    f'set "timeout": {needed} on the guard hook and "env": {{"SAFO_GUARD_TIMEOUT": "{needed}"}} in '
+                    "settings.json (safo hooks status shows it)"
+                )
+            return exempt_touch.sign(ctx, payload, label, timeout)
+
+        if run is not None:  # the watchdog waits for the touch, but never past the point the decision is due
+            run.wake_at = max(run.wake_at, min(until + EXEMPT_JOIN_GRACE_SECONDS + 0.25, decide_by - 0.25))
+
+        def work() -> None:
+            try:
+                found.append(
+                    exemptions.apply(
+                        verdict,
+                        prompt if isinstance(prompt, str) else "",
+                        ctx.env,
+                        today,
+                        deadline=decide_by - 1.0,
+                        model=model if isinstance(model, str) else "",
+                        subagent_type=kind if isinstance(kind, str) else "",
+                        now=ctx.now,
+                        touch=ask,
+                        touch_deadline=until,
+                    )
+                )
+            except Exception:
+                found.append(None)
+
+        # The whole exemption path runs in a worker the guard waits for only until the touch deadline plus a short
+        # grace: whatever blocks in it (a key scan, a signer, a lock), the guard still writes its denial in time.
+        worker = threading.Thread(target=work, name="safo-exemptions", daemon=True)
+        worker.start()
+        worker.join(max(0.0, until - time.monotonic()) + EXEMPT_JOIN_GRACE_SECONDS)
+        if worker.is_alive():
+            if run is not None:
+                run.overran = True  # emit the original decision and exit without persistence
+            raise TimeoutError("the exemptions worker overran")
+        if not found or found[0] is None:
+            raise TimeoutError("the exemptions check did not finish")
+        result = found[0]
+        return result.verdict, result.exempted, list(result.notices)
+    except Exception:
+        return (
+            verdict,
+            (),
+            [("SAFO exemptions: the exemptions check failed, so no exemption applies", "exemption-ignored")],
+        )
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1509,9 +1649,11 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise GeminiEventDeny("input-oversize", _TOO_LARGE) from None
         if found == "slow":
             raise GeminiEventDeny("input-oversize", _UNVERIFIABLE) from None
+        refuse_oversized_exemption_write(ctx, raw)
         raise
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
+    refuse_exemption_write(ctx, payload)
     if payload.get("tool_name") == BASH_TOOL:
         tool_input = payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -1619,14 +1761,14 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 repo,
                 approval_check=approval_checker(ctx),
                 terms=private_terms_provider,
-                deadline=min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)),
+                deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
                 confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
             )
 
         if approval_may_be_required(payload["tool_input"], doc):
             done, result = run_bounded(
                 check,
-                max(0.0, min(decide_by - 1.5, begun + 0.6 * float(GUARD_TIMEOUT_SECONDS)) - time.monotonic()),
+                max(0.0, min(decide_by - 1.5, begun + 0.6 * budget_total()) - time.monotonic()),
                 run,
             )
             if not done or result is None:
@@ -1643,6 +1785,12 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         if reasons:
             raise GeminiEventDeny("unexpected", reasons) from None
         raise
+    exempt_notices: list[tuple[str, str]] = []
+    exempted: tuple[str, ...] = ()
+    if verdict.rules:  # nothing is read, imported or verified for a clean brief
+        verdict, exempted, exempt_notices = apply_exemptions(
+            ctx, payload["tool_input"], verdict, decide_by, touch_point(begun), run
+        )
     decision = decide(verdict, mode)
     if decision == "allow":
         run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
@@ -1651,7 +1799,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # No state I/O at all after a slow state folder.
     seen = (
         Seen()
-        if slow
+        if slow or run.overran
         else read_notices(
             folder, path, health != "healthy", run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None
         )
@@ -1676,6 +1824,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         notices.append((probe_code, "probe"))  # the log's enum has one probe code; the notice is specific
     output = guard_output(decision, verdict)
     note = ""
+    # An exemption that applied is information, not a fault: it goes in the context line; a file or entry that was
+    # ignored is a fault of the owner's file and is shown as a notice (lowest priority).
+    notices.extend(item for item in exempt_notices if item[1] != "exempted")
+    exempt_note = "; ".join(text for text, code in exempt_notices if code == "exempted")
     if first_probe and not notices:
         note = (
             "SAFO: no saved probe for this configuration (agents.yaml was edited mid-session, or this session has no "
@@ -1683,10 +1835,17 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             "configuration: until the next session start no repository is exempt, and a brief without an open issue "
             "line is flagged."
         )
+    if exempt_note:
+        note = f"{note} {exempt_note}".strip()
     code = notices[0][1] if notices else ""
     record = log_record(
         when, decision, mode, verdict, reachable, "degraded" if mode_state != "healthy" else health, code
     )
+    if exempted:  # the row names the rules that were exempted too, so the owner can see each one fire
+        record["rules"] = [*record["rules"], *exempted]
+        if code:
+            record["notice_diagnostic"] = code
+        record["diagnostic"] = "exempted"
     finish(
         ctx,
         run,
@@ -1832,24 +1991,36 @@ def watchdog_potential(prefix: bytes) -> bool:
 WATCHDOG_ENABLED = True
 
 
+def watchdog_denial() -> dict[str, Any]:
+    verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+    return cast("dict[str, Any]", json.loads(guard_output("deny", verdict)))
+
+
 def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
     """Enforce the whole-run deadline without consulting policy or storage."""
     if not WATCHDOG_ENABLED:
         return
     decide_by = run.decide_by if run.decide_by is not None else begun
-    wake = min(decide_by - 1.0, begun + 0.7 * float(GUARD_TIMEOUT_SECONDS))
+    wake = min(decide_by - 1.0, begun + 0.7 * budget_total())
 
     def watch() -> None:
-        if run.decided.wait(max(0.0, wake - time.monotonic())) or not watchdog_potential(run.raw_prefix):
+        while True:
+            target = max(wake, run.wake_at)  # an exemption's key touch may move it later, never past decide_by
+            if run.decided.wait(max(0.0, target - time.monotonic())):
+                return
+            if time.monotonic() >= max(wake, run.wake_at):
+                break
+        if not watchdog_potential(run.raw_prefix):
             return
-        verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
-        data = json.loads(guard_output("deny", verdict))
-        result = emit(ctx, run, data)
+        done = threading.Event()
+        result = emit(ctx, run, watchdog_denial(), watchdog_done=done)
         if result is EmitResult.LOST_RACE:
             return
+        run.watchdog_code = 0 if result is EmitResult.DELIVERED else EXIT_BLOCK
+        done.set()
         if result is EmitResult.FAILED:
             delivery_warning(ctx)
-        hard_exit(0 if result is EmitResult.DELIVERED else EXIT_BLOCK)
+        hard_exit(run.watchdog_code)
 
     threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
 
@@ -1863,6 +2034,15 @@ def delivery_warning(ctx: LocalContext) -> None:
 
 
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
+    global _installed_timeout
+    _installed_timeout = installed_guard_timeout(ctx.env)
+    try:
+        return _run_guard(ctx, args, begun, run)
+    finally:
+        _installed_timeout = None
+
+
+def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
     begun = time.monotonic() if begun is None else begun
     run = run or Run()
     _, run.decide_by, run.hard = budget_points(begun)
@@ -1917,7 +2097,15 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
             except Exception:
                 run.failed = True
     capture_after_verdict(ctx, args, run)
-    run.decided.set()
+    # Close the race with a watchdog still classifying the event. If it claimed the
+    # line, guard_process must not terminate its writer before the flush completes.
+    with run.decision_lock:
+        run.decided.set()
+        done = run.watchdog_done
+    if done is not None:
+        if not done.wait(max(0.0, min(run.decide_by, run.limit) - time.monotonic())):
+            return EXIT_BLOCK
+        return run.watchdog_code
     result = exit_code(run)
     if result == EXIT_BLOCK and (run.failed or run.expired):
         delivery_warning(ctx)
@@ -1939,7 +2127,7 @@ def process_begun(now: float) -> float:
     """Where the guard's budget starts: the process start when the real entry armed the clock and that start is recent
     (under one whole budget old), otherwise now (a test calling main() in a long-lived process)."""
     started = process_started
-    if started is not None and 0.0 <= now - started <= float(GUARD_TIMEOUT_SECONDS):
+    if started is not None and 0.0 <= now - started <= budget_total():
         return started
     return now
 
@@ -2264,6 +2452,11 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
+    try:
+        _matches, text = guard_timeout_report(read_settings(given.resolve()), ctx.env)
+        ctx.say(f"  guard timeout: {text}")
+    except (ConfigError, OSError, AttributeError, TypeError):
+        ctx.say("  guard timeout: unknown (settings unreadable)")
     try:
         settings = read_settings(given.resolve())
         groups = settings.get("hooks", {}).get("PreToolUse", [])

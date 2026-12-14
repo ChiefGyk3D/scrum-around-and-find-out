@@ -235,3 +235,16 @@ def test_recovery_vendor_url_is_allowed_only_on_its_page() -> None:
     url = "https://docs.yubico.com/hardware/yubikey/yk-tech-manual/yk5-apps-fido.html"
     assert findings(url, "docs/key-approval-recovery.md") == []
     assert findings(url, "docs/other.md")
+
+
+def test_the_exemption_file_names_pass_only_in_the_exemptions_document() -> None:
+    from privacy import EXEMPTION_DOC_NAMES, EXEMPTION_DOCS
+
+    assert EXEMPTION_DOCS == ("docs/exemptions.md",)
+    assert EXEMPTION_DOC_NAMES, "something is allowed"
+    for doc in EXEMPTION_DOCS:
+        for token in EXEMPTION_DOC_NAMES:
+            assert not hostname_hits(f"deny {token} now", doc), (doc, token)
+            # the guard bites: the same text anywhere else is a hostname finding
+            for other in ("docs/home.md", "README.md", "docs/exemptions.md.bak", "docs/x/exemptions.md", ""):
+                assert hostname_hits(f"deny {token} now", other), (other, token)

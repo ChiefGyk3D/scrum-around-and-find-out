@@ -44,6 +44,7 @@
 - [safo-rmguard](rmguard.md)
 - [safo-idle-check](idle-check.md)
 - [Idle policy](idle-policy.md)
+- [Guard exemptions](exemptions.md)
 - [Key approval](key-approval.md)
 - [Key approval rollout](key-approval-apply.md)
 - [Key management](wiki-key-management.md)
