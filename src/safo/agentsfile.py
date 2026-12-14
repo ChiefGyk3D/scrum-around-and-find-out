@@ -763,13 +763,18 @@ def parse_agents(
                     "falling back to the endpoint's first allowed model"
                 )
                 local_model = ""
+        reviewers = agent_ids(m.get("reviewer"), f"{path}.reviewer")
+        if reviewers:
+            for author in dict.fromkeys(prefer + fallback):
+                if not any(reviewer != author for reviewer in reviewers):
+                    raise r.fail(f"{path}.reviewer", f"{author} has no distinct reviewer")
         shapes.append(
             Shape(
                 str(name),
                 r.string(m["description"], f"{path}.description"),
                 prefer,
                 fallback,
-                agent_ids(m.get("reviewer"), f"{path}.reviewer"),
+                reviewers,
                 r.string(m.get("note", ""), f"{path}.note", empty=True),
                 local_role,
                 local_model,

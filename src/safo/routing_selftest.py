@@ -111,7 +111,7 @@ DOC = AgentsFile(
     (),
     (),
     (),
-    hooks=Hooks(approval_token=TEST_TOKEN),
+    hooks=Hooks(approval_token=TEST_TOKEN, approval_method="token"),
 )
 
 
