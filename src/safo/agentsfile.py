@@ -763,13 +763,14 @@ def parse_agents(
                     "falling back to the endpoint's first allowed model"
                 )
                 local_model = ""
+        reviewers = agent_ids(m.get("reviewer"), f"{path}.reviewer")
         shapes.append(
             Shape(
                 str(name),
                 r.string(m["description"], f"{path}.description"),
                 prefer,
                 fallback,
-                agent_ids(m.get("reviewer"), f"{path}.reviewer"),
+                reviewers,
                 r.string(m.get("note", ""), f"{path}.note", empty=True),
                 local_role,
                 local_model,
@@ -791,6 +792,20 @@ def parse_agents(
                 agent_ids([m["then"]], f"{path}.then")[0],
             )
         )
+    # recommend() can also select the then target of a threshold that trips, and that target's own then, so every
+    # agent reachable from prefer and fallback through thresholds needs a distinct reviewer (any meter may trip)
+    then_of: dict[str, list[str]] = {}
+    for t in thresholds:
+        then_of.setdefault(t.agent, []).append(t.then)
+    for shape in shapes:
+        if not shape.reviewer:
+            continue
+        reachable = list(dict.fromkeys(shape.prefer + shape.fallback))
+        for author in reachable:  # the list grows while it is walked, so chains are followed
+            reachable.extend(x for x in then_of.get(author, ()) if x not in reachable)
+        for author in reachable:
+            if not any(reviewer != author for reviewer in shape.reviewer):
+                raise r.fail(f"shapes.{shape.name}.reviewer", f"{author} has no distinct reviewer")
     check_profiles(r, tuple(agents), tuple(shapes), warnings)
     return AgentsFile(
         tuple(agents),

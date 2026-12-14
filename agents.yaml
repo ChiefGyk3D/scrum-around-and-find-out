@@ -310,7 +310,7 @@ shapes:
     description: A small pull request with an exact change.
     prefer: [claude-haiku]
     fallback: [claude-sonnet]
-    reviewer: [claude-sonnet]
+    reviewer: [claude-sonnet, codex]
   security-sensitive-design:
     description: A design whose mistakes expose a secret or widen access.
     prefer: [claude-lead]

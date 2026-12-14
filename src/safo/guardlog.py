@@ -128,6 +128,7 @@ RULE_IDS = (
     "unknown-model",
     "approval",
     "approval-unavailable",
+    "approval-required",
     "no-local-step",
     "no-issue",
     "issue-unusable",

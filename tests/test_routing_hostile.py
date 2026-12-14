@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from agentsdata import B_MODELS, agents_dict
@@ -61,11 +62,12 @@ def test_the_author_is_never_their_own_reviewer() -> None:
     doc = parse_agents(agents_dict())
     r = recommend(doc, "research", {})
     assert r.agent == "codex" and r.reviewer not in (None, "codex")
-    data = agents_dict()
-    data["shapes"]["research"]["prefer"] = ["claude-sonnet"]
-    data["shapes"]["research"]["reviewer"] = ["claude-sonnet"]
-    r = recommend(parse_agents(data), "research", {})
-    assert r.reviewer is None and "no other reviewer" in r.reviewer_why
+    assert next(g for g in r.reviews if g.reviewer == "codex").reason == "same as the author"
+
+    shape = replace(doc.shape("research"), prefer=("claude-sonnet",), fallback=(), reviewer=("claude-sonnet",))
+    invalid_doc = replace(doc, shapes=tuple(shape if s.name == shape.name else s for s in doc.shapes))
+    r = recommend(invalid_doc, "research", {})
+    assert r.reviewer is None and r.reviewer_why == "every configured reviewer is the author"
 
 
 def test_a_shape_with_no_reviewers_says_no_review_is_defined() -> None:
