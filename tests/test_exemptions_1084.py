@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import secrets
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,38 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF, **brief: str) -> exemptions.Outcome:
     return exemptions.apply(v, prompt, {}, TODAY, path=path, **brief)
+
+
+def put_token(
+    path: Path,
+    entry: Entry,
+    *,
+    rule: str | None = None,
+    value: str | None = None,
+    ident: str | None = None,
+    request: str | None = None,
+    age: int = 0,
+    signed: bool = True,
+    prompt: str = PAID_BRIEF,
+    at: dt.datetime | None = None,
+) -> Path:
+    """A use token as `safo exempt use` writes it, signed by the stand-in key. `at` is the clock the guard will use."""
+    folder = exemptions.use_dir(path)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    clock = at or dt.datetime.now(dt.UTC)
+    fields = {
+        "rule": rule or entry.rule,
+        "value": value or entry.value,
+        "entry": ident or entry.ident,
+        "request": request or exemptions.brief_digest(prompt),
+        "nonce": secrets.token_hex(16),
+        "issued": int(clock.timestamp()) - age,
+    }
+    payload = exemptions.use_payload(**fields)
+    token = folder / f"{fields['nonce']}.json"
+    token.write_text(json.dumps({**fields, "signature": armor_for(payload) if signed else "SIG-forged"}))
+    token.chmod(0o600)
+    return token
 
 
 def paid_entry(rule: str = "gemini-paid", prompt: str = PAID_BRIEF, **over: Any) -> Entry:
@@ -210,6 +243,7 @@ def test_a_paid_use_rule_is_exempted_for_its_digest_only(tmp_path: Path, rule: s
     path = write(tmp_path / "e.yaml", [paid_entry(rule)])
     other = run_apply(path, verdict(rule), PAID_BRIEF + " changed")
     assert other.verdict.rules == (rule,) and other.exempted == ()
+    put_token(path, paid_entry(rule))
     out = run_apply(path, verdict(rule), PAID_BRIEF)
     assert out.verdict.rules == () and out.exempted == (rule,)
 
@@ -221,37 +255,6 @@ def test_a_paid_use_rule_refuses_an_issue_or_substring_scope(tmp_path: Path, rul
     loaded = exemptions.load(path, TODAY)
     assert loaded.entries == () and "exact brief only" in " ".join(loaded.problems)
     assert run_apply(path, verdict(rule), BRIEF + "\n--paid").exempted == ()
-
-
-@pytest.mark.parametrize("rule", exemptions.DIGEST_ONLY)
-def test_a_paid_use_exemption_is_used_up_by_the_first_dispatch(tmp_path: Path, rule: str) -> None:
-    entry = paid_entry(rule)
-    path = write(tmp_path / "e.yaml", [entry])
-    first = run_apply(path, verdict(rule), PAID_BRIEF)
-    assert first.exempted == (rule,)
-    assert entry.ident in exemptions.load_state(exemptions.state_path(path)).consumed
-    again = run_apply(path, verdict(rule), PAID_BRIEF)
-    assert again.verdict.rules == (rule,) and again.exempted == ()
-    assert again.notices[-1] == (exemptions.NOTICE_USED, "exemption-ignored")
-
-
-def test_a_one_shot_is_not_used_up_by_a_dispatch_that_stays_denied(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    out = run_apply(path, verdict("gemini-paid", "no-local-step"), PAID_BRIEF)
-    assert out.exempted == () and out.verdict.rules == ("gemini-paid", "no-local-step")
-    assert entry.ident not in exemptions.load_state(exemptions.state_path(path)).consumed
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-
-
-def test_a_used_up_entry_is_not_revived_by_the_file_being_put_back(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    saved = path.read_text()
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    path.write_text(saved)  # the identical signed file, restored
-    path.chmod(0o600)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
 
 
 def test_a_one_shot_that_cannot_be_recorded_is_not_honored(tmp_path: Path) -> None:
@@ -341,7 +344,8 @@ def test_an_edited_manifest_list_voids_its_signature(tmp_path: Path) -> None:
 def test_damaged_state_fails_closed_with_a_diagnostic(tmp_path: Path) -> None:
     path = write(tmp_path / "e.yaml", [make()])
     state = exemptions.state_path(path)
-    for body in ("not json", json.dumps({"version": 1}), json.dumps({"version": 1, "generation": -1, "consumed": []})):
+    old_shape = json.dumps({"version": 1, "generation": 0, "consumed": []})  # the consumed list is not read any more
+    for body in ("not json", json.dumps({"version": 1}), json.dumps({"version": 1, "generation": -1}), old_shape):
         state.write_text(body)
         state.chmod(0o600)
         out = run_apply(path, verdict("no-issue"))
@@ -349,7 +353,7 @@ def test_damaged_state_fails_closed_with_a_diagnostic(tmp_path: Path) -> None:
     state.chmod(0o666)  # group and world writable: untrusted
     assert run_apply(path, verdict("no-issue")).exempted == ()
     state.chmod(0o600)
-    state.write_text(json.dumps({"version": 1, "generation": 0, "consumed": []}))
+    state.write_text(json.dumps({"version": 1, "generation": 0}))
     assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)  # a well-formed state is accepted
 
 
@@ -774,15 +778,17 @@ def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once
     env = {"SAFO_EXEMPTIONS": str(path)}
     event = dispatch(prompt=prompt, tracked=False)
     first, _ = run_real(_private_home, tmp_path, event, env)
-    second, log = run_real(_private_home, tmp_path, event, env)
-    if scope == "substring":  # not a digest scope: ignored, and the always-block rule denies both times
-        assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert json.loads(second)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"  # no touch at use yet
+    if scope == "substring":  # not a digest scope: ignored, and the always-block rule denies whatever else
         return
-    assert "permissionDecision" not in first  # exempted
-    assert json.loads(second)["hookSpecificOutput"]["permissionDecision"] == "deny"  # used up
+    for entry in entries:
+        put_token(path, entry, request=value, at=NOW)  # what `safo exempt use` leaves after the key touch
+    second, _ = run_real(_private_home, tmp_path, event, env)
+    assert "permissionDecision" not in second  # exempted, and both tokens used up
+    assert list(exemptions.use_dir(path).iterdir()) == []
+    third, log = run_real(_private_home, tmp_path, event, env)
+    assert json.loads(third)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "gemini-paid" in log[-1]["rules"] and log[-1]["decision"] == "deny"
-    assert len(exemptions.load_state(exemptions.state_path(path)).consumed) == len(entries)
 
 
 def test_the_real_hook_never_exempts_a_missing_model_or_the_approval_gate(_private_home: Path, tmp_path: Path) -> None:
@@ -820,23 +826,12 @@ def test_the_docs_list_every_never_exempt_rule_and_the_deny_entries() -> None:
     for rule in exemptions.DIGEST_ONLY:
         assert f"| `{rule}` |" in text
     for tool in exemptions.WRITE_TOOLS:
-        for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak"):
+        for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak", "exemptions.use"):
             assert f"{tool}(~/.config/safo/{name}" in text, (tool, name)
     assert chr(0x2014) not in text and chr(0x2013) not in text  # no long dashes
 
 
 # -- a deleted state file must not reset the pin or revive a used one-shot ------------------------------------------
-
-
-def test_a_state_file_deleted_after_a_one_shot_was_used_does_not_revive_it(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    exemptions.state_path(path).unlink()
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
-    assert out.verdict.rules == ("gemini-paid",) and out.exempted == ()
-    assert out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
-    assert not exemptions.state_path(path).exists()  # the guard does not recreate what it cannot trust
 
 
 def test_a_state_file_deleted_past_the_first_generation_fails_closed(tmp_path: Path) -> None:
@@ -866,13 +861,6 @@ def test_a_first_generation_file_with_no_one_shot_entry_creates_its_state(tmp_pa
     path = write(tmp_path / "e.yaml", [make()], generation=1, state=False)
     assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
     assert exemptions.load_state(exemptions.state_path(path)).generation == 1
-
-
-def test_a_first_generation_file_with_a_one_shot_entry_needs_its_state(tmp_path: Path) -> None:
-    path = write(tmp_path / "e.yaml", [paid_entry()], generation=1, state=False)
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
-    assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
-    assert exemptions.needs_state(exemptions.load(path, TODAY))
 
 
 # -- round 3 --------------------------------------------------------------------------------------------------------
@@ -1003,6 +991,8 @@ def test_a_digest_entry_applies_to_one_exact_dispatch(tmp_path: Path) -> None:
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, model="sonnet", subagent_type="x").exempted == ()
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
     same = {"model": "sonnet", "subagent_type": "general-purpose"}
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ()  # no touch at use yet
+    put_token(path, make(rule="gemini-paid", match="digest", value=digest), request=digest)
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ("gemini-paid",)
 
 

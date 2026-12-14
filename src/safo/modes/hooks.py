@@ -1524,6 +1524,7 @@ def apply_exemptions(
             deadline=decide_by - 1.0,
             model=model if isinstance(model, str) else "",
             subagent_type=kind if isinstance(kind, str) else "",
+            now=ctx.now,
         )
         return result.verdict, result.exempted, list(result.notices)
     except Exception:
