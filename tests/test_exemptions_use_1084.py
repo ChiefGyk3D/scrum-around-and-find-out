@@ -1,29 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""#1084 round 6: a one-shot (paid-use) exemption needs a fresh key touch at the moment it is used.
-
-The owner runs `safo exempt use`, touches the key, and a short-lived token that binds the rule, the scope value, the
-entry, the exact request digest and a fresh nonce lands in a private directory. The guard honors the entry only with
-a valid fresh token, and deletes the token as it uses it. No consumed list is read or trusted any more.
+"""#1084 round 7: a one-shot (paid-use) exemption needs a fresh key touch at the moment it is used, asked for by the
+guard itself, in process, and checked at once. No signature or token is ever written to disk, so there is nothing to
+copy, restore or replay, and no used-entries list is read or trusted.
 """
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
-import os
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from safo import exemptions, geminisign
-from safo.exemptions import State
+from safo import exempt_touch, exemptions, gemini, geminisign
+from safo.modes import approve, exempt
 from test_exemptions_1084 import (
     PAID_BRIEF,
     TODAY,
+    Toucher,
+    armor_for,
     make,
     paid_entry,
-    put_token,
     run_apply,
     stand_in_verify,
     verdict,
@@ -36,255 +37,238 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(geminisign, "verify", stand_in_verify)
 
 
-def test_a_paid_rule_without_a_touch_at_use_is_not_exempted(tmp_path: Path) -> None:
+def test_a_paid_rule_without_a_touch_is_not_exempted(tmp_path: Path) -> None:
     path = write(tmp_path / "e.yaml", [paid_entry()])
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)  # no way to ask: no toucher
     assert out.exempted == () and out.verdict.rules == ("gemini-paid",)
-    assert out.notices[-1][1] == "exemption-ignored" and "fresh key touch" in out.notices[-1][0]
-    assert "safo exempt use" in out.notices[-1][0]
+    assert out.notices[-1][1] == "exemption-ignored" and "key touch" in out.notices[-1][0]
 
 
 @pytest.mark.parametrize("rule", exemptions.DIGEST_ONLY)
-def test_a_fresh_token_exempts_one_dispatch_and_is_used_up_with_no_state_involved(tmp_path: Path, rule: str) -> None:
+def test_a_touch_at_use_exempts_this_dispatch_and_every_use_asks_again(tmp_path: Path, rule: str) -> None:
     entry = paid_entry(rule)
     path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry)
-    assert run_apply(path, verdict(rule), PAID_BRIEF).exempted == (rule,)
-    assert not token.exists()  # the use consumed it
-    again = run_apply(path, verdict(rule), PAID_BRIEF)
-    assert again.exempted == () and again.verdict.rules == (rule,)
-    assert not hasattr(exemptions.load_state(exemptions.state_path(path)), "consumed")
+    touch = Toucher()
+    assert run_apply(path, verdict(rule), PAID_BRIEF, touch=touch).exempted == (rule,)
+    assert len(touch.calls) == 1
+    assert run_apply(path, verdict(rule), PAID_BRIEF, touch=touch).exempted == (rule,)
+    assert len(touch.calls) == 2  # nothing remembers the first touch
+    nonces = {json.loads(payload)["nonce"] for payload, _, _ in touch.calls}
+    assert len(nonces) == 2  # a fresh nonce each time
 
 
-def test_clearing_or_rewriting_the_state_file_cannot_replay_a_used_one_shot(tmp_path: Path) -> None:
+def test_the_touch_signs_the_rule_scope_entry_request_nonce_and_time(tmp_path: Path) -> None:
     entry = paid_entry()
     path = write(tmp_path / "e.yaml", [entry])
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    exemptions.save_state(exemptions.state_path(path), State(0))  # what an agent that clears the state would write
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
-    exemptions.state_path(path).write_text(json.dumps({"version": 1, "generation": 0, "consumed": []}))
-    exemptions.state_path(path).chmod(0o600)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()  # and the old shape is refused outright
+    touch = Toucher()
+    now = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.UTC)
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=touch, now=now)
+    payload, label, timeout = touch.calls[0]
+    signed = json.loads(payload)
+    assert signed["purpose"] == exemptions.USE_PURPOSE and signed["rule"] == "gemini-paid"
+    assert signed["value"] == entry.value and signed["entry"] == entry.ident
+    assert signed["request"] == exemptions.brief_digest(PAID_BRIEF) and len(signed["nonce"]) == 32
+    assert signed["issued"] == int(now.timestamp())
+    rest = {k: signed[k] for k in signed if k not in ("version", "purpose")}
+    assert payload == exemptions.use_payload(**rest)
+    order = [label.index(word) for word in ("gemini-paid", "digest", entry.value[:20], entry.short)]
+    assert order == sorted(order) and entry.value[:12] in label and 0 < timeout <= exemptions.TOUCH_SECONDS
 
 
-def test_a_restored_signed_file_does_not_revive_a_used_one_shot(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    saved = path.read_text()
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    path.write_text(saved)
-    path.chmod(0o600)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
-
-
-@pytest.mark.parametrize(
-    ("over", "why"),
-    [
-        ({"age": 301}, "stale"),
-        ({"age": -60}, "from the future"),
-        ({"rule": "gemini-material"}, "another rule"),
-        ({"value": "0" * 64}, "another scope value"),
-        ({"ident": "1" * 64}, "another entry"),
-        ({"request": "2" * 64}, "another request"),
-        ({"signed": False}, "unsigned"),
-    ],
-)
-def test_a_token_that_does_not_bind_this_dispatch_is_not_honored_and_is_left_alone(
-    tmp_path: Path, over: dict[str, Any], why: str
-) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry, **over)
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
-    assert out.exempted == () and out.verdict.rules == ("gemini-paid",), why
-    assert token.exists()
-
-
-def test_a_token_for_the_same_text_sent_to_another_model_is_not_honored(tmp_path: Path) -> None:
-    digest = exemptions.brief_digest(PAID_BRIEF, "sonnet", "general")
-    entry = make(rule="gemini-paid", match="digest", value=digest)
-    path = write(tmp_path / "e.yaml", [entry])
-    put_token(path, entry, request=digest)
-    kinds = {"model": "opus", "subagent_type": "general"}
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **kinds).exempted == ()
-    same = {"model": "sonnet", "subagent_type": "general"}
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ("gemini-paid",)
-
-
-def test_a_token_cannot_be_used_after_its_entry_is_removed_or_expired(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry], listed=[])
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
-    old = paid_entry(created=TODAY - dt.timedelta(days=9), expires=TODAY - dt.timedelta(days=2))
-    path = write(tmp_path / "x.yaml", [old])
-    put_token(path, old)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
-
-
-def test_a_token_is_not_used_up_by_a_dispatch_that_stays_denied(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry)
-    out = run_apply(path, verdict("gemini-paid", "no-local-step"), PAID_BRIEF)
-    assert out.exempted == () and out.verdict.rules == ("gemini-paid", "no-local-step")
-    assert token.exists()
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-
-
-def test_two_paid_rules_need_two_tokens_and_a_missing_one_uses_none(tmp_path: Path) -> None:
-    paid, material = paid_entry("gemini-paid"), paid_entry("gemini-material", nonce="b" * 32)
-    path = write(tmp_path / "e.yaml", [paid, material])
-    first = put_token(path, paid)
-    out = run_apply(path, verdict("gemini-paid", "gemini-material"), PAID_BRIEF)
-    assert out.exempted == () and first.exists()
-    second = put_token(path, material)
-    out = run_apply(path, verdict("gemini-paid", "gemini-material"), PAID_BRIEF)
-    assert out.exempted == ("gemini-paid", "gemini-material") and not first.exists() and not second.exists()
-
-
-def test_a_token_that_cannot_be_deleted_is_not_honored(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry)
-    folder = exemptions.use_dir(path)
-    folder.chmod(0o500)  # no unlinking from it
-    try:
-        out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
-    finally:
-        folder.chmod(0o700)
-    assert out.exempted == () and out.verdict.rules == ("gemini-paid",) and token.exists()
-
-
-def test_hostile_files_in_the_token_directory_are_ignored(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    folder = exemptions.use_dir(path)
-    folder.mkdir(mode=0o700)
-    (folder / "big.json").write_text("x" * 100_000)
-    (folder / "bad.json").write_text("{not json")
-    (folder / "list.json").write_text("[1, 2]")
-    os.mkfifo(folder / "fifo.json")
-    (folder / "link.json").symlink_to(tmp_path / "e.yaml")
-    (folder / "world.json").write_text("{}")
-    (folder / "world.json").chmod(0o666)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-
-
-def test_a_one_shot_entry_alone_does_not_make_a_missing_state_file_fatal_but_a_use_needs_it(tmp_path: Path) -> None:
-    """Without a token the state is not needed for a one-shot entry; honoring a token records its nonce, so it is."""
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry], generation=1, state=False)
-    assert not exemptions.needs_state(exemptions.load(path, TODAY), path)
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()  # no state: nothing is recorded
-    exemptions.pin(exemptions.state_path(path), 1, create=True)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-
-
-def test_time_limited_entries_are_unchanged_and_need_no_token(tmp_path: Path) -> None:
-    path = write(tmp_path / "e.yaml", [make()])
-    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
-    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)  # and it is not used up
-
-
-def test_the_use_directory_is_protected_like_the_other_files() -> None:
-    env = {"HOME": "/home/owner"}
-    folder = "/home/owner/.config/safo/exemptions.use"
-    for payload in (
-        {"tool_name": "Write", "tool_input": {"file_path": f"{folder}/a.json", "content": "x"}},
-        {"tool_name": "Bash", "tool_input": {"command": f"cp /tmp/t {folder}/a.json"}},
-        {"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/safo/exemptions.use/*"}},
-    ):
-        assert exemptions.writes_exemptions({"hook_event_name": "PreToolUse", **payload}, env) is True
-
-
-# -- a copied token cannot be used a second time -------------------------------------------------------------------
-
-
-def _copy_of(token: Path, tmp_path: Path) -> bytes:
-    return token.read_bytes()
-
-
-def test_a_copied_token_is_refused_the_second_time_even_inside_its_lifetime(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry)
-    saved = _copy_of(token, tmp_path)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    assert not token.exists()
-    token.write_bytes(saved)  # the replay: the same signed bytes put back
-    token.chmod(0o600)
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+@pytest.mark.parametrize("answer", ["decline", "raise"])
+def test_a_cancelled_or_failed_touch_leaves_the_rule_denied_with_a_message(tmp_path: Path, answer: str) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher(answer))
     assert out.exempted == () and out.verdict.rules == ("gemini-paid",)
-    assert out.notices[-1] == (exemptions.NOTICE_SAVE, "exemption-ignored")
-    assert exemptions.load_state(exemptions.state_path(path)).used  # the nonce is on record
-
-
-def test_a_replayed_copy_cannot_authorize_a_different_request(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    token = put_token(path, entry)
-    saved = _copy_of(token, tmp_path)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    token.write_bytes(saved)
-    token.chmod(0o600)
-    other = run_apply(path, verdict("gemini-paid"), PAID_BRIEF + " changed")
-    assert other.exempted == () and token.exists()
-
-
-def test_a_cleared_nonce_record_with_a_missing_state_file_fails_closed(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    put_token(path, entry)
-    exemptions.state_path(path).unlink()
-    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
-    assert out.exempted == () and not exemptions.state_path(path).exists()
-
-
-def test_nonce_records_are_pruned_after_a_token_can_no_longer_be_valid(tmp_path: Path) -> None:
-    entry = paid_entry()
-    path = write(tmp_path / "e.yaml", [entry])
-    old = "a" * 32
-    state = exemptions.state_path(path)
-    state.write_text(json.dumps({"version": 1, "generation": 1, "used": [[old, 1]]}))
-    state.chmod(0o600)
-    put_token(path, entry)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
-    nonces = [n for n, _ in exemptions.load_state(state).used]
-    assert old not in nonces and len(nonces) == 1
+    assert "key touch" in out.notices[-1][0]
 
 
 @pytest.mark.parametrize(
-    "used",
-    ["x", [["short", 1]], [["a" * 32]], [["a" * 32, "1"]], [["a" * 32, 1]] * 300],
-)
-def test_a_damaged_nonce_record_fails_closed(tmp_path: Path, used: Any) -> None:
-    path = write(tmp_path / "e.yaml", [make()])
-    state = exemptions.state_path(path)
-    state.write_text(json.dumps({"version": 1, "generation": 1, "used": used}))
-    state.chmod(0o600)
-    assert run_apply(path, verdict("no-issue")).exempted == ()
-
-
-@pytest.mark.parametrize(
-    "command",
+    "bad",
     [
-        "cat ~/.config/safo/exemptions.use/abc.json",
-        "ls ~/.config/safo/exemptions.use",
-        "cat /home/owner/.config/safo/exemptions.use/*",
-        "cp ~/.config/safo/exemptions.use/x.json /tmp/y",
+        lambda payload: "SIG-forged",  # not signed by an enrolled key
+        lambda payload: armor_for(payload + " "),  # a signature over some other text
+        lambda payload: "",
+        lambda payload: 7,
     ],
 )
-def test_no_plain_read_or_listing_of_the_token_directory_is_allowed(command: str) -> None:
-    env = {"HOME": "/home/owner"}
-    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
-    assert exemptions.writes_exemptions(event, env) is True
-    plain = {"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/safo/exemptions.yaml"}}
-    assert (
-        exemptions.writes_exemptions({"hook_event_name": "PreToolUse", **plain}, env) is False
-    )  # reads of the rest stay
+def test_a_signature_that_does_not_cover_this_exact_payload_is_refused(tmp_path: Path, bad: Any) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    calls: list[str] = []
+
+    def touch(payload: str, label: str, timeout: float) -> Any:
+        calls.append(payload)
+        return bad(payload)
+
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=touch)
+    assert out.exempted == () and len(calls) == 1
+
+
+def test_a_signature_from_an_earlier_touch_cannot_be_replayed_for_a_later_use(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    first = Toucher()
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=first)
+    old = armor_for(first.calls[0][0])
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=lambda payload, label, timeout: old)
+    assert out.exempted == ()  # a new nonce means the old signature covers other text
+
+
+def test_nothing_about_a_use_is_written_to_disk(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher())  # the lock file appears on the first run
+    before = sorted(p.name for p in tmp_path.iterdir())
+    state = exemptions.state_path(path).read_bytes()
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher())
+    assert sorted(p.name for p in tmp_path.iterdir()) == before and exemptions.state_path(path).read_bytes() == state
+
+
+def test_clearing_or_rewriting_the_state_file_cannot_replay_a_use(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher())
+    state = exemptions.state_path(path)
+    state.write_text(json.dumps({"version": 1, "generation": 0, "consumed": []}))
+    state.chmod(0o600)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()  # the old shape is not read
+    state.write_text(json.dumps({"version": 1, "generation": 1, "used": [["a" * 32, 1]]}))
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher()).exempted == ()
+
+
+def test_a_touch_for_one_request_never_covers_another(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    touch = Toucher()
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF + " changed", touch=touch)
+    assert out.exempted == () and touch.calls == []  # the entry does not match, so nobody is bothered
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=touch, model="opus")
+    assert out.exempted == () and touch.calls == []
+
+
+def test_no_touch_is_asked_for_when_nothing_would_be_exempted(tmp_path: Path) -> None:
+    touch = Toucher()
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    assert run_apply(path, verdict("gemini-paid", "no-issue"), PAID_BRIEF, touch=touch).exempted == ()
+    bad = write(tmp_path / "b.yaml", [paid_entry()], signed=False)
+    assert run_apply(bad, verdict("gemini-paid"), PAID_BRIEF, touch=touch).exempted == ()
+    rolled = write(tmp_path / "r.yaml", [paid_entry()], pinned=5)
+    assert run_apply(rolled, verdict("gemini-paid"), PAID_BRIEF, touch=touch).exempted == ()
+    gated = verdict("gemini-paid", gate_block_deny=True)
+    assert run_apply(path, gated, PAID_BRIEF, touch=touch).exempted == ()
+    assert touch.calls == []  # a dispatch that is denied anyway never bothers the owner
+
+
+def test_two_paid_rules_need_two_touches_and_a_refused_second_exempts_neither(tmp_path: Path) -> None:
+    entries = [paid_entry(rule, nonce=f"{n:032x}") for n, rule in enumerate(exemptions.DIGEST_ONLY)]
+    path = write(tmp_path / "e.yaml", entries)
+    touch = Toucher()
+    both = run_apply(path, verdict(*exemptions.DIGEST_ONLY), PAID_BRIEF, touch=touch)
+    assert both.exempted == exemptions.DIGEST_ONLY and len(touch.calls) == 2
+    answers = iter(["sign", "decline"])
+
+    def second_declines(payload: str, label: str, timeout: float) -> str | None:
+        return armor_for(payload) if next(answers) == "sign" else None
+
+    out = run_apply(path, verdict(*exemptions.DIGEST_ONLY), PAID_BRIEF, touch=second_declines)
+    assert out.exempted == () and out.verdict.rules == exemptions.DIGEST_ONLY
+
+
+def test_the_prompt_is_bounded_well_inside_the_hook_budget(tmp_path: Path) -> None:
+    assert exemptions.TOUCH_SECONDS <= 5.0 and exemptions.TOUCH_MIN_SECONDS >= 1.0
+    path = write(tmp_path / "e.yaml", [paid_entry()])
+    touch = Toucher()
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=touch, deadline=time.monotonic() + 60)
+    assert touch.calls[0][2] == exemptions.TOUCH_SECONDS  # never longer than the cap
+    short = Toucher()
+    soon = time.monotonic() + 3.0
+    run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=short, deadline=soon)
+    assert 2.0 <= short.calls[0][2] <= 2.5  # what is left of the budget less the margin
+    none = Toucher()
+    late = time.monotonic() + exemptions.TOUCH_MIN_SECONDS
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=none, deadline=late)
+    assert out.exempted == () and none.calls == []  # too little time to ask: denied, not hung
+
+
+def test_time_limited_entries_are_unchanged_and_need_no_touch(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()])
+    touch = Toucher()
+    assert run_apply(path, verdict("no-issue"), touch=touch).exempted == ("no-issue",)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",) and touch.calls == []
+
+
+def test_a_one_shot_entry_does_not_make_a_missing_state_file_fatal_at_the_first_generation(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()], generation=1, state=False)
+    assert not exemptions.needs_state(exemptions.load(path, TODAY), path)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher()).exempted == ("gemini-paid",)
+
+
+# -- the real key prompt ---------------------------------------------------------------------------------------------
+
+
+def _ctx(tmp_path: Path) -> Any:
+    return SimpleNamespace(home=tmp_path, env={"HOME": str(tmp_path)})
+
+
+def test_the_real_prompt_signs_with_the_first_working_enrolled_key_inside_its_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[Any] = []
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+    keys = [("/k1", "one", None), ("/k2", "two", None)]
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: (keys, []))
+
+    def fake_sign(handle: str, payload: bytes, namespace: str, env: Any, **kw: Any) -> str:
+        asked.append((handle, namespace, kw, dict(env)))
+        if handle == "/k1":
+            raise gemini.RefusedError("the key was not touched in time")
+        return "SIG-ok"
+
+    monkeypatch.setattr(geminisign, "sign", fake_sign)
+    assert exempt_touch.sign(_ctx(tmp_path), '{"a": 1}', "label", 4.0) == "SIG-ok"
+    assert [a[0] for a in asked] == ["/k1", "/k2"] and asked[0][1] == geminisign.MODEL_APPROVAL_NAMESPACE
+    assert 0 < asked[0][2]["timeout"] <= 4.0 and asked[1][2]["timeout"] <= asked[0][2]["timeout"]
+    assert asked[0][3]["SSH_ASKPASS_REQUIRE"] == "never"  # a terminal is available: ssh-keygen asks on it
+
+
+def test_the_real_prompt_gives_up_when_no_prompt_can_be_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: False)
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+    monkeypatch.setattr(geminisign, "sign", lambda *a, **k: pytest.fail("signing was attempted with no prompt"))
+    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None  # no display and no terminal
+
+
+def test_the_real_prompt_gives_up_with_no_enrolled_key_or_when_every_key_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(approve, "_terminal_available", lambda: True)
+
+    def none(ctx: Any, args: Any) -> Any:
+        raise approve.ConfigError("no key")
+
+    monkeypatch.setattr(approve, "_scan_candidates", none)
+    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None
+    monkeypatch.setattr(approve, "_scan_candidates", lambda ctx, args: ([("/k1", "one", None)], []))
+
+    def refuse(*a: Any, **k: Any) -> str:
+        raise gemini.RefusedError("cancelled")
+
+    monkeypatch.setattr(geminisign, "sign", refuse)
+    assert exempt_touch.sign(_ctx(tmp_path), "{}", "label", 4.0) is None
+
+
+def test_ssh_keygen_is_killed_when_the_touch_time_runs_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "slow-keygen"
+    script.write_text("#!/bin/sh\nexec sleep 30\n")
+    script.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(script))
+    began = time.monotonic()
+    with pytest.raises(gemini.RefusedError):
+        geminisign.sign("/k", b"x", geminisign.MODEL_APPROVAL_NAMESPACE, {"HOME": str(tmp_path)}, timeout=0.5)
+    assert time.monotonic() - began < 5.0
+
+
+def test_the_use_command_the_token_directory_and_the_nonce_record_are_gone() -> None:
+    parser = argparse.ArgumentParser()
+    exempt.add_arguments(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["use"])
+    for name in ("use_dir", "find_use_token", "USE_TTL_SECONDS", "MAX_USED", "MAX_USE_FILES"):
+        assert not hasattr(exemptions, name), name
+    assert "exemptions.use" not in exemptions._PROTECTED_NAMES

@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -42,12 +43,12 @@ FILE_NAME = "exemptions.yaml"
 ENV_PATH = "SAFO_EXEMPTIONS"
 MAX_FILE_BYTES = 262_144
 MAX_STATE_BYTES = 262_144
-MAX_USE_BYTES = 8192
-MAX_USE_FILES = 64
-MAX_USED = 256  # nonces kept in the state file
-USED_KEEP_SECONDS = 1200  # well past a token's life (ttl plus skew)
-USE_TTL_SECONDS = 300  # a use token is good for five minutes after the touch
-USE_SKEW_SECONDS = 5
+# The key prompt at use runs inside the guard hook, whose host timeout is 10 s (safo.hooks.GUARD_TIMEOUT_SECONDS);
+# the decision is written by 8 s and the exemption check ends at 7 s. The prompt never runs longer than TOUCH_SECONDS,
+# is not started with less than TOUCH_MIN_SECONDS left, and always stops TOUCH_MARGIN_SECONDS before the check's end.
+TOUCH_SECONDS = 5.0
+TOUCH_MIN_SECONDS = 2.0
+TOUCH_MARGIN_SECONDS = 0.5
 MAX_ENTRIES = 64  # live (not yet expired) entries
 MAX_ROWS = 256  # every row, expired ones included, until the next add or remove prunes them
 MAX_SUBSTRING = 200
@@ -91,11 +92,11 @@ NOTICE_ROLLED_BACK = (
     "so no exemption applies (run safo exempt list)"
 )
 NOTICE_MANIFEST = "SAFO exemptions: the signed manifest of the exemptions file does not verify, so no exemption applies"
-NOTICE_NEEDS_USE = (
-    "SAFO exemptions: rule {} has a one-shot exemption for this dispatch, which needs a fresh key touch before it is "
-    "sent (run safo exempt use, then dispatch within five minutes), so it does not apply"
+NOTICE_NEEDS_TOUCH = (
+    "SAFO exemptions: rule {} has a one-shot exemption for this dispatch, which needs a fresh key touch at the "
+    "moment it is used; none was given (no prompt could be shown, it was cancelled, or it timed out), so it does not "
+    "apply"
 )
-NOTICE_USE_FILE = "SAFO exemptions: a use token could not be used up, so the one-shot exemption does not apply"
 NOTICE_IGNORED = "SAFO exemptions: {} entr{} in the exemptions file ignored (run safo exempt list)"
 NOTICE_EXEMPTED = "SAFO exemptions: rule {} allowed by an owner-signed exemption"
 NOTICE_TIME = "SAFO exemptions: ran out of time checking a signature, so none applies"
@@ -187,7 +188,6 @@ class Loaded:
 @dataclasses.dataclass(frozen=True)
 class State:
     generation: int = 0
-    used: tuple[tuple[str, int], ...] = ()  # (nonce, issued) of use tokens already honored, until they are stale
     present: bool = dataclasses.field(default=False, compare=False)  # the state file existed when it was read
 
 
@@ -443,37 +443,20 @@ def load_state(path: Path) -> State:
         raise ExemptionFileError("the state file is not valid JSON") from None
     if (
         type(data) is not dict
-        or not {"version", "generation"} <= set(data) <= {"version", "generation", "used"}
+        or set(data) != {"version", "generation"}
         or type(data["version"]) is not int
         or data["version"] != 1
         or type(data["generation"]) is not int
         or not 0 <= data["generation"] <= MAX_GENERATION
     ):
         raise ExemptionFileError("the state file has the wrong shape")
-    used = data.get("used", [])
-    if (
-        type(used) is not list
-        or len(used) > MAX_USED
-        or not all(
-            type(pair) is list
-            and len(pair) == 2
-            and type(pair[0]) is str
-            and _NONCE.fullmatch(pair[0]) is not None
-            and type(pair[1]) is int
-            for pair in used
-        )
-    ):
-        raise ExemptionFileError("the state file has the wrong shape")
-    return State(data["generation"], tuple((pair[0], pair[1]) for pair in used), True)
+    return State(data["generation"], True)
 
 
 def save_state(path: Path, state: State) -> None:
     from safo.guardlog import write_text
 
-    body: dict[str, Any] = {"version": 1, "generation": state.generation}
-    if state.used:
-        body["used"] = [list(pair) for pair in state.used]
-    text = json.dumps(body, sort_keys=True)
+    text = json.dumps({"version": 1, "generation": state.generation}, sort_keys=True)
     write_text(path, text + "\n", 0o600, check_dir=False)
 
 
@@ -490,20 +473,10 @@ def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
     return manifest.generation > 1
 
 
-def pin(
-    path: Path,
-    generation: int,
-    *,
-    create: bool = False,
-    use: tuple[tuple[str, int], ...] = (),
-    now: dt.datetime | None = None,
-) -> None:
-    """Under a lock: raise the pinned generation to `generation` (never lower it) and record the nonces of the use
-    tokens about to be honored, dropping records older than a token can live. ExemptionFileError when the state is
-    damaged, the pin is already higher than `generation` (a rolled-back file), or a nonce was already recorded (a
-    copied token). A missing state file is created only when `create` is set (the owner's commands, or a
-    first-generation file); using a token never creates it."""
-    stamp = int((now or dt.datetime.now(dt.UTC)).timestamp())
+def pin(path: Path, generation: int, *, create: bool = False) -> None:
+    """Under a lock: raise the pinned generation to `generation` (never lower it). ExemptionFileError when the state
+    is damaged or the pin is already higher than `generation` (a rolled-back file). A missing state file is created
+    only when `create` is set (the owner's commands, or a first-generation file)."""
     from safo.guardlog import file_lock
 
     with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
@@ -512,26 +485,18 @@ def pin(
             raise ExemptionFileError("the state file is missing")
         if generation < current.generation:
             raise ExemptionFileError("the file is older than the pinned generation")
-        seen = {nonce for nonce, _ in current.used}
-        if use and (not current.present or any(nonce in seen for nonce, _ in use)):
-            raise ExemptionFileError("a use token was already honored, or the state is missing")
-        kept = tuple(pair for pair in current.used if stamp - pair[1] <= USED_KEEP_SECONDS)
-        updated = State(max(current.generation, generation), (*kept, *use)[-MAX_USED:])
+        updated = State(max(current.generation, generation))
         if updated != current or not current.present:
             save_state(path, updated)
 
 
-# -- the key touch at use: one-shot exemptions ---------------------------------------------------------------------
-
-
-def use_dir(path: Path) -> Path:
-    """The private directory where `safo exempt use` leaves its tokens, beside the exemptions file."""
-    return path.with_suffix(".use")
+# -- the key touch at use: one-shot exemptions (asked for by the guard; nothing is written to disk) -------------
 
 
 def use_payload(*, rule: str, value: str, entry: str, request: str, nonce: str, issued: int) -> str:
-    """What a use touch signs: the rule, the scope value, the entry's identifier, the exact request digest, a fresh
-    nonce and the time. A different purpose string keeps it apart from an entry, a manifest and a model approval."""
+    """What a use touch signs, for ONE dispatch: the rule, the scope value, the entry's identifier, the exact request
+    digest, a fresh nonce and the time. A different purpose string keeps it apart from an entry, a manifest and a
+    model approval."""
     from safo import geminisign
 
     return geminisign.canonical(
@@ -548,57 +513,45 @@ def use_payload(*, rule: str, value: str, entry: str, request: str, nonce: str, 
     )
 
 
-_TOKEN_KEYS = {"rule", "value", "entry", "request", "nonce", "issued", "signature"}
-_TOKEN_NAME = re.compile(r"[0-9a-f]{32}\.json")
-
-
-def find_use_token(
-    folder: Path,
+def touched(
     entry: Entry,
     request: str,
     now: dt.datetime,
+    touch: Callable[[str, str, float], str | None] | None,
     verify: Callable[..., Any] | None = None,
     **kwargs: Any,
-) -> tuple[Path, int] | None:
-    """The token file that proves a fresh key touch for exactly this entry and request, or None. Every file is read
-    through the trusted opener (owned, closed to others, regular, small); one that is unreadable, malformed, stale,
-    from the future, bound to anything else, or not signed by an enrolled key is skipped and left where it is."""
-    from safo.bounded import loads
-
+) -> bool:
+    """Ask the owner for a key touch that signs THIS dispatch, and check the answer at once, in this process. The
+    signature binds the rule, the scope value, the entry, the exact request, a fresh nonce and the time, so it cannot
+    be used for anything else, and it is never written anywhere. No way to ask, no time to ask, a refusal, a crash or
+    a signature that does not verify all mean False."""
+    if touch is None:
+        return False
+    left = TOUCH_SECONDS
+    deadline = kwargs.get("deadline")
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining < TOUCH_MIN_SECONDS:
+            return False
+        left = min(TOUCH_SECONDS, remaining - TOUCH_MARGIN_SECONDS)
+    payload = use_payload(
+        rule=entry.rule,
+        value=entry.value,
+        entry=entry.ident,
+        request=request,
+        nonce=secrets.token_hex(16),
+        issued=int(now.timestamp()),
+    )
+    label = f"{entry.rule} once digest: {entry.value[:60]} | entry {entry.short} | request {request[:12]}"
     try:
-        names = sorted(n for n in os.listdir(folder) if _TOKEN_NAME.fullmatch(n))[:MAX_USE_FILES]
-    except OSError:
-        return None
-    stamp = int(now.timestamp())
-    for name in names:
-        token = folder / name
-        try:
-            data = loads(_read_checked(token, MAX_USE_BYTES, "use token"), MAX_USE_BYTES)
-        except (ExemptionFileError, ValueError, UnicodeError):
-            continue
-        if type(data) is not dict or set(data) != _TOKEN_KEYS:
-            continue
-        issued = data["issued"]
-        if (
-            data["rule"] != entry.rule
-            or data["value"] != entry.value
-            or data["entry"] != entry.ident
-            or data["request"] != request
-            or entry.value != request
-            or type(data["nonce"]) is not str
-            or _NONCE.fullmatch(data["nonce"]) is None
-            or name != data["nonce"] + ".json"
-            or type(issued) is not int
-            or not -USE_SKEW_SECONDS <= stamp - issued <= USE_TTL_SECONDS
-            or type(data["signature"]) is not str
-        ):
-            continue
-        payload = use_payload(
-            rule=entry.rule, value=entry.value, entry=entry.ident, request=request, nonce=data["nonce"], issued=issued
-        )
-        if signature_ok(payload, data["signature"], verify, now=now, **kwargs):
-            return token, issued
-    return None
+        armor = touch(payload, label, left)
+    except Exception:
+        return False
+    if type(armor) is not str or not armor:
+        return False
+    return signature_ok(
+        payload, armor, verify, now=dt.datetime.now(dt.UTC), **{k: v for k, v in kwargs.items() if k != "now"}
+    )
 
 
 def brief_digest(prompt: str, model: str = "", subagent_type: str = "") -> str:
@@ -677,6 +630,7 @@ def apply(
     model: str = "",
     subagent_type: str = "",
     now: dt.datetime | None = None,
+    touch: Callable[[str, str, float], str | None] | None = None,
 ) -> Outcome:
     """Remove from `verdict` the rules an owner-signed entry exempts. Does nothing, and costs nothing, for a clean
     verdict. A rule that can never be exempted, or an approval gate that would deny, leaves the whole verdict alone.
@@ -728,31 +682,21 @@ def apply(
     if one_shot and uncovered:
         covered -= set(one_shot)  # a dispatch still denied for another rule must not use a token up
         one_shot = []
-    tokens: list[tuple[Path, int]] = []
     if one_shot:
         request = brief_digest(prompt, model, subagent_type)
         at = now or dt.datetime.now(dt.UTC)
         later = {k: v for k, v in kwargs.items() if k != "now"}
-        found = {rule: find_use_token(use_dir(where), matches[rule], request, at, verify, **later) for rule in one_shot}
-        missing = [rule for rule in one_shot if found[rule] is None]
-        for rule in missing:
-            notices.append((NOTICE_NEEDS_USE.format(rule), "exemption-ignored"))
-        if missing:  # all or nothing: a token is used up only when the whole dispatch goes through
-            covered -= set(one_shot)
-        else:
-            tokens = [pair for pair in found.values() if pair is not None]
+        for rule in one_shot:  # all or nothing: the first refused touch leaves every one-shot rule denied
+            if not touched(matches[rule], request, at, touch, verify, **later):
+                notices.append((NOTICE_NEEDS_TOUCH.format(rule), "exemption-ignored"))
+                covered -= set(one_shot)
+                break
     if not covered:
         return Outcome(verdict, (), tuple(notices))
     try:
-        spent = tuple((token.stem, issued) for token, issued in tokens)
-        pin(saved, loaded.manifest.generation, create=not needs_state(loaded, where) and not spent, use=spent, now=now)
+        pin(saved, loaded.manifest.generation, create=not needs_state(loaded, where))
     except (ExemptionFileError, OSError, TimeoutError):
         return _fail(verdict, notices, NOTICE_SAVE)
-    for token, _ in tokens:
-        try:
-            os.unlink(token)  # one use: only one process can unlink it
-        except OSError:
-            return _fail(verdict, notices, NOTICE_USE_FILE)
     remaining = [i for i, rule in enumerate(rules) if rule not in covered]
     exempted = tuple(rule for rule in rules if rule in covered)
     if not remaining:
@@ -783,7 +727,6 @@ _PROTECTED_NAMES = (
     FILE_NAME,
     "exemptions.state",
     "exemptions.bak",
-    "exemptions.use",
 )  # the lock files carry these as a prefix
 # The text checks below are linear in the command's length (token and substring scans, no nested quantifiers): the
 # same code runs on the first megabyte of an oversized event.
@@ -860,11 +803,7 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     if not isinstance(tool_input, dict):
         return False
     if name in WRITE_TOOLS:
-        tokens = use_dir(files[0]) if files else None
-        return any(
-            _same(tool_input.get(key), files, folder) or _same(tool_input.get(key), [], tokens)
-            for key in ("file_path", "notebook_path", "path")
-        )
+        return any(_same(tool_input.get(key), files, folder) for key in ("file_path", "notebook_path", "path"))
     if name != hooks.BASH_TOOL:
         return False
     command = tool_input.get("command")
@@ -916,10 +855,6 @@ def command_writes(command: str, files: list[Path], folder: Path | None) -> bool
     # path that says exempt: `cp docs/exemptions.md /tmp` or `sed -i` on src/safo/exemptions.py is repository work.
     scoped = named or _exempt_glob(loose)
     if "exempt" in squeezed and scoped and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
-        return True
-    # A use token is a bearer secret for five minutes: not even a plain read or a listing of its directory is allowed.
-    tokens = {"exemptions.use", *([str(use_dir(files[0]))] if files else [])}
-    if any(word in squeezed or word in loose for word in tokens):
         return True
     if not (named or _glob_under_config(command) or _cd_into_config(command)):
         return False

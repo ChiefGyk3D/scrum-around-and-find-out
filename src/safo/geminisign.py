@@ -641,7 +641,7 @@ class WrongSecurityKey(RefusedError):
         )
 
 
-def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
+def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], timeout: float = 300) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
     was decided and the text that is signed. For a hardware key this is where the key blinks and waits for a touch."""
@@ -679,7 +679,7 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         reader = threading.Thread(target=copy_stderr, daemon=True)
         reader.start()
         try:
-            stdout, _ = proc.communicate(input=payload, timeout=300)
+            stdout, _ = proc.communicate(input=payload, timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()

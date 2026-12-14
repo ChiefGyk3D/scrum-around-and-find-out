@@ -13,7 +13,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-import secrets
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,7 @@ import yaml
 
 from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, set_probe
 from meterdata import NOW
-from safo import exemptions, geminisign, guardlog
+from safo import exempt_touch, exemptions, geminisign, guardlog
 from safo import hooks as dispatch_hooks
 from safo.exemptions import Entry, Manifest, State
 from safo.gemini import RefusedError
@@ -93,40 +92,22 @@ def _verifier(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(geminisign, "verify", stand_in_verify)
 
 
-def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF, **brief: str) -> exemptions.Outcome:
+def run_apply(path: Path, v: dispatch_hooks.Verdict, prompt: str = BRIEF, **brief: Any) -> exemptions.Outcome:
     return exemptions.apply(v, prompt, {}, TODAY, path=path, **brief)
 
 
-def put_token(
-    path: Path,
-    entry: Entry,
-    *,
-    rule: str | None = None,
-    value: str | None = None,
-    ident: str | None = None,
-    request: str | None = None,
-    age: int = 0,
-    signed: bool = True,
-    prompt: str = PAID_BRIEF,
-    at: dt.datetime | None = None,
-) -> Path:
-    """A use token as `safo exempt use` writes it, signed by the stand-in key. `at` is the clock the guard will use."""
-    folder = exemptions.use_dir(path)
-    folder.mkdir(mode=0o700, exist_ok=True)
-    clock = at or dt.datetime.now(dt.UTC)
-    fields = {
-        "rule": rule or entry.rule,
-        "value": value or entry.value,
-        "entry": ident or entry.ident,
-        "request": request or exemptions.brief_digest(prompt),
-        "nonce": secrets.token_hex(16),
-        "issued": int(clock.timestamp()) - age,
-    }
-    payload = exemptions.use_payload(**fields)
-    token = folder / f"{fields['nonce']}.json"
-    token.write_text(json.dumps({**fields, "signature": armor_for(payload) if signed else "SIG-forged"}))
-    token.chmod(0o600)
-    return token
+class Toucher:
+    """A fake key prompt: signs (with the stand-in key) or declines, and records every ask."""
+
+    def __init__(self, answer: str = "sign") -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, str, float]] = []
+
+    def __call__(self, payload: str, label: str, timeout: float) -> str | None:
+        self.calls.append((payload, label, timeout))
+        if self.answer == "raise":
+            raise OSError("the prompt blew up")
+        return armor_for(payload) if self.answer == "sign" else None
 
 
 def paid_entry(rule: str = "gemini-paid", prompt: str = PAID_BRIEF, **over: Any) -> Entry:
@@ -243,8 +224,7 @@ def test_a_paid_use_rule_is_exempted_for_its_digest_only(tmp_path: Path, rule: s
     path = write(tmp_path / "e.yaml", [paid_entry(rule)])
     other = run_apply(path, verdict(rule), PAID_BRIEF + " changed")
     assert other.verdict.rules == (rule,) and other.exempted == ()
-    put_token(path, paid_entry(rule))
-    out = run_apply(path, verdict(rule), PAID_BRIEF)
+    out = run_apply(path, verdict(rule), PAID_BRIEF, touch=Toucher())
     assert out.verdict.rules == () and out.exempted == (rule,)
 
 
@@ -763,7 +743,7 @@ def test_the_real_hook_with_an_invalid_file_denies_and_says_why(_private_home: P
 
 @pytest.mark.parametrize("scope", ["substring", "digest"])
 def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once(
-    _private_home: Path, tmp_path: Path, scope: str
+    _private_home: Path, tmp_path: Path, scope: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     prompt = PAID_BRIEF
     value = exemptions.brief_digest(prompt, "sonnet", "general-purpose") if scope == "digest" else "--paid"
@@ -778,16 +758,20 @@ def test_the_real_hook_exempts_a_paid_use_rule_for_its_digest_once_and_only_once
     env = {"SAFO_EXEMPTIONS": str(path)}
     event = dispatch(prompt=prompt, tracked=False)
     first, _ = run_real(_private_home, tmp_path, event, env)
-    assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"  # no touch at use yet
+    assert json.loads(first)["hookSpecificOutput"]["permissionDecision"] == "deny"  # no key prompt can be shown here
     if scope == "substring":  # not a digest scope: ignored, and the always-block rule denies whatever else
         return
-    for entry in entries:
-        put_token(path, entry, request=value, at=NOW)  # what `safo exempt use` leaves after the key touch
+    touched = Toucher()
+    monkeypatch.setattr(exempt_touch, "sign", lambda ctx, payload, label, timeout: touched(payload, label, timeout))
     second, _ = run_real(_private_home, tmp_path, event, env)
-    assert "permissionDecision" not in second  # exempted, and both tokens used up
-    assert list(exemptions.use_dir(path).iterdir()) == []
+    assert "permissionDecision" not in second  # exempted by a touch at use, once per rule
+    assert len(touched.calls) == len(entries)
     third, log = run_real(_private_home, tmp_path, event, env)
-    assert json.loads(third)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "permissionDecision" not in third and len(touched.calls) == 2 * len(entries)  # every use asks again
+    declined = Toucher("decline")
+    monkeypatch.setattr(exempt_touch, "sign", lambda ctx, payload, label, timeout: declined(payload, label, timeout))
+    fourth, log = run_real(_private_home, tmp_path, event, env)
+    assert json.loads(fourth)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "gemini-paid" in log[-1]["rules"] and log[-1]["decision"] == "deny"
 
 
@@ -826,7 +810,7 @@ def test_the_docs_list_every_never_exempt_rule_and_the_deny_entries() -> None:
     for rule in exemptions.DIGEST_ONLY:
         assert f"| `{rule}` |" in text
     for tool in exemptions.WRITE_TOOLS:
-        for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak", "exemptions.use"):
+        for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak"):
             assert f"{tool}(~/.config/safo/{name}" in text, (tool, name)
     assert chr(0x2014) not in text and chr(0x2013) not in text  # no long dashes
 
@@ -992,8 +976,7 @@ def test_a_digest_entry_applies_to_one_exact_dispatch(tmp_path: Path) -> None:
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()
     same = {"model": "sonnet", "subagent_type": "general-purpose"}
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ()  # no touch at use yet
-    put_token(path, make(rule="gemini-paid", match="digest", value=digest), request=digest)
-    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, **same).exempted == ("gemini-paid",)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF, touch=Toucher(), **same).exempted == ("gemini-paid",)
 
 
 # -- a write verb beside the word exempt, and a deleted state file with backups present -------------------------------

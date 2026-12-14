@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import datetime as dt
 import io
-import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -211,7 +210,7 @@ def test_list_shows_state_and_needs_no_terminal(tmp_path: Path, signed: list[str
 def test_list_shows_a_one_shot_entry_and_a_rolled_back_file(tmp_path: Path, signed: list[str]) -> None:
     code, _, _ = run(tmp_path, "add", "--rule", "gemini-paid", "--digest", DIGEST, "--reason", "r", answers="y\n")
     assert code == 0
-    assert "one-shot: needs safo exempt use" in run(tmp_path, "list", tty=False)[1]
+    assert "one-shot: asks for a key touch" in run(tmp_path, "list", tty=False)[1]
     exemptions.pin(exemptions.state_path(tmp_path / FILE), 5)
     assert "rolled back" in run(tmp_path, "list", tty=False)[1]
 
@@ -560,103 +559,10 @@ def test_a_change_with_no_competing_change_still_writes(tmp_path: Path, signed: 
     assert manifest_generation(tmp_path) == 2
 
 
-# -- round 6: the touch at use ----------------------------------------------------------------------------------------
-
-BRIEF_TEXT = "issue: a/b#1\nrun the paid thing\n"
+# -- round 7: the touch happens in the guard, so there is no `use` command and no token ------------------------------
 
 
-def _paid_entry_for(tmp_path: Path, rule: str = "gemini-paid") -> str:
-    brief = tmp_path / "brief.txt"
-    brief.write_text(BRIEF_TEXT)
-    argv = ("add", "--rule", rule, "--brief-file", str(brief), "--model", "sonnet", "--subagent-type", "g")
-    assert run(tmp_path, *argv, "--reason", "this dispatch", answers="y\n")[0] == 0
-    return str(brief)
-
-
-USE = ("use", "--rule", "gemini-paid", "--model", "sonnet", "--subagent-type", "g", "--brief-file")
-
-
-def test_use_signs_one_dispatch_and_the_guard_honors_the_token_once(tmp_path: Path, signed: list[str]) -> None:
-    brief = _paid_entry_for(tmp_path)
-    code, out, _ = run(tmp_path, *USE, brief, answers="y\n")
-    assert code == 0 and "signed" in out
-    entry = stored(tmp_path).entries[0]
-    folder = exemptions.use_dir(tmp_path / FILE)
-    (token,) = list(folder.iterdir())
-    data = yaml.safe_load(token.read_text())
-    assert stat.S_IMODE(token.stat().st_mode) == 0o600 and stat.S_IMODE(folder.stat().st_mode) == 0o700
-    assert data["entry"] == entry.ident and data["rule"] == "gemini-paid" and data["value"] == entry.value
-    assert data["request"] == exemptions.brief_digest(BRIEF_TEXT, "sonnet", "g")
-    assert signed[-1] == exemptions.use_payload(**{k: v for k, v in data.items() if k != "signature"})
-    # the guard, at the time of the touch, honors it for that exact request and for nothing else
-    kinds = {"model": "sonnet", "subagent_type": "g"}
-    path = tmp_path / FILE
-    first = exemptions.apply(verdict_for("gemini-paid"), BRIEF_TEXT, {}, NOW.date(), path=path, now=NOW, **kinds)
-    assert first.exempted == ("gemini-paid",) and not token.exists()
-    again = exemptions.apply(verdict_for("gemini-paid"), BRIEF_TEXT, {}, NOW.date(), path=path, now=NOW, **kinds)
-    assert again.exempted == ()
-
-
-def verdict_for(*rules: str) -> dispatch_hooks.Verdict:
-    return dispatch_hooks.Verdict(rules, tuple("why" for _ in rules), "sonnet", False, False)
-
-
-def test_use_shows_what_is_exempted_in_the_prompt_in_reading_order(
-    tmp_path: Path, signed: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    brief = _paid_entry_for(tmp_path)
-    shown: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(approve, "_signing_environment", lambda *a, **k: shown.append(a) or {})
-    code, out, _ = run(tmp_path, *USE, brief, answers="y\n")
-    assert code == 0
-    entry = stored(tmp_path).entries[0]
-    label, digest = shown[0][1], shown[0][2]
-    order = [label.index(word) for word in ("gemini-paid", "digest", entry.value[:20], entry.short)]
-    assert order == sorted(order) and len(digest) == 64
-    assert entry.value in out and "one use" in out  # the terminal shows the full value before the touch
-
-
-@pytest.mark.parametrize(
-    ("argv", "words"),
-    [
-        (("use", "--rule", "no-issue", "--digest", DIGEST), "one-shot rules"),
-        (("use", "--rule", "gemini-paid", "--contains", "x"), "needs the dispatch"),
-        (("use", "--rule", "gemini-paid"), "needs the dispatch"),
-        (("use", "--rule", "gemini-paid", "--digest", DIGEST), "no live exemption"),
-    ],
-)
-def test_use_refuses_what_it_cannot_sign(tmp_path: Path, signed: list[str], argv: tuple[str, ...], words: str) -> None:
-    code, _, err = run(tmp_path, *argv, answers="y\n")
-    assert code != 0 and words in err and signed == []
-
-
-def test_use_needs_a_terminal_an_answer_and_no_agent_session(tmp_path: Path, signed: list[str]) -> None:
-    brief = _paid_entry_for(tmp_path)
-    count = len(signed)
-    assert run(tmp_path, *USE, brief, answers="y\n", tty=False)[0] != 0
-    assert run(tmp_path, *USE, brief, answers="n\n")[0] != 0
-    env = {"HOME": str(tmp_path), "SAFO_EXEMPTIONS": str(tmp_path / FILE), "CLAUDE_PID": "1"}
-    err = io.StringIO()
-    code = cli.main(["exempt", *USE, brief], env=env, out=Terminal(), err=err, stdin=Terminal("y\n"), now=NOW)
-    assert code != 0 and "agent session" in err.getvalue()
-    assert len(signed) == count and not exemptions.use_dir(tmp_path / FILE).exists()
-
-
-def test_use_refuses_a_rolled_back_file(tmp_path: Path, signed: list[str]) -> None:
-    brief = _paid_entry_for(tmp_path)
-    exemptions.pin(exemptions.state_path(tmp_path / FILE), 9)
-    code, _, err = run(tmp_path, *USE, brief, answers="y\n")
-    assert code != 0 and "rolled back" in err
-
-
-def test_use_clears_old_tokens_but_not_fresh_ones(tmp_path: Path, signed: list[str]) -> None:
-    brief = _paid_entry_for(tmp_path)
-    assert run(tmp_path, *USE, brief, answers="y\n")[0] == 0
-    folder = exemptions.use_dir(tmp_path / FILE)
-    (fresh,) = list(folder.iterdir())
-    old = folder / ("0" * 32 + ".json")
-    old.write_text("{}")
-    os.utime(old, (1, 1))
-    assert run(tmp_path, *USE, brief, answers="y\n")[0] == 0
-    names = {p.name for p in folder.iterdir()}
-    assert old.name not in names and fresh.name in names and len(names) == 2
+def test_there_is_no_use_action_any_more(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        run(tmp_path, "use", "--rule", "gemini-paid", "--digest", DIGEST)
+    assert not exemptions.state_path(tmp_path / FILE).parent.joinpath("exemptions.use").exists()

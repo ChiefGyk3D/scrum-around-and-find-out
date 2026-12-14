@@ -15,7 +15,6 @@ import dataclasses
 import datetime as dt
 import difflib
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -45,7 +44,7 @@ HEADER = (
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("action", choices=("add", "list", "remove", "digest", "use"))
+    parser.add_argument("action", choices=("add", "list", "remove", "digest"))
     parser.add_argument("ident", nargs="?", help="remove: the entry id shown by list (at least 6 characters)")
     parser.add_argument("--rule", default="", help="add: the guard rule id to exempt")
     scope = parser.add_mutually_exclusive_group()
@@ -444,7 +443,7 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
     ctx.say(f"  reason:  {reason}")
     ctx.say(f"  expires: {entry.expires} ({args.days} days)")
     if entry.rule in exemptions.DIGEST_ONLY:
-        ctx.say("  one-shot: each use needs a fresh key touch (safo exempt use) just before the dispatch")
+        ctx.say("  one-shot: every use asks for a fresh key touch when the dispatch is made")
     ctx.say(f"  never exemptable: {', '.join(exemptions.NEVER_EXEMPT)}")
     _show_kept(ctx, live, len(loaded.everything) - len(live))
     ctx.say("Type y to sign with your approval key:")
@@ -470,7 +469,7 @@ def _status(entry: Entry, loaded: Loaded, state: exemptions.State | None, verifi
     if state is not None and loaded.manifest is not None and loaded.manifest.generation < state.generation:
         return "ignored: the file is older than a generation already seen (rolled back)"
     if entry.rule in exemptions.DIGEST_ONLY:
-        return "valid, one-shot: needs safo exempt use (a key touch) for each dispatch"
+        return "valid, one-shot: asks for a key touch at each dispatch"
     return "valid"
 
 
@@ -542,81 +541,13 @@ def _digest(ctx: LocalContext, args: argparse.Namespace) -> int:
     return 0
 
 
-def _use(ctx: LocalContext, args: argparse.Namespace) -> int:
-    """The touch at use: sign ONE dispatch of a one-shot entry. The signed token binds the rule, the scope value, the
-    entry, the exact request digest, a fresh nonce and the time; the guard accepts it for five minutes, once."""
-    stream = _terminal(ctx)
-    path = _path(ctx, args)
-    today = _today(ctx)
-    if args.rule not in exemptions.DIGEST_ONLY:
-        raise ConfigError(f"--rule must be one of the one-shot rules: {', '.join(exemptions.DIGEST_ONLY)}")
-    if args.issue or args.contains or not (args.brief_file or args.digest):
-        raise ConfigError("use needs the dispatch: --brief-file (with --model and --subagent-type) or --digest")
-    match, request = _scope(args)
-    loaded, _ = _load_for_change(path, today)
-    found = [e for e in _live(loaded, today) if e.rule == args.rule and e.match == match and e.value == request]
-    if len(found) != 1:
-        raise ConfigError("no live exemption for that rule and that exact dispatch; add one with safo exempt add")
-    entry = found[0]
-    issued = int(ctx.now.timestamp())
-    nonce = secrets.token_hex(16)
-    ctx.say("Allow ONE dispatch to skip this guard rule?")
-    ctx.say(f"  rule:     {entry.rule}")
-    ctx.say(f"  request:  {entry.value}")
-    ctx.say(f"  entry:    {entry.short} (expires {entry.expires}), reason: {entry.reason}")
-    ctx.say(f"  good for: {exemptions.USE_TTL_SECONDS // 60} minutes, one use")
-    ctx.say("Type y to sign with your approval key:")
-    if stream.readline().strip().lower() != "y":
-        raise ConfigError("use declined")
-    payload = exemptions.use_payload(
-        rule=entry.rule, value=entry.value, entry=entry.ident, request=request, nonce=nonce, issued=issued
-    )
-    label = f"{entry.rule} once {entry.match}: {_cap(entry.value, 60)} | entry {entry.short}"
-    signature = _sign(ctx, args, payload, label)
-    folder = exemptions.use_dir(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _private_dir(folder)
-    _prune_tokens(folder, ctx.now)
-    token = json.dumps(
-        {
-            "rule": entry.rule,
-            "value": entry.value,
-            "entry": entry.ident,
-            "request": request,
-            "nonce": nonce,
-            "issued": issued,
-            "signature": signature,
-        }
-    )
-    target = folder / f"{nonce}.json"
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(token + "\n")
-    ctx.say(f"signed; dispatch within {exemptions.USE_TTL_SECONDS // 60} minutes (one use)")
-    return 0
-
-
-def _prune_tokens(folder: Path, now: dt.datetime) -> None:
-    """Remove tokens older than their lifetime (and anything in the directory that is not a token of ours)."""
-    for name in os.listdir(folder)[: exemptions.MAX_USE_FILES * 4]:
-        target = folder / name
-        try:
-            age = now.timestamp() - os.lstat(target).st_mtime
-            if age > exemptions.USE_TTL_SECONDS * 2:
-                os.unlink(target)
-        except OSError:
-            continue
-
-
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
-    if args.action not in ("add", "use") and (args.rule or args.issue or args.digest or args.contains or args.reason):
-        raise ConfigError("scope, rule and reason options are for add and use only")
-    if args.action not in ("add", "digest", "use") and (args.brief_file or args.model or args.subagent_type):
-        raise ConfigError("--brief-file, --model and --subagent-type are for add, digest and use only")
+    if args.action != "add" and (args.rule or args.issue or args.digest or args.contains or args.reason):
+        raise ConfigError("scope, rule and reason options are for add only")
+    if args.action not in ("add", "digest") and (args.brief_file or args.model or args.subagent_type):
+        raise ConfigError("--brief-file, --model and --subagent-type are for add and digest only")
     if args.action == "digest":
         return _digest(ctx, args)
-    if args.action == "use":
-        return _use(ctx, args)
     if args.action != "remove" and args.ident:
         raise ConfigError("an id is for remove only")
     if args.action == "add":

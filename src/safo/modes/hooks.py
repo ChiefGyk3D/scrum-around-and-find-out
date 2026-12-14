@@ -1511,7 +1511,7 @@ def apply_exemptions(
     """The verdict less the rules an owner-signed exemption covers, the rules it covered, and the notices (text, code).
     Any failure leaves the verdict as it was and says so: an exemption can only remove a finding, never add one."""
     try:
-        from safo import exemptions
+        from safo import exempt_touch, exemptions
 
         prompt = tool_input.get("prompt")
         today = ctx.now.astimezone(dt.UTC).date()
@@ -1525,6 +1525,7 @@ def apply_exemptions(
             model=model if isinstance(model, str) else "",
             subagent_type=kind if isinstance(kind, str) else "",
             now=ctx.now,
+            touch=lambda payload, label, timeout: exempt_touch.sign(ctx, payload, label, timeout),
         )
         return result.verdict, result.exempted, list(result.notices)
     except Exception:
