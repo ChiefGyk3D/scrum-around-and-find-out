@@ -1313,6 +1313,8 @@ def _prepend_web_warning(path: str) -> None:
         except OSError:
             pass
         raise
+
+
 def incomplete_reason(path: str) -> str:
     """Why a clean codex exit still left no review ("" when the result looks like one). Never trusts the exit code or a
     wrapper's `status=ok` marker alone: an empty or missing result, or a short did-not-start notice, is not a review."""
