@@ -22,14 +22,15 @@ MISSING_TEXT = (
 
 
 # Declared subagent types constrain plausible classes; unlisted types require an override.
-_NON_SECURITY = frozenset(pace._ROUTES) - {"web-read"}
+_NON_SECURITY = frozenset(pace._ROUTES) - {"web-read", "live-host"}
 _DESIGN = frozenset({"design-judgment", "text-local"})
 _WEB = _DESIGN | {"web-read"}
 _IMPLEMENTATION = frozenset({"implementer-specified", "mechanical"})
+_LIVE_IMPLEMENTATION = _IMPLEMENTATION | {"live-host"}
 ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
-    "implementer": _IMPLEMENTATION,
+    "implementer": _LIVE_IMPLEMENTATION,
     "transcriber": _IMPLEMENTATION,
-    "generalist": _IMPLEMENTATION | frozenset({"text-local", "public-copy"}),
+    "generalist": _LIVE_IMPLEMENTATION | frozenset({"text-local", "public-copy"}),
     "reviewer": frozenset({"second-review"}),
     "adversarial-reviewer": frozenset({"second-review"}) | CYBER_CLASSES,
     "analyst": _DESIGN,
@@ -40,8 +41,8 @@ ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "plan": _DESIGN,
     "web-fetch": _WEB,
     "claude-code-guide": _WEB,
-    "cloud-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
-    "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
+    "cloud-engineer": _LIVE_IMPLEMENTATION | frozenset({"design-judgment"}),
+    "devops-engineer": _LIVE_IMPLEMENTATION | frozenset({"design-judgment"}),
     "general-purpose": _NON_SECURITY,
     "statusline-setup": _NON_SECURITY,
     # Real agent types of this harness that the table must know, or the unlisted-type rule would flag them.

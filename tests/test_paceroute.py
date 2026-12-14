@@ -86,3 +86,14 @@ def test_missing_lists_every_accepted_class() -> None:
 )
 def test_codex_policy_for_each_x_route(name: str, expected: str) -> None:
     assert f"--class {expected} " in paceroute.route_findings(f"class: {name}", True, "lockdown")[0][1]
+
+
+@pytest.mark.parametrize("agent", ["implementer", "generalist", "cloud-engineer", "devops-engineer"])
+def test_live_host_allowed(agent: str) -> None:
+    assert not paceroute.route_findings("class: live-host", True, "lockdown", subagent_type=agent)
+
+
+@pytest.mark.parametrize("agent", ["reviewer", "researcher", "analyst", "adversarial-reviewer"])
+def test_live_host_denied(agent: str) -> None:
+    findings = paceroute.route_findings("class: live-host", True, "hard", subagent_type=agent)
+    assert "may not declare class live-host" in findings[0][1]
