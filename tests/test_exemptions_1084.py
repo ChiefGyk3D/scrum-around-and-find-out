@@ -15,7 +15,6 @@ import json
 import os
 import time
 from collections.abc import Callable
-from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -828,11 +827,15 @@ def test_the_docs_list_every_never_exempt_rule_and_the_deny_entries() -> None:
     assert missing == []
     for rule in exemptions.DIGEST_ONLY:
         assert f"| `{rule}` |" in text
-    for tool in exemptions.WRITE_TOOLS:
-        # the state and backup names are written as patterns because the privacy scan reads their full names as hosts
-        for name in ("exemptions.yaml)", "exemptions.s*)", "exemptions.b*/**)"):
-            assert f"{tool}(~/.config/safo/{name}" in text, (tool, name)
-    assert fnmatch("exemptions.state", "exemptions.s*") and fnmatch("exemptions.bak", "exemptions.b*")
+    for line in (
+        "Edit(~/.config/safo/exemptions.yaml)",
+        "Edit(~/.config/safo/exemptions.state)",
+        "Edit(~/.config/safo/exemptions.bak/**)",
+    ):
+        assert text.count(line) == 1, line
+    # one Edit rule covers the other write tools, whose own path rules never match, so none is listed
+    for tool in ("Write", "MultiEdit", "NotebookEdit"):
+        assert f"{tool}(~/.config/safo/exemptions" not in text, tool
     assert chr(0x2014) not in text and chr(0x2013) not in text  # no long dashes
 
 

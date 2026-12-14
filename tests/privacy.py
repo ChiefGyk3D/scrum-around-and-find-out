@@ -113,6 +113,11 @@ BROKER_DOC_NAMES = {
     "safo.broker.admin",  # the administration command, run as python -I -m safo.broker.admin
 }
 
+# File names that only the exemptions document may use: the manifest's state file and backup directory, which the
+# owner's deny rules name exactly. Scoped by file like the broker names; the same text elsewhere is a hostname finding.
+EXEMPTION_DOCS = ("docs/exemptions.md",)
+EXEMPTION_DOC_NAMES = {"exemptions.state", "exemptions.bak"}
+
 ALLOWED_HOSTS = {
     "github.com",
     "api.github.com",
@@ -187,6 +192,7 @@ def findings(text: str, name: str = "") -> list[str]:
             and host not in DOCUMENT_KEYS
             and not (name == "docs/key-approval-recovery.md" and host in {"docs.yubico.com", "yk5-apps-fido.html"})
             and not (name in BROKER_DOCS and host in BROKER_DOC_NAMES)
+            and not (name in EXEMPTION_DOCS and host in EXEMPTION_DOC_NAMES)
             and host.rsplit(".", 1)[-1] not in FILE_SUFFIXES
         ):
             record("hostname", m.start())
