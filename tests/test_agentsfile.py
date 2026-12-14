@@ -122,6 +122,36 @@ def test_each_selectable_author_has_a_distinct_reviewer_when_review_is_configure
     parse_agents(d)
 
 
+def test_a_threshold_then_target_that_can_become_the_author_needs_a_distinct_reviewer() -> None:
+    d = doc()
+    d["shapes"]["research"]["prefer"] = ["codex"]
+    d["shapes"]["research"]["fallback"] = []
+    d["shapes"]["research"]["reviewer"] = ["claude-sonnet"]
+    d["thresholds"] = [{"agent": "codex", "meter": "weekly", "above": 90, "then": "claude-sonnet"}]
+    with pytest.raises(
+        ConfigError,
+        match=r"shapes\.research\.reviewer: claude-sonnet has no distinct reviewer",
+    ):
+        parse_agents(d)
+
+    # a chain: codex trips to claude-sonnet, which trips to claude-opus
+    d["thresholds"] = [
+        {"agent": "codex", "meter": "weekly", "above": 90, "then": "claude-opus"},
+        {"agent": "claude-opus", "meter": "weekly", "above": 90, "then": "claude-sonnet"},
+    ]
+    with pytest.raises(ConfigError, match=r"claude-sonnet has no distinct reviewer"):
+        parse_agents(d)
+
+
+def test_a_threshold_then_target_that_differs_from_the_reviewer_still_loads() -> None:
+    d = doc()
+    d["shapes"]["research"]["prefer"] = ["codex"]
+    d["shapes"]["research"]["fallback"] = []
+    d["shapes"]["research"]["reviewer"] = ["claude-sonnet"]
+    d["thresholds"] = [{"agent": "codex", "meter": "weekly", "above": 90, "then": "claude-opus"}]
+    parse_agents(d)
+
+
 def test_a_bad_kind_a_bad_threshold_and_an_empty_prefer_are_named() -> None:
     d = doc()
     d["agents"]["codex"]["kind"] = "robot"
