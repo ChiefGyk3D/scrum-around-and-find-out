@@ -506,6 +506,8 @@ class Run:
     outage_note: str = ""
     decision_lock: Any = field(default_factory=threading.Lock)
     decided: threading.Event = field(default_factory=threading.Event)
+    watchdog_done: threading.Event | None = None  # set up only when the watchdog claims the line
+    watchdog_code: int = EXIT_BLOCK
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -548,7 +550,9 @@ class EmitResult(Enum):
         return self is EmitResult.DELIVERED
 
 
-def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
+def emit(
+    ctx: LocalContext, run: Run, data: dict[str, Any], *, watchdog_done: threading.Event | None = None
+) -> EmitResult:
     """Write the whole line and flush it, in a worker thread that the main thread waits for until `decide_by` (and never
     past run.limit). A reader that never drains a full pipe cannot hold the decision past the host's timeout: at the
     deadline the line counts as undelivered, and the entry ends the process with the exit code of an undelivered
@@ -563,8 +567,9 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> EmitResult:
         hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
     text = output.line(json.dumps(data)) + "\n"
     with run.decision_lock:
-        if run.attempted:
+        if run.attempted or run.decided.is_set():
             return EmitResult.LOST_RACE
+        run.watchdog_done = watchdog_done
         run.attempted = True
         run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
         run.decided.set()
@@ -1082,6 +1087,11 @@ def load_or_degrade(
         return load_config(ctx, args, deadline, run)
     except TimeoutError:
         timed_out = True
+        # On a legacy 10 s budget the loader and watchdog both wake at 7 s. A wedged
+        # Agent load must get the same denial even if the loader's join returns first.
+        if tool_input is not None and run.overran:
+            emit(ctx, run, watchdog_denial())
+            return None
     except Exception:
         timed_out = False
     if tool_input is not None and approval_may_be_required(tool_input, None):
@@ -1981,6 +1991,11 @@ def watchdog_potential(prefix: bytes) -> bool:
 WATCHDOG_ENABLED = True
 
 
+def watchdog_denial() -> dict[str, Any]:
+    verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+    return cast("dict[str, Any]", json.loads(guard_output("deny", verdict)))
+
+
 def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
     """Enforce the whole-run deadline without consulting policy or storage."""
     if not WATCHDOG_ENABLED:
@@ -1997,14 +2012,15 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
                 break
         if not watchdog_potential(run.raw_prefix):
             return
-        verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
-        data = json.loads(guard_output("deny", verdict))
-        result = emit(ctx, run, data)
+        done = threading.Event()
+        result = emit(ctx, run, watchdog_denial(), watchdog_done=done)
         if result is EmitResult.LOST_RACE:
             return
+        run.watchdog_code = 0 if result is EmitResult.DELIVERED else EXIT_BLOCK
+        done.set()
         if result is EmitResult.FAILED:
             delivery_warning(ctx)
-        hard_exit(0 if result is EmitResult.DELIVERED else EXIT_BLOCK)
+        hard_exit(run.watchdog_code)
 
     threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
 
@@ -2081,7 +2097,15 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
             except Exception:
                 run.failed = True
     capture_after_verdict(ctx, args, run)
-    run.decided.set()
+    # Close the race with a watchdog still classifying the event. If it claimed the
+    # line, guard_process must not terminate its writer before the flush completes.
+    with run.decision_lock:
+        run.decided.set()
+        done = run.watchdog_done
+    if done is not None:
+        if not done.wait(max(0.0, min(run.decide_by, run.limit) - time.monotonic())):
+            return EXIT_BLOCK
+        return run.watchdog_code
     result = exit_code(run)
     if result == EXIT_BLOCK and (run.failed or run.expired):
         delivery_warning(ctx)
