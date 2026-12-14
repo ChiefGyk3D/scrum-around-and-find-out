@@ -175,12 +175,14 @@ def test_hostile_files_in_the_token_directory_are_ignored(tmp_path: Path) -> Non
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
 
 
-def test_a_one_shot_entry_no_longer_makes_a_missing_state_file_fatal(tmp_path: Path) -> None:
-    """Nothing about use is kept in the state file now, so only the generation and backups need it."""
+def test_a_one_shot_entry_alone_does_not_make_a_missing_state_file_fatal_but_a_use_needs_it(tmp_path: Path) -> None:
+    """Without a token the state is not needed for a one-shot entry; honoring a token records its nonce, so it is."""
     entry = paid_entry()
     path = write(tmp_path / "e.yaml", [entry], generation=1, state=False)
     assert not exemptions.needs_state(exemptions.load(path, TODAY), path)
     put_token(path, entry)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ()  # no state: nothing is recorded
+    exemptions.pin(exemptions.state_path(path), 1, create=True)
     assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
 
 
@@ -199,3 +201,90 @@ def test_the_use_directory_is_protected_like_the_other_files() -> None:
         {"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/safo/exemptions.use/*"}},
     ):
         assert exemptions.writes_exemptions({"hook_event_name": "PreToolUse", **payload}, env) is True
+
+
+# -- a copied token cannot be used a second time -------------------------------------------------------------------
+
+
+def _copy_of(token: Path, tmp_path: Path) -> bytes:
+    return token.read_bytes()
+
+
+def test_a_copied_token_is_refused_the_second_time_even_inside_its_lifetime(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    token = put_token(path, entry)
+    saved = _copy_of(token, tmp_path)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+    assert not token.exists()
+    token.write_bytes(saved)  # the replay: the same signed bytes put back
+    token.chmod(0o600)
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    assert out.exempted == () and out.verdict.rules == ("gemini-paid",)
+    assert out.notices[-1] == (exemptions.NOTICE_SAVE, "exemption-ignored")
+    assert exemptions.load_state(exemptions.state_path(path)).used  # the nonce is on record
+
+
+def test_a_replayed_copy_cannot_authorize_a_different_request(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    token = put_token(path, entry)
+    saved = _copy_of(token, tmp_path)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+    token.write_bytes(saved)
+    token.chmod(0o600)
+    other = run_apply(path, verdict("gemini-paid"), PAID_BRIEF + " changed")
+    assert other.exempted == () and token.exists()
+
+
+def test_a_cleared_nonce_record_with_a_missing_state_file_fails_closed(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    put_token(path, entry)
+    exemptions.state_path(path).unlink()
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    assert out.exempted == () and not exemptions.state_path(path).exists()
+
+
+def test_nonce_records_are_pruned_after_a_token_can_no_longer_be_valid(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    old = "a" * 32
+    state = exemptions.state_path(path)
+    state.write_text(json.dumps({"version": 1, "generation": 1, "used": [[old, 1]]}))
+    state.chmod(0o600)
+    put_token(path, entry)
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+    nonces = [n for n, _ in exemptions.load_state(state).used]
+    assert old not in nonces and len(nonces) == 1
+
+
+@pytest.mark.parametrize(
+    "used",
+    ["x", [["short", 1]], [["a" * 32]], [["a" * 32, "1"]], [["a" * 32, 1]] * 300],
+)
+def test_a_damaged_nonce_record_fails_closed(tmp_path: Path, used: Any) -> None:
+    path = write(tmp_path / "e.yaml", [make()])
+    state = exemptions.state_path(path)
+    state.write_text(json.dumps({"version": 1, "generation": 1, "used": used}))
+    state.chmod(0o600)
+    assert run_apply(path, verdict("no-issue")).exempted == ()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.config/safo/exemptions.use/abc.json",
+        "ls ~/.config/safo/exemptions.use",
+        "cat /home/owner/.config/safo/exemptions.use/*",
+        "cp ~/.config/safo/exemptions.use/x.json /tmp/y",
+    ],
+)
+def test_no_plain_read_or_listing_of_the_token_directory_is_allowed(command: str) -> None:
+    env = {"HOME": "/home/owner"}
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+    assert exemptions.writes_exemptions(event, env) is True
+    plain = {"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/safo/exemptions.yaml"}}
+    assert (
+        exemptions.writes_exemptions({"hook_event_name": "PreToolUse", **plain}, env) is False
+    )  # reads of the rest stay

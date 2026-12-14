@@ -592,7 +592,7 @@ def _use(ctx: LocalContext, args: argparse.Namespace) -> int:
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w") as handle:
         handle.write(token + "\n")
-    ctx.say(f"signed; dispatch within {exemptions.USE_TTL_SECONDS // 60} minutes. Token: {target.name}")
+    ctx.say(f"signed; dispatch within {exemptions.USE_TTL_SECONDS // 60} minutes (one use)")
     return 0
 
 

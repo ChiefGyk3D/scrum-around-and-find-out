@@ -44,6 +44,8 @@ MAX_FILE_BYTES = 262_144
 MAX_STATE_BYTES = 262_144
 MAX_USE_BYTES = 8192
 MAX_USE_FILES = 64
+MAX_USED = 256  # nonces kept in the state file
+USED_KEEP_SECONDS = 1200  # well past a token's life (ttl plus skew)
 USE_TTL_SECONDS = 300  # a use token is good for five minutes after the touch
 USE_SKEW_SECONDS = 5
 MAX_ENTRIES = 64  # live (not yet expired) entries
@@ -185,6 +187,7 @@ class Loaded:
 @dataclasses.dataclass(frozen=True)
 class State:
     generation: int = 0
+    used: tuple[tuple[str, int], ...] = ()  # (nonce, issued) of use tokens already honored, until they are stale
     present: bool = dataclasses.field(default=False, compare=False)  # the state file existed when it was read
 
 
@@ -440,20 +443,37 @@ def load_state(path: Path) -> State:
         raise ExemptionFileError("the state file is not valid JSON") from None
     if (
         type(data) is not dict
-        or set(data) != {"version", "generation"}
+        or not {"version", "generation"} <= set(data) <= {"version", "generation", "used"}
         or type(data["version"]) is not int
         or data["version"] != 1
         or type(data["generation"]) is not int
         or not 0 <= data["generation"] <= MAX_GENERATION
     ):
         raise ExemptionFileError("the state file has the wrong shape")
-    return State(data["generation"], True)
+    used = data.get("used", [])
+    if (
+        type(used) is not list
+        or len(used) > MAX_USED
+        or not all(
+            type(pair) is list
+            and len(pair) == 2
+            and type(pair[0]) is str
+            and _NONCE.fullmatch(pair[0]) is not None
+            and type(pair[1]) is int
+            for pair in used
+        )
+    ):
+        raise ExemptionFileError("the state file has the wrong shape")
+    return State(data["generation"], tuple((pair[0], pair[1]) for pair in used), True)
 
 
 def save_state(path: Path, state: State) -> None:
     from safo.guardlog import write_text
 
-    text = json.dumps({"version": 1, "generation": state.generation}, sort_keys=True)
+    body: dict[str, Any] = {"version": 1, "generation": state.generation}
+    if state.used:
+        body["used"] = [list(pair) for pair in state.used]
+    text = json.dumps(body, sort_keys=True)
     write_text(path, text + "\n", 0o600, check_dir=False)
 
 
@@ -470,10 +490,20 @@ def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
     return manifest.generation > 1
 
 
-def pin(path: Path, generation: int, *, create: bool = False) -> None:
-    """Under a lock: raise the pinned generation to `generation` (never lower it). ExemptionFileError when the state
-    is damaged or the pin is already higher than `generation` (a rolled-back file). A missing state file is created
-    only when `create` is set (the owner's commands, or a first-generation file)."""
+def pin(
+    path: Path,
+    generation: int,
+    *,
+    create: bool = False,
+    use: tuple[tuple[str, int], ...] = (),
+    now: dt.datetime | None = None,
+) -> None:
+    """Under a lock: raise the pinned generation to `generation` (never lower it) and record the nonces of the use
+    tokens about to be honored, dropping records older than a token can live. ExemptionFileError when the state is
+    damaged, the pin is already higher than `generation` (a rolled-back file), or a nonce was already recorded (a
+    copied token). A missing state file is created only when `create` is set (the owner's commands, or a
+    first-generation file); using a token never creates it."""
+    stamp = int((now or dt.datetime.now(dt.UTC)).timestamp())
     from safo.guardlog import file_lock
 
     with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
@@ -482,7 +512,11 @@ def pin(path: Path, generation: int, *, create: bool = False) -> None:
             raise ExemptionFileError("the state file is missing")
         if generation < current.generation:
             raise ExemptionFileError("the file is older than the pinned generation")
-        updated = State(max(current.generation, generation))
+        seen = {nonce for nonce, _ in current.used}
+        if use and (not current.present or any(nonce in seen for nonce, _ in use)):
+            raise ExemptionFileError("a use token was already honored, or the state is missing")
+        kept = tuple(pair for pair in current.used if stamp - pair[1] <= USED_KEEP_SECONDS)
+        updated = State(max(current.generation, generation), (*kept, *use)[-MAX_USED:])
         if updated != current or not current.present:
             save_state(path, updated)
 
@@ -525,7 +559,7 @@ def find_use_token(
     now: dt.datetime,
     verify: Callable[..., Any] | None = None,
     **kwargs: Any,
-) -> Path | None:
+) -> tuple[Path, int] | None:
     """The token file that proves a fresh key touch for exactly this entry and request, or None. Every file is read
     through the trusted opener (owned, closed to others, regular, small); one that is unreadable, malformed, stale,
     from the future, bound to anything else, or not signed by an enrolled key is skipped and left where it is."""
@@ -563,7 +597,7 @@ def find_use_token(
             rule=entry.rule, value=entry.value, entry=entry.ident, request=request, nonce=data["nonce"], issued=issued
         )
         if signature_ok(payload, data["signature"], verify, now=now, **kwargs):
-            return token
+            return token, issued
     return None
 
 
@@ -694,7 +728,7 @@ def apply(
     if one_shot and uncovered:
         covered -= set(one_shot)  # a dispatch still denied for another rule must not use a token up
         one_shot = []
-    tokens: list[Path] = []
+    tokens: list[tuple[Path, int]] = []
     if one_shot:
         request = brief_digest(prompt, model, subagent_type)
         at = now or dt.datetime.now(dt.UTC)
@@ -706,14 +740,15 @@ def apply(
         if missing:  # all or nothing: a token is used up only when the whole dispatch goes through
             covered -= set(one_shot)
         else:
-            tokens = [found[rule] for rule in one_shot if found[rule] is not None]
+            tokens = [pair for pair in found.values() if pair is not None]
     if not covered:
         return Outcome(verdict, (), tuple(notices))
     try:
-        pin(saved, loaded.manifest.generation, create=not needs_state(loaded, where))
+        spent = tuple((token.stem, issued) for token, issued in tokens)
+        pin(saved, loaded.manifest.generation, create=not needs_state(loaded, where) and not spent, use=spent, now=now)
     except (ExemptionFileError, OSError, TimeoutError):
         return _fail(verdict, notices, NOTICE_SAVE)
-    for token in tokens:
+    for token, _ in tokens:
         try:
             os.unlink(token)  # one use: only one process can unlink it
         except OSError:
@@ -881,6 +916,10 @@ def command_writes(command: str, files: list[Path], folder: Path | None) -> bool
     # path that says exempt: `cp docs/exemptions.md /tmp` or `sed -i` on src/safo/exemptions.py is repository work.
     scoped = named or _exempt_glob(loose)
     if "exempt" in squeezed and scoped and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
+        return True
+    # A use token is a bearer secret for five minutes: not even a plain read or a listing of its directory is allowed.
+    tokens = {"exemptions.use", *([str(use_dir(files[0]))] if files else [])}
+    if any(word in squeezed or word in loose for word in tokens):
         return True
     if not (named or _glob_under_config(command) or _cd_into_config(command)):
         return False
