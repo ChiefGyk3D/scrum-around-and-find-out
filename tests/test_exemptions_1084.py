@@ -67,6 +67,7 @@ def write(
     listed: list[str] | None = None,
     signed: bool = True,
     pinned: int | None = None,
+    state: bool = True,
 ) -> Path:
     """A file with a manifest. `listed` overrides the idents the manifest names; `pinned` writes the state file."""
     idents = tuple([e.ident for e in entries] if listed is None else listed)
@@ -76,6 +77,8 @@ def write(
     path.chmod(0o600)
     if pinned is not None:
         exemptions.save_state(exemptions.state_path(path), State(pinned))
+    elif state and not exemptions.state_path(path).exists():
+        exemptions.save_state(exemptions.state_path(path), State(0))  # the state file the guard expects to find
     return path
 
 
@@ -253,6 +256,7 @@ def test_a_used_up_entry_is_not_revived_by_the_file_being_put_back(tmp_path: Pat
 
 def test_a_one_shot_that_cannot_be_recorded_is_not_honored(tmp_path: Path) -> None:
     path = write(tmp_path / "e.yaml", [paid_entry()])
+    exemptions.state_path(path).unlink()
     exemptions.state_path(path).mkdir()  # the state file cannot be written or read
     out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
     assert out.exempted == () and out.notices[-1][0] == exemptions.NOTICE_STATE
@@ -575,8 +579,25 @@ def call(tool: str, **tool_input: Any) -> dict[str, Any]:
         call("Bash", command="rm -f ~/.config/safo/exemptions.state ~/.config/safo/exemptions.state.lock"),
         call("Bash", command="cp ~/.config/safo/exemptions.bak/exemptions.yaml.2026 ~/.config/safo/exemptions.yaml"),
         call("Bash", command="rm -rf ~/.config/safo/exemptions.bak"),
-        call("Bash", command=f"ls {BACKUPS}"),
         call("Bash", command='cat ~/.config/safo/exempt"ions.state" > /tmp/x'),
+        # a glob, a variable or a cd gets past a name match, so the config directory itself is refused
+        call("Bash", command="rm ~/.config/s*/exemptions.st*"),
+        call("Bash", command="rm ~/.config/saf?/exemp*"),
+        call("Bash", command="rm ~/.config/{safo}/ex*"),
+        call("Bash", command="rm ~/.config/[s]afo/ex*"),
+        call("Bash", command="rm $HOME/.config/$X/ex*"),
+        call("Bash", command="cd ~/.config/safo && rm exemptions.state"),
+        call("Bash", command="cd ~/.config/safo && rm ex*"),
+        call("Bash", command='cd "$HOME/.config/safo" && echo {} > ./s'),
+        call("Bash", command="cd ~/.config; cd saf*; rm ex*"),
+        call("Bash", command="cd ~/.config\nrm -r saf*"),
+        call("Bash", command="pushd ~/.config/safo; : > exemptions.state"),
+        call("Bash", command="D=$XDG_CONFIG_HOME; rm $D/safo/ex*"),
+        call("Bash", command="rm $XDG_CONFIG_HOME/safo/e*"),
+        call("Bash", command="SAFO_EXEMPTIONS=/tmp/x safo exempt list"),
+        call("Bash", command="D=~/.config/safo; rm $D/ex*"),
+        call("Bash", command="rm ~/.config/*/exemptions.yaml"),
+        call("Bash", command="cat ~/.config/safo/agents.yaml > ~/.config/safo/agents.yaml"),
     ],
 )
 def test_a_call_that_would_change_the_files_is_refused(payload: dict[str, Any]) -> None:
@@ -627,6 +648,10 @@ def test_a_symlink_to_the_file_is_the_file(tmp_path: Path) -> None:
         call("Bash", command="cat ~/.config/safo/agents.yaml"),
         call("Bash", command=f"cat {TARGET}"),
         call("Bash", command=f"cat {STATE}"),
+        call("Bash", command=f"ls {BACKUPS}"),
+        call("Bash", command="ls ~/.config"),
+        call("Bash", command="ls -la ~/.config/safo"),
+        call("Bash", command="cat ~/.config/gh/hosts.yml"),
         call("Bash", command=f"head -n 5 {TARGET}"),
         call("Agent", prompt=f"{TARGET}"),
     ],
@@ -798,3 +823,53 @@ def test_the_docs_list_every_never_exempt_rule_and_the_deny_entries() -> None:
         for name in ("exemptions.yaml", "exemptions.state", "exemptions.bak"):
             assert f"{tool}(~/.config/safo/{name}" in text, (tool, name)
     assert chr(0x2014) not in text and chr(0x2013) not in text  # no long dashes
+
+
+# -- a deleted state file must not reset the pin or revive a used one-shot ------------------------------------------
+
+
+def test_a_state_file_deleted_after_a_one_shot_was_used_does_not_revive_it(tmp_path: Path) -> None:
+    entry = paid_entry()
+    path = write(tmp_path / "e.yaml", [entry])
+    assert run_apply(path, verdict("gemini-paid"), PAID_BRIEF).exempted == ("gemini-paid",)
+    exemptions.state_path(path).unlink()
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    assert out.verdict.rules == ("gemini-paid",) and out.exempted == ()
+    assert out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
+    assert not exemptions.state_path(path).exists()  # the guard does not recreate what it cannot trust
+
+
+def test_a_state_file_deleted_past_the_first_generation_fails_closed(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], generation=2, state=False)
+    out = run_apply(path, verdict("no-issue"))
+    assert out.verdict.rules == ("no-issue",) and out.exempted == ()
+    assert out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
+    # the same file with the state present is honored, so the failure above is the missing state
+    exemptions.save_state(exemptions.state_path(path), State(2))
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+
+
+def test_the_one_case_a_deleted_state_cannot_catch_is_a_first_generation_file(tmp_path: Path) -> None:
+    """Residual risk, recorded in docs/exemptions.md: a generation 1 file with no one-shot entry looks the same as a
+    fresh install, so with the state deleted it is honored. That needs a write to the files, which the guard and the
+    owner's permission rules refuse; nothing here can sign."""
+    path = write(tmp_path / "e.yaml", [make()], generation=3)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+    exemptions.state_path(path).unlink()
+    write(path, [make()], generation=2, state=False)
+    assert run_apply(path, verdict("no-issue")).exempted == ()  # generation 2: refused without a state file
+    write(path, [make()], generation=1, state=False)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+
+
+def test_a_first_generation_file_with_no_one_shot_entry_creates_its_state(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [make()], generation=1, state=False)
+    assert run_apply(path, verdict("no-issue")).exempted == ("no-issue",)
+    assert exemptions.load_state(exemptions.state_path(path)).generation == 1
+
+
+def test_a_first_generation_file_with_a_one_shot_entry_needs_its_state(tmp_path: Path) -> None:
+    path = write(tmp_path / "e.yaml", [paid_entry()], generation=1, state=False)
+    out = run_apply(path, verdict("gemini-paid"), PAID_BRIEF)
+    assert out.exempted == () and out.notices[-1] == (exemptions.NOTICE_STATE, "exemption-ignored")
+    assert exemptions.needs_state(exemptions.load(path, TODAY))

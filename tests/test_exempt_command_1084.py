@@ -260,3 +260,28 @@ def test_the_command_is_registered_and_known_to_the_guard() -> None:
     from safo.modes import load_all
 
     assert "exempt" in load_all() and "exempt" in hooks_mode.TOP_LEVEL_COMMANDS
+
+
+def test_add_recreates_a_missing_state_file(tmp_path: Path, signed: list[str]) -> None:
+    assert run(tmp_path, *ADD, answers="y\n")[0] == 0
+    exemptions.state_path(tmp_path / FILE).unlink()
+    more = ("add", "--rule", "no-local-step", "--contains", "y", "--reason", "r")
+    assert run(tmp_path, *more, answers="y\n")[0] == 0
+    assert state(tmp_path).generation == 2 and len(stored(tmp_path).entries) == 2
+
+
+def test_add_does_not_revive_a_one_shot_entry_when_the_state_file_is_missing(tmp_path: Path, signed: list[str]) -> None:
+    code, _, _ = run(tmp_path, "add", "--rule", "gemini-paid", "--digest", DIGEST, "--reason", "r", answers="y\n")
+    assert code == 0
+    exemptions.state_path(tmp_path / FILE).unlink()  # whether it was used is now unknown
+    code, out, _ = run(tmp_path, *ADD, answers="y\n")
+    assert code == 0 and "one-shot entries cannot be shown unused" in out
+    assert [e.rule for e in stored(tmp_path).everything] == ["no-issue"]
+
+
+def test_list_says_when_the_state_file_is_missing_and_everything_is_off(tmp_path: Path, signed: list[str]) -> None:
+    code, _, _ = run(tmp_path, "add", "--rule", "gemini-paid", "--digest", DIGEST, "--reason", "r", answers="y\n")
+    assert code == 0
+    exemptions.state_path(tmp_path / FILE).unlink()
+    code, out, _ = run(tmp_path, "list", tty=False)
+    assert code == 1 and "state file is missing" in out and "NO exemption applies" in out

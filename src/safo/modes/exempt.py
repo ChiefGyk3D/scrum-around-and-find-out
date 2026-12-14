@@ -161,10 +161,20 @@ def _load_for_change(path: Path, today: dt.date) -> Loaded:
     return loaded
 
 
-def _live(loaded: Loaded) -> list[Entry]:
-    """The entries the current manifest lists. Anything else in the file is not blessed again."""
+def _live(ctx: LocalContext, loaded: Loaded, state: exemptions.State) -> list[Entry]:
+    """The entries the current manifest lists. Anything else in the file is not blessed again. With the state file
+    missing (and the file past its first generation or holding a one-shot entry) nobody can say which one-shot entries
+    were used, so those are left out of the new manifest rather than revived."""
     listed = set(loaded.manifest.idents) if loaded.manifest else set()
-    return [e for e in loaded.everything if e.ident in listed]
+    live = [e for e in loaded.everything if e.ident in listed]
+    if not state.present and exemptions.needs_state(loaded):
+        dropped = [e for e in live if e.rule in exemptions.DIGEST_ONLY]
+        if dropped:
+            ctx.say(
+                f"the state file is missing: {len(dropped)} one-shot entries cannot be shown unused and are dropped"
+            )
+        live = [e for e in live if e not in dropped]
+    return live
 
 
 def _state(path: Path) -> exemptions.State:
@@ -240,7 +250,7 @@ def _write(path: Path, entries: list[Entry], manifest: Manifest, ctx: LocalConte
             ctx.say(line[:160])
         write_text(path, text, 0o600, check_dir=False)
     try:
-        exemptions.pin(exemptions.state_path(path), manifest.generation, (), frozenset(manifest.idents))
+        exemptions.pin(exemptions.state_path(path), manifest.generation, (), frozenset(manifest.idents), create=True)
     except (exemptions.ExemptionFileError, OSError, TimeoutError):
         raise ConfigError("the file was written but its generation could not be pinned; run safo exempt list") from None
 
@@ -274,7 +284,7 @@ def _add(ctx: LocalContext, args: argparse.Namespace) -> int:
         raise ConfigError(f"{args.rule} is exempted for one exact brief only: use --digest or --brief-file")
     loaded = _load_for_change(path, today)
     state = _state(path)
-    live = _live(loaded)
+    live = _live(ctx, loaded, state)
     if len(live) >= exemptions.MAX_ENTRIES:
         raise ConfigError(f"the file already holds {exemptions.MAX_ENTRIES} entries; remove some first")
     entry = Entry(
@@ -343,6 +353,9 @@ def _list(ctx: LocalContext, args: argparse.Namespace) -> int:
     except exemptions.ExemptionFileError as err:
         ctx.say(f"the exemptions state file is unusable, so NO exemption applies: {err}")
         state = None
+    if state is not None and not state.present and exemptions.needs_state(loaded):
+        ctx.say("the exemptions state file is missing, so NO exemption applies (add or remove an entry to recreate it)")
+        state = None
     if loaded.manifest is not None:
         ctx.say(
             f"manifest generation {loaded.manifest.generation}; pinned generation {state.generation if state else '?'}"
@@ -364,7 +377,7 @@ def _remove(ctx: LocalContext, args: argparse.Namespace) -> int:
         raise ConfigError("remove needs the entry id from safo exempt list (at least 6 hex characters)")
     loaded = _load_for_change(path, _today(ctx))
     state = _state(path)
-    live = _live(loaded)
+    live = _live(ctx, loaded, state)
     found = [e for e in live if e.ident.startswith(ident)]
     if len(found) != 1:
         raise ConfigError("no entry, or more than one entry, matches that id")

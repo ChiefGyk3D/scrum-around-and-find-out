@@ -66,7 +66,6 @@ NEVER_EXEMPT = (
     *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
     hooks.APPROVAL,
     hooks.UNKNOWN_MODEL,
-    hooks.NO_MODEL,
 )
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 
@@ -175,6 +174,7 @@ class Loaded:
 class State:
     generation: int = 0
     consumed: frozenset[str] = frozenset()
+    present: bool = dataclasses.field(default=False, compare=False)  # the state file existed when it was read
 
 
 def default_path(env: Mapping[str, str]) -> Path | None:
@@ -404,7 +404,7 @@ def load_state(path: Path) -> State:
         or any(type(i) is not str or _HEX64.fullmatch(i) is None for i in data["consumed"])
     ):
         raise ExemptionFileError("the state file has the wrong shape")
-    return State(data["generation"], frozenset(data["consumed"]))
+    return State(data["generation"], frozenset(data["consumed"]), True)
 
 
 def save_state(path: Path, state: State) -> None:
@@ -416,14 +416,34 @@ def save_state(path: Path, state: State) -> None:
     write_text(path, text + "\n", 0o600, check_dir=False)
 
 
-def pin(path: Path, generation: int, consume: tuple[str, ...] = (), keep: frozenset[str] | None = None) -> bool:
+def needs_state(loaded: Loaded) -> bool:
+    """Whether a missing state file must stop every exemption: the file has moved past its first generation, or lists a
+    one-shot entry, so a deleted state file would otherwise hide a used entry or a newer generation."""
+    manifest = loaded.manifest
+    if manifest is None:
+        return False
+    listed = set(manifest.idents)
+    return manifest.generation > 1 or any(e.rule in DIGEST_ONLY and e.ident in listed for e in loaded.everything)
+
+
+def pin(
+    path: Path,
+    generation: int,
+    consume: tuple[str, ...] = (),
+    keep: frozenset[str] | None = None,
+    *,
+    create: bool = False,
+) -> bool:
     """Under a lock: raise the pinned generation to `generation` (never lower it) and mark `consume` as used. False
     when one of them was already used (nothing is changed then); ExemptionFileError when the state is damaged or the
-    pin is already higher than `generation` (a rolled-back file). `keep` drops used idents that are no longer live."""
+    pin is already higher than `generation` (a rolled-back file). `keep` drops used idents that are no longer live. A
+    missing state file is created only when `create` is set (the owner's commands, or a first-generation file)."""
     from safo.guardlog import file_lock
 
     with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
         current = load_state(path)
+        if not current.present and not create:
+            raise ExemptionFileError("the state file is missing")
         if generation < current.generation:
             raise ExemptionFileError("the file is older than the pinned generation")
         if any(ident in current.consumed for ident in consume):
@@ -432,7 +452,7 @@ def pin(path: Path, generation: int, consume: tuple[str, ...] = (), keep: frozen
         if keep is not None:
             used &= keep | frozenset(consume)
         updated = State(max(current.generation, generation), used)
-        if updated != current or not os.path.lexists(path):
+        if updated != current or not current.present:
             save_state(path, updated)
     return True
 
@@ -544,6 +564,8 @@ def apply(
         state = load_state(saved)
     except ExemptionFileError:
         return _fail(verdict, notices, NOTICE_STATE)
+    if not state.present and needs_state(loaded):
+        return _fail(verdict, notices, NOTICE_STATE)  # a deleted state file must not reset the pin or a used entry
     if loaded.manifest.generation < state.generation:
         return _fail(verdict, notices, NOTICE_ROLLED_BACK)
     covered = set(matches)
@@ -557,7 +579,12 @@ def apply(
     if any(matches[rule].ident in state.consumed for rule in one_shot):
         return _fail(verdict, notices, NOTICE_USED)
     try:
-        if not pin(saved, loaded.manifest.generation, tuple(matches[rule].ident for rule in one_shot)):
+        if not pin(
+            saved,
+            loaded.manifest.generation,
+            tuple(matches[rule].ident for rule in one_shot),
+            create=not needs_state(loaded),
+        ):
             return _fail(verdict, notices, NOTICE_USED)  # another guard process used it first
     except (ExemptionFileError, OSError, TimeoutError):
         return _fail(verdict, notices, NOTICE_SAVE)
@@ -580,10 +607,15 @@ def apply(
 # -- refusing agent writes to the files ----------------------------------------------------------------------------
 
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-_READ_ONLY = re.compile(
-    r"(?:cat|head|tail|less|stat|wc|ls)(?: +-[A-Za-z0-9]+(?: +[0-9]+)?)* +"
-    r"[^\s;&|<>`$()\\'\"*?\[\]{}~!]*exemptions\.(?:yaml|state)"
+# One plain read of one literal path: no glob, variable, redirect or second command can ride along.
+_PLAIN_READ = re.compile(
+    r"(?:cat|head|tail|less|stat|wc|ls)(?: +-[A-Za-z0-9]+(?: +[0-9]+)?)* +(?:~/)?[^\s;&|<>`$()\\'\"*?\[\]{}~!]+"
 )
+# Spellings of the config directory or the files in it, found in the command text (quotes, backslashes and spaces
+# removed first): a glob or variable segment under .config, and a cd into .config, are refused on their own.
+_DIR_WORDS = ("exemptions", ".config/safo", "XDG_CONFIG_HOME", "SAFO_EXEMPTIONS")
+_GLOB_UNDER_CONFIG = re.compile(r"\.config\b[^\s;&|]*[*?\[{$]")
+_CD_INTO_CONFIG = re.compile(r"\b(?:cd|pushd)\s+[^;&|]*\.config")
 
 
 def _same(candidate: object, targets: list[Path], folder: Path | None) -> bool:
@@ -610,11 +642,12 @@ def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
 
 def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
     """True when this tool call would change the exemptions file, its state file or its backup directory. Edit-style
-    tools are judged by the resolved path (a symlink to a file counts); a Bash command by its text, with quotes and
-    backslashes removed so that splitting a name does not hide it: any command naming one of them is refused unless it
-    is one plain read of the file or its state. A speed bump for an honest agent, not a sandbox: the signed manifest is
-    what an agent cannot get around (the state file is the one thing only these refusals and the owner's permission
-    rules protect)."""
+    tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
+    quotes and backslashes removed so that splitting a name does not hide it: a command naming one of the files, or the
+    config directory in any spelling found (a path, $XDG_CONFIG_HOME, SAFO_EXEMPTIONS, a glob or variable segment under
+    .config, a cd into it), is refused unless it is one plain read of one literal path. A speed bump for an honest
+    agent, not a sandbox: a spelling this text match does not see gets through. The signed manifest is what an agent
+    cannot get around; the state file is protected only by these refusals and the owner's permission rules."""
     files, folder = protected_paths(env)
     name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
@@ -628,10 +661,11 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     if not isinstance(command, str):
         return False
     squeezed = re.sub(r"[\"'\\\s]", "", command)
-    words = {FILE_NAME, "exemptions.state", "exemptions.bak"}
+    words = set(_DIR_WORDS)
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}
         words |= {str(p) for p in (*files, folder)}
-    if not any(word in squeezed for word in words):
+    named = any(word in squeezed for word in words)
+    if not (named or _GLOB_UNDER_CONFIG.search(command) or _CD_INTO_CONFIG.search(command)):
         return False
-    return _READ_ONLY.fullmatch(command.strip()) is None
+    return _PLAIN_READ.fullmatch(command.strip()) is None
