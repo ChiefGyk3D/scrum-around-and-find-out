@@ -610,14 +610,18 @@ def signature_ok(
 
     check = verify or geminisign.verify
     trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    extra: dict[str, Any] = {}
+    if deadline is not None:
+        extra["deadline"] = deadline
+    if now is not None:
+        extra["now"] = now
     try:
         check(
             trust,
             payload.encode("ascii"),
             armor,
             namespace=namespace or geminisign.MODEL_APPROVAL_NAMESPACE,
-            **({"deadline": deadline} if deadline is not None else {}),
-            **({"now": now} if now is not None else {}),
+            **extra,
         )
     except (gemini.RefusedError, OSError, ValueError, UnicodeError):
         return False

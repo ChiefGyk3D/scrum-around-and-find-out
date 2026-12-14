@@ -1277,7 +1277,8 @@ def guard_timeout_report(settings: Any, env: Mapping[str, str]) -> tuple[bool, s
             if isinstance(command, str) and guard_form(command):
                 timeouts.append(entry.get("timeout"))
     block = settings.get("env") if isinstance(settings, dict) else None
-    declared = {GUARD_TIMEOUT_ENV: env.get(GUARD_TIMEOUT_ENV)} if env.get(GUARD_TIMEOUT_ENV) else {}
+    from_env = env.get(GUARD_TIMEOUT_ENV)
+    declared: dict[str, str] = {GUARD_TIMEOUT_ENV: from_env} if from_env else {}
     if isinstance(block, dict) and isinstance(block.get(GUARD_TIMEOUT_ENV), str):
         declared = {GUARD_TIMEOUT_ENV: block[GUARD_TIMEOUT_ENV]}
     seen_env = installed_guard_timeout(declared) if declared else None
