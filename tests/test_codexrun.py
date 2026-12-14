@@ -1602,6 +1602,7 @@ def test_web_exact_argv_and_other_classes_exclude_web_settings() -> None:
         "view_image",
         "image_generation",
         "multi_agent",
+        "multi_agent_v2",
         "goals",
     )
     assert features == codexrun.WEB_DISABLED_FEATURES
@@ -1645,6 +1646,7 @@ def test_web_exact_argv_and_other_classes_exclude_web_settings() -> None:
         "view_image",
         "image_generation",
         "multi_agent",
+        "multi_agent_v2",
         "goals",
     ),
 )
@@ -1654,6 +1656,20 @@ def test_web_requires_each_disabled_feature(feature: str) -> None:
     del argv[index - 1 : index + 1]
     with pytest.raises(codexrun.CodexRunError):
         codexrun.check_tier("web", argv)
+
+
+def confine_web(world: World) -> None:
+    """Run the web class confined without a user namespace: a stand-in bwrap that drops its options and runs the
+    command after `--` (the probe and the run both go through it)."""
+    fake = world.bin / "fake-bwrap"
+    fake.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+    fake.chmod(0o755)
+    world.configure(confinement="bwrap", bwrap=str(fake))
+
+
+def test_web_refuses_when_confinement_is_off(world: World) -> None:
+    world.configure(confinement="none")
+    refused(world, go(world, "web", prompt=world.write_prompt("public-only: docs\n")))
 
 
 def test_web_refuses_missing_public_only(world: World) -> None:
@@ -1713,6 +1729,7 @@ def test_web_settings_refused_for_other_classes() -> None:
 
 
 def test_web_result_warning_only_for_web(world: World) -> None:
+    confine_web(world)
     prompt = world.write_prompt("public-only: docs\n")
     assert go(world, "web", prompt=prompt) == 0
     web_argv = world.calls()[-1]["argv"]
@@ -1766,6 +1783,7 @@ def test_web_caller_config_guard_direct() -> None:
 
 
 def test_web_result_symlink_refused(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    confine_web(world)
     target = world.bin / "state" / "target"
     target.write_text("unchanged result\n")
     world.mode("result-symlink")
@@ -1776,6 +1794,7 @@ def test_web_result_symlink_refused(world: World, capsys: pytest.CaptureFixture[
 
 
 def test_web_failed_codex_result_symlink_preserves_failure(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    confine_web(world)
     target = world.bin / "state" / "target"
     target.write_text("unchanged result\n")
     world.mode("result-symlink-fail")
@@ -1790,6 +1809,7 @@ def test_web_failed_codex_result_symlink_preserves_failure(world: World, capsys:
 def test_web_warning_short_write_detected(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    confine_web(world)
     original = os.write
     writes = 0
 
@@ -1882,6 +1902,7 @@ def test_web_warning_fails_when_path_replaced_after_publish(tmp_path: Path, monk
     monkeypatch.setattr(os, "replace", replace_then_swap)
     with pytest.raises(OSError, match="replaced"):
         codexrun._prepend_web_warning(str(result))
+    assert result.read_bytes() == b"unprefixed"  # the swapped-in file is left alone, never truncated
 
 
 def test_web_warning_file_is_private(tmp_path: Path) -> None:

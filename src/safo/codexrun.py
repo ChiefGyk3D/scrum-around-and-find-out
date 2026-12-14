@@ -75,8 +75,9 @@ service), so anything in that list can leave. Residual risks:
 the codex home's auth token is exposed to the prompt; the prompt text itself and `ro_paths` are the owner's choice;
 bwrap needs unprivileged user namespaces; and codex's own sandbox nested inside this one was NOT run or verified.
 Setting `"confinement": "none"` in the config turns this off (a warning on every run, `confined: false` in the
-ledger); it exists for hosts without namespaces and for the unit tests. The `implementer` and `review` classes need
-the worktree and git and are NOT read-confined: they can read what the account can.
+ledger), except for the `web` class, which refuses to run unconfined; it exists for hosts without namespaces and for
+the unit tests. The `implementer` and `review` classes need the worktree and git and are NOT read-confined: they can
+read what the account can.
 
 What it does NOT do (and the Daybreak review should weigh): a same-user process can still race the worktree between
 the checks and the run (the prompt is copied; the worktree and its git directory are re-checked by device and inode
@@ -136,6 +137,7 @@ WEB_DISABLED_FEATURES = (
     "view_image",
     "image_generation",
     "multi_agent",
+    "multi_agent_v2",
     "goals",
 )
 DAYBREAK_MODEL = CYBER_MODEL
@@ -1335,16 +1337,20 @@ def _prepend_web_warning(path: str) -> None:
         if not published:
             with contextlib.suppress(OSError):
                 os.unlink(temp)
-        # Never leave unprefixed web text at the printed path: empty it in place if it is still ours.
-        try:
-            efd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        # Never leave unprefixed web text at the printed path, but only empty the file we read, and only while the
+        # path is still that file. After the new file was moved over the path, or when the identity differs, the path
+        # is not opened at all: the failure is reported and whatever sits there is left alone.
+        if not published:
             try:
-                if stat.S_ISREG(os.fstat(efd).st_mode):
-                    os.ftruncate(efd, 0)
-            finally:
-                os.close(efd)
-        except OSError:
-            pass
+                efd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    held = os.fstat(efd)
+                    if stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (info.st_dev, info.st_ino):
+                        os.ftruncate(efd, 0)
+                finally:
+                    os.close(efd)
+            except OSError:
+                pass
         raise
 
 
@@ -1388,6 +1394,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     if confined and not confinement_works(cfg):
         raise CodexRunError(
             f"the {cls} class must run in a read-confined namespace and bubblewrap cannot make one here; "
+            "no confinement, no run; nothing was run"
+        )
+    if cls == "web" and not confined:
+        raise CodexRunError(
+            "the web class runs only in a read-confined namespace and confinement is switched off in the config; "
             "no confinement, no run; nothing was run"
         )
     if confined_class and not confined:
