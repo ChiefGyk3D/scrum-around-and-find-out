@@ -27,6 +27,8 @@ rows:
   state: Built, merged on `main` and released in v0.1.0
 - piece: '`idlealarm` (an optional out-of-session idle alert with durable state claims, obstruction recovery, and log rotation; see [`docs/idle-policy.md`](docs/idle-policy.md))'
   state: 'Built for #900; unreleased (after v0.2.0)'
+- piece: '`exempt` (owner-signed exemptions for known dispatch guard false positives, one rule and scope each, 30 days at most; see [`docs/exemptions.md`](docs/exemptions.md))'
+  state: 'Built for #1084; unreleased (after v0.2.0)'
 - piece: '`ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md))'
   state: 'Built for #674 (#675); merged on `main` and unreleased (after v0.2.0)'
 - piece: '`safo-digest` (run `git` or `gh` only, save the full output to a private file and print a small capped digest in a fixed untrusted-data frame; see [`docs/digest.md`](docs/digest.md))'

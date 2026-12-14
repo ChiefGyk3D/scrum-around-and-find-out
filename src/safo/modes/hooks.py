@@ -183,6 +183,7 @@ class EventTimeout(TimeoutError):
         self.partial = partial
 
 
+EXEMPTION_DENIAL = "exemption-write"  # a call that would change the owner's exemptions file (#1084), same shape
 SERVICE_DENIAL = "gemini-deny"  # the diagnostic and decision code of a denial by the model-service rules (#364)
 
 
@@ -603,7 +604,10 @@ def diagnostic(
     run = run or Run()
     folder = state_dir(ctx.env)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
-    if code == SERVICE_DENIAL:  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
+    if code in (
+        SERVICE_DENIAL,
+        EXEMPTION_DENIAL,
+    ):  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
         record = log_record(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
         denial: dict[str, Any] = {
             "hookEventName": event,
@@ -1123,6 +1127,7 @@ TOP_LEVEL_COMMANDS = (
     "bootstrap",
     "card",
     "doctor",
+    "exempt",
     "gemini",
     "handoff",
     "hooks",
@@ -1470,6 +1475,43 @@ def quiet_outage_reminder(
         return ""
 
 
+def refuse_exemption_write(ctx: LocalContext, payload: dict[str, Any]) -> None:
+    """Deny a tool call that would change the owner's exemptions file (#1084). Defense in depth only: an exemption
+    counts when an enrolled key signed it, which no agent can do, so a failure of this check allows the call."""
+    if payload.get("tool_name") not in (BASH_TOOL, "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return
+    try:
+        from safo import exemptions  # deferred: nothing is loaded for a call this does not concern
+
+        refused = exemptions.writes_exemptions(payload, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
+
+
+def apply_exemptions(
+    ctx: LocalContext, tool_input: dict[str, Any], verdict: Any, decide_by: float
+) -> tuple[Any, tuple[str, ...], list[tuple[str, str]]]:
+    """The verdict less the rules an owner-signed exemption covers, the rules it covered, and the notices (text, code).
+    Any failure leaves the verdict as it was and says so: an exemption can only remove a finding, never add one."""
+    try:
+        from safo import exemptions
+
+        prompt = tool_input.get("prompt")
+        today = ctx.now.astimezone(dt.UTC).date()
+        result = exemptions.apply(
+            verdict, prompt if isinstance(prompt, str) else "", ctx.env, today, deadline=decide_by - 1.0
+        )
+        return result.verdict, result.exempted, list(result.notices)
+    except Exception:
+        return (
+            verdict,
+            (),
+            [("SAFO exemptions: the exemptions check failed, so no exemption applies", "exemption-ignored")],
+        )
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1512,6 +1554,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         raise
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
+    refuse_exemption_write(ctx, payload)
     if payload.get("tool_name") == BASH_TOOL:
         tool_input = payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -1643,6 +1686,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         if reasons:
             raise GeminiEventDeny("unexpected", reasons) from None
         raise
+    exempt_notices: list[tuple[str, str]] = []
+    exempted: tuple[str, ...] = ()
+    if verdict.rules:  # nothing is read, imported or verified for a clean brief
+        verdict, exempted, exempt_notices = apply_exemptions(ctx, payload["tool_input"], verdict, decide_by)
     decision = decide(verdict, mode)
     if decision == "allow":
         run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
@@ -1676,6 +1723,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         notices.append((probe_code, "probe"))  # the log's enum has one probe code; the notice is specific
     output = guard_output(decision, verdict)
     note = ""
+    # An exemption that applied is information, not a fault: it goes in the context line; a file or entry that was
+    # ignored is a fault of the owner's file and is shown as a notice (lowest priority).
+    notices.extend(item for item in exempt_notices if item[1] != "exempted")
+    exempt_note = "; ".join(text for text, code in exempt_notices if code == "exempted")
     if first_probe and not notices:
         note = (
             "SAFO: no saved probe for this configuration (agents.yaml was edited mid-session, or this session has no "
@@ -1683,10 +1734,15 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             "configuration: until the next session start no repository is exempt, and a brief without an open issue "
             "line is flagged."
         )
+    if exempt_note and not notices:
+        note = f"{note} {exempt_note}".strip()
     code = notices[0][1] if notices else ""
     record = log_record(
         when, decision, mode, verdict, reachable, "degraded" if mode_state != "healthy" else health, code
     )
+    if exempted:  # the row names the rules that were exempted too, so the owner can see each one fire
+        record["rules"] = [*record["rules"], *exempted]
+        record["diagnostic"] = code or "exempted"
     finish(
         ctx,
         run,

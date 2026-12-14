@@ -160,6 +160,9 @@ DIAGNOSTICS = (
     "repo-unbound",
     "pace_route_error",  # the pace routing check raised
     "gemini-deny",  # a model-service rule hit (#364): a denial, not a failure
+    "exempted",  # an owner-signed exemption allowed the rules it names (#1084); the row's rules are what was left
+    "exemption-ignored",  # an exemptions file or entry was invalid, unsigned or expired and applied nothing (#1084)
+    "exemption-write",  # a tool call that would change the exemptions file was denied (#1084)
 )
 CHECK_MS_CAP = 600_000  # a recorded check duration above this is not a measurement
 HEALTH = ("healthy", "degraded", "stale", "unknown")
