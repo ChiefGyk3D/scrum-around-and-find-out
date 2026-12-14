@@ -122,8 +122,8 @@ EXIT_FILTERED = 40
 EXIT_TIMEOUT = 124  # the code coreutils `timeout` uses
 
 # The general model for implementer, review and copy: the default Codex lists first in its model cache
-# (`~/.codex/models_cache.json`, priority 1, read 2026-11-24). Pinned here on purpose (design Q6); re-verify monthly.
-GENERAL_MODEL = "gpt-6.1-terra"
+# (`~/.codex/models_cache.json`, priority 1, read 2026-12-13). Pinned here on purpose (design Q6); re-verify monthly.
+GENERAL_MODEL = "gpt-6.3-astra"
 WEB_DISABLED_FEATURES = (
     "shell_tool",
     "apps",
