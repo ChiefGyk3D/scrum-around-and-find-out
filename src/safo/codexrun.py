@@ -125,8 +125,18 @@ EXIT_TIMEOUT = 124  # the code coreutils `timeout` uses
 # (`~/.codex/models_cache.json`, priority 1, read 2026-11-24). Pinned here on purpose (design Q6); re-verify monthly.
 GENERAL_MODEL = "gpt-6.1-terra"
 WEB_DISABLED_FEATURES = (
-    "shell_tool", "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
-    "computer_use", "in_app_browser", "view_image", "image_generation", "multi_agent", "goals",
+    "shell_tool",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "in_app_browser",
+    "view_image",
+    "image_generation",
+    "multi_agent",
+    "goals",
 )
 DAYBREAK_MODEL = CYBER_MODEL
 DAYBREAK_TIER = "daybreak_blue"
@@ -345,14 +355,28 @@ def scan_web_prompt(prompt: Prompt, home: str, codex_home: str = "") -> None:
     if not re.search(r"(?m)^public-only:[ \t]*[^\s][^\r\n]*$", text):
         raise CodexRunError("web prompts need a public-only: line with a reason; nothing was run")
     home_path = re.escape(home.rstrip("/"))
-    private = [re.escape(p.rstrip("/")) for p in {codex_home, os.path.realpath(codex_home)} if p and p.rstrip("/")] if codex_home else []
+    private = (
+        [re.escape(p.rstrip("/")) for p in {codex_home, os.path.realpath(codex_home)} if p and p.rstrip("/")]
+        if codex_home
+        else []
+    )
     if private and re.search(r"(?i)(?:" + "|".join(private) + r")(?:/|\b)", text):
         raise CodexRunError("web prompts may not name home paths; nothing was run")
     if re.search(r"(?i)\bCODEX_HOME\b", text):
         raise CodexRunError("web prompts may not name home paths; nothing was run")
-    if re.search(r"(?i)(?:" + home_path + r"(?:/|\b)|\$HOME\b|\$\{HOME\}|\$CODEX_HOME\b|\$\{CODEX_HOME\}|\.codex\b|auth\.json|%USERPROFILE%|/home/|/root(?:/|\b)|/users/|file://|~(?:/|[a-z0-9_])|(?<![\w.])\.\.(?=[/\\]|$|\s))", text):
+    if re.search(
+        r"(?i)(?:"
+        + home_path
+        + r"(?:/|\b)|\$HOME\b|\$\{HOME\}|\$CODEX_HOME\b|\$\{CODEX_HOME\}|\.codex\b|auth\.json|%USERPROFILE%|/home/|/root(?:/|\b)|/users/|file://|~(?:/|[a-z0-9_])|(?<![\w.])\.\.(?=[/\\]|$|\s))",
+        text,
+    ):
         raise CodexRunError("web prompts may not name home paths; nothing was run")
-    if re.search(r"(?im)\b(?:export[ \t]+)?(?=[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL))[A-Z_][A-Z0-9_]*[ \t]*=", text):
+    if re.search(
+        r"(?im)\b(?:export[ \t]+)?"
+        r"(?=[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL))"
+        r"[A-Z_][A-Z0-9_]*[ \t]*=",
+        text,
+    ):
         raise CodexRunError("web prompts may not contain secret-shaped assignments; nothing was run")
 
 
@@ -916,16 +940,25 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
         key = setting.partition("=")[0].strip().strip("\"'").strip().casefold()
         if key == "web_search" and (cls != "web" or arg != "-c" or setting != 'web_search="live"'):
             raise CodexRunError(f"class {cls!r}: noncanonical web search setting; nothing was run")
-        if key.startswith("features.") and (cls != "web" or arg != "-c" or setting not in {f"features.{name}=false" for name in WEB_DISABLED_FEATURES}):
+        if key.startswith("features.") and (
+            cls != "web" or arg != "-c" or setting not in {f"features.{name}=false" for name in WEB_DISABLED_FEATURES}
+        ):
             raise CodexRunError(f"class {cls!r}: noncanonical feature setting; nothing was run")
-        if key == "daybreak" and not (arg == "-c" and ((security and setting == "daybreak=true") or (cls == "web" and setting == "daybreak=false"))):
+        if key == "daybreak" and not (
+            arg == "-c"
+            and ((security and setting == "daybreak=true") or (cls == "web" and setting == "daybreak=false"))
+        ):
             raise CodexRunError(f"class {cls!r}: noncanonical daybreak setting; nothing was run")
     models = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-m"]
     if any(model in {"gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"} for model in models):
         raise CodexRunError("retired Daybreak model alias; use gpt-6-sol with the cyber flags; nothing was run")
     model = argv[argv.index("-m") + 1] if "-m" in argv and argv.index("-m") + 1 < len(argv) else ""
     settings = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-c"]
-    if cls == "web" and (settings != ['web_search="live"', "daybreak=false", *(f"features.{name}=false" for name in WEB_DISABLED_FEATURES)] or models != [GENERAL_MODEL]):
+    if cls == "web" and (
+        settings
+        != ['web_search="live"', "daybreak=false", *(f"features.{name}=false" for name in WEB_DISABLED_FEATURES)]
+        or models != [GENERAL_MODEL]
+    ):
         raise CodexRunError("class web requires its fixed model and web settings; nothing was run")
     if security:
         ok = (
@@ -940,7 +973,9 @@ def check_tier(cls: str, argv: Sequence[str]) -> None:
                 f"class {cls!r} is security work and must carry the cyber tier using "
                 f"{DAYBREAK_MODEL} with both daybreak flags; nothing was run"
             )
-    elif flag in argv or names_cyber_tier([model, [s for s in settings if not (cls == "web" and s == "daybreak=false")]]):
+    elif flag in argv or names_cyber_tier(
+        [model, [s for s in settings if not (cls == "web" and s == "daybreak=false")]]
+    ):
         raise CodexRunError(f"class {cls!r} is not security work and may not use the cyber tier; nothing was run")
 
 
