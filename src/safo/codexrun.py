@@ -345,7 +345,7 @@ def scan_web_prompt(prompt: Prompt, home: str) -> None:
     if not re.search(r"(?m)^public-only:[ \t]*[^\s][^\r\n]*$", text):
         raise CodexRunError("web prompts need a public-only: line with a reason; nothing was run")
     home_path = re.escape(home.rstrip("/"))
-    if re.search(r"(?i)(?:" + home_path + r"(?:/|\b)|\$HOME\b|\$\{HOME\}|%USERPROFILE%|/home/|/root(?:/|\b)|/users/|file://|~(?:/|[a-z0-9_])|(?<![\w.])\.\.(?=[/\\]|$|\s))", text):
+    if re.search(r"(?i)(?:" + home_path + r"(?:/|\b)|\$HOME\b|\$\{HOME\}|\$CODEX_HOME\b|\$\{CODEX_HOME\}|\.codex\b|auth\.json|%USERPROFILE%|/home/|/root(?:/|\b)|/users/|file://|~(?:/|[a-z0-9_])|(?<![\w.])\.\.(?=[/\\]|$|\s))", text):
         raise CodexRunError("web prompts may not name home paths; nothing was run")
     if re.search(r"(?im)\b(?:export[ \t]+)?(?=[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL))[A-Z_][A-Z0-9_]*[ \t]*=", text):
         raise CodexRunError("web prompts may not contain secret-shaped assignments; nothing was run")
