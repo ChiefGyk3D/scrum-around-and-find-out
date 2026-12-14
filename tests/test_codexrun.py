@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -1740,6 +1741,29 @@ def test_web_result_warning_only_for_web(world: World) -> None:
     argv = world.calls()[-1]["argv"]
     other = Path(argv[argv.index("-o") + 1]).read_text()
     assert other.startswith(OUTPUT_CANARY) and warning not in other
+
+
+@pytest.mark.skipif(
+    os.environ.get("SAFO_LIVE_WEB_CHECK") != "1" or shutil.which("codex") is None,
+    reason="opt-in live check: set SAFO_LIVE_WEB_CHECK=1 with codex installed and logged in on a networked host",
+)
+def test_web_live_search_reaches_a_public_page(tmp_path: Path) -> None:
+    """One real web run (no fake codex): a stable public page must be retrieved. Run by hand after a Codex update."""
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text(
+        "public-only: stable public standards document\n"
+        "Search the web for RFC 2119 and reply with its exact title in one line.\n"
+    )
+    done = subprocess.run(  # noqa: S603 - fixed argv, test only
+        [sys.executable, "-m", "safo.codexrun", "--class", "web", "--prompt-file", str(prompt)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    out = next(w[4:] for w in done.stdout.split() if w.startswith("out="))
+    assert "key words" in Path(out).read_text().lower()
 
 
 @pytest.mark.parametrize("text", ["docs", "public-only:  \n", "public-only: \nnext line"])
