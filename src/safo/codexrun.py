@@ -1298,10 +1298,8 @@ def _prepend_web_warning(path: str) -> None:
             raise OSError("the result path was replaced after the warning was written")
     except OSError:
         if not published:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(temp)
-            except OSError:
-                pass
         # Never leave unprefixed web text at the printed path: empty it in place if it is still ours.
         try:
             efd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

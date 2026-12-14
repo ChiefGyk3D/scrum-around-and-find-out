@@ -1592,7 +1592,7 @@ def test_security_tier_rejects_ambiguous_flags(flags: list[str]) -> None:
 def test_web_exact_argv_and_other_classes_exclude_web_settings() -> None:
     features = ("shell_tool", "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external",
                 "computer_use", "in_app_browser", "view_image", "image_generation", "multi_agent", "goals")
-    assert codexrun.WEB_DISABLED_FEATURES == features
+    assert features == codexrun.WEB_DISABLED_FEATURES
     argv = codexrun.build_argv("/codex", "web", "/empty", "/result")
     assert argv == ["/codex", *COMMON, "-s", "read-only", "-m", codexrun.GENERAL_MODEL,
                     "-c", 'web_search="live"', "-c", "daybreak=false", *[item for name in features for item in ("-c", f"features.{name}=false")], "-C", "/empty", "-o", "/result", "-"]
