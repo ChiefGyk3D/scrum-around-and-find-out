@@ -1037,9 +1037,12 @@ def _protected_token(loose: str, files: list[Path], folder: Path | None, home: s
             # A parent traversal that climbs above the config folder (`rm -rf ~/.config/..`) names an ancestor the
             # target set does not list, such as the home folder itself (PR 1109 review). Only traversals count, so
             # `cp notes.txt ~` stays allowed.
-            if ".." in token.split("/") and (
-                normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)
-            ):
+            parts = token.split("/")
+            # Any spelling that climbs out of a .config folder (`~name/.config/..`, a relative `.config/..`) is
+            # refused without resolving it (commit review, #1108).
+            if ".." in parts and ".config" in parts:
+                return True
+            if ".." in parts and (normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)):
                 return True
             if relative and ".config" in normalized.split(os.sep):
                 return True

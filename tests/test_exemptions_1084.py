@@ -1439,6 +1439,9 @@ def test_config_file_references_are_allowed(command: str) -> None:
         "rm -rf ~/.config/..",
         "rm -rf /home/owner/.config/..",
         "mv ~/.config/.. /tmp/x",
+        "rm -rf ~owner/.config/..",
+        "cd ~ && rm -rf .config/..",
+        "cd /home && rm -rf owner/.config/..",
         "rename board.yaml moved ~/.config/safo/board.yaml",
         (
             "python3 -c 'from pathlib import Path; import sys; "
