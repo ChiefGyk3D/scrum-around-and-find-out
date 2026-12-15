@@ -62,7 +62,7 @@ def test_malformed_multiedit_is_unsupported() -> None:
 
 
 def test_edit_that_does_not_add_it_is_clean() -> None:
-    shape = {"file_path": WF, "old_string": f"{KEY}: true", "new_string": f"{KEY}: true  # kept"}
+    shape = {"file_path": WF, "old_string": f"  {KEY}: true\n  a: 1", "new_string": f"  {KEY}: true\n  a: 2"}
     assert ws.check("claude-code", "Edit", shape).status == "clean"
     shape = {"file_path": WF, "old_string": "a", "new_string": f"{KEY}: false"}
     assert ws.check("claude-code", "Edit", shape).status == "clean"
@@ -184,3 +184,14 @@ def test_moving_the_key_to_another_job_is_an_addition() -> None:
     shape = {"file_path": WF, "old_string": old, "new_string": new}
     assert ws.check("claude-code", "Edit", shape).status == "flagged"
     assert ws.check("claude-code", "Edit", {**shape, "new_string": old}).status == "clean"
+
+
+def test_enabled_value_changed_in_place_is_an_addition() -> None:
+    shape = {"file_path": WF, "old_string": f"  {KEY}: ${{{{ matrix.experimental }}}}", "new_string": f"  {KEY}: true"}
+    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+
+
+def test_comment_only_change_on_an_enabled_line_is_flagged_by_design() -> None:
+    """Accepted false positive: the raw value text, comment included, is compared, so nothing can hide in it."""
+    shape = {"file_path": WF, "old_string": f"{KEY}: true", "new_string": f"{KEY}: true  # kept"}
+    assert ws.check("claude-code", "Edit", shape).status == "flagged"

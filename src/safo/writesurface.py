@@ -149,11 +149,11 @@ def _is_workflow(path: str) -> bool:
 _MAPPING_START = re.compile(r"^(?:-\s+)?(?P<name>[\w.-]+)\s*:\s*$")
 
 
-def _enabled(text: str) -> Counter[tuple[str, ...]]:
+def _enabled(text: str) -> Counter[tuple[tuple[str, ...], str]]:
     """Each line that sets the key to anything but a plain false (true, yes, an expression, a quoted value), counted
-    by where it sits: the chain of enclosing mapping keys (by indentation). The value is not part of the key, so
-    changing one enabled value to another adds nothing."""
-    found: Counter[tuple[str, ...]] = Counter()
+    by where it sits: the chain of enclosing mapping keys (by indentation). The normalized raw value text (whitespace
+    collapsed, any inline comment kept) is part of the key, so changing an enabled value in place is an addition."""
+    found: Counter[tuple[tuple[str, ...], str]] = Counter()
     parents: list[tuple[int, str]] = []
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -164,9 +164,9 @@ def _enabled(text: str) -> Counter[tuple[str, ...]]:
             parents.pop()
         match = _KEY_LINE.search(line)
         if match is not None:
-            value = match.group("value").strip().strip("'\"").lower()
+            value = " ".join(match.group("value").split()).strip("'\"").lower()  # raw text, comment kept
             if value != "false":
-                found[tuple(name for _, name in parents)] += 1
+                found[(tuple(name for _, name in parents), value)] += 1
             continue
         start = _MAPPING_START.match(line.strip())
         if start is not None:
@@ -180,7 +180,7 @@ def weakening(edit: Edit) -> str | None:
     no old text, so any enabled occurrence in it counts (the stricter reading)."""
     if not _is_workflow(edit.path):
         return None
-    before = Counter[tuple[str, ...]]() if edit.old is None else _enabled(edit.old)
+    before = Counter[tuple[tuple[str, ...], str]]() if edit.old is None else _enabled(edit.old)
     if _enabled(edit.new) - before:
         return f"{CONTINUE_KEY} added to {edit.path}"
     return None
