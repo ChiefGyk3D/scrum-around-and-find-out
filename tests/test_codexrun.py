@@ -20,6 +20,12 @@ from gitrepo import git, make_repo
 from safo import codexrun
 
 
+@pytest.fixture(autouse=True)
+def _no_dispatch_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise the wrapper itself with plain prompts; the dispatch check has its own file (#1102)."""
+    monkeypatch.setattr(codexrun, "require_dispatch_ok", lambda prompt, env, home: None)
+
+
 @pytest.fixture
 def world(tmp_path: Path) -> World:
     return make_world(tmp_path)
