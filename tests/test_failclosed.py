@@ -222,3 +222,67 @@ def test_allow_with_non_ascii_text_survives_an_ascii_stdout(tmp_path: Path) -> N
 
 def test_error_object_is_not_an_allow(tmp_path: Path) -> None:
     assert_denied(run_guard(tmp_path, 'print(\'{"error": "policy engine unavailable"}\')\n'))
+
+
+def test_nan_is_not_json_and_is_denied(tmp_path: Path) -> None:
+    body = 'print(\'{"hookSpecificOutput": {"permissionDecision": "allow"}, "systemMessage": NaN}\')\n'
+    assert_denied(run_guard(tmp_path, body))
+
+
+def test_timeout_leaves_the_client_a_margin(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "print('{}')\n", timeout="600"))
+    assert run_guard(tmp_path, "print('{}')\n", timeout="570").returncode == 0
+
+
+def _argv(path: Path, timeout: str = "5") -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "safo.failclosed",
+        "--client",
+        "codex",
+        "--timeout",
+        timeout,
+        "--",
+        sys.executable,
+        str(path),
+    ]
+
+
+def test_closed_stderr_still_exits_two(tmp_path: Path) -> None:
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": SRC}
+    read_end, write_end = os.pipe()
+    os.close(read_end)  # nobody reads the wrapper's stderr
+    try:
+        done = subprocess.run(  # noqa: S603
+            _argv(guard(tmp_path, "sys.exit(1)\n")),
+            input=EVENT.encode(),
+            stdout=subprocess.PIPE,
+            stderr=write_end,
+            env=env,
+            timeout=30,
+        )
+    finally:
+        os.close(write_end)
+    assert done.returncode == 2
+
+
+def test_undrained_stdout_cannot_hold_an_allow_past_the_deadline(tmp_path: Path) -> None:
+    big = json.dumps({"systemMessage": "x" * 900_000})
+    path = guard(tmp_path, f"sys.stdout.write({big!r})\n")
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": SRC}
+    read_end, write_end = os.pipe()  # the test never reads read_end, so the pipe fills
+    try:
+        proc = subprocess.Popen(_argv(path, "1"), stdin=subprocess.PIPE, stdout=write_end, env=env)  # noqa: S603
+        assert proc.stdin is not None
+        proc.stdin.write(EVENT.encode())
+        proc.stdin.close()
+        try:
+            code = proc.wait(timeout=20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    finally:
+        os.close(write_end)
+        os.close(read_end)
+    assert code == 2

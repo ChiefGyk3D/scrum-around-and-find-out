@@ -48,7 +48,11 @@ MAX_EVENT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_REASON_CHARS = 500
 DEFAULT_TIMEOUT = 25.0
-MAX_TIMEOUT = 600.0  # Codex's own default hook timeout; the wrapper must end before the client gives up
+CLIENT_HOOK_TIMEOUT = 600.0  # Codex's default hook timeout
+# The wrapper must answer before the client gives up: keep a margin to kill the guard and write the denial. A hook
+# configured with a shorter client timeout needs a wrapper --timeout at least 30 seconds below it.
+MAX_TIMEOUT = CLIENT_HOOK_TIMEOUT - 30.0
+WRITE_GRACE = 5.0  # an allow may be written up to this long after the guard deadline, still inside the margin
 CLIENTS = ("codex", "antigravity")
 # Fields that make Codex mark the hook as failed and continue the tool call, so a guard that emits one is not an allow.
 UNSUPPORTED_ALLOW_KEYS = ("continue", "stopReason", "suppressOutput")
@@ -181,7 +185,7 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
             return ""
         raise Denied("the guard wrote no answer")
     try:
-        data: Any = json.loads(text)
+        data: Any = json.loads(text, parse_constant=_reject_constant)
     except ValueError:
         raise Denied("the guard wrote output that is not valid JSON") from None
     if not isinstance(data, dict):
@@ -201,6 +205,11 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
     ):
         raise Denied("the guard wrote a field the client treats as a failed hook")
     return text
+
+
+def _reject_constant(name: str) -> Any:
+    """NaN and Infinity are not JSON; a client that rejects them would fail open."""
+    raise ValueError(name)
 
 
 def _text(raw: bytes) -> str | None:
@@ -267,13 +276,37 @@ def parse_args(argv: Sequence[str]) -> tuple[str, float, bool, list[str]]:
     return client, timeout, silent, guard
 
 
+def write_bounded(fd: int, data: bytes, deadline: float) -> None:
+    """Write all of `data` before the deadline or raise Denied: a reader that stops draining cannot hold the answer."""
+    view = memoryview(data)
+    selector = selectors.DefaultSelector()
+    try:
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_WRITE)
+        while view:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Denied("the answer could not be written in time")
+            if not selector.select(min(left, 0.5)):
+                continue
+            try:
+                view = view[os.write(fd, view[:65536]) :]
+            except BlockingIOError:
+                continue
+    finally:
+        selector.close()
+
+
 def write_denial(client: str, reason: str) -> None:
     # The guard's own stdout is never passed on with a denial: only the wrapper's deny reaches the client.
-    sys.stderr.write(f"safo fail-closed: denied: {reason}\n")
+    # Best effort: the exit code is the denial, so a closed or full pipe here must not turn it into a crash.
+    with contextlib.suppress(Exception):
+        os.set_blocking(2, False)
+        os.write(2, f"safo fail-closed: denied: {reason}\n".encode("utf-8", "replace"))
     if client == "antigravity":
-        sys.stdout.write(deny_object(reason) + "\n")
-    sys.stdout.flush()
-    sys.stderr.flush()
+        with contextlib.suppress(Exception):
+            os.set_blocking(1, False)
+            os.write(1, (deny_object(reason) + "\n").encode("utf-8"))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -289,8 +322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         text = judge(code, stdout, stderr, silent)
         if text:
             # Raw bytes, inside the handler: an encoding or pipe error is a denial, never a crash the client allows.
-            sys.stdout.buffer.write(text.encode("utf-8"))
-            sys.stdout.buffer.flush()
+            write_bounded(sys.stdout.fileno(), text.encode("utf-8"), deadline + WRITE_GRACE)
     except Denied as denial:
         write_denial(client if client in CLIENTS else "codex", denial.reason)
         return DENY_EXIT
