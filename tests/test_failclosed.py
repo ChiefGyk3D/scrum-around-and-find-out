@@ -224,6 +224,20 @@ def test_error_object_is_not_an_allow(tmp_path: Path) -> None:
     assert_denied(run_guard(tmp_path, 'print(\'{"error": "policy engine unavailable"}\')\n'))
 
 
+def test_whitespace_is_not_silence_even_with_the_flag(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "print(' ')\n", extra=("--silent-allow",)))
+
+
+def test_duplicate_keys_are_denied(tmp_path: Path) -> None:
+    deny = '{"permissionDecision": "deny", "permissionDecisionReason": "no"}'
+    body = f'print(\'{{"hookSpecificOutput": {deny}, "hookSpecificOutput": {{}}}}\')\n'
+    assert_denied(run_guard(tmp_path, body))
+
+
+def test_lone_surrogate_is_denied(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, 'print(\'{"systemMessage": "\\\\ud800"}\')\n'))
+
+
 def test_nan_is_not_json_and_is_denied(tmp_path: Path) -> None:
     body = 'print(\'{"hookSpecificOutput": {"permissionDecision": "allow"}, "systemMessage": NaN}\')\n'
     assert_denied(run_guard(tmp_path, body))

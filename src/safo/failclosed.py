@@ -180,13 +180,14 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
     text = _text(stdout)
     if text is None:
         raise Denied("the guard wrote output that is not valid text")
+    if text == "" and silent_allow:
+        return ""  # only truly empty output: whitespace is not silence, it is output the client may fail to parse
     if not text.strip():
-        if silent_allow:
-            return ""
         raise Denied("the guard wrote no answer")
     try:
-        data: Any = json.loads(text, parse_constant=_reject_constant)
-    except ValueError:
+        data: Any = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+        _check_strings(data)
+    except (ValueError, UnicodeError):
         raise Denied("the guard wrote output that is not valid JSON") from None
     if not isinstance(data, dict):
         raise Denied("the guard wrote JSON that is not an object")
@@ -205,6 +206,27 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
     ):
         raise Denied("the guard wrote a field the client treats as a failed hook")
     return text
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repeated key is read differently by different parsers (first or last wins, or an error): never an allow."""
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _check_strings(value: Any) -> None:
+    """Every key and string must be valid UTF-8: a lone surrogate is text a strict client parser rejects."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key.encode("utf-8")
+            _check_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_strings(item)
 
 
 def _reject_constant(name: str) -> Any:
