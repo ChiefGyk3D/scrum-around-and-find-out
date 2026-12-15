@@ -24,7 +24,7 @@ def conf(w: World) -> Path:
 @pytest.fixture
 def world(tmp_path: Path) -> World:
     w = make_world(tmp_path)
-    write_tracked_agents(conf(w), extra_codex_model=codexrun.GENERAL_MODEL)
+    write_tracked_agents(conf(w))
     return w
 
 
@@ -54,7 +54,7 @@ def test_the_issue_lookup_never_sees_the_callers_path(world: World, monkeypatch:
 
 def test_a_gated_run_model_is_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
-    write_tracked_agents(conf(world), extra_codex_model=codexrun.GENERAL_MODEL, gated=True)
+    write_tracked_agents(conf(world), no_codex_model=True, extra_codex_model=codexrun.GENERAL_MODEL, gated=True)
     world.write_prompt(OK)
     assert go(world) == 2
     assert world.calls() == []
@@ -62,7 +62,7 @@ def test_a_gated_run_model_is_refused(world: World, monkeypatch: pytest.MonkeyPa
 
 def test_a_run_model_no_agent_names_is_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
-    write_tracked_agents(conf(world))
+    write_tracked_agents(conf(world), no_codex_model=True)
     world.write_prompt(OK)
     assert go(world) == 2
     assert world.calls() == []

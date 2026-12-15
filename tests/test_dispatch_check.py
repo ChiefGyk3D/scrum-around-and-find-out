@@ -24,10 +24,14 @@ BRIEF_OK = f"issue: {GOOD}\nlocal-llm: n/a - code implementation\nresearch: n/a 
 BRIEF_NO_ISSUE = "local-llm: n/a - code implementation\nresearch: n/a - repo only\nDo the task.\n"
 
 
-def write_tracked_agents(path: Path, *, extra_codex_model: str = "", gated: bool = False) -> Path:
+def write_tracked_agents(
+    path: Path, *, extra_codex_model: str = "", gated: bool = False, no_codex_model: bool = False
+) -> Path:
     """The shipped routing with one repository the briefs may cite, and the evidence its profiles point at. An extra
     codex agent can be added for a model the shipped file does not list, optionally gated behind the owner's OK."""
     data = agents_dict()
+    if no_codex_model:
+        del data["agents"]["codex"]["model"]  # as if no agent named the general model
     if extra_codex_model:
         data["agents"]["codex-extra"] = {
             **copy.deepcopy(data["agents"]["codex-cyber"]),  # a deep copy: YAML aliases are refused

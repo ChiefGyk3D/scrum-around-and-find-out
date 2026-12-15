@@ -18,7 +18,7 @@ OK = "issue: owner/repo#7\nlocal-llm: n/a - code implementation\nresearch: n/a -
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     w = make_world(tmp_path)
-    write_tracked_agents(w.home / ".config" / "safo" / "agents.yaml", extra_codex_model=codexrun.GENERAL_MODEL)
+    write_tracked_agents(w.home / ".config" / "safo" / "agents.yaml")
     monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
     return w
 
