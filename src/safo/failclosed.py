@@ -14,11 +14,12 @@ client itself:
   uses no field the client treats as a hook failure (Codex marks `ask`, `approve`, `continue`, `stopReason` and
   `suppressOutput` as a failed hook and runs the tool). With `--silent-allow`, exit 0 and EMPTY output also counts: the
   SAFO guard allows silently, so a deployment of it sets the flag. Without the flag, silence is a denial.
-* DENY: everything else. The guard's own exit 2 or deny object (passed through with its reason), exit 1 or any other
-  code, a signal, a timeout, empty or unparsable or oversize output, a guard that cannot be started, a missing guard
-  command, an unknown client, and a crash of this wrapper. The reason is one fixed line on standard error; the guard's
-  own text is never put in a reason, except what it wrote to standard error on its own exit 2 (bounded, control
-  characters removed).
+* DENY: everything else. The guard's own exit 2 or deny object (answered with the wrapper's own deny and the guard's
+  reason), exit 1 or any other code, a signal, a timeout, empty or unparsable or oversize output, output fields outside
+  an allow answer, an event whose input does not end before the timeout, a guard that cannot be started, a missing
+  guard command, an unknown client, and a crash of this wrapper. The reason is one fixed line on standard error; the
+  guard's own text is never put in a reason, except what it wrote to standard error on its own exit 2 (bounded,
+  control characters removed).
 
 The denial form is exit 2 with the reason on standard error (documented for Codex). For Antigravity the same exit and
 reason also carry a `permissionDecision: deny` object on standard output, because its documented form is not yet
@@ -51,6 +52,11 @@ MAX_TIMEOUT = 600.0  # Codex's own default hook timeout; the wrapper must end be
 CLIENTS = ("codex", "antigravity")
 # Fields that make Codex mark the hook as failed and continue the tool call, so a guard that emits one is not an allow.
 UNSUPPORTED_ALLOW_KEYS = ("continue", "stopReason", "suppressOutput")
+# An allow answer uses only these fields; anything else (an `error` object, say) is not a verdict and is denied.
+ALLOW_KEYS = frozenset({"hookSpecificOutput", "systemMessage"})
+HOOK_ALLOW_KEYS = frozenset(
+    {"hookEventName", "permissionDecision", "permissionDecisionReason", "updatedInput", "additionalContext"}
+)
 
 
 class Denied(Exception):
@@ -188,6 +194,8 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
         raise Denied(clean(str(reason)))
     if hook.get("permissionDecision") not in (None, "allow") or data.get("decision") is not None:
         raise Denied("the guard wrote a decision the client does not support")
+    if set(data) - ALLOW_KEYS or set(hook) - HOOK_ALLOW_KEYS:
+        raise Denied("the guard wrote a field that is not part of an allow answer")
     if any(key in data for key in UNSUPPORTED_ALLOW_KEYS) or (
         "updatedInput" in hook and hook.get("permissionDecision") != "allow"
     ):
@@ -202,11 +210,30 @@ def _text(raw: bytes) -> str | None:
         return None
 
 
-def read_event(stream: Any) -> bytes:
-    data = stream.read(MAX_EVENT_BYTES + 1)
-    if len(data) > MAX_EVENT_BYTES:
-        raise Denied("the event is larger than the wrapper accepts")
-    return data
+def read_event(fd: int, deadline: float) -> bytes:
+    """Read the event until end of input, bounded in size and by the same deadline as the guard run."""
+    data = bytearray()
+    selector = selectors.DefaultSelector()
+    try:
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Denied("the event did not end in time")
+            if not selector.select(min(left, 0.5)):
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                return bytes(data)
+            data += chunk
+            if len(data) > MAX_EVENT_BYTES:
+                raise Denied("the event is larger than the wrapper accepts")
+    finally:
+        selector.close()
 
 
 def parse_args(argv: Sequence[str]) -> tuple[str, float, bool, list[str]]:
@@ -253,18 +280,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     client = "codex"
     try:
         client, timeout, silent, guard = parse_args(sys.argv[1:] if argv is None else argv)
-        event = read_event(sys.stdin.buffer)
-        code, stdout, stderr = run_guard(guard, event, timeout)
+        deadline = time.monotonic() + timeout
+        event = read_event(sys.stdin.fileno(), deadline)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Denied("the event did not end in time")
+        code, stdout, stderr = run_guard(guard, event, left)
         text = judge(code, stdout, stderr, silent)
+        if text:
+            # Raw bytes, inside the handler: an encoding or pipe error is a denial, never a crash the client allows.
+            sys.stdout.buffer.write(text.encode("utf-8"))
+            sys.stdout.buffer.flush()
     except Denied as denial:
         write_denial(client if client in CLIENTS else "codex", denial.reason)
         return DENY_EXIT
     except BaseException:  # the wrapper's own failure is a denial, never an allow
         write_denial(client if client in CLIENTS else "codex", "the wrapper failed")
         return DENY_EXIT
-    if text:
-        sys.stdout.write(text)
-        sys.stdout.flush()
     return 0
 
 

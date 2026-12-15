@@ -172,3 +172,53 @@ def test_guard_receives_the_event_on_stdin(tmp_path: Path) -> None:
 def test_unknown_client_is_refused_closed(tmp_path: Path) -> None:
     done = wrap([sys.executable, str(guard(tmp_path, "print('{}')\n"))], client="nope")
     assert done.returncode == 2 and done.stderr.strip()
+
+
+def test_event_left_open_is_a_bounded_deny(tmp_path: Path) -> None:
+    # The client writes an event but never closes stdin: the wrapper must still answer, with a deny, in time.
+    body = guard(tmp_path, "print('{}')\n")
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": SRC}
+    argv = [
+        sys.executable,
+        "-m",
+        "safo.failclosed",
+        "--client",
+        "codex",
+        "--timeout",
+        "1",
+        "--",
+        sys.executable,
+        str(body),
+    ]
+    proc = subprocess.Popen(  # noqa: S603
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    proc.stdin.write(EVENT)
+    proc.stdin.flush()  # stdin stays open: no end of input
+    try:
+        code = proc.wait(timeout=10)
+        out, err = proc.stdout.read(), proc.stderr.read()
+    finally:
+        proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+    assert code == 2 and out == "" and "in time" in err
+
+
+def test_allow_with_non_ascii_text_survives_an_ascii_stdout(tmp_path: Path) -> None:
+    allow = json.dumps({"systemMessage": "café"}, ensure_ascii=False)
+    path = guard(tmp_path, f"sys.stdout.buffer.write({allow.encode()!r})\n")
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": SRC, "PYTHONIOENCODING": "ascii"}
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "safo.failclosed", "--client", "codex", "--", sys.executable, str(path)],
+        input=EVENT.encode(),
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert done.returncode == 0 and done.stdout == allow.encode()
+
+
+def test_error_object_is_not_an_allow(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, 'print(\'{"error": "policy engine unavailable"}\')\n'))
