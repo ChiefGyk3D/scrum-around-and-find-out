@@ -9,7 +9,7 @@ from safo.envelope import Envelope, unknown_envelope
 from safo.envelope_adapters.claude import action, build
 
 
-def pre(tool: str, **inputs: object) -> dict[str, Any]:
+def pre(tool: object, **inputs: object) -> dict[str, Any]:
     return {"hook_event_name": "PreToolUse", "session_id": "session-a", "tool_name": tool, "tool_input": inputs}
 
 
