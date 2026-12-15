@@ -41,6 +41,68 @@ safo-ship --open-pr --title "Add x" --issue 85 # push, open, wait, merge
 One line per pull request, for example `MERGED owner/name#123 head=0123456789ab`; unresolved threads follow as indented
 lines.
 
+## Review tiers
+
+Pass `--review-tiers PATH` to apply the configuration in PATH. A pull request touching a root-level repository or path is
+refused with `NEEDS-HUMAN` (exit 10) and a message containing `review-tier` unless the newest trusted review report names
+the pinned head with an accepted `TIER` and a verdict of `SHIP` or `APPROVE`, or an owner override matches. Root-level paths match whole path parts, like
+`--protect-path`. Without the flag, this rule changes nothing and prints nothing.
+
+The configuration path must not be a symlink. Parent directory symlinks are resolved when checking the file name.
+The configuration file must be operator-owned and live outside the repository it governs. The flag path is never read
+from a pull request branch. A pull request that changes any file with the configuration file name is refused, even if
+it does not touch a root-level path.
+
+A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
+the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
+Any edited or minimized trusted comment makes the gate return `NEEDS-HUMAN`, regardless of its content. An edited trusted
+comment needs an owner override outside this gate or a clean thread; a deleted comment cannot be detected. A report must be posted at or after the first pull request workflow run for the pinned commit on this pull request,
+after any force-push or head restoration. The gate allows 60 seconds of timing difference between an event and a run,
+and uses the later time. A repository without a pull request-triggered workflow returns `NEEDS-HUMAN`, as does a missing
+matching run, more than 100 matching commit runs, or an event history exceeding the last 100 events. Workflow run times
+are a proxy for when the commit became the head, and may not precisely record that moment.
+The review tier is checked again immediately before the merge call, although a small window remains between that check
+and the merge call.
+An override timestamp more than five minutes in the future is refused.
+
+The configuration below is also available in [the example](../examples/review-tiers.example.yaml):
+
+```yaml
+tiers:
+  order: [none, direct-read, sealed-scan]
+  accepted_for_root: [sealed-scan]
+root_level:
+  repos: [acme/widgets]
+  paths: [critical/]
+override:
+  prefix: OVERRIDE
+  owner_logins: [example-owner]
+# sealed_models: [example-model]
+```
+
+The `order` list under `tiers` lists recognized tiers, and the `accepted_for_root` list under `tiers` selects the tiers accepted for root-level changes;
+its values must appear in the `order` list under `tiers`. The `repos` and `paths` lists under `root_level` list whole repositories and paths, respectively.
+Repository entries must use `owner/name`, with letters, digits, underscores, periods, or hyphens in each part.
+Path entries must be relative, with nonempty segments containing only letters, digits, underscores, periods, `@`, `+`, or hyphens. A trailing slash is allowed; `.` and `..` segments, a leading slash or `./`, and backslashes are not allowed.
+The `prefix` key under `override` selects the first word of an override, and the `owner_logins` key under `override` lists the only logins whose overrides
+count. The optional `sealed_models` list restricts the report's model. For now the report reader does not return the
+`MODEL` header, so enabling it refuses every report-based merge; a matching owner override still takes precedence. Model
+reading is to be wired in part 3.
+
+An override must be a complete comment line in this format, with the configured prefix:
+
+```text
+OVERRIDE review-tier <owner/repo>#<N> head=<40-hex> "<quote>" at=<UTC ISO>
+```
+
+The prefix and `review-tier` identify the rule; the repository and pull request number identify the change; the full head
+binds the decision to one commit; the quote records the owner's words; and the UTC timestamp records when they were
+quoted. A general go-ahead has no head, so it cannot match. Only rendered visible text in an unedited, unminimized comment from a login in the `owner_logins` list under `override` counts.
+
+Comment read failures and unreadable reports fail closed. A bad configuration is a usage error before any merge call.
+Minimized untrusted comments are ignored by the report reader. A `TIER` line is an attestation by the report author, not proof of
+how the review was done. Every agent comments as the maintainer, so a forged `TIER` or `OVERRIDE` line is possible.
+
 ## Exit codes (several pull requests: the highest wins)
 
 | Code | Meaning |
@@ -232,7 +294,7 @@ as its last thread read before the merge call, but a thread opened between that 
 the tool; only GitHub can make it atomic, with branch protection's "Require conversation resolution before merging" (and
 a merge identity that cannot bypass it). So, in plain and queue mode alike, the tool reads
 `branches/<base>/protection` and refuses to merge (`PROTECTED`, exit 9, "conversation resolution is not required by
-branch protection; thread check would be best-effort") unless `required_conversation_resolution.enabled` is exactly
+branch protection; thread check would be best-effort") unless the `enabled` key under `required_conversation_resolution` is exactly
 true; an unreadable or oddly shaped answer is a refusal too. `--best-effort-threads` opts out: the merge goes ahead
 after the thread check with a `NOTICE`, and the race above is a known, accepted risk of that flag. On this repository's
 `main` the setting was off when read on 2026-11-27, so without the flag `safo-ship` stops there until it is turned on.
