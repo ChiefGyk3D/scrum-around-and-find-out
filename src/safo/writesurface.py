@@ -250,6 +250,17 @@ def _holder(node: dict[Any, Any]) -> dict[Any, Any]:
     return {k: v for k, v in node.items() if k != "steps"}
 
 
+def _strict_equal(a: object, b: object) -> bool:
+    """Equality that never lets 1, 1.0 and True stand for each other: the types must match at every node."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[key], b[key]) for key in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
 _WATCHED = ("jobs", "steps", "with", CONTINUE_KEY)
 
 
@@ -309,12 +320,12 @@ def weakening(edits: Sequence[Edit], root: Path | None = None) -> str | Unsuppor
         before, after = _collect(before_doc), _collect(after_doc)
     except (ValueError, ConfigError, yaml.YAMLError, RecursionError) as exc:
         return Unsupported(f"{path}: cannot read the change with certainty ({exc})")
-    changed = before_doc != after_doc
+    changed = not _strict_equal(before_doc, after_doc)
     for where, (value, holder) in after.items():
         if value is False:
             continue
         was = before.get(where)
-        if was is None or repr(was[0]) != repr(value) or was[1] != holder:
+        if was is None or not _strict_equal(was[0], value) or not _strict_equal(was[1], holder):
             return f"{CONTINUE_KEY} added to {path}"
         if not isinstance(value, bool) and changed:  # an expression can turn true through a change elsewhere
             return f"{CONTINUE_KEY} expression in {path} with the document changed"

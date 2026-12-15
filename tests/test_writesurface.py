@@ -364,3 +364,30 @@ def test_unrelated_edit_with_only_false_values_stays_clean() -> None:
     put(BASE.replace("runs-on: x", f"runs-on: x\n    {KEY}: false"))
     assert edit("make test", "make build") == "clean"
     assert edit("on: push", "on: pull_request") == "clean"
+
+
+MODE = f"    steps:\n      - run: a\n        {KEY}: true\n        with:\n          mode: 1\n"
+
+
+@pytest.mark.parametrize("new", ["mode: true", "mode: 1.0"])
+def test_a_scalar_that_equals_the_old_one_in_python_but_not_in_type_is_flagged(new: str) -> None:
+    put(HEAD + MODE)
+    assert edit("mode: 1", new) == "flagged"
+
+
+def test_zero_to_false_inside_an_enabled_holder_is_flagged() -> None:
+    put(HEAD + MODE.replace("mode: 1", "mode: 0"))
+    assert edit("mode: 0", "mode: false") == "flagged"
+
+
+def test_a_truly_unchanged_enabled_holder_stays_clean() -> None:
+    put(HEAD + MODE)
+    assert edit("mode: 1", "mode: 1") == "clean"
+    assert edit("on: push", "on: pull_request") == "clean"
+
+
+def test_strict_equal_requires_the_same_type_at_every_node() -> None:
+    assert ws._strict_equal({"a": [1, {"b": "x"}]}, {"a": [1, {"b": "x"}]})
+    assert not ws._strict_equal({"a": [1]}, {"a": [True]})
+    assert not ws._strict_equal([0], [False])
+    assert not ws._strict_equal({"a": 1}, {"b": 1})
