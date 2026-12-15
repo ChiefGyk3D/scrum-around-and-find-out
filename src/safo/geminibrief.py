@@ -1153,8 +1153,9 @@ def _adjacent_length(norm: str) -> int:
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
         text = word.group(0)
         # #1115: a single trailing backtick that closes a code span opened earlier on the line (`agy --help`) is
-        # Markdown, not a splice; a backtick anywhere else in the word still counts.
-        if text.count("`") == 1 and text.endswith("`") and norm[: word.start()].count("`") % 2 == 1:
+        # Markdown, not a splice; a backtick anywhere else in the word still counts. An escaped backtick opens no span.
+        opened = len(re.findall(r"(?<!\\)`", norm[: word.start()])) % 2 == 1
+        if text.count("`") == 1 and text.endswith("`") and opened:
             text = text[:-1]
         if not re.search(_SPLICED_OPTION_TEXT, text):
             continue

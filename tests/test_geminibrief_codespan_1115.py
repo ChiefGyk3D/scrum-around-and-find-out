@@ -46,6 +46,7 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
         "use `$(gemini) --pai\\d` now",  # a backslash inside the option
         "$BIN job.md --paid",  # a plain risk option after a built word
         "`$BIN --paid`",  # a plain risk option inside a span with a built word
+        "echo \\`; $BIN --pa` x",  # an escaped backtick opens no span, so the backtick after --pa still splices
     ],
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:
