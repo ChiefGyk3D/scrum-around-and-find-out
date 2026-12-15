@@ -32,6 +32,7 @@ def test_real_briefs_with_options_in_code_spans_are_allowed(name: str) -> None:
         "run `agy --version` and `agy --help` only, and read `.codex/hooks.json`",
         "No `--dangerously-*` flag anywhere; trust lives in `.codex/hooks.json`",
         "check `tool --help` then open `$HOME/notes.txt`",
+        "$BIN `agy --help`, then `agy --version`. Read `$HOME/a.txt`;",  # punctuation after the span (PR 1116 review)
     ],
 )
 def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> None:
@@ -48,6 +49,7 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
         "`$BIN --paid`",  # a plain risk option inside a span with a built word
         "echo \\`; $BIN --pa` x",  # an escaped backtick opens no span, so the backtick after --pa still splices
         "echo \\\\`true`; $BIN --pa` printf id`",  # an escaped backslash before a real backtick: fail closed
+        "`x` $BIN --pa`id`, done",  # two backticks in the option word, even with punctuation after
     ],
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:
