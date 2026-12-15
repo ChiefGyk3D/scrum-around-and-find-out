@@ -1329,3 +1329,137 @@ def test_exemption_alongside_ignored_entry(
         assert row["diagnostic"] == "exempted"
         assert row["notice_diagnostic"] == "exemption-ignored" and guardlog.valid_record(row)
         assert not guardlog.valid_record(dict(row, notice_diagnostic="arbitrary"))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'safo --board ~/.config/safo/board.yaml card --resolve o/r#1 "Status=In progress"',
+        'timeout 60 safo --board ~/.config/safo/board.yaml card --resolve o/r#1 "Status=In progress" 2>&1 | tail -1',
+        "safo-cards apply ~/.local/share/x/cards.json --board ~/.config/safo/board.yaml",
+        "grep -n x ~/.config/safo/board.yaml",
+        'timeout 60 safo --board ~/.config/safo/board.yaml card o/r#2 "Status=Done" 2>&1 | tail -1',
+        "grep x ~/.config/safo/board.yaml >/dev/null",
+        "ls ~/.config",
+        "cat ~/.config/gh/hosts.yml",
+        "rm -rf /tmp/build",
+        "ls src/*.py",
+        "ls ~/.*",
+        "ls -d ~/.c*",
+        # Read-only globs of ~/.config or the config folder list names and change nothing (round 3 review, #1108).
+        "ls ~/.conf?g",
+        "ls $HOME/.conf?g/safo",
+        'grep x ~/.config/"safo"/_board-2.yaml',
+    ],
+)
+def test_config_file_references_are_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "p=~/.config/safo/board.yaml; rm -f ${p%/*}/e?emptions.state",
+        "find ~/.config/safo/board.yaml -execdir sh -c 'rm e?emptions.state' ';'",
+        "printf x | tee ~/.config/safo/board.yaml",
+        "rm -rf ~/.config",
+        "rm -f ~/.conf?g/safo/e?emptions.state",
+        "cp ~/.config/safo/board.yaml /tmp/b.yaml",
+        "sponge ~/.config/safo/board.yaml",
+        "find ~/.config/safo/board.yaml -delete",
+        "grep x ~/.config/safo/board.yaml >> /tmp/log",
+        "grep $x ~/.config/safo/board.yaml",
+        "grep `date` ~/.config/safo/board.yaml",
+        "grep x ~/.config/safo/board.yaml src/*.py",
+        "xargs echo ~/.config/safo/board.yaml",
+        "find ~/.config/safo/board.yaml -okdir echo ';'",
+        "find ~/.config/safo/board.yaml -exec echo ';'",
+        "find ~/.config/safo/board.yaml -ok echo ';'",
+        "tar -C $HOME/.config/./",
+        "unzip -d ~/.config archive.zip",
+        "rsync src/ ~/.config/",
+        "find ~/.config",
+        "sh script ~/.config",
+        "bash script ~/.config",
+        "echo x >~/.config",
+        "ls ~/.conf?g/safo/e?emptions.bak",
+        "ls ~/.conf?g/safo/e?emptions.yaml.lock",
+        "git -C ${HOME}/.config/other/.. clean",
+        "ls ${HOME}/.conf?g/safo/e?emptions.state.lock",
+        "find ~/.config/safo -depth -delete",
+        "tar -xf p.tar -C ~/.config/safo",
+        "unzip -o p.zip -d ~/.config/safo",
+        "patch -d ~/.config/safo -p0 < p",
+        "sh /tmp/w.sh ~/.config/safo",
+        "rename safo safo.old ~/.config/safo",
+        "git -C ~/.config/safo clean -fdx",
+        "tar -C ~/.config/safo-link",
+        "tar -C ~/.config/safo/../safo",
+        'tar -C "$HOME/.config/safo"',
+        "tar -C ~user/.config/safo",
+        'sponge "$SAFO_EXEMPTIONS"',
+        "XDG_CONFIG_HOME=~/.config python3 /tmp/w.py",
+        "echo $SAFO_EXEMPTIONS",
+        "grep board $XDG_CONFIG_HOME/safo/board.yaml",
+        "ls ~/.config/safo/board*.yaml",
+        "cat ~/.config/safo/board.yaml/../exemptions.yaml",
+        (
+            "python3 -c 'from pathlib import Path; import sys; "
+            'Path(sys.argv.pop()).with_name(chr(101)+"xemptions.state").write_text("x")\' '
+            "~/.config/safo/board.yaml"
+        ),
+        "python3 /tmp/w.py ~/.config/safo/board.yaml",
+        "awk 'BEGIN{print 1}' ~/.config/safo/board.yaml",
+        "perl /tmp/w.pl ~/.config/safo/board.yaml",
+        "cp x ~/.config/safo/exemptions.yaml.new",
+        "cd ~/.config/safo",
+        "grep x ~/.config/safo/exemptions-other",
+        "grep x ~/.config/safo/sub/board.yaml",
+        "grep x ~/.config/safo/.hidden",
+        "grep x ~/.config/safo/board..yaml",
+        "grep x ~user/.config/safo/board.yaml",
+        "grep x */.config/safo/board.yaml",
+        "grep x $HOME/.config/safo/board.yaml",
+        "grep x ~/.config/safo/board.yaml ~/.config/safo",
+        "mv ~/.config/safo ~/.config/old",
+        "rm -r ~/.config/safo",
+        "cp x ~/.config/safo/",
+        "echo > ~/.config/safo/exemptions.yaml",
+        "rsync src/ ~/.config/safo/",
+        "cd ~/.config/safo && ls",
+        "pushd ~/.config/safo",
+        "ls ~/.config/safo/*",
+        "ls ~/.config/safo/$name",
+        "echo ~/.config/safo >> $LOG",
+        "echo > $SAFO_EXEMPTIONS",
+        "echo >> $XDG_CONFIG_HOME/safo/board.yaml",
+        "rm $SAFO_EXEMPTIONS",
+        "pushd $XDG_CONFIG_HOME/safo",
+        "ls $XDG_CONFIG_HOME/safo/*",
+        "cp x $XDG_CONFIG_HOME/safo/",
+        "grep board ~/.config/safo/exemptions.yaml",
+        "grep board ~/.config/safo/exemptions.bak/old",
+    ],
+)
+def test_config_reference_still_refuses_writes_and_indirect_access(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("grep board /x/safo/board.yaml", False),
+        ("cp /x/safo/board.yaml /tmp/b.yaml", True),
+        ("tar -C /x/safo", True),
+        ("rm -rf /x", True),
+        ("ls /x", False),
+        ("ls /?/s?fo/e?emptions.state", True),
+        ("rm -r /x/safo", True),
+        ("echo >> /x/safo/board.yaml", True),
+        ("cd /x/safo && ls", True),
+        ("ls /x/safo/*", True),
+    ],
+)
+def test_config_reference_uses_resolved_config_directory(command: str, denied: bool) -> None:
+    env = {"XDG_CONFIG_HOME": "/x"}
+    assert exemptions.writes_exemptions(call("Bash", command=command), env) is denied
