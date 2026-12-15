@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -42,7 +43,7 @@ def wrap(
     )
 
 
-def run_guard(tmp_path: Path, body: str, **kw) -> subprocess.CompletedProcess[str]:
+def run_guard(tmp_path: Path, body: str, **kw: Any) -> subprocess.CompletedProcess[str]:
     return wrap([sys.executable, str(guard(tmp_path, body))], **kw)
 
 

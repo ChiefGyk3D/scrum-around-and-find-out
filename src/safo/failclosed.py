@@ -41,7 +41,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import IO, Any, cast
 
 DENY_EXIT = 2
 MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -128,7 +128,7 @@ def run_guard(argv: Sequence[str], event: bytes, timeout: float) -> tuple[int, b
             if left <= 0:
                 raise Denied("the guard timed out")
             for key, _ in selector.select(min(left, 0.5)):
-                stream = key.fileobj
+                stream = cast("IO[bytes]", key.fileobj)  # only our own pipes are registered
                 if stream is proc.stdin:
                     try:
                         sent = os.write(proc.stdin.fileno(), view[:65536])
