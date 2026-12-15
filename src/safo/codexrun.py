@@ -1380,13 +1380,15 @@ def _lines(path: str) -> int:
         return 0
 
 
-def require_dispatch_ok(prompt: Prompt, caller_env: Mapping[str, str], home: str) -> None:
+def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
     """#1102: the dispatch brief rules (issue line, model, local step, approval, paid service) run before codex starts,
-    the same rules the Agent-tool guard applies. A deny, or any failure of the check, refuses with nothing run."""
-    env = {"HOME": home, "PATH": caller_env.get("PATH", "/usr/bin:/bin")}
-    ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
+    the same rules the Agent-tool guard applies, judged on the model this class really runs. A deny, or any failure of
+    the check, refuses with nothing run. The check's PATH is this wrapper's fixed one, never the caller's, so a planted
+    `gh` cannot answer the issue lookup."""
+    ctx = LocalContext(io.StringIO(), {"HOME": home, "PATH": SAFE_PATH}, dt.datetime.now(dt.UTC))
     args = argparse.Namespace(agents="", agents_local="")
-    result = dispatchcheck.check_brief(ctx, args, "codex", "", prompt.data.decode("utf-8", errors="replace"))
+    text = prompt.data.decode("utf-8", errors="replace")
+    result = dispatchcheck.check_brief(ctx, args, "codex", SPECS[cls].model, text)
     if not result.allowed:
         raise CodexRunError("the dispatch check refused this brief: " + "; ".join(result.reasons) + "; nothing was run")
 
@@ -1396,7 +1398,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     spec = SPECS[cls]
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
-    require_dispatch_ok(prompt, caller_env, home)
+    require_dispatch_ok(prompt, cls, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()

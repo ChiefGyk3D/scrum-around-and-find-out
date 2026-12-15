@@ -26,15 +26,11 @@ from safo.localfiles import load_agents_for
 if TYPE_CHECKING:
     import argparse
 
-    from safo.agentsfile import AgentsFile
     from safo.context import LocalContext
 
 CLIENTS = ("codex", "agy", "claude")
-# The model of a codex worker is fixed by its wrapper, not named in the brief. The guard knows a model only as an agent
-# in agents.yaml, so with no --model the check stands in the first agent of the client's kind that has a model and
-# needs no approval (codex-cyber in the shipped file). No such agent: the model is empty and the guard's own no-model
-# rule denies. A claude or agy worker must be given --model.
-KIND_OF_CLIENT = {"codex": "codex"}
+# The model is always given by the caller (the real model the worker will run, never a stand-in), so the guard's model
+# and approval rules judge the model that will actually run.
 CHECK_SECONDS = 30.0  # the whole check, lookups included
 
 
@@ -52,14 +48,6 @@ def make_resolver(ctx: LocalContext) -> tracking.Resolver:
     return tracking.gh_resolver(ctx.run, ctx.which, ctx.env, lambda: end - time.monotonic())
 
 
-def stand_in_model(doc: AgentsFile, client: str) -> str:
-    kind = KIND_OF_CLIENT.get(client)
-    for agent in doc.agents:
-        if kind and agent.kind == kind and agent.model and not agent.approval_required:
-            return agent.model
-    return ""
-
-
 def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model: str, text: str) -> Result:
     """Run the dispatch rules over `text` for `client`. Never raises: a failure of any kind is a deny."""
     try:
@@ -67,10 +55,12 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
             return Result(False, (f"unknown client (known: {', '.join(CLIENTS)})",))
         if not text.strip():
             return Result(False, ("the brief is empty",))
+        model = model.strip()
+        if not model:
+            return Result(False, ("no model given: name the model the worker will run (--model); denied",))
         from safo.modes import hooks as guard_mode  # lazy: the guard module is large and a caller may never need it
 
         doc = load_agents_for(ctx, args)
-        model = model.strip() or stand_in_model(doc, client)
         verdict = hooks.check_dispatch(
             doc,
             {"prompt": text, "model": model},

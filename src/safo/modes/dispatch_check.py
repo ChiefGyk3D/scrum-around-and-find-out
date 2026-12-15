@@ -53,7 +53,7 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--client", required=True, choices=dispatchcheck.CLIENTS, help="the worker about to start")
     parser.add_argument("--brief-file", required=True, help="the brief, as the worker will receive it")
-    parser.add_argument("--model", default="", help="the worker's model (codex defaults to the codex agent)")
+    parser.add_argument("--model", default="", help="the model the worker will run (required: no model is a deny)")
     add_agents_arguments(parser)
 
 
