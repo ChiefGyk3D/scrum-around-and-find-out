@@ -1348,6 +1348,10 @@ def test_exemption_alongside_ignored_entry(
         "ls src/*.py",
         "ls ~/.*",
         "ls -d ~/.c*",
+        # Quoted pipes and quoted globs are not shell syntax (round 4 review, #1108).
+        "grep -E 'alpha|beta' ~/.config/safo/board.yaml",
+        "jq '.foo | .bar' ~/.config/safo/board.yaml",
+        "grep -c 'x*' ~/.config/safo/board.yaml",
         # Read-only globs of ~/.config or the config folder list names and change nothing (round 3 review, #1108).
         "ls ~/.conf?g",
         "ls $HOME/.conf?g/safo",
@@ -1422,6 +1426,12 @@ def test_config_file_references_are_allowed(command: str) -> None:
         "grep board $XDG_CONFIG_HOME/safo/board.yaml",
         "ls ~/.config/safo/board*.yaml",
         "cat ~/.config/safo/board.yaml/../exemptions.yaml",
+        # An interactive pager with a shell escape, in-place editors, and quote tricks (round 4 review, #1108).
+        "less '+!' /etc/hosts ~/.config/safo/board.yaml",
+        "yq -i '.a=1' ~/.config/safo/board.yaml",
+        'grep x "$HOME"/.config/safo/board.yaml',
+        'grep "`id`" ~/.config/safo/board.yaml',
+        "grep 'x ~/.config/safo/board.yaml",
         (
             "python3 -c 'from pathlib import Path; import sys; "
             'Path(sys.argv.pop()).with_name(chr(101)+"xemptions.state").write_text("x")\' '

@@ -917,11 +917,9 @@ _CONFIG_COMMANDS = {
     "wc",
     "ls",
     "stat",
-    "less",
     "diff",
     "sha256sum",
     "jq",
-    "yq",
 }
 _TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
 _CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
@@ -934,14 +932,56 @@ _INTERPRETER = re.compile(
 )
 
 
+def _shell_spans(command: str) -> tuple[str, str, list[str]] | None:
+    """Split one command the way the shell reads quotes. Returns (text outside single quotes, text outside any quotes,
+    pipeline segments split on unquoted `|`), or None for an unbalanced quote or a backslash (fail closed). Inside
+    double quotes `$` and backticks still expand, so they stay in the first text; pipes, globs and separators there do
+    not, so they leave the second (round 4 review, #1108)."""
+    if "\\" in command:
+        return None
+    outside_single: list[str] = []
+    outside_any: list[str] = []
+    segments: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for ch in command:
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"':
+                outside_single.append(ch)
+            current.append(ch)
+            continue
+        if ch in "'\"":
+            quote = ch
+            current.append(ch)
+            continue
+        outside_single.append(ch)
+        outside_any.append(ch)
+        if ch == "|":
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if quote:
+        return None
+    segments.append("".join(current))
+    return "".join(outside_single), "".join(outside_any), segments
+
+
 def _config_pipeline(command: str) -> bool:
-    """Require a known command at the start of each segment of one simple pipeline."""
-    if _GLOB.search(command) or any(ch in command for ch in ";\r\n$`"):
+    """Require a known read-only command at the start of each segment of one simple pipeline. Interactive programs
+    with a shell escape (less) and in-place editors (yq -i) are not on the list (round 4 review, #1108)."""
+    spans = _shell_spans(command)
+    if spans is None:
         return False
-    pipeline = _CONFIG_REDIRECT.sub(" ", command)
-    if any(ch in pipeline for ch in "&<>"):
+    outside_single, outside_any, segments = spans
+    if any(ch in outside_single for ch in "$`") or _GLOB.search(outside_any):
         return False
-    for segment in pipeline.split("|"):
+    bare = _CONFIG_REDIRECT.sub(" ", outside_any)
+    if any(ch in bare for ch in ";\r\n&<>"):
+        return False
+    for segment in segments:
         segment = segment.lstrip(" \t")
         if wrapper := _TIMEOUT.match(segment):
             segment = segment[wrapper.end() :]
@@ -1036,7 +1076,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     if _protected_token(loose, files, folder, home, write or interpreter or bool(_ANCESTOR_VERB.search(loose))):
         return True
     directory = config and (
-        not _config_pipeline(loose) or any(_directory_reference(loose, squeezed, d) for d in directories)
+        not _config_pipeline(command) or any(_directory_reference(loose, squeezed, d) for d in directories)
     )
     if named or directory or _glob_under_config(loose) or _cd_into_config(loose):
         # A parent traversal is not a literal config read, even when the verb is cat.
