@@ -147,3 +147,34 @@ def test_check_refuses_hostile_input_never_clean(raw: str, capsys: pytest.Captur
 
     assert main(["write-surface", "--check", "claude-code", "Edit", "--input", raw]) != 0
     assert capsys.readouterr().out.startswith("unsupported:")
+
+
+def test_claude_bash_is_listed_as_unsupported() -> None:
+    rows = [r for r in ws.coverage() if (r.client, r.tool) == ("claude-code", "Bash")]
+    assert len(rows) == 1 and rows[0].status == "unsupported" and rows[0].reason
+    assert "Bash: UNSUPPORTED" in ws.report_text(ws.coverage())
+    assert ws.check("claude-code", "Bash", {"command": f"echo {KEY}: true >> {WF}"}).status == "unsupported"
+
+
+@pytest.mark.parametrize(
+    "new",
+    [f"  # {KEY}: true", f"  steps: []  # {KEY}: true", f"  x: 1 # {KEY}: yes", f"    #{KEY}: true"],
+)
+def test_commented_out_key_is_not_flagged(new: str) -> None:
+    shape = {"file_path": WF, "old_string": "a", "new_string": new}
+    assert ws.check("claude-code", "Edit", shape).status == "clean"
+
+
+def test_quoted_hash_in_a_value_is_not_a_comment() -> None:
+    shape = {"file_path": WF, "old_string": "a", "new_string": f"  {KEY}: '#1 true'"}
+    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+    shape = {"file_path": WF, "old_string": "a", "new_string": f"  {KEY}: true # why"}
+    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+
+
+def test_moving_the_key_to_another_job_is_an_addition() -> None:
+    old = f"jobs:\n  build:\n    {KEY}: true\n    runs-on: x\n  test:\n    runs-on: x\n"
+    new = f"jobs:\n  build:\n    runs-on: x\n  test:\n    {KEY}: true\n    runs-on: x\n"
+    shape = {"file_path": WF, "old_string": old, "new_string": new}
+    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+    assert ws.check("claude-code", "Edit", {**shape, "new_string": old}).status == "clean"

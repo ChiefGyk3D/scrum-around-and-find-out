@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -106,6 +107,9 @@ _CLAUDE: dict[str, Callable[[Mapping[str, Any]], Normalized]] = {
 # Tools that can write and have no normalizer yet, with the reason. Keep each reason true to what is verified here.
 _PENDING = "payload shape not captured (#1103 Step 0); nothing reads this tool's edits"
 _UNSUPPORTED: dict[str, dict[str, str]] = {
+    "claude-code": {
+        "Bash": "a shell call is a command, not an edit shape; only the command checks see what it writes",
+    },
     "codex-cli": {
         "apply_patch": _PENDING,
         "shell": "a shell call is a command, not an edit shape; only the command checks see what it writes",
@@ -123,7 +127,9 @@ def normalize(client: str, tool: str, tool_input: object) -> Normalized:
     if client == "claude-code":
         handler = _CLAUDE.get(tool)
         if handler is None:
-            return Unsupported(f"no normalizer for tool {tool!r} on claude-code")
+            return Unsupported(
+                _UNSUPPORTED["claude-code"].get(tool) or f"no normalizer for tool {tool!r} on claude-code"
+            )
         if not isinstance(tool_input, dict):
             return Unsupported(f"{tool} call without an object input")
         return handler(tool_input)
@@ -140,26 +146,55 @@ def _is_workflow(path: str) -> bool:
     return bool(_WORKFLOW.search(posixpath.normpath(path.replace("\\", "/"))))
 
 
-def _count_enabled(text: str) -> int:
-    """Lines that set the key to anything but a plain false (true, yes, an expression, a quoted value)."""
-    count = 0
-    for line in text.splitlines():
-        match = _KEY_LINE.search(line)
-        if match is None:
+def _strip_comment(line: str) -> str:
+    """The line without a YAML comment: a `#` starts one only outside quotes and at the start or after whitespace."""
+    quote = ""
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+            return line[:index]
+    return line
+
+
+_MAPPING_START = re.compile(r"^(?:-\s+)?(?P<name>[\w.-]+)\s*:\s*$")
+
+
+def _enabled(text: str) -> Counter[tuple[tuple[str, ...], str]]:
+    """Each line that sets the key to anything but a plain false (true, yes, an expression, a quoted value), counted
+    by where it sits: the chain of enclosing mapping keys (by indentation) and the normalized value."""
+    found: Counter[tuple[tuple[str, ...], str]] = Counter()
+    parents: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        line = _strip_comment(raw).rstrip()
+        if not line.strip():
             continue
-        value = match.group("value").split("#", 1)[0].strip().strip("'\"").lower()
-        if value != "false":
-            count += 1
-    return count
+        indent = len(line) - len(line.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        match = _KEY_LINE.search(line)
+        if match is not None:
+            value = match.group("value").strip().strip("'\"").lower()
+            if value != "false":
+                found[(tuple(name for _, name in parents), value)] += 1
+            continue
+        start = _MAPPING_START.match(line.strip())
+        if start is not None:
+            parents.append((indent, start.group("name")))
+    return found
 
 
 def weakening(edit: Edit) -> str | None:
-    """A reason when this edit adds the key to a workflow, else None. A whole-file write has no old text, so any
-    enabled occurrence in it counts (the stricter reading)."""
+    """A reason when this edit adds an enabled occurrence of the key to a workflow, else None. The occurrences are
+    compared by location, so removing one and adding another elsewhere is still an addition. A whole-file write has
+    no old text, so any enabled occurrence in it counts (the stricter reading)."""
     if not _is_workflow(edit.path):
         return None
-    before = 0 if edit.old is None else _count_enabled(edit.old)
-    if _count_enabled(edit.new) > before:
+    before = Counter[tuple[tuple[str, ...], str]]() if edit.old is None else _enabled(edit.old)
+    if _enabled(edit.new) - before:
         return f"{CONTINUE_KEY} added to {edit.path}"
     return None
 
