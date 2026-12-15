@@ -16,6 +16,7 @@ have). The paid-service rules apply as in the guard: no paid step passes. The is
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -48,6 +49,14 @@ def make_resolver(ctx: LocalContext) -> tracking.Resolver:
     return tracking.gh_resolver(ctx.run, ctx.which, ctx.env, lambda: end - time.monotonic())
 
 
+def session_repo(ctx: LocalContext) -> str | None:
+    """The repository the launch happens in (owner/name from the working directory's origin), the way the guard finds
+    the repository a session started in. Only read when `hooks.tracking_exempt_repos` is configured; None (undetermined)
+    is never exempt."""
+    cwd = os.getcwd()
+    return ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
+
+
 def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model: str, text: str) -> Result:
     """Run the dispatch rules over `text` for `client`. Never raises: a failure of any kind is a deny."""
     try:
@@ -66,7 +75,7 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
             {"prompt": text, "model": model},
             True,
             make_resolver(ctx),
-            lambda: None,
+            lambda: session_repo(ctx),
             approval_check=guard_mode.approval_checker(ctx),
             terms=guard_mode.private_terms_provider,
             deadline=time.monotonic() + CHECK_SECONDS,

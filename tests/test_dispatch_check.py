@@ -30,7 +30,12 @@ BRIEF_NO_ISSUE = "local-llm: n/a - code implementation\nresearch: n/a - repo onl
 
 
 def write_tracked_agents(
-    path: Path, *, extra_codex_model: str = "", gated: bool = False, no_codex_model: bool = False
+    path: Path,
+    *,
+    extra_codex_model: str = "",
+    gated: bool = False,
+    no_codex_model: bool = False,
+    exempt_repos: tuple[str, ...] = (),
 ) -> Path:
     """The shipped routing with one repository the briefs may cite, and the evidence its profiles point at. An extra
     codex agent can be added for a model the shipped file does not list, optionally gated behind the owner's OK."""
@@ -44,6 +49,8 @@ def write_tracked_agents(
             "approval_required": gated,
         }
     data["hooks"] = {**data.get("hooks", {}), "tracking_repos": ["owner/repo"]}
+    if exempt_repos:
+        data["hooks"]["tracking_exempt_repos"] = list(exempt_repos)
     path.write_text(yaml.safe_dump(data))
     path.chmod(0o600)
     lessons = path.parent / "docs" / "lessons.md"
@@ -159,6 +166,23 @@ def test_the_library_denies_on_an_empty_brief(home: Path) -> None:
     ctx = context(home, open_issue, io.StringIO())
     result = dispatchcheck.check_brief(ctx, argparse.Namespace(agents="", agents_local=""), "codex", "", "")
     assert not result.allowed and result.reasons
+
+
+def run_in_repo(home: Path, brief: str, repo: str | None) -> int:
+    brief_file = home.parent / "brief.txt"
+    brief_file.write_text(brief)
+    ctx = context(home, open_issue, io.StringIO())
+    ctx.repo_lookup = lambda cwd: repo
+    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    return dispatch_check.run(ctx, args)
+
+
+def test_a_listed_repository_may_go_without_an_issue_line_and_an_unlisted_one_may_not(home: Path) -> None:
+    write_tracked_agents(home / ".config" / "safo" / "agents.yaml", exempt_repos=("owner/free",))
+    assert run_in_repo(home, BRIEF_NO_ISSUE, "owner/free") == 0
+    assert run_in_repo(home, BRIEF_NO_ISSUE, "Owner/Free") == 0  # compared without case, as the guard does
+    assert run_in_repo(home, BRIEF_NO_ISSUE, "owner/other") == 2
+    assert run_in_repo(home, BRIEF_NO_ISSUE, None) == 2  # an undetermined repository is never exempt
 
 
 CALLER_VARS = {

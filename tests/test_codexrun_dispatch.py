@@ -42,6 +42,13 @@ def test_a_valid_brief_reaches_codex(world: World) -> None:
     assert len(world.calls()) == 1
 
 
+def test_a_brief_that_is_not_utf8_never_starts_codex(world: World) -> None:
+    path = world.write_prompt(OK)
+    path.write_bytes(OK.encode() + b"\xff\xfe broken\n")
+    assert go(world) == 2
+    assert world.calls() == []
+
+
 def test_a_missing_agents_file_refuses_and_never_starts_codex(world: World) -> None:
     (world.home / ".config" / "safo" / "agents.yaml").unlink()
     world.write_prompt(OK)

@@ -1395,7 +1395,10 @@ def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
     `~/.config/safo/agents.yaml` and `agents.local.yaml`, the same files the guard reads when SAFO_AGENTS is unset."""
     ctx = LocalContext(io.StringIO(), dispatch_env(home), dt.datetime.now(dt.UTC))
     args = argparse.Namespace(agents="", agents_local="")
-    text = prompt.data.decode("utf-8", errors="replace")
+    try:
+        text = prompt.data.decode("utf-8")  # strict, as the CLI reads a brief: invalid UTF-8 is a refusal
+    except UnicodeDecodeError:
+        raise CodexRunError("the dispatch check refused this brief: it is not valid UTF-8; nothing was run") from None
     result = dispatchcheck.check_brief(ctx, args, "codex", SPECS[cls].model, text)
     if not result.allowed:
         raise CodexRunError("the dispatch check refused this brief: " + "; ".join(result.reasons) + "; nothing was run")
