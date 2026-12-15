@@ -136,3 +136,14 @@ def test_cli_report_and_check(capsys: pytest.CaptureFixture[str]) -> None:
     assert "flagged" in capsys.readouterr().out
     assert main(["write-surface", "--check", "codex-cli", "apply_patch", "--input", "{}"]) != 0
     assert "unsupported" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ['{"file_path": "a", "file_path": "b"}', '{"x": NaN}', "{not json", "[" * 200 + "]" * 200],
+)
+def test_check_refuses_hostile_input_never_clean(raw: str, capsys: pytest.CaptureFixture[str]) -> None:
+    from safo.cli import main
+
+    assert main(["write-surface", "--check", "claude-code", "Edit", "--input", raw]) != 0
+    assert capsys.readouterr().out.startswith("unsupported:")
