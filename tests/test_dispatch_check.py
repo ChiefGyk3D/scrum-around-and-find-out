@@ -7,17 +7,22 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import hashlib
 import io
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 from agentsdata import ROOT, agents_dict
 from safo import dispatchcheck
+from safo.codexrun import SAFE_PATH
 from safo.context import LocalContext
 from safo.modes import dispatch_check
-from safo.tracking import Resolver
+from safo.tracking import Ref, Resolver, State
 
 GOOD = "owner/repo#7"
 BRIEF_OK = f"issue: {GOOD}\nlocal-llm: n/a - code implementation\nresearch: n/a - repo only\nDo the task.\n"
@@ -47,7 +52,11 @@ def write_tracked_agents(
     return path
 
 
-def open_issue(ref: object) -> str:
+def closed_issue(ref: Ref) -> State:
+    return "closed"
+
+
+def open_issue(ref: Ref) -> State:
     return "open"
 
 
@@ -59,9 +68,9 @@ def home(tmp_path: Path) -> Path:
     return tmp_path / "home"
 
 
-def context(home: Path, lookup: Resolver, err: io.StringIO) -> LocalContext:
+def context(home: Path, lookup: Resolver, err: io.StringIO, out: io.StringIO | None = None) -> LocalContext:
     return LocalContext(
-        io.StringIO(),
+        out if out is not None else io.StringIO(),
         {"HOME": str(home), "PATH": "/usr/bin:/bin"},
         dt.datetime.now(dt.UTC),
         issue_lookup=lookup,
@@ -91,7 +100,7 @@ def test_a_brief_without_an_issue_line_is_denied_with_the_reason(home: Path) -> 
 
 
 def test_a_closed_issue_is_denied(home: Path) -> None:
-    code, err = run(home, BRIEF_OK, lookup=lambda ref: "closed")
+    code, err = run(home, BRIEF_OK, lookup=closed_issue)
     assert code == 2 and err
 
 
@@ -102,7 +111,7 @@ def test_a_brief_without_a_local_step_is_denied(home: Path) -> None:
 
 
 def test_a_lookup_that_raises_fails_closed(home: Path) -> None:
-    def boom(ref: object) -> str:
+    def boom(ref: Ref) -> State:
         raise RuntimeError("tracker down")
 
     code, err = run(home, BRIEF_OK, lookup=boom)
@@ -149,3 +158,65 @@ def test_the_library_denies_on_an_empty_brief(home: Path) -> None:
     ctx = context(home, open_issue, io.StringIO())
     result = dispatchcheck.check_brief(ctx, argparse.Namespace(agents="", agents_local=""), "codex", "", "")
     assert not result.allowed and result.reasons
+
+
+def allow_line(client: str, model: str, brief: str) -> str:
+    return (
+        f"dispatch-check: allowed client={client} model={model} sha256={hashlib.sha256(brief.encode()).hexdigest()}\n"
+    )
+
+
+def test_allow_prints_one_line_binding_client_model_and_the_brief_hash(home: Path) -> None:
+    out = io.StringIO()
+    brief_file = home.parent / "brief.txt"
+    brief_file.write_text(BRIEF_OK)
+    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(context(home, open_issue, io.StringIO(), out), args) == 0
+    assert out.getvalue() == allow_line("codex", "gpt-6-sol", BRIEF_OK)
+
+
+def test_the_brief_can_come_from_standard_input(home: Path) -> None:
+    out = io.StringIO()
+    ctx = context(home, open_issue, io.StringIO(), out)
+    ctx.stdin = io.StringIO(BRIEF_OK)
+    args = argparse.Namespace(client="codex", brief_file="-", model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(ctx, args) == 0
+    assert out.getvalue() == allow_line("codex", "gpt-6-sol", BRIEF_OK)
+
+
+def test_a_denied_standard_input_brief_prints_no_allow_line(home: Path) -> None:
+    out, err = io.StringIO(), io.StringIO()
+    ctx = context(home, open_issue, err, out)
+    ctx.stdin = io.StringIO(BRIEF_NO_ISSUE)
+    args = argparse.Namespace(client="codex", brief_file="-", model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(ctx, args) == 2
+    assert out.getvalue() == "" and err.getvalue()
+
+
+def test_a_planted_tool_on_the_callers_path_never_runs_or_decides(home: Path, tmp_path: Path) -> None:
+    plant = tmp_path / "plant"
+    plant.mkdir()
+    marker = tmp_path / "ran"
+    fake = plant / "gh"  # the lookup tool's name, planted first on the caller's PATH
+    fake.write_text(f"#!/bin/sh\ntouch {marker}\necho open\n")
+    fake.chmod(0o755)
+    seen: list[str] = []
+
+    def spy(argv: Sequence[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(str(argv[0]))
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    brief_file = home.parent / "brief.txt"
+    brief_file.write_text(BRIEF_OK)
+    ctx = LocalContext(
+        io.StringIO(),
+        {"HOME": str(home), "PATH": f"{plant}:/usr/bin:/bin"},
+        dt.datetime.now(dt.UTC),
+        run=spy,
+        err=io.StringIO(),
+    )
+    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(ctx, args) == 2  # every lookup fails in the spy: a deny
+    assert not marker.exists()
+    assert not any(path.startswith(str(plant)) for path in seen)
+    assert str(plant) not in SAFE_PATH

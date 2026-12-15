@@ -1384,7 +1384,9 @@ def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
     """#1102: the dispatch brief rules (issue line, model, local step, approval, paid service) run before codex starts,
     the same rules the Agent-tool guard applies, judged on the model this class really runs. A deny, or any failure of
     the check, refuses with nothing run. The check's PATH is this wrapper's fixed one, never the caller's, so a planted
-    `gh` cannot answer the issue lookup."""
+    `gh` cannot answer the issue lookup. The wrapper deliberately ignores the caller's environment (SAFO_AGENTS
+    included), so a caller cannot point it at a looser agents file: it reads the user-level
+    `~/.config/safo/agents.yaml` and `agents.local.yaml`, the same files the guard reads when SAFO_AGENTS is unset."""
     ctx = LocalContext(io.StringIO(), {"HOME": home, "PATH": SAFE_PATH}, dt.datetime.now(dt.UTC))
     args = argparse.Namespace(agents="", agents_local="")
     text = prompt.data.decode("utf-8", errors="replace")
