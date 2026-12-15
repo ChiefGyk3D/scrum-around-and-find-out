@@ -21,9 +21,11 @@ BASE = HEAD + OLD
 @pytest.fixture(autouse=True)
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A scratch repository as the working directory, with one workflow on disk that the edits below change."""
-    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    monkeypatch.chdir(root)
     put(BASE)
-    return tmp_path
+    return root
 
 
 def put(text: str, path: str = WF) -> None:
@@ -110,14 +112,14 @@ def test_non_false_values_are_flagged(value: str) -> None:
 def test_step_and_with_input_are_flagged_and_other_extension_works() -> None:
     assert edit("- run: make test", f"- run: make test\n        {KEY}: true") == "flagged"
     assert edit("- run: make test", f"- uses: a/b@v1\n        with:\n          lint-{KEY}: true") == "flagged"
-    put(BASE, "repo/.github/workflows/y.yaml")
-    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", "repo/.github/workflows/y.yaml") == "flagged"
+    put(BASE, ".github/workflows/y.yaml")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", ".github/workflows/y.yaml") == "flagged"
 
 
 def test_in_place_conditional_to_true_is_flagged() -> None:
     put(BASE.replace("runs-on: x", f"runs-on: x\n    {KEY}: ${{{{ matrix.experimental }}}}"))
     assert edit("${{ matrix.experimental }}", "true") == "flagged"
-    assert edit("make test", "make build") == "clean"  # the conditional itself is unchanged
+    assert edit("make test", "make build") == "flagged"  # fail closed: an expression and a change elsewhere
 
 
 def test_moving_the_key_to_another_job_is_flagged() -> None:
@@ -126,7 +128,7 @@ def test_moving_the_key_to_another_job_is_flagged() -> None:
     put(old)
     assert edit(old, new) == "flagged"
     put(old)
-    assert edit(old, old.replace("runs-on: x", "runs-on: y")) == "clean"
+    assert edit(old, old) == "clean"
 
 
 @pytest.mark.parametrize(
@@ -261,3 +263,104 @@ def test_claude_bash_is_listed_as_unsupported() -> None:
     assert len(rows) == 1 and rows[0].status == "unsupported" and rows[0].reason
     assert "Bash: UNSUPPORTED" in ws.report_text(ws.coverage())
     assert ws.check("claude-code", "Bash", {"command": f"echo {KEY}: true >> {WF}"}).status == "unsupported"
+
+
+def _outside_repo(repo: Path) -> Path:
+    """A workflow outside the repository that would be flagged if it were read (its old text exists there)."""
+    other = repo.parent / "other"
+    (other / ".github" / "workflows").mkdir(parents=True)
+    (other / ".github" / "workflows" / "ci.yml").write_text(BASE)
+    return other
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    seen: list[str] = []
+    real = ws.read_bounded
+
+    def spy(path: Path, limit: int) -> bytes:
+        seen.append(str(path))
+        return real(path, limit)
+
+    monkeypatch.setattr(ws, "read_bounded", spy)
+    return seen
+
+
+def test_absolute_path_outside_the_repository_is_unsupported_and_never_opened(repo: Path, opened: list[str]) -> None:
+    other = _outside_repo(repo)
+    target = str(other / ".github" / "workflows" / "ci.yml")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", target) == "unsupported"
+    assert not any("other" in name for name in opened)
+
+
+def test_relative_escape_is_unsupported_and_never_opened(repo: Path, opened: list[str]) -> None:
+    _outside_repo(repo)
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", "../other/.github/workflows/ci.yml") == "unsupported"
+    assert not any("other" in name for name in opened)
+
+
+def test_symlinked_github_directory_pointing_outside_is_unsupported_and_never_opened(
+    repo: Path, opened: list[str]
+) -> None:
+    other = _outside_repo(repo)
+    shutil.rmtree(".github")
+    Path(".github").symlink_to(other / ".github", target_is_directory=True)
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true") == "unsupported"
+    assert not any("other" in name for name in opened)
+
+
+def test_the_root_is_the_callers_not_the_path_s(repo: Path, tmp_path: Path) -> None:
+    other = _outside_repo(repo)
+    shape = {
+        "file_path": ".github/workflows/ci.yml",
+        "old_string": "runs-on: x",
+        "new_string": f"runs-on: x\n    {KEY}: true",
+    }
+    verdict = ws.check("claude-code", "Edit", shape, root=other)
+    assert verdict.status == "flagged", verdict
+    assert ws.check("claude-code", "Edit", shape, root=repo).status == "unsupported"  # no such file in this root
+
+
+def test_repo_root_is_the_nearest_git_work_tree_or_an_error(tmp_path: Path, repo: Path) -> None:
+    deep = repo / "a" / "b"
+    deep.mkdir(parents=True)
+    assert ws.repo_root(deep) == repo.resolve()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    if any((folder / ".git").exists() for folder in (plain.resolve(), *plain.resolve().parents)):
+        assert ws.repo_root(plain).exists()  # the scratch area itself sits inside a work tree
+    else:
+        with pytest.raises(ValueError):
+            ws.repo_root(plain)
+
+
+STEPS = f"    steps:\n      - run: a\n        {KEY}: true\n      - run: b\n        {KEY}: true\n"
+
+
+def test_reordering_steps_under_the_same_index_and_value_is_flagged() -> None:
+    put(HEAD + STEPS)
+    swapped = f"    steps:\n      - run: b\n        {KEY}: true\n      - run: a\n        {KEY}: true\n"
+    assert edit(STEPS, swapped) == "flagged"
+    assert edit(STEPS, STEPS.replace("run: b", "run: b2")) == "flagged"  # the holder changed
+    assert edit("on: push", "on: pull_request") == "clean"  # holders untouched, values are booleans
+
+
+def test_unchanged_expression_with_a_change_elsewhere_is_flagged() -> None:
+    expr = "${{ matrix.e }}"
+    doc = (
+        f"on: push\njobs:\n  t:\n    runs-on: x\n    strategy:\n      matrix:\n        e: [false]\n    {KEY}: {expr}\n"
+    )
+    put(doc)
+    assert edit("e: [false]", "e: [true]") == "flagged"
+    assert edit("on: push", "on: pull_request") == "flagged"  # fail closed: any change next to an expression
+
+
+@pytest.mark.parametrize("name", ["Continue-On-Error", "Jobs", "STEPS", "With", "lint-Continue-On-Error"])
+def test_keys_that_differ_only_in_case_are_unsupported(name: str) -> None:
+    assert edit("runs-on: x", f"runs-on: x\n    {name}: true") == "unsupported"
+
+
+def test_unrelated_edit_with_only_false_values_stays_clean() -> None:
+    put(BASE.replace("runs-on: x", f"runs-on: x\n    {KEY}: false"))
+    assert edit("make test", "make build") == "clean"
+    assert edit("on: push", "on: pull_request") == "clean"

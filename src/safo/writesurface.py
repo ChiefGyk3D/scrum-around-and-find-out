@@ -177,14 +177,32 @@ def _parse(text: str) -> object:
     return _WorkflowLoader(StringIO(text), "workflow").get_single_data()
 
 
-def _read_current(path: str) -> str | None:
+def repo_root(start: Path | None = None) -> Path:
+    """The top of the git work tree the working directory is in (the nearest parent holding a `.git` entry), resolved
+    once. Raises ValueError when there is none."""
+    here = Path(os.path.realpath(start or Path.cwd()))
+    for folder in (here, *here.parents):
+        if (folder / ".git").exists():
+            return folder
+    raise ValueError("the working directory is not inside a git repository")
+
+
+def _workflow_file(path: str, root: Path) -> Path:
+    """The real file a workflow path names, judged against the caller's root and never against the path itself: the
+    path is resolved against the root, and its real parent must be exactly <root>/.github/workflows."""
+    real_root = Path(os.path.realpath(root))
+    given = Path(path.replace("\\", "/"))
+    full = given if given.is_absolute() else real_root / given
+    parent = Path(os.path.realpath(full.parent))
+    if parent != real_root / ".github" / "workflows":
+        raise ValueError("the workflow path is not inside the repository's .github/workflows")
+    return parent / full.name
+
+
+def _read_current(path: str, root: Path) -> str | None:
     """The file as it is now, None when it does not exist. Raises ValueError when it cannot be trusted: not a regular
-    file, a symlink, outside the repository the path names, too large, or not UTF-8."""
-    normal = posixpath.normpath(path.replace("\\", "/"))
-    root = normal[: normal.index(".github/workflows/")] or "."
-    target = Path(normal)
-    if not Path(os.path.realpath(target.parent)).is_relative_to(os.path.realpath(root)):
-        raise ValueError("the workflow path leaves its repository")
+    file, a symlink, outside the repository root, too large, or not UTF-8."""
+    target = _workflow_file(path, root)
     try:
         data = read_bounded(target, _MAX_YAML_SIZE + 1)
     except FileNotFoundError:
@@ -197,20 +215,24 @@ def _read_current(path: str) -> str | None:
         raise ValueError("the workflow file is not UTF-8") from None
 
 
-def _collect(doc: object) -> dict[tuple[object, ...], object]:
-    """Every continue-on-error value by path: a job's, a step's, and any `*-continue-on-error` key under `with:`."""
-    found: dict[tuple[object, ...], object] = {}
+Found = dict[tuple[object, ...], tuple[object, object]]
+
+
+def _collect(doc: object) -> Found:
+    """Every continue-on-error value by path, with the whole mapping that holds it: a job's, a step's, and any
+    `*-continue-on-error` key under `with:` (held by the job or step that carries the `with:`)."""
+    found: Found = {}
 
     def scan(where: tuple[object, ...], node: object) -> None:
         if not isinstance(node, dict):
             return
         if CONTINUE_KEY in node:
-            found[(*where, CONTINUE_KEY)] = node[CONTINUE_KEY]
+            found[(*where, CONTINUE_KEY)] = (node[CONTINUE_KEY], _holder(node))
         inputs = node.get("with")
         if isinstance(inputs, dict):
             for name, value in inputs.items():
                 if isinstance(name, str) and name.lower().endswith(CONTINUE_KEY):
-                    found[(*where, "with", name)] = value
+                    found[(*where, "with", name)] = (value, _holder(node))
 
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
     if isinstance(jobs, dict):
@@ -221,6 +243,35 @@ def _collect(doc: object) -> dict[tuple[object, ...], object]:
                 for index, step in enumerate(steps):
                     scan(("jobs", job_id, "steps", index), step)
     return found
+
+
+def _holder(node: dict[Any, Any]) -> dict[Any, Any]:
+    """The mapping compared before and after: a step whole, a job without its `steps` (each step is its own holder)."""
+    return {k: v for k, v in node.items() if k != "steps"}
+
+
+_WATCHED = ("jobs", "steps", "with", CONTINUE_KEY)
+
+
+def _odd_case(node: object) -> str | None:
+    """A mapping key that is one of the watched names (or ends in `-continue-on-error`) only when case is ignored,
+    anywhere in the document: the reader matches exactly, so such a key is not read with certainty."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str):
+                low = key.lower()
+                exact = key in _WATCHED or key.endswith(f"-{CONTINUE_KEY}")
+                if (low in _WATCHED or low.endswith(f"-{CONTINUE_KEY}")) and not exact:
+                    return key
+            found = _odd_case(value)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _odd_case(item)
+            if found:
+                return found
+    return None
 
 
 def _document(text: str | None) -> object:
@@ -239,26 +290,38 @@ def _after(current: str | None, edits: list[Edit]) -> str:
     return text or ""
 
 
-def weakening(edits: Sequence[Edit]) -> str | Unsupported | None:
+def weakening(edits: Sequence[Edit], root: Path | None = None) -> str | Unsupported | None:
     """A reason when the edits to one workflow add an enabled occurrence of the key, an Unsupported when the change
     cannot be read with certainty, else None. The before and after files are parsed and compared by path: a value that
-    is not boolean False and differs from what the same path held before (absent counts) is an addition."""
+    is not boolean False and differs from what the same path held before (absent counts) is an addition. `root` is the
+    repository the caller works in (default: the git top level of the working directory); the path never sets it."""
     path = edits[0].path
     if not _is_workflow(path):
         return None
     try:
-        current = _read_current(path)
-        before = _collect(_document(current))
-        after = _collect(_document(_after(current, list(edits))))
+        current = _read_current(path, root or repo_root())
+        before_doc = _document(current)
+        after_doc = _document(_after(current, list(edits)))
+        for doc in (before_doc, after_doc):
+            odd = _odd_case(doc)
+            if odd:
+                raise ValueError(f"key {odd!r} differs from a watched name only in case")
+        before, after = _collect(before_doc), _collect(after_doc)
     except (ValueError, ConfigError, yaml.YAMLError, RecursionError) as exc:
         return Unsupported(f"{path}: cannot read the change with certainty ({exc})")
-    for where, value in after.items():
-        if value is not False and repr(before.get(where, _MISSING)) != repr(value):
+    changed = before_doc != after_doc
+    for where, (value, holder) in after.items():
+        if value is False:
+            continue
+        was = before.get(where)
+        if was is None or repr(was[0]) != repr(value) or was[1] != holder:
             return f"{CONTINUE_KEY} added to {path}"
+        if not isinstance(value, bool) and changed:  # an expression can turn true through a change elsewhere
+            return f"{CONTINUE_KEY} expression in {path} with the document changed"
     return None
 
 
-def check(client: str, tool: str, tool_input: object) -> Verdict:
+def check(client: str, tool: str, tool_input: object, root: Path | None = None) -> Verdict:
     result = normalize(client, tool, tool_input)
     if isinstance(result, Unsupported):
         return Verdict("unsupported", result.reason)
@@ -266,7 +329,7 @@ def check(client: str, tool: str, tool_input: object) -> Verdict:
     for edit in result:
         by_path.setdefault(edit.path, []).append(edit)
     for edits in by_path.values():
-        verdict = weakening(edits)
+        verdict = weakening(edits, root)
         if isinstance(verdict, Unsupported):
             return Verdict("unsupported", verdict.reason, result)
         if verdict:
