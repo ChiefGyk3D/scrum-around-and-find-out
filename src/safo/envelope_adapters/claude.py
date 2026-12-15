@@ -20,6 +20,9 @@ from safo.envelope import (
     validated,
 )
 
+# Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
+READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "LS", "NotebookRead")
+
 
 def _role(payload: dict[str, Any], env: Mapping[str, str]) -> tuple[Role, Source]:
     if env.get("SAFO_ENVELOPE_VERSION", "1") != "1":
@@ -111,4 +114,6 @@ def action(payload: dict[str, Any]) -> Action:
             dispatch_model=string(inputs.get("model")),
             dispatch_agent_type=string(inputs.get("subagent_type")),
         )
-    return Action(event="pre_action", cwd=cwd)
+    if tool in READ_ONLY_TOOLS:
+        return Action(event="pre_action", kind="read_only", cwd=cwd)
+    return Action(event="pre_action", kind="unknown", cwd=cwd)

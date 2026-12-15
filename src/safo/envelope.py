@@ -10,7 +10,8 @@ Provider = Literal["anthropic", "openai", "google", "local", "unknown"]
 Role = Literal["lead", "worker", "reviewer", "publisher", "unknown"]
 Source = Literal["launcher", "host", "inferred", "none"]
 Event = Literal["session_start", "pre_action", "stop"]
-Kind = Literal["shell", "file_write", "dispatch", "other"]
+# "unknown" is an unclassified tool: controls take their strict path. "read_only" is only what an adapter allowlists.
+Kind = Literal["shell", "file_write", "dispatch", "read_only", "unknown"]
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -41,7 +42,7 @@ def unknown_envelope() -> Envelope:
 @dataclass(frozen=True)
 class Action:
     event: Event | None = None
-    kind: Kind = "other"
+    kind: Kind = "unknown"
     command: str | None = None
     paths: tuple[str, ...] = ()
     dispatch_prompt: str | None = None

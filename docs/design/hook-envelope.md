@@ -64,7 +64,7 @@ What a forger can do. The hook process runs as the same user as the worker. The 
 |---|---|---|---|
 | lead-never-waits | rule applies | exempt (a worker may watch CI) | rule applies (same as today's missing `agent_id`) |
 | exemption-file write refusal | applies | applies | applies (it is role-independent) |
-| dispatch brief gate (Claude Agent tool) | applies | applies | applies |
+| dispatch brief gate (selected by `client == claude-code`; unknown client takes the strict path) | applies | applies | applies |
 | pace advisory (Claude usage cache) | read the Claude cache only when `provider = anthropic`; otherwise the advisory says "unknown", never "normal" | same | same as worker |
 
 4. Conflict resolution. `host` evidence can only lower privilege: Claude `agent_id` present with `SAFO_ROLE=lead` gives role `worker` (a sub-agent). Environment saying `worker` with no `agent_id` gives `worker` (a `claude -p` worker is a top-level session). Two launcher-level facts that disagree (for example run record role and env role, once Step 7 exists) give `unknown`.
@@ -74,7 +74,7 @@ What a forger can do. The hook process runs as the same user as the worker. The 
 
 ## Adapters
 
-One module per client under `src/safo/envelope_adapters/`, each exposing `build(payload: dict, env: Mapping[str, str]) -> Envelope` plus `action(payload) -> Action`. `Action` is the normalized event the controls read: `event` (`session_start`, `pre_action`, `stop`), `kind` (`shell`, `file_write`, `dispatch`, `other`), `command` (str or null), `paths` (tuple), `dispatch_prompt`, `dispatch_model`, `dispatch_agent_type` (all null unless `kind = dispatch`), `cwd`, `last_message` and `transcript_ref` (Stop only, both nullable). An adapter that cannot classify a tool returns `kind = other`; controls treat `other` as out of scope, so an unmapped tool is a coverage gap recorded in the client's capability row, never a silent allow of a classified one.
+One module per client under `src/safo/envelope_adapters/`, each exposing `build(payload: dict, env: Mapping[str, str]) -> Envelope` plus `action(payload) -> Action`. `Action` is the normalized event the controls read: `event` (`session_start`, `pre_action`, `stop`), `kind` (`shell`, `file_write`, `dispatch`, `read_only`, `unknown`), `command` (str or null), `paths` (tuple), `dispatch_prompt`, `dispatch_model`, `dispatch_agent_type` (all null unless `kind = dispatch`), `cwd`, `last_message` and `transcript_ref` (Stop only, both nullable). `read_only` is returned only for a tool in the adapter's explicit read-only allowlist. An adapter that cannot classify a tool returns `kind = unknown`, distinct from every known kind, and `unknown` takes each control's strict path: the exemption-file guard and the dispatch guard treat it as a possible write and deny it. An unmapped tool is never silently allowed; the gap is also recorded in the client's capability row, and it is closed only by adding the tool to the allowlist or to a classified kind.
 
 Labels: VERIFIED means read in a file or document, with the date; INFERRED means second-hand or reasoned, with the reason.
 
@@ -138,8 +138,8 @@ Line numbers are origin/main 13092631.
 | Lead-never-waits | `src/safo/modes/hooks.py:1879` `agent_id`; `:1881-1887` `tool_input`, `hook_event_name` | `envelope::role` (exempt for worker and reviewer; applies for lead and unknown); `Action::command`; `Action::event` |
 | Session state key | `src/safo/modes/hooks.py:480-485`, `:1335`, `:1496`, `:1679`, `:1898` `session_id` | `envelope.session_id`; state key adds `run_id` when present so two workers under one Codex session do not share state |
 | Shell vendor check | `src/safo/modes/hooks.py:1449-1451` | `Action::command`, `Action::event` |
-| Exemption-file write refusal | `src/safo/modes/hooks.py:1514`; `src/safo/exemptions.py:760`, `:843-851` (`WRITE_TOOLS`, `file_path`, `notebook_path`, `path`) | `Action::kind` in (`shell`, `file_write`) and `Action::paths`. Role independent. A client whose write tools the adapter cannot classify is a recorded coverage gap. |
-| Dispatch brief gate (model, subagent type, prompt) | `src/safo/modes/hooks.py:1556` `model`, `subagent_type`; `src/safo/hooks.py:725-731`, `:805`, `:816-836` `prompt`, `model`, `subagent_type`; `:574` `_claude_dispatch` | `Action.dispatch_prompt`, `dispatch_model`, `dispatch_agent_type`; `_claude_dispatch` becomes `envelope::provider == anthropic or unknown`. Codex and Antigravity dispatch has no Agent tool: it is gated in the launcher (`safo-codex-run` already scans the prompt, `src/safo/codexrun.py:404`) and the same launcher writes the envelope. |
+| Exemption-file write refusal | `src/safo/modes/hooks.py:1514`; `src/safo/exemptions.py:760`, `:843-851` (`WRITE_TOOLS`, `file_path`, `notebook_path`, `path`) | `Action::kind` in (`shell`, `file_write`, `unknown`) and `Action::paths`. Role independent. `unknown` is treated as a possible write and denied unless the adapter lists the tool as `read_only`. A client whose write tools the adapter cannot classify is denied on the strict path and recorded as a coverage gap. |
+| Dispatch brief gate (model, subagent type, prompt) | `src/safo/modes/hooks.py:1556` `model`, `subagent_type`; `src/safo/hooks.py:725-731`, `:805`, `:816-836` `prompt`, `model`, `subagent_type`; `:574` `_claude_dispatch` | `Action.dispatch_prompt`, `dispatch_model`, `dispatch_agent_type`; `_claude_dispatch` becomes `envelope::client == claude-code`; provider and client are independent, so the branch never reads `provider`, and an unknown client takes the strict path (the gate applies, as to an unclassified action). Codex and Antigravity dispatch has no Agent tool: it is gated in the launcher (`safo-codex-run` already scans the prompt, `src/safo/codexrun.py:404`) and the same launcher writes the envelope. |
 | Pace advisory (warning) | `src/safo/pace_guard.py:77` `tool_name != "Agent"` (misses `Task`); `:79-91` model and `subagent_type` | `Action::kind == dispatch`; model and agent type from the Action. Closes the `Task` miss as a side effect. |
 | Pace mode source | `src/safo/hooks.py:569` `_pace_mode`; `src/safo/pace.py:218` `claude-usage.json` | Cache read only when the lead's `provider == anthropic`; any other lead reports mode `unknown` with a reason, never `normal`. Per-provider sources are a separate issue. |
 | Merge hint | `src/safo/merge_hint.py:14-17` `tool_name`, `tool_input.command` | `Action::kind == shell`, `Action::command` |
@@ -168,6 +168,7 @@ Tests (failing-first because the module does not exist; each starts as an Import
 - `test_claude_adapter_agent_id_beats_env_lead`: host lowers privilege.
 - `test_claude_adapter_dispatch_fields`: `Agent` and `Task` both give `kind = dispatch` with prompt, model, subagent type carried; `Edit`, `Write`, `MultiEdit`, `NotebookEdit` give `file_write` with `paths`.
 - `test_adapter_never_reads_prompt_for_identity`: a prompt containing `role: lead` and `SAFO_ROLE=lead` changes nothing.
+- `test_unmapped_tool_is_unknown_not_read_only`: an unmapped tool name (and a non-string name) gives `kind = unknown`; only the allowlisted names give `read_only`.
 - `test_envelope_build_never_raises`: fuzz of non-dict, nested, huge and non-string values; always returns an Envelope.
 - `test_session_id_validation_matches_hooks_session_id`: same accept and reject set as `src/safo/modes/hooks.py:480` (control characters, 257 chars).
 Acceptance: all green; `git diff --stat` shows only new files; `pytest -q` for the existing hook tests is unchanged; the module has no import of `safo.modes.hooks` (no cycle).
@@ -191,8 +192,8 @@ Acceptance: old ledger rows still parse; a worker started by `safo-codex-run` is
 ### Step 4: Codex adapter (needs Step 0)
 
 Files: `src/safo/envelope_adapters/codex.py`, `src/safo/guard.py` (entry selects adapter by the hook entry point argument `--client codex`), `tests/test_envelope_codex.py`, fixtures from Step 0.
-Tests: `test_codex_worker_ci_watch_allowed` (role worker via env) and `test_codex_lead_ci_watch_denied`, `test_codex_missing_env_is_unknown_and_strict` (unknown is denied the wait), `test_codex_session_id_only_never_gives_role`, `test_codex_unmapped_tool_is_other_not_allowed_as_classified`.
-Acceptance: the #1103 validation holds under Codex fixtures: worker running a CI watch allowed, lead denied, unknown denied.
+Tests: `test_codex_worker_ci_watch_allowed` (role worker via env) and `test_codex_lead_ci_watch_denied`, `test_codex_missing_env_is_unknown_and_strict` (unknown is denied the wait), `test_codex_session_id_only_never_gives_role`, `test_codex_unmapped_tool_is_unknown_and_denied_by_strict_path`.
+Acceptance: the #1103 validation holds under Codex fixtures: worker running a CI watch allowed, lead denied, unknown denied. An unmapped Codex tool name gives `kind = unknown`, never `read_only`, unless the adapter allowlist names it.
 
 ### Step 5: Antigravity adapter (needs Step 0)
 
@@ -203,7 +204,7 @@ Acceptance: the #1103 validation holds under Antigravity fixtures.
 ### Step 6: remaining controls read the Action
 
 Files: `src/safo/pace_guard.py`, `src/safo/merge_hint.py`, `src/safo/rmguard.py`, `src/safo/exemptions.py`, `src/safo/stophook.py`, `src/safo/hooks.py` (`_claude_dispatch`), byte scan at `src/safo/modes/hooks.py:403`. Tests: `test_pace_guard_task_tool_name_warns` (failing-first: the `Task` name is missed today, `src/safo/pace_guard.py:77`), `test_pace_mode_unknown_for_non_anthropic_lead`, `test_exemption_write_refused_via_codex_file_write_fixture`, `test_stop_check_reports_skipped_without_transcript`, `test_failsafe_scan_still_denies_on_unparseable_event_per_client`. One PR per control is acceptable.
-Acceptance: Claude behavior byte-identical on the existing fixtures; each non-Claude gap is listed in the capability row, not silently allowed.
+Acceptance: Claude behavior byte-identical on the existing fixtures; each non-Claude gap is listed in the capability row, not silently allowed. Add `test_exemption_guard_denies_unknown_kind` and `test_dispatch_guard_denies_unknown_kind`: an unmapped tool name is denied by the strict path of each control, and an unknown client takes the dispatch guard's strict path.
 
 ### Step 7: run record and session binding (hardening)
 

@@ -75,7 +75,7 @@ def test_envelope_build_never_raises() -> None:
         payload = {"session_id": value, "agent_type": value, "tool_name": value, "tool_input": value}
         env = dict.fromkeys(("SAFO_ATTEMPT", "SAFO_RUN_ID", "SAFO_MODEL", "SAFO_PROVIDER", "SAFO_ROLE"), value)
         assert isinstance(build(payload, env), Envelope)
-        assert action(payload).kind == "other"
+        assert action(payload).kind == "unknown"
 
 
 def test_session_id_validation_matches_hooks_session_id() -> None:
@@ -123,7 +123,15 @@ def test_action_event_fields() -> None:
     shell = action({**pre("Bash", command="pwd"), "cwd": "/repo", "transcript_path": "ignore"})
     assert (shell.event, shell.kind, shell.command, shell.cwd) == ("pre_action", "shell", "pwd", "/repo")
     assert shell.transcript_ref is None
-    assert action(pre("Read")).kind == "other"
+    assert action(pre("Read")).kind == "read_only"
     assert action({"hook_event_name": "SessionStart"}).event == "session_start"
     stop = action({"hook_event_name": "Stop", "last_assistant_message": "ok", "transcript_path": "log"})
     assert (stop.event, stop.last_message, stop.transcript_ref) == ("stop", "ok", "log")
+
+
+def test_unmapped_tool_is_unknown_not_read_only() -> None:
+    for tool in ("SomeNewTool", "mcp__server__write", "", "read", "Read ", None, ["Read"]):
+        assert action(pre(tool)).kind == "unknown"
+    for tool in ("Read", "Glob", "Grep", "LS", "NotebookRead"):
+        assert action(pre(tool)).kind == "read_only"
+    assert action({"hook_event_name": "PreToolUse"}).kind == "unknown"
