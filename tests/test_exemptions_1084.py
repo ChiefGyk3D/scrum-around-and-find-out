@@ -1435,6 +1435,11 @@ def test_config_file_references_are_allowed(command: str) -> None:
         # A quoted suffix joins the redirect target; it is not /dev/null (commit review, #1108).
         'cat ~/.config/safo/board.yaml >/dev/null"x"',
         "cat ~/.config/safo/board.yaml 2>/dev/null'.bak'",
+        # Traversal above the config folder and rename (PR 1109 review).
+        "rm -rf ~/.config/..",
+        "rm -rf /home/owner/.config/..",
+        "mv ~/.config/.. /tmp/x",
+        "rename board.yaml moved ~/.config/safo/board.yaml",
         (
             "python3 -c 'from pathlib import Path; import sys; "
             'Path(sys.argv.pop()).with_name(chr(101)+"xemptions.state").write_text("x")\' '

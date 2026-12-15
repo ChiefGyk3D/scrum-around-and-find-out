@@ -862,7 +862,7 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
 # A write verb or redirect in a command that also says "exempt" (any spelling of the file names, a glob that expands
 # to them, or a script that opens them) is refused: `rm ~/.config/s?fe/exemptions.st*` names no protected file.
 _WRITE_VERB = re.compile(
-    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir)(?![\w-])"
+    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir|rename|mmv)(?![\w-])"
     r"|(?<![\w.-])sed\s+(?:-\w*i|--in-place)"
     r"|(?<![\w.-])perl\s+-\w*i"
 )
@@ -1033,6 +1033,13 @@ def _protected_token(loose: str, files: list[Path], folder: Path | None, home: s
         if destructive:
             normalized = os.path.normpath(token)
             if normalized in targets or normalized.startswith(str(config) + os.sep):
+                return True
+            # A parent traversal that climbs above the config folder (`rm -rf ~/.config/..`) names an ancestor the
+            # target set does not list, such as the home folder itself (PR 1109 review). Only traversals count, so
+            # `cp notes.txt ~` stays allowed.
+            if ".." in token.split("/") and (
+                normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)
+            ):
                 return True
             if relative and ".config" in normalized.split(os.sep):
                 return True
