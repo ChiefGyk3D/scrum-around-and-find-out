@@ -2,6 +2,7 @@
 """Write surface (#1104): every client edit shape maps to (path, old, new) or is reported unsupported."""
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -275,14 +276,15 @@ def _outside_repo(repo: Path) -> Path:
 
 @pytest.fixture
 def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every name the reader opens (the outside file is called ci.yml, the repository's own is x.yml)."""
     seen: list[str] = []
-    real = ws.read_bounded
+    real = os.open
 
-    def spy(path: Path, limit: int) -> bytes:
+    def spy(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
         seen.append(str(path))
-        return real(path, limit)
+        return real(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(ws, "read_bounded", spy)
+    monkeypatch.setattr(os, "open", spy)
     return seen
 
 
@@ -290,13 +292,13 @@ def test_absolute_path_outside_the_repository_is_unsupported_and_never_opened(re
     other = _outside_repo(repo)
     target = str(other / ".github" / "workflows" / "ci.yml")
     assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", target) == "unsupported"
-    assert not any("other" in name for name in opened)
+    assert "ci.yml" not in opened
 
 
 def test_relative_escape_is_unsupported_and_never_opened(repo: Path, opened: list[str]) -> None:
     _outside_repo(repo)
     assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", "../other/.github/workflows/ci.yml") == "unsupported"
-    assert not any("other" in name for name in opened)
+    assert "ci.yml" not in opened
 
 
 def test_symlinked_github_directory_pointing_outside_is_unsupported_and_never_opened(
@@ -306,7 +308,7 @@ def test_symlinked_github_directory_pointing_outside_is_unsupported_and_never_op
     shutil.rmtree(".github")
     Path(".github").symlink_to(other / ".github", target_is_directory=True)
     assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true") == "unsupported"
-    assert not any("other" in name for name in opened)
+    assert "ci.yml" not in opened
 
 
 def test_the_root_is_the_callers_not_the_path_s(repo: Path, tmp_path: Path) -> None:
@@ -391,3 +393,51 @@ def test_strict_equal_requires_the_same_type_at_every_node() -> None:
     assert not ws._strict_equal({"a": [1]}, {"a": [True]})
     assert not ws._strict_equal([0], [False])
     assert not ws._strict_equal({"a": 1}, {"b": 1})
+
+
+def test_symlinked_workflows_directory_and_symlinked_file_are_unsupported(repo: Path, opened: list[str]) -> None:
+    other = _outside_repo(repo)
+    link = Path(".github/workflows/link.yml")
+    link.symlink_to(other / ".github" / "workflows" / "ci.yml")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", ".github/workflows/link.yml") == "unsupported"
+    shutil.rmtree(".github/workflows")
+    Path(".github/workflows").symlink_to(other / ".github" / "workflows", target_is_directory=True)
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", ".github/workflows/ci.yml") == "unsupported"
+    assert "ci.yml" not in opened
+
+
+def test_swapping_the_directory_for_a_symlink_mid_walk_cannot_redirect_the_read(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the `workflows` descriptor is open, its folder is replaced by a link to an outside folder whose x.yml
+    would give a different verdict. The file is still read through the descriptor, so the swap changes nothing."""
+    other = repo.parent / "swap"
+    (other / "workflows").mkdir(parents=True)
+    (other / "workflows" / "x.yml").write_text("on: push\n")  # old text absent: reading it would be unsupported
+    real = os.open
+    state = {"swapped": False}
+
+    def swapping(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real(path, flags, *args, **kwargs)
+        if path == "workflows" and not state["swapped"]:
+            state["swapped"] = True
+            os.rename(".github/workflows", ".github/workflows.real")
+            os.symlink(other / "workflows", ".github/workflows")
+        return fd
+
+    monkeypatch.setattr(os, "open", swapping)
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true") == "flagged"
+    assert state["swapped"]
+
+
+def test_dictionary_keys_are_paired_by_type_as_well_as_value() -> None:
+    assert not ws._strict_equal({1: "x"}, {True: "x"})
+    assert not ws._strict_equal({1: "x"}, {1.0: "x"})
+    assert not ws._strict_equal({"a": {0: 1}}, {"a": {False: 1}})
+    assert ws._strict_equal({1: "x", "k": [2]}, {"k": [2], 1: "x"})
+
+
+def test_non_string_keys_in_a_workflow_are_never_clean() -> None:
+    expr = "${{ matrix.e }}"
+    put(f"on: push\njobs:\n  t:\n    runs-on: x\n    env:\n      1: x\n    {KEY}: {expr}\n")
+    assert edit("      1: x", "      true: x") != "clean"

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from io import StringIO
@@ -27,7 +28,6 @@ from typing import Any, Literal
 
 import yaml
 
-from safo.bounded import read_bounded
 from safo.errors import ConfigError
 from safo.schema import _MAX_YAML_SIZE, _SafeLoader
 
@@ -187,30 +187,56 @@ def repo_root(start: Path | None = None) -> Path:
     raise ValueError("the working directory is not inside a git repository")
 
 
-def _workflow_file(path: str, root: Path) -> Path:
-    """The real file a workflow path names, judged against the caller's root and never against the path itself: the
-    path is resolved against the root, and its real parent must be exactly <root>/.github/workflows."""
-    real_root = Path(os.path.realpath(root))
-    given = Path(path.replace("\\", "/"))
-    full = given if given.is_absolute() else real_root / given
-    parent = Path(os.path.realpath(full.parent))
-    if parent != real_root / ".github" / "workflows":
+def _workflow_parts(path: str, root: Path) -> tuple[str, str, str]:
+    """The three names (.github, workflows, file) a path spells below the caller's root, read lexically and judged
+    against the root, never against the path itself. Nothing is resolved here: the walk below refuses every symlink."""
+    given = posixpath.normpath(path.replace("\\", "/"))
+    real_root = posixpath.normpath(str(root))
+    if given.startswith("/"):
+        if not given.startswith(real_root.rstrip("/") + "/"):
+            raise ValueError("the workflow path is outside the repository")
+        given = given[len(real_root.rstrip("/")) + 1 :]
+    parts = tuple(given.split("/"))
+    if len(parts) != 3 or parts[:2] != (".github", "workflows") or parts[2] in ("", ".", ".."):
         raise ValueError("the workflow path is not inside the repository's .github/workflows")
-    return parent / full.name
+    return parts[0], parts[1], parts[2]
 
 
 def _read_current(path: str, root: Path) -> str | None:
-    """The file as it is now, None when it does not exist. Raises ValueError when it cannot be trusted: not a regular
-    file, a symlink, outside the repository root, too large, or not UTF-8."""
-    target = _workflow_file(path, root)
+    """The file as it is now, None when it does not exist. Raises ValueError when it cannot be trusted: a symlink
+    anywhere on the way, not a regular file, outside the repository root, too large, or not UTF-8.
+
+    The walk holds directory descriptors: the root is opened once (realpath of the caller's root), then each of
+    `.github` and `workflows` is opened relative to the descriptor before it with O_NOFOLLOW | O_DIRECTORY, then the
+    file relative to the last one with O_NOFOLLOW | O_NONBLOCK, and its type is asked of that descriptor. No path is
+    ever reopened, so swapping a folder for a symlink after any step cannot redirect a later step: the descriptors
+    already name the real folders."""
+    names = _workflow_parts(path, root)
+    fds: list[int] = []
     try:
-        data = read_bounded(target, _MAX_YAML_SIZE + 1)
+        fds.append(os.open(os.path.realpath(root), os.O_RDONLY | os.O_DIRECTORY))
+        for name in names[:2]:
+            fds.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        fds.append(os.open(names[2], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("the workflow file is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_YAML_SIZE:
+            chunk = os.read(fds[-1], min(65_536, _MAX_YAML_SIZE + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise ValueError(f"the workflow file cannot be read ({exc.__class__.__name__})") from None
+    finally:
+        for fd in fds:
+            os.close(fd)
     try:
-        return data.decode("utf-8")
+        return b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("the workflow file is not UTF-8") from None
 
@@ -255,7 +281,10 @@ def _strict_equal(a: object, b: object) -> bool:
     if type(a) is not type(b):
         return False
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_strict_equal(a[key], b[key]) for key in a)
+        # keys are paired by (type, value): the key 1 is not the key True and not the key 1.0
+        typed_a = {(type(k), k): v for k, v in a.items()}
+        typed_b = {(type(k), k): v for k, v in b.items()}
+        return typed_a.keys() == typed_b.keys() and all(_strict_equal(typed_a[k], typed_b[k]) for k in typed_a)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
     return a == b
