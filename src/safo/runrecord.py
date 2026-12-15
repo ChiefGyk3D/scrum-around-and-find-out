@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read body-bound local call evidence from the current log and its first rotation."""
+"""Read body-bound local call evidence from the current log and its two rotations."""
 
 from __future__ import annotations
 
@@ -50,19 +50,44 @@ def sketch(answer: bytes) -> list[int]:
     return sorted(hashes)[:_K]
 
 
+def _values(raw: object, minimum: int = 0) -> set[int] | None:
+    if not isinstance(raw, list) or not minimum <= len(raw) <= _K:
+        return None
+    if any(type(v) is not int or not 0 <= v < 2**64 for v in raw):
+        return None
+    return set(raw)
+
+
+def _overlaps(left: set[int], right: set[int]) -> bool:
+    """Estimate Jaccard on the bottom k of the union, at least 0.50.
+
+    Larger values may have fallen out of one sketch even when present in both
+    texts.
+    """
+    if not left or not right:
+        return False
+    sample = sorted(left | right)[:_K]
+    return 2 * len(left.intersection(right, sample)) >= len(sample)
+
+
 def _derived(row: dict[str, object], body_sketch: set[int], length: int) -> bool:
-    size, values = row.get("output_bytes"), row.get("sketch")
-    if type(size) is not int or size * 5 < length * 2 or not body_sketch:
+    size = row.get("output_bytes")
+    if type(size) is not int or size * 5 < length * 2:
         return False
-    if not isinstance(values, list) or not 1 <= len(values) <= _K:
-        return False
-    if any(type(v) is not int or not 0 <= v < 2**64 for v in values):
-        return False
-    # Estimate Jaccard on the bottom k of the union. Larger values may
-    # have fallen out of one sketch even when present in both texts.
-    output = set(values)
-    sample = sorted(output | body_sketch)[:_K]
-    return 2 * len(body_sketch.intersection(output, sample)) >= len(sample)
+    output = _values(row.get("sketch"), 1)
+    return output is not None and _overlaps(body_sketch, output)
+
+
+def _echo(row: dict[str, object]) -> bool:
+    """True when the answer is the input handed over, possibly padded.
+
+    The writer sets echo when the normalized answer contains the normalized
+    input. The reader also rejects a high sketch overlap of input and answer.
+    A row without a valid input_sketch cannot prove it is not an echo.
+    """
+    source = _values(row.get("input_sketch"))
+    answer = _values(row.get("sketch"))
+    return row.get("echo") is True or source is None or (answer is not None and _overlaps(source, answer))
 
 
 def _match(row: dict[str, object], digest: str, shingles: set[int], length: int, age: float) -> Verdict | None:
@@ -80,6 +105,7 @@ def _match(row: dict[str, object], digest: str, shingles: set[int], length: int,
         or not isinstance(answer, str)
         or not _SHA256.fullmatch(answer)
         or source == answer
+        or _echo(row)
     ):
         return None
     exact = answer == digest
@@ -165,7 +191,7 @@ def find_record(body: bytes, *, now: float, window: int = 4 * 3600, store: Path)
     best = Verdict("absent")
     total = malformed = 0
     try:
-        for path in (store, store.with_name(store.name + ".1")):
+        for path in (store, store.with_name(store.name + ".1"), store.with_name(store.name + ".2")):
             _check_time(deadline)
             try:
                 with _open(path) as (fd, size):

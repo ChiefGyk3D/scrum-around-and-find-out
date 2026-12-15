@@ -30,6 +30,7 @@ def row(answer: bytes = BODY, /, **fields: object) -> bytes:
         "task": "draft",
         "id": "call-1",
         "input_sha256": hashlib.sha256(b"prompt").hexdigest(),
+        "input_sketch": runrecord.sketch(b"prompt"),
         "output_sha256": hashlib.sha256(answer).hexdigest(),
         "output_bytes": len(answer),
         "sketch": runrecord.sketch(answer),
@@ -100,6 +101,53 @@ def test_rotated(store: Path) -> None:
     store.write_bytes(row(b"unrelated"))
     store.with_name("calls.jsonl.1").write_bytes(row())
     assert find(store).kind == "exact"
+
+
+def test_second_rotation(store: Path) -> None:
+    # Retention keeps .1 and .2, so the reader must cover both.
+    store.write_bytes(row(b"unrelated"))
+    store.with_name("calls.jsonl.1").write_bytes(row(b"also unrelated"))
+    store.with_name("calls.jsonl.2").write_bytes(row())
+    assert find(store).kind == "exact"
+    store.with_name("calls.jsonl.2").write_bytes(row(b"gone"))
+    assert find(store).kind == "absent"
+
+
+PROMPT = b"please rewrite this status note so that it reads clearly for the whole team today"
+
+
+def test_prefix_padded_echo_rejected(store: Path) -> None:
+    padded = b"here is the result as requested " + PROMPT
+    store.write_bytes(
+        row(padded, input_sha256=hashlib.sha256(PROMPT).hexdigest(), input_sketch=runrecord.sketch(PROMPT))
+    )
+    assert find(store, padded).kind == "absent"
+    suffixed = PROMPT + b" thanks"
+    store.write_bytes(
+        row(suffixed, input_sha256=hashlib.sha256(PROMPT).hexdigest(), input_sketch=runrecord.sketch(PROMPT))
+    )
+    assert find(store, suffixed).kind == "absent"
+
+
+def test_echo_flag_rejected(store: Path) -> None:
+    store.write_bytes(row(echo=True))
+    assert find(store).kind == "absent"
+
+
+def test_unrelated_input_sketch_still_matches(store: Path) -> None:
+    # Negative case: the echo check must not reject a genuine answer.
+    padded = b"here is the result as requested " + PROMPT
+    store.write_bytes(
+        row(padded, input_sha256=hashlib.sha256(b"other").hexdigest(), input_sketch=runrecord.sketch(BODY))
+    )
+    assert find(store, padded).kind == "exact"
+
+
+def test_missing_input_sketch_ineligible(store: Path) -> None:
+    record = json.loads(row())
+    del record["input_sketch"]
+    store.write_text(json.dumps(record) + "\n")
+    assert find(store).kind == "absent"
 
 
 def test_sketch_contract() -> None:
