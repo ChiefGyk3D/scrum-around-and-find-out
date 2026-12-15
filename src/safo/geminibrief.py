@@ -1151,7 +1151,12 @@ def _adjacent_length(norm: str) -> int:
         return max(1, end - start)
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
-        if not re.search(_SPLICED_OPTION_TEXT, word.group(0)):
+        text = word.group(0)
+        # #1115: a single trailing backtick that closes a code span opened earlier on the line (`agy --help`) is
+        # Markdown, not a splice; a backtick anywhere else in the word still counts.
+        if text.count("`") == 1 and text.endswith("`") and norm[: word.start()].count("`") % 2 == 1:
+            text = text[:-1]
+        if not re.search(_SPLICED_OPTION_TEXT, text):
             continue
         for s, e, _ in spans:
             if e <= word.start() or s >= word.end():
