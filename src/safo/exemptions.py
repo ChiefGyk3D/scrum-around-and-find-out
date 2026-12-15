@@ -950,10 +950,14 @@ def _shell_spans(command: str) -> tuple[str, str, list[str]] | None:
                 quote = ""
             elif quote == '"':
                 outside_single.append(ch)
+            # A placeholder keeps a quoted part joined to its word (`>/dev/null"x"` is one target), so redirect and
+            # separator checks see the word the shell builds instead of a shortened one.
+            outside_any.append("x")
             current.append(ch)
             continue
         if ch in "'\"":
             quote = ch
+            outside_any.append("x")
             current.append(ch)
             continue
         outside_single.append(ch)

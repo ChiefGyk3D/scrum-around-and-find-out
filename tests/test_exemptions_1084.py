@@ -1432,6 +1432,9 @@ def test_config_file_references_are_allowed(command: str) -> None:
         'grep x "$HOME"/.config/safo/board.yaml',
         'grep "`id`" ~/.config/safo/board.yaml',
         "grep 'x ~/.config/safo/board.yaml",
+        # A quoted suffix joins the redirect target; it is not /dev/null (commit review, #1108).
+        'cat ~/.config/safo/board.yaml >/dev/null"x"',
+        "cat ~/.config/safo/board.yaml 2>/dev/null'.bak'",
         (
             "python3 -c 'from pathlib import Path; import sys; "
             'Path(sys.argv.pop()).with_name(chr(101)+"xemptions.state").write_text("x")\' '
