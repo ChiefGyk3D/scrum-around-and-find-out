@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -764,7 +765,8 @@ _PLAIN_READ = re.compile(
 )
 # Spellings of the config directory or the files in it, found in the command text (quotes, backslashes and spaces
 # removed first): a glob or variable segment under .config, and a cd into .config, are refused on their own.
-_DIR_WORDS = (".config/safo", "XDG_CONFIG_HOME", "SAFO_EXEMPTIONS")
+_CONFIG_FILE = re.compile(r"/(?!exemptions)[A-Za-z0-9_][A-Za-z0-9._-]*")
+_USER_HOME = re.compile(r"~[^/]")
 _PROTECTED_NAMES = (
     FILE_NAME,
     "exemptions.state",
@@ -833,10 +835,13 @@ def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
 def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
     """True when this tool call would change the exemptions file, its state file or its backup directory. Edit-style
     tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
-    quotes and backslashes removed so that splitting a name does not hide it: a command naming one of the files, or the
-    config directory in any spelling found (a path, $XDG_CONFIG_HOME, SAFO_EXEMPTIONS, a glob or variable segment under
-    .config, a cd into it), is refused unless it is one plain read of one literal path. A speed bump, not a sandbox:
-    a spelling this text match does not see gets through. The barrier for entries is the owner's reading of the key
+    quotes and backslashes removed. Protected names, XDG_CONFIG_HOME, SAFO_EXEMPTIONS and directory references
+    require one plain read of one literal path. A config token naming just one plain child outside the exemptions
+    prefix qualifies only in a single pipeline of allowlisted commands, each optionally wrapped in timeout.
+    The pipeline cannot contain expansions, globs, statement separators or redirects other than descriptor
+    duplication and output to /dev/null. Protected globs and destructive commands targeting normalized config
+    paths, their ancestors through ~/.config or relative .config components are checked independently.
+    This text check can miss spellings. The barrier for entries is the owner's reading of the key
     prompt and touching the key; the manifest signature makes a hand-made entry worthless. The state file is
     protected only by these refusals and the owner's permission rules."""
     files, folder = protected_paths(env)
@@ -851,13 +856,13 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
     command = tool_input.get("command")
     if not isinstance(command, str):
         return False
-    return command_writes(command, files, folder)
+    return command_writes(command, files, folder, env.get("HOME", "~"))
 
 
 # A write verb or redirect in a command that also says "exempt" (any spelling of the file names, a glob that expands
 # to them, or a script that opens them) is refused: `rm ~/.config/s?fe/exemptions.st*` names no protected file.
 _WRITE_VERB = re.compile(
-    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir)(?![\w-])"
+    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir|rename|mmv)(?![\w-])"
     r"|(?<![\w.-])sed\s+(?:-\w*i|--in-place)"
     r"|(?<![\w.-])perl\s+-\w*i"
 )
@@ -880,27 +885,217 @@ def _redirects_into_exempt(text: str) -> bool:
     return False
 
 
-def command_writes(command: str, files: list[Path], folder: Path | None) -> bool:
+def _directory_reference(loose: str, squeezed: str, directory: str) -> bool:
+    """Only a literal, single-component file suffix makes a config mention a file reference."""
+    # A mention visible only after concatenation cannot be verified as a literal file token.
+    compact = _CONCAT.sub("", directory)
+    if squeezed.count(compact) > loose.count(directory):
+        return True
+    if directory in loose and not _TOKEN.fullmatch(directory):
+        return True
+    for token in _TOKEN.findall(loose):
+        _, match, suffix = token.partition(directory)
+        if match and (
+            not _CONFIG_FILE.fullmatch(suffix)
+            or ".." in token
+            or _USER_HOME.search(token)
+            or any(ch in token for ch in _GLOB_CHARS)
+        ):
+            return True
+    return False
+
+
+_GLOB = re.compile(r"[*?\[\]{}]")
+_HOME_PREFIX = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+_CONFIG_COMMANDS = {
+    "safo",
+    "safo-cards",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "wc",
+    "ls",
+    "stat",
+    "diff",
+    "sha256sum",
+    "jq",
+}
+_TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
+_CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
+_ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|find|sh|bash)(?![\w-])")
+_DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
+_SPONGE = re.compile(r"(?<![\w.-])sponge(?![\w-])")
+# Keep interpreters in the destructive path check even when no literal config directory appears.
+_INTERPRETER = re.compile(
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh|dash|ksh|awk|gawk|mawk|lua|tclsh|osascript)(?![\w-])"
+)
+
+
+def _shell_spans(command: str) -> tuple[str, str, list[str]] | None:
+    """Split one command the way the shell reads quotes. Returns (text outside single quotes, text outside any quotes,
+    pipeline segments split on unquoted `|`), or None for an unbalanced quote or a backslash (fail closed). Inside
+    double quotes `$` and backticks still expand, so they stay in the first text; pipes, globs and separators there do
+    not, so they leave the second (round 4 review, #1108)."""
+    if "\\" in command:
+        return None
+    outside_single: list[str] = []
+    outside_any: list[str] = []
+    segments: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for ch in command:
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"':
+                outside_single.append(ch)
+            # A placeholder keeps a quoted part joined to its word (`>/dev/null"x"` is one target), so redirect and
+            # separator checks see the word the shell builds instead of a shortened one.
+            outside_any.append("x")
+            current.append(ch)
+            continue
+        if ch in "'\"":
+            quote = ch
+            outside_any.append("x")
+            current.append(ch)
+            continue
+        outside_single.append(ch)
+        outside_any.append(ch)
+        if ch == "|":
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if quote:
+        return None
+    segments.append("".join(current))
+    return "".join(outside_single), "".join(outside_any), segments
+
+
+def _config_pipeline(command: str) -> bool:
+    """Require a known read-only command at the start of each segment of one simple pipeline. Interactive programs
+    with a shell escape (less) and in-place editors (yq -i) are not on the list (round 4 review, #1108)."""
+    spans = _shell_spans(command)
+    if spans is None:
+        return False
+    outside_single, outside_any, segments = spans
+    if any(ch in outside_single for ch in "$`") or _GLOB.search(outside_any):
+        return False
+    bare = _CONFIG_REDIRECT.sub(" ", outside_any)
+    if any(ch in bare for ch in ";\r\n&<>"):
+        return False
+    for segment in segments:
+        segment = segment.lstrip(" \t")
+        if wrapper := _TIMEOUT.match(segment):
+            segment = segment[wrapper.end() :]
+        words = re.split(r"[ \t]+", segment, maxsplit=2)
+        if words[0] not in _CONFIG_COMMANDS or words[:2] == ["safo", "exempt"]:
+            return False
+    return True
+
+
+def _glob_component_match(pattern: str, target: str) -> bool:
+    """A shell glob as the shell applies it: one component at a time, never across a slash. `**` may match any depth
+    (globstar), so a pattern holding it falls back to the whole-string match."""
+    parts = pattern.split("/")
+    if any("**" in part for part in parts):
+        return fnmatch.fnmatchcase(target, pattern)
+    names = target.split("/")
+    return len(parts) == len(names) and all(fnmatch.fnmatchcase(n, p) for n, p in zip(names, parts, strict=True))
+
+
+def _protected_token(loose: str, files: list[Path], folder: Path | None, home: str, destructive: bool) -> bool:
+    """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
+    if not destructive and not _GLOB.search(loose):
+        return False
+    base = Path(home) / ".config"
+    config = folder.parent if folder else base / "safo"
+    ancestors = {str(base)}
+    if base in config.parents:
+        for parent in config.parents:
+            ancestors.add(str(parent))
+            if parent == base:
+                break
+    elif config.parent.name and config.parent != Path(home):
+        # A custom config root takes the place of ~/.config.
+        ancestors.add(str(config.parent))
+    targets = ancestors | {str(config), *(str(path) for path in files)}
+    if folder:
+        targets.add(str(folder))
+    else:
+        targets.update(str(config / name) for name in _PROTECTED_NAMES)
+    for match in re.finditer(r"[^\s;&|<>]+", loose):
+        token = match.group()
+        relative = not token.startswith(("/", "~", "$"))
+        if token.startswith(("~", "$")):
+            token = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", token)
+        if destructive:
+            normalized = os.path.normpath(token)
+            if normalized in targets or normalized.startswith(str(config) + os.sep):
+                return True
+            # A parent traversal that climbs above the config folder (`rm -rf ~/.config/..`) names an ancestor the
+            # target set does not list, such as the home folder itself (PR 1109 review). Only traversals count, so
+            # `cp notes.txt ~` stays allowed.
+            parts = token.split("/")
+            # Any spelling that climbs out of a .config folder (`~name/.config/..`, a relative `.config/..`) is
+            # refused without resolving it (commit review, #1108).
+            if ".." in parts and ".config" in parts:
+                return True
+            if ".." in parts and (normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)):
+                return True
+            if relative and ".config" in normalized.split(os.sep):
+                return True
+        if _GLOB.search(token):
+            # A read-only glob is refused only when it can match a protected path itself; matching an ancestor such
+            # as ~/.config (`ls ~/.*`) is a read of nothing protected (round 3 review, #1108).
+            # A destructive command keeps the broad match (fnmatch lets * cross /, which only over-refuses).
+            if destructive:
+                hit = any(fnmatch.fnmatchcase(target, token) for target in targets)
+            else:
+                pool = targets - ancestors - {str(config)}
+                hit = any(_glob_component_match(token, target) for target in pool)
+            if token.startswith(("/", "*", "?", "[", "~/")) and hit:
+                return True
+    return False
+
+
+def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
     """The Bash text check on one command string (see writes_exemptions)."""
     loose = re.sub(r"[\"'\\]", "", command)
-    squeezed = _CONCAT.sub("", command)  # quotes, backslashes, spaces and concatenation characters do not hide a name
+    # Collapse redundant separators and dot components without losing evidence of parent traversal.
+    loose = re.sub(r"/(?:\.?/)+", "/", loose)
+    squeezed = _CONCAT.sub("", loose)
     if _changes_exemptions(squeezed):
         return True
     if "exempt" in squeezed and _INTERPRETER_CODE.search(loose):
         return True
-    words = {*_DIR_WORDS, *_PROTECTED_NAMES}
+    words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
+    directories = {".config/safo"}
+    if folder is not None and folder.parent.name:
+        directories.add(str(folder.parent))
     if files and folder is not None:
         words |= {files[0].name, files[1].name, folder.name}
         words |= {str(p) for p in (*files, folder)}
     named = any(word in squeezed or _CONCAT.sub("", word) in squeezed or word in loose for word in words)
-    # A write verb or redirect counts only beside the config directory, a protected name or a glob or variable in a
-    # path that says exempt: `cp docs/exemptions.md /tmp` or `sed -i` on src/safo/exemptions.py is repository work.
-    scoped = named or _exempt_glob(loose)
-    if "exempt" in squeezed and scoped and (_WRITE_VERB.search(loose) or _redirects_into_exempt(loose)):
+    # Keep repository work such as `cp docs/exemptions.md /tmp` outside the protected-name rule.
+    config = any(d in loose or _CONCAT.sub("", d) in squeezed for d in directories)
+    scoped = named or config or _exempt_glob(loose)
+    write_verb = _WRITE_VERB.search(loose) is not None
+    if "exempt" in squeezed and scoped and (write_verb or _redirects_into_exempt(loose)):
         return True
-    if not (named or _glob_under_config(command) or _cd_into_config(command)):
-        return False
-    return _PLAIN_READ.fullmatch(command.strip()) is None
+    redirect = ">" in loose and ">" in _FD_REDIRECT.sub(" ", loose)
+    write = bool(write_verb or _SPONGE.search(loose) or _DELETE.search(loose) or redirect)
+    interpreter = _INTERPRETER.search(loose) is not None
+    if _protected_token(loose, files, folder, home, write or interpreter or bool(_ANCESTOR_VERB.search(loose))):
+        return True
+    directory = config and (
+        not _config_pipeline(command) or any(_directory_reference(loose, squeezed, d) for d in directories)
+    )
+    if named or directory or _glob_under_config(loose) or _cd_into_config(loose):
+        # A parent traversal is not a literal config read, even when the verb is cat.
+        return _PLAIN_READ.fullmatch(command.strip()) is None or (directory and ".." in loose.split("/"))
+    return False
 
 
 _BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
@@ -937,4 +1132,4 @@ def oversized_event_writes(raw: bytes, env: Mapping[str, str]) -> bool:
         return False
     text = _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
     files, folder = protected_paths(env)
-    return command_writes(text, files, folder)
+    return command_writes(text, files, folder, env.get("HOME", "~"))
