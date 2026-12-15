@@ -301,6 +301,21 @@ def test_relative_escape_is_unsupported_and_never_opened(repo: Path, opened: lis
     assert "ci.yml" not in opened
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "sub/../.github/workflows/ci.yml",
+        "./.github/workflows/ci.yml",
+        ".github/./workflows/ci.yml",
+        ".github//workflows/ci.yml",
+    ],
+)
+def test_dot_or_empty_segments_are_refused_as_written(repo: Path, opened: list[str], path: str) -> None:
+    # Normalizing first would judge one file while the client writes through `sub`, which may be a symlink.
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", path) == "unsupported"
+    assert "ci.yml" not in opened
+
+
 def test_symlinked_github_directory_pointing_outside_is_unsupported_and_never_opened(
     repo: Path, opened: list[str]
 ) -> None:

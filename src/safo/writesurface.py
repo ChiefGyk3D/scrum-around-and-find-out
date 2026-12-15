@@ -190,7 +190,11 @@ def repo_root(start: Path | None = None) -> Path:
 def _workflow_parts(path: str, root: Path) -> tuple[str, str, str]:
     """The three names (.github, workflows, file) a path spells below the caller's root, read lexically and judged
     against the root, never against the path itself. Nothing is resolved here: the walk below refuses every symlink."""
-    given = posixpath.normpath(path.replace("\\", "/"))
+    given = path.replace("\\", "/")
+    # No normalization: `sub/../.github/...` would be judged on one file while the client writes through `sub`, which
+    # may be a symlink to somewhere else. A `.` or `..` segment, or an empty one, is refused as written.
+    if any(seg in (".", "..") for seg in given.split("/")) or "//" in given:
+        raise ValueError("the workflow path has a dot or empty segment")
     real_root = posixpath.normpath(str(root))
     if given.startswith("/"):
         if not given.startswith(real_root.rstrip("/") + "/"):
