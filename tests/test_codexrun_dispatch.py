@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from codexrundata import World, make_world
+from gitrepo import git
 from safo import codexrun, dispatchcheck
 from test_dispatch_check import write_tracked_agents
 
@@ -45,6 +46,18 @@ def test_a_valid_brief_reaches_codex(world: World) -> None:
 def test_a_brief_that_is_not_utf8_never_starts_codex(world: World) -> None:
     path = world.write_prompt(OK)
     path.write_bytes(OK.encode() + b"\xff\xfe broken\n")
+    assert go(world) == 2
+    assert world.calls() == []
+
+
+def test_a_repository_on_the_opt_out_list_gets_no_opt_out_for_the_wrapper(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_tracked_agents(world.home / ".config" / "safo" / "agents.yaml", exempt_repos=("owner/free",))
+    remote = "https://github.com/owner/free.git"
+    git(world.worktree, "remote", "add", "origin", remote)
+    monkeypatch.chdir(world.worktree)
+    world.write_prompt("local-llm: n/a - code implementation\nresearch: n/a - repo only\nReview it.\n")
     assert go(world) == 2
     assert world.calls() == []
 

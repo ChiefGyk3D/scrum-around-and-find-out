@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from agentsdata import ROOT, agents_dict
+from gitrepo import git
 from safo import codexrun, dispatchcheck, tracking
 from safo.codexrun import SAFE_PATH
 from safo.context import LocalContext
@@ -168,21 +169,27 @@ def test_the_library_denies_on_an_empty_brief(home: Path) -> None:
     assert not result.allowed and result.reasons
 
 
-def run_in_repo(home: Path, brief: str, repo: str | None) -> int:
-    brief_file = home.parent / "brief.txt"
-    brief_file.write_text(brief)
-    ctx = context(home, open_issue, io.StringIO())
-    ctx.repo_lookup = lambda cwd: repo
-    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
-    return dispatch_check.run(ctx, args)
+def inside_repo_with_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: str) -> None:
+    """Work from a directory whose origin remote names `remote`: what a caller may arrange."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    git(folder, "init", "-q")
+    git(folder, "remote", "add", "origin", remote)
+    monkeypatch.chdir(folder)
 
 
-def test_a_listed_repository_may_go_without_an_issue_line_and_an_unlisted_one_may_not(home: Path) -> None:
+def test_a_repository_on_the_opt_out_list_gets_no_opt_out_for_a_cli_launch(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     write_tracked_agents(home / ".config" / "safo" / "agents.yaml", exempt_repos=("owner/free",))
-    assert run_in_repo(home, BRIEF_NO_ISSUE, "owner/free") == 0
-    assert run_in_repo(home, BRIEF_NO_ISSUE, "Owner/Free") == 0  # compared without case, as the guard does
-    assert run_in_repo(home, BRIEF_NO_ISSUE, "owner/other") == 2
-    assert run_in_repo(home, BRIEF_NO_ISSUE, None) == 2  # an undetermined repository is never exempt
+    inside_repo_with_origin(tmp_path, monkeypatch, "https://github.com/owner/free.git")
+    brief_file = home.parent / "brief.txt"
+    brief_file.write_text(BRIEF_NO_ISSUE)
+    ctx = context(home, open_issue, io.StringIO())
+    ctx.repo_lookup = lambda cwd: "owner/free"  # even a lookup that says so is never asked
+    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(ctx, args) == 2
+    assert dispatchcheck.no_session_repo() is None
 
 
 CALLER_VARS = {
