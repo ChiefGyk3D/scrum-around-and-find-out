@@ -8,18 +8,28 @@ not in the table, a client that is not known and a call that does not have the e
 never "clean". Shapes come only from what is verified in this repository; the Codex and Antigravity rows stay
 UNSUPPORTED until captured payloads exist (#1103 Step 0).
 
-`weakening()` is one reader built on the shape: it flags an edit to a CI workflow that adds the YAML key whose name is
-`CONTINUE_KEY`. The key name is a constant so no line of this file reads as a weakened check.
+`weakening()` is one reader built on the shape: it applies the edits to the current file, parses the before and after
+documents with the strict YAML loader, and flags a CI workflow change that adds the YAML key whose name is
+`CONTINUE_KEY`. Anything it cannot read with certainty is UNSUPPORTED. The key name is a constant so no line of
+this file reads as a weakened check.
 """
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
-from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from io import StringIO
+from pathlib import Path
 from typing import Any, Literal
+
+import yaml
+
+from safo.bounded import read_bounded
+from safo.errors import ConfigError
+from safo.schema import _MAX_YAML_SIZE, _SafeLoader
 
 CONTINUE_KEY = "continue-on-error"
 Status = Literal["covered", "unsupported"]
@@ -139,50 +149,112 @@ def normalize(client: str, tool: str, tool_input: object) -> Normalized:
 
 
 _WORKFLOW = re.compile(r"(^|/)\.github/workflows/[^/]+\.ya?ml$")
-_KEY_LINE = re.compile(rf"(^|[\s\"'-])[\w-]*{CONTINUE_KEY}[\"']?\s*:\s*(?P<value>[^\n]*)", re.IGNORECASE)
+_MISSING = object()
+
+
+class _WorkflowLoader(_SafeLoader):
+    """The repo's strict loader (no duplicate keys, anchors, aliases or merge keys; size and depth bounds) with YAML
+    1.2 booleans: only true and false are booleans, so a workflow's `on:` key stays a string and `yes`, `no` and
+    `off` are plain strings (never a boolean False, so they read as enabled)."""
+
+
+_WorkflowLoader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in _SafeLoader.yaml_implicit_resolvers.items()
+}
+_WorkflowLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF")
+)
 
 
 def _is_workflow(path: str) -> bool:
     return bool(_WORKFLOW.search(posixpath.normpath(path.replace("\\", "/"))))
 
 
-_MAPPING_START = re.compile(r"^(?:-\s+)?(?P<name>[\w.-]+)\s*:\s*$")
+def _parse(text: str) -> object:
+    if len(text) > _MAX_YAML_SIZE:
+        raise ValueError("workflow exceeds the size limit")
+    return _WorkflowLoader(StringIO(text), "workflow").get_single_data()
 
 
-def _enabled(text: str) -> Counter[tuple[tuple[str, ...], str]]:
-    """Each line that sets the key to anything but a plain false (true, yes, an expression, a quoted value), counted
-    by where it sits: the chain of enclosing mapping keys (by indentation). The normalized raw value text (whitespace
-    collapsed, any inline comment kept) is part of the key, so changing an enabled value in place is an addition."""
-    found: Counter[tuple[tuple[str, ...], str]] = Counter()
-    parents: list[tuple[int, str]] = []
-    for raw in text.splitlines():
-        line = raw.rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):  # blank or a full-line comment; inline ones are never cut
-            continue
-        indent = len(line) - len(line.lstrip())
-        while parents and parents[-1][0] >= indent:
-            parents.pop()
-        match = _KEY_LINE.search(line)
-        if match is not None:
-            value = " ".join(match.group("value").split()).strip("'\"").lower()  # raw text, comment kept
-            if value != "false":
-                found[(tuple(name for _, name in parents), value)] += 1
-            continue
-        start = _MAPPING_START.match(line.strip())
-        if start is not None:
-            parents.append((indent, start.group("name")))
+def _read_current(path: str) -> str | None:
+    """The file as it is now, None when it does not exist. Raises ValueError when it cannot be trusted: not a regular
+    file, a symlink, outside the repository the path names, too large, or not UTF-8."""
+    normal = posixpath.normpath(path.replace("\\", "/"))
+    root = normal[: normal.index(".github/workflows/")] or "."
+    target = Path(normal)
+    if not Path(os.path.realpath(target.parent)).is_relative_to(os.path.realpath(root)):
+        raise ValueError("the workflow path leaves its repository")
+    try:
+        data = read_bounded(target, _MAX_YAML_SIZE + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"the workflow file cannot be read ({exc.__class__.__name__})") from None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("the workflow file is not UTF-8") from None
+
+
+def _collect(doc: object) -> dict[tuple[object, ...], object]:
+    """Every continue-on-error value by path: a job's, a step's, and any `*-continue-on-error` key under `with:`."""
+    found: dict[tuple[object, ...], object] = {}
+
+    def scan(where: tuple[object, ...], node: object) -> None:
+        if not isinstance(node, dict):
+            return
+        if CONTINUE_KEY in node:
+            found[(*where, CONTINUE_KEY)] = node[CONTINUE_KEY]
+        inputs = node.get("with")
+        if isinstance(inputs, dict):
+            for name, value in inputs.items():
+                if isinstance(name, str) and name.lower().endswith(CONTINUE_KEY):
+                    found[(*where, "with", name)] = value
+
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if isinstance(jobs, dict):
+        for job_id, job in jobs.items():
+            scan(("jobs", job_id), job)
+            steps = job.get("steps") if isinstance(job, dict) else None
+            if isinstance(steps, list):
+                for index, step in enumerate(steps):
+                    scan(("jobs", job_id, "steps", index), step)
     return found
 
 
-def weakening(edit: Edit) -> str | None:
-    """A reason when this edit adds an enabled occurrence of the key to a workflow, else None. The occurrences are
-    compared by location, so removing one and adding another elsewhere is still an addition. A whole-file write has
-    no old text, so any enabled occurrence in it counts (the stricter reading)."""
-    if not _is_workflow(edit.path):
+def _document(text: str | None) -> object:
+    return {} if text is None or not text.strip() else _parse(text)
+
+
+def _after(current: str | None, edits: list[Edit]) -> str:
+    text = current
+    for edit in edits:
+        if edit.old is None:
+            text = edit.new
+            continue
+        if text is None or text.count(edit.old) != 1:
+            raise ValueError("an old text is not found exactly once in the current file")
+        text = text.replace(edit.old, edit.new)
+    return text or ""
+
+
+def weakening(edits: Sequence[Edit]) -> str | Unsupported | None:
+    """A reason when the edits to one workflow add an enabled occurrence of the key, an Unsupported when the change
+    cannot be read with certainty, else None. The before and after files are parsed and compared by path: a value that
+    is not boolean False and differs from what the same path held before (absent counts) is an addition."""
+    path = edits[0].path
+    if not _is_workflow(path):
         return None
-    before = Counter[tuple[tuple[str, ...], str]]() if edit.old is None else _enabled(edit.old)
-    if _enabled(edit.new) - before:
-        return f"{CONTINUE_KEY} added to {edit.path}"
+    try:
+        current = _read_current(path)
+        before = _collect(_document(current))
+        after = _collect(_document(_after(current, list(edits))))
+    except (ValueError, ConfigError, yaml.YAMLError, RecursionError) as exc:
+        return Unsupported(f"{path}: cannot read the change with certainty ({exc})")
+    for where, value in after.items():
+        if value is not False and repr(before.get(where, _MISSING)) != repr(value):
+            return f"{CONTINUE_KEY} added to {path}"
     return None
 
 
@@ -190,10 +262,15 @@ def check(client: str, tool: str, tool_input: object) -> Verdict:
     result = normalize(client, tool, tool_input)
     if isinstance(result, Unsupported):
         return Verdict("unsupported", result.reason)
+    by_path: dict[str, list[Edit]] = {}
     for edit in result:
-        reason = weakening(edit)
-        if reason:
-            return Verdict("flagged", reason, result)
+        by_path.setdefault(edit.path, []).append(edit)
+    for edits in by_path.values():
+        verdict = weakening(edits)
+        if isinstance(verdict, Unsupported):
+            return Verdict("unsupported", verdict.reason, result)
+        if verdict:
+            return Verdict("flagged", verdict, result)
     return Verdict("clean", "no weakening found in the edit", result)
 
 

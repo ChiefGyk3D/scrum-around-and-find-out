@@ -2,6 +2,8 @@
 """Write surface (#1104): every client edit shape maps to (path, old, new) or is reported unsupported."""
 
 import json
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,14 +12,35 @@ from safo import writesurface as ws
 
 KEY = "continue-on-error"  # the YAML key under test, named once so each fixture reads as key plus value
 WF = ".github/workflows/x.yml"
+HEAD = "on: push\njobs:\n  t:\n    runs-on: x\n"
 OLD = "    steps:\n      - run: make test\n"
 NEW = f"    {KEY}: true\n    steps:\n      - run: make test\n"
+BASE = HEAD + OLD
+
+
+@pytest.fixture(autouse=True)
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A scratch repository as the working directory, with one workflow on disk that the edits below change."""
+    monkeypatch.chdir(tmp_path)
+    put(BASE)
+    return tmp_path
+
+
+def put(text: str, path: str = WF) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+
+
+def edit(old: str, new: str, path: str = WF) -> str:
+    return ws.check("claude-code", "Edit", {"file_path": path, "old_string": old, "new_string": new}).status
+
 
 CLAUDE_SHAPES: dict[str, dict[str, Any]] = {
     "Edit": {"file_path": WF, "old_string": OLD, "new_string": NEW},
-    "Write": {"file_path": WF, "content": "jobs:\n  t:\n" + NEW},
+    "Write": {"file_path": WF, "content": HEAD + NEW},
     "MultiEdit": {"file_path": WF, "edits": [{"old_string": OLD, "new_string": NEW}]},
-    "NotebookEdit": {"notebook_path": WF, "new_source": NEW, "edit_mode": "replace"},
+    "NotebookEdit": {"notebook_path": WF, "new_source": HEAD + NEW, "edit_mode": "replace"},
 }
 
 
@@ -61,27 +84,111 @@ def test_malformed_multiedit_is_unsupported() -> None:
     assert ws.check("claude-code", "MultiEdit", {"file_path": WF, "edits": [1]}).status == "unsupported"
 
 
+def test_multiedit_applies_each_pair_in_order() -> None:
+    first = {"old_string": "runs-on: x", "new_string": "runs-on: y"}
+    second = {"old_string": "runs-on: y", "new_string": f"runs-on: y\n    {KEY}: true"}
+    shape = {"file_path": WF, "edits": [first, second]}
+    assert ws.check("claude-code", "MultiEdit", shape).status == "flagged"
+
+
 def test_edit_that_does_not_add_it_is_clean() -> None:
-    shape = {"file_path": WF, "old_string": f"  {KEY}: true\n  a: 1", "new_string": f"  {KEY}: true\n  a: 2"}
-    assert ws.check("claude-code", "Edit", shape).status == "clean"
-    shape = {"file_path": WF, "old_string": "a", "new_string": f"{KEY}: false"}
-    assert ws.check("claude-code", "Edit", shape).status == "clean"
+    put(BASE.replace("runs-on: x", f"runs-on: x\n    {KEY}: true"))
+    assert edit("make test", "make build") == "clean"
+    assert edit(f"{KEY}: true", f"{KEY}: false") == "clean"
 
 
 def test_same_text_outside_a_workflow_is_clean() -> None:
-    shape = {"file_path": "docs/notes.txt", "old_string": "a", "new_string": NEW}
-    assert ws.check("claude-code", "Edit", shape).status == "clean"
+    put("a", "docs/notes.txt")
+    assert edit("a", NEW, "docs/notes.txt") == "clean"
 
 
-@pytest.mark.parametrize("value", ["true", "'true'", "${{ matrix.exp }}", "yes"])
+@pytest.mark.parametrize("value", ["true", "'true'", "${{ matrix.exp }}", "yes", "'false'", "1"])
 def test_non_false_values_are_flagged(value: str) -> None:
-    shape = {"file_path": WF, "old_string": "a", "new_string": f"  {KEY}: {value}"}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: {value}") == "flagged"
 
 
-def test_prefixed_input_name_and_yaml_extension_are_flagged() -> None:
-    shape = {"file_path": "repo/.github/workflows/y.yaml", "old_string": "a", "new_string": f"lint-{KEY}: true"}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
+def test_step_and_with_input_are_flagged_and_other_extension_works() -> None:
+    assert edit("- run: make test", f"- run: make test\n        {KEY}: true") == "flagged"
+    assert edit("- run: make test", f"- uses: a/b@v1\n        with:\n          lint-{KEY}: true") == "flagged"
+    put(BASE, "repo/.github/workflows/y.yaml")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", "repo/.github/workflows/y.yaml") == "flagged"
+
+
+def test_in_place_conditional_to_true_is_flagged() -> None:
+    put(BASE.replace("runs-on: x", f"runs-on: x\n    {KEY}: ${{{{ matrix.experimental }}}}"))
+    assert edit("${{ matrix.experimental }}", "true") == "flagged"
+    assert edit("make test", "make build") == "clean"  # the conditional itself is unchanged
+
+
+def test_moving_the_key_to_another_job_is_flagged() -> None:
+    old = f"jobs:\n  build:\n    {KEY}: true\n    runs-on: x\n  test:\n    runs-on: x\n"
+    new = f"jobs:\n  build:\n    runs-on: x\n  test:\n    {KEY}: true\n    runs-on: x\n"
+    put(old)
+    assert edit(old, new) == "flagged"
+    put(old)
+    assert edit(old, old.replace("runs-on: x", "runs-on: y")) == "clean"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"    # {KEY}: true", f"    #{KEY}: true", f"    x: []  # {KEY}: true", f"    x: 1 # {KEY}: yes"],
+)
+def test_comments_of_any_kind_are_ignored_by_the_parser(line: str) -> None:
+    assert edit("runs-on: x", f"runs-on: x\n{line}") == "clean"
+
+
+def test_parent_line_with_a_comment_does_not_confuse_the_location() -> None:
+    put(f"on: push\njobs:\n  a:  # note\n    {KEY}: true\n  b:  # note\n    runs-on: x\n")
+    assert (
+        edit(f"  a:  # note\n    {KEY}: true\n  b:  # note\n", f"  a:  # note\n  b:  # note\n    {KEY}: true\n")
+        == "flagged"
+    )
+
+
+def test_false_with_an_inline_comment_is_false() -> None:
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: false  # strict") == "clean"
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: False") == "clean"
+
+
+def test_escaped_quote_lines_cannot_hide_a_real_key() -> None:
+    assert edit("runs-on: x", f'runs-on: x\n    x: "a\\" # b"\n    {KEY}: true') == "flagged"
+    assert edit("runs-on: x", f"runs-on: x\n    x: 'it''s' # '\n    {KEY}: true") == "flagged"
+
+
+def test_quoted_hash_value_is_a_value_not_a_comment() -> None:
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: '#1 true'") == "flagged"
+
+
+def test_unparsable_or_hostile_yaml_is_unsupported() -> None:
+    assert edit("runs-on: x", "runs-on: [x") == "unsupported"
+    assert edit("runs-on: x", "runs-on: x\n    runs-on: y") == "unsupported"  # duplicate key
+    assert edit("runs-on: x", "runs-on: &a x\n    other: *a") == "unsupported"  # anchor and alias
+    put("jobs: [")
+    assert edit("jobs", "jobs") == "unsupported"  # the file before the edit does not parse
+
+
+def test_old_text_not_found_or_found_twice_is_unsupported() -> None:
+    assert edit("no such text", "x") == "unsupported"
+    put(BASE + "# runs-on: x\n")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true") == "unsupported"
+
+
+def test_edit_of_a_missing_workflow_is_unsupported_but_write_creates_it() -> None:
+    Path(WF).unlink()
+    assert edit("a", "b") == "unsupported"
+    assert ws.check("claude-code", "Write", CLAUDE_SHAPES["Write"]).status == "flagged"
+    clean = {"file_path": WF, "content": HEAD}
+    assert ws.check("claude-code", "Write", clean).status == "clean"
+
+
+def test_a_symlinked_or_escaping_workflow_is_unsupported(repo: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "z.yml").write_text(BASE)
+    Path(".github/workflows/link.yml").symlink_to(outside / "z.yml")
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true", ".github/workflows/link.yml") == "unsupported"
+    shutil.rmtree(".github/workflows")
+    Path(".github/workflows").symlink_to(outside, target_is_directory=True)
+    assert edit("runs-on: x", f"runs-on: x\n    {KEY}: true") == "unsupported"
 
 
 def test_unmapped_tool_and_unknown_client_are_unsupported() -> None:
@@ -154,44 +261,3 @@ def test_claude_bash_is_listed_as_unsupported() -> None:
     assert len(rows) == 1 and rows[0].status == "unsupported" and rows[0].reason
     assert "Bash: UNSUPPORTED" in ws.report_text(ws.coverage())
     assert ws.check("claude-code", "Bash", {"command": f"echo {KEY}: true >> {WF}"}).status == "unsupported"
-
-
-@pytest.mark.parametrize("new", [f"  # {KEY}: true", f"    #{KEY}: true"])
-def test_full_line_comment_is_not_flagged(new: str) -> None:
-    shape = {"file_path": WF, "old_string": "a", "new_string": new}
-    assert ws.check("claude-code", "Edit", shape).status == "clean"
-
-
-@pytest.mark.parametrize(
-    "new",
-    [
-        f"  steps: []  # {KEY}: true",
-        f"  x: 1 # {KEY}: yes",
-        f'  x: "a\\" # b"; {KEY}: true',  # a backslash escape in double quotes
-        f"  x: 'it''s' # '; {KEY}: true",  # a doubled quote in single quotes
-        f"  {KEY}: '#1 true'",
-        f"  {KEY}: true # why",
-    ],
-)
-def test_inline_comment_text_is_never_cut_and_is_flagged(new: str) -> None:
-    shape = {"file_path": WF, "old_string": "a", "new_string": new}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
-
-
-def test_moving_the_key_to_another_job_is_an_addition() -> None:
-    old = f"jobs:\n  build:\n    {KEY}: true\n    runs-on: x\n  test:\n    runs-on: x\n"
-    new = f"jobs:\n  build:\n    runs-on: x\n  test:\n    {KEY}: true\n    runs-on: x\n"
-    shape = {"file_path": WF, "old_string": old, "new_string": new}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
-    assert ws.check("claude-code", "Edit", {**shape, "new_string": old}).status == "clean"
-
-
-def test_enabled_value_changed_in_place_is_an_addition() -> None:
-    shape = {"file_path": WF, "old_string": f"  {KEY}: ${{{{ matrix.experimental }}}}", "new_string": f"  {KEY}: true"}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
-
-
-def test_comment_only_change_on_an_enabled_line_is_flagged_by_design() -> None:
-    """Accepted false positive: the raw value text, comment included, is compared, so nothing can hide in it."""
-    shape = {"file_path": WF, "old_string": f"{KEY}: true", "new_string": f"{KEY}: true  # kept"}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
