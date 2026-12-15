@@ -141,7 +141,8 @@ def test_guard_exit_two_is_a_deny_with_its_reason(tmp_path: Path) -> None:
     assert done.returncode == 2 and "policy says no" in done.stderr
 
 
-def test_guard_deny_json_passes_through(tmp_path: Path) -> None:
+@pytest.mark.parametrize("client", ["codex", "antigravity"])
+def test_guard_deny_json_becomes_the_wrappers_own_deny(tmp_path: Path, client: str) -> None:
     out = {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -149,8 +150,17 @@ def test_guard_deny_json_passes_through(tmp_path: Path) -> None:
             "permissionDecisionReason": "no",
         }
     }
-    done = run_guard(tmp_path, f"print({json.dumps(json.dumps(out))})\n")
-    assert done.returncode == 2 and json.loads(done.stdout) == out
+    done = run_guard(tmp_path, f"print({json.dumps(json.dumps(out))})\n", client=client)
+    assert_denied(done, client)
+    assert "no" in done.stderr
+
+
+@pytest.mark.parametrize("client", ["codex", "antigravity"])
+def test_exit_two_with_allow_json_on_stdout_is_never_passed_on(tmp_path: Path, client: str) -> None:
+    # A guard that exits 2 but prints an allow object: the client must see only the wrapper's deny.
+    allow = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}})
+    done = run_guard(tmp_path, f"print({json.dumps(allow)})\nsys.exit(2)\n", client=client)
+    assert_denied(done, client)
 
 
 def test_guard_receives_the_event_on_stdin(tmp_path: Path) -> None:

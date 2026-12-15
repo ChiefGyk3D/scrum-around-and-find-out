@@ -56,10 +56,9 @@ UNSUPPORTED_ALLOW_KEYS = ("continue", "stopReason", "suppressOutput")
 class Denied(Exception):
     """The guard's answer is a denial; `reason` is the fixed line shown on standard error."""
 
-    def __init__(self, reason: str, passthrough: str | None = None) -> None:
+    def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-        self.passthrough = passthrough
 
 
 def clean(text: str) -> str:
@@ -165,7 +164,7 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
     if code < 0:
         raise Denied("the guard was killed by a signal")
     if code == DENY_EXIT:
-        raise Denied(clean(stderr.decode("utf-8", "replace")) or "the guard denied this call", _text(stdout))
+        raise Denied(clean(stderr.decode("utf-8", "replace")) or "the guard denied this call")
     if code != 0:
         raise Denied(f"the guard exited with code {code}, which the client would read as allow")
     text = _text(stdout)
@@ -186,7 +185,7 @@ def judge(code: int, stdout: bytes, stderr: bytes, silent_allow: bool) -> str:
         raise Denied("the guard wrote an unreadable hookSpecificOutput")
     if hook.get("permissionDecision") == "deny" or data.get("decision") == "block":
         reason = hook.get("permissionDecisionReason") or data.get("reason") or "the guard denied this call"
-        raise Denied(clean(str(reason)), text)
+        raise Denied(clean(str(reason)))
     if hook.get("permissionDecision") not in (None, "allow") or data.get("decision") is not None:
         raise Denied("the guard wrote a decision the client does not support")
     if any(key in data for key in UNSUPPORTED_ALLOW_KEYS) or (
@@ -241,12 +240,11 @@ def parse_args(argv: Sequence[str]) -> tuple[str, float, bool, list[str]]:
     return client, timeout, silent, guard
 
 
-def write_denial(client: str, reason: str, passthrough: str | None) -> None:
+def write_denial(client: str, reason: str) -> None:
+    # The guard's own stdout is never passed on with a denial: only the wrapper's deny reaches the client.
     sys.stderr.write(f"safo fail-closed: denied: {reason}\n")
     if client == "antigravity":
-        sys.stdout.write((passthrough if passthrough and passthrough.strip() else deny_object(reason)) + "\n")
-    elif passthrough and passthrough.strip():
-        sys.stdout.write(passthrough)
+        sys.stdout.write(deny_object(reason) + "\n")
     sys.stdout.flush()
     sys.stderr.flush()
 
@@ -259,10 +257,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         code, stdout, stderr = run_guard(guard, event, timeout)
         text = judge(code, stdout, stderr, silent)
     except Denied as denial:
-        write_denial(client if client in CLIENTS else "codex", denial.reason, denial.passthrough)
+        write_denial(client if client in CLIENTS else "codex", denial.reason)
         return DENY_EXIT
     except BaseException:  # the wrapper's own failure is a denial, never an allow
-        write_denial(client if client in CLIENTS else "codex", "the wrapper failed", None)
+        write_denial(client if client in CLIENTS else "codex", "the wrapper failed")
         return DENY_EXIT
     if text:
         sys.stdout.write(text)
