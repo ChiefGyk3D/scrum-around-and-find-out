@@ -47,6 +47,7 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
         "$BIN job.md --paid",  # a plain risk option after a built word
         "`$BIN --paid`",  # a plain risk option inside a span with a built word
         "echo \\`; $BIN --pa` x",  # an escaped backtick opens no span, so the backtick after --pa still splices
+        "echo \\\\`true`; $BIN --pa` printf id`",  # an escaped backslash before a real backtick: fail closed
     ],
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:
