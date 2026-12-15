@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from agentsdata import ROOT, agents_dict
-from safo import dispatchcheck
+from safo import codexrun, dispatchcheck, tracking
 from safo.codexrun import SAFE_PATH
 from safo.context import LocalContext
 from safo.modes import dispatch_check
@@ -61,10 +61,11 @@ def open_issue(ref: Ref) -> State:
 
 
 @pytest.fixture
-def home(tmp_path: Path) -> Path:
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "home" / ".config" / "safo"
     folder.mkdir(parents=True)
     write_tracked_agents(folder / "agents.yaml")
+    monkeypatch.setattr(dispatch_check, "account_home", lambda: str(tmp_path / "home"))  # the account database
     return tmp_path / "home"
 
 
@@ -158,6 +159,45 @@ def test_the_library_denies_on_an_empty_brief(home: Path) -> None:
     ctx = context(home, open_issue, io.StringIO())
     result = dispatchcheck.check_brief(ctx, argparse.Namespace(agents="", agents_local=""), "codex", "", "")
     assert not result.allowed and result.reasons
+
+
+CALLER_VARS = {
+    "GH_HOST": "other.example",
+    "GH_CONFIG_DIR": "/nowhere",
+    "GH_REPO": "other/repo",
+    "GH_ENTERPRISE_TOKEN": "t",
+}
+
+
+def spy_resolver(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
+    seen: list[dict[str, str]] = []
+
+    def fake(run: Any, which: Any, env: Any = None, *args: Any, **kwargs: Any) -> Resolver:
+        seen.append(dict(env or {}))
+        return open_issue
+
+    monkeypatch.setattr(tracking, "gh_resolver", fake)
+    return seen
+
+
+def test_the_cli_lookup_gets_only_home_and_the_fixed_path(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = spy_resolver(monkeypatch)
+    brief_file = home.parent / "brief.txt"
+    brief_file.write_text(BRIEF_OK)
+    env = {"HOME": str(home.parent / "elsewhere"), "PATH": "/opt/plant", **CALLER_VARS}
+    ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC), err=io.StringIO())
+    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    assert dispatch_check.run(ctx, args) == 0
+    assert seen == [{"HOME": str(home), "PATH": SAFE_PATH}]
+
+
+def test_the_wrapper_lookup_gets_only_home_and_the_fixed_path(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in CALLER_VARS.items():
+        monkeypatch.setenv(key, value)
+    seen = spy_resolver(monkeypatch)
+    prompt = codexrun.Prompt(BRIEF_OK.encode(), "0" * 64)
+    codexrun.require_dispatch_ok(prompt, "review", str(home))
+    assert seen == [{"HOME": str(home), "PATH": SAFE_PATH}]
 
 
 def allow_line(client: str, model: str, brief: str) -> str:

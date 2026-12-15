@@ -22,7 +22,7 @@ from pathlib import Path
 
 from safo import dispatchcheck, output
 from safo.bounded import read_bounded
-from safo.codexrun import SAFE_PATH
+from safo.codexrun import account_home, dispatch_env
 from safo.context import LocalContext
 from safo.localfiles import add_agents_arguments
 from safo.modes import LocalMode, register_local
@@ -63,8 +63,12 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
         text = raw.decode("utf-8")
     except (OSError, ValueError):  # UnicodeError is a ValueError
         return _deny(ctx, "the brief file cannot be read (missing, not a plain file, too large or not UTF-8)")
-    # The caller's PATH is never trusted for the issue lookup: the fixed one, as safo-codex-run uses.
-    safe = dataclasses.replace(ctx, env={**ctx.env, "PATH": SAFE_PATH})
+    # Nothing of the caller's environment reaches the issue lookup (PATH, GH_HOST, GH_REPO, ...): the account's home
+    # and the fixed PATH only, built as safo-codex-run builds it.
+    try:
+        safe = dataclasses.replace(ctx, env=dispatch_env(account_home()))
+    except Exception:  # no account home: fail closed
+        return _deny(ctx, "the account's home directory cannot be found")
     result = dispatchcheck.check_brief(safe, args, args.client, args.model, text)
     if not result.allowed:
         return _deny(ctx, "; ".join(result.reasons) or "no reason given")

@@ -1380,6 +1380,12 @@ def _lines(path: str) -> int:
         return 0
 
 
+def dispatch_env(home: str) -> dict[str, str]:
+    """The only environment the dispatch check ever sees: the account's home and the fixed PATH. Nothing of the
+    caller's (GH_HOST, GH_REPO, GH_CONFIG_DIR, GH_*_TOKEN and the like) reaches the issue lookup."""
+    return {"HOME": home, "PATH": SAFE_PATH}
+
+
 def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
     """#1102: the dispatch brief rules (issue line, model, local step, approval, paid service) run before codex starts,
     the same rules the Agent-tool guard applies, judged on the model this class really runs. A deny, or any failure of
@@ -1387,7 +1393,7 @@ def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
     `gh` cannot answer the issue lookup. The wrapper deliberately ignores the caller's environment (SAFO_AGENTS
     included), so a caller cannot point it at a looser agents file: it reads the user-level
     `~/.config/safo/agents.yaml` and `agents.local.yaml`, the same files the guard reads when SAFO_AGENTS is unset."""
-    ctx = LocalContext(io.StringIO(), {"HOME": home, "PATH": SAFE_PATH}, dt.datetime.now(dt.UTC))
+    ctx = LocalContext(io.StringIO(), dispatch_env(home), dt.datetime.now(dt.UTC))
     args = argparse.Namespace(agents="", agents_local="")
     text = prompt.data.decode("utf-8", errors="replace")
     result = dispatchcheck.check_brief(ctx, args, "codex", SPECS[cls].model, text)
