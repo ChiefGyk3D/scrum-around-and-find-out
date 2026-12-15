@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The fail-closed wrapper (#1113): every guard failure becomes a deny, an explicit allow passes through.
+
+Codex and Antigravity let a tool call run when a hook exits 1, crashes, times out or prints invalid JSON; only exit 2
+(or exit 0 with a deny object) blocks. These run the wrapper as a host would, around fake guard scripts in a tmp dir.
+Every wait is bounded.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+EVENT = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+
+
+def guard(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "guard.py"
+    path.write_text("import sys\n" + textwrap.dedent(body))
+    return path
+
+
+def wrap(
+    guard_argv: list[str], client: str = "codex", timeout: str = "5", extra: tuple[str, ...] = (), stdin: str = EVENT
+) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": SRC}
+    # Fixed argv of this interpreter and the module under test, never a shell.
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "safo.failclosed", "--client", client, "--timeout", timeout, *extra, "--", *guard_argv],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+
+def run_guard(tmp_path: Path, body: str, **kw) -> subprocess.CompletedProcess[str]:
+    return wrap([sys.executable, str(guard(tmp_path, body))], **kw)
+
+
+def assert_denied(done: subprocess.CompletedProcess[str], client: str = "codex") -> None:
+    assert done.returncode == 2, (done.returncode, done.stdout, done.stderr)
+    assert done.stderr.strip(), "a denial names its reason on stderr"
+    if client == "antigravity":
+        assert json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    else:
+        assert done.stdout == ""
+
+
+@pytest.mark.parametrize("client", ["codex", "antigravity"])
+def test_crash_becomes_deny(tmp_path: Path, client: str) -> None:
+    done = run_guard(tmp_path, "raise RuntimeError('boom')\n", client=client)
+    assert_denied(done, client)
+    assert "boom" not in done.stderr  # the guard's own text never leaks into the reason
+
+
+def test_exit_one_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "sys.exit(1)\n"))
+
+
+def test_other_exit_codes_become_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "sys.exit(3)\n"))
+
+
+def test_signal_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"))
+
+
+def test_timeout_becomes_deny_and_is_bounded(tmp_path: Path) -> None:
+    done = run_guard(tmp_path, "import time\ntime.sleep(60)\n", timeout="1")
+    assert_denied(done)
+    assert "timed out" in done.stderr
+
+
+def test_bad_json_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "print('not json{')\n"))
+
+
+def test_non_object_json_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "print('[1]')\n"))
+
+
+def test_empty_output_becomes_deny_by_default(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "pass\n"))
+
+
+def test_missing_guard_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(wrap([str(tmp_path / "no-such-guard")]))
+
+
+def test_no_guard_command_becomes_deny() -> None:
+    assert_denied(wrap([]))
+
+
+def test_oversize_output_becomes_deny(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "sys.stdout.write('x' * (3 * 1024 * 1024))\n"))
+
+
+def test_unsupported_codex_fields_become_deny(tmp_path: Path) -> None:
+    # Codex marks the hook failed and runs the tool for ask, approve, continue and stopReason.
+    for payload in (
+        {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}},
+        {"decision": "approve"},
+        {"continue": False},
+        {"stopReason": "x"},
+    ):
+        assert_denied(run_guard(tmp_path, f"print({json.dumps(json.dumps(payload))})\n"))
+
+
+def test_explicit_allow_passes_through_unchanged(tmp_path: Path) -> None:
+    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}, "systemMessage": "ok"}
+    done = run_guard(tmp_path, f"print({json.dumps(json.dumps(out))})\n")
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == out
+
+
+def test_empty_object_is_an_explicit_allow(tmp_path: Path) -> None:
+    done = run_guard(tmp_path, "print('{}')\n")
+    assert done.returncode == 0 and json.loads(done.stdout) == {}
+
+
+def test_silent_allow_needs_the_flag(tmp_path: Path) -> None:
+    done = run_guard(tmp_path, "pass\n", extra=("--silent-allow",))
+    assert done.returncode == 0 and done.stdout == ""
+
+
+def test_silent_allow_flag_does_not_cover_a_failure(tmp_path: Path) -> None:
+    assert_denied(run_guard(tmp_path, "sys.exit(1)\n", extra=("--silent-allow",)))
+
+
+def test_guard_exit_two_is_a_deny_with_its_reason(tmp_path: Path) -> None:
+    done = run_guard(tmp_path, "sys.stderr.write('policy says no')\nsys.exit(2)\n")
+    assert done.returncode == 2 and "policy says no" in done.stderr
+
+
+def test_guard_deny_json_passes_through(tmp_path: Path) -> None:
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "no",
+        }
+    }
+    done = run_guard(tmp_path, f"print({json.dumps(json.dumps(out))})\n")
+    assert done.returncode == 2 and json.loads(done.stdout) == out
+
+
+def test_guard_receives_the_event_on_stdin(tmp_path: Path) -> None:
+    body = "import json\nev = json.load(sys.stdin)\nprint(json.dumps({'systemMessage': ev['tool_name']}))\n"
+    done = run_guard(tmp_path, body)
+    assert json.loads(done.stdout) == {"systemMessage": "Bash"}
+
+
+def test_unknown_client_is_refused_closed(tmp_path: Path) -> None:
+    done = wrap([sys.executable, str(guard(tmp_path, "print('{}')\n"))], client="nope")
+    assert done.returncode == 2 and done.stderr.strip()
