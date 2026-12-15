@@ -146,20 +146,6 @@ def _is_workflow(path: str) -> bool:
     return bool(_WORKFLOW.search(posixpath.normpath(path.replace("\\", "/"))))
 
 
-def _strip_comment(line: str) -> str:
-    """The line without a YAML comment: a `#` starts one only outside quotes and at the start or after whitespace."""
-    quote = ""
-    for index, char in enumerate(line):
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "\"'":
-            quote = char
-        elif char == "#" and (index == 0 or line[index - 1].isspace()):
-            return line[:index]
-    return line
-
-
 _MAPPING_START = re.compile(r"^(?:-\s+)?(?P<name>[\w.-]+)\s*:\s*$")
 
 
@@ -169,8 +155,8 @@ def _enabled(text: str) -> Counter[tuple[tuple[str, ...], str]]:
     found: Counter[tuple[tuple[str, ...], str]] = Counter()
     parents: list[tuple[int, str]] = []
     for raw in text.splitlines():
-        line = _strip_comment(raw).rstrip()
-        if not line.strip():
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):  # blank or a full-line comment; inline ones are never cut
             continue
         indent = len(line) - len(line.lstrip())
         while parents and parents[-1][0] >= indent:

@@ -156,19 +156,25 @@ def test_claude_bash_is_listed_as_unsupported() -> None:
     assert ws.check("claude-code", "Bash", {"command": f"echo {KEY}: true >> {WF}"}).status == "unsupported"
 
 
-@pytest.mark.parametrize(
-    "new",
-    [f"  # {KEY}: true", f"  steps: []  # {KEY}: true", f"  x: 1 # {KEY}: yes", f"    #{KEY}: true"],
-)
-def test_commented_out_key_is_not_flagged(new: str) -> None:
+@pytest.mark.parametrize("new", [f"  # {KEY}: true", f"    #{KEY}: true"])
+def test_full_line_comment_is_not_flagged(new: str) -> None:
     shape = {"file_path": WF, "old_string": "a", "new_string": new}
     assert ws.check("claude-code", "Edit", shape).status == "clean"
 
 
-def test_quoted_hash_in_a_value_is_not_a_comment() -> None:
-    shape = {"file_path": WF, "old_string": "a", "new_string": f"  {KEY}: '#1 true'"}
-    assert ws.check("claude-code", "Edit", shape).status == "flagged"
-    shape = {"file_path": WF, "old_string": "a", "new_string": f"  {KEY}: true # why"}
+@pytest.mark.parametrize(
+    "new",
+    [
+        f"  steps: []  # {KEY}: true",
+        f"  x: 1 # {KEY}: yes",
+        f'  x: "a\\" # b"; {KEY}: true',  # a backslash escape in double quotes
+        f"  x: 'it''s' # '; {KEY}: true",  # a doubled quote in single quotes
+        f"  {KEY}: '#1 true'",
+        f"  {KEY}: true # why",
+    ],
+)
+def test_inline_comment_text_is_never_cut_and_is_flagged(new: str) -> None:
+    shape = {"file_path": WF, "old_string": "a", "new_string": new}
     assert ws.check("claude-code", "Edit", shape).status == "flagged"
 
 
