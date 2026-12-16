@@ -51,10 +51,21 @@ def test_missing_and_unknown_class(mode: str) -> None:
     assert not paceroute.route_findings("nothing", False, mode)
 
 
-def test_first_class_wins_and_marker_style() -> None:
-    assert paceroute.parse_class("  Class: TEXT-LOCAL\nclass: mechanical") == "text-local"
+def test_unified_class_marker_style_and_conflict_rejection() -> None:
+    assert paceroute.parse_class("  Class: TEXT-LOCAL") == "text-local"
+    assert paceroute.parse_class("  Task-Class: TEXT-LOCAL") == "text-local"
+    assert paceroute.parse_class("  Class: TEXT-LOCAL\ntask-class: text-local") == "text-local"
+    assert paceroute.parse_class("  Class: TEXT-LOCAL\nclass: mechanical") is None
     assert paceroute.parse_class("class: invalid\nclass: text-local") is None
     assert paceroute.parse_override("  Route-Override: justified reason") == "justified reason"
+
+
+@pytest.mark.parametrize("mode", pace.MODES)
+def test_conflicting_class_and_task_class_rejected_in_every_mode(mode: str) -> None:
+    prompt = "class: implementer-specified\ntask-class: live-host\nwork"
+    assert paceroute.parse_class(prompt) is None
+    findings = paceroute.route_findings(prompt, True, mode)
+    assert findings == [(paceroute.PACE_ROUTE, paceroute.CONFLICTING_TEXT)]
 
 
 def test_findings_do_not_echo_brief_or_invalid_mode() -> None:

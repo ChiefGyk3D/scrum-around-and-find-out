@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import bounded, output
-from safo.cyber_tier import may_use_cyber_tier
+from safo.cyber_tier import CYBER_CLASSES, may_use_cyber_tier
 from safo.errors import ConfigError
 from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
 
@@ -70,6 +70,8 @@ _ROUTES: dict[str, tuple[str, str, str, str, str]] = {  # normal, shift, lean, h
     "public-copy": ("X", "X", "X", "X", "X"),
     "text-local": ("L", "L", "L", "L", "L"),
     "implementer-specified": ("C", "X", "X", "X", "X"),
+    "implementer-network": ("C", "C", "C", "C", "C"),
+    "implementer-security": ("C", "X", "X", "X", "X"),
     "second-review": ("C", "X", "X", "X", "X"),
     "mechanical": ("C", "C", "C", "L", "X"),
     "design-judgment": ("C", "C", "C", "C", "C"),
@@ -77,6 +79,52 @@ _ROUTES: dict[str, tuple[str, str, str, str, str]] = {  # normal, shift, lean, h
     "web-read": ("C", "C", "C", "C", "C"),
     "merge-ci-wait": ("S", "S", "S", "S", "S"),
 }
+VALID_CLASSES: frozenset[str] = frozenset(_ROUTES) | CYBER_CLASSES
+MAX_CLASS_MARKER_BYTES = 256 * 1024
+_CLASS_MARKER_LINE = re.compile(r"^[ \t]*(?:class|task-class)[ \t]*:[ \t]*([^\r\n]*?)[ \t]*$", re.IGNORECASE)
+_CLASS_NAME_SHAPE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+class ClassMarkerError(ValueError):
+    """Raised when a brief contains an invalid, oversize, or conflicting class marker."""
+
+
+def parse_class_marker(text: str) -> str | None:
+    """Parse canonical `class: <name>` and legacy `task-class: <name>` markers outside code fences.
+
+    Returns the single validated class name (from `VALID_CLASSES`), or None when no marker is present.
+    Raises `ClassMarkerError` on non-string or oversize input, unknown class names, or conflicting markers.
+    """
+    if type(text) is not str:
+        raise ClassMarkerError("brief text must be a string")
+    try:
+        raw_size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ClassMarkerError("brief text is not valid UTF-8") from None
+    if raw_size > MAX_CLASS_MARKER_BYTES:
+        raise ClassMarkerError("brief text exceeds size limit")
+
+    found: set[str] = set()
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        match = _CLASS_MARKER_LINE.fullmatch(line)
+        if match is None:
+            continue
+        raw_value = match.group(1).strip().lower()
+        if not raw_value or _CLASS_NAME_SHAPE.fullmatch(raw_value) is None or raw_value not in VALID_CLASSES:
+            raise ClassMarkerError("unknown task class in marker")
+        found.add(raw_value)
+
+    if not found:
+        return None
+    if len(found) > 1:
+        raise ClassMarkerError("conflicting class markers in brief")
+    return next(iter(found))
 
 
 def route(task_class: str, mode: object) -> str:
@@ -357,10 +405,68 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     )
     parser.add_argument("--state", type=Path, default=None, help="hysteresis state (default ~/.local/state/safo)")
     parser.add_argument("--no-state", action="store_true", help="do not read or write the hysteresis state")
+    parser.add_argument(
+        "--client",
+        choices=("claude", "codex", "antigravity"),
+        default=None,
+        help="provider usage source to inspect (default: claude)",
+    )
+    parser.add_argument("--codex-home", type=Path, default=None, help="Codex home directory (default ~/.codex)")
+    parser.add_argument(
+        "--codex-cache",
+        type=Path,
+        default=None,
+        help="dedicated prompt-free Codex strict-0600 quota cache JSON (avoids reading rollout files)",
+    )
+    parser.add_argument(
+        "--codex-cyber-cache",
+        type=Path,
+        default=None,
+        help="dedicated strict-0600 Codex cyber-tier quota cache JSON (default: shares Codex reading)",
+    )
+    parser.add_argument(
+        "--agy-cache",
+        type=Path,
+        default=None,
+        help="Antigravity strict-0600 usage JSON cache (default ~/.cache/safo/antigravity-usage.json)",
+    )
+    parser.add_argument(
+        "--kimi-cache",
+        type=Path,
+        default=None,
+        help="Kimi strict-0600 usage JSON cache (used only with --allow-kimi and --data-class public)",
+    )
+    parser.add_argument("--balance", action="store_true", help="select the best pool across configured providers")
+    parser.add_argument("--task-class", default=None, help="task class for --balance")
+    parser.add_argument("--author-family", default=None, help="author model family for cross-family review checks")
+    parser.add_argument(
+        "--data-class",
+        choices=("public", "private", "internal"),
+        default="private",
+        help="data classification for --balance (default: private)",
+    )
+    parser.add_argument(
+        "--allow-kimi",
+        action="store_true",
+        help="opt in to Kimi pool eligibility for public data only (default: disabled)",
+    )
+    parser.add_argument(
+        "--local-available",
+        action="store_true",
+        help="mark the llm-local pool as healthy and available for --balance",
+    )
     json_output = False
     try:
         args = parser.parse_args(argv)
         json_output = args.json
+        if args.balance:
+            from safo import multipool
+
+            return multipool.run_balance_cli(args, now=now)
+        if args.client in ("codex", "antigravity"):
+            from safo import multipool
+
+            return multipool.run_client_cli(args, now=now)
         decision = read_decision(args.cache, args.state, no_state=args.no_state, now=now)
         output.write(sys.stdout, json.dumps(decision.__dict__) if args.json else format_line(decision))
     except SystemExit:
