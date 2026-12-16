@@ -9,7 +9,9 @@ safo-pace --client codex                           # Codex 5h/weekly rate limits
 safo-pace --client codex --codex-cache PATH        # dedicated prompt-free strict-0600 Codex quota cache
 safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
 safo-pace --balance --task-class implementer-specified --json
+safo-pace --balance --task-class security-review --author-family google --json
 safo-pace --balance --task-class security-review --author-family openai --json
+safo-pace --balance --task-class public-copy --data-class public --allow-kimi --kimi-cache PATH --json
 ```
 
 ## Provider-qualified usage sources
@@ -26,7 +28,12 @@ used percentage already implies `shift` or higher, in which case the lower-bound
 | `antigravity` | `agy-gemini`, `agy-sonnet-3p` | `google`, `anthropic` | Strict `0600` JSON cache (`~/.cache/safo/antigravity-usage.json`) or pure parser `parse_antigravity_usage` | Component-wise `O_NOFOLLOW`, `O_NONBLOCK`, exact mode `0600`, 256 KiB cap, depth/duplicate-key/non-finite caps |
 
 Antigravity reports two independent pools (`agy-gemini` from the Gemini 5h/weekly buckets, and `agy-sonnet-3p` from the
-third-party 5h/weekly buckets). Pressure on one bucket never masks headroom on the other.
+third-party 5h/weekly buckets). Buckets are validated independently per pool: pressure or a malformed bucket on one pool
+never masks headroom or discards a valid reading on the other.
+
+`collect_pool_readings` also populates `codex-cyber` from `--codex-cyber-cache` when provided, or from the
+freshness-validated Codex reading (since Codex Daybreak shares the Codex rate-limit envelope unless a separate cache is
+supplied), and reads `kimi` from `--kimi-cache` (strict `0600`, failing closed with `no-cache` when unset).
 
 ## Pool capabilities and balancing (`select_pool`)
 
@@ -44,7 +51,9 @@ Seven pools are modeled in `src/safo/multipool.py`:
 
 Selection rules:
 
-1. **`text-local`**: picks `llm-local` whenever it is healthy and available.
+1. **`text-local`**: picks `llm-local` whenever it is healthy and available. When `llm-local` is unavailable,
+   `select_pool` fails closed with `pool=None`, `mode=unknown`, and `reason=local-pool-unavailable` (never falling
+   through silently to a paid cloud pool).
 2. **Required `author_family` on review classes**: both cyber-tier review classes (`security-review` and all
    `CYBER_CLASSES`) and `second-review` require a validated `author_family` in `VALID_FAMILIES` (`local`, `google`,
    `anthropic`, `openai`, `moonshot`). Missing, empty, or invalid `author_family` fails closed with `pool=None`,
@@ -65,11 +74,14 @@ Selection rules:
 6. **Cross-family second review (`second-review`)**: every pool whose family equals `author_family` is skipped
    (`same-author-family`). If none remain, `select_pool` fails closed with `reason=no-independent-reviewer`.
 7. **5h headroom first (3 tiers), then lowest weekly pace**: pools in `lockdown` (5h or weekly >= 100%) or
-   `stale-lower-bound` (`available=False`) are skipped. Remaining pools are ranked in three 5h tiers before comparing
-   weekly pace: tier 0 confirmed cool 5h (`used < 85%`), tier 1 unknown/expired 5h (`five_hour is None`, never
-   fabricated as 0% cool), and tier 2 hot 5h (`used >= 85%`). Within the best non-empty tier, the lowest weekly pace
-   ratio (`used% / max(elapsed%, 5)`) wins, breaking ties by actual 5h usage (when known), lower weekly usage, and
-   deterministic pool order.
+   `stale-lower-bound` (`available=False`) are skipped. Each 5h window's own `captured_at` and `resets_at` are validated
+   independently (stale or future 5h rows are dropped to unknown, while a stale unexpired 100% 5h row still enforces
+   lockdown). Remaining pools are ranked in three 5h tiers before comparing weekly pace: tier 0 confirmed cool 5h
+   (`used < 85%` with known `resets_at`), tier 1 unknown/expired/missing-expiry 5h (never fabricated as 0% cool), and
+   tier 2 hot 5h (`used >= 85%`). Within the best non-empty tier, the lowest weekly pace ratio
+   (`used% / max(elapsed%, 5)`) wins, breaking ties by actual 5h usage (when known), lower weekly usage, and
+   deterministic pool order. For `mechanical`, any non-`hard`, non-5h-hot cloud pool is preferred; spillover to
+   `llm-local` happens only when every eligible cloud pool is `hard` or 5h-hot.
 
 ## Unified class marker (`parse_class_marker`)
 

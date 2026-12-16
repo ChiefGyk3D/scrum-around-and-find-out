@@ -911,3 +911,271 @@ def test_cli_balance_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert pace.run(["--balance", "--task-class", "text-local", "--local-available", *common], now=now) == 0
     line = capsys.readouterr().out
     assert line == "pool=llm-local family=local task_class=text-local mode=normal reason=local-preferred\n"
+
+    # Security review with Google author uses codex-cyber populated from the fresh Codex reading.
+    assert (
+        pace.run(
+            ["--balance", "--task-class", "security-review", "--author-family", "google", *common, "--json"], now=now
+        )
+        == 0
+    )
+    out_cyber = json.loads(capsys.readouterr().out)
+    assert (out_cyber["pool"], out_cyber["family"], out_cyber["reason"]) == (
+        "codex-cyber",
+        "openai",
+        "cyber-tier-pinned",
+    )
+
+
+def test_text_local_fails_closed_when_local_unavailable() -> None:
+    readings = {
+        "llm-local": multipool.PoolReading("llm-local", "local", "local", "unknown", "unavailable", available=False),
+        "codex-general": make_reading("codex-general", weekly_used=5, five_used=5),
+        "agy-gemini": make_reading("agy-gemini", weekly_used=5, five_used=5),
+    }
+    decision = multipool.select_pool("text-local", readings)
+    assert (decision.pool, decision.mode, decision.reason) == (None, "unknown", "local-pool-unavailable")
+
+
+def test_five_hour_without_resets_at_is_tier1_unknown_but_still_locks_down_at_100() -> None:
+    now = at(50)
+    no_reset_cool = multipool.evaluate_pool_reading(
+        "codex-general",
+        "codex",
+        five_hour=multipool.WindowUsage(10.0, None, multipool.FIVE_HOUR_SECONDS, now - 10),
+        weekly=multipool.WindowUsage(5.0, RESETS, pace.WEEK_SECONDS, now - 10),
+        now=now,
+        captured_at=now - 10,
+    )
+    assert no_reset_cool.available is True
+    confirmed = make_reading("agy-gemini", weekly_used=30, five_used=20)
+    decision = multipool.select_pool(
+        "implementer-specified",
+        {"codex-general": no_reset_cool, "agy-gemini": confirmed},
+    )
+    assert decision.pool == "agy-gemini"
+    assert dict(decision.skipped)["codex-general"] == "five-hour-unknown"
+
+    # 100% 5h with resets_at=None MUST still trigger lockdown.
+    no_reset_full = multipool.evaluate_pool_reading(
+        "codex-general",
+        "codex",
+        five_hour=multipool.WindowUsage(100.0, None, multipool.FIVE_HOUR_SECONDS, now - 10),
+        weekly=multipool.WindowUsage(5.0, RESETS, pace.WEEK_SECONDS, now - 10),
+        now=now,
+        captured_at=now - 10,
+    )
+    assert (no_reset_full.mode, no_reset_full.available) == ("lockdown", False)
+
+
+def test_claude_5h_row_freshness_validated_independently_of_weekly() -> None:
+    now = at(50)
+    # Fresh weekly, stale low 5h -> 5h dropped to None (cannot be treated as Tier 0 confirmed cool).
+    stale_low_5h = {
+        "windows": [
+            {"label": "wk", "used_percent": 20, "resets_at": RESETS, "captured_at": now - 10},
+            {"label": "5h", "used_percent": 5, "resets_at": now + 3600, "captured_at": now - 4000},
+        ]
+    }
+    r_stale = multipool.parse_claude_usage(stale_low_5h, now)
+    assert (r_stale.mode, r_stale.available) == ("normal", True)
+    assert r_stale.five_hour is None
+
+    # Fresh weekly, future 5h -> 5h dropped to None.
+    future_5h = {
+        "windows": [
+            {"label": "wk", "used_percent": 20, "resets_at": RESETS, "captured_at": now - 10},
+            {"label": "5h", "used_percent": 5, "resets_at": now + 3600, "captured_at": now + 600},
+        ]
+    }
+    r_future = multipool.parse_claude_usage(future_5h, now)
+    assert (r_future.mode, r_future.available) == ("normal", True)
+    assert r_future.five_hour is None
+
+    # Fresh weekly, stale unexpired 100% 5h -> still locks down via lower-bound rule.
+    stale_full_5h = {
+        "windows": [
+            {"label": "wk", "used_percent": 20, "resets_at": RESETS, "captured_at": now - 10},
+            {"label": "5h", "used_percent": 100, "resets_at": now + 3600, "captured_at": now - 4000},
+        ]
+    }
+    r_locked = multipool.parse_claude_usage(stale_full_5h, now)
+    assert (r_locked.mode, r_locked.available) == ("lockdown", False)
+
+
+def test_antigravity_malformed_bucket_only_invalidates_its_own_pool() -> None:
+    now = at(50)
+    # Malformed 3p bucket does NOT discard valid agy-gemini reading.
+    bad_3p = {
+        "status": "SUCCESS",
+        "captured_at": now - 10,
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "buckets": [
+                            {"id": "gemini-5h", "remaining_fraction": 0.9, "reset_time": iso(now + 3600)},
+                            {"id": "gemini-weekly", "remaining_fraction": 0.8, "reset_time": iso(RESETS)},
+                        ]
+                    },
+                    {
+                        "buckets": [
+                            {"id": "3p-5h", "remaining_fraction": 1.5, "reset_time": iso(now + 3600)},
+                            {"id": "3p-weekly", "remaining_fraction": 0.5, "reset_time": iso(RESETS)},
+                        ]
+                    },
+                ]
+            },
+        },
+    }
+    res1 = multipool.parse_antigravity_usage(json.dumps(bad_3p).encode(), now)
+    assert (res1["agy-gemini"].mode, res1["agy-gemini"].available) == ("normal", True)
+    assert (res1["agy-sonnet-3p"].mode, res1["agy-sonnet-3p"].reason, res1["agy-sonnet-3p"].available) == (
+        "unknown",
+        "bad-schema",
+        False,
+    )
+
+    # Vice versa: malformed gemini bucket does NOT discard valid agy-sonnet-3p reading.
+    bad_gem = {
+        "status": "SUCCESS",
+        "captured_at": now - 10,
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "buckets": [
+                            {"id": "gemini-weekly", "remaining_fraction": "oops", "reset_time": iso(RESETS)},
+                        ]
+                    },
+                    {
+                        "buckets": [
+                            {"id": "3p-5h", "remaining_fraction": 0.7, "reset_time": iso(now + 3600)},
+                            {"id": "3p-weekly", "remaining_fraction": 0.8, "reset_time": iso(RESETS)},
+                        ]
+                    },
+                ]
+            },
+        },
+    }
+    res2 = multipool.parse_antigravity_usage(json.dumps(bad_gem).encode(), now)
+    assert (res2["agy-gemini"].mode, res2["agy-gemini"].reason, res2["agy-gemini"].available) == (
+        "unknown",
+        "bad-schema",
+        False,
+    )
+    assert (res2["agy-sonnet-3p"].mode, res2["agy-sonnet-3p"].available) == ("normal", True)
+
+
+def test_mechanical_prefers_non_hard_cool_cloud_pool_before_spilling_to_local() -> None:
+    # codex-general is hard (86% at 90% elapsed -> pace 0.956x), agy-gemini is lean (55% at 50% -> pace 1.1x).
+    # Must pick non-hard cool agy-gemini instead of prematurely spilling to llm-local.
+    readings = {
+        "codex-general": make_reading("codex-general", weekly_used=86, five_used=20, elapsed_pct=90),
+        "agy-gemini": make_reading("agy-gemini", weekly_used=55, five_used=20, elapsed_pct=50),
+        "llm-local": multipool.PoolReading("llm-local", "local", "local", "normal", "ok", available=True),
+    }
+    assert readings["codex-general"].mode == "hard"
+    assert readings["agy-gemini"].mode == "lean"
+    d_cloud = multipool.select_pool("mechanical", readings)
+    assert (d_cloud.pool, d_cloud.reason) == ("agy-gemini", "balanced")
+    assert dict(d_cloud.skipped)["codex-general"] == "hard-mode"
+
+    # When EVERY eligible cloud pool is hard or 5h-hot, spill over to llm-local.
+    all_stressed = {
+        "codex-general": make_reading("codex-general", weekly_used=86, five_used=20, elapsed_pct=90),
+        "agy-gemini": make_reading("agy-gemini", weekly_used=20, five_used=90, elapsed_pct=50),
+        "llm-local": multipool.PoolReading("llm-local", "local", "local", "normal", "ok", available=True),
+    }
+    d_local = multipool.select_pool("mechanical", all_stressed)
+    assert (d_local.pool, d_local.reason) == ("llm-local", "local-spillover")
+
+
+def test_cli_balance_kimi_cache_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    now = at(50)
+    claude_cache = write_claude_cache(tmp_path / "claude.json", weekly_used=60, five_used=30, now=now)
+    kimi_cache = write_claude_cache(tmp_path / "kimi.json", weekly_used=5, five_used=5, now=now)
+    missing = tmp_path / "none"
+
+    # With --allow-kimi + --data-class public + valid 0600 --kimi-cache -> selects kimi.
+    assert (
+        pace.run(
+            [
+                "--balance",
+                "--task-class",
+                "public-copy",
+                "--data-class",
+                "public",
+                "--allow-kimi",
+                "--kimi-cache",
+                str(kimi_cache),
+                "--cache",
+                str(claude_cache),
+                "--codex-home",
+                str(missing),
+                "--agy-cache",
+                str(missing),
+                "--json",
+            ],
+            now=now,
+        )
+        == 0
+    )
+    out_ok = json.loads(capsys.readouterr().out)
+    assert (out_ok["pool"], out_ok["family"], out_ok["reason"]) == ("kimi", "moonshot", "balanced")
+
+    # Without --kimi-cache -> fails closed on kimi (skipped as no-cache), picks claude-code.
+    assert (
+        pace.run(
+            [
+                "--balance",
+                "--task-class",
+                "public-copy",
+                "--data-class",
+                "public",
+                "--allow-kimi",
+                "--cache",
+                str(claude_cache),
+                "--codex-home",
+                str(missing),
+                "--agy-cache",
+                str(missing),
+                "--json",
+            ],
+            now=now,
+        )
+        == 0
+    )
+    out_no_cache = json.loads(capsys.readouterr().out)
+    assert out_no_cache["pool"] == "claude-code"
+    assert out_no_cache["skipped"]["kimi"] == "no-cache"
+
+    # Private data with valid --kimi-cache -> still refuses kimi (public-data-only).
+    assert (
+        pace.run(
+            [
+                "--balance",
+                "--task-class",
+                "public-copy",
+                "--data-class",
+                "private",
+                "--allow-kimi",
+                "--kimi-cache",
+                str(kimi_cache),
+                "--cache",
+                str(claude_cache),
+                "--codex-home",
+                str(missing),
+                "--agy-cache",
+                str(missing),
+                "--json",
+            ],
+            now=now,
+        )
+        == 0
+    )
+    out_priv = json.loads(capsys.readouterr().out)
+    assert out_priv["pool"] == "claude-code"
+    assert out_priv["skipped"]["kimi"] == "public-data-only"

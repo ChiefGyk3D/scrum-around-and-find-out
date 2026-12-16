@@ -419,10 +419,22 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         help="dedicated prompt-free Codex strict-0600 quota cache JSON (avoids reading rollout files)",
     )
     parser.add_argument(
+        "--codex-cyber-cache",
+        type=Path,
+        default=None,
+        help="dedicated strict-0600 Codex cyber-tier quota cache JSON (default: shares Codex reading)",
+    )
+    parser.add_argument(
         "--agy-cache",
         type=Path,
         default=None,
         help="Antigravity strict-0600 usage JSON cache (default ~/.cache/safo/antigravity-usage.json)",
+    )
+    parser.add_argument(
+        "--kimi-cache",
+        type=Path,
+        default=None,
+        help="Kimi strict-0600 usage JSON cache (used only with --allow-kimi and --data-class public)",
     )
     parser.add_argument("--balance", action="store_true", help="select the best pool across configured providers")
     parser.add_argument("--task-class", default=None, help="task class for --balance")

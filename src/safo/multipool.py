@@ -34,12 +34,12 @@ import stat
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from safo import output, pace, trust
+from safo import bounded, output, pace, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -64,7 +64,7 @@ AGY_MAX_BYTES = 256 * 1024
 AGY_MAX_JSON_DEPTH = 16
 AGY_MAX_GROUPS = 16
 AGY_MAX_BUCKETS = 32
-MAX_INT_DIGITS = 20
+_MAX_SAFE_INT = 10**20
 
 _ROLLOUT_NAME = re.compile(r"rollout-[A-Za-z0-9._-]{1,200}\.jsonl")
 _DIGITS_NAME = re.compile(r"[0-9]{1,6}")
@@ -243,31 +243,22 @@ def _too_deep(data: bytes, max_depth: int) -> bool:
     return False
 
 
-def _no_constant(_name: str) -> Any:
-    raise ValueError("non-finite constant")
-
-
-def _parse_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("non-finite float")
-    return value
-
-
-def _parse_int(text: str) -> int:
-    digits = text[1:] if text.startswith("-") else text
-    if len(digits) > MAX_INT_DIGITS:
-        raise ValueError("integer exceeds digit limit")
-    return int(text)
-
-
-def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate key")
-        out[key] = value
-    return out
+def _validate_json_numbers(root: object) -> None:
+    """Reject non-finite floats (such as 1e400) and absurdly large integers anywhere in a parsed JSON tree."""
+    stack: list[object] = [root]
+    while stack:
+        item = stack.pop()
+        t = type(item)
+        if t is float:
+            if not math.isfinite(item):  # type: ignore[arg-type]
+                raise ValueError("non-finite float")
+        elif t is int:
+            if abs(item) >= _MAX_SAFE_INT:  # type: ignore[arg-type]
+                raise ValueError("integer exceeds digit limit")
+        elif t is dict:
+            stack.extend(item.values())  # type: ignore[attr-defined]
+        elif t is list:
+            stack.extend(item)  # type: ignore[arg-type]
 
 
 def _parse_strict_json(data: bytes, *, max_bytes: int, max_depth: int) -> object:
@@ -276,14 +267,9 @@ def _parse_strict_json(data: bytes, *, max_bytes: int, max_depth: int) -> object
     if _too_deep(data, max_depth):
         raise _StrictJsonError("unreadable")
     try:
-        text = data.decode("utf-8")
-        return json.loads(
-            text,
-            parse_constant=_no_constant,
-            parse_float=_parse_float,
-            parse_int=_parse_int,
-            object_pairs_hook=_unique_pairs,
-        )
+        doc = bounded.loads(data, limit=max_bytes)
+        _validate_json_numbers(doc)
+        return doc
     except (UnicodeError, ValueError, RecursionError):
         raise _StrictJsonError("unreadable") from None
 
@@ -349,10 +335,21 @@ def evaluate_pool_reading(
     if resets - now > pace.WEEK_SECONDS:
         return _unknown_reading(pool, provider, "resets-too-far", age=max(age, 0.0))
 
-    # Drop an expired 5h window so a past 5h spike cannot falsely lock down a fresh 5h window.
+    # Validate 5h window expiry and independent freshness. Drop expired, future, or stale 5h rows so they are never
+    # treated as confirmed cool; a stale unexpired 100% 5h row still enforces lockdown via the lower-bound rule.
     active_5h = five_hour
-    if active_5h is not None and active_5h.resets_at is not None and now >= active_5h.resets_at:
-        active_5h = None
+    if active_5h is not None:
+        if not math.isfinite(active_5h.captured_at):
+            active_5h = None
+        else:
+            five_age = now - active_5h.captured_at
+            five_expired = active_5h.resets_at is not None and now >= active_5h.resets_at
+            if five_expired or five_age < -pace.FUTURE_SKEW_SECONDS:
+                active_5h = None
+            elif five_age > pace.STALE_SECONDS:
+                if active_5h.used_percent >= pace.CAP_PCT:
+                    extra_full = True
+                active_5h = None
 
     clamped_age = max(age, 0.0)
     stale = age > pace.STALE_SECONDS
@@ -462,14 +459,17 @@ def _parse_windows_doc(data: object, now: float, *, pool: str, provider: str) ->
     if saw_5h and five_hour is None:
         return _unknown_reading(pool, provider, "bad-field")
 
-    # Preserve pace.py's rule that ANY window at >= 100% triggers lockdown regardless of 5h row presence.
+    # Preserve pace.py's rule that ANY other window at >= 100% triggers lockdown regardless of 5h row presence.
+    # 5h rows are validated for expiry and freshness inside evaluate_pool_reading.
+    five_labels = frozenset({"5h", "5hr", "five_hour"})
     extra_full = False
     for row in rows:
         used_other = _exact_num(row.get("used_percent"))
         if used_other is not None:
             if not 0.0 <= used_other <= pace.CAP_PCT:
                 return _unknown_reading(pool, provider, "used-out-of-range")
-            if used_other >= pace.CAP_PCT:
+            label = row.get("label")
+            if used_other >= pace.CAP_PCT and (type(label) is not str or label not in five_labels):
                 extra_full = True
 
     return evaluate_pool_reading(
@@ -715,18 +715,34 @@ def _walk_newest_rollouts(
     return [(rel, name) for _mt, rel, name in best], saw_untrusted
 
 
-def read_codex_cache(cache: Path, *, now: float | None = None) -> PoolReading:
+def read_codex_cache(cache: Path, *, now: float | None = None, pool: str = "codex-general") -> PoolReading:
     """Read a dedicated prompt-free strict-0600 Codex quota cache JSON file."""
     clock = time.time() if now is None else now
     try:
         raw, _mtime = _read_strict_0600_file(cache, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
-        return _unknown_reading("codex-general", "codex", err.reason)
+        return _unknown_reading(pool, "codex", err.reason)
     try:
         doc = _parse_strict_json(raw, max_bytes=AGY_MAX_BYTES, max_depth=AGY_MAX_JSON_DEPTH)
     except _StrictJsonError as err:
-        return _unknown_reading("codex-general", "codex", err.reason)
-    return _parse_windows_doc(doc, clock, pool="codex-general", provider="codex")
+        return _unknown_reading(pool, "codex", err.reason)
+    return _parse_windows_doc(doc, clock, pool=pool, provider="codex")
+
+
+def read_kimi_usage(cache: Path | None = None, *, now: float | None = None) -> PoolReading:
+    """Read a strict-0600 Kimi quota cache JSON file; fails closed with `no-cache` when unset."""
+    if cache is None:
+        return _unknown_reading("kimi", "kimi", "no-cache")
+    clock = time.time() if now is None else now
+    try:
+        raw, _mtime = _read_strict_0600_file(cache, limit=AGY_MAX_BYTES)
+    except _FileReadError as err:
+        return _unknown_reading("kimi", "kimi", err.reason)
+    try:
+        doc = _parse_strict_json(raw, max_bytes=AGY_MAX_BYTES, max_depth=AGY_MAX_JSON_DEPTH)
+    except _StrictJsonError as err:
+        return _unknown_reading("kimi", "kimi", err.reason)
+    return _parse_windows_doc(doc, clock, pool="kimi", provider="kimi")
 
 
 def read_codex_rollout_file(path: Path, *, now: float | None = None) -> PoolReading:
@@ -980,6 +996,7 @@ def parse_antigravity_usage(
         "agy-gemini": {},
         "agy-sonnet-3p": {},
     }
+    pool_errors: dict[str, str] = {}
     seen_ids: set[str] = set()
     for group in groups:
         if type(group) is not dict:
@@ -996,21 +1013,26 @@ def parse_antigravity_usage(
             target = _agy_bucket_target(bid)
             if target is None:
                 continue
+            pool_name, kind = target
             if bid in seen_ids:
-                return _agy_unknown_pair("bad-schema")
+                pool_errors[pool_name] = "bad-schema"
+                continue
             seen_ids.add(bid)
+            if pool_name in pool_errors:
+                continue
 
             rem = _parse_agy_fraction(bucket.get("remaining_fraction"))
             if rem is None:
-                return _agy_unknown_pair("bad-schema")
+                pool_errors[pool_name] = "bad-schema"
+                continue
             reset_raw = bucket.get("reset_time")
             resets_at: float | None = None
             if reset_raw is not None:
                 resets_at = _parse_iso_timestamp(reset_raw)
                 if resets_at is None or resets_at > now + MAX_RESET_HORIZON_S:
-                    return _agy_unknown_pair("bad-schema")
+                    pool_errors[pool_name] = "bad-schema"
+                    continue
 
-            pool_name, kind = target
             used_pct = min(100.0, max(0.0, round((1.0 - rem) * 100.0, 2)))
             window_seconds = FIVE_HOUR_SECONDS if kind == "5h" else pace.WEEK_SECONDS
             buckets_by_pool[pool_name][kind] = WindowUsage(
@@ -1025,6 +1047,9 @@ def parse_antigravity_usage(
 
     result: dict[str, PoolReading] = {}
     for pool_name in ("agy-gemini", "agy-sonnet-3p"):
+        if pool_name in pool_errors:
+            result[pool_name] = _unknown_reading(pool_name, "antigravity", pool_errors[pool_name])
+            continue
         wins = buckets_by_pool[pool_name]
         result[pool_name] = evaluate_pool_reading(
             pool_name,
@@ -1061,7 +1086,10 @@ def collect_pool_readings(
     claude_cache: Path | None = None,
     codex_home: Path | None = None,
     codex_cache: Path | None = None,
+    codex_cyber_cache: Path | None = None,
+    codex_cyber_reading: PoolReading | None = None,
     agy_cache: Path | None = None,
+    kimi_cache: Path | None = None,
     local_available: bool = False,
     kimi_reading: PoolReading | None = None,
     now: float | None = None,
@@ -1069,10 +1097,21 @@ def collect_pool_readings(
 ) -> dict[str, PoolReading]:
     """Collect current local usage readings for every configured pool without touching the network."""
     clock = time.time() if now is None else now
-    readings: dict[str, PoolReading] = {
+    codex_general = read_codex_usage(codex_home, codex_cache=codex_cache, now=clock, env=env)
+    if codex_cyber_reading is not None:
+        codex_cyber = codex_cyber_reading
+    elif codex_cyber_cache is not None:
+        codex_cyber = read_codex_cache(codex_cyber_cache, now=clock, pool="codex-cyber")
+    else:
+        # Codex Daybreak shares the Codex rate-limit envelope unless a separate cache is provided.
+        codex_cyber = replace(codex_general, pool="codex-cyber")
+    kimi = kimi_reading if kimi_reading is not None else read_kimi_usage(kimi_cache, now=clock)
+    return {
         "claude-code": read_claude_usage(claude_cache, now=clock, env=env),
-        "codex-general": read_codex_usage(codex_home, codex_cache=codex_cache, now=clock, env=env),
+        "codex-general": codex_general,
+        "codex-cyber": codex_cyber,
         **read_antigravity_usage(agy_cache, now=clock, env=env),
+        "kimi": kimi,
         "llm-local": PoolReading(
             pool="llm-local",
             provider="local",
@@ -1082,9 +1121,6 @@ def collect_pool_readings(
             available=bool(local_available),
         ),
     }
-    if kimi_reading is not None:
-        readings["kimi"] = kimi_reading
-    return readings
 
 
 def _parse_valid_family(author_family: object) -> str | None:
@@ -1103,10 +1139,14 @@ def _is_lockdown(reading: PoolReading) -> bool:
 
 
 def _five_hour_tier(reading: PoolReading, hot_pct: float) -> int:
-    """3-tier 5h headroom classification: 0 confirmed cool, 1 unknown (None), 2 hot."""
+    """3-tier 5h headroom classification: 0 confirmed cool (with resets_at), 1 unknown, 2 hot."""
     if reading.five_hour is None:
         return 1
-    return 2 if reading.five_hour.used_percent >= hot_pct else 0
+    if reading.five_hour.used_percent >= hot_pct:
+        return 2
+    if reading.five_hour.resets_at is None:
+        return 1
+    return 0
 
 
 def _is_5h_hot(reading: PoolReading, hot_pct: float) -> bool:
@@ -1127,7 +1167,7 @@ def _rank_key(
     """Rank by 5h tier (0 cool < 1 unknown < 2 hot), weekly pace, actual 5h (never 0%), weekly%, order."""
     tier = _five_hour_tier(reading, five_hour_hot_pct)
     pace_score = _weekly_pace_score(reading)
-    five_tie = reading.five_hour.used_percent if reading.five_hour is not None else float("inf")
+    five_tie = reading.five_hour.used_percent if (reading.five_hour is not None and tier != 1) else float("inf")
     week_pct = reading.weekly.used_percent if reading.weekly is not None else float("inf")
     pos = order.index(pool) if pool in order else len(order)
     return (tier, pace_score, five_tie, week_pct, pos)
@@ -1329,7 +1369,21 @@ def select_pool(
                 candidates=("llm-local",),
                 skipped=tuple(sorted(skipped.items())),
             )
-        skipped["llm-local"] = "unavailable"
+        if local_reading is not None and _is_lockdown(local_reading):
+            skipped["llm-local"] = "lockdown"
+        elif local_reading is not None and local_reading.reason not in ("", "ok"):
+            skipped["llm-local"] = local_reading.reason
+        else:
+            skipped["llm-local"] = "unavailable"
+        return BalanceDecision(
+            pool=None,
+            family=None,
+            task_class=task_class,
+            reason="local-pool-unavailable",
+            mode="unknown",
+            candidates=(),
+            skipped=tuple(sorted(skipped.items())),
+        )
 
     requires_network = task_class in NETWORK_CLASSES
     eligible: list[str] = []
@@ -1360,20 +1414,38 @@ def select_pool(
             continue
         eligible.append(pool)
 
-    # For `mechanical`, try cloud pools unless all cloud pools are hard/5h-hot or unavailable.
+    # For `mechanical`, prefer any eligible cloud pool that is both non-hard and non-5h-hot;
+    # spill over to `llm-local` only when no eligible cloud pool is both non-hard and non-5h-hot.
     if task_class == "mechanical" and "llm-local" in eligible:
         cloud_only = [p for p in eligible if p != "llm-local"]
+        non_hard_cool: list[str] = []
+        cloud_skipped: dict[str, str] = {}
+        for pool in cloud_only:
+            reading = readings.get(pool)
+            if reading is None:
+                cloud_skipped[pool] = "no-reading"
+                continue
+            if _is_lockdown(reading):
+                cloud_skipped[pool] = "lockdown"
+                continue
+            if not reading.available or reading.mode == "unknown":
+                cloud_skipped[pool] = reading.reason or "unavailable"
+                continue
+            if _is_5h_hot(reading, float(five_hour_hot_pct)):
+                cloud_skipped[pool] = "five-hour-hot"
+                continue
+            if reading.mode == "hard":
+                cloud_skipped[pool] = "hard-mode"
+                continue
+            non_hard_cool.append(pool)
+        skipped.update(cloud_skipped)
         chosen_cloud, ranked_cloud = _pick_best_pool(
-            cloud_only,
+            non_hard_cool,
             readings,
             skipped,
             five_hour_hot_pct=float(five_hour_hot_pct),
         )
-        if (
-            chosen_cloud is not None
-            and readings[chosen_cloud].mode != "hard"
-            and not _is_5h_hot(readings[chosen_cloud], float(five_hour_hot_pct))
-        ):
+        if chosen_cloud is not None:
             return BalanceDecision(
                 pool=chosen_cloud,
                 family=POOL_FAMILIES[chosen_cloud],
@@ -1390,7 +1462,7 @@ def select_pool(
             task_class=task_class,
             reason="local-spillover",
             mode=local_mode,
-            candidates=("llm-local", *ranked_cloud),
+            candidates=("llm-local",),
             skipped=tuple(sorted(skipped.items())),
         )
 
@@ -1482,7 +1554,9 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
         claude_cache=args.cache,
         codex_home=args.codex_home,
         codex_cache=getattr(args, "codex_cache", None),
+        codex_cyber_cache=getattr(args, "codex_cyber_cache", None),
         agy_cache=args.agy_cache,
+        kimi_cache=getattr(args, "kimi_cache", None),
         local_available=bool(args.local_available),
         now=clock,
     )
