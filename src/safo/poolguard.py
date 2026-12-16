@@ -43,10 +43,11 @@ import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from datetime import datetime
+from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
-from safo import bounded
+from safo import bounded, highwater
 
 POOL_GEMINI = "agy-gemini"
 POOL_SONNET = "agy-sonnet-3p"
@@ -325,12 +326,31 @@ _AGY_WINDOWS = {
 _PLAIN_WINDOWS = {"weekly": "weekly", "wk": "weekly", "5h": "five_hour", "five-hour": "five_hour"}
 
 
-def _set(usage: Usage, pool: str, field: str, pct: float | None) -> None:
+_Readings = dict[str, dict[str, tuple[float, object]]]  # used percent and absolute reset per selected window
+
+
+def _reset_at(raw: object) -> object:
+    if not isinstance(raw, Mapping):
+        return None
+    if "resets_at" in raw:
+        return raw["resets_at"]
+    # Antigravity supplies an ISO timestamp. Never infer a reset from a relative countdown.
+    value = raw.get("reset_time")
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _set(usage: _Readings, pool: str, field: str, pct: float | None, raw: object) -> None:
     if pct is not None:
-        usage.setdefault(pool, {}).setdefault(field, pct)
+        usage.setdefault(pool, {}).setdefault(field, (pct, _reset_at(raw)))
 
 
-def _read_antigravity(node: Mapping[str, Any], now: float, limit: int, usage: Usage) -> None:
+def _read_antigravity(node: Mapping[str, Any], now: float, limit: int, usage: _Readings) -> None:
     rows: list[tuple[str, object]] = []
     windows = node.get("windows")
     if isinstance(windows, list):
@@ -343,10 +363,10 @@ def _read_antigravity(node: Mapping[str, Any], now: float, limit: int, usage: Us
     for label, raw in rows:
         target = _AGY_WINDOWS.get(label)
         if target is not None:
-            _set(usage, target[0], target[1], _fresh_pct(raw, node, now, limit))
+            _set(usage, target[0], target[1], _fresh_pct(raw, node, now, limit), raw)
 
 
-def _read_plain(node: Mapping[str, Any], pool: str, now: float, limit: int, usage: Usage) -> None:
+def _read_plain(node: Mapping[str, Any], pool: str, now: float, limit: int, usage: _Readings) -> None:
     """Claude and Codex shapes: `weekly`/`five_hour`/`5h`/`wk` entries, or a `windows` list of labelled rows."""
     rows: list[tuple[str, object]] = []
     windows = node.get("windows")
@@ -359,10 +379,10 @@ def _read_plain(node: Mapping[str, Any], pool: str, now: float, limit: int, usag
     for label, raw in rows:
         field = _PLAIN_WINDOWS.get(label)
         if field is not None:
-            _set(usage, pool, field, _fresh_pct(raw, node, now, limit))
+            _set(usage, pool, field, _fresh_pct(raw, node, now, limit), raw)
 
 
-def _read_snapshot(doc: object, now: float, limit: int, usage: Usage) -> None:
+def _read_snapshot(doc: object, now: float, limit: int, usage: _Readings) -> None:
     if not isinstance(doc, Mapping):
         return
     quota = doc.get("quota", doc)
@@ -380,7 +400,7 @@ def _read_snapshot(doc: object, now: float, limit: int, usage: Usage) -> None:
 
 
 def _agy_cache_node(doc: object, mtime: float) -> Mapping[str, Any] | None:
-    """The cache is either FAFO's quota shape or raw `agy usage --json`; the file time dates a raw reading."""
+    """The cache is either FAFO's quota shape or raw `agy usage --json`; the file time dates an undated reading."""
     if not isinstance(doc, dict):
         return None
     command = doc.get("command")
@@ -392,12 +412,12 @@ def _agy_cache_node(doc: object, mtime: float) -> Mapping[str, Any] | None:
             buckets = group.get("buckets") if isinstance(group, dict) else None
             for bucket in buckets[:32] if isinstance(buckets, list) else []:
                 if isinstance(bucket, dict):
-                    rows.append({**bucket, "as_of": mtime})
+                    rows.append({**bucket, "as_of": doc.get("captured_at", mtime)})
         return {"windows": rows}
-    return {"as_of": mtime, **doc}
+    return {"as_of": doc.get("captured_at", mtime), **doc}
 
 
-def _fill_from_cache(path: str, pools: Sequence[str], now: float, limit: int, usage: Usage, *, agy: bool) -> None:
+def _fill_from_cache(path: str, pools: Sequence[str], now: float, limit: int, usage: _Readings, *, agy: bool) -> None:
     try:
         raw, mtime = _read_file(path, CACHE_MAX_BYTES, private=True)
         doc = bounded.loads(raw, CACHE_MAX_BYTES)
@@ -408,7 +428,7 @@ def _fill_from_cache(path: str, pools: Sequence[str], now: float, limit: int, us
         if node is not None:
             _read_antigravity(node, now, limit, usage)
     elif isinstance(doc, dict):
-        _read_plain({"as_of": mtime, **doc}, pools[0], now, limit, usage)
+        _read_plain({"as_of": doc.get("captured_at", mtime), **doc}, pools[0], now, limit, usage)
 
 
 def default_snapshot_paths(home: str) -> tuple[str, ...]:
@@ -427,7 +447,7 @@ def default_snapshot_paths(home: str) -> tuple[str, ...]:
 def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
     """Fresh used percents per pool. FAFO snapshot first, the two cache files fill any pool field still missing."""
     limit = cfg.stale_seconds
-    usage: Usage = {}
+    usage: _Readings = {}
     paths = (cfg.snapshot_path,) if cfg.snapshot_path else default_snapshot_paths(home)
     for path in paths:
         try:
@@ -446,7 +466,14 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
         _fill_from_cache(f"{home}/.cache/safo/claude-usage.json", (POOL_CLAUDE,), now, limit, usage, agy=False)
     if missing((POOL_GEMINI, POOL_SONNET)):
         _fill_from_cache(f"{home}/.cache/safo/agy-usage.json", (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
-    return usage
+    # Only the first fresh reading for each field may update its high-water mark.
+    directory = Path(home) / ".local" / "state" / "safo"
+    return {
+        pool: {
+            field: highwater.clamp(directory, pool, field, pct, reset, now) for field, (pct, reset) in windows.items()
+        }
+        for pool, windows in usage.items()
+    }
 
 
 # -- the balance decision ----------------------------------------------------------------------------------------------
