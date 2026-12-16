@@ -94,4 +94,4 @@ Pre-flight checks stop at the first refusal with exit `2` and make no `claude` c
 
 ## Portable edition note
 
-The sister project (Strategic-Herding-of-IT-Tasks, SHIT) can adopt this runner as a configurable port: make the model names per class, allowed prompt/worktree roots, and weekly pace policy configurable rather than pinning SAFO's `claude-sonnet-5-5` / `claude-haiku-5-5` models and `~/.gemini/antigravity-cli/brain` path.
+The sister project (Strategic-Herding-of-IT-Tasks, SHIT) can adopt this runner as a configurable port: make the model names per class, allowed prompt/worktree roots, and weekly pace policy configurable rather than pinning SAFO's `claude-sonnet-5-5` / `claude-haiku-5-5` models and Antigravity CLI scratch path.
