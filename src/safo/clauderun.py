@@ -23,7 +23,9 @@ Pre-flight checks (stop at first refusal with exit 2 and NO claude call):
    Must be valid UTF-8 with no NUL bytes. Scanned for secret shapes and entries of `~/.config/safo/claude-deny.txt`.
 2. Brief discipline and weekly pace: requires a valid `issue:` line (`owner/repo#N` or `KEY-N`), a local-LLM step
    (`safo local run` or `llm-local`) or a `local-llm: n/a - <reason>` line with a real reason, no cyber-tier env
-   override, and local Claude weekly pace not in `lockdown`.
+   override, and local Claude weekly pace not in `lockdown` (fails closed on any reader exception or corrupt,
+   unreadable, untrusted, oversize, invalid, stale, or rolled-over cache; an absent cache `no-cache` records
+   `pace_mode="unknown"` and proceeds).
 3. Worktree (for `implementer`, `transcriber`, `review`): reuses `safo.codexrun`'s linked git worktree, `.git` file,
    path-chain, repository/submodule gitconfig allowlist, and (for `implementer` and `transcriber`) sealed clean-tree
    checks, re-checked by device/inode right before launch.
@@ -33,15 +35,18 @@ Pre-flight checks (stop at first refusal with exit 2 and NO claude call):
 5. Execution: allowlisted child environment with `SAFO_ENVELOPE_VERSION=1`, `SAFO_ROLE`, `SAFO_PROVIDER=anthropic`,
    `SAFO_MODEL`, `SAFO_RUN_ID` (32-hex) and optional validated `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`,
    and no `GH_*` or `*_API_KEY` variables. Runs `claude -p ... --` with stdin from a private copy of the exact
-   scanned bytes, in its own session, under a hard timeout (default 1800 s, max 3600 s) that kills the whole process
-   group on expiry (exit 124).
-6. Ledger and result: writes a `started` row to `~/.local/state/safo/claude-runs.jsonl` (0600, flock-protected) BEFORE
-   launching Claude (no row, no run), saves stdout to `~/.local/state/safo/claude-runs/<run>.txt` (0600), detects
-   empty/missing/short did-not-start output (exit 60), writes a `finished` row (exit 50 if closing write fails), and
-   prints one summary line to stdout.
+   scanned bytes, in its own session, under a hard timeout (default 1800 s, max 3600 s) and `SIGTERM` handler that
+   kill the whole process group (exit 124 on timeout, exit 143 on `SIGTERM`).
+6. Ledger and result: opens `~/.local/state/safo/claude-runs.jsonl` with `O_NOFOLLOW | O_NONBLOCK`, verifies regular
+   private file with single hard link, acquires a bounded non-blocking `flock` (5 s), rolls back any partial write via
+   `ftruncate`, writes a `started` row BEFORE launching Claude (no row, no run), saves stdout to
+   `~/.local/state/safo/claude-runs/<run>.txt` (0600), detects empty/missing/short did-not-start output (exit 60),
+   writes a `finished` row (exit 50 if closing write fails), and prints one summary line to stdout with bounded line
+   counting (capped at 8 MiB).
 
 Exit codes: 0 done; 2 refused or could not start (nothing ran); 30 claude failed; 50 ran but closing ledger row
-failed; 60 incomplete (claude exited 0 with empty/missing/unreadable/did-not-start result); 124 timed out.
+failed; 60 incomplete (claude exited 0 with empty/missing/unreadable/did-not-start result); 124 timed out;
+143 terminated by SIGTERM.
 """
 
 from __future__ import annotations
@@ -80,6 +85,7 @@ EXIT_CLAUDE_FAILED = 30
 EXIT_UNRECORDED = 50
 EXIT_INCOMPLETE = 60
 EXIT_TIMEOUT = 124
+EXIT_TERMINATED = 128 + int(signal.SIGTERM)  # 143
 
 SONNET_MODEL = "claude-sonnet-5-5"
 HAIKU_MODEL = "claude-haiku-5-5"
@@ -98,6 +104,9 @@ FORBIDDEN_MODEL_MARKERS = ("opus", "fable")
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 3600
 MAX_PROMPT_BYTES = 512 * 1024
+MAX_RESULT_SCAN_BYTES = 8 * 1024 * 1024
+LEDGER_LOCK_TIMEOUT = 5.0
+LEDGER_LOCK_POLL = 0.02
 DID_NOT_START_MAX = codexrun.DID_NOT_START_MAX
 DID_NOT_START = codexrun.DID_NOT_START
 
@@ -108,6 +117,7 @@ SCRATCH_NAME = "claude-run-scratch"
 DENY_LIST = (".config", "safo", "claude-deny.txt")
 CONFIG_FILE = (".config", "safo", "claude-run.json")
 ALLOWED_CONFIG_KEYS = frozenset({"claude", "claude_config_dir"})
+ALLOWED_PACE_MODES = frozenset({"normal", "shift", "lean", "hard"})
 
 LOCAL_STEP_MARKERS = ("safo local run", "llm-local")
 LOCAL_NA_LINE = re.compile(r"(?im)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*(?=[^\r\n]*[A-Za-z0-9])\S[^\r\n]*$")
@@ -117,6 +127,10 @@ class ClaudeRunError(SafoError):
     """A refusal or a failure to start; nothing was sent to claude."""
 
     exit_code = EXIT_REFUSED
+
+
+class _TerminatedError(Exception):
+    """Internal sentinel raised by the SIGTERM handler while a child worker is running."""
 
 
 @dataclass(frozen=True)
@@ -302,7 +316,9 @@ def deny_entries(home: str) -> list[str]:
     if len(raw) > 65536:
         raise ClaudeRunError("the private deny list is not a plain private file; nothing was run")
     text = raw.decode("utf-8", "replace")
-    return [line.strip().lower() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    return [
+        stripped.lower() for line in text.splitlines() if (stripped := line.strip()) and not stripped.startswith("#")
+    ]
 
 
 def scan_prompt(prompt: Prompt, home: str) -> None:
@@ -344,18 +360,31 @@ def check_brief(prompt: Prompt) -> None:
         )
 
 
-def current_pace_mode(home: str) -> str:
-    """Read local Claude weekly pace cache under `home` without touching the network or mutating hysteresis state."""
+def read_pace_mode(home: str) -> str:
+    """Read local Claude weekly pace cache under `home` without touching the network or mutating hysteresis state.
+
+    Fails closed on `lockdown`, any reader exception, and any unusable cache (`unreadable`, `untrusted-path`,
+    `too-large`, invalid fields, `stale`, `rolled-over`). Only a valid non-lockdown mode (`normal`..`hard`) or a
+    genuinely absent cache file (`no-cache`, on hosts where Claude weekly pace is not tracked) is allowed to proceed.
+    """
     env = {"HOME": home}
+    cache_path = pace.default_cache_path(env)
+    state_path = pace.default_state_path(env)
     try:
-        decision = pace.read_decision(
-            cache=pace.default_cache_path(env),
-            state=pace.default_state_path(env),
-            persist=False,
-        )
+        decision = pace.read_decision(cache=cache_path, state=state_path, persist=False)
+    except Exception as err:
+        raise ClaudeRunError(
+            f"Claude weekly pace could not be checked ({type(err).__name__}); nothing was run"
+        ) from None
+    if decision.mode == "lockdown":
+        raise ClaudeRunError("Claude weekly pace is lockdown; nothing was run")
+    if decision.mode in ALLOWED_PACE_MODES:
         return decision.mode
-    except Exception:
+    if decision.mode == "unknown" and decision.reason == "no-cache" and not os.path.lexists(cache_path):
         return "unknown"
+    raise ClaudeRunError(
+        f"Claude weekly pace cache is unusable (mode={decision.mode}, reason={decision.reason}); nothing was run"
+    )
 
 
 # -- binary config, argv, environment --------------------------------------------------------------------------------
@@ -572,13 +601,13 @@ def open_ledger(home: str) -> int:
     try:
         fd = os.open(
             os.path.join(folder, LEDGER_NAME),
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             stat.S_IRUSR | stat.S_IWUSR,
         )
     except OSError as err:
         raise ClaudeRunError(f"the ledger cannot be opened ({err.strerror}); nothing was run") from None
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1:
         os.close(fd)
         raise ClaudeRunError("the ledger is not a plain private file; nothing was run")
     return fd
@@ -598,6 +627,7 @@ def ledger_row(
     parent_run_id: str | None = None,
     task_id: str | None = None,
     attempt: int | None = None,
+    wrote_empty_cwd: bool | None = None,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output."""
     spec = SPECS[cls]
@@ -624,19 +654,42 @@ def ledger_row(
         row["task_id"] = task_id
     if attempt is not None:
         row["attempt"] = attempt
+    if wrote_empty_cwd is not None:
+        row["wrote_empty_cwd"] = wrote_empty_cwd
     return row
 
 
-def append_row(fd: int, row: Mapping[str, object]) -> None:
+def _acquire_lock(fd: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OSError("timed out waiting for ledger lock") from None
+            time.sleep(min(LEDGER_LOCK_POLL, remaining))
+
+
+def append_row(fd: int, row: Mapping[str, object], *, lock_timeout: float | None = None) -> None:
     line = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    _acquire_lock(fd, LEDGER_LOCK_TIMEOUT if lock_timeout is None else lock_timeout)
     try:
-        offset = 0
-        while offset < len(line):
-            written = os.write(fd, line[offset:])
-            if written <= 0:
-                raise OSError("short write to ledger")
-            offset += written
+        start_size = os.fstat(fd).st_size
+        try:
+            offset = 0
+            while offset < len(line):
+                written = os.write(fd, line[offset:])
+                if written <= 0:
+                    raise OSError("short write to ledger")
+                offset += written
+            os.fsync(fd)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, start_size)
+                os.fsync(fd)
+            raise
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
@@ -679,16 +732,34 @@ def incomplete_reason(path: str) -> str:
     return ""
 
 
-def _lines(path: str) -> int:
+def _lines(path: str, *, max_bytes: int | None = None) -> int | None:
+    """Count lines up to `max_bytes`; returns None if the file exceeds the scan cap (guards huge/sparse files)."""
+    cap = MAX_RESULT_SCAN_BYTES if max_bytes is None else max_bytes
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return 0
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             return 0
-        with os.fdopen(os.dup(fd), "rb") as handle:
-            return sum(1 for _ in handle)
+        if st.st_size > cap:
+            return None
+        total = 0
+        lines = 0
+        last = b""
+        while total <= cap:
+            chunk = os.read(fd, min(65536, cap - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                return None
+            lines += chunk.count(b"\n")
+            last = chunk[-1:]
+        if total > 0 and last != b"\n":
+            lines += 1
+        return lines
     except OSError:
         return 0
     finally:
@@ -703,6 +774,10 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise _TerminatedError
+
+
 def run_claude(
     argv: Sequence[str],
     env: Mapping[str, str],
@@ -711,35 +786,51 @@ def run_claude(
     result_fd: int,
     stderr_path: str,
     timeout: int,
-) -> tuple[int, bool]:
-    """(claude exit code, timed out). Own process group; group killed on timeout and on completion."""
-    with (
-        os.fdopen(result_fd, "wb") as stdout,
-        open(stdin_path, "rb") as stdin,
-        open(stderr_path, "wb") as stderr,
-    ):
-        proc = subprocess.Popen(  # noqa: S603 - absolute claude, fixed argv, no shell, allow-list env, own group
-            list(argv),
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            cwd=cwd,
-            env=dict(env),
-            close_fds=True,
-            start_new_session=True,
-        )
-        try:
+) -> tuple[int, bool, bool]:
+    """(claude exit code, timed out, terminated by SIGTERM). Kills the whole process group on exit/timeout/SIGTERM."""
+    previous_handler: object = None
+    installed_sigterm = False
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        with contextlib.suppress(ValueError):
+            previous_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        with (
+            os.fdopen(result_fd, "wb") as stdout,
+            open(stdin_path, "rb") as stdin,
+            open(stderr_path, "wb") as stderr,
+        ):
+            proc = subprocess.Popen(  # noqa: S603 - absolute claude, fixed argv, no shell, allow-list env, own group
+                list(argv),
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                cwd=cwd,
+                env=dict(env),
+                close_fds=True,
+                start_new_session=True,
+            )
             code = proc.wait(timeout=timeout)
             _kill_group(proc.pid)
-            return code, False
-        except subprocess.TimeoutExpired:
+            return code, False, False
+    except subprocess.TimeoutExpired:
+        if proc is not None:
             _kill_group(proc.pid)
             proc.wait()
-            return -signal.SIGKILL, True
-        except BaseException:
+        return -signal.SIGKILL, True, False
+    except _TerminatedError:
+        if proc is not None:
             _kill_group(proc.pid)
             proc.wait()
-            raise
+        return -signal.SIGTERM, False, True
+    except BaseException:
+        if proc is not None:
+            _kill_group(proc.pid)
+            proc.wait()
+        raise
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_handler)  # type: ignore[arg-type]
 
 
 def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) -> int:
@@ -752,9 +843,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         refuse_env_override(cls, caller_env)
     except CyberTierError as err:
         raise ClaudeRunError(str(err)) from None
-    pace_mode = current_pace_mode(home)
-    if pace_mode == "lockdown":
-        raise ClaudeRunError("Claude weekly pace is lockdown; nothing was run")
+    pace_mode = read_pace_mode(home)
     worktree = ""
     identity: tuple[tuple[int, int], ...] = ()
     if spec.needs_worktree:
@@ -824,7 +913,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         fd_to_pass = result_fd
         result_fd = None  # ownership transfers to run_claude's os.fdopen
         try:
-            code, timed_out = run_claude(
+            code, timed_out, terminated = run_claude(
                 argv,
                 env,
                 root,
@@ -834,6 +923,9 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 args.timeout,
             )
         except OSError as err:
+            if result:
+                with contextlib.suppress(OSError):
+                    os.unlink(result)
             seconds = time.monotonic() - started
             with contextlib.suppress(OSError):
                 append_row(
@@ -856,21 +948,28 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             raise ClaudeRunError(f"claude could not be started ({err.strerror}); nothing was run") from None
         seconds = time.monotonic() - started
         reason = ""
-        if timed_out:
+        if terminated:
+            final = EXIT_TERMINATED
+        elif timed_out:
             final = EXIT_TIMEOUT
         elif code != 0:
             final = EXIT_CLAUDE_FAILED
         else:
             reason = incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
-        if empty and os.listdir(empty):
-            output.write(sys.stderr, "safo-claude-run: warning: the empty working folder was written to during the run")
+        wrote_empty: bool | None = None
+        if empty:
+            wrote_empty = bool(os.listdir(empty))
+            if wrote_empty:
+                output.write(
+                    sys.stderr, "safo-claude-run: warning: the empty working folder was written to during the run"
+                )
         finished_row = ledger_row(
             cls,
             prompt,
             pace_mode,
             final,
-            None if timed_out else code,
+            None if (timed_out or terminated) else code,
             seconds,
             dt.datetime.now(dt.UTC),
             run=run_id,
@@ -878,6 +977,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             parent_run_id=args.parent_run_id,
             task_id=args.task_id,
             attempt=args.attempt,
+            wrote_empty_cwd=wrote_empty,
         )
         try:
             append_row(ledger, finished_row)
@@ -896,10 +996,14 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             )
         elif timed_out:
             output.write(sys.stderr, f"safo-claude-run: timed out after {args.timeout} s; the process group was killed")
+        elif terminated:
+            output.write(sys.stderr, "safo-claude-run: terminated by SIGTERM; the process group was killed")
+        line_count = _lines(result)
+        lines_label = str(line_count) if line_count is not None else "capped"
         output.write(
             sys.stdout,
             f"safo-claude-run: run={run_id} class={cls} model={spec.model} exit={final} seconds={seconds:.0f} "
-            f"result={result} lines={_lines(result)}",
+            f"result={result} lines={lines_label}",
         )
         return final
     finally:

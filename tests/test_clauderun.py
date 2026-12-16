@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -19,7 +21,7 @@ from typing import Any
 import pytest
 
 from gitrepo import IDENTITY, git
-from safo import clauderun
+from safo import clauderun, pace
 
 PROMPT_CANARY = "CLAUDE-PROMPT-CANARY-8b4e"
 OUTPUT_CANARY = "CLAUDE-OUTPUT-CANARY-29fa"
@@ -51,6 +53,10 @@ elif mode == "no-start":
     sys.stdout.write("The worker failed to start because of an internal issue.\\n")
 elif mode == "long-quotes-no-start":
     sys.stdout.write("analysis line\\n" * 80 + "older log said: failed to start\\n")
+elif mode == "stray":
+    with open("stray.txt", "w") as handle:
+        handle.write("x\\n")
+    sys.stdout.write("{output} wrote stray\\n")
 elif mode == "sleep-group":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     with open(state + "/child.pid", "w") as handle:
@@ -670,3 +676,216 @@ def test_spec_table_guard_and_pyproject_script_entry() -> None:
 
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["scripts"]["safo-claude-run"] == "safo.clauderun:run"
+
+
+# -- 8. Round 1 hardening tests (CR-01..CR-06, Sonnet #3/#4/#5) ------------------------------------------------------
+
+
+def test_ledger_fifo_and_hardlink_refused_without_hanging(world: World) -> None:
+    state_dir = world.home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    ledger = state_dir / "claude-runs.jsonl"
+    os.mkfifo(ledger, 0o600)
+    t0 = time.monotonic()
+    assert go(world, "research") == 2
+    assert time.monotonic() - t0 < 2.0
+    assert world.calls() == []
+    ledger.unlink()
+
+    ledger.write_text("", encoding="utf-8")
+    ledger.chmod(0o600)
+    alias = state_dir / "claude-runs-link.jsonl"
+    os.link(ledger, alias)
+    assert go(world, "research") == 2
+    assert world.calls() == []
+
+
+def test_corrupt_unreadable_stale_or_erroring_pace_cache_fails_closed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = world.write_pace_cache(10.0)
+    cache.write_text("{corrupt json", encoding="utf-8")
+    refused(world, go(world, "research"))
+
+    world.write_pace_cache(10.0)
+    cache.chmod(0o666)
+    refused(world, go(world, "research"))
+    cache.chmod(0o600)
+
+    # Stale reading (> 30 min old) below shift threshold returns mode=unknown, reason=stale -> fail closed.
+    old = time.time() - 7200
+    cache.write_text(
+        json.dumps(
+            {
+                "captured_at": old,
+                "windows": [
+                    {
+                        "label": "weekly",
+                        "used_percent": 5.0,
+                        "resets_at": time.time() + 3 * 24 * 3600,
+                        "captured_at": old,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    refused(world, go(world, "research"))
+    cache.unlink()
+
+    # Reader exception must fail closed, never return "unknown".
+    monkeypatch.setattr(pace, "read_decision", lambda **_: (_ for _ in ()).throw(RuntimeError("boom")))
+    refused(world, go(world, "research"))
+
+
+def test_sigterm_kills_worker_group_writes_finished_ledger_and_cleans_scratch(world: World) -> None:
+    world.mode("sleep-group")
+    code_str = (
+        "import sys; from safo import clauderun; "
+        f"raise SystemExit(clauderun.main(['--class', 'research', '--prompt-file', {str(world.prompt)!r}], "
+        f"env={{'PATH': '/usr/bin:/bin'}}, home={str(world.home)!r}))"
+    )
+    proc = subprocess.Popen(  # noqa: S603 - test-controlled python invocation, no shell
+        [sys.executable, "-c", code_str],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )
+    pid_file = world.state / "child.pid"
+    deadline = time.monotonic() + 5.0
+    while not pid_file.exists() and time.monotonic() < deadline:
+        assert proc.poll() is None
+        time.sleep(0.05)
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=5)
+    assert proc.returncode == clauderun.EXIT_TERMINATED == 143
+
+    kill_deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < kill_deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive
+
+    rows = world.ledger_all()
+    assert len(rows) == 2
+    assert rows[0]["event"] == "started" and rows[1]["event"] == "finished"
+    assert rows[0]["run"] == rows[1]["run"]
+    assert rows[1]["exit"] == 143
+    assert rows[1]["claude_exit"] is None
+
+    scratch = world.home / ".local" / "state" / "safo" / "claude-run-scratch"
+    assert list(scratch.iterdir()) == []
+
+
+def test_ledger_lock_timeout_fails_bounded(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_dir = world.home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    ledger = state_dir / "claude-runs.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    ledger.chmod(0o600)
+    monkeypatch.setattr(clauderun, "LEDGER_LOCK_TIMEOUT", 0.1)
+
+    holder = os.open(ledger, os.O_RDWR)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        t0 = time.monotonic()
+        assert go(world, "research") == 2
+        assert time.monotonic() - t0 < 1.5
+        assert world.calls() == []
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+
+def test_lines_caps_huge_sparse_result_file_without_scanning(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sparse = tmp_path / "sparse.txt"
+    fd = os.open(sparse, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.ftruncate(fd, 64 * 1024 * 1024)
+    finally:
+        os.close(fd)
+    t0 = time.monotonic()
+    assert clauderun._lines(str(sparse)) is None
+    assert time.monotonic() - t0 < 0.2
+
+    normal = tmp_path / "normal.txt"
+    normal.write_text("one\ntwo\nthree", encoding="utf-8")
+    assert clauderun._lines(str(normal)) == 3
+    normal.write_text("one\ntwo\n", encoding="utf-8")
+    assert clauderun._lines(str(normal)) == 2
+
+    monkeypatch.setattr(clauderun, "MAX_RESULT_SCAN_BYTES", 4)
+    assert go(world, "research") == 0
+    assert "lines=capped" in capsys.readouterr().out
+
+
+def test_partial_ledger_write_is_truncated_back_to_valid_jsonl(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    fd = clauderun.open_ledger(str(world.home))
+    try:
+        clauderun.append_row(fd, {"run": "1", "event": "started"})
+        real_write = os.write
+        calls = {"n": 0}
+
+        def partial_then_fail(target_fd: int, data: bytes) -> int:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_write(target_fd, data[:12])
+            raise OSError("ENOSPC")
+
+        monkeypatch.setattr(os, "write", partial_then_fail)
+        with pytest.raises(OSError, match="ENOSPC"):
+            clauderun.append_row(fd, {"run": "2", "event": "finished"})
+    finally:
+        os.close(fd)
+
+    ledger = world.home / ".local" / "state" / "safo" / "claude-runs.jsonl"
+    lines = ledger.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"run": "1", "event": "started"}
+
+
+def test_popen_oserror_unlinks_empty_result_file(world: World) -> None:
+    bad = world.bin / "broken-claude"
+    bad.write_text("#!/nonexistent/safo-test-interpreter\n", encoding="utf-8")
+    bad.chmod(0o755)
+    world.configure({"claude": str(bad)})
+    assert go(world, "research") == 2
+    results_dir = world.home / ".local" / "state" / "safo" / "claude-runs"
+    assert list(results_dir.glob("*.txt")) == []
+    rows = world.ledger_all()
+    assert len(rows) == 2 and rows[1]["event"] == "finished" and rows[1]["exit"] == 2
+
+
+def test_research_records_wrote_empty_cwd_in_finished_ledger(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    assert go(world, "research") == 0
+    assert world.ledger_finished()[-1]["wrote_empty_cwd"] is False
+
+    world.mode("stray")
+    assert go(world, "research") == 0
+    assert world.ledger_finished()[-1]["wrote_empty_cwd"] is True
+    assert "empty working folder was written to" in capsys.readouterr().err
+
+
+def test_deny_list_ignores_indented_comments(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    deny = world.home / ".config" / "safo" / "claude-deny.txt"
+    deny.parent.mkdir(parents=True, exist_ok=True)
+    deny.write_text("   # indented comment\nRealDenyToken\n", encoding="utf-8")
+    deny.chmod(0o600)
+
+    ok_prompt = world.write_prompt(valid_prompt("note: # indented comment is fine\n"), "ok-comment.txt")
+    assert go(world, "research", prompt=ok_prompt) == 0
+
+    bad_prompt = world.write_prompt(valid_prompt("hit realdenytoken here\n"), "bad-deny.txt")
+    assert go(world, "research", prompt=bad_prompt) == 2
+    err = capsys.readouterr().err
+    assert "entry 1" in err and "realdenytoken" not in err.lower()

@@ -34,13 +34,13 @@ Every class pins its model, permission mode, envelope role, working root, and cl
 | `review` | `claude-sonnet-5-5` | `plan` | `reviewer` | `--worktree` | Optional |
 | `research` | `claude-sonnet-5-5` | `plan` | `worker` | Empty temp dir (refuses `--worktree`) | Not applicable |
 
-Claude is always launched with fixed flags:
+Claude is always launched with fixed flags (verified against Claude Code 2.1.348):
 
 ```sh
 claude -p --model <model> --permission-mode <mode> --permission-prompts none --output-format text --no-session-persistence --
 ```
 
-`--permission-prompts none` ensures any action that would prompt for approval is denied automatically instead of hanging an unattended worker. `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, and `--permission-mode bypassPermissions` are never passed. Opus, Fable, and cyber-tier models or flags are never allowed here.
+`--permission-prompts none` (verified against Claude Code 2.1.348) ensures any action that would prompt for approval is denied automatically instead of hanging an unattended worker. `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, and `--permission-mode bypassPermissions` are never passed. Opus, Fable, and cyber-tier models or flags are never allowed here.
 
 ## Configuration
 
@@ -57,17 +57,21 @@ claude -p --model <model> --permission-mode <mode> --permission-prompts none --o
 - `"claude_config_dir"` (optional): normalized absolute path to a real, existing, private directory owned by the current user (no symlinks), exported to the child as `CLAUDE_CONFIG_DIR`.
 - Any other key in `claude-run.json` is refused (models and permission modes stay pinned in code).
 
-Optional private deny list: `~/.config/safo/claude-deny.txt` (mode `0600`, one literal per line, `#` comments ignored). A match refuses the run with exit `2` and names only the entry number.
+Optional private deny list: `~/.config/safo/claude-deny.txt` (mode `0600`, one literal per line; `#` comments, including indented comments, are ignored). A match refuses the run with exit `2` and names only the entry number.
 
 ## Security boundaries
 
 Pre-flight checks stop at the first refusal with exit `2` and make no `claude` call:
 
 1. **Prompt file**: opened once with `O_NOFOLLOW | O_NONBLOCK`, verified via `fstat` and `/proc/self/fd` to be a regular file, owned by the current user, not group or world writable, single hard link, 1 byte to 512 KiB, valid UTF-8 with no NUL bytes, and inside `~/.local/share/<name>-dev/...`, `/tmp/claude-<uid>/...`, or `~/.gemini/antigravity-cli/brain/...`. Scanned for secret shapes and `~/.config/safo/claude-deny.txt` entries. A private copy of the exact scanned bytes is fed to `claude` on stdin.
-2. **Brief discipline and weekly pace**: requires a standalone `issue: owner/repo#N` or `issue: KEY-N` line, and either a local-LLM step (`safo local run` / `llm-local`) or a `local-llm: n/a - <reason>` line with an alphanumeric reason. Reads the local Claude weekly pace cache (`~/.cache/safo/claude-usage.json`, read-only, no network): records `pace_mode` in the ledger and refuses with exit `2` when `pace_mode == "lockdown"`. Refuses cyber-tier environment overrides via `safo.cyber_tier.refuse_env_override`.
+2. **Brief discipline and weekly pace**: requires a standalone `issue: owner/repo#N` or `issue: KEY-N` line, and either a local-LLM step (`safo local run` / `llm-local`) or a `local-llm: n/a - <reason>` line with an alphanumeric reason. Reads the local Claude weekly pace cache (`~/.cache/safo/claude-usage.json`, read-only, no network):
+   - Valid non-lockdown modes (`normal`, `shift`, `lean`, `hard`) proceed and record `pace_mode` in the ledger.
+   - A genuinely absent cache (`reason == "no-cache"` with no file at the cache path) records `pace_mode="unknown"` and proceeds so hosts without Claude pace tracking are usable.
+   - `lockdown` (fresh or `stale-lower-bound`), any corrupt, unreadable, untrusted, oversize, invalid, stale, or rolled-over cache, or any reader exception fails closed with exit `2`.
+   Refuses cyber-tier environment overrides via `safo.cyber_tier.refuse_env_override`.
 3. **Worktree checks**: for `implementer`, `transcriber`, and `review`, reuses `safo-codex-run`'s linked git worktree, `.git` pointer, path-chain, repository/submodule `gitconfig` allowlist, and (for `implementer` and `transcriber`) sealed clean-tree checks. Re-verifies `(st_dev, st_ino)` of the worktree, `.git`, and git directory right before launch.
 4. **Allowlisted environment**: builds the child environment from scratch with a sanitized `PATH` (Claude binary directory plus `/usr/local/bin:/usr/bin:/bin`), `HOME` from the passwd database, optional `CLAUDE_CONFIG_DIR`, `LANG=C.UTF-8`, `LC_ALL=C.UTF-8`, private `TMPDIR`, hardened `GIT_CONFIG_*` settings, and SAFO envelope variables (`SAFO_ENVELOPE_VERSION=1`, `SAFO_ROLE`, `SAFO_PROVIDER=anthropic`, `SAFO_MODEL`, `SAFO_RUN_ID`, plus optional validated `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`). Caller credentials (`GH_*`, `*_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, secret-manager variables) and caller `SAFO_ROLE` are never forwarded.
-5. **Ledger and results**: appends a `started` JSONL row to `~/.local/state/safo/claude-runs.jsonl` (mode `0600`, `flock`-protected) before starting Claude (no row, no run), captures stdout directly to `~/.local/state/safo/claude-runs/<run>.txt` (mode `0600`), checks for empty, missing, unreadable, or short did-not-start notices, and appends a `finished` row with counts and prompt SHA-256 only (never prompt or output text).
+5. **Ledger, signals, and results**: opens `~/.local/state/safo/claude-runs.jsonl` (mode `0600`) with `O_NOFOLLOW | O_NONBLOCK`, verifies regular file ownership and `st_nlink == 1`, acquires a bounded non-blocking `flock` (5 s timeout), rolls back partial writes via `ftruncate` + `fsync`, and appends a `started` JSONL row before starting Claude (no row, no run). Captures stdout directly to `~/.local/state/safo/claude-runs/<run>.txt` (mode `0600`), unlinks the empty result file if `Popen` fails, checks for empty, missing, unreadable, or short did-not-start notices, caps line counting at 8 MiB (`lines=capped` above the cap to guard against huge or sparse files), records `wrote_empty_cwd` on `research` `finished` rows, and handles `SIGTERM` by killing the worker process group, closing the ledger with exit `143`, and cleaning up scratch directories.
 
 ## Exit codes
 
@@ -79,6 +83,7 @@ Pre-flight checks stop at the first refusal with exit `2` and make no `claude` c
 | `50` | Claude ran, but the closing ledger row could not be written. |
 | `60` | Incomplete: Claude exited `0`, but the result is empty, missing, unreadable, or a short (600 bytes or less) did-not-start notice. |
 | `124` | Timed out; the child process group was killed with `SIGKILL`. |
+| `143` | Terminated by `SIGTERM`; the child process group was killed with `SIGKILL` and the `finished` ledger row was written. |
 
 ## Residuals
 
@@ -86,3 +91,7 @@ Pre-flight checks stop at the first refusal with exit `2` and make no `claude` c
 - The worktree identity check narrows, but does not eliminate, a same-user race between pre-flight checks and child execution, and repository config modified while Claude is running is not blocked by `GIT_CONFIG_*` defaults for arbitrary `filter.*` or `diff.*.textconv` keys (same residual as [safo-codex-run](codex-run.md)).
 - The brief discipline check verifies the syntactic presence of an `issue:` reference and `local-llm:` marker offline; it does not contact GitHub to confirm the issue is open or probe Ollama.
 - The wrapper checks for empty or short did-not-start output (exit `60`), not whether an `implementer` or `transcriber` actually modified files or passed tests. The lead must still inspect diffs and run verification gates.
+
+## Portable edition note
+
+The sister project (Strategic-Herding-of-IT-Tasks, SHIT) can adopt this runner as a configurable port: make the model names per class, allowed prompt/worktree roots, and weekly pace policy configurable rather than pinning SAFO's `claude-sonnet-5-5` / `claude-haiku-5-5` models and `~/.gemini/antigravity-cli/brain` path.
