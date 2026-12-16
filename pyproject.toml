@@ -20,6 +20,7 @@ passkeys = ["cryptography==50.0.2"]  # Tier 2 passkey approvals only; hash-locke
 [project.scripts]
 safo-askpass = "safo.askpass:run"
 safo = "safo.cli:run"
+safo-claude-run = "safo.clauderun:run"
 safo-codex-run = "safo.codexrun:run"
 safo-activity = "safo.activity:run"
 safo-guard = "safo.guard:run"
