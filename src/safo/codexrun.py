@@ -94,6 +94,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import os
 import pwd
 import re
@@ -109,8 +110,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from safo import agentpolicy, gitconfig, output
+from safo import agentpolicy, dispatchcheck, gitconfig, output
 from safo.bounded import loads
+from safo.context import LocalContext
 from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
@@ -1378,11 +1380,36 @@ def _lines(path: str) -> int:
         return 0
 
 
+def dispatch_env(home: str) -> dict[str, str]:
+    """The only environment the dispatch check ever sees: the account's home and the fixed PATH. Nothing of the
+    caller's (GH_HOST, GH_REPO, GH_CONFIG_DIR, GH_*_TOKEN and the like) reaches the issue lookup."""
+    return {"HOME": home, "PATH": SAFE_PATH}
+
+
+def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
+    """#1102: the dispatch brief rules (issue line, model, local step, approval, paid service) run before codex starts,
+    the same rules the Agent-tool guard applies, judged on the model this class really runs. A deny, or any failure of
+    the check, refuses with nothing run. The check's PATH is this wrapper's fixed one, never the caller's, so a planted
+    `gh` cannot answer the issue lookup. The wrapper deliberately ignores the caller's environment (SAFO_AGENTS
+    included), so a caller cannot point it at a looser agents file: it reads the user-level
+    `~/.config/safo/agents.yaml` and `agents.local.yaml`, the same files the guard reads when SAFO_AGENTS is unset."""
+    ctx = LocalContext(io.StringIO(), dispatch_env(home), dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(agents="", agents_local="")
+    try:
+        text = prompt.data.decode("utf-8")  # strict, as the CLI reads a brief: invalid UTF-8 is a refusal
+    except UnicodeDecodeError:
+        raise CodexRunError("the dispatch check refused this brief: it is not valid UTF-8; nothing was run") from None
+    result = dispatchcheck.check_brief(ctx, args, "codex", SPECS[cls].model, text)
+    if not result.allowed:
+        raise CodexRunError("the dispatch check refused this brief: " + "; ".join(result.reasons) + "; nothing was run")
+
+
 def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) -> int:
     cls: str = args.cls
     spec = SPECS[cls]
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
+    require_dispatch_ok(prompt, cls, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
