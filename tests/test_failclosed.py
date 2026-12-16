@@ -318,6 +318,14 @@ def test_timeout_leaves_the_client_a_margin(tmp_path: Path) -> None:
     assert run_guard(tmp_path, "print('{}')\n", timeout="570").returncode == 0
 
 
+def test_client_timeout_defaults_and_antigravity_ceiling(tmp_path: Path) -> None:
+    assert failclosed.parse_args(["--client", "codex", "--", "guard"])[1] == 25.0
+    assert failclosed.parse_args(["--client", "antigravity", "--", "guard"])[1] == 10.0
+    assert_denied(run_guard(tmp_path, "print('{}')\n", client="antigravity", timeout="121"), "antigravity")
+    ok = run_guard(tmp_path, "print('{}')\n", client="antigravity", timeout="120")
+    assert ok.returncode == 0 and json.loads(ok.stdout) == {"decision": "allow"}
+
+
 def _argv(path: Path, timeout: str = "5") -> list[str]:
     return [
         sys.executable,

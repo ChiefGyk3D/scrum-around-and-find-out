@@ -9,7 +9,7 @@ hooks fail open on any non-zero exit code (including exit 2) and require exit 0 
 and the real guard:
 
     python3 -m safo.failclosed --client codex --timeout 25 -- <guard command and arguments>
-    python3 -m safo.failclosed --client antigravity --timeout 25 -- <guard command and arguments>
+    python3 -m safo.failclosed --client antigravity --timeout 10 -- <guard command and arguments>
 
 It hands the event on standard input to the guard (an argument vector, no shell), waits a bounded time, and answers the
 client itself:
@@ -32,8 +32,11 @@ For `--client codex`, the denial form is exit 2 with the reason on standard erro
 on standard output plus the same diagnostic line on standard error (live-verified on Antigravity CLI 1.5.31). If
 standard output cannot accept the complete deny JSON under `--client antigravity` (for example a closed or full pipe, or
 a partial allow write that failed mid-stream), the wrapper writes the diagnostic line to standard error and exits 2
-rather than returning 0 without a complete denial or appending corrupted JSON. Imports are standard library only, so a
-broken SAFO install cannot stop the wrapper itself from denying.
+rather than returning 0 without a complete denial or appending corrupted JSON. Timeout defaults and ceilings are
+per-client (Codex: default 25 s, max 570 s; Antigravity: default 10 s, max 120 s); configured Antigravity hooks must
+set an outer `timeout` strictly above `--timeout` so the wrapper can emit its exit-0 deny JSON before Antigravity kills
+it and fails open. Imports are standard library only, so a broken SAFO install cannot stop the wrapper itself from
+denying.
 
 Not covered: a failure before this program starts (the interpreter is missing or killed). The client sees that as a
 hook crash and fails open; a deployment that needs that closed puts a shell shim in front.
@@ -59,8 +62,12 @@ MAX_REASON_CHARS = 500
 DEFAULT_TIMEOUT = 25.0
 CLIENT_HOOK_TIMEOUT = 600.0  # Codex's default hook timeout
 # The wrapper must answer before the client gives up: keep a margin to kill the guard and write the denial. A hook
-# configured with a shorter client timeout needs a wrapper --timeout at least 30 seconds below it.
+# configured with a shorter client timeout needs a wrapper --timeout strictly below it.
 MAX_TIMEOUT = CLIENT_HOOK_TIMEOUT - 30.0
+ANTIGRAVITY_DEFAULT_TIMEOUT = 10.0
+ANTIGRAVITY_MAX_TIMEOUT = 120.0
+CLIENT_DEFAULT_TIMEOUT = {"codex": DEFAULT_TIMEOUT, "antigravity": ANTIGRAVITY_DEFAULT_TIMEOUT}
+CLIENT_MAX_TIMEOUT = {"codex": MAX_TIMEOUT, "antigravity": ANTIGRAVITY_MAX_TIMEOUT}
 WRITE_GRACE = 5.0  # an allow may be written up to this long after the guard deadline, still inside the margin
 DENY_WRITE_GRACE = 1.0  # bounded write budget for an Antigravity stdout denial
 CLIENTS = ("codex", "antigravity")
@@ -328,7 +335,8 @@ def _detect_client(argv: Sequence[str]) -> str:
 def parse_args(argv: Sequence[str]) -> tuple[str, float, bool, list[str]]:
     """A hand parser: argparse exits 2 on its own, which is right, but also prints its own text and can raise."""
     client: str | None = None
-    timeout, silent, rest = DEFAULT_TIMEOUT, False, list(argv)
+    timeout: float | None = None
+    silent, rest = False, list(argv)
     guard: list[str] = []
     while rest:
         word = rest.pop(0)
@@ -352,11 +360,13 @@ def parse_args(argv: Sequence[str]) -> tuple[str, float, bool, list[str]]:
             raise Denied("the wrapper was started with an argument it does not know")
     if client not in CLIENTS:
         raise Denied("the wrapper needs --client codex or --client antigravity")
-    if not 0 < timeout <= MAX_TIMEOUT:
-        raise Denied(f"the wrapper timeout must be above 0 and at most {MAX_TIMEOUT:g} seconds")
+    resolved_timeout = CLIENT_DEFAULT_TIMEOUT[client] if timeout is None else timeout
+    max_timeout = CLIENT_MAX_TIMEOUT[client]
+    if not 0 < resolved_timeout <= max_timeout:
+        raise Denied(f"the wrapper timeout must be above 0 and at most {max_timeout:g} seconds")
     if not guard:
         raise Denied("the wrapper was given no guard command")
-    return client, timeout, silent, guard
+    return client, resolved_timeout, silent, guard
 
 
 def write_bounded(fd: int, data: bytes, deadline: float) -> None:
