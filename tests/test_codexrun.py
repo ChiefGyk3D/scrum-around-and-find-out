@@ -17,7 +17,7 @@ import pytest
 
 from codexrundata import OUTPUT_CANARY, PROMPT_CANARY, World, make_world
 from gitrepo import git, make_repo
-from safo import codexrun
+from safo import codexrun, trust
 
 
 @pytest.fixture(autouse=True)
@@ -1263,8 +1263,43 @@ def test_a_codex_home_that_is_unsafe_is_refused(world: World, tmp_path: Path) ->
 # -- 8. worktree: parents and identity ------------------------------------------------------------------------------
 
 
-def test_a_worktree_below_a_group_writable_parent_is_refused(world: World) -> None:
-    (world.dev / "agents").chmod(0o775)
+@pytest.mark.parametrize(
+    ("owner", "mode", "parent", "private", "accepted"),
+    [
+        (os.geteuid(), 0o775, False, True, True),
+        (os.geteuid(), 0o775, False, False, False),
+        (os.geteuid(), 0o777, False, True, False),
+        (os.geteuid(), 0o1777, True, True, False),
+        (os.geteuid() + 1, 0o775, True, True, False),
+        (0, 0o1777, True, False, True),
+        (0, 0o755, False, False, False),
+    ],
+)
+def test_worktree_directory_permissions(
+    monkeypatch: pytest.MonkeyPatch, owner: int, mode: int, parent: bool, private: bool, accepted: bool
+) -> None:
+    info = os.stat_result((stat.S_IFDIR | mode, 0, 0, 1, owner, 123, 0, 0, 0, 0))
+    monkeypatch.setattr(trust, "private_group", lambda gid: gid == 123 and private)
+    assert codexrun._trusted_worktree_dir(info, parent=parent) is accepted
+
+
+def test_private_group_worktree_directories_are_accepted(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    for directory in (world.worktree.parent, world.worktree, gitdir.parent, gitdir):
+        directory.chmod(0o775)
+    assert go(world, "review") == 0
+
+
+@pytest.mark.parametrize("target", ["parent", "worktree", "gitdir"])
+@pytest.mark.parametrize(("mode", "private"), [(0o775, False), (0o777, True)])
+def test_unsafe_worktree_directories_are_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, target: str, mode: int, private: bool
+) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: private)
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    directory = {"parent": world.worktree.parent, "worktree": world.worktree, "gitdir": gitdir}[target]
+    directory.chmod(mode)
     refused(world, go(world, "review"))
 
 
