@@ -51,7 +51,7 @@ safo-agy-hook --event pre-tool|session-start|stop [--timeout SECONDS] [--silent-
 ```
 
 - `--event`: required; must match the incoming `hookEventName` (`PreToolUse`, `SessionStart`, or `Stop`).
-- `--timeout SECONDS`: total hook budget in seconds covering both stdin reading and inner guard execution (default `10`, maximum `120`). Set this strictly lower than the outer `timeout` in `.agents/hooks.json` so the shim can abort a stalled stdin pipe or kill the guard's process group (`SIGKILL`) and return a fail-closed deny before Antigravity times out and fails open.
+- `--timeout SECONDS`: total hook budget in seconds covering both stdin reading and inner guard execution (default `10`, maximum `120`). Set this strictly lower than the outer `timeout` in `.agents/hooks.json` so the shim can abort a stalled stdin pipe or kill the guard's process group (`SIGKILL`) and return a fail-closed deny before Antigravity times out and fails open. For `--event pre-tool`, the shim also sets `SAFO_GUARD_TIMEOUT` in the child guard environment to `int(--timeout)` clamped to `1..60` (overwriting any ambient value), so `safo-guard` matches the hook timeout budget instead of cutting 15 s YubiKey touch prompts short at its legacy 10 s default.
 - `--silent-allow`: treat exit `0` with empty stdout as `{"decision": "allow"}` (required for silent-on-allow guards such as `safo-guard`, `safo-rmguard`, `safo-detachguard`, and `safo-merge-hint`). Without `--silent-allow`, empty stdout fails closed on `pre-tool`.
 - `-- <guard argv...>`: executed directly with no shell, bounded stdin/stdout/stderr, and its own session (`start_new_session=True`).
 

@@ -44,6 +44,9 @@ MAX_STDOUT_BYTES = 262_144
 MAX_STDERR_BYTES = 65_536
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 120.0
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+MIN_GUARD_TIMEOUT_ENV = 1
+MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
 MAX_INJECT_CHARS = 4_000
 BG_WAIT_MS_THRESHOLD = 500
@@ -913,7 +916,11 @@ def main(
         else:
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
-            result = run_guard(options.guard_argv, guard_stdin, remaining, env=proc_env)
+            guard_env: Mapping[str, str] = proc_env
+            if event == "pre-tool":
+                clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
+                guard_env = {**proc_env, GUARD_TIMEOUT_ENV: str(clamped_timeout)}
+            result = run_guard(options.guard_argv, guard_stdin, remaining, env=guard_env)
 
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
