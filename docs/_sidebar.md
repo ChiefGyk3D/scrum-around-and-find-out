@@ -21,6 +21,7 @@
 - [The Action](action.md)
 - [Approval issues](approvals.md)
 - [API budget](ratebudget.md)
+- [Write surface](write-surface.md)
 
 ## Routing and agents
 

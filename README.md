@@ -76,6 +76,7 @@ Checked 2026-11-29 against `main` at 047cee0.
 | [Pre-clone check](docs/precheck.md) (the precheck module, a git-bouncer wrapper that clones only the commit it attested; off by default) | First tranche built for #736 (#737); merged on `main` and unreleased (after v0.2.0). Wiring into a command line and the signature backend are follow-ups |
 | `pace-route` (the dispatch guard rule: a Claude agent dispatch needs a class line and is denied when the weekly pace routes that class to Codex, the local model or a script; unknown pace routes hot; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
 | `routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md)) | Built for #774; in review, not yet merged on `main` |
+| `write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md)) | Built for #1104; in review, not yet merged on `main` |
 | Approval broker design for complete-brief gated model approval | Proposed for #993; not implemented |
 
 <!-- status:end -->
@@ -118,9 +119,10 @@ and the implementation plan is split into seven pull-request groups, listed on t
 | `card` | Edits one project card with one REST PATCH from a persisted map of ids and never lists the board; the same as the `safo-card` script. See [`docs/ratebudget.md`](docs/ratebudget.md) |
 | `kind` | Writes Kind on open board cards from labels and title prefixes and a human-approved map; residue is listed, never written; `--read-board`, `--propose`, `--map`, `--max-writes`. See [`docs/board-kind.md`](docs/board-kind.md) |
 | `routing-selftest` | Exercise routing decisions offline; also runs in CI and doctor. |
+| `write-surface` | Lists which client write tools (Claude, Codex, Antigravity) map to one path, old, new shape and which are reported unsupported; `--check CLIENT TOOL --input JSON` tests one call. See [`docs/write-surface.md`](docs/write-surface.md) |
 | `doctor` | Is each prerequisite present, missing or too old? Python, git and gh are required; the other tools, plugins and skill packs are reported. Read-only: it runs only `<tool> --version`. See [`docs/prerequisites.md`](docs/prerequisites.md) |
 
-The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`) read
+The Action runs the modes that talk to the board. The local modes (`ready`, `usage`, `spend`, `spend-post`, `route`, `outcome`, `local`, `hooks`, `profiles`, `handoff`, `protection`, `doctor`, `routing-selftest`, `write-surface`) read
 files on a person's machine, or `protection` the repository's settings, and are not allowed in the Action.
 
 ## Standalone commands
@@ -258,6 +260,7 @@ replaced are gone.
 - [safo-protect-threads](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Protect-threads): require conversation resolution on a default branch, changing only that field
 - [safo merge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Merge): the lead's head-pinned merge for development repos, the per-repo stage setting and the exit code of each refusal
 - [Ratebudget](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ratebudget): `ghw`, `safo-ratebudget` and `safo-card`, the shared GitHub API budget
+- [Write surface](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Write-surface): `safo write-surface` lists the client write tools SAFO can read as one path, old, new shape and the ones reported unsupported.
 - [Cards](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Cards): `safo-cards`, Kind, Epic and Effort from a table at issue creation
 - [Board-kind](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board-kind): `safo kind` and the reconcile write cap
 - [Protection-audit](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Protection-audit): `safo protection --all`, the default-branch drift audit

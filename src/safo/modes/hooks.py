@@ -1183,6 +1183,7 @@ TOP_LEVEL_COMMANDS = (
     "sync",
     "usage",
     "validate",
+    "write-surface",
 )
 HOOKS_SUBCOMMANDS = (
     "key-gate-active",
