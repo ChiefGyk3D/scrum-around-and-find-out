@@ -1059,6 +1059,8 @@ def test_default_snapshot_paths_are_trusted_only(tmp_path: Path) -> None:
         'builtin eval "$x"',
         "bash <(printf 'safo-agy-run --class implementer-gemini')",
         "EXTRA='--class implementer'; safo-codex-run --class security $EXTRA",
+        "safo-agy-run --class $x",
+        'safo-agy-run --class="$x"',
     ],
 )
 def test_companion_parity_bypass_forms_are_denied(env: Env, command: str) -> None:

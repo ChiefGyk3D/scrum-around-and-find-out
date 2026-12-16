@@ -849,9 +849,10 @@ def _nested(text: str, depth: int, nest: int) -> list[tuple[str, list[str | None
 
 
 def _launch(kind: str, args: Sequence[str]) -> tuple[str, list[str | None]]:
-    """A launcher hit. A codex launch with an expansion among its arguments (before `--`) cannot be proven a security
-    run, so it fails closed rather than earning the hook-level security exemption."""
-    if kind == "codex" and any(_DYN in a for a in args[: args.index("--") if "--" in args else len(args)]):
+    """A launcher hit. A launcher with an expansion among its arguments (before `--`) cannot be statically routed or
+    proven security-exempt, so it fails closed."""
+    before_sep = args[: args.index("--") if "--" in args else len(args)]
+    if any(_DYN in a for a in before_sep):
         return DYNAMIC, []
     return kind, _classes_of(args)
 

@@ -40,7 +40,8 @@ sanitized line on stderr to deny (the same reason is also written to stdout as a
 
 ## Rules (block mode)
 
-A launch aimed at pool T is denied when a fresh worker pool C (not T, not Gemini, under 95% on both windows) has:
+A launch aimed at pool T is denied when a fresh worker pool C (not T, not Gemini, under 95% on every present window;
+with a fresh weekly reading for rules 1 and 2, and a confirmed 5h reading for rule 3) has:
 
 1. spread: the target's weekly percent minus the coolest pool's weekly percent is at least `spread_pct` (default 8); ties within 1 point go to the
    earlier pool in `worker_pools` (3P Sonnet, then Claude Code, then Codex);
@@ -54,7 +55,7 @@ The replacement commands are `safo-agy-run --class implementer-sonnet`, `safo-cl
 
 Order: the FAFO snapshot (`/run/user/<uid>/fafo/snapshot.json`, else `~/.local/state/fafo/snapshot.json` when the first is absent, or `snapshot_path`; the caller's `XDG_RUNTIME_DIR` and `HOME` are ignored, so a script cannot point the guard at a forged snapshot), then `~/.cache/safo/claude-usage.json`
 and `~/.cache/safo/agy-usage.json` for any pool still missing. Files are opened without following a symlink and without
-blocking, must be regular files owned by you, and are capped in size (snapshot 4 MiB, caches 256 KiB, the snapshot must
+blocking, must be regular files owned by you, and are capped in size (snapshot 512 KiB, caches 256 KiB, the snapshot must
 not be group or world writable, the caches must be mode 0600). It reads the real FAFO shapes under `quota`: the
 `antigravity` entry (dict keys for the Gemini and 3P weekly and 5h windows, or a `windows` list), the `claude` entry
 (`weekly`, `five_hour`) and the `codex` entry (`wk`, `5h`, or nested `weekly`/`five_hour`).
