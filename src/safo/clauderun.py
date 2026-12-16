@@ -798,8 +798,24 @@ def _dir_has_entries(path: str) -> bool:
 def _remove_scratch_dir(path: str) -> None:
     if not path:
         return
-    with contextlib.suppress(OSError):
-        os.chmod(path, stat.S_IRWXU)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except PermissionError:
+        with contextlib.suppress(OSError, NotImplementedError):
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                os.chmod(path, stat.S_IRWXU, follow_symlinks=False)
+    except OSError:
+        pass
+    else:
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                os.fchmod(fd, stat.S_IRWXU)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -859,6 +875,8 @@ def run_claude(
                 except subprocess.TimeoutExpired:
                     continue
                 _kill_group(proc.pid)
+                if flag.fired:
+                    return -signal.SIGTERM, False, True
                 return code, False, False
         except BaseException:
             _kill_group(proc.pid)
@@ -1001,7 +1019,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             post_start_error = err.strerror or type(err).__name__
         seconds = time.monotonic() - started
         reason = ""
-        if terminated:
+        if terminated or term.fired:
+            terminated = True
             final = EXIT_TERMINATED
         elif timed_out:
             final = EXIT_TIMEOUT

@@ -986,3 +986,35 @@ def test_research_chmod_000_cwd_records_finished_ledger_and_cleans_up(
     assert "empty working folder was written to or modified" in capsys.readouterr().err
     scratch = world.home / ".local" / "state" / "safo" / "claude-run-scratch"
     assert list(scratch.iterdir()) == []
+
+
+def test_remove_scratch_dir_never_chmods_symlink_target(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o500)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    try:
+        clauderun._remove_scratch_dir(str(link))
+        assert stat.S_IMODE(target.stat().st_mode) == 0o500
+    finally:
+        target.chmod(0o700)
+
+
+def test_sigterm_as_wait_returns_records_143_and_preserves_result(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_wait = subprocess.Popen.wait
+
+    def wait_with_late_sigterm(self: subprocess.Popen[Any], timeout: float | None = None) -> int:
+        code = real_wait(self, timeout=timeout)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait_with_late_sigterm)
+    assert go(world, "research") == 143
+    rows = world.ledger_all()
+    assert len(rows) == 2 and rows[0]["event"] == "started" and rows[1]["event"] == "finished"
+    assert rows[1]["exit"] == 143 and rows[1]["claude_exit"] is None
+    result_file = world.home / ".local" / "state" / "safo" / "claude-runs" / f"{rows[1]['run']}.txt"
+    assert result_file.is_file()
+    assert OUTPUT_CANARY in result_file.read_text(encoding="utf-8")
