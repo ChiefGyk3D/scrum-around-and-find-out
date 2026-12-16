@@ -32,10 +32,12 @@ treated as unknown. With no usable telemetry the hook prints one notice and allo
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import pwd
+import selectors
 import shlex
 import stat
 import sys
@@ -65,6 +67,7 @@ CONFIG_MAX_BYTES = 32 * 1024
 SNAPSHOT_MAX_BYTES = 524_288  # live FAFO snapshots are 15-60 KiB; a larger cap only slows the hook
 CACHE_MAX_BYTES = 256 * 1024
 EVENT_MAX_BYTES = bounded.MAX_BYTES
+STDIN_TIMEOUT_S = 5.0
 MAX_SKEW_S = 300.0
 LOCKDOWN_PCT = 95.0
 TIE_PP = 1.0
@@ -1035,13 +1038,55 @@ def status_text(cfg: Config, usage: Usage) -> str:
     return "\n".join(lines)
 
 
-def _config_path(words: Sequence[str]) -> str | None:
-    for i, word in enumerate(words):
-        if word == "--config" and i + 1 < len(words):
-            return words[i + 1]
-        if word.startswith("--config="):
-            return word[len("--config=") :]
-    return None
+def _parse_args(words: Sequence[str]) -> tuple[set[str], str | None]:
+    flags: set[str] = set()
+    path = None
+    args = iter(words)
+    for word in args:
+        if word in ("-h", "--help", "--status", "--json"):
+            flags.add(word)
+        elif word == "--config" or word.startswith("--config="):
+            if path is not None:
+                raise ValueError("duplicate --config")
+            path = next(args, "") if word == "--config" else word.partition("=")[2]
+            if not path.startswith("/"):
+                raise ValueError("--config requires an absolute path")
+        else:
+            raise ValueError(f"unexpected argument {word!r}")
+    return flags, path
+
+
+def _read_hook_input(stream: IO[bytes]) -> bytes:
+    """Use one deadline for the entire event, including the wait for EOF."""
+    limit = EVENT_MAX_BYTES + 1
+    try:
+        fd = stream.fileno()
+    except io.UnsupportedOperation:  # BytesIO
+        return stream.read(limit)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return stream.read(limit)
+
+    deadline = time.monotonic() + STDIN_TIMEOUT_S
+    data = bytearray()
+    blocking = os.get_blocking(fd)
+    with selectors.PollSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        os.set_blocking(fd, False)
+        try:
+            while len(data) < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError
+                try:
+                    chunk = os.read(fd, min(65_536, limit - len(data)))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                data.extend(chunk)
+        finally:
+            os.set_blocking(fd, blocking)
+    return bytes(data)
 
 
 def _main(
@@ -1061,28 +1106,66 @@ def _main(
     def say(stream: IO[str], text: str) -> None:
         stream.write(sanitize(text) + "\n")
 
+    def deny(reason: str) -> int:
+        say(err, reason)
+        # Claude Code reads stderr on exit 2; the Antigravity shim reads this JSON for its protojson deny reason.
+        out.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": sanitize(reason),
+                    }
+                }
+            )
+            + "\n"
+        )
+        return 2
+
+    try:
+        flags, explicit = _parse_args(words)
+    except ValueError as exc:
+        say(err, f"safo-pool-guard: {exc}")
+        return 2
+    if flags & {"-h", "--help"}:
+        out.write(
+            "usage: safo-pool-guard [-h | --help] [--status] [--json] [--config PATH]\n"
+            "Read one PreToolUse event from stdin. PATH must be absolute.\n"
+            "Show pool status as a table (--status) or JSON (--json).\n"
+        )
+        return 0
+
     try:
         home_dir = home or account_home()
-        explicit = _config_path(words)
-        if explicit is not None and not explicit.startswith("/"):
-            raise ConfigError("config path must be absolute")
         cfg = load_config(explicit or f"{home_dir}/.config/safo/pool-guard.json")
     except (ConfigError, KeyError, OSError) as exc:
         reason = str(exc) if isinstance(exc, ConfigError) else "no account home"
         say(err, f"safo-pool-guard: config refused ({reason}); failing closed")
         return 2
     clock = time.time() if now is None else now
-    if "--status" in words:
-        say_lines = status_text(cfg, read_pool_usage(cfg, clock, home_dir))
-        out.write(say_lines + "\n")
+    if flags & {"--status", "--json"}:
+        usage = read_pool_usage(cfg, clock, home_dir)
+        if "--json" in flags:
+            status = {
+                "mode": cfg.mode,
+                "stale_seconds": cfg.stale_seconds,
+                "usage": usage,
+                "recommended_worker_pool": recommend(cfg, usage),
+            }
+            out.write(json.dumps(status) + "\n")
+        else:
+            out.write(status_text(cfg, usage) + "\n")
         return 0
     if cfg.mode == "off":
         return 0
     try:
-        raw = (stdin or sys.stdin.buffer).read(EVENT_MAX_BYTES + 1)
+        raw = _read_hook_input(sys.stdin.buffer if stdin is None else stdin)
         event = bounded.loads(raw, EVENT_MAX_BYTES)
         if not isinstance(event, dict):
             raise ValueError("event is not an object")
+    except TimeoutError:
+        return deny("safo-pool-guard: timed out reading hook input; failing closed")
     except (ValueError, UnicodeError, RecursionError, OSError):
         say(err, "safo-pool-guard: unreadable hook event; failing closed")
         return 2
@@ -1103,21 +1186,7 @@ def _main(
         if cfg.mode == "warn":
             say(err, WARN_PREFIX + verdict.message)
             return 0
-        say(err, verdict.message)
-        # Claude Code reads stderr on exit 2; the Antigravity shim reads this JSON for its protojson deny reason.
-        out.write(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": sanitize(verdict.message),
-                    }
-                }
-            )
-            + "\n"
-        )
-        return 2
+        return deny(verdict.message)
     if verdict.kind == "notice":
         say(err, verdict.message)
     return 0
