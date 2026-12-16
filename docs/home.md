@@ -58,6 +58,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Dispatch guard exemptions](exemptions.md): owner-signed exemptions for known guard false positives, one rule and scope each, 30 days at most.
 - [Sprint plan](sprint-plan.md): plan sprint work with board metadata.
 - [Protection audit](protection-audit.md): `safo protection --all` audits every board repository's default branch against the standard.
+- [Git on an untrusted checkout](git-hardening.md): how the safegit module runs git on a fork head or agent worktree without starting anything the repository names.
 - [Branch-protection baseline](branch-protection-baseline.md): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning, and the owner-run rollout plan.
 - [Look before instructing](look-before-instructing.md): prior art, then the vendor's docs page, then the live system; never a click path from memory.
 - [Done means verified](done-means-verified.md): "done" needs an observation this turn through the user's path, plus the destructive-step checklist.
