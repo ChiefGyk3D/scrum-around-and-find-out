@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Normalize Antigravity CLI hook payloads without reading ambient process state."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from safo.envelope import (
+    RUN_ID,
+    SESSION_ID,
+    TASK_ID,
+    Action,
+    Envelope,
+    Provider,
+    Role,
+    Source,
+    model_name,
+    positive_int,
+    string,
+    unknown_envelope,
+    validated,
+)
+
+# Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
+READ_ONLY_TOOLS = (
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "read_terminal",
+    "command_status",
+    "search_web",
+    "read_url_content",
+)
+
+WRITE_TOOLS = (
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+)
+
+WRITE_PATH_KEYS = ("Path", "TargetFile", "path", "file_path")
+
+
+def _role(payload: dict[str, Any], env: Mapping[str, str]) -> tuple[Role, Source]:
+    if env.get("SAFO_ENVELOPE_VERSION", "1") != "1":
+        return "unknown", "none"
+    if "SAFO_ROLE" in env:
+        role = env.get("SAFO_ROLE")
+        if role == "worker":
+            return "worker", "launcher"
+        if role == "reviewer":
+            return "reviewer", "launcher"
+        if role == "publisher":
+            return "publisher", "launcher"
+        return "unknown", "none"
+    conv = validated(payload.get("conversationId"), SESSION_ID)
+    root_conv = validated(payload.get("rootConversationId"), SESSION_ID)
+    if conv is not None and root_conv is not None and conv != root_conv:
+        return "worker", "host"
+    return "unknown", "none"
+
+
+def _provider(value: object) -> Provider:
+    if value in ("anthropic", "openai", "google", "local"):
+        return value
+    return "unknown"
+
+
+def _session_id(payload: dict[str, Any]) -> str | None:
+    raw = (
+        payload["rootConversationId"]
+        if payload.get("rootConversationId") is not None
+        else payload.get("conversationId")
+    )
+    return validated(raw, SESSION_ID)
+
+
+def build(payload: dict[str, Any], env: Mapping[str, str]) -> Envelope:
+    if not isinstance(payload, dict) or not isinstance(env, Mapping):
+        return unknown_envelope()
+    role, source = _role(payload, env)
+    run_id = validated(env.get("SAFO_RUN_ID"), RUN_ID)
+    model = model_name(env.get("SAFO_MODEL")) or model_name(payload.get("modelName"))
+    tool_call = payload.get("toolCall")
+    if (
+        payload.get("hookEventName") == "PreToolUse"
+        and isinstance(tool_call, dict)
+        and tool_call.get("name") == "invoke_subagent"
+        and isinstance(tool_call.get("args"), dict)
+    ):
+        model = model_name(tool_call["args"].get("Model")) or model
+    return Envelope(
+        client="antigravity-cli",
+        provider=_provider(env.get("SAFO_PROVIDER")),
+        model=model,
+        role=role,
+        envelope_source=source,
+        agent_type=string(env.get("SAFO_AGENT_TYPE")),
+        session_id=_session_id(payload),
+        run_id=run_id,
+        parent_run_id=validated(env.get("SAFO_PARENT_RUN_ID"), RUN_ID),
+        attempt=positive_int(env.get("SAFO_ATTEMPT", "1")),
+        task_id=validated(env.get("SAFO_TASK_ID"), TASK_ID),
+        generation=positive_int(env.get("SAFO_LEASE_GENERATION")) if run_id else None,
+    )
+
+
+def action(payload: dict[str, Any]) -> Action:
+    if not isinstance(payload, dict):
+        return Action()
+    cwd = string(payload.get("cwd"))
+    event = payload.get("hookEventName")
+    if event == "SessionStart":
+        return Action(event="session_start", cwd=cwd)
+    if event == "Stop":
+        return Action(
+            event="stop",
+            cwd=cwd,
+            last_message=None,
+            transcript_ref=string(payload.get("transcriptPath")),
+        )
+    if event != "PreToolUse":
+        return Action(cwd=cwd)
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return Action(event="pre_action", kind="unknown", cwd=cwd)
+    tool = tool_call.get("name")
+    if not isinstance(tool, str):
+        return Action(event="pre_action", kind="unknown", cwd=cwd)
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        args = {}
+
+    if tool == "run_command":
+        return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))
+    if tool in WRITE_TOOLS:
+        paths = tuple(path for key in WRITE_PATH_KEYS if isinstance(path := args.get(key), str))
+        return Action(event="pre_action", kind="file_write", cwd=cwd, paths=paths)
+    if tool == "invoke_subagent":
+        return Action(
+            event="pre_action",
+            kind="dispatch",
+            cwd=cwd,
+            dispatch_prompt=string(args.get("Prompt")),
+            dispatch_model=string(args.get("Model")),
+            dispatch_agent_type=string(args.get("TypeName")),
+        )
+    if tool in READ_ONLY_TOOLS:
+        return Action(event="pre_action", kind="read_only", cwd=cwd)
+    return Action(event="pre_action", kind="unknown", cwd=cwd)
