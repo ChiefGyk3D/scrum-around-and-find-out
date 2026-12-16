@@ -53,9 +53,9 @@ OUTPUT_RESERVE = 0.5
 PR_FIELDS = "number,title,headRefName,isDraft,mergeable,reviewDecision,statusCheckRollup,author,isCrossRepository"
 DEFAULT_QUEUE = ".local/share/agent-box-dev/QUEUE.md"
 DEFAULT_LOG = ".local/share/safo-dev/idle-check.log"
-JOB = re.compile(r"(?:^|[\s/])codex(?:\.js)?\sexec\b|daybreak-run")
+JOB = re.compile(r"daybreak-run|safo-(?:agy|claude|codex)-run")
+JOB_MODULES = {"safo.agyrun", "safo.clauderun", "safo.codexrun"}
 NEGATED = re.compile(r"\b(?:not|never|isn't|no)\b[^;,.]{0,20}\bready\b")
-SELF = re.compile(r"idlecheck|safo-idle-check")
 NOT_READY = ("running", "blocked", "held", "hold", "done", "merged", "waits", "owner", "closed")
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -620,9 +620,48 @@ def parent_of(root: Path, pid: str) -> str:
     return text[text.rindex(")") + 1 :].split()[1]
 
 
+def is_worker(argv: list[str]) -> bool:
+    """Inspect only command positions. A prompt can itself contain a complete worker command."""
+    # Peel off the launchers used by the runners, keeping each wrapper in the same job chain.
+    start = 0
+    while start < len(argv):
+        name = os.path.basename(argv[start])
+        start += 1
+        if name in {"systemd-run", "bwrap"}:
+            try:
+                start = argv.index("--", start) + 1
+            except ValueError:
+                return False
+        elif name == "env" and argv[start : start + 2] == ["-u", "XDG_RUNTIME_DIR"]:
+            start += 2
+        elif name == "timeout" and start < len(argv) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", argv[start]):
+            start += 1
+        else:
+            break
+    else:
+        return False
+
+    args = argv[start:]
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name):
+        if args[:1] == ["-m"]:
+            return len(args) > 1 and args[1] in JOB_MODULES
+        return bool(args and JOB.fullmatch(os.path.basename(args[0])))
+    if name in {"bash", "sh", "node"} and args:
+        name, args = os.path.basename(args[0]), args[1:]
+    if name in {"codex", "codex.js"}:
+        return args[:1] == ["exec"]
+    if name in {"agy", "claude"}:
+        for arg in args:
+            if arg == "--":
+                break
+            if arg == "-p" or (name == "agy" and arg.partition("=")[0] == "--output-format"):
+                return True
+        return False
+    return JOB.fullmatch(name) is not None
+
+
 def count_processes(root: Path, me: int | None = None) -> list[str]:
-    """Command lines of detached jobs (`codex exec`, `daybreak-run`) from the process table, one per job: the top-most
-    process of each chain (a timeout, bash or node wrapper of the same job is not counted again)."""
+    """Return the top-most process of each detached worker chain, counting launchers and children once."""
     me = os.getpid() if me is None else me
     cands: dict[str, tuple[str, str]] = {}
     try:
@@ -630,9 +669,9 @@ def count_processes(root: Path, me: int | None = None) -> list[str]:
             if not entry.name.isdigit() or int(entry.name) == me:
                 continue
             try:
-                cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-                if JOB.search(cmd) and not SELF.search(cmd):
-                    cands[entry.name] = (cmd, parent_of(root, entry.name))
+                argv = (entry / "cmdline").read_bytes().decode("utf-8", "replace").rstrip("\0").split("\0")
+                if is_worker(argv):
+                    cands[entry.name] = (" ".join(argv), parent_of(root, entry.name))
             except (OSError, ValueError, IndexError):
                 continue  # a process that exited while the table was read
     except OSError as err:
