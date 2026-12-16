@@ -1092,7 +1092,7 @@ class Watcher:
         need = {c: apps[c] for c in required if c in apps}
         if GATE in required and GATE not in need:
             need[GATE] = self.gate_app
-        if guard_gate and GUARD_GATE_CONTEXT in required and GUARD_GATE_CONTEXT not in need:
+        if guard_gate and GUARD_GATE_CONTEXT in required:
             need[GUARD_GATE_CONTEXT] = self.gate_app
         if not need:
             return ""
@@ -1275,7 +1275,7 @@ class Watcher:
                 if guard_gate:
                     if GUARD_GATE_CONTEXT not in required:
                         required.append(GUARD_GATE_CONTEXT)
-                    apps.setdefault(GUARD_GATE_CONTEXT, self.gate_app)
+                    apps[GUARD_GATE_CONTEXT] = self.gate_app
                 ctx = PrCtx(number, base, str(data.get("headRefName") or ""))
                 self.chain = (required, apps, gate_path, ctx, guard_gate)
                 if not self.tip0:  # the base tip is pinned before any check is judged

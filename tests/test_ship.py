@@ -987,6 +987,24 @@ def test_companion_guard_gate_rejects_wrong_app(rig: Rig) -> None:
     assert code == ship.EXIT_TIMEOUT and "guard-gate" in out and merges(calls) == [], out
 
 
+def test_companion_guard_gate_ignores_branch_protection_other_app_pin(rig: Rig) -> None:
+    wrong_app = guard_gate_check()
+    wrong_app["app_id"] = 99999
+    rollup = [*GREEN, wrong_app]
+    enable_guard_gate(rig, checks=rollup)
+    rig.state["protection"] = {
+        "rc": 0,
+        "out": json.dumps({"contexts": [], "checks": [{"context": "guard-gate", "app_id": 99999}]}),
+    }
+    rig.state["views"] = [view(rollup)]
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "2", "--interval", "1")
+    assert code == ship.EXIT_TIMEOUT and f"app {ship.GATE_APP_ID}" in out and merges(calls) == [], out
+    good_rollup = [*GREEN, guard_gate_check()]
+    rig.state["views"] = [view(good_rollup), view(good_rollup), view(good_rollup), view(good_rollup, state="MERGED")]
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == 0 and out.startswith("MERGED") and len(merges(calls)) == 1, out
+
+
 def test_companion_guard_gate_regate_stops_if_guard_gate_drops_before_merge(rig: Rig) -> None:
     rollup = [*GREEN, guard_gate_check()]
     enable_guard_gate(rig, checks=rollup)
