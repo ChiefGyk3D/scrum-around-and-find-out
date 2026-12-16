@@ -10,10 +10,12 @@ context and went back for more rounds. This gate holds three things in code, fro
 * companion: a change to a guard file must come with a change to a companion test, and to the corpus when the contract
   has one.
 
-    python tools/guard_fix_gate.py --config tools/guard_fix_gate.json [--base origin/main] [--repo DIR]
+    python tools/guard_fix_gate.py --config tools/guard_fix_gate.json \
+        [--base origin/main | --base-from-env] [--repo DIR]
 
-Without `--base` only the floors are checked. Exit 0 pass, 1 a finding, 2 the gate could not run (a bad config, an
-unreadable base ref): an unreadable input never passes.
+Without `--base` (or with `--base-from-env` on a non-PR event) only the floors are checked. Exit 0 pass, 1 a finding,
+2 the gate could not run (a bad config, an unreadable base ref, a missing or invalid CI event or base ref): an
+unreadable input never passes.
 """
 
 from __future__ import annotations
@@ -22,17 +24,44 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 KINDS = ("json-cases", "jsonl", "files")
+EVENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
+PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
 
 
 class GateError(Exception):
     """The gate could not run; reported as exit 2."""
+
+
+def _valid_base_ref(ref: str) -> bool:
+    if not BASE_REF_RE.fullmatch(ref):
+        return False
+    if ".." in ref or "//" in ref or ref.endswith(("/", ".")):
+        return False
+    parts = ref.split("/")
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in parts)
+
+
+def resolve_base_from_env(env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the git base ref from CI environment variables, failing closed on missing or invalid values."""
+    source = os.environ if env is None else env
+    event = source["EVENT_NAME"] if "EVENT_NAME" in source else source.get("GITHUB_EVENT_NAME", "")
+    if not EVENT_NAME_RE.fullmatch(event):
+        raise GateError(f"--base-from-env requires a valid EVENT_NAME (got {event[:80]!r})")
+    if event not in PR_EVENTS:
+        return None
+    base_ref = source["BASE_REF"] if "BASE_REF" in source else source.get("GITHUB_BASE_REF", "")
+    if not _valid_base_ref(base_ref):
+        raise GateError(f"--base-from-env on {event} requires a valid BASE_REF (got {base_ref[:80]!r})")
+    return f"origin/{base_ref}"
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -246,18 +275,33 @@ def check(repo: Path, config: dict[str, Any], base: str | None) -> list[str]:
     return findings
 
 
-def main(argv: list[str] | None = None, out: Callable[[str], object] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    out: Callable[[str], object] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
     emit = out or (lambda line: sys.stdout.write(line + "\n"))
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default=".", help="repository root (default: the current directory)")
     parser.add_argument("--config", required=True, help="contracts file, relative to --repo")
     parser.add_argument("--base", help="base ref to compare against (CI: origin/main); omit to check floors only")
+    parser.add_argument(
+        "--base-from-env",
+        action="store_true",
+        help=(
+            "derive --base from EVENT_NAME/BASE_REF (or GITHUB_EVENT_NAME/GITHUB_BASE_REF); "
+            "mutually exclusive with --base"
+        ),
+    )
     args = parser.parse_args(argv)
     repo = Path(args.repo).resolve()
     try:
+        if args.base is not None and args.base_from_env:
+            raise GateError("--base and --base-from-env are mutually exclusive")
+        base = resolve_base_from_env(env) if args.base_from_env else args.base
         config = load_config(repo / args.config)
         config["_rel"] = args.config
-        findings = check(repo, config, args.base)
+        findings = check(repo, config, base)
     except GateError as exc:
         emit(f"guard-fix-gate: could not run: {exc}")
         return 2
@@ -268,7 +312,7 @@ def main(argv: list[str] | None = None, out: Callable[[str], object] | None = No
         emit(f"guard-fix-gate: {finding}")
     if findings:
         return 1
-    emit(f"guard-fix-gate: ok ({len(config['contracts'])} contracts{', base ' + args.base if args.base else ''})")
+    emit(f"guard-fix-gate: ok ({len(config['contracts'])} contracts{', base ' + base if base else ''})")
     return 0
 
 
