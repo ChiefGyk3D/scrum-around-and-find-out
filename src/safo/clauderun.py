@@ -390,7 +390,7 @@ def read_pace_mode(home: str) -> str:
         ) from None
     if decision.mode == "lockdown":
         raise ClaudeRunError("Claude weekly pace is lockdown; nothing was run")
-    if decision.mode in ALLOWED_PACE_MODES:
+    if decision.mode in ALLOWED_PACE_MODES and decision.reason == "ok":
         return decision.mode
     if decision.mode == "unknown" and decision.reason == "no-cache" and not os.path.lexists(cache_path):
         return "unknown"
@@ -619,7 +619,7 @@ def open_ledger(home: str) -> int:
     except OSError as err:
         raise ClaudeRunError(f"the ledger cannot be opened ({err.strerror}); nothing was run") from None
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077 or st.st_nlink != 1:
         os.close(fd)
         raise ClaudeRunError("the ledger is not a plain private file; nothing was run")
     return fd
@@ -874,14 +874,14 @@ def run_claude(
                     code = proc.wait(timeout=min(SIGTERM_POLL, remaining))
                 except subprocess.TimeoutExpired:
                     continue
-                _kill_group(proc.pid)
                 if flag.fired:
                     return -signal.SIGTERM, False, True
                 return code, False, False
         except BaseException:
-            _kill_group(proc.pid)
-            with contextlib.suppress(OSError):
-                proc.wait()
+            if proc.poll() is None:
+                _kill_group(proc.pid)
+                with contextlib.suppress(OSError):
+                    proc.wait()
             raise
 
 

@@ -1018,3 +1018,29 @@ def test_sigterm_as_wait_returns_records_143_and_preserves_result(
     result_file = world.home / ".local" / "state" / "safo" / "claude-runs" / f"{rows[1]['run']}.txt"
     assert result_file.is_file()
     assert OUTPUT_CANARY in result_file.read_text(encoding="utf-8")
+
+
+def test_stale_lower_bound_pace_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        pace,
+        "read_decision",
+        lambda **_: pace.Decision(mode="shift", reason=pace.STALE_LOWER_BOUND),
+    )
+    refused(world, go(world, "research"))
+
+
+def test_group_readable_ledger_refused(world: World) -> None:
+    state_dir = world.home / ".local" / "state" / "safo"
+    state_dir.mkdir(parents=True, mode=0o700)
+    ledger = state_dir / "claude-runs.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    ledger.chmod(0o640)
+    assert go(world, "research") == 2
+    assert world.calls() == []
+
+
+def test_normal_exit_does_not_killpg_after_reap(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[int] = []
+    monkeypatch.setattr(clauderun, "_kill_group", killed.append)
+    assert go(world, "research") == 0
+    assert killed == []
