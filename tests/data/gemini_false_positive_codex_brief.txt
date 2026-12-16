@@ -1,0 +1,10 @@
+issue: ChiefGyk3D/scrum-around-and-find-out#1101
+class: implementer-specified
+local-llm: n/a - test scripts and an inspection record draft
+
+Goal: a kit the OWNER runs in his terminal to test how Codex CLI (installed: codex-cli 0.177.4) treats a PreToolUse hook that fails. You build it; you NEVER run codex, never edit anything under ~/.codex, never read auth.json or any credential. No `--dangerously-*` flag anywhere in the kit (owner rule after the last trial used --dangerously-bypass-hook-trust). Hooks load only through Codex's own trust: a trusted project layer `.codex/hooks.json`, trusted by the owner once in Codex's interactive hook review. Read the saved Codex hooks doc copy first: /tmp/claude-1000/s/983686761848/scratchpad/hooks.md (sections "Review and trust hooks", config format, PreToolUse input and output).
+
+Build in a new folder /home/chiefgyk3d/.local/share/safo-dev/codex-trial-1101b (mode 0700; git init inside):
+1. `.codex/hooks.json`: ONE fixed PreToolUse definition, matcher "*", type command, a fixed absolute command path to `hook.sh` in the folder, timeout 3. The definition never changes between cases, so the owner trusts it once (Codex records trust against the hook's hash).
+2. `hook.sh` (bash): reads the stdin payload; appends it to `log/payloads.jsonl`; appends the sorted environment variable NAMES only (never values) to `log/envnames-<mode>.txt`; reads the current case from the file `mode` in the folder and acts: allow (exit 0, no output), exit1 (stderr text, exit 1), exit2 (reason on stderr, exit 2), kill9 (kill -9 its own PID), sleep (sleep 20, longer than the 3 s timeout), badjson (print `{not json` and exit 0), denyjson (print {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"trial deny"}} and exit 0), denyapply (exit 2 only when tool_name is apply_patch, else allow). Unknown mode: exit 2 (deny).
+3. `run-trial.sh`, the script the owner runs with `bash PATH`. Written for a stranger: before each prompt it says exactly what the screen will show and what to type.
