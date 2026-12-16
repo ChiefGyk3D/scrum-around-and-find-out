@@ -234,6 +234,7 @@ replaced are gone.
 - [Remerge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Remerge): `safo-remerge`, merge `origin/main` into a branch and keep both sides of list conflicts
 - [Port ledger](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Port-ledger)
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
+- [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
 - [Board](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board)

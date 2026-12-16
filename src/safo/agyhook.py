@@ -51,6 +51,11 @@ FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
 FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
 
 _LINE_BREAKS = frozenset({"\r", "\n", "\t", "\u2028", "\u2029"})
+_PRE_TOOL_TOP_KEYS = frozenset({"hookSpecificOutput", "systemMessage", "decision", "reason"})
+_PRE_TOOL_HSO_KEYS = frozenset(
+    {"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext", "updatedInput"}
+)
+_STOP_TOP_KEYS = frozenset({"decision", "reason", "systemMessage"})
 
 
 @dataclass(frozen=True)
@@ -196,6 +201,8 @@ def parse_argv(argv: list[str]) -> CliOptions:
             silent_allow = True
             i += 1
         elif tok == "--event":
+            if event is not None:
+                raise CliError("duplicate --event")
             if i + 1 >= len(opts):
                 raise CliError("missing --event value")
             val = opts[i + 1]
@@ -204,6 +211,8 @@ def parse_argv(argv: list[str]) -> CliOptions:
             event = val
             i += 2
         elif tok.startswith("--event="):
+            if event is not None:
+                raise CliError("duplicate --event")
             val = tok.split("=", 1)[1]
             if val not in VALID_EVENTS:
                 raise CliError("invalid --event")
@@ -401,7 +410,7 @@ def _is_background_run_command(args: Mapping[str, Any]) -> bool:
     if args.get("IsDaemon") is True:
         return True
     wait_ms = args.get("WaitMsBeforeAsync")
-    return type(wait_ms) is int and wait_ms <= BG_WAIT_MS_THRESHOLD
+    return type(wait_ms) is int and 0 <= wait_ms <= BG_WAIT_MS_THRESHOLD
 
 
 def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
@@ -691,9 +700,22 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
     if not isinstance(parsed, dict):
         return _fail_closed_pre_tool("invalid guard JSON")
 
+    top_keys = set(parsed.keys())
+    if not top_keys or not top_keys <= _PRE_TOOL_TOP_KEYS:
+        return _fail_closed_pre_tool("unrecognized guard JSON shape")
+    for str_key in ("systemMessage", "decision", "reason"):
+        if str_key in parsed and not isinstance(parsed[str_key], str):
+            return _fail_closed_pre_tool("invalid guard JSON")
+
+    hso_present = "hookSpecificOutput" in parsed
     hso = parsed.get("hookSpecificOutput")
-    if hso is not None and not isinstance(hso, dict):
-        return _fail_closed_pre_tool("invalid guard JSON")
+    if hso_present:
+        if not isinstance(hso, dict) or not hso or not set(hso.keys()) <= _PRE_TOOL_HSO_KEYS:
+            return _fail_closed_pre_tool("unrecognized guard JSON shape")
+        has_perm = isinstance(hso.get("permissionDecision"), str)
+        has_ctx = isinstance(hso.get("additionalContext"), str) and bool(hso["additionalContext"].strip())
+        if not has_perm and not has_ctx:
+            return _fail_closed_pre_tool("unrecognized guard JSON shape")
 
     perm_decision = hso.get("permissionDecision") if isinstance(hso, dict) else None
     top_decision = parsed.get("decision")
@@ -705,6 +727,19 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
         return _fail_closed_pre_tool("unrecognized guard decision")
     if top_decision not in (None, "allow", "approve"):
         return _fail_closed_pre_tool("unrecognized guard decision")
+
+    has_signal = (
+        perm_decision == "allow"
+        or top_decision in ("allow", "approve")
+        or (
+            isinstance(hso, dict)
+            and isinstance(hso.get("additionalContext"), str)
+            and bool(hso["additionalContext"].strip())
+        )
+        or (isinstance(parsed.get("systemMessage"), str) and bool(parsed["systemMessage"].strip()))
+    )
+    if not has_signal:
+        return _fail_closed_pre_tool("unrecognized guard JSON shape")
 
     warnings = _extract_context_texts(parsed)
     if not warnings and isinstance(hso, dict):
@@ -787,9 +822,19 @@ def translate_stop_result(result: GuardResult, *, continuation_active: bool = Fa
         return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
     if not isinstance(parsed, dict):
         return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
-    if parsed.get("decision") == "block":
+    if not parsed:
+        return {}
+    if not set(parsed.keys()) <= _STOP_TOP_KEYS:
+        return _fail_closed_stop("unrecognized JSON", continuation_active=continuation_active)
+    for str_key in ("decision", "reason", "systemMessage"):
+        if str_key in parsed and not isinstance(parsed[str_key], str):
+            return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
+    decision = parsed.get("decision")
+    if decision == "block":
         reason = _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON)
         return {"decision": "continue", "reason": reason}
+    if decision not in (None, "allow", "approve"):
+        return _fail_closed_stop("unrecognized decision", continuation_active=continuation_active)
     return {}
 
 

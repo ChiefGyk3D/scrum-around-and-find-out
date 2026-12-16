@@ -279,6 +279,24 @@ def test_pre_tool_crash_signal_missing_binary_and_bad_json_fail_closed(tmp_path:
     assert out_ask["decision"] == "deny"
     assert "unrecognized guard decision" in out_ask["reason"]
 
+    # Copilot #2: unknown top-level keys or empty hookSpecificOutput must fail closed, never fall through to allow.
+    for idx, payload_obj in enumerate(
+        (
+            {"unexpected": True},
+            {"decision": "allow", "unexpected": True},
+            {"hookSpecificOutput": {}},
+            {"hookSpecificOutput": {"hookEventName": "PreToolUse"}},
+            {"hookSpecificOutput": {"permissionDecision": "allow", "extra": 1}},
+            {},
+        )
+    ):
+        weird = write_fake_guard(tmp_path, f"weird_{idx}.py", f"import json; print(json.dumps({payload_obj!r}))")
+        out_weird = parse_out(
+            run_shim(["--event", "pre-tool", "--", sys.executable, str(weird)], json.dumps(pre_tool_payload()))
+        )
+        assert out_weird["decision"] == "deny", payload_obj
+        assert "fail-closed" in out_weird["reason"], payload_obj
+
 
 def test_pre_tool_oversize_output_and_oversize_stdin_fail_closed(tmp_path: Path) -> None:
     huge_out = write_fake_guard(
@@ -335,6 +353,23 @@ def test_pre_tool_duplicate_key_stdin_and_malformed_events_fail_closed(tmp_path:
     out_multi = parse_out(multi_ev)
     assert out_multi["decision"] == "deny"
     assert "invalid hook arguments" in out_multi["reason"]
+
+    # Copilot #4: repeated --event flags in normal hook mode must fail closed (never silently take last).
+    dup_ev_diff = run_shim(
+        ["--event", "stop", "--event", "pre-tool", "--silent-allow", "--", sys.executable, str(noop)],
+        json.dumps(pre_tool_payload()),
+    )
+    out_dup_diff = parse_out(dup_ev_diff)
+    assert out_dup_diff["decision"] == "deny"
+    assert "invalid hook arguments" in out_dup_diff["reason"]
+
+    dup_ev_same = run_shim(
+        ["--event", "pre-tool", "--event", "pre-tool", "--silent-allow", "--", sys.executable, str(noop)],
+        json.dumps(pre_tool_payload()),
+    )
+    out_dup_same = parse_out(dup_ev_same)
+    assert out_dup_same["decision"] == "deny"
+    assert "invalid hook arguments" in out_dup_same["reason"]
 
 
 def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard(tmp_path: Path) -> None:
@@ -484,7 +519,9 @@ def test_run_command_background_detection_and_translation(tmp_path: Path) -> Non
 
     cases: list[tuple[dict[str, Any], bool]] = [
         ({"CommandLine": "npm run dev", "IsDaemon": True, "WaitMsBeforeAsync": 5000}, True),
+        ({"CommandLine": "sleep 10", "WaitMsBeforeAsync": 0}, True),
         ({"CommandLine": "sleep 10", "WaitMsBeforeAsync": 500}, True),
+        ({"CommandLine": "sleep 10", "WaitMsBeforeAsync": -1}, False),  # negative must NOT mean background
         ({"CommandLine": "sleep 10", "WaitMsBeforeAsync": 501}, False),
         ({"CommandLine": "echo hi", "WaitMsBeforeAsync": 5000}, False),
         ({"CommandLine": "echo hi", "WaitMsBeforeAsync": True}, False),  # bool is NOT int
@@ -654,6 +691,31 @@ def test_stop_continue_and_allow_translation(tmp_path: Path) -> None:
     )
     assert out_timeout["decision"] == "continue"
     assert "timed out" in out_timeout["reason"]
+
+    # Copilot #3: unrecognized JSON keys on Stop (e.g. {"error": "..."}) must fail closed, not pass silently.
+    err_json_stop = write_fake_guard(
+        tmp_path,
+        "stop_err_json.py",
+        'import json; print(json.dumps({"error": "idle check unavailable"}))',
+    )
+    out_err_json = parse_out(
+        run_shim(
+            ["--event", "stop", "--", sys.executable, str(err_json_stop)],
+            json.dumps(stop_payload(continuation_active=False)),
+        )
+    )
+    assert out_err_json["decision"] == "continue"
+    assert "safo-agy-hook fail-closed: stop guard failed" in out_err_json["reason"]
+
+    assert (
+        parse_out(
+            run_shim(
+                ["--event", "stop", "--", sys.executable, str(err_json_stop)],
+                json.dumps(stop_payload(continuation_active=True)),
+            )
+        )
+        == {}
+    )
 
 
 def test_reason_sanitization_caps_length_and_preserves_valid_json_with_double_colons(tmp_path: Path) -> None:

@@ -9,7 +9,7 @@ It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/anti
 Live verification against Antigravity CLI 1.5.31 (2026-12-15) confirmed two protocol differences from Claude Code:
 
 1. **User and workspace hooks fail open on errors.** A non-zero exit code (including exit 2), a timeout, a crash, or unrecognized JSON keys on stdout cause Antigravity to log the error and run the tool anyway.
-2. **Strict camelCase protojson on stdin and stdout.** Antigravity sends camelCase payloads (`hookEventName`, `rootConversationId`, `conversationId`, `toolCall.name`, `toolCall.args`, `continuationActive`) and expects strict protojson responses:
+2. **Strict camelCase protojson on stdin and stdout.** Antigravity sends camelCase payloads (`hookEventName`, `rootConversationId`, `conversationId`, `toolCall` fields `name` and `args`, `continuationActive`) and expects strict protojson responses:
    - `PreToolUse` deny: exit `0` with `{"decision": "deny", "reason": "..."}`.
    - `PreToolUse` allow: exit `0` with `{"decision": "allow"}` (and optional `"reason"` for warnings).
    - `SessionStart`: exit `0` with `{}` or `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}`.
@@ -17,7 +17,7 @@ Live verification against Antigravity CLI 1.5.31 (2026-12-15) confirmed two prot
 
 Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
 
-- On `pre-tool`, any inner guard crash, non-zero exit code, signal, timeout (including a stalled stdin pipe), missing binary, oversize stream, invalid or duplicate-key JSON, empty stdout without `--silent-allow`, malformed stdin event, ambiguous multi-path write, unmapped tool, or invalid hook CLI flags produces `{"decision": "deny", "reason": "safo-agy-hook fail-closed: ..."}` with exit `0`. When an inner guard exits `2`, only structured JSON denial text (`hookSpecificOutput.permissionDecisionReason` or `reason`) is forwarded; arbitrary stderr is never forwarded and falls back to `"safo-agy-hook: denied by guard"`.
+- On `pre-tool`, any inner guard crash, non-zero exit code, signal, timeout (including a stalled stdin pipe), missing binary, oversize stream, invalid or duplicate-key JSON, empty stdout without `--silent-allow`, malformed stdin event, ambiguous multi-path write, unmapped tool, or invalid hook CLI flags produces `{"decision": "deny", "reason": "safo-agy-hook fail-closed: ..."}` with exit `0`. When an inner guard exits `2`, only structured JSON denial text (`permissionDecisionReason` inside `hookSpecificOutput`, or `reason`) is forwarded; arbitrary stderr is never forwarded and falls back to `"safo-agy-hook: denied by guard"`.
 - On `stop`, when the inner guard crashes, times out, exits non-zero (other than 2), emits invalid JSON, or exceeds output bounds, `safo-agy-hook` returns `{"decision": "continue", "reason": "safo-agy-hook fail-closed: stop guard failed (<category>)"}` (exit `0`) when `continuationActive` is not `true`, and `{}` (exit `0`) when `continuationActive` is `true` so a broken stop guard cannot trap the agent in an infinite continuation loop.
 
 ## Identity and role rules
@@ -36,7 +36,7 @@ When translating to Claude-compatible guard stdin, `safo-agy-hook` sets `"agent_
 
 - `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
 - `PreToolUse` + `unknown` (unmapped) tools -> denied fail-closed immediately (`{"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}`, exit `0`).
-- `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer `<= 500`, rejecting booleans).
+- `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer in `0..500`, rejecting negative numbers and booleans).
 - `PreToolUse` + `invoke_subagent` -> `Agent` with `tool_input.prompt`, `tool_input.model`, and `tool_input.subagent_type`.
 - `PreToolUse` + file write tools -> `Write` with `tool_input.file_path` when all present path keys (`Path`, `TargetFile`, `path`, `file_path`) name one unambiguous non-empty path; zero paths or multiple distinct paths deny fail-closed (`"safo-agy-hook fail-closed: ambiguous write target paths"`).
 - `SessionStart` -> `SessionStart` with `session_id` and `cwd`.
