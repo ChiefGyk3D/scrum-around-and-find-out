@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# The guard-fix gate (#1019): a guard change must bring its companion test and corpus case, and a corpus may not
+# shrink or lose its floor. Kept in its own workflow so ci.yml stays purely pinned GYST reusable-workflow callers
+# (#1121). Needs the full history to diff against the base branch.
+name: Guard-fix gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  guard-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >-
+            github.com:443 api.github.com:443
+          disable-sudo: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Guard-fix gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+        run: python3 -I tools/guard_fix_gate.py --config tools/guard_fix_gate.json --base-from-env

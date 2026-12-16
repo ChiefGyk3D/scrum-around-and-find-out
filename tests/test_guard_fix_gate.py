@@ -355,3 +355,130 @@ def test_the_ai_shit_example_config_loads() -> None:
     config = gate.load_config(ROOT / "tools" / "guard_fix_gate.ai-shit.json")
     names = {c["name"] for c in config["contracts"]}
     assert {"lead-text-guard", "stop-idle-guard"} <= names
+
+
+def run_env(repo: Path, env: dict[str, str], *extra: str) -> tuple[int, str]:
+    lines: list[str] = []
+    code = gate.main(
+        ["--repo", str(repo), "--config", "guard_gate.json", "--base-from-env", *extra],
+        out=lines.append,
+        env=env,
+    )
+    return code, "\n".join(lines)
+
+
+def test_base_from_env_pull_request_runs_base_diff(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    code, text = run_env(repo, {"EVENT_NAME": "pull_request", "BASE_REF": "main"})
+    assert code == 0 and "base origin/main" in text, text
+    write(repo, "guards/plain.py", "v = 2\n")
+    git(repo, "commit", "-qam", "guard change without companion")
+    code, text = run_env(repo, {"EVENT_NAME": "pull_request", "BASE_REF": "main"})
+    assert code == 1 and "guards/plain.py" in text, text
+
+
+def test_base_from_env_uses_github_env_fallback(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/release/1.0", "HEAD")
+    code, text = run_env(repo, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "release/1.0"})
+    assert code == 0 and "base origin/release/1.0" in text, text
+
+
+def test_base_from_env_reads_os_environ_by_default(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setenv("EVENT_NAME", "pull_request")
+    monkeypatch.setenv("BASE_REF", "main")
+    lines: list[str] = []
+    code = gate.main(["--repo", str(repo), "--config", "guard_gate.json", "--base-from-env"], out=lines.append)
+    assert code == 0 and "base origin/main" in "\n".join(lines), lines
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        "   ",
+        "-main",
+        "--all",
+        "../main",
+        "main..HEAD",
+        "a/..",
+        "main\x00evil",
+        "main evil",
+        "main\n",
+        "main\r",
+        "main^0",
+        "main~1",
+        "main:file",
+        "/main",
+        "main/",
+        "a//b",
+        "a/.hidden",
+        "main.",
+        "main.lock",
+        "a" * 257,
+    ],
+)
+def test_base_from_env_pull_request_rejects_invalid_base_ref(repo: Path, bad_ref: str) -> None:
+    code, text = run_env(repo, {"EVENT_NAME": "pull_request", "BASE_REF": bad_ref})
+    assert code == 2 and "BASE_REF" in text, text
+
+
+def test_base_from_env_pull_request_missing_base_ref_fails_closed(repo: Path) -> None:
+    code, text = run_env(repo, {"EVENT_NAME": "pull_request"})
+    assert code == 2 and "BASE_REF" in text, text
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"EVENT_NAME": ""},
+        {"EVENT_NAME": "", "GITHUB_EVENT_NAME": "push"},
+        {"EVENT_NAME": "   "},
+        {"EVENT_NAME": "PULL_REQUEST", "BASE_REF": "main"},
+        {"EVENT_NAME": "push\n"},
+        {"EVENT_NAME": "push;id"},
+    ],
+)
+def test_base_from_env_missing_or_invalid_event_name_fails_closed(repo: Path, env: dict[str, str]) -> None:
+    code, text = run_env(repo, env)
+    assert code == 2 and "EVENT_NAME" in text, text
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"EVENT_NAME": "pull_request_target"},
+        {"EVENT_NAME": "pull_request_target", "BASE_REF": ""},
+        {"EVENT_NAME": "pull_request_target", "BASE_REF": "-main"},
+        {"EVENT_NAME": "pull_request_target", "BASE_REF": "main..HEAD"},
+    ],
+)
+def test_base_from_env_pull_request_target_without_valid_base_fails_closed(repo: Path, env: dict[str, str]) -> None:
+    code, text = run_env(repo, env)
+    assert code == 2 and "BASE_REF" in text, text
+
+
+def test_base_from_env_pull_request_target_with_valid_base_diffs_against_base(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    write(repo, "guards/plain.py", "v = 2\n")
+    git(repo, "commit", "-qam", "guard change without companion")
+    code, text = run_env(repo, {"EVENT_NAME": "pull_request_target", "BASE_REF": "main"})
+    assert code == 1 and "guards/plain.py" in text, text
+
+
+@pytest.mark.parametrize("event_name", ["push", "workflow_dispatch", "schedule", "merge_group"])
+def test_base_from_env_non_pr_events_run_floor_only(repo: Path, event_name: str) -> None:
+    write(repo, "guards/plain.py", "v = 2\n")
+    git(repo, "commit", "-qam", "guard change on non-pr event")
+    code, text = run_env(repo, {"EVENT_NAME": event_name, "BASE_REF": "main"})
+    assert code == 0 and "base " not in text, text
+    write(repo, "corpus/demo.json", cases(1))
+    code, text = run_env(repo, {"EVENT_NAME": event_name, "BASE_REF": "main"})
+    assert code == 1 and "below the floor" in text, text
+
+
+@pytest.mark.parametrize("base_arg", ["base", ""])
+def test_base_and_base_from_env_are_mutually_exclusive(repo: Path, base_arg: str) -> None:
+    code, text = run_env(repo, {"EVENT_NAME": "push"}, "--base", base_arg)
+    assert code == 2 and "mutually exclusive" in text, text
