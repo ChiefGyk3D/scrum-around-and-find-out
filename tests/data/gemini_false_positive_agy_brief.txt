@@ -1,0 +1,11 @@
+issue: ChiefGyk3D/scrum-around-and-find-out#1101
+class: implementer-specified
+local-llm: n/a - read-only local inspection of an installed binary and its config
+
+Owner decision 2026-12-15: inspect the Antigravity CLI already installed on this machine and draft its ai-hardening record (inspect-before-install rule), pinned to its version. READ-ONLY on the install: do not run agy except `agy --version` and `agy --help` (and `agy <subcommand> --help` if needed to find update settings). Never log in, never start a session, never edit anything under ~/.gemini, never read or print secrets.
+
+Inspect:
+1. /home/chiefgyk3d/.local/bin/agy: file type, size, sha256, owner and mode, whether it is a symlink and where it points; the install folder it belongs to (look under ~/.gemini/antigravity-cli and ~/.local/share for the real files); list every executable file in that install with sha256.
+2. Config: list file names under ~/.gemini/ (top two levels) with sizes and modes. For ~/.gemini/config/config.json and ~/.gemini/antigravity-cli/settings.json (if present) report the KEY NAMES only, plus any value that controls auto-update, telemetry, sandbox, permission mode or hooks. For ~/.gemini/config/mcp_config.json report only server names and command names, never env values, args that look like tokens, or URLs with credentials. Note whether any file is group or world readable or writable.
+3. Auto-update: from `agy --help` and the vendor docs page https://antigravity.google/docs/install/ (fetch it with curl -s and grep, or say you could not), whether the CLI updates itself and how to pin or disable that. Mark VERIFIED (source) or UNKNOWN.
+4. Network: any always-on daemon or service it installed (systemctl --user list-units, crontab -l, ~/.config/autostart) mentioning agy, antigravity or gemini.
