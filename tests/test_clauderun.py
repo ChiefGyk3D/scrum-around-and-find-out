@@ -20,9 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
+from agentsdata import agents_dict
 from gitrepo import IDENTITY, git
-from safo import clauderun, pace
+from safo import clauderun, codexrun, dispatchcheck, pace
+from safo.context import LocalContext
+from safo.tracking import Resolver
 
 PROMPT_CANARY = "CLAUDE-PROMPT-CANARY-8b4e"
 OUTPUT_CANARY = "CLAUDE-OUTPUT-CANARY-29fa"
@@ -142,8 +146,25 @@ class World:
         return cache
 
 
+def write_test_agents(path: Path, *, exempt_repos: tuple[str, ...] = ()) -> Path:
+    data = agents_dict()
+    data["hooks"] = {
+        **data.get("hooks", {}),
+        "tracking_repos": ["owner/repo", "ChiefGyk3D/scrum-around-and-find-out"],
+    }
+    if exempt_repos:
+        data["hooks"]["tracking_exempt_repos"] = list(exempt_repos)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    path.chmod(0o600)
+    lessons = path.parent / "docs" / "lessons.md"
+    lessons.parent.mkdir(exist_ok=True)
+    lessons.write_bytes((ROOT / "docs" / "lessons.md").read_bytes())
+    return path
+
+
 @pytest.fixture
-def world(tmp_path: Path) -> World:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     home = tmp_path / "home"
     dev = home / ".local" / "share" / "t-dev"
     dev.mkdir(parents=True)
@@ -180,6 +201,8 @@ def world(tmp_path: Path) -> World:
     )
     w = World(home, dev, bin_dir, state_dir, dev / "prompts" / "p.txt", worktree, {"PATH": f"{bin_dir}:/usr/bin:/bin"})
     w.configure()
+    write_test_agents(home / ".config" / "safo" / "agents.yaml")
+    monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
     w.write_prompt(valid_prompt())
     return w
 
@@ -745,7 +768,9 @@ def test_corrupt_unreadable_stale_or_erroring_pace_cache_fails_closed(
 def test_sigterm_kills_worker_group_writes_finished_ledger_and_cleans_scratch(world: World) -> None:
     world.mode("sleep-group")
     code_str = (
-        "import sys; from safo import clauderun; "
+        "import sys; from safo import clauderun, dispatchcheck, hooks; "
+        "dispatchcheck.make_resolver = lambda ctx: (lambda ref: 'open'); "
+        "hooks._pace_mode = lambda: 'normal'; "
         f"raise SystemExit(clauderun.main(['--class', 'research', '--prompt-file', {str(world.prompt)!r}], "
         f"env={{'PATH': '/usr/bin:/bin'}}, home={str(world.home)!r}))"
     )
@@ -1044,3 +1069,164 @@ def test_normal_exit_does_not_killpg_after_reap(world: World, monkeypatch: pytes
     monkeypatch.setattr(clauderun, "_kill_group", killed.append)
     assert go(world, "research") == 0
     assert killed == []
+
+
+# -- 10. dispatch-check integration (#1102) --------------------------------------------------------------------------
+
+
+def test_dispatch_check_denial_and_error_refuse_before_launch_and_ledger(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Closed issue denied by real dispatchcheck.check_brief -> exit 2, nothing launched, no ledger row.
+    monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "closed")
+    refused(world, go(world, "research"))
+    assert "dispatch check refused" in capsys.readouterr().err.lower()
+
+    # Missing agents.yaml -> dispatchcheck fails closed -> exit 2, nothing launched, no ledger row.
+    monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
+    agents_path = world.home / ".config" / "safo" / "agents.yaml"
+    agents_path.unlink()
+    refused(world, go(world, "research"))
+    assert "dispatch check refused" in capsys.readouterr().err.lower()
+    write_test_agents(agents_path)
+
+    # Explicit denial from dispatchcheck.check_brief -> exit 2, nothing launched, no ledger row.
+    monkeypatch.setattr(
+        dispatchcheck,
+        "check_brief",
+        lambda ctx, args, client, model, text: dispatchcheck.Result(False, ("approval required",)),
+    )
+    refused(world, go(world, "implementer"))
+    assert "approval required" in capsys.readouterr().err.lower()
+
+    # Unexpected exception from dispatchcheck.check_brief -> fail closed exit 2, nothing launched, no ledger row.
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("dispatch failure")
+
+    monkeypatch.setattr(dispatchcheck, "check_brief", boom)
+    refused(world, go(world, "research"))
+    assert "runtimeerror" in capsys.readouterr().err.lower()
+
+
+def test_dispatch_check_passes_claude_client_pinned_model_and_scrubbed_env(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_gh = world.bin / "gh"
+    fake_gh.write_text(f"#!/bin/sh\ntouch {world.bin}/gh-ran\necho open\n", encoding="utf-8")
+    fake_gh.chmod(0o755)
+
+    seen_calls: list[tuple[str, str, str, dict[str, str]]] = []
+    real_check_brief = dispatchcheck.check_brief
+
+    def spy_check_brief(ctx: LocalContext, args: Any, client: str, model: str, text: str) -> dispatchcheck.Result:
+        seen_calls.append((client, model, text, dict(ctx.env)))
+        return real_check_brief(ctx, args, client, model, text)
+
+    seen_resolver_env: list[tuple[str, str | None]] = []
+
+    def spy_resolver(ctx: LocalContext) -> Resolver:
+        seen_resolver_env.append((ctx.env["PATH"], ctx.which("gh")))
+        return lambda ref: "open"
+
+    monkeypatch.setattr(dispatchcheck, "check_brief", spy_check_brief)
+    monkeypatch.setattr(dispatchcheck, "make_resolver", spy_resolver)
+
+    hostile_env = {
+        "PATH": f"{world.bin}:/usr/bin:/bin",
+        "GH_HOST": "evil.example",
+        "GH_TOKEN": "ghp_should_not_reach_dispatchcheck",
+        "SAFO_AGENTS": "/tmp/looser-agents.yaml",
+    }
+    assert go(world, "implementer", env=hostile_env) == 0
+    assert go(world, "transcriber", env=hostile_env) == 0
+
+    expected_env = {"HOME": str(world.home), "PATH": codexrun.SAFE_PATH}
+    expected_text = world.prompt.read_text(encoding="utf-8")
+    assert seen_calls == [
+        ("claude", "claude-sonnet-5-5", expected_text, expected_env),
+        ("claude", "claude-haiku-5-5", expected_text, expected_env),
+    ]
+    assert [path for path, _ in seen_resolver_env] == [codexrun.SAFE_PATH, codexrun.SAFE_PATH]
+    assert all(found is None or not found.startswith(str(world.bin)) for _, found in seen_resolver_env)
+    assert not (world.bin / "gh-ran").exists()
+    assert len(world.calls()) == 2
+    assert len(world.ledger_finished()) == 2
+
+
+def test_dispatch_check_no_repo_opt_out_for_claude_wrapper(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_test_agents(world.home / ".config" / "safo" / "agents.yaml", exempt_repos=("owner/free",))
+    git(world.worktree, "remote", "add", "origin", "https://github.com/owner/free.git")
+    monkeypatch.chdir(world.worktree)
+    bad = world.write_prompt("local-llm: n/a - code implementation\nReview it.\n", "exempt.txt")
+    refused(world, go(world, "review", prompt=bad))
+
+
+def test_dispatch_check_ignores_hostile_xdg_cache_home(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hostile_cache = tmp_path / "hostile-cache"
+    hostile_cache.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(hostile_cache))
+    orig_home = os.environ.get("HOME")
+
+    seen: list[tuple[str | None, str | None]] = []
+    real_check_brief = dispatchcheck.check_brief
+
+    def spy_check_brief(ctx: LocalContext, args: Any, client: str, model: str, text: str) -> dispatchcheck.Result:
+        seen.append((os.environ.get("XDG_CACHE_HOME"), os.environ.get("HOME")))
+        return real_check_brief(ctx, args, client, model, text)
+
+    monkeypatch.setattr(dispatchcheck, "check_brief", spy_check_brief)
+    assert go(world, "research") == 0
+    assert seen == [(None, str(world.home))]
+    assert os.environ.get("XDG_CACHE_HOME") == str(hostile_cache)
+    assert os.environ.get("HOME") == orig_home
+
+
+def test_dispatch_check_ignores_hostile_xdg_state_home(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hostile_state = tmp_path / "hostile-state"
+    hostile_config = tmp_path / "hostile-config"
+    hostile_state.mkdir(mode=0o700)
+    hostile_config.mkdir(mode=0o700)
+    overrides = {
+        "XDG_STATE_HOME": str(hostile_state),
+        "XDG_CONFIG_HOME": str(hostile_config),
+        "SAFO_EXEMPTIONS": str(tmp_path / "exemptions.json"),
+        "SAFO_AGENTS": str(tmp_path / "agents.yaml"),
+        "SAFO_AGENTS_LOCAL": str(tmp_path / "agents-local.yaml"),
+        "SAFO_HOME": str(tmp_path / "safo-home"),
+    }
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    orig_home = os.environ.get("HOME")
+
+    seen_ok: list[dict[str, str | None]] = []
+    real_check_brief = dispatchcheck.check_brief
+
+    def spy_check_brief(ctx: LocalContext, args: Any, client: str, model: str, text: str) -> dispatchcheck.Result:
+        seen_ok.append({key: os.environ.get(key) for key in (*overrides, "HOME")})
+        return real_check_brief(ctx, args, client, model, text)
+
+    monkeypatch.setattr(dispatchcheck, "check_brief", spy_check_brief)
+    assert go(world, "research") == 0
+    assert seen_ok == [{**{key: None for key in overrides}, "HOME": str(world.home)}]
+    for key, value in overrides.items():
+        assert os.environ.get(key) == value
+    assert os.environ.get("HOME") == orig_home
+
+    seen_boom: list[dict[str, str | None]] = []
+
+    def boom_check_brief(ctx: LocalContext, args: Any, client: str, model: str, text: str) -> dispatchcheck.Result:
+        seen_boom.append({key: os.environ.get(key) for key in (*overrides, "HOME")})
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dispatchcheck, "check_brief", boom_check_brief)
+    calls_before = len(world.calls())
+    assert go(world, "research") == 2
+    assert len(world.calls()) == calls_before
+    assert seen_boom == [{**{key: None for key in overrides}, "HOME": str(world.home)}]
+    for key, value in overrides.items():
+        assert os.environ.get(key) == value
+    assert os.environ.get("HOME") == orig_home
