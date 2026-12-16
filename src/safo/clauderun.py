@@ -107,6 +107,7 @@ MAX_PROMPT_BYTES = 512 * 1024
 MAX_RESULT_SCAN_BYTES = 8 * 1024 * 1024
 LEDGER_LOCK_TIMEOUT = 5.0
 LEDGER_LOCK_POLL = 0.02
+SIGTERM_POLL = 0.2
 DID_NOT_START_MAX = codexrun.DID_NOT_START_MAX
 DID_NOT_START = codexrun.DID_NOT_START
 
@@ -129,8 +130,19 @@ class ClaudeRunError(SafoError):
     exit_code = EXIT_REFUSED
 
 
-class _TerminatedError(Exception):
-    """Internal sentinel raised by the SIGTERM handler while a child worker is running."""
+class _ClaudeStartError(Exception):
+    """Pre-start failure before any child PID was created."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+@dataclass
+class _TermFlag:
+    """Async-signal-safe flag set by the SIGTERM handler; never raises inside the handler."""
+
+    fired: bool = False
 
 
 @dataclass(frozen=True)
@@ -774,8 +786,21 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
-def _handle_sigterm(_signum: int, _frame: object) -> None:
-    raise _TerminatedError
+def _dir_has_entries(path: str) -> bool:
+    """Bounded existence check via os.scandir; treats unreadable/deleted/chmod-000 dirs as modified (True)."""
+    try:
+        with os.scandir(path) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return True
+
+
+def _remove_scratch_dir(path: str) -> None:
+    if not path:
+        return
+    with contextlib.suppress(OSError):
+        os.chmod(path, stat.S_IRWXU)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def run_claude(
@@ -786,21 +811,26 @@ def run_claude(
     result_fd: int,
     stderr_path: str,
     timeout: int,
+    term: _TermFlag | None = None,
 ) -> tuple[int, bool, bool]:
     """(claude exit code, timed out, terminated by SIGTERM). Kills the whole process group on exit/timeout/SIGTERM."""
-    previous_handler: object = None
-    installed_sigterm = False
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        with contextlib.suppress(ValueError):
-            previous_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
-            installed_sigterm = True
-        with (
-            os.fdopen(result_fd, "wb") as stdout,
-            open(stdin_path, "rb") as stdin,
-            open(stderr_path, "wb") as stderr,
-        ):
-            proc = subprocess.Popen(  # noqa: S603 - absolute claude, fixed argv, no shell, allow-list env, own group
+    flag = _TermFlag() if term is None else term
+    with contextlib.ExitStack() as stack:
+        try:
+            stdout = stack.enter_context(os.fdopen(result_fd, "wb"))
+        except OSError as err:
+            with contextlib.suppress(OSError):
+                os.close(result_fd)
+            raise _ClaudeStartError(err.strerror or str(err)) from None
+        try:
+            stdin = stack.enter_context(open(stdin_path, "rb"))
+            stderr = stack.enter_context(open(stderr_path, "wb"))
+        except OSError as err:
+            raise _ClaudeStartError(err.strerror or str(err)) from None
+        if flag.fired:
+            return -signal.SIGTERM, False, True
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - absolute claude, fixed argv, no shell, allow-list env
                 list(argv),
                 stdin=stdin,
                 stdout=stdout,
@@ -810,27 +840,31 @@ def run_claude(
                 close_fds=True,
                 start_new_session=True,
             )
-            code = proc.wait(timeout=timeout)
+        except OSError as err:
+            raise _ClaudeStartError(err.strerror or str(err)) from None
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if flag.fired:
+                    _kill_group(proc.pid)
+                    proc.wait()
+                    return -signal.SIGTERM, False, True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill_group(proc.pid)
+                    proc.wait()
+                    return -signal.SIGKILL, True, False
+                try:
+                    code = proc.wait(timeout=min(SIGTERM_POLL, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                _kill_group(proc.pid)
+                return code, False, False
+        except BaseException:
             _kill_group(proc.pid)
-            return code, False, False
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            _kill_group(proc.pid)
-            proc.wait()
-        return -signal.SIGKILL, True, False
-    except _TerminatedError:
-        if proc is not None:
-            _kill_group(proc.pid)
-            proc.wait()
-        return -signal.SIGTERM, False, True
-    except BaseException:
-        if proc is not None:
-            _kill_group(proc.pid)
-            proc.wait()
-        raise
-    finally:
-        if installed_sigterm:
-            signal.signal(signal.SIGTERM, previous_handler)  # type: ignore[arg-type]
+            with contextlib.suppress(OSError):
+                proc.wait()
+            raise
 
 
 def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) -> int:
@@ -857,6 +891,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     ledger = open_ledger(home)
     meta = empty = result = ""
     result_fd: int | None = None
+    term = _TermFlag()
+    previous_sigterm: object = None
+    installed_sigterm = False
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        term.fired = True
+
     now = dt.datetime.now(dt.UTC)
     run_id = secrets.token_hex(16)
     started = time.monotonic()
@@ -870,7 +911,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         with os.fdopen(pfd, "wb") as handle:
             handle.write(prompt.data)
         root = empty or worktree
-        if empty and os.listdir(empty):
+        if empty and _dir_has_entries(empty):
             raise ClaudeRunError("the empty working folder is not empty; nothing was run")
         argv = build_argv(cfg.claude, cls)
         env = child_env(
@@ -890,6 +931,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 raise ClaudeRunError(str(err)) from None
             if current_identity != identity:
                 raise ClaudeRunError("the worktree was replaced after it was checked; nothing was run")
+        with contextlib.suppress(ValueError):
+            previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
+        if term.fired:
+            output.write(sys.stderr, "safo-claude-run: terminated by SIGTERM before launch; nothing was run")
+            return EXIT_TERMINATED
         try:  # no row, no run: audit trail is written BEFORE claude starts
             append_row(
                 ledger,
@@ -912,6 +959,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             raise ClaudeRunError("the ledger row could not be written; nothing was run") from None
         fd_to_pass = result_fd
         result_fd = None  # ownership transfers to run_claude's os.fdopen
+        post_start_error = ""
         try:
             code, timed_out, terminated = run_claude(
                 argv,
@@ -921,8 +969,9 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 fd_to_pass,
                 os.path.join(meta, "stderr"),
                 args.timeout,
+                term=term,
             )
-        except OSError as err:
+        except _ClaudeStartError as err:
             if result:
                 with contextlib.suppress(OSError):
                     os.unlink(result)
@@ -945,31 +994,36 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                         attempt=args.attempt,
                     ),
                 )
-            raise ClaudeRunError(f"claude could not be started ({err.strerror}); nothing was run") from None
+            raise ClaudeRunError(f"claude could not be started ({err.detail}); nothing was run") from None
+        except OSError as err:
+            # Child already started: preserve the result file and record a finished row.
+            code, timed_out, terminated = -1, False, term.fired
+            post_start_error = err.strerror or type(err).__name__
         seconds = time.monotonic() - started
         reason = ""
         if terminated:
             final = EXIT_TERMINATED
         elif timed_out:
             final = EXIT_TIMEOUT
-        elif code != 0:
+        elif post_start_error or code != 0:
             final = EXIT_CLAUDE_FAILED
         else:
             reason = incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
         wrote_empty: bool | None = None
         if empty:
-            wrote_empty = bool(os.listdir(empty))
+            wrote_empty = _dir_has_entries(empty)
             if wrote_empty:
                 output.write(
-                    sys.stderr, "safo-claude-run: warning: the empty working folder was written to during the run"
+                    sys.stderr,
+                    "safo-claude-run: warning: the empty working folder was written to or modified during the run",
                 )
         finished_row = ledger_row(
             cls,
             prompt,
             pace_mode,
             final,
-            None if (timed_out or terminated) else code,
+            None if (timed_out or terminated or post_start_error) else code,
             seconds,
             dt.datetime.now(dt.UTC),
             run=run_id,
@@ -994,6 +1048,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 f"INCOMPLETE: claude exited 0 but {reason}. Treat this as not done; rerun, and never trust an "
                 "exit=0 line alone.",
             )
+        elif post_start_error:
+            output.write(
+                sys.stderr,
+                f"safo-claude-run: post-start I/O error after claude started ({post_start_error}); result preserved",
+            )
         elif timed_out:
             output.write(sys.stderr, f"safo-claude-run: timed out after {args.timeout} s; the process group was killed")
         elif terminated:
@@ -1007,6 +1066,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         )
         return final
     finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)  # type: ignore[arg-type]
         if result_fd is not None:
             os.close(result_fd)
             if result:
@@ -1014,8 +1075,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                     os.unlink(result)
         os.close(ledger)
         for folder in (meta, empty):
-            if folder:
-                shutil.rmtree(folder, ignore_errors=True)
+            _remove_scratch_dir(folder)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None, home: str | None = None) -> int:

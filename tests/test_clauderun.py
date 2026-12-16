@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -57,6 +58,9 @@ elif mode == "stray":
     with open("stray.txt", "w") as handle:
         handle.write("x\\n")
     sys.stdout.write("{output} wrote stray\\n")
+elif mode == "chmod-cwd":
+    os.chmod(os.getcwd(), 0o000)
+    sys.stdout.write("{output} locked cwd\\n")
 elif mode == "sleep-group":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     with open(state + "/child.pid", "w") as handle:
@@ -889,3 +893,96 @@ def test_deny_list_ignores_indented_comments(world: World, capsys: pytest.Captur
     assert go(world, "research", prompt=bad_prompt) == 2
     err = capsys.readouterr().err
     assert "entry 1" in err and "realdenytoken" not in err.lower()
+
+
+# -- 9. Round 2 lifecycle edge-case tests (R2-01..R2-04) -------------------------------------------------------------
+
+
+def test_sigterm_after_started_and_during_popen_kills_group_and_closes_ledger(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R2-04: SIGTERM arriving right after the `started` row is written (before Popen) still writes `finished` (143).
+    real_append = clauderun.append_row
+
+    def sigterm_after_started(fd: int, row: Any, *, lock_timeout: float | None = None) -> None:
+        real_append(fd, row, lock_timeout=lock_timeout)
+        if row.get("event") == "started":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(clauderun, "append_row", sigterm_after_started)
+    assert go(world, "research") == 143
+    assert world.calls() == []
+    rows = world.ledger_all()
+    assert len(rows) == 2 and rows[0]["event"] == "started" and rows[1]["event"] == "finished"
+    assert rows[1]["exit"] == 143 and rows[1]["claude_exit"] is None
+    monkeypatch.setattr(clauderun, "append_row", real_append)
+
+    # R2-01: SIGTERM arriving during subprocess.Popen (before wait begins) still kills the spawned group and closes.
+    world.mode("sleep-group")
+    real_popen = subprocess.Popen
+    spawned: list[int] = []
+
+    def popen_with_sigterm(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc.pid)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen_with_sigterm)
+    assert go(world, "research") == 143
+    assert len(spawned) == 1
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(spawned[0], 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive
+    rows = world.ledger_all()
+    assert len(rows) == 4 and rows[2]["event"] == "started" and rows[3]["event"] == "finished"
+    assert rows[3]["exit"] == 143 and rows[3]["claude_exit"] is None
+    scratch = world.home / ".local" / "state" / "safo" / "claude-run-scratch"
+    assert list(scratch.iterdir()) == []
+
+
+def test_post_start_oserror_preserves_result_and_writes_finished(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_wait = subprocess.Popen.wait
+    tripped = {"done": False}
+
+    def wait_then_oserror(self: subprocess.Popen[Any], timeout: float | None = None) -> int:
+        code = real_wait(self, timeout=timeout)
+        if not tripped["done"]:
+            tripped["done"] = True
+            raise OSError(errno.EIO, "simulated post-start io error")
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait_then_oserror)
+    assert go(world, "research") == clauderun.EXIT_CLAUDE_FAILED == 30
+    err = capsys.readouterr().err
+    assert "nothing was run" not in err.lower()
+    assert "result preserved" in err.lower()
+
+    rows = world.ledger_all()
+    assert len(rows) == 2 and rows[0]["event"] == "started" and rows[1]["event"] == "finished"
+    assert rows[1]["exit"] == 30 and rows[1]["claude_exit"] is None
+    result_file = world.home / ".local" / "state" / "safo" / "claude-runs" / f"{rows[1]['run']}.txt"
+    assert result_file.is_file()
+    assert OUTPUT_CANARY in result_file.read_text(encoding="utf-8")
+
+
+def test_research_chmod_000_cwd_records_finished_ledger_and_cleans_up(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.mode("chmod-cwd")
+    assert go(world, "research") == 0
+    rows = world.ledger_all()
+    assert len(rows) == 2 and rows[0]["event"] == "started" and rows[1]["event"] == "finished"
+    assert rows[1]["wrote_empty_cwd"] is True
+    assert "empty working folder was written to or modified" in capsys.readouterr().err
+    scratch = world.home / ".local" / "state" / "safo" / "claude-run-scratch"
+    assert list(scratch.iterdir()) == []
