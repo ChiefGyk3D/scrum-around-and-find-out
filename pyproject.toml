@@ -21,6 +21,7 @@ passkeys = ["cryptography==50.0.2"]  # Tier 2 passkey approvals only; hash-locke
 safo-askpass = "safo.askpass:run"
 safo = "safo.cli:run"
 safo-codex-run = "safo.codexrun:run"
+safo-agy-run = "safo.agyrun:run"
 safo-activity = "safo.activity:run"
 safo-guard = "safo.guard:run"
 safo-merge-hint = "safo.merge_hint:run"
