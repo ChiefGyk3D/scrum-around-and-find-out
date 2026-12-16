@@ -31,6 +31,7 @@
 - [Agent profiles](profiles.md)
 - [Spend report](spend-report.md)
 - [safo-pace](pace.md)
+- [Multi-pool pace](multipool-pace.md)
 - [Pace guard](pace-guard.md)
 - [Pace routing guard](pace-route.md)
 - [safo-claude-run](claude-run.md)

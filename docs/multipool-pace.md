@@ -1,0 +1,86 @@
+# Multi-pool pace and usage sources
+
+`safo-pace` supports provider-qualified usage readers, a unified brief class marker, and a multi-pool balancer that
+distributes non-security work across 5-hour and weekly quota windows without touching the network.
+
+```sh
+safo-pace                                          # default Claude weekly pace mode
+safo-pace --client codex                           # Codex 5h/weekly rate limits (rollout tail or --codex-cache)
+safo-pace --client codex --codex-cache PATH        # dedicated prompt-free strict-0600 Codex quota cache
+safo-pace --client antigravity                     # Antigravity dual buckets (agy-gemini, agy-sonnet-3p)
+safo-pace --balance --task-class implementer-specified --json
+safo-pace --balance --task-class security-review --author-family openai --json
+```
+
+## Provider-qualified usage sources
+
+All readers are local-only, fail closed on missing or unsafe files, and never fabricate 0% usage on missing, corrupt,
+oversize, rolled-over, or stale input. Stale readings older than 30 minutes stay `unknown` (`reason=stale`) unless the
+used percentage already implies `shift` or higher, in which case the lower-bound mode is reported with
+`reason=stale-lower-bound` for diagnostics while keeping `available=False` so stale pools are never assigned new work.
+
+| Provider | Pool(s) | Family | Source | Hardening |
+|---|---|---|---|---|
+| `claude` | `claude-code` | `anthropic` | `~/.cache/safo/claude-usage.json` | Trusted regular file, no symlink follow, size/depth/duplicate-key/non-finite caps; any window at >= 100% triggers `lockdown` |
+| `codex` | `codex-general` | `openai` | Dedicated strict-`0600` prompt-free cache (`--codex-cache`) when configured; otherwise newest `rollout-*.jsonl` under `codex_home/sessions` (`$CODEX_HOME` or `~/.codex`) | Dedicated cache avoids rollout files entirely. Rollout fallback uses `O_NOFOLLOW` + `O_NONBLOCK` traversal, regular user-owned non-writable file, bounded <= 64 KiB tail-read scanned in memory for allowlisted rate-limit keys and record-level timestamps only (never file `mtime`); buffers and parsed dicts are cleared and released promptly (standard Python release, not cryptographic zeroization of immutable strings/bytes), and prompt text is never extracted, stored, logged, or emitted |
+| `antigravity` | `agy-gemini`, `agy-sonnet-3p` | `google`, `anthropic` | Strict `0600` JSON cache (`~/.cache/safo/antigravity-usage.json`) or pure parser `parse_antigravity_usage` | Component-wise `O_NOFOLLOW`, `O_NONBLOCK`, exact mode `0600`, 256 KiB cap, depth/duplicate-key/non-finite caps |
+
+Antigravity reports two independent pools (`agy-gemini` from the Gemini 5h/weekly buckets, and `agy-sonnet-3p` from the
+third-party 5h/weekly buckets). Pressure on one bucket never masks headroom on the other.
+
+## Pool capabilities and balancing (`select_pool`)
+
+Seven pools are modeled in `src/safo/multipool.py`:
+
+| Pool | Family | Network access (`allows_network`) | Constraints |
+|---|---|---|---|
+| `llm-local` | `local` | No | Preferred for `text-local`; spillover for `mechanical` when cloud pools are hot or hard |
+| `agy-gemini` | `google` | Yes | General worker, network work, cross-family review |
+| `agy-sonnet-3p` | `anthropic` | Yes | General worker, network work, cross-family review |
+| `claude-code` | `anthropic` | Yes | General worker, network work, cross-family review |
+| `codex-general` | `openai` | No | General worker and non-OpenAI second review; never receives network classes |
+| `kimi` | `moonshot` | No | Disabled by default; eligible only with `--allow-kimi` (`allow_kimi=True`) and `data_class="public"` |
+| `codex-cyber` | `openai` | No | Cyber tier only (`may_use_cyber_tier`); never selected for non-security classes |
+
+Selection rules:
+
+1. **`text-local`**: picks `llm-local` whenever it is healthy and available.
+2. **Required `author_family` on review classes**: both cyber-tier review classes (`security-review` and all
+   `CYBER_CLASSES`) and `second-review` require a validated `author_family` in `VALID_FAMILIES` (`local`, `google`,
+   `anthropic`, `openai`, `moonshot`). Missing, empty, or invalid `author_family` fails closed with `pool=None`,
+   `mode=unknown`, and `reason=author-family-required`.
+3. **Cyber-tier classes (`security-review` and all `CYBER_CLASSES`)**:
+   - When `author_family != "openai"`: pinned strictly to `codex-cyber` after verifying `codex-cyber` passes the same
+     availability, freshness, and lockdown checks. Missing, stale, or unavailable `codex-cyber` fails closed with
+     `reason=cyber-pool-unavailable`; locked-down `codex-cyber` fails closed with `reason=cyber-pool-lockdown`. Non-OpenAI
+     security review is never downgraded silently to another pool.
+   - When `author_family == "openai"`: `codex-cyber` and `codex-general` are refused for cross-family adversarial
+     independence, and the balancer picks the best available non-OpenAI pool among `agy-gemini`, `agy-sonnet-3p`, and
+     `claude-code` (failing closed with `mode=unknown` and `reason=no-independent-reviewer` if none are available).
+4. **Network-requiring classes (`implementer-network`, `live-host`, `web-read`)**: never select a pool with
+   `allows_network=False`. If no network-capable pool is available, `select_pool` fails closed with
+   `reason=no-eligible-pool`.
+5. **Privacy gating (`kimi`)**: refused whenever `allow_kimi` is false (`disabled`) or `data_class != "public"`
+   (`public-data-only`). Private and internal data never route to `kimi`.
+6. **Cross-family second review (`second-review`)**: every pool whose family equals `author_family` is skipped
+   (`same-author-family`). If none remain, `select_pool` fails closed with `reason=no-independent-reviewer`.
+7. **5h headroom first (3 tiers), then lowest weekly pace**: pools in `lockdown` (5h or weekly >= 100%) or
+   `stale-lower-bound` (`available=False`) are skipped. Remaining pools are ranked in three 5h tiers before comparing
+   weekly pace: tier 0 confirmed cool 5h (`used < 85%`), tier 1 unknown/expired 5h (`five_hour is None`, never
+   fabricated as 0% cool), and tier 2 hot 5h (`used >= 85%`). Within the best non-empty tier, the lowest weekly pace
+   ratio (`used% / max(elapsed%, 5)`) wins, breaking ties by actual 5h usage (when known), lower weekly usage, and
+   deterministic pool order.
+
+## Unified class marker (`parse_class_marker`)
+
+`parse_class_marker(text)` (exported from `src/safo/pace.py` and `src/safo/multipool.py`, and enforced by
+`src/safo/paceroute.py`) parses brief class lines outside fenced code blocks:
+
+- Accepts canonical `class: <name>` and legacy `task-class: <name>` (case-insensitive).
+- Validates against `VALID_CLASSES` (all `pace._ROUTES` classes including `implementer-network` and
+  `implementer-security`, plus `CYBER_CLASSES`).
+- Rejects unknown class names, oversize briefs, and conflicting class markers when two markers in the same brief name
+  different classes (`ClassMarkerError`, producing a `pace-route` refusal in every pace mode).
+
+Code: `src/safo/multipool.py`, `src/safo/pace.py`, `src/safo/paceroute.py`. Tests: `tests/test_multipool.py`,
+`tests/test_pace.py`, `tests/test_paceroute.py`.

@@ -135,7 +135,7 @@ for the owner's OK; that is why these stay separate entry points.
 
 | Command | Does |
 |---|---|
-| `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the local Claude usage cache. No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) |
+| `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the local Claude usage cache, or inspects Codex/Antigravity usage (`--client`) and balances across pools (`--balance`). No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md) |
 | `safo-codex-run` | Runs one Codex command per task class (`implementer`, `review`, `copy`, `security`) from a prompt file, with the model, sandbox and working root fixed in code and the worktree checked first. Stops with exit 2 and no Codex call on the first refusal. See [`docs/codex-run.md`](docs/codex-run.md) |
 | `safo-wait-ci <owner/repo> <pr\|sha>` | Read-only wait for CI on a pull request, or on a 40-hex commit that is the head of exactly one open pull request. Prints one result line. It is the same engine as `safo-ship` without the merge. See [`docs/ship.md`](docs/ship.md) |
 | `safo-eval-canary` | Runs the local-model fixtures and compares each pass rate with a stored baseline; an absolute drop past the threshold is an alert. `--update-baseline` writes the baseline. See [`docs/local-eval.md`](docs/local-eval.md) |
@@ -231,6 +231,7 @@ replaced are gone.
 - [Digest](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Digest)
 - [Impacted tests](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Impacted-tests)
 - [Pace](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace): `safo-pace`, the weekly pace routing mode
+- [Multi-pool pace](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Multipool-pace): provider-qualified usage sources, unified class marker, and multi-pool quota balancing
 - [Pace guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace-guard): advisory dispatch warnings
 - [Pace routing guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pace-route): dispatch routing and guard checks based on weekly pace
 - [Remerge](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Remerge): `safo-remerge`, merge `origin/main` into a branch and keep both sides of list conflicts

@@ -101,6 +101,8 @@ PINNED_ROUTES = {
     "public-copy": ("X", "X", "X", "X", "X"),
     "text-local": ("L", "L", "L", "L", "L"),
     "implementer-specified": ("C", "X", "X", "X", "X"),
+    "implementer-network": ("C", "C", "C", "C", "C"),
+    "implementer-security": ("C", "X", "X", "X", "X"),
     "second-review": ("C", "X", "X", "X", "X"),
     "mechanical": ("C", "C", "C", "L", "X"),
     "design-judgment": ("C", "C", "C", "C", "C"),
