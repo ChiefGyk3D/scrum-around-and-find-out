@@ -152,6 +152,8 @@ def test_the_guard_log_skips_a_line_with_a_repeated_key(tmp_path: Path) -> None:
 def test_no_source_file_calls_json_loads_on_a_file_or_response_it_does_not_own() -> None:
     """The only `json.loads` left in src/ parse text this program just produced, a GitHub API response, or (in
     broker/vendor.py) a vendor reply read under its own strict loader: size cap, duplicate keys, NaN, depth.
+    failclosed.py (#1113) reads a guard's answer the same way: output capped, duplicate keys, NaN and lone surrogates
+    denied, and any parse failure (excess depth included) is a denial, never an allow.
     The approval broker canonical parser bounds input and rejects duplicate keys, non-finite numbers and excess depth.
     """
     root = Path(__file__).parent.parent / "src" / "safo"
@@ -163,6 +165,7 @@ def test_no_source_file_calls_json_loads_on_a_file_or_response_it_does_not_own()
     assert found == [
         "approvalbroker/canonical.py",
         "broker/vendor.py",
+        "failclosed.py",
         "graphql.py",
         "modes/hooks.py",
         "modes/outcome.py",
