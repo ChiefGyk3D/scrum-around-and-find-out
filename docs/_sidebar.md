@@ -35,6 +35,7 @@
 - [Pace routing guard](pace-route.md)
 - [safo-claude-run](claude-run.md)
 - [safo-codex-run](codex-run.md)
+- [safo-agy-run](agy-run.md)
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
