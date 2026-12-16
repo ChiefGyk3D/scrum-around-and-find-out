@@ -21,9 +21,11 @@ Pre-flight checks (stop at first refusal with exit 2 and NO claude call):
    not group/world writable, single hard link, 1 byte to MAX_PROMPT_BYTES (512 KiB), verified via `/proc/self/fd` to
    lie inside `~/.local/share/<name>-dev/...`, `/tmp/claude-<uid>/...`, or `~/.gemini/antigravity-cli/brain/...`.
    Must be valid UTF-8 with no NUL bytes. Scanned for secret shapes and entries of `~/.config/safo/claude-deny.txt`.
-2. Brief discipline and weekly pace: requires a valid `issue:` line (`owner/repo#N` or `KEY-N`), a local-LLM step
-   (`safo local run` or `llm-local`) or a `local-llm: n/a - <reason>` line with a real reason, no cyber-tier env
-   override, and local Claude weekly pace not in `lockdown` (fails closed on any reader exception or corrupt,
+2. Brief discipline, dispatch check, and weekly pace: requires a valid `issue:` line (`owner/repo#N` or `KEY-N`), a
+   local-LLM step (`safo local run` or `llm-local`) or a `local-llm: n/a - <reason>` line with a real reason, passes
+   `safo.dispatchcheck.check_brief` fail-closed (client `"claude"`, the class's pinned model, account `HOME` and fixed
+   `SAFE_PATH` so caller `PATH`, `SAFO_AGENTS`, and `GH_*` variables cannot affect the check), refuses cyber-tier env
+   overrides, and requires local Claude weekly pace not in `lockdown` (fails closed on any reader exception or corrupt,
    unreadable, untrusted, oversize, invalid, stale, or rolled-over cache; an absent cache `no-cache` records
    `pace_mode="unknown"` and proceeds).
 3. Worktree (for `implementer`, `transcriber`, `review`): reuses `safo.codexrun`'s linked git worktree, `.git` file,
@@ -56,6 +58,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -68,12 +71,13 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import codexrun, envelope, output, pace, tracking
+from safo import codexrun, dispatchcheck, envelope, output, pace, poolguard, tracking
 from safo.bounded import loads
+from safo.context import LocalContext
 from safo.cyber_tier import CyberTierError, may_use_cyber_tier, names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
 
@@ -370,6 +374,55 @@ def check_brief(prompt: Prompt) -> None:
             "brief discipline: the prompt names no local-llm step (safo local run / llm-local) and has no "
             "`local-llm: n/a - <reason>` line with a real reason; nothing was run"
         )
+
+
+_DISPATCH_STRIPPED_ENV = (
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "SAFO_EXEMPTIONS",
+    "SAFO_AGENTS",
+    "SAFO_AGENTS_LOCAL",
+    "SAFO_HOME",
+)
+
+
+@contextlib.contextmanager
+def _isolated_dispatch_os_env(home: str) -> Iterator[None]:
+    """Bind process os.environ to the trusted account home during synchronous dispatchcheck.check_brief.
+
+    hooks.py pace and approval helpers read os.environ; isolating os.environ for the synchronous check_brief call
+    binds both to the trusted account home, then restores every modified key cleanly in finally.
+    """
+    saved: dict[str, str | None] = {key: os.environ.get(key) for key in (*_DISPATCH_STRIPPED_ENV, "HOME")}
+    try:
+        for key in _DISPATCH_STRIPPED_ENV:
+            os.environ.pop(key, None)
+        os.environ["HOME"] = home
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
+    """#1102: run the Agent-tool dispatch rules (issue lookup, model, local step, approval, paid service) before
+    starting claude, judged on this class's pinned model and using only the account HOME and fixed SAFE_PATH (never
+    caller environment variables such as SAFO_AGENTS, PATH, or GH_*). Any denial or error refuses with exit 2 and
+    runs nothing."""
+    ctx = LocalContext(io.StringIO(), codexrun.dispatch_env(home), dt.datetime.now(dt.UTC))
+    args = argparse.Namespace(agents="", agents_local="")
+    try:
+        with _isolated_dispatch_os_env(home):
+            result = dispatchcheck.check_brief(ctx, args, "claude", SPECS[cls].model, prompt.text)
+    except Exception as err:
+        raise ClaudeRunError(f"the dispatch check could not run ({type(err).__name__}); nothing was run") from None
+    if not result.allowed:
+        detail = "; ".join(result.reasons) or "denied"
+        raise ClaudeRunError(f"the dispatch check refused this brief: {detail}; nothing was run")
 
 
 def read_pace_mode(home: str) -> str:
@@ -891,11 +944,17 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
     check_brief(prompt)
+    require_dispatch_ok(prompt, cls, home)
     try:
         refuse_env_override(cls, caller_env)
     except CyberTierError as err:
         raise ClaudeRunError(str(err)) from None
     pace_mode = read_pace_mode(home)
+    verdict = poolguard.enforce_runner(poolguard.POOL_CLAUDE, home=home)
+    if verdict.kind == "deny":
+        raise ClaudeRunError(verdict.message)
+    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+        output.write(sys.stderr, verdict.message)
     worktree = ""
     identity: tuple[tuple[int, int], ...] = ()
     if spec.needs_worktree:

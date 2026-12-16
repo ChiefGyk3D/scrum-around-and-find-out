@@ -5,9 +5,12 @@ Every accepted form and every refused construct is listed on purpose: the gramma
 
 from __future__ import annotations
 
+import io
+from pathlib import Path
+
 import pytest
 
-from safo import shipscan
+from safo import ship, shipscan
 
 
 def accepted(text: str, commands: tuple[str, ...] = ()) -> tuple[str, ...]:
@@ -387,3 +390,57 @@ def test_a_character_refusal_names_what_is_never_allowed(text: str) -> None:
     assert facts.problem.startswith("line 1 ("), facts
     assert "quotes, `$`" in facts.problem and "plain literal commands" in facts.problem, facts
     assert "--gate-command" not in facts.problem, facts
+
+
+def test_guard_gate_workflow_run_step_fits_the_grammar() -> None:
+    gate_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "guard-gate.yml"
+    refs, runs, problem = ship.workflow_refs(gate_path.read_text(encoding="utf-8"))
+    assert problem == "", problem
+    assert refs, "workflow refs were not collected"
+    assert runs, "guard-gate.yml run steps were not collected"
+    discovered_files: set[str] = set()
+    discovered_runs: set[tuple[str, str]] = set()
+    for run_text in runs:
+        facts = shipscan.analyze(run_text)
+        assert facts.problem == "", (run_text, facts.problem)
+        discovered_files.update(facts.files)
+        discovered_runs.update(facts.runs)
+    assert "tools/guard_fix_gate.py" in discovered_files
+    assert ("tools/guard_fix_gate.py", "") in discovered_runs
+
+
+def test_ci_workflow_passes_watcher_gate_refs_end_to_end() -> None:
+    root = Path(__file__).resolve().parents[1]
+    ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    guard_text = (root / ".github" / "workflows" / "guard-gate.yml").read_text(encoding="utf-8")
+    refs, runs, problem = ship.workflow_refs(ci_text)
+    assert problem == "", problem
+    assert refs, "ci.yml refs were not collected"
+    assert runs == []
+
+    class _LocalWatcher(ship.Watcher):
+        def link_check(self, repo: str, ref: str, path: str) -> None:
+            return None
+
+        def read_text(self, repo: str, path: str, ref: str) -> str | None:
+            if path == ".github/workflows/ci.yml":
+                return ci_text
+            if path == ".github/workflows/guard-gate.yml":
+                return guard_text
+            return None
+
+        def local_state(self, repo: str, path: str, ref: str) -> str | None:
+            return f'{{"path":"{path}","sha":"{"a" * 40}","type":"file"}}'
+
+    watcher = _LocalWatcher(
+        ship.Gh("gh", "git", {}),
+        io.StringIO(),
+        timeout=10,
+        interval=1,
+        max_polls=2,
+        method="squash",
+        delete_branch=False,
+    )
+    repo = "ChiefGyk3D/scrum-around-and-find-out"
+    assert watcher._gate_refs(repo, ".github/workflows/ci.yml", "main", "a" * 40) is None
+    assert watcher.guard_gate_refs(repo, "main", "a" * 40) is None

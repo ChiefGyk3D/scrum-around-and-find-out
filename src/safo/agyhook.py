@@ -44,6 +44,9 @@ MAX_STDOUT_BYTES = 262_144
 MAX_STDERR_BYTES = 65_536
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 120.0
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+MIN_GUARD_TIMEOUT_ENV = 1
+MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
 MAX_INJECT_CHARS = 4_000
 BG_WAIT_MS_THRESHOLD = 500
@@ -284,6 +287,7 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
     rmguard_bin = _cmd_path("safo-rmguard", command_dir)
     detachguard_bin = _cmd_path("safo-detachguard", command_dir)
     merge_hint_bin = _cmd_path("safo-merge-hint", command_dir)
+    pool_guard_bin = _cmd_path("safo-pool-guard", command_dir)
     idle_check_bin = _cmd_path("safo-idle-check", command_dir)
 
     return {
@@ -303,6 +307,16 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
                             "type": "command",
                             "command": f"{shim} --event pre-tool --timeout 20 --silent-allow -- {guard_bin}",
                             "timeout": 25,
+                        }
+                    ],
+                },
+                {
+                    "matcher": "invoke_subagent|run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {pool_guard_bin}",
+                            "timeout": 15,
                         }
                     ],
                 },
@@ -913,7 +927,11 @@ def main(
         else:
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
-            result = run_guard(options.guard_argv, guard_stdin, remaining, env=proc_env)
+            guard_env: Mapping[str, str] = proc_env
+            if event == "pre-tool":
+                clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
+                guard_env = {**proc_env, GUARD_TIMEOUT_ENV: str(clamped_timeout)}
+            result = run_guard(options.guard_argv, guard_stdin, remaining, env=guard_env)
 
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
