@@ -75,7 +75,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import codexrun, dispatchcheck, envelope, output, pace, tracking
+from safo import codexrun, dispatchcheck, envelope, output, pace, poolguard, tracking
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.cyber_tier import CyberTierError, may_use_cyber_tier, names_cyber_tier, refuse_env_override
@@ -950,6 +950,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     except CyberTierError as err:
         raise ClaudeRunError(str(err)) from None
     pace_mode = read_pace_mode(home)
+    verdict = poolguard.enforce_runner(poolguard.POOL_CLAUDE, home=home)
+    if verdict.kind == "deny":
+        raise ClaudeRunError(verdict.message)
+    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+        output.write(sys.stderr, verdict.message)
     worktree = ""
     identity: tuple[tuple[int, int], ...] = ()
     if spec.needs_worktree:

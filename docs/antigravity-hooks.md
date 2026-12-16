@@ -1,6 +1,6 @@
 # safo-agy-hook: fail-closed Antigravity CLI hook shim
 
-`safo-agy-hook` wraps Claude-protocol SAFO guards (`safo-guard`, `safo-rmguard`, `safo-detachguard`, `safo-merge-hint`, `safo hooks probe`, and `safo-idle-check`) so they run under Antigravity CLI lifecycle hooks without failing open on crashes, timeouts, or non-zero exit codes.
+`safo-agy-hook` wraps Claude-protocol SAFO guards (`safo-guard`, `safo-rmguard`, `safo-detachguard`, `safo-merge-hint`, `safo-pool-guard`, `safo hooks probe`, and `safo-idle-check`) so they run under Antigravity CLI lifecycle hooks without failing open on crashes, timeouts, or non-zero exit codes.
 
 It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types (part of issue #1103; see [safo hooks](hooks.md) for the guard rules).
 
@@ -84,6 +84,16 @@ safo-agy-hook --generate-config --command-dir /path/to/venv/bin > .agents/hooks.
             "type": "command",
             "command": "safo-agy-hook --event pre-tool --timeout 20 --silent-allow -- safo-guard",
             "timeout": 25
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- safo-pool-guard",
+            "timeout": 15
           }
         ]
       },

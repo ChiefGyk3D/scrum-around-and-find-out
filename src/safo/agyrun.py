@@ -79,7 +79,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from safo import codexrun, envelope, output, tracking
+from safo import codexrun, envelope, output, poolguard, tracking
 from safo.bounded import loads
 from safo.cyber_tier import names_cyber_tier, refuse_env_override
 from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
@@ -739,6 +739,15 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         refuse_env_override(cls, caller_env)  # a cyber-tier override from the caller is refused, not ignored
     except SafoError as err:
         raise AgyRunError(str(err)) from None
+    is_research = cls == "research"
+    sonnet = spec.provider == "anthropic"
+    verdict = poolguard.enforce_runner(
+        poolguard.POOL_SONNET if sonnet else poolguard.POOL_GEMINI, research=is_research, home=home
+    )
+    if verdict.kind == "deny":
+        raise AgyRunError(verdict.message)
+    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+        output.write(sys.stderr, verdict.message)
     worktree = _check_worktree(args, spec, home) if spec.needs_worktree else ""
     identity = codexrun.worktree_identity(worktree, home) if worktree else ()
     agy = configured_agy(home)

@@ -287,6 +287,7 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
     rmguard_bin = _cmd_path("safo-rmguard", command_dir)
     detachguard_bin = _cmd_path("safo-detachguard", command_dir)
     merge_hint_bin = _cmd_path("safo-merge-hint", command_dir)
+    pool_guard_bin = _cmd_path("safo-pool-guard", command_dir)
     idle_check_bin = _cmd_path("safo-idle-check", command_dir)
 
     return {
@@ -306,6 +307,16 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
                             "type": "command",
                             "command": f"{shim} --event pre-tool --timeout 20 --silent-allow -- {guard_bin}",
                             "timeout": 25,
+                        }
+                    ],
+                },
+                {
+                    "matcher": "invoke_subagent|run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {pool_guard_bin}",
+                            "timeout": 15,
                         }
                     ],
                 },
