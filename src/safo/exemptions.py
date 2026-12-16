@@ -923,8 +923,11 @@ _CONFIG_COMMANDS = {
 }
 _TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
 _CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
-_ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|find|sh|bash)(?![\w-])")
+_ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|sh|bash)(?![\w-])")
 _DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
+_FIND = re.compile(r"(?<![\w.-])find(?![\w-])")
+_FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_ACTIONS = _FIND_EXEC | {"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
 _SPONGE = re.compile(r"(?<![\w.-])sponge(?![\w-])")
 # Keep interpreters in the destructive path check even when no literal config directory appears.
 _INTERPRETER = re.compile(
@@ -932,9 +935,9 @@ _INTERPRETER = re.compile(
 )
 
 
-def _shell_spans(command: str) -> tuple[str, str, list[str]] | None:
+def _shell_spans(command: str, separators: str = "|") -> tuple[str, str, list[str]] | None:
     """Split one command the way the shell reads quotes. Returns (text outside single quotes, text outside any quotes,
-    pipeline segments split on unquoted `|`), or None for an unbalanced quote or a backslash (fail closed). Inside
+    segments split on unquoted separators), or None for an unbalanced quote or a backslash (fail closed). Inside
     double quotes `$` and backticks still expand, so they stay in the first text; pipes, globs and separators there do
     not, so they leave the second (round 4 review, #1108)."""
     if "\\" in command:
@@ -962,7 +965,7 @@ def _shell_spans(command: str) -> tuple[str, str, list[str]] | None:
             continue
         outside_single.append(ch)
         outside_any.append(ch)
-        if ch == "|":
+        if ch in separators:
             segments.append("".join(current))
             current = []
         else:
@@ -1007,7 +1010,16 @@ def _glob_component_match(pattern: str, target: str) -> bool:
 
 def _protected_token(loose: str, files: list[Path], folder: Path | None, home: str, destructive: bool) -> bool:
     """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
-    if not destructive and not _GLOB.search(loose):
+    # Even a read-only traversal of an explicit config root can enumerate protected files.
+    find = _FIND.search(loose)
+    if find:
+        args = loose[find.end() :]
+        words = set(re.split(r"[\s<>]+", args))
+        # The working directory is unknown, so executing commands on its descendants is unverifiable.
+        if "." in words and words & _FIND_EXEC:
+            return True
+        destructive = destructive or bool(words & _FIND_ACTIONS) or any(mark in args for mark in ("--", "$", "`"))
+    elif not destructive and not _GLOB.search(loose):
         return False
     base = Path(home) / ".config"
     config = folder.parent if folder else base / "safo"
@@ -1030,7 +1042,7 @@ def _protected_token(loose: str, files: list[Path], folder: Path | None, home: s
         relative = not token.startswith(("/", "~", "$"))
         if token.startswith(("~", "$")):
             token = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", token)
-        if destructive:
+        if destructive or find:
             normalized = os.path.normpath(token)
             if normalized in targets or normalized.startswith(str(config) + os.sep):
                 return True
@@ -1060,11 +1072,15 @@ def _protected_token(loose: str, files: list[Path], folder: Path | None, home: s
     return False
 
 
-def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
-    """The Bash text check on one command string (see writes_exemptions)."""
+def _loose_command(command: str) -> str:
     loose = re.sub(r"[\"'\\]", "", command)
     # Collapse redundant separators and dot components without losing evidence of parent traversal.
-    loose = re.sub(r"/(?:\.?/)+", "/", loose)
+    return re.sub(r"/(?:\.?/)+", "/", loose)
+
+
+def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
+    """The Bash text check on one command string (see writes_exemptions)."""
+    loose = _loose_command(command)
     squeezed = _CONCAT.sub("", loose)
     if _changes_exemptions(squeezed):
         return True
@@ -1085,9 +1101,18 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     if "exempt" in squeezed and scoped and (write_verb or _redirects_into_exempt(loose)):
         return True
     redirect = ">" in loose and ">" in _FD_REDIRECT.sub(" ", loose)
-    write = bool(write_verb or _SPONGE.search(loose) or _DELETE.search(loose) or redirect)
+    write = bool(write_verb or _SPONGE.search(loose) or redirect)
     interpreter = _INTERPRETER.search(loose) is not None
-    if _protected_token(loose, files, folder, home, write or interpreter or bool(_ANCESTOR_VERB.search(loose))):
+    destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
+    if _FIND.search(loose):
+        spans = _shell_spans(command, "|;&\n")
+        # Keep actions local to their command. If quoting is uncertain, check the whole command together.
+        if spans is None:
+            destructive = True
+        segments = spans[2] if spans else [command]
+        if any(_protected_token(_loose_command(seg), files, folder, home, destructive) for seg in segments):
+            return True
+    elif _protected_token(loose, files, folder, home, destructive or bool(_DELETE.search(loose))):
         return True
     directory = config and (
         not _config_pipeline(command) or any(_directory_reference(loose, squeezed, d) for d in directories)

@@ -1505,3 +1505,50 @@ def test_config_reference_still_refuses_writes_and_indirect_access(command: str)
 def test_config_reference_uses_resolved_config_directory(command: str, denied: bool) -> None:
     env = {"XDG_CONFIG_HOME": "/x"}
     assert exemptions.writes_exemptions(call("Bash", command=command), env) is denied
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules*' -not -path './.venv*' | sort",
+        "find . -path '*/.*' -prune -o -print | sort --reverse",
+        "find . -path '*/.*' | grep -- '$pattern'",
+        "find . -path '*/.*'; echo $ACT",
+    ],
+)
+def test_read_only_find_allows_hidden_path_patterns(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find ~/.config/safo -delete",
+        "find . -exec rm {} +",
+        "find . -execdir chmod 777 {} ;",
+        "find . -ok rm {} ;",
+        "find . -fls ~/.config/safo/exemptions.yaml",
+        "find . -fprint ~/.config/safo/exemptions.yaml",
+        "find . > ~/.config/safo/exemptions.yaml",
+        "find ~/.config/safo $ACT",
+        *[
+            f"find . -path '*/.*' {action}"
+            for action in (
+                "-delete",
+                "-exec echo {} +",
+                "-execdir echo {} +",
+                "-ok echo {} ';'",
+                "-okdir echo {} ';'",
+                "-fprint out",
+                "-fprint0 out",
+                "-fprintf out '%p'",
+                "-fls out",
+                "--",
+                "$ACT",
+                "`action`",
+            )
+        ],
+    ],
+)
+def test_find_actions_and_protected_redirects_are_refused(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
