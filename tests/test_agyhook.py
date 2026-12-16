@@ -798,6 +798,53 @@ def test_end_to_end_with_real_safo_detachguard_and_merge_hint(tmp_path: Path) ->
     assert "safo-ship" in merge_out["reason"]
 
 
+def test_pre_tool_propagates_clamped_guard_timeout_env(tmp_path: Path) -> None:
+    capture = tmp_path / "env.json"
+    recorder = write_fake_guard(
+        tmp_path,
+        "env_rec.py",
+        (
+            "import json, os, pathlib\n"
+            f"pathlib.Path({str(capture)!r}).write_text("
+            'json.dumps({"SAFO_GUARD_TIMEOUT": os.environ.get("SAFO_GUARD_TIMEOUT")}), encoding="utf-8")\n'
+        ),
+    )
+    payload = json.dumps(pre_tool_payload())
+
+    # --timeout 20 sets SAFO_GUARD_TIMEOUT=20 in the child guard env.
+    proc_20 = run_shim(
+        ["--event", "pre-tool", "--timeout", "20", "--silent-allow", "--", sys.executable, str(recorder)],
+        payload,
+    )
+    assert parse_out(proc_20) == {"decision": "allow"}
+    assert json.loads(capture.read_text(encoding="utf-8"))["SAFO_GUARD_TIMEOUT"] == "20"
+
+    # --timeout 90 clamps SAFO_GUARD_TIMEOUT to 60 (matching hooks.installed_guard_timeout's 1..60 contract).
+    proc_90 = run_shim(
+        ["--event", "pre-tool", "--timeout", "90", "--silent-allow", "--", sys.executable, str(recorder)],
+        payload,
+    )
+    assert parse_out(proc_90) == {"decision": "allow"}
+    assert json.loads(capture.read_text(encoding="utf-8"))["SAFO_GUARD_TIMEOUT"] == "60"
+
+    # Sub-second timeout clamps upward to 1 so installed_guard_timeout always receives a valid 1..60 integer.
+    proc_sub = run_shim(
+        ["--event", "pre-tool", "--timeout", "0.5", "--silent-allow", "--", sys.executable, str(recorder)],
+        payload,
+    )
+    assert parse_out(proc_sub) == {"decision": "allow"}
+    assert json.loads(capture.read_text(encoding="utf-8"))["SAFO_GUARD_TIMEOUT"] == "1"
+
+    # An ambient SAFO_GUARD_TIMEOUT=60 in the caller env is overwritten with 20 when --timeout 20 is passed.
+    proc_overwrite = run_shim(
+        ["--event", "pre-tool", "--timeout", "20", "--silent-allow", "--", sys.executable, str(recorder)],
+        payload,
+        extra_env={"SAFO_GUARD_TIMEOUT": "60"},
+    )
+    assert parse_out(proc_overwrite) == {"decision": "allow"}
+    assert json.loads(capture.read_text(encoding="utf-8"))["SAFO_GUARD_TIMEOUT"] == "20"
+
+
 def test_agyhook_does_not_import_safo_modes_hooks_or_argparse() -> None:
     code = "import sys, safo.agyhook; print('safo.modes.hooks' in sys.modules, 'argparse' in sys.modules)"
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
