@@ -642,3 +642,26 @@ def test_post_start_oserror_keeps_result_and_writes_finished_row(world: World, m
     assert rows[1]["exit"] == 30
     result = world.home / ".local" / "state" / "safo" / "agy-runs" / f"{rows[1]['run']}.txt"
     assert result.exists()
+
+
+@pytest.mark.parametrize("perm", [0o640, 0o604, 0o644])
+def test_group_or_world_readable_ledger_is_refused(world: World, perm: int) -> None:
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    ledger_path = state / "agy-runs.jsonl"
+    ledger_path.write_text("")
+    ledger_path.chmod(perm)
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+
+def test_normal_exit_does_not_call_post_reap_killpg(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[tuple[int, int]] = []
+
+    def spy_killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", spy_killpg)
+    assert go(world, "review-gemini") == 0
+    assert killed == []

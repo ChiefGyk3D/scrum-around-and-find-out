@@ -42,24 +42,25 @@ cyber tier are never reachable.
    `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` as a regular, private, single-link file (at most 4 KiB). The config, the
    binary, its real path and every folder above must be ours or root's and not group or world writable. `PATH` is never
    searched.
-5. Child environment from an allow-list: fixed `PATH` plus agy's folder, `HOME` from the account database, `C.UTF-8`
-   locale, a private `TMPDIR`, and `SAFO_ENVELOPE_VERSION=1`, `SAFO_ROLE`, `SAFO_PROVIDER`, `SAFO_MODEL`,
+5. Child environment from an allow-list: fixed `PATH` plus agy's folder, `HOME` from the account database, a fixed
+   UTF-8 locale, a private `TMPDIR`, and `SAFO_ENVELOPE_VERSION=1`, `SAFO_ROLE`, `SAFO_PROVIDER`, `SAFO_MODEL`,
    `SAFO_RUN_ID`, plus validated `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`. No `GH_*`, `*_API_KEY` or tokens.
 6. agy starts as `agy --model M --mode MODE --sandbox --output-format text --print-timeout Ns -p PROMPT`, no shell,
    own process group, stdin `/dev/null`. Default timeout 1800 s, maximum 3600 s. On a timeout (exit 124) or `SIGTERM`
    (exit 143), the whole process group is killed with `SIGKILL` and reaped, the closing `finished` ledger row is
    written (`agy_exit=null`), and scratch folders are cleaned up (with best-effort `chmod 0700` before removal). For
-   `research`, post-run inspection of the empty working folder uses a bounded `os.scandir` check that stops at the
+   `research`, post-run inspection of the empty working folder uses a bounded directory scan that stops at the
    first entry and never raises on `OSError` (recording `wrote_empty_cwd: true` or `empty_cwd_unreadable: true` on the
    `finished` row).
-7. Ledger `~/.local/state/safo/agy-runs.jsonl` (0600, opened `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular private
-   single-link file): acquires a bounded non-blocking `flock(LOCK_EX | LOCK_NB)` with a 5 s timeout, `fsync`s each row,
-   and truncates back to the pre-write size on a short write or `OSError`. Writes a `started` row before agy and a
-   `finished` row after, with run, class, model, client, provider, role, mode, exit, agy_exit, seconds, prompt_bytes
-   and prompt_sha256. Never prompt or output text. If `Popen` fails to start agy (`OSError`), the empty result file is
-   unlinked, a `finished` row with `exit=2` and `agy_exit=null` is written, and the wrapper exits 2. agy's standard
-   output goes to `~/.local/state/safo/agy-runs/<run>.txt` (0600); summary line counting is bounded at 8 MiB
-   (`lines=capped` above that to avoid scanning huge sparse files).
+7. Ledger `~/.local/state/safo/agy-runs.jsonl` (0600, no group or world permissions, opened
+   `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular private single-link file): acquires a bounded non-blocking
+   `flock(LOCK_EX | LOCK_NB)` with a 5 s timeout, `fsync`s each row, and truncates back to the pre-write size on a
+   short write or `OSError`. Writes a `started` row before agy and a `finished` row after, with run, class, model,
+   client, provider, role, mode, exit, agy_exit, seconds, prompt_bytes and prompt_sha256. Never prompt or output text.
+   If `Popen` fails to start agy (`OSError`), the empty result file is unlinked, a `finished` row with `exit=2` and
+   `agy_exit=null` is written, and the wrapper exits 2. agy's standard output goes to
+   `~/.local/state/safo/agy-runs/<run>.txt` (0600); summary line counting is bounded at 8 MiB (`lines=capped` above
+   that to avoid scanning huge sparse files).
 
 ## Exit codes
 

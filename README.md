@@ -255,6 +255,7 @@ replaced are gone.
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
 - [Sprint plan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Sprint-plan)
 - [Codex-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Codex-run)
+- [Agy-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agy-run): `safo-agy-run`, headless Antigravity workers on the Gemini and 3P Sonnet quota pools
 - [safo-ship](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Ship): the tested merge watcher, with a queue mode
 - [safo-threads](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threads): list, reply to and resolve review threads from a dispositions file
 - [safo-protect-threads](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Protect-threads): require conversation resolution on a default branch, changing only that field

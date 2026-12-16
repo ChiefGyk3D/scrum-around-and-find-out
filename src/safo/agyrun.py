@@ -281,12 +281,14 @@ def read_prompt(path: str, home: str) -> codexrun.Prompt:
     return codexrun.Prompt(data, hashlib.sha256(data).hexdigest())
 
 
-def _check_private_regular(fd: int, what: str, *, max_bytes: int | None = None) -> os.stat_result:
+def _check_private_regular(
+    fd: int, what: str, *, max_bytes: int | None = None, forbidden_mode: int = 0o022
+) -> os.stat_result:
     st = os.fstat(fd)
     if (
         not stat.S_ISREG(st.st_mode)
         or st.st_uid != os.geteuid()
-        or st.st_mode & 0o022
+        or st.st_mode & forbidden_mode
         or st.st_nlink != 1
         or (max_bytes is not None and st.st_size > max_bytes)
     ):
@@ -440,7 +442,7 @@ def open_ledger(home: str) -> int:
     except OSError as err:
         raise AgyRunError(f"the ledger cannot be opened ({err.strerror}); nothing was run") from None
     try:
-        _check_private_regular(fd, "the ledger")
+        _check_private_regular(fd, "the ledger", forbidden_mode=0o077)
     except BaseException:
         os.close(fd)
         raise
@@ -589,15 +591,13 @@ def run_agy(
                     return -signal.SIGKILL, True, False
                 try:
                     code = proc.wait(timeout=min(0.2, remaining))
-                    _kill_group(proc.pid)
                     return code, False, False
                 except subprocess.TimeoutExpired:
                     continue
     finally:
-        if proc is not None:
+        if proc is not None and proc.poll() is None:
             _kill_group(proc.pid)
-            if proc.poll() is None:
-                proc.wait()
+            proc.wait()
 
 
 def _check_empty_cwd(empty: str) -> tuple[bool, bool]:
