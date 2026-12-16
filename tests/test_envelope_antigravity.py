@@ -116,20 +116,20 @@ def test_session_id_validation_matches_envelope_pattern() -> None:
         assert build({"rootConversationId": invalid}, {}).session_id is None
 
 
-def test_subagent_vs_root_lead_role() -> None:
+def test_subagent_and_root_without_safo_role_both_stay_unknown() -> None:
     root_payload = pre_tool_fixture(
         "run_command", {"CommandLine": "gh run watch"}, conversationId=ROOT_ID, rootConversationId=ROOT_ID
     )
     root_env = build(root_payload, {})
     assert (root_env.role, root_env.envelope_source) == ("unknown", "none")
 
+    # Differing conversationId / rootConversationId without SAFO_ROLE must NOT grant worker (AGY-05).
     sub_payload = pre_tool_fixture(
         "run_command", {"CommandLine": "gh run watch"}, conversationId=CHILD_ID, rootConversationId=ROOT_ID
     )
     sub_env = build(sub_payload, {})
-    assert (sub_env.role, sub_env.envelope_source) == ("worker", "host")
+    assert (sub_env.role, sub_env.envelope_source) == ("unknown", "none")
 
-    # Missing or invalid conversationId / rootConversationId cannot infer worker.
     missing_root = {k: v for k, v in sub_payload.items() if k != "rootConversationId"}
     assert (build(missing_root, {}).role, build(missing_root, {}).envelope_source) == ("unknown", "none")
     bad_conv = {**sub_payload, "conversationId": "bad\nid"}

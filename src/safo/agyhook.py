@@ -9,12 +9,14 @@ valid Antigravity 1.5.31 protojson (`{"decision": "deny", "reason": "..."}` on a
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import math
 import os
 import selectors
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -45,9 +47,10 @@ MAX_TIMEOUT = 120.0
 MAX_REASON_CHARS = 500
 MAX_INJECT_CHARS = 4_000
 BG_WAIT_MS_THRESHOLD = 500
+FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
+FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
 
 _LINE_BREAKS = frozenset({"\r", "\n", "\t", "\u2028", "\u2029"})
-_TRACEBACK_MARKERS = ("Traceback (most recent call last):", '  File "')
 
 
 @dataclass(frozen=True)
@@ -75,7 +78,7 @@ class CliError(ValueError):
 
 
 class PayloadError(ValueError):
-    """Malformed or mismatched Antigravity hook stdin payload."""
+    """Malformed, timed-out, ambiguous, or unmapped Antigravity hook stdin payload."""
 
 
 def sanitize_reason(text: str, limit: int = MAX_REASON_CHARS) -> str:
@@ -140,6 +143,13 @@ def _degraded_session_start(reason: str) -> dict[str, Any]:
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
 
+def _fail_closed_stop(category: str, *, continuation_active: bool) -> dict[str, Any]:
+    if continuation_active:
+        return {}
+    reason = sanitize_reason(f"safo-agy-hook fail-closed: stop guard failed ({category})")
+    return {"decision": "continue", "reason": reason}
+
+
 def _parse_timeout(raw: str) -> float:
     try:
         value = float(raw)
@@ -150,9 +160,18 @@ def _parse_timeout(raw: str) -> float:
     return value
 
 
+def _is_config_generation_invocation(raw_argv: list[str]) -> bool:
+    """Config generation mode is ONLY active when --generate-config is set and neither --event nor -- is present."""
+    if "--" in raw_argv:
+        return False
+    has_event = any(tok == "--event" or tok.startswith("--event=") for tok in raw_argv)
+    return "--generate-config" in raw_argv and not has_event
+
+
 def parse_argv(argv: list[str]) -> CliOptions:
     """Parse CLI arguments without argparse exit-2 side effects."""
-    if "--" in argv:
+    has_sep = "--" in argv
+    if has_sep:
         sep = argv.index("--")
         opts = argv[:sep]
         guard_argv = tuple(argv[sep + 1 :])
@@ -164,6 +183,7 @@ def parse_argv(argv: list[str]) -> CliOptions:
     command_dir: str | None = None
     event: EventMode | None = None
     timeout = DEFAULT_TIMEOUT
+    timeout_set = False
     silent_allow = False
 
     i = 0
@@ -193,9 +213,11 @@ def parse_argv(argv: list[str]) -> CliOptions:
             if i + 1 >= len(opts):
                 raise CliError("missing --timeout value")
             timeout = _parse_timeout(opts[i + 1])
+            timeout_set = True
             i += 2
         elif tok.startswith("--timeout="):
             timeout = _parse_timeout(tok.split("=", 1)[1])
+            timeout_set = True
             i += 1
         elif tok == "--command-dir":
             if i + 1 >= len(opts):
@@ -209,7 +231,7 @@ def parse_argv(argv: list[str]) -> CliOptions:
             raise CliError("unknown option")
 
     if generate_config:
-        if event is not None or silent_allow or guard_argv:
+        if has_sep or event is not None or silent_allow or timeout_set or guard_argv:
             raise CliError("--generate-config cannot be combined with hook options")
         if command_dir is not None and (
             not command_dir or any(unicodedata.category(ch).startswith("C") for ch in command_dir)
@@ -255,8 +277,6 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
     merge_hint_bin = _cmd_path("safo-merge-hint", command_dir)
     idle_check_bin = _cmd_path("safo-idle-check", command_dir)
 
-    guard_matcher = "|".join(("run_command", "invoke_subagent", *antigravity.WRITE_TOOLS))
-
     return {
         "safo": {
             "SessionStart": [
@@ -268,7 +288,7 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
             ],
             "PreToolUse": [
                 {
-                    "matcher": guard_matcher,
+                    "matcher": ".*",
                     "hooks": [
                         {
                             "type": "command",
@@ -309,16 +329,70 @@ def generate_config(command_dir: str | None = None) -> dict[str, Any]:
     }
 
 
-def read_bounded_stdin(stream: TextIO, limit: int = MAX_STDIN_BYTES) -> bytes:
-    """Read at most `limit + 1` bytes from stdin so huge payloads are rejected before parsing."""
+def read_bounded_stdin(
+    stream: TextIO,
+    limit: int = MAX_STDIN_BYTES,
+    deadline: float | None = None,
+) -> bytes:
+    """Read at most `limit` bytes from stdin with an optional monotonic deadline."""
     buf = getattr(stream, "buffer", None)
+    fd: int | None = None
     if buf is not None:
-        raw: bytes = buf.read(limit + 1)
-    else:
-        raw = stream.read(limit + 1).encode("utf-8")
-    if len(raw) > limit:
-        raise PayloadError("stdin exceeds size limit")
-    return raw
+        with contextlib.suppress(OSError, AttributeError, io.UnsupportedOperation):
+            fd = buf.fileno()
+
+    if fd is None or deadline is None:
+        raw: bytes = buf.read(limit + 1) if buf is not None else stream.read(limit + 1).encode("utf-8")
+        if len(raw) > limit:
+            raise PayloadError("stdin exceeds size limit")
+        return raw
+
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as err:
+        raise PayloadError("unreadable stdin") from err
+
+    if stat.S_ISREG(mode):
+        raw = buf.read(limit + 1) if buf is not None else os.read(fd, limit + 1)
+        if len(raw) > limit:
+            raise PayloadError("stdin exceeds size limit")
+        return raw
+
+    prev_blocking = os.get_blocking(fd)
+    chunks: list[bytes] = []
+    total = 0
+    selector = selectors.PollSelector()
+    try:
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PayloadError("stdin timed out")
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    raise PayloadError("stdin timed out")
+                continue
+            try:
+                chunk = os.read(fd, min(65_536, (limit + 1) - total))
+            except BlockingIOError:
+                continue
+            except OSError as err:
+                raise PayloadError("unreadable stdin") from err
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise PayloadError("stdin exceeds size limit")
+    finally:
+        with contextlib.suppress(Exception):
+            selector.close()
+        with contextlib.suppress(OSError):
+            os.set_blocking(fd, prev_blocking)
+
+    return b"".join(chunks)
 
 
 def _is_background_run_command(args: Mapping[str, Any]) -> bool:
@@ -328,8 +402,12 @@ def _is_background_run_command(args: Mapping[str, Any]) -> bool:
     return type(wait_ms) is int and wait_ms <= BG_WAIT_MS_THRESHOLD
 
 
-def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
-    """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event."""
+def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
+    """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
+
+    Returns None for allowlisted read-only PreToolUse tools (allowed immediately without invoking the inner guard).
+    Raises PayloadError for malformed events, ambiguous multi-path writes, or unmapped PreToolUse tools.
+    """
     if not isinstance(payload, dict):
         raise PayloadError("stdin is not a JSON object")
     expected_name = EXPECTED_HOOK_EVENT[event]
@@ -368,6 +446,10 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         raise PayloadError("invalid toolCall args")
     args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
+    if act.kind == "read_only":
+        return None
+    if act.kind == "unknown":
+        raise PayloadError("unmapped tool")
     if act.kind == "shell":
         if act.command is None:
             raise PayloadError("missing CommandLine")
@@ -384,13 +466,13 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "subagent_type": act.dispatch_agent_type,
         }
     elif act.kind == "file_write":
-        if not act.paths:
-            raise PayloadError("missing file write path")
+        unique_paths = set(act.paths)
+        if len(unique_paths) != 1 or not act.paths[0]:
+            raise PayloadError("ambiguous write target paths")
         translated["tool_name"] = "Write"
         translated["tool_input"] = {"file_path": act.paths[0]}
     else:
-        translated["tool_name"] = tool_name
-        translated["tool_input"] = args
+        raise PayloadError("unmapped tool")
 
     return translated
 
@@ -402,6 +484,8 @@ def run_guard(
     env: Mapping[str, str] | None = None,
 ) -> GuardResult:
     """Run the inner guard with non-blocking selector I/O, bounded streams, and process-group SIGKILL cleanup."""
+    if timeout <= 0:
+        return GuardResult(returncode=None, stdout=b"", stderr=b"", timed_out=True)
     try:
         proc = subprocess.Popen(  # noqa: S603 - explicit guard argv list, never a shell
             list(argv),
@@ -542,30 +626,16 @@ def run_guard(
     )
 
 
-def _safe_exit2_stderr(stderr_bytes: bytes) -> str | None:
-    if not stderr_bytes:
-        return None
-    try:
-        text = stderr_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    if any(marker in text for marker in _TRACEBACK_MARKERS):
-        return None
-    cleaned = sanitize_reason(text)
-    return cleaned or None
-
-
-def _extract_deny_reason(data: dict[str, Any]) -> str:
+def _extract_deny_reason(data: dict[str, Any], *, fallback: str = FIXED_DENY_REASON) -> str:
     hso = data.get("hookSpecificOutput")
     if isinstance(hso, dict):
         reason = hso.get("permissionDecisionReason")
         if isinstance(reason, str) and (cleaned := sanitize_reason(reason)):
             return cleaned
-    for key in ("reason", "systemMessage"):
-        val = data.get(key)
-        if isinstance(val, str) and (cleaned := sanitize_reason(val)):
-            return cleaned
-    return "denied by guard"
+    val = data.get("reason")
+    if isinstance(val, str) and (cleaned := sanitize_reason(val)):
+        return cleaned
+    return fallback
 
 
 def _extract_context_texts(data: dict[str, Any]) -> list[str]:
@@ -601,9 +671,8 @@ def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dic
             except (ValueError, UnicodeError):
                 parsed = None
             if isinstance(parsed, dict):
-                return {"decision": "deny", "reason": _extract_deny_reason(parsed)}
-        err_reason = _safe_exit2_stderr(result.stderr)
-        return {"decision": "deny", "reason": err_reason or "denied by guard"}
+                return {"decision": "deny", "reason": _extract_deny_reason(parsed, fallback=FIXED_DENY_REASON)}
+        return {"decision": "deny", "reason": FIXED_DENY_REASON}
 
     if result.returncode != 0:
         return _fail_closed_pre_tool("guard exited with error")
@@ -677,20 +746,47 @@ def translate_session_start_result(result: GuardResult) -> dict[str, Any]:
     return {"injectSteps": [{"systemMessage": {"systemMessage": combined}}]}
 
 
-def translate_stop_result(result: GuardResult) -> dict[str, Any]:
-    if result.exec_error is not None or result.timed_out or result.oversize or result.returncode != 0:
-        return {}
+def translate_stop_result(result: GuardResult, *, continuation_active: bool = False) -> dict[str, Any]:
+    if result.exec_error is not None:
+        return _fail_closed_stop("execution failed", continuation_active=continuation_active)
+    if result.timed_out:
+        return _fail_closed_stop("timed out", continuation_active=continuation_active)
+    if result.oversize:
+        return _fail_closed_stop("output exceeded size limit", continuation_active=continuation_active)
+    if result.returncode is None:
+        return _fail_closed_stop("abnormal exit", continuation_active=continuation_active)
+    if result.returncode < 0:
+        return _fail_closed_stop("terminated by signal", continuation_active=continuation_active)
+
     stripped = result.stdout.strip()
+    if result.returncode == 2:
+        if continuation_active:
+            return {}
+        if stripped:
+            try:
+                parsed = bounded.loads(stripped)
+            except (ValueError, UnicodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return {
+                    "decision": "continue",
+                    "reason": _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON),
+                }
+        return {"decision": "continue", "reason": FIXED_STOP_BLOCK_REASON}
+
+    if result.returncode != 0:
+        return _fail_closed_stop("non-zero exit", continuation_active=continuation_active)
+
     if not stripped:
         return {}
     try:
         parsed = bounded.loads(stripped)
     except (ValueError, UnicodeError):
-        return {}
+        return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
     if not isinstance(parsed, dict):
-        return {}
+        return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
     if parsed.get("decision") == "block":
-        reason = _extract_deny_reason(parsed)
+        reason = _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON)
         return {"decision": "continue", "reason": reason}
     return {}
 
@@ -733,16 +829,17 @@ def main(
     try:
         options = parse_argv(raw_argv)
     except CliError as err:
-        opts_only = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
-        if "--generate-config" in opts_only:
+        if _is_config_generation_invocation(raw_argv):
             output.write(err_stream, f"safo-agy-hook: {err}")
             return 2
-        if _requested_event(opts_only) == "session-start":
-            emit_json(out_stream, _degraded_session_start("invalid arguments"))
-        elif _requested_event(opts_only) == "stop":
-            emit_json(out_stream, {})
+        opts_only = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+        req_event = _requested_event(opts_only)
+        if req_event == "session-start":
+            emit_json(out_stream, _degraded_session_start("invalid hook arguments"))
+        elif req_event == "stop":
+            emit_json(out_stream, _fail_closed_stop("invalid hook arguments", continuation_active=False))
         else:
-            emit_json(out_stream, _fail_closed_pre_tool("invalid arguments"))
+            emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
         return 0
 
     if options.generate_config:
@@ -751,38 +848,47 @@ def main(
 
     event = options.event
     if event is None:
-        emit_json(out_stream, _fail_closed_pre_tool("invalid arguments"))
+        emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
         return 0
+
+    continuation_active = False
+    deadline = time.monotonic() + options.timeout
     try:
-        raw_stdin = read_bounded_stdin(in_stream)
+        raw_stdin = read_bounded_stdin(in_stream, deadline=deadline)
         try:
             payload = bounded.loads(raw_stdin)
         except (ValueError, UnicodeError) as err:
             raise PayloadError("malformed stdin JSON") from err
+        if isinstance(payload, dict):
+            continuation_active = payload.get("continuationActive") is True
         translated = translate_payload(event, payload, proc_env)
-        guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
-        result = run_guard(options.guard_argv, guard_stdin, options.timeout, env=proc_env)
-
-        if event == "pre-tool":
-            response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
-        elif event == "session-start":
-            response = translate_session_start_result(result)
+        if translated is None:
+            response: dict[str, Any] = {"decision": "allow"}
         else:
-            response = translate_stop_result(result)
+            guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
+            remaining = deadline - time.monotonic()
+            result = run_guard(options.guard_argv, guard_stdin, remaining, env=proc_env)
+
+            if event == "pre-tool":
+                response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
+            elif event == "session-start":
+                response = translate_session_start_result(result)
+            else:
+                response = translate_stop_result(result, continuation_active=continuation_active)
     except PayloadError as err:
         if event == "pre-tool":
             response = _fail_closed_pre_tool(str(err))
         elif event == "session-start":
             response = _degraded_session_start(str(err))
         else:
-            response = {}
+            response = _fail_closed_stop(str(err), continuation_active=continuation_active)
     except Exception:
         if event == "pre-tool":
             response = _fail_closed_pre_tool("internal error")
         elif event == "session-start":
             response = _degraded_session_start("internal error")
         else:
-            response = {}
+            response = _fail_closed_stop("internal error", continuation_active=continuation_active)
 
     emit_json(out_stream, response)
     return 0

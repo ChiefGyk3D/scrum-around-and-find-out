@@ -186,27 +186,42 @@ def test_pre_tool_deny_via_json_and_block_and_exit_2(tmp_path: Path) -> None:
     )
     assert out2 == {"decision": "deny", "reason": "blocked top-level"}
 
-    deny_exit2 = write_fake_guard(
+    # Exit 2 with arbitrary stderr must NEVER forward stderr text (AGY-04: prevent secret/token leak).
+    deny_exit2_secret = write_fake_guard(
         tmp_path,
-        "deny_exit2.py",
-        'import sys; sys.stderr.write("policy refused command\\n"); sys.exit(2)',
+        "deny_exit2_secret.py",
+        'import sys; sys.stderr.write("API_TOKEN=supersecret\\npolicy refused command\\n"); sys.exit(2)',
     )
     out3 = parse_out(
-        run_shim(["--event", "pre-tool", "--", sys.executable, str(deny_exit2)], json.dumps(pre_tool_payload()))
+        run_shim(["--event", "pre-tool", "--", sys.executable, str(deny_exit2_secret)], json.dumps(pre_tool_payload()))
     )
-    assert out3 == {"decision": "deny", "reason": "policy refused command"}
+    assert out3 == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert "supersecret" not in out3["reason"] and "API_TOKEN" not in out3["reason"]
 
-    # Exit 2 with a Python traceback on stderr must NOT leak traceback text.
-    deny_exit2_tb = write_fake_guard(
+    # Exit 2 with non-JSON stdout + stderr still uses fixed safe fallback and never leaks stderr.
+    deny_exit2_nonjson = write_fake_guard(
         tmp_path,
-        "deny_exit2_tb.py",
-        'import sys; sys.stderr.write("Traceback (most recent call last):\\n  File \\"secret.py\\"\\n"); sys.exit(2)',
+        "deny_exit2_nonjson.py",
+        'import sys; print("raw error"); sys.stderr.write("API_TOKEN=supersecret\\n"); sys.exit(2)',
+    )
+    out3b = parse_out(
+        run_shim(["--event", "pre-tool", "--", sys.executable, str(deny_exit2_nonjson)], json.dumps(pre_tool_payload()))
+    )
+    assert out3b == {"decision": "deny", "reason": "safo-agy-hook: denied by guard"}
+    assert "supersecret" not in out3b["reason"]
+
+    # Exit 2 with structured JSON stdout DOES forward the sanitized structured denial reason.
+    deny_exit2_json = write_fake_guard(
+        tmp_path,
+        "deny_exit2_json.py",
+        'import json, sys; print(json.dumps({"reason": "structured deny"})); '
+        'sys.stderr.write("API_TOKEN=supersecret\\n"); sys.exit(2)',
     )
     out4 = parse_out(
-        run_shim(["--event", "pre-tool", "--", sys.executable, str(deny_exit2_tb)], json.dumps(pre_tool_payload()))
+        run_shim(["--event", "pre-tool", "--", sys.executable, str(deny_exit2_json)], json.dumps(pre_tool_payload()))
     )
-    assert out4["decision"] == "deny"
-    assert "Traceback" not in out4["reason"] and "secret.py" not in out4["reason"]
+    assert out4 == {"decision": "deny", "reason": "structured deny"}
+    assert "supersecret" not in out4["reason"]
 
 
 def test_pre_tool_crash_signal_missing_binary_and_bad_json_fail_closed(tmp_path: Path) -> None:
@@ -300,11 +315,106 @@ def test_pre_tool_duplicate_key_stdin_and_malformed_events_fail_closed(tmp_path:
     missing_path = json.dumps(pre_tool_payload("write_file", {"Content": "x"}))
     assert parse_out(run_shim(argv, missing_path))["decision"] == "deny"
 
-    # Invalid CLI arguments must also fail closed with exit 0, never exit 2.
+    # Invalid CLI arguments (including --generate-config combined with --event pre-tool) must fail closed exit 0.
     bad_cli = run_shim(
         ["--event", "pre-tool", "--timeout", "not-a-number", "--", str(noop)], json.dumps(pre_tool_payload())
     )
     assert parse_out(bad_cli)["decision"] == "deny"
+
+    # AGY-02: --event pre-tool --generate-config -- safo-guard must exit 0 and deny (never exit 2).
+    bad_gen = run_shim(["--event", "pre-tool", "--generate-config", "--", "safo-guard"], json.dumps(pre_tool_payload()))
+    out_gen = parse_out(bad_gen)
+    assert out_gen["decision"] == "deny"
+    assert "invalid hook arguments" in out_gen["reason"]
+
+
+def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard(tmp_path: Path) -> None:
+    """AGY-01: unmapped tools fail closed immediately; allowlisted read_only tools allow immediately."""
+    missing_guard = tmp_path / "never-called-guard"
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(missing_guard)]
+
+    read_out = parse_out(run_shim(argv, json.dumps(pre_tool_payload("read_file", {"Path": "/workspace/demo/a.py"}))))
+    assert read_out == {"decision": "allow"}
+
+    allow_all = write_fake_guard(
+        tmp_path,
+        "allow_all.py",
+        'import json; print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
+    )
+    unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", sys.executable, str(allow_all)]
+    for tool_name in ("run_workflow", "swarm", "BrandNewTool"):
+        out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
+        assert out["decision"] == "deny"
+        assert "unmapped tool" in out["reason"]
+
+
+def test_pre_tool_ambiguous_multi_path_write_denied_fail_closed(tmp_path: Path) -> None:
+    """Sonnet I-1: a file_write with multiple distinct paths must be denied fail-closed."""
+    allow_all = write_fake_guard(
+        tmp_path,
+        "allow_all.py",
+        'import json; print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--", sys.executable, str(allow_all)]
+
+    ambiguous = pre_tool_payload("write_file", {"Path": "/tmp/ok", "TargetFile": "/etc/protected"})
+    out = parse_out(run_shim(argv, json.dumps(ambiguous)))
+    assert out["decision"] == "deny"
+    assert "ambiguous write target paths" in out["reason"]
+
+    # Duplicate identical path across keys is unambiguous and still passes through.
+    same_path = pre_tool_payload("write_file", {"Path": "/tmp/ok", "TargetFile": "/tmp/ok"})
+    assert parse_out(run_shim(argv, json.dumps(same_path))) == {"decision": "allow"}
+
+
+def test_pre_tool_stalled_stdin_pipe_times_out_fail_closed(tmp_path: Path) -> None:
+    """Sonnet M-2: a stalled stdin pipe must return exit-0 fail-closed deny within --timeout."""
+    allow_all = write_fake_guard(
+        tmp_path,
+        "allow_all.py",
+        'import json; print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SAFO_")}
+    existing_pp = env.get("PYTHONPATH", "")
+    src_dir = str(ROOT / "src")
+    env["PYTHONPATH"] = f"{src_dir}:{existing_pp}" if existing_pp else src_dir
+
+    proc = subprocess.Popen(  # noqa: S603 - explicit python -m argv list, never a shell
+        [
+            sys.executable,
+            "-m",
+            "safo.agyhook",
+            "--event",
+            "pre-tool",
+            "--timeout",
+            "0.4",
+            "--",
+            sys.executable,
+            str(allow_all),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        # Write partial JSON and intentionally keep stdin open without closing it.
+        proc.stdin.write(b'{"hookEventName": "PreToolUse"')
+        proc.stdin.flush()
+        proc.wait(timeout=5.0)
+        stdout_bytes = proc.stdout.read()
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+    assert proc.returncode == 0
+    out = bounded.loads(stdout_bytes)
+    assert out["decision"] == "deny"
+    assert "timed out" in out["reason"]
 
 
 def test_pre_tool_timeout_kills_guard_and_grandchild_process_group(tmp_path: Path) -> None:
@@ -400,23 +510,24 @@ def test_invoke_subagent_and_file_write_translation(tmp_path: Path) -> None:
     assert got_write["tool_input"] == {"file_path": "/workspace/demo/app.py"}
 
 
-def test_agent_id_only_set_for_worker_or_reviewer_never_lead_or_unknown() -> None:
+def test_agent_id_only_set_for_launcher_worker_or_reviewer_never_untrusted_ids() -> None:
+    # AGY-05: differing conversationId / rootConversationId without SAFO_ROLE stays unknown and NEVER sets agent_id.
     sub = pre_tool_payload("run_command", conversation_id=CHILD_ID, root_conversation_id=ROOT_ID)
     translated_sub = agyhook.translate_payload("pre-tool", sub, {})
-    assert translated_sub["agent_id"] == CHILD_ID
+    assert translated_sub is not None and "agent_id" not in translated_sub
 
     root = pre_tool_payload("run_command", conversation_id=ROOT_ID, root_conversation_id=ROOT_ID)
-    assert "agent_id" not in agyhook.translate_payload("pre-tool", root, {})
-    assert "agent_id" not in agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "lead"})
-    assert "agent_id" not in agyhook.translate_payload("pre-tool", sub, {"SAFO_ROLE": "lead"})
-    assert "agent_id" not in agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "publisher"})
+    for env in ({}, {"SAFO_ROLE": "lead"}, {"SAFO_ROLE": "publisher"}):
+        got = agyhook.translate_payload("pre-tool", root, env)
+        assert got is not None and "agent_id" not in got
+    got_sub_lead = agyhook.translate_payload("pre-tool", sub, {"SAFO_ROLE": "lead"})
+    assert got_sub_lead is not None and "agent_id" not in got_sub_lead
 
     run_id = "a" * 32
-    assert (
-        agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "worker", "SAFO_RUN_ID": run_id})["agent_id"]
-        == run_id
-    )
-    assert agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "reviewer"})["agent_id"] == ROOT_ID
+    worker_got = agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "worker", "SAFO_RUN_ID": run_id})
+    assert worker_got is not None and worker_got["agent_id"] == run_id
+    reviewer_got = agyhook.translate_payload("pre-tool", root, {"SAFO_ROLE": "reviewer"})
+    assert reviewer_got is not None and reviewer_got["agent_id"] == ROOT_ID
 
 
 def test_session_start_injection_and_degraded_fallback(tmp_path: Path) -> None:
@@ -481,10 +592,46 @@ def test_stop_continue_and_allow_translation(tmp_path: Path) -> None:
     )
 
     crash_stop = write_fake_guard(tmp_path, "stop_crash.py", "import sys; sys.exit(1)")
+    # AGY-03: when continuationActive is False, a stop guard crash fails closed with decision="continue".
+    out_crash = parse_out(
+        run_shim(
+            ["--event", "stop", "--", sys.executable, str(crash_stop)],
+            json.dumps(stop_payload(continuation_active=False)),
+        )
+    )
+    assert out_crash["decision"] == "continue"
+    assert "safo-agy-hook fail-closed: stop guard failed" in out_crash["reason"]
+
+    # AGY-03: when continuationActive is True, return {} to prevent an infinite continuation loop.
     assert (
-        parse_out(run_shim(["--event", "stop", "--", sys.executable, str(crash_stop)], json.dumps(stop_payload())))
+        parse_out(
+            run_shim(
+                ["--event", "stop", "--", sys.executable, str(crash_stop)],
+                json.dumps(stop_payload(continuation_active=True)),
+            )
+        )
         == {}
     )
+
+    bad_json_stop = write_fake_guard(tmp_path, "stop_bad.py", 'print("{broken")')
+    out_bad = parse_out(
+        run_shim(
+            ["--event", "stop", "--", sys.executable, str(bad_json_stop)],
+            json.dumps(stop_payload(continuation_active=False)),
+        )
+    )
+    assert out_bad["decision"] == "continue"
+    assert "safo-agy-hook fail-closed: stop guard failed" in out_bad["reason"]
+
+    slow_stop = write_fake_guard(tmp_path, "stop_slow.py", "import time; time.sleep(60)")
+    out_timeout = parse_out(
+        run_shim(
+            ["--event", "stop", "--timeout", "0.3", "--", sys.executable, str(slow_stop)],
+            json.dumps(stop_payload(continuation_active=False)),
+        )
+    )
+    assert out_timeout["decision"] == "continue"
+    assert "timed out" in out_timeout["reason"]
 
 
 def test_reason_sanitization_caps_length_and_preserves_valid_json_with_double_colons(tmp_path: Path) -> None:
@@ -513,6 +660,8 @@ def test_generate_config_outputs_valid_hooks_json_without_writing_disk(tmp_path:
     assert isinstance(safo_hook["SessionStart"], list) and safo_hook["SessionStart"][0]["type"] == "command"
     assert isinstance(safo_hook["Stop"], list) and safo_hook["Stop"][0]["type"] == "command"
     assert isinstance(safo_hook["PreToolUse"], list)
+    # AGY-01: safo-guard PreToolUse matcher must be ".*" so unmapped tools reach safo-agy-hook.
+    assert safo_hook["PreToolUse"][0]["matcher"] == ".*"
     for group in safo_hook["PreToolUse"]:
         assert isinstance(group["matcher"], str) and group["matcher"]
         assert isinstance(group["hooks"], list) and group["hooks"]
@@ -520,6 +669,11 @@ def test_generate_config_outputs_valid_hooks_json_without_writing_disk(tmp_path:
             assert "/opt/safo/bin/safo-agy-hook" in handler["command"]
             assert "--silent-allow" in handler["command"]
             assert handler["timeout"] > 10
+
+    # Sonnet I-2: JSON example in docs/antigravity-hooks.md must match --generate-config exactly.
+    doc_text = (ROOT / "docs" / "antigravity-hooks.md").read_text(encoding="utf-8")
+    json_block = doc_text.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert bounded.loads(json_block) == agyhook.generate_config()
 
     # Paths with spaces are safely shell-quoted, and control chars in --command-dir are rejected.
     quoted_proc = run_shim(["--generate-config", "--command-dir", "/opt/my safo/bin"], "")

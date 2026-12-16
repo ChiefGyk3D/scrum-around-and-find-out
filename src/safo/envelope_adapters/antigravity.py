@@ -48,22 +48,16 @@ WRITE_TOOLS = (
 WRITE_PATH_KEYS = ("Path", "TargetFile", "path", "file_path")
 
 
-def _role(payload: dict[str, Any], env: Mapping[str, str]) -> tuple[Role, Source]:
+def _role(env: Mapping[str, str]) -> tuple[Role, Source]:
     if env.get("SAFO_ENVELOPE_VERSION", "1") != "1":
         return "unknown", "none"
-    if "SAFO_ROLE" in env:
-        role = env.get("SAFO_ROLE")
-        if role == "worker":
-            return "worker", "launcher"
-        if role == "reviewer":
-            return "reviewer", "launcher"
-        if role == "publisher":
-            return "publisher", "launcher"
-        return "unknown", "none"
-    conv = validated(payload.get("conversationId"), SESSION_ID)
-    root_conv = validated(payload.get("rootConversationId"), SESSION_ID)
-    if conv is not None and root_conv is not None and conv != root_conv:
-        return "worker", "host"
+    role = env.get("SAFO_ROLE")
+    if role == "worker":
+        return "worker", "launcher"
+    if role == "reviewer":
+        return "reviewer", "launcher"
+    if role == "publisher":
+        return "publisher", "launcher"
     return "unknown", "none"
 
 
@@ -85,7 +79,7 @@ def _session_id(payload: dict[str, Any]) -> str | None:
 def build(payload: dict[str, Any], env: Mapping[str, str]) -> Envelope:
     if not isinstance(payload, dict) or not isinstance(env, Mapping):
         return unknown_envelope()
-    role, source = _role(payload, env)
+    role, source = _role(env)
     run_id = validated(env.get("SAFO_RUN_ID"), RUN_ID)
     model = model_name(env.get("SAFO_MODEL")) or model_name(payload.get("modelName"))
     tool_call = payload.get("toolCall")
