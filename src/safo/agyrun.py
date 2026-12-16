@@ -263,6 +263,8 @@ def read_prompt(path: str, home: str) -> codexrun.Prompt:
             raise AgyRunError(f"the prompt file must be 1 to {MAX_PROMPT_BYTES} bytes; nothing was run")
         with os.fdopen(os.dup(fd), "rb") as handle:
             data = handle.read(MAX_PROMPT_BYTES + 1)
+    except OSError as err:
+        raise AgyRunError(f"the prompt file cannot be read ({err.strerror or err}); nothing was run") from None
     finally:
         os.close(fd)
     if not data or len(data) > MAX_PROMPT_BYTES:
@@ -365,6 +367,15 @@ def configured_agy(home: str) -> str:
         raise AgyRunError(f"agy is not configured: {expected}; nothing was run") from None
     try:
         _check_private_regular(fd, "the agy-run config", max_bytes=4096)
+        try:
+            opened = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            raise AgyRunError("the agy-run config's location cannot be verified; nothing was run") from None
+        try:
+            for item in dict.fromkeys((path, os.path.realpath(path), os.path.realpath(opened))):
+                codexrun._trusted_chain(item, "agy-run config")
+        except codexrun.CodexRunError as err:
+            raise AgyRunError(str(err)) from None
         with os.fdopen(os.dup(fd), "rb") as handle:
             raw = handle.read(4097)
     except OSError:
@@ -746,6 +757,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     run_id = secrets.token_hex(16)
     started = time.monotonic()
     try:
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            sigterm_installed = True
+        if stop_flag[0]:
+            output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
+            return EXIT_TERMINATED
         scratch_parent = codexrun.private_chain(home, (*STATE_PARTS, SCRATCH_NAME))
         meta = tempfile.mkdtemp(prefix="run-", dir=scratch_parent)
         empty = "" if spec.needs_worktree else tempfile.mkdtemp(prefix="empty-", dir=scratch_parent)
@@ -755,9 +772,6 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         env = child_env(home, agy, spec, run_id, meta, args)
         if worktree and codexrun.worktree_identity(worktree, home) != identity:
             raise AgyRunError("the worktree was replaced after it was checked; nothing was run")
-        if threading.current_thread() is threading.main_thread():
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
-            sigterm_installed = True
         if stop_flag[0]:
             output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
             return EXIT_TERMINATED

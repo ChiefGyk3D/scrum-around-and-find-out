@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -644,14 +645,37 @@ def test_post_start_oserror_keeps_result_and_writes_finished_row(world: World, m
     assert result.exists()
 
 
-@pytest.mark.parametrize("perm", [0o640, 0o604, 0o644])
-def test_group_or_world_readable_ledger_is_refused(world: World, perm: int) -> None:
+def test_group_readable_ledger_is_refused(world: World) -> None:
     state = world.home / ".local" / "state" / "safo"
     state.mkdir(parents=True, exist_ok=True)
     state.chmod(0o700)
     ledger_path = state / "agy-runs.jsonl"
     ledger_path.write_text("")
-    ledger_path.chmod(perm)
+    ledger_path.chmod(0o640)
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+
+@pytest.mark.parametrize("perm", [0o604, 0o644])
+def test_world_readable_ledger_mode_is_refused(world: World, monkeypatch: pytest.MonkeyPatch, perm: int) -> None:
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    ledger_path = state / "agy-runs.jsonl"
+    ledger_path.write_text("")
+    ledger_path.chmod(0o600)
+    target_ino = ledger_path.stat().st_ino
+    real_fstat = os.fstat
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if st.st_ino == target_ino:
+            fields = list(st)
+            fields[0] = stat.S_IFREG | perm
+            return os.stat_result(fields)
+        return st
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
     assert go(world, "review-gemini") == 2
     assert calls(world) == []
 
@@ -665,3 +689,76 @@ def test_normal_exit_does_not_call_post_reap_killpg(world: World, monkeypatch: p
     monkeypatch.setattr(os, "killpg", spy_killpg)
     assert go(world, "review-gemini") == 0
     assert killed == []
+
+
+def test_group_writable_config_parent_dir_is_refused(world: World) -> None:
+    cfg_dir = world.home / ".config" / "safo"
+    cfg_dir.chmod(0o770)
+    try:
+        assert go(world, "review-gemini") == 2
+        assert calls(world) == []
+    finally:
+        cfg_dir.chmod(0o700)
+
+
+def test_read_time_oserror_in_prompt_and_deny_list_returns_exit_2(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _BrokenReader:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+
+        def __enter__(self) -> _BrokenReader:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            os.close(self._fd)
+
+        def read(self, _n: int = -1) -> bytes:
+            raise OSError(errno.EIO, "Input/output error")
+
+    real_fdopen = os.fdopen
+    fail_on_call = 1
+    seen = 0
+
+    def flaky_fdopen(fd: int, mode_str: str = "r", *args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        if mode_str == "rb":
+            seen += 1
+            if seen == fail_on_call:
+                return _BrokenReader(fd)
+        return real_fdopen(fd, mode_str, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", flaky_fdopen)
+    # 1st rb fdopen is read_prompt
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+    # 2nd rb fdopen is deny_entries
+    deny = world.home / ".config" / "safo" / "agy-deny.txt"
+    deny.write_text("some-term\n")
+    deny.chmod(0o600)
+    seen = 0
+    fail_on_call = 2
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+
+def test_sigterm_before_started_cleans_up_temp_resources_and_exits_143(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_new_result = agyrun._new_result
+
+    def sigterm_after_new_result(home: str, run_id: str) -> tuple[str, int]:
+        path, fd = real_new_result(home, run_id)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return path, fd
+
+    monkeypatch.setattr(agyrun, "_new_result", sigterm_after_new_result)
+    assert go(world, "research") == 143
+    assert calls(world) == []
+    assert ledger(world) == []
+    scratch = world.home / ".local" / "state" / "safo" / "agy-run-scratch"
+    assert list(scratch.iterdir()) == []
+    results_dir = world.home / ".local" / "state" / "safo" / "agy-runs"
+    assert list(results_dir.iterdir()) == []
