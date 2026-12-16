@@ -42,6 +42,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
+- [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
 - [Approval broker](approval-broker.md): proposed root-owned approval boundary.

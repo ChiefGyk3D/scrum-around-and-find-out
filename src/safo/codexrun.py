@@ -110,7 +110,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from safo import agentpolicy, dispatchcheck, gitconfig, output
+from safo import agentpolicy, dispatchcheck, gitconfig, output, poolguard
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
@@ -1411,6 +1411,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     scan_prompt(prompt, home)
     require_dispatch_ok(prompt, cls, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
+    if not (may_use_cyber_tier(cls) or cls.startswith("security")):  # security is never blocked by balance
+        verdict = poolguard.enforce_runner(poolguard.POOL_CODEX, home=home)
+        if verdict.kind == "deny":
+            raise CodexRunError(verdict.message)
+        if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+            output.write(sys.stderr, verdict.message)
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
     confined_class = spec.root == "empty"
