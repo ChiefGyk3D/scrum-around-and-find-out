@@ -35,6 +35,12 @@ READ_ONLY_TOOLS = (
     "command_status",
     "search_web",
     "read_url_content",
+    "update_steps",
+    "ask_question",
+    "manage_subagents",
+    "define_subagent",
+    "send_message",
+    "schedule",
 )
 
 WRITE_TOOLS = (
@@ -147,6 +153,6 @@ def action(payload: dict[str, Any]) -> Action:
             dispatch_model=string(args.get("Model")),
             dispatch_agent_type=string(args.get("TypeName")),
         )
-    if tool in READ_ONLY_TOOLS:
+    if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     return Action(event="pre_action", kind="unknown", cwd=cwd)
