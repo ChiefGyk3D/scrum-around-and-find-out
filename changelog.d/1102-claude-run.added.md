@@ -1,0 +1,1 @@
+Add `safo-claude-run`, a standalone client-neutral headless Claude Code (`claude -p`) worker runner with fixed classes (`implementer`, `transcriber`, `review`, `research`), prompt confinement and secret scanning, offline brief and weekly pace checks, worktree validation, allowlisted SAFO envelope environment, process-group timeouts, and private JSONL ledger (#1102).
