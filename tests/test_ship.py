@@ -103,7 +103,18 @@ STUB = textwrap.dedent(
         cpath = unquote(url.split("/contents/")[1])
         shown = state.get("path_override", {{}}).get(cpath, cpath)  # a test can make an answer be about another path
         jq = rest[rest.index("--jq") + 1] if "--jq" in rest else ""
-        gone = cpath in state.get("missing", []) or cpath + "@" + fref in state.get("missing_at", [])
+        shaky = state.get("shaky", {{}})
+        absent_companion = (
+            cpath == ".github/workflows/guard-gate.yml"
+            and cpath not in state.get("workflows", [".github/workflows/ci.yml"])
+            and cpath not in shaky
+            and cpath + "@" + fref not in shaky
+        )
+        gone = (
+            absent_companion
+            or cpath in state.get("missing", [])
+            or cpath + "@" + fref in state.get("missing_at", [])
+        )
         if gone and "-H" not in rest and cpath != ".github/workflows":
             if "--jq" in rest:
                 reply({{"rc": 1, "err": "Not Found"}})
@@ -883,3 +894,137 @@ def test_wait_ci_entry_point_is_declared() -> None:
 
     meta = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
     assert meta["project"]["scripts"]["safo-wait-ci"] == "safo.ship:run_wait_ci"
+
+
+GUARD_GATE_YAML = (
+    "jobs:\n"
+    "  guard-gate:\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+    "      - run: python3 -I tools/guard_fix_gate.py --config tools/guard_fix_gate.json --base-from-env\n"
+)
+
+
+def guard_gate_check(conclusion: str = "SUCCESS", run: int = 888, job: int = 2) -> dict[str, Any]:
+    item = check("guard-gate", conclusion=conclusion, run=run, job=job)
+    item["workflowName"] = "Guard-fix gate"
+    return item
+
+
+def enable_guard_gate(rig: Rig, checks: list[dict[str, Any]] | None = None) -> None:
+    rollup = [*GREEN, guard_gate_check()] if checks is None else checks
+    rig.state["workflows"] = [".github/workflows/ci.yml", ".github/workflows/guard-gate.yml"]
+    rig.state["texts"] = {".github/workflows/guard-gate.yml": GUARD_GATE_YAML}
+    rig.state["run_api"] = {"888": {"path": ".github/workflows/guard-gate.yml"}}
+    rig.state["views"] = [view(rollup), view(rollup), view(rollup), view(rollup, state="MERGED")]
+
+
+def test_companion_guard_gate_merges_when_both_gates_are_green_and_untouched(rig: Rig) -> None:
+    enable_guard_gate(rig)
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == 0 and out.startswith("MERGED"), out
+    assert len(merges(calls)) == 1
+
+
+@pytest.mark.parametrize("path", ["tools/guard_fix_gate.py", "tools/guard_fix_gate.json"])
+def test_companion_guard_gate_stops_on_changed_tool_or_config(rig: Rig, path: str) -> None:
+    enable_guard_gate(rig)
+    rig.state["changed"] = [path]
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == ship.EXIT_NEEDS_HUMAN and path in out and merges(calls) == [], out
+
+
+@pytest.mark.parametrize(
+    "path",
+    [".github/workflows/guard-gate.yml", "tools/guard_fix_gate.py", "tools/guard_fix_gate.json"],
+)
+def test_companion_guard_gate_stops_when_file_differs_between_base_and_pin(rig: Rig, path: str) -> None:
+    enable_guard_gate(rig)
+    rig.state["local_by_path"] = {f"{path}@main": "one", f"{path}@{HEAD}": "two"}
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == ship.EXIT_NEEDS_HUMAN and path in out and "differs" in out and merges(calls) == [], out
+
+
+def test_companion_guard_gate_absent_check_stays_pending_and_never_merges(rig: Rig) -> None:
+    enable_guard_gate(rig, checks=GREEN)
+    rig.state["views"] = [view(GREEN)]
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "2", "--interval", "1")
+    assert code == ship.EXIT_TIMEOUT and "guard-gate" in out and merges(calls) == [], out
+
+
+@pytest.mark.parametrize("conclusion", ["SKIPPED", "NEUTRAL"])
+def test_companion_guard_gate_rejects_skipped_or_neutral(rig: Rig, conclusion: str) -> None:
+    rollup = [*GREEN, guard_gate_check(conclusion=conclusion)]
+    enable_guard_gate(rig, checks=rollup)
+    rig.state["views"] = [view(rollup)]
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "2", "--interval", "1")
+    assert code == ship.EXIT_CI_FAILED and "guard-gate" in out and merges(calls) == [], out
+
+
+@pytest.mark.parametrize(
+    "bad_workflow",
+    [".github/workflows/evil.yml", ".github/workflows/ci.yml"],
+)
+def test_companion_guard_gate_rejects_wrong_workflow_or_shared_run_id(rig: Rig, bad_workflow: str) -> None:
+    # Even reusing CI green's run_id (777) must not bypass the workflow check for guard-gate
+    run_id = 777 if bad_workflow == ".github/workflows/ci.yml" else 888
+    rollup = [*GREEN, guard_gate_check(run=run_id)]
+    enable_guard_gate(rig, checks=rollup)
+    rig.state["views"] = [view(rollup)]
+    rig.state["run_api"] = {str(run_id): {"path": bad_workflow}}
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "2", "--interval", "1")
+    assert code == ship.EXIT_TIMEOUT and "guard-gate" in out and merges(calls) == [], out
+
+
+def test_companion_guard_gate_rejects_wrong_app(rig: Rig) -> None:
+    wrong_app = guard_gate_check()
+    wrong_app["app_id"] = 99999
+    rollup = [*GREEN, wrong_app]
+    enable_guard_gate(rig, checks=rollup)
+    rig.state["views"] = [view(rollup)]
+    code, out, calls = rig.go("5", "--repo", REPO, "--max-polls", "2", "--interval", "1")
+    assert code == ship.EXIT_TIMEOUT and "guard-gate" in out and merges(calls) == [], out
+
+
+def test_companion_guard_gate_regate_stops_if_guard_gate_drops_before_merge(rig: Rig) -> None:
+    rollup = [*GREEN, guard_gate_check()]
+    enable_guard_gate(rig, checks=rollup)
+    ci_run = {
+        "name": "CI green",
+        "status": "completed",
+        "conclusion": "success",
+        "app_id": 15368,
+        "details_url": "https://github.com/o/r/actions/runs/777/job/1",
+    }
+    gg_run = {
+        "name": "guard-gate",
+        "status": "completed",
+        "conclusion": "success",
+        "app_id": 15368,
+        "details_url": "https://github.com/o/r/actions/runs/888/job/2",
+    }
+    rig.state["check_runs_seq"] = [[ci_run, gg_run], [ci_run]]
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == ship.EXIT_CI_FAILED and "guard-gate" in out and merges(calls) == [], out
+
+
+def test_companion_guard_gate_http_500_fails_closed(rig: Rig) -> None:
+    rig.state["shaky"] = {".github/workflows/guard-gate.yml": "500"}
+    rig.state["views"] = [view(GREEN)]
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == ship.EXIT_ERROR and "HTTP status 500" in out and merges(calls) == [], out
+
+
+def test_companion_guard_gate_symlink_is_needs_human(rig: Rig) -> None:
+    enable_guard_gate(rig)
+    rig.state["kinds"] = {".github/workflows/guard-gate.yml": "symlink"}
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == ship.EXIT_NEEDS_HUMAN and "symlink" in out and merges(calls) == [], out
+
+
+def test_repo_without_guard_gate_workflow_is_unaffected(rig: Rig) -> None:
+    rig.state["changed"] = ["tools/guard_fix_gate.py"]
+    rig.state["views"] = [view(GREEN), view(GREEN), view(GREEN), view(GREEN, state="MERGED")]
+    code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1")
+    assert code == 0 and out.startswith("MERGED") and len(merges(calls)) == 1, out
