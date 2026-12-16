@@ -335,6 +335,8 @@ def read_bounded_stdin(
     deadline: float | None = None,
 ) -> bytes:
     """Read at most `limit` bytes from stdin with an optional monotonic deadline."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise PayloadError("stdin timed out")
     buf = getattr(stream, "buffer", None)
     fd: int | None = None
     if buf is not None:
@@ -792,23 +794,22 @@ def translate_stop_result(result: GuardResult, *, continuation_active: bool = Fa
 
 
 def _requested_event(opts: list[str]) -> EventMode | None:
+    """Return the sole unambiguous valid --event in opts, or None (fail-closed pre-tool bias) when ambiguous."""
+    seen: set[EventMode] = set()
     for idx, tok in enumerate(opts):
-        if tok == "--event" and idx + 1 < len(opts) and opts[idx + 1] in VALID_EVENTS:
+        val: str | None = None
+        if tok == "--event" and idx + 1 < len(opts):
             val = opts[idx + 1]
-            if val == "pre-tool":
-                return "pre-tool"
-            if val == "session-start":
-                return "session-start"
-            if val == "stop":
-                return "stop"
-        if tok.startswith("--event="):
+        elif tok.startswith("--event="):
             val = tok.split("=", 1)[1]
-            if val == "pre-tool":
-                return "pre-tool"
-            if val == "session-start":
-                return "session-start"
-            if val == "stop":
-                return "stop"
+        if val == "pre-tool":
+            seen.add("pre-tool")
+        elif val == "session-start":
+            seen.add("session-start")
+        elif val == "stop":
+            seen.add("stop")
+    if len(seen) == 1:
+        return next(iter(seen))
     return None
 
 

@@ -327,6 +327,15 @@ def test_pre_tool_duplicate_key_stdin_and_malformed_events_fail_closed(tmp_path:
     assert out_gen["decision"] == "deny"
     assert "invalid hook arguments" in out_gen["reason"]
 
+    # AGY-02-R2: conflicting --event flags with --generate-config must bias fail-closed to pre-tool deny.
+    multi_ev = run_shim(
+        ["--generate-config", "--event", "stop", "--event", "pre-tool", "--", "safo-guard"],
+        json.dumps(pre_tool_payload()),
+    )
+    out_multi = parse_out(multi_ev)
+    assert out_multi["decision"] == "deny"
+    assert "invalid hook arguments" in out_multi["reason"]
+
 
 def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard(tmp_path: Path) -> None:
     """AGY-01: unmapped tools fail closed immediately; allowlisted read_only tools allow immediately."""
@@ -415,6 +424,19 @@ def test_pre_tool_stalled_stdin_pipe_times_out_fail_closed(tmp_path: Path) -> No
     out = bounded.loads(stdout_bytes)
     assert out["decision"] == "deny"
     assert "timed out" in out["reason"]
+
+
+def test_read_bounded_stdin_regular_file_respects_expired_deadline(tmp_path: Path) -> None:
+    """M-2-R2: an already-expired deadline must fail closed before reading even on a regular file."""
+    stdin_file = tmp_path / "event.json"
+    stdin_file.write_text(json.dumps(pre_tool_payload()), encoding="utf-8")
+    with stdin_file.open("r", encoding="utf-8") as handle:
+        try:
+            agyhook.read_bounded_stdin(handle, deadline=time.monotonic() - 1.0)
+        except agyhook.PayloadError as err:
+            assert "timed out" in str(err)
+        else:
+            raise AssertionError("expected PayloadError on expired regular-file deadline")
 
 
 def test_pre_tool_timeout_kills_guard_and_grandchild_process_group(tmp_path: Path) -> None:
