@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -36,6 +42,33 @@ elif mode == "sleep":
     time.sleep(60)
 elif mode == "fail":
     sys.exit(3)
+elif mode == "delete-cwd":
+    os.rmdir(os.getcwd())
+    print("{output} done")
+elif mode == "chmod-cwd":
+    os.chmod(os.getcwd(), 0)
+    print("{output} done")
+elif mode == "write-cwd":
+    with open("stray.txt", "w") as h:
+        h.write("x")
+    print("{output} done")
+elif mode == "grandchild":
+    import subprocess
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    with open(base + "/grandchild.pid", "w") as h:
+        h.write(str(child.pid))
+    with open(base + "/ready", "w") as h:
+        h.write("ready")
+    time.sleep(60)
+elif mode == "sparse":
+    sys.stdout.write("{output} done\\n")
+    sys.stdout.flush()
+    os.ftruncate(1, 9 * 1024 * 1024)
 """
 
 
@@ -328,3 +361,284 @@ def test_spec_table_never_names_opus_fable_or_cyber() -> None:
 def test_pyproject_registers_the_entry_point() -> None:
     scripts = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["scripts"]
     assert scripts["safo-agy-run"] == "safo.agyrun:run"
+
+
+# -- Round 1 & sibling hardening tests (AGY-01 .. AGY-05 + lock/rollback/lines) --------------------------------------
+
+
+class _AlarmTimeout(BaseException):
+    """Distinct from OSError so code under test cannot catch an alarm timeout as an I/O refusal."""
+
+
+def _run_with_alarm(seconds: int, fn: Any) -> Any:
+    def _on_alarm(_signum: int, _frame: object) -> None:
+        raise _AlarmTimeout(f"operation hung past {seconds}s")
+
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        if prev is not None:
+            signal.signal(signal.SIGALRM, prev)
+
+
+def test_fifo_deny_list_is_refused_without_hanging(world: World) -> None:
+    deny = world.home / ".config" / "safo" / "agy-deny.txt"
+    os.mkfifo(deny, 0o600)
+    assert _run_with_alarm(2, lambda: go(world, "review-gemini")) == 2
+    assert calls(world) == []
+
+
+def test_fifo_config_is_refused_without_hanging(world: World) -> None:
+    config = world.home / ".config" / "safo" / "agy-run.json"
+    config.unlink()
+    os.mkfifo(config, 0o600)
+    assert _run_with_alarm(2, lambda: go(world, "review-gemini")) == 2
+    assert calls(world) == []
+
+
+def test_fifo_ledger_is_refused_without_hanging(world: World) -> None:
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    ledger_path = state / "agy-runs.jsonl"
+    os.mkfifo(ledger_path, 0o600)
+    # Without a reader: O_WRONLY | O_NONBLOCK fails immediately with ENXIO -> exit 2
+    assert _run_with_alarm(2, lambda: go(world, "review-gemini")) == 2
+    # With a reader open: O_WRONLY | O_NONBLOCK opens immediately, fstat S_ISREG refuses -> exit 2
+    rfd = os.open(ledger_path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert _run_with_alarm(2, lambda: go(world, "review-gemini")) == 2
+    finally:
+        os.close(rfd)
+    assert calls(world) == []
+
+
+def test_hardlinked_deny_config_and_ledger_are_refused(world: World, tmp_path: Path) -> None:
+    deny = world.home / ".config" / "safo" / "agy-deny.txt"
+    deny.write_text("secret-host\n")
+    deny.chmod(0o600)
+    os.link(deny, tmp_path / "deny-link")
+    assert go(world, "review-gemini") == 2
+    (tmp_path / "deny-link").unlink()
+    deny.unlink()
+
+    config = world.home / ".config" / "safo" / "agy-run.json"
+    os.link(config, tmp_path / "config-link")
+    assert go(world, "review-gemini") == 2
+    (tmp_path / "config-link").unlink()
+
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    ledger_path = state / "agy-runs.jsonl"
+    ledger_path.write_text("")
+    ledger_path.chmod(0o600)
+    os.link(ledger_path, tmp_path / "ledger-link")
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+
+def test_sigterm_kills_grandchild_writes_finished_row_and_cleans_scratch(world: World) -> None:
+    mode(world, "grandchild")
+    state_dir = world.bin.parent / "agystate"
+    ready_file = state_dir / "ready"
+    pid_file = state_dir / "grandchild.pid"
+    script = (
+        "import json, sys; from safo import agyrun; "
+        "args, env, home = json.loads(sys.argv[1]); "
+        "raise SystemExit(agyrun.main(args, env=env, home=home))"
+    )
+    payload = json.dumps(
+        [
+            ["--class", "research", "--prompt-file", str(world.prompt), "--timeout", "60"],
+            world.env,
+            str(world.home),
+        ]
+    )
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src")}
+    proc = subprocess.Popen(  # noqa: S603 - test subprocess calling safo.agyrun directly
+        [sys.executable, "-c", script, payload],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    grandchild_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            assert time.monotonic() < deadline, "fake agy never reached ready state"
+            assert proc.poll() is None, f"wrapper exited early: {proc.returncode}"
+            time.sleep(0.05)
+        grandchild_pid = int(pid_file.read_text().strip())
+        os.kill(grandchild_pid, 0)  # confirm grandchild is alive before SIGTERM
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=10)
+        assert proc.returncode == 143
+        # Grandchild must be dead (SIGKILLed with the process group)
+        dead_deadline = time.monotonic() + 3.0
+        while time.monotonic() < dead_deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+        rows = ledger(world)
+        assert [r["status"] for r in rows] == ["started", "finished"]
+        assert rows[1]["exit"] == 143
+        assert rows[1]["agy_exit"] is None
+        scratch = world.home / ".local" / "state" / "safo" / "agy-run-scratch"
+        assert list(scratch.iterdir()) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if grandchild_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(grandchild_pid, signal.SIGKILL)
+
+
+def test_deleted_empty_cwd_still_writes_finished_ledger_row(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    mode(world, "delete-cwd")
+    assert go(world, "research") == 0
+    err = capsys.readouterr().err
+    assert "could not be inspected" in err
+    rows = ledger(world)
+    assert [r["status"] for r in rows] == ["started", "finished"]
+    assert rows[1]["exit"] == 0
+    assert rows[1]["empty_cwd_unreadable"] is True
+
+
+def test_chmod_zero_empty_cwd_writes_finished_and_cleans_up(world: World) -> None:
+    mode(world, "chmod-cwd")
+    assert go(world, "research") == 0
+    rows = ledger(world)
+    assert [r["status"] for r in rows] == ["started", "finished"]
+    assert rows[1]["empty_cwd_unreadable"] is True
+    scratch = world.home / ".local" / "state" / "safo" / "agy-run-scratch"
+    assert list(scratch.iterdir()) == []
+
+
+def test_written_empty_cwd_records_warning_flag(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    mode(world, "write-cwd")
+    assert go(world, "research") == 0
+    err = capsys.readouterr().err
+    assert "written to during the run" in err
+    rows = ledger(world)
+    assert [r["status"] for r in rows] == ["started", "finished"]
+    assert rows[1]["wrote_empty_cwd"] is True
+
+
+def test_invalid_utf8_deny_list_is_refused(world: World) -> None:
+    deny = world.home / ".config" / "safo" / "agy-deny.txt"
+    deny.write_bytes(b"valid-entry\n\xff\xfe-bad\n")
+    deny.chmod(0o600)
+    assert go(world, "review-gemini") == 2
+    assert calls(world) == []
+
+
+def test_indented_comment_in_deny_list_is_ignored(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    deny = world.home / ".config" / "safo" / "agy-deny.txt"
+    deny.write_text("  # indented comment\nsecret-token-name\n")
+    deny.chmod(0o600)
+    p = world.write_prompt(BRIEF + "mentions # indented comment cleanly\n", "okcomment.txt")
+    assert go(world, "review-gemini", prompt=p) == 0
+    p2 = world.write_prompt(BRIEF + "mentions secret-token-name\n", "hit.txt")
+    assert go(world, "review-gemini", prompt=p2) == 2
+    assert "entry 1" in capsys.readouterr().err
+
+
+def test_popen_oserror_returns_exit_2_and_leaves_no_result_file(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broken = world.bin.parent / "fakebin" / "broken-agy"
+    broken.write_text("#!/nonexistent/path/to/interpreter\n")
+    broken.chmod(0o755)
+    config = world.home / ".config" / "safo" / "agy-run.json"
+    config.write_text(json.dumps({"agy": str(broken)}))
+    config.chmod(0o600)
+    assert go(world, "review-gemini") == 2
+    err = capsys.readouterr().err
+    assert "could not be started" in err
+    results_dir = world.home / ".local" / "state" / "safo" / "agy-runs"
+    assert list(results_dir.iterdir()) == []
+    rows = ledger(world)
+    assert [r["status"] for r in rows] == ["started", "finished"]
+    assert rows[1]["exit"] == 2
+    assert rows[1]["agy_exit"] is None
+
+
+def test_ledger_lock_timeout_fails_closed_without_hanging(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    ledger_path = state / "agy-runs.jsonl"
+    ledger_path.write_text("")
+    ledger_path.chmod(0o600)
+    monkeypatch.setattr(agyrun, "LEDGER_LOCK_TIMEOUT", 0.15)
+    holder = os.open(ledger_path, os.O_WRONLY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        assert _run_with_alarm(2, lambda: go(world, "review-gemini")) == 2
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert calls(world) == []
+
+
+def test_partial_ledger_write_rolls_back_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "agy-runs.jsonl"
+    initial = '{"run":"prev","status":"finished"}\n'
+    path.write_text(initial)
+    path.chmod(0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+    real_write = os.write
+    calls_made = 0
+
+    def failing_write(target_fd: int, data: Any) -> int:
+        nonlocal calls_made
+        if target_fd == fd:
+            calls_made += 1
+            if calls_made == 1:
+                return real_write(target_fd, bytes(data)[:10])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(target_fd, data)
+
+    monkeypatch.setattr(os, "write", failing_write)
+    try:
+        with pytest.raises(OSError):
+            agyrun.append_row(fd, {"run": "new", "status": "started"})
+    finally:
+        os.close(fd)
+    assert path.read_text() == initial
+
+
+def test_sparse_huge_result_file_reports_capped_lines(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    mode(world, "sparse")
+    assert _run_with_alarm(5, lambda: go(world, "review-gemini")) == 0
+    out = capsys.readouterr().out
+    assert "lines=capped" in out
+    rows = ledger(world)
+    result = world.home / ".local" / "state" / "safo" / "agy-runs" / f"{rows[1]['run']}.txt"
+    assert agyrun._lines(str(result)) is None
+
+
+def test_post_start_oserror_keeps_result_and_writes_finished_row(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FailingWaitPopen(subprocess.Popen[bytes]):
+        def wait(self, timeout: float | None = None) -> int:
+            if timeout is not None:
+                raise OSError(errno.ECHILD, "No child processes")
+            return super().wait()
+
+    monkeypatch.setattr(subprocess, "Popen", _FailingWaitPopen)
+    assert go(world, "research") == 30
+    rows = ledger(world)
+    assert [r["status"] for r in rows] == ["started", "finished"]
+    assert rows[1]["exit"] == 30
+    result = world.home / ".local" / "state" / "safo" / "agy-runs" / f"{rows[1]['run']}.txt"
+    assert result.exists()

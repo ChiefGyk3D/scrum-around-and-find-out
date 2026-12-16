@@ -24,29 +24,33 @@ What it does, in order, and stops at the first refusal with NO agy call (exit 2)
 1. Reads the prompt file through one descriptor opened `O_NOFOLLOW | O_NONBLOCK`: a regular file, ours, not writable
    by group or other, one link, 1 byte to 512 KiB, valid UTF-8, inside `~/.local/share/<name>-dev/`,
    `/tmp/claude-<uid>/` or `~/.gemini/antigravity-cli/brain/`. Scans it for secret shapes and for the private deny list
-   `~/.config/safo/agy-deny.txt` (a hit names the entry number only). The text must also fit one argument of the
-   kernel (agy takes the prompt as the value of `-p`): over 120000 bytes is refused.
+   `~/.config/safo/agy-deny.txt` (opened `O_NOFOLLOW | O_NONBLOCK`, regular private single-link file, strict UTF-8; a
+   hit names the entry number only). The text must also fit one argument of the kernel (agy takes the prompt as the
+   value of `-p`): over 120000 bytes is refused.
 2. Brief discipline: a valid `issue:` line (checked with `safo.tracking`) and a `local-llm:` line naming `safo local
    run`, `llm-local` or `n/a - <reason>`.
 3. For classes that need a worktree: `codexrun.check_worktree` (linked git worktree below a dev folder, hardened git,
    repository config allowlist). `implementer-*` and `fast-gemini` also need a clean tree except for `--allow-dirty`
    paths; review classes may be dirty. The worktree is re-checked by device and inode just before the start.
    `research` runs in an empty private folder and refuses `--worktree`.
-4. Finds agy ONLY through the private config `~/.config/safo/agy-run.json` (`{"agy": "/abs/path/to/agy"}`); the
-   caller's PATH is never searched. The config, the binary, its real path and every folder above both must be ours or
-   root's and not writable by group or other.
+4. Finds agy ONLY through the private config `~/.config/safo/agy-run.json` (`{"agy": "/abs/path/to/agy"}`, opened
+   `O_NOFOLLOW | O_NONBLOCK`, regular private single-link file); the caller's PATH is never searched. The config, the
+   binary, its real path and every folder above both must be ours or root's and not writable by group or other.
 5. Starts agy with an allow-list environment: a fixed PATH plus agy's folder, HOME from the account database, locale,
    a private TMPDIR and the SAFO envelope (`SAFO_ENVELOPE_VERSION`, `SAFO_ROLE`, `SAFO_PROVIDER`, `SAFO_MODEL`,
    `SAFO_RUN_ID`, and the validated optional `SAFO_PARENT_RUN_ID`, `SAFO_TASK_ID`, `SAFO_ATTEMPT`). Nothing of the
    caller's environment is forwarded: no `GH_*`, no `*_API_KEY`, no tokens.
 6. Runs it with an argument list (no shell), its own process group, stdin from /dev/null and a hard timeout (default
-   1800 s, at most 3600 s); on a timeout the whole group is killed (exit 124).
-7. Writes a `started` row to `~/.local/state/safo/agy-runs.jsonl` BEFORE agy starts (no row, no run), then a `finished`
-   row with the same `run`. Counts, names and a hash only; never the prompt, never the output. Standard output of agy
-   goes to `~/.local/state/safo/agy-runs/<run>.txt` (0600). One summary line is printed.
+   1800 s, at most 3600 s); on a timeout (exit 124) or `SIGTERM` (exit 143) the whole process group is killed and
+   reaped, the closing ledger row is written, and scratch folders are cleaned up.
+7. Writes a `started` row to `~/.local/state/safo/agy-runs.jsonl` (opened `O_NOFOLLOW | O_NONBLOCK`, regular private
+   single-link file, bounded non-blocking `flock` with 5 s timeout, `fsync` with partial-write rollback) BEFORE agy
+   starts (no row, no run), then a `finished` row with the same `run`. Counts, names and a hash only; never the prompt,
+   never the output. Standard output of agy goes to `~/.local/state/safo/agy-runs/<run>.txt` (0600). One summary line
+   is printed (line count capped at 8 MiB to avoid scanning huge sparse files).
 
 Exit codes: 0 done; 2 refused or could not start; 30 agy failed; 50 ran but the closing ledger row failed; 60
-incomplete (exit 0 but empty, unreadable or a short did-not-start notice); 124 timed out.
+incomplete (exit 0 but empty, unreadable or a short did-not-start notice); 124 timed out; 143 terminated by SIGTERM.
 
 What it does NOT do: agy's own `--sandbox` is only as strong as agy; the worker is not read-confined (it can read what
 the account can); a same-user process can race the worktree between the checks and the start (the re-check narrows it).
@@ -57,7 +61,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import fcntl
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -67,8 +73,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
@@ -87,12 +94,16 @@ EXIT_AGY_FAILED = 30
 EXIT_UNRECORDED = 50
 EXIT_INCOMPLETE = 60
 EXIT_TIMEOUT = 124
+EXIT_TERMINATED = 128 + int(signal.SIGTERM)  # 143: terminated by SIGTERM
 
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 3600
 MAX_PROMPT_BYTES = 512 * 1024
 MAX_ARG_BYTES = 120_000  # one argv string is capped by the kernel at 128 KiB; the prompt is the value of `-p`
 MAX_ATTEMPT = 1000
+LEDGER_LOCK_TIMEOUT = 5.0
+LEDGER_LOCK_POLL = 0.05
+MAX_LINE_SCAN_BYTES = 8 * 1024 * 1024  # 8 MiB: never scan huge or sparse result files
 
 STATE_PARTS = codexrun.STATE_PARTS
 LEDGER_NAME = "agy-runs.jsonl"
@@ -270,23 +281,46 @@ def read_prompt(path: str, home: str) -> codexrun.Prompt:
     return codexrun.Prompt(data, hashlib.sha256(data).hexdigest())
 
 
+def _check_private_regular(fd: int, what: str, *, max_bytes: int | None = None) -> os.stat_result:
+    st = os.fstat(fd)
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or st.st_mode & 0o022
+        or st.st_nlink != 1
+        or (max_bytes is not None and st.st_size > max_bytes)
+    ):
+        raise AgyRunError(f"{what} is not a plain private file; nothing was run")
+    return st
+
+
 def deny_entries(home: str) -> list[str]:
     path = os.path.join(home, *DENY_LIST)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return []
     except OSError:
         raise AgyRunError("the private deny list exists but cannot be opened; nothing was run") from None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_size > 65536:
-            raise AgyRunError("the private deny list is not a plain private file; nothing was run")
+        _check_private_regular(fd, "the private deny list", max_bytes=65536)
         with os.fdopen(os.dup(fd), "rb") as handle:
-            text = handle.read(65537).decode("utf-8", "replace")
+            raw = handle.read(65537)
+    except OSError:
+        raise AgyRunError("the private deny list exists but cannot be opened; nothing was run") from None
     finally:
         os.close(fd)
-    return [line.strip().lower() for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    if len(raw) > 65536:
+        raise AgyRunError("the private deny list is not a plain private file; nothing was run")
+    if b"\0" in raw:
+        raise AgyRunError("the private deny list holds a NUL byte; nothing was run")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AgyRunError("the private deny list is not valid UTF-8; nothing was run") from None
+    return [
+        stripped.lower() for line in text.splitlines() if (stripped := line.strip()) and not stripped.startswith("#")
+    ]
 
 
 def scan_prompt(prompt: codexrun.Prompt, home: str) -> None:
@@ -324,17 +358,19 @@ def configured_agy(home: str) -> str:
     path = os.path.join(home, *CONFIG_FILE)
     expected = f'expected {path} holding a JSON object with the key "agy" (an absolute path)'
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         raise AgyRunError(f"agy is not configured: {expected}; nothing was run") from None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_size > 4096:
-            raise AgyRunError("the agy-run config is not a plain private file; nothing was run")
+        _check_private_regular(fd, "the agy-run config", max_bytes=4096)
         with os.fdopen(os.dup(fd), "rb") as handle:
             raw = handle.read(4097)
+    except OSError:
+        raise AgyRunError(f"agy is not configured: {expected}; nothing was run") from None
     finally:
         os.close(fd)
+    if len(raw) > 4096:
+        raise AgyRunError("the agy-run config is not a plain private file; nothing was run")
     try:
         config = loads(raw)
     except ValueError:
@@ -398,16 +434,54 @@ def open_ledger(home: str) -> int:
     try:
         fd = os.open(
             os.path.join(folder, LEDGER_NAME),
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             stat.S_IRUSR | stat.S_IWUSR,
         )
     except OSError as err:
         raise AgyRunError(f"the ledger cannot be opened ({err.strerror}); nothing was run") from None
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    try:
+        _check_private_regular(fd, "the ledger")
+    except BaseException:
         os.close(fd)
-        raise AgyRunError("the ledger is not a plain private file; nothing was run")
+        raise
     return fd
+
+
+def _acquire_lock(fd: int, timeout: float | None = None) -> None:
+    limit = LEDGER_LOCK_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for the ledger lock") from None
+            time.sleep(min(LEDGER_LOCK_POLL, remaining))
+
+
+def append_row(fd: int, row: Mapping[str, object], *, lock_timeout: float | None = None) -> None:
+    line = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    _acquire_lock(fd, lock_timeout)
+    try:
+        start_size = os.fstat(fd).st_size
+        view = memoryview(line)
+        written = 0
+        try:
+            while written < len(line):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError("short write to ledger")
+                written += chunk
+            os.fsync(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, start_size)
+                os.fsync(fd)
+            raise
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def ledger_row(
@@ -421,6 +495,8 @@ def ledger_row(
     run: str,
     status: str,
     args: argparse.Namespace,
+    wrote_empty_cwd: bool = False,
+    empty_cwd_unreadable: bool = False,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output."""
     spec = SPECS[cls]
@@ -446,6 +522,10 @@ def ledger_row(
         row["task_id"] = args.task_id
     if args.attempt is not None:
         row["attempt"] = int(args.attempt)
+    if wrote_empty_cwd:
+        row["wrote_empty_cwd"] = True
+    if empty_cwd_unreadable:
+        row["empty_cwd_unreadable"] = True
     return row
 
 
@@ -454,29 +534,166 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
+class _AgyStartError(Exception):
+    """Pre-start OSError before a child process exists."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def run_agy(
-    argv: Sequence[str], env: Mapping[str, str], cwd: str, stdout_fd: int, stderr_path: str, timeout: int
-) -> tuple[int, bool]:
-    """(agy exit code, timed out). Its own process group; the group is killed on a timeout and when it ends."""
-    with open(stderr_path, "wb") as errors:
-        proc = subprocess.Popen(  # noqa: S603 - absolute agy, fixed argv, no shell, allow-list env, own group
-            list(argv),
-            stdin=subprocess.DEVNULL,
-            stdout=stdout_fd,
-            stderr=errors,
-            cwd=cwd,
-            env=dict(env),
-            close_fds=True,
-            start_new_session=True,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    cwd: str,
+    stdout_fd: int,
+    stderr_path: str,
+    timeout: int,
+    is_terminated: Callable[[], bool] = lambda: False,
+) -> tuple[int, bool, bool]:
+    """(agy exit code, timed out, terminated). Own process group; group is killed and reaped on every exit."""
+    try:
+        err_fd = os.open(
+            stderr_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            stat.S_IRUSR | stat.S_IWUSR,
         )
-        try:
-            code = proc.wait(timeout=timeout)
+    except OSError as err:
+        raise _AgyStartError(err.strerror or str(err)) from None
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        with os.fdopen(err_fd, "wb") as errors:
+            try:
+                proc = subprocess.Popen(  # noqa: S603 - absolute agy, fixed argv, no shell, allow-list env, own group
+                    list(argv),
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_fd,
+                    stderr=errors,
+                    cwd=cwd,
+                    env=dict(env),
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            except OSError as err:
+                raise _AgyStartError(err.strerror or str(err)) from None
+            deadline = time.monotonic() + timeout
+            while True:
+                if is_terminated():
+                    _kill_group(proc.pid)
+                    proc.wait()
+                    return -signal.SIGTERM, False, True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill_group(proc.pid)
+                    proc.wait()
+                    return -signal.SIGKILL, True, False
+                try:
+                    code = proc.wait(timeout=min(0.2, remaining))
+                    _kill_group(proc.pid)
+                    return code, False, False
+                except subprocess.TimeoutExpired:
+                    continue
+    finally:
+        if proc is not None:
             _kill_group(proc.pid)
-            return code, False
-        except subprocess.TimeoutExpired:
-            _kill_group(proc.pid)
-            proc.wait()
-            return -signal.SIGKILL, True
+            if proc.poll() is None:
+                proc.wait()
+
+
+def _check_empty_cwd(empty: str) -> tuple[bool, bool]:
+    """Bounded existence check on the empty working folder: stops at the first entry, never raises on OSError."""
+    try:
+        with os.scandir(empty) as entries:
+            return any(True for _ in entries), False
+    except OSError:
+        return False, True
+
+
+def _cleanup_dir(folder: str) -> None:
+    """Best-effort recursive cleanup even if the worker stripped permissions on its temp folder."""
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        with contextlib.suppress(OSError):
+            os.chmod(folder, stat.S_IRWXU)
+    try:
+        shutil.rmtree(folder)
+        return
+    except OSError:
+        pass
+    if stat.S_ISDIR(st.st_mode):
+        fixed = 0
+        for root, dirs, _files in os.walk(folder, topdown=True, followlinks=False):
+            for name in dirs:
+                if fixed >= 10_000:
+                    break
+                sub = os.path.join(root, name)
+                with contextlib.suppress(OSError):
+                    if not os.path.islink(sub):
+                        os.chmod(sub, stat.S_IRWXU)
+                        fixed += 1
+            if fixed >= 10_000:
+                break
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _incomplete_reason(path: str) -> str:
+    """Why a clean agy exit still left no usable result, without following symlinks or blocking on a FIFO."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return "the result file cannot be read"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "the result file is not a regular file"
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            data = handle.read(codexrun.DID_NOT_START_MAX + 1)
+    except OSError:
+        return "the result file cannot be read"
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8", "replace").strip()
+    if not text:
+        return "the result is empty"
+    if len(data) <= codexrun.DID_NOT_START_MAX and any(p in text.lower() for p in codexrun.DID_NOT_START):
+        return "the result says the run did not start"
+    return ""
+
+
+def _lines(path: str) -> int | None:
+    """Line count of a small regular result file, or None when over MAX_LINE_SCAN_BYTES (0 if unreadable)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return 0
+        if st.st_size > MAX_LINE_SCAN_BYTES:
+            return None
+        count = 0
+        total = 0
+        last_ended_nl = True
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            while chunk := handle.read(65536):
+                total += len(chunk)
+                if total > MAX_LINE_SCAN_BYTES:
+                    return None
+                count += chunk.count(b"\n")
+                last_ended_nl = chunk.endswith(b"\n")
+        if total > 0 and not last_ended_nl:
+            count += 1
+        return count
+    except OSError:
+        return 0
+    finally:
+        os.close(fd)
 
 
 def _new_result(home: str, run_id: str) -> tuple[str, int]:
@@ -515,8 +732,16 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     identity = codexrun.worktree_identity(worktree, home) if worktree else ()
     agy = configured_agy(home)
     ledger = open_ledger(home)
-    meta = empty = ""
+    meta = empty = result = ""
     result_fd = -1
+    agy_started = False
+    stop_flag = [False]
+    prev_sigterm = None
+    sigterm_installed = False
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        stop_flag[0] = True
+
     now = dt.datetime.now(dt.UTC)
     run_id = secrets.token_hex(16)
     started = time.monotonic()
@@ -530,35 +755,84 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         env = child_env(home, agy, spec, run_id, meta, args)
         if worktree and codexrun.worktree_identity(worktree, home) != identity:
             raise AgyRunError("the worktree was replaced after it was checked; nothing was run")
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            sigterm_installed = True
+        if stop_flag[0]:
+            output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
+            return EXIT_TERMINATED
         try:  # no row, no run: the audit trail is written BEFORE agy starts
-            codexrun.append_row(
-                ledger, ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args)
-            )
+            append_row(ledger, ledger_row(cls, prompt, None, None, 0.0, now, run=run_id, status="started", args=args))
         except OSError:
             raise AgyRunError("the ledger row could not be written; nothing was run") from None
-        try:
-            code, timed_out = run_agy(argv, env, root, result_fd, os.path.join(meta, "stderr"), args.timeout)
-        except OSError as err:
-            code, timed_out = 127, False
-            output.write(sys.stderr, f"safo-agy-run: agy could not be started ({err.strerror})")
+        if stop_flag[0]:
+            agy_started = True
+            code, timed_out, terminated = -signal.SIGTERM, False, True
+        else:
+            try:
+                code, timed_out, terminated = run_agy(
+                    argv, env, root, result_fd, os.path.join(meta, "stderr"), args.timeout, lambda: stop_flag[0]
+                )
+                agy_started = True
+            except _AgyStartError as err:
+                os.close(result_fd)
+                result_fd = -1
+                with contextlib.suppress(OSError):
+                    os.unlink(result)
+                result = ""
+                seconds = time.monotonic() - started
+                final = EXIT_REFUSED
+                row = ledger_row(cls, prompt, final, None, seconds, now, run=run_id, status="finished", args=args)
+                try:
+                    append_row(ledger, row)
+                except OSError:
+                    final = EXIT_UNRECORDED
+                    output.write(
+                        sys.stderr,
+                        f"safo-agy-run: agy could not be started (run {run_id}) and the closing ledger row could not "
+                        "be written; the started row is the only record",
+                    )
+                output.write(sys.stderr, f"safo-agy-run: agy could not be started ({err.reason})")
+                return final
+            except OSError as err:
+                agy_started = True
+                code, timed_out, terminated = -1, False, False
+                output.write(sys.stderr, f"safo-agy-run: error waiting for agy ({err.strerror or err})")
         os.close(result_fd)
         result_fd = -1
         seconds = time.monotonic() - started
         reason = ""
-        if timed_out:
+        if terminated:
+            final = EXIT_TERMINATED
+        elif timed_out:
             final = EXIT_TIMEOUT
         elif code != 0:
             final = EXIT_AGY_FAILED
         else:
-            reason = codexrun.incomplete_reason(result)
+            reason = _incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
-        if empty and os.listdir(empty):
+        wrote_empty, empty_unreadable = _check_empty_cwd(empty) if empty else (False, False)
+        if wrote_empty:
             output.write(sys.stderr, "safo-agy-run: warning: the empty working folder was written to during the run")
+        elif empty_unreadable:
+            output.write(
+                sys.stderr, "safo-agy-run: warning: the empty working folder could not be inspected after the run"
+            )
         row = ledger_row(
-            cls, prompt, final, None if timed_out else code, seconds, now, run=run_id, status="finished", args=args
+            cls,
+            prompt,
+            final,
+            None if (timed_out or terminated) else code,
+            seconds,
+            now,
+            run=run_id,
+            status="finished",
+            args=args,
+            wrote_empty_cwd=wrote_empty,
+            empty_cwd_unreadable=empty_unreadable,
         )
         try:
-            codexrun.append_row(ledger, row)
+            append_row(ledger, row)
         except OSError:
             final = EXIT_UNRECORDED
             output.write(
@@ -571,21 +845,30 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                 sys.stderr,
                 f"INCOMPLETE: agy exited 0 but {reason}. Treat this as not done; rerun, and never trust exit 0 alone.",
             )
+        elif terminated:
+            output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM; the process group was killed")
         elif timed_out:
             output.write(sys.stderr, f"safo-agy-run: timed out after {args.timeout} s; the process group was killed")
+        line_count = _lines(result)
+        lines_label = "capped" if line_count is None else str(line_count)
         output.write(
             sys.stdout,
             f"safo-agy-run: class={cls} run={run_id} provider={spec.provider} exit={final} seconds={seconds:.0f} "
-            f"out={result} lines={codexrun._lines(result)}",
+            f"out={result} lines={lines_label}",
         )
         return final
     finally:
         if result_fd >= 0:
             os.close(result_fd)
+        if result and not agy_started:
+            with contextlib.suppress(OSError):
+                os.unlink(result)
         os.close(ledger)
         for folder in (meta, empty):
             if folder:
-                shutil.rmtree(folder, ignore_errors=True)
+                _cleanup_dir(folder)
+        if sigterm_installed and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None, home: str | None = None) -> int:
