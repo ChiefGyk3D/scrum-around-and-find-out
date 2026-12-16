@@ -40,6 +40,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Gemini broker threat model](gemini-broker-threat-model.md): assets, actors, ranked risks, mitigations and verifications for that design.
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
+- [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
 - [Idle policy](idle-policy.md): the `safo ready` source, idle rule, debounce and owner-controlled block rollout.
@@ -51,6 +52,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Key approval recovery](key-approval-recovery.md): lost keys and recovery.
 - [Changelog](CHANGELOG.md): changes by release.
 - [safo-shared-venv](shared-venv.md): one read-only, hash-locked venv per lockfile shared by every agent, built once under a lock, with its trust boundary.
+- [safo-claude-run](claude-run.md): client-neutral headless Claude Code (`claude -p`) worker runner with fixed classes, brief and pace checks, worktree checks, allowlisted env, and ledger.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [safo-agy-run](agy-run.md): headless Antigravity workers on the Gemini and 3P Sonnet quota pools, for any lead, with fixed classes and the same checks as codex-run.
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.

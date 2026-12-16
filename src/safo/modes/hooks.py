@@ -1159,6 +1159,7 @@ TOP_LEVEL_COMMANDS = (
     "audit",
     "bootstrap",
     "card",
+    "dispatch-check",
     "doctor",
     "exempt",
     "gemini",

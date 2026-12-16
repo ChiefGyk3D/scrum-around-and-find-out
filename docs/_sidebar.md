@@ -33,6 +33,7 @@
 - [safo-pace](pace.md)
 - [Pace guard](pace-guard.md)
 - [Pace routing guard](pace-route.md)
+- [safo-claude-run](claude-run.md)
 - [safo-codex-run](codex-run.md)
 - [safo-agy-run](agy-run.md)
 - [Activity](activity.md)
@@ -43,6 +44,7 @@
 ## Hooks and guard
 
 - [safo hooks](hooks.md)
+- [safo-agy-hook](antigravity-hooks.md)
 - [safo-rmguard](rmguard.md)
 - [safo-idle-check](idle-check.md)
 - [Idle policy](idle-policy.md)
