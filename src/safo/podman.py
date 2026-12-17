@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from safo import output, trust
+from safo import bounded, output, trust
 from safo.errors import ConfigError
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -187,17 +187,6 @@ def _label(value: object) -> str:
     return value if isinstance(value, str) and re.fullmatch(r"[\w.+-]{1,80}", value) else "unknown"
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate Podman info field")
-    return fields
-
-
-def _invalid_constant(value: str) -> None:
-    raise ValueError("nonstandard JSON number")
-
-
 def preflight(binary: str = "podman", *, runner: Runner = subprocess.run, timeout_s: float = 5.0) -> PodmanStatus:
     if os.geteuid() == 0:
         raise PodmanError("refusing Podman as uid 0")
@@ -212,7 +201,7 @@ def preflight(binary: str = "podman", *, runner: Runner = subprocess.run, timeou
     if result.returncode:
         raise PodmanError(f"Podman info exited with status {result.returncode}")
     try:
-        data = json.loads(result.stdout, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+        data = bounded.loads(result.stdout.encode("utf-8"), 1_048_576)
     except (ValueError, TypeError, RecursionError):
         raise PodmanError("Podman info returned malformed JSON") from None
     host = data.get("host") if isinstance(data, dict) else None
