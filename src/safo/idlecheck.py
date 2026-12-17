@@ -18,6 +18,7 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import stat
 import subprocess
@@ -620,8 +621,10 @@ def parent_of(root: Path, pid: str) -> str:
     return text[text.rindex(")") + 1 :].split()[1]
 
 
-def is_worker(argv: list[str]) -> bool:
+def is_worker(argv: list[str], *, _depth: int = 0) -> bool:
     """Inspect only command positions. A prompt can itself contain a complete worker command."""
+    if _depth > 4:
+        return False
     # Peel off the launchers used by the runners, keeping each wrapper in the same job chain.
     start = 0
     while start < len(argv):
@@ -646,6 +649,18 @@ def is_worker(argv: list[str]) -> bool:
         if args[:1] == ["-m"]:
             return len(args) > 1 and args[1] in JOB_MODULES
         return bool(args and JOB.fullmatch(os.path.basename(args[0])))
+    if (
+        name in {"bash", "sh"}
+        and len(args) >= 2
+        and args[0].startswith("-")
+        and not args[0].startswith("--")
+        and "c" in args[0][1:]
+    ):
+        try:
+            inner = shlex.split(args[1])
+        except ValueError:
+            return False
+        return bool(inner) and is_worker(inner, _depth=_depth + 1)
     if name in {"bash", "sh", "node"} and args:
         name, args = os.path.basename(args[0]), args[1:]
     if name in {"codex", "codex.js"}:

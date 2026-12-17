@@ -230,6 +230,22 @@ def test_detached_worker(env: Env, cmd: str) -> None:
     assert idlecheck.count_processes(env.proc) == [cmd]
 
 
+def test_shell_dash_c_wrappers_are_unwrapped_safely(env: Env) -> None:
+    (env.proc / "101").mkdir()
+    (env.proc / "101" / "stat").write_text("101 (bash) S 1 0 0")
+    (env.proc / "101" / "cmdline").write_bytes(b"bash\0-c\0/bin/daybreak-run /x/prompt\0")
+    (env.proc / "102").mkdir()
+    (env.proc / "102" / "stat").write_text("102 (sh) S 1 0 0")
+    (env.proc / "102" / "cmdline").write_bytes(b"sh\0-lc\0safo-agy-run --class implementer-sonnet\0")
+    (env.proc / "103").mkdir()
+    (env.proc / "103" / "stat").write_text("103 (bash) S 1 0 0")
+    (env.proc / "103" / "cmdline").write_bytes(b"bash\0-c\0grep safo-agy-run /tmp/log\0")
+    found = idlecheck.count_processes(env.proc)
+    assert len(found) == 2
+    assert any("daybreak-run" in c for c in found)
+    assert any("safo-agy-run" in c for c in found)
+
+
 @pytest.mark.parametrize(
     "cmd",
     [
