@@ -253,6 +253,18 @@ def test_write_tools_and_path_keys() -> None:
         assert act.dispatch_prompt is None
 
 
+def test_ui_and_coordination_tools_are_read_only() -> None:
+    for tool in ("update_steps", "ask_question", "manage_subagents", "define_subagent", "send_message", "schedule"):
+        assert action(pre_tool_fixture(tool, {})).kind == "read_only", tool
+
+
+def test_manage_task_only_allows_specific_actions() -> None:
+    for value in ("list", "status", "kill"):
+        assert action(pre_tool_fixture("manage_task", {"Action": value})).kind == "read_only", value
+    for args in ({}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
+        assert action(pre_tool_fixture("manage_task", args)).kind == "unknown", args
+
+
 def test_read_only_allowlist_and_unmapped_tools_are_unknown() -> None:
     for tool in READ_ONLY_TOOLS:
         act = action(pre_tool_fixture(tool, {"Path": "/workspace/demo/file.py"}))
