@@ -1156,8 +1156,8 @@ def _adjacent_length(norm: str) -> int:
         # Markdown, not a splice; a backtick anywhere else in the word still counts. An escaped backtick opens no span.
         # Fail closed: any backslash right before any backtick on the line (escaped or an escaped backslash) keeps it.
         opened = "\\`" not in norm and norm[: word.start()].count("`") % 2 == 1
-        # Sentence punctuation may follow the closing backtick (`agy --help`, or `agy --help`.).
-        closing = re.fullmatch(r"(--[^`]*)`([.,;:!?]*)", text)
+        # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
+        closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
         if closing and opened:
             text = closing.group(1) + closing.group(2)
         if not re.search(_SPLICED_OPTION_TEXT, text):
