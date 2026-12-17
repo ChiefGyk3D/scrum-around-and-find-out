@@ -127,11 +127,11 @@ def test_unsafe_system_never_falls_back(
     assert_refused(system, user)
 
 
-def test_sticky_root_owned_policy_directory(roots: tuple[Path, Path]) -> None:
+def test_sticky_target_policy_directory_refused(roots: tuple[Path, Path]) -> None:
     system, user = roots
     system.chmod(0o1777)
     (system / NAME).write_bytes(b"system")
-    assert policy.read_policy_bytes(NAME, user_dir=user, system_dir=system)[1] == b"system"
+    assert_refused(system, user)
 
 
 @pytest.mark.parametrize("kind", ["hardlink", "directory"])

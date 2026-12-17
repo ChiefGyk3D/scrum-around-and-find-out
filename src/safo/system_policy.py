@@ -49,11 +49,11 @@ def _owner_uid(info: os.stat_result) -> int:
     return info.st_uid
 
 
-def _check_system(info: os.stat_result, *, directory: bool) -> None:
+def _check_system(info: os.stat_result, *, directory: bool, allow_sticky: bool = False) -> None:
     kind = "directory" if directory else "file"
     if _owner_uid(info) != 0:
         raise SystemPolicyError(f"system policy {kind} is not root-owned")
-    if info.st_mode & trust.GROUP_OR_OTHER_WRITE and not (directory and info.st_mode & stat.S_ISVTX):
+    if info.st_mode & trust.GROUP_OR_OTHER_WRITE and not (allow_sticky and directory and info.st_mode & stat.S_ISVTX):
         raise SystemPolicyError(f"system policy {kind} is writable by group or others")
     if not directory:
         if not stat.S_ISREG(info.st_mode):
@@ -67,7 +67,9 @@ def _directory(path: Path, scope: Scope) -> Iterator[int | None]:
     """Only ENOENT from opening a component permits a missing result."""
     fd: int | None = None
     try:
-        for part in path.absolute().parts:
+        parts = path.absolute().parts
+        last_index = len(parts) - 1
+        for idx, part in enumerate(parts):
             try:
                 child = os.open(part, trust._DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
@@ -77,7 +79,7 @@ def _directory(path: Path, scope: Scope) -> Iterator[int | None]:
                 os.close(fd)
             fd = child
             if scope == "system":
-                _check_system(os.fstat(fd), directory=True)
+                _check_system(os.fstat(fd), directory=True, allow_sticky=idx < last_index)
             else:
                 trust._check_directory(fd, allow_private_group=True)
         yield fd

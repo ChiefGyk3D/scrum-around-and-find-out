@@ -26,9 +26,10 @@ first. A trusted `/etc/safo/policy.yaml` takes precedence over
 path for that name, even if other system policies exist.
 
 Every directory from the filesystem root through `/etc/safo` must belong to
-root. Group or public writes are allowed only on root-owned directories
-with the sticky bit set. Each system file must be a regular file owned by
-root with exactly one hard link and no group or public write permission.
+root. The target `/etc/safo` directory and each system file must not be
+group- or world-writable; root-owned sticky directories (such as `/tmp`) are
+allowed only for intermediate ancestor components. Each system file must be a
+regular file owned by root with exactly one hard link.
 The fallback file must belong to the effective user and pass the private
 file checks. Neither lookup follows symbolic links.
 
