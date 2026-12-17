@@ -189,8 +189,13 @@ def append(ledger_path: Path | str, event: str, actor: str, detail: Record | Non
         record = _decode(raw)
         if stream is None:
             stream = stack.enter_context(_open(directory, path.name, flags | os.O_CREAT | os.O_EXCL))
-        if os.write(stream.fileno(), raw) != len(raw):
-            raise AuditChainError("short ledger write")
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            chunk = os.write(stream.fileno(), view[written:])
+            if chunk <= 0:
+                raise AuditChainError("short ledger write")
+            written += chunk
         os.fsync(stream.fileno())
         if seq == 1:
             os.fsync(directory)
