@@ -409,6 +409,16 @@ def test_cache_fallbacks_fill_missing_pools(env: Env) -> None:
     assert "n/a" in env.run(b"", "--status")[1].splitlines()[1]
 
 
+@pytest.mark.parametrize("args", [("--json",), ("--status", "--json")])
+def test_json_status(env: Env, args: tuple[str, ...]) -> None:
+    env.write_snapshot(snapshot())
+    code, out, err = env.run(b"", *args)
+    assert code == 0 and err == ""
+    status = bounded.loads(out)
+    assert status["usage"][poolguard.POOL_GEMINI]["weekly"] == 17
+    assert status["recommended_worker_pool"] == poolguard.POOL_SONNET
+
+
 def test_status_table(env: Env) -> None:
     env.write_snapshot(snapshot())
     code, out, err = env.run(b"", "--status")
@@ -593,6 +603,59 @@ def test_sanitize_bounds_and_strips() -> None:
 def test_pyproject_registers_entrypoint() -> None:
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert meta["project"]["scripts"]["safo-pool-guard"] == "safo.poolguard:run"
+
+
+def _open_pipe_cli(env: Env, *args: str, partial: bytes = b"") -> subprocess.CompletedProcess[str]:
+    env.write_config()
+    command = ["-m", "safo.poolguard"]
+    if partial:
+        command = ["-c", "from safo import poolguard; poolguard.STDIN_TIMEOUT_S = 0.1; poolguard.run()"]
+    reader, writer = os.pipe()
+    # Keep the writer open until the child exits so it never receives EOF.
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as sink:
+        sink.write(partial)
+        return subprocess.run(  # noqa: S603 - fixed Python entry points, no shell
+            [sys.executable, *command, "--config", str(env.cfg_path), *args],
+            stdin=source,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+            timeout=2,
+        )
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_returns_without_waiting_for_stdin(env: Env, flag: str) -> None:
+    done = _open_pipe_cli(env, flag)
+    assert done.returncode == 0 and done.stderr == ""
+    assert "usage: safo-pool-guard" in done.stdout.lower()
+    assert "--status" in done.stdout and "--config" in done.stdout
+
+
+@pytest.mark.parametrize("arg", ["--bogus", "positional"])
+def test_unknown_argument_returns_without_waiting_for_stdin(env: Env, arg: str) -> None:
+    done = _open_pipe_cli(env, arg)
+    assert done.returncode == 2 and done.stdout == ""
+    assert len(done.stderr.splitlines()) == 1 and done.stderr.startswith("safo-pool-guard:")
+    assert "timed out" not in done.stderr
+
+
+def test_duplicate_config_returns_without_waiting_for_stdin(env: Env) -> None:
+    done = _open_pipe_cli(env, "--config", str(env.cfg_path))
+    assert done.returncode == 2 and done.stdout == ""
+    assert "duplicate --config" in done.stderr
+    assert "timed out" not in done.stderr
+
+
+def test_stalled_partial_hook_input_denies_with_reason(env: Env) -> None:
+    done = _open_pipe_cli(env, partial=b'{"tool_name":')
+    reason = "safo-pool-guard: timed out reading hook input; failing closed"
+    assert done.returncode == 2 and done.stderr == reason + "\n"
+    assert bounded.loads(done.stdout)["hookSpecificOutput"] == {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }
 
 
 def test_module_imports_no_process_or_network_machinery() -> None:
