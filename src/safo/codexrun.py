@@ -110,7 +110,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from safo import agentpolicy, dispatchcheck, gitconfig, output, poolguard
+from safo import agentpolicy, dispatchcheck, gitconfig, output, poolguard, trust
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
@@ -494,21 +494,12 @@ def check_gitfile(marker: str, worktree: str, home: str) -> str:
     gitdir = os.path.realpath(target if os.path.isabs(target) else os.path.join(worktree, target))
     parent = os.path.dirname(gitdir)
     shape = os.path.basename(parent) == "worktrees" and os.path.basename(os.path.dirname(parent)) == ".git"
-    st = os.stat(gitdir) if os.path.isdir(gitdir) else None
-    if (
-        not shape
-        or st is None
-        or _under(gitdir, worktree)
-        or not _under(gitdir, os.path.realpath(home))
-        or st.st_uid != os.geteuid()
-        or st.st_mode & 0o022
-    ):
+    if not shape or not os.path.isdir(gitdir) or _under(gitdir, worktree) or not _under(gitdir, os.path.realpath(home)):
         raise CodexRunError(
             "the worktree's .git file does not point into a main repository's .git/worktrees folder that we own "
             "outside the worktree; nothing was run"
         )
-    _trusted_chain(gitdir, "git directory")  # every parent up to the root: ours or root's, not group/other writable
-    _trusted_chain(os.path.dirname(os.path.dirname(parent)), "main repository")
+    _trusted_chain(gitdir, "git directory", worktree=True)
     back = _read_small(os.path.join(gitdir, "gitdir")).strip()
     if not back or os.path.realpath(back) != os.path.join(worktree, ".git"):
         raise CodexRunError("the git directory does not name this worktree back; nothing was run")
@@ -622,7 +613,7 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
             "the worktree is not a folder under ~/.local/share/<name>-dev or a .claude/worktrees folder; "
             "nothing was run"
         )
-    _trusted_chain(real, "worktree")  # every folder from the root down: ours or root's, not group/other writable
+    _trusted_chain(real, "worktree", worktree=True)
     marker = os.path.join(real, ".git")
     if os.path.islink(marker) or not os.path.isfile(marker):
         raise CodexRunError("the folder is not a linked git worktree (its .git is not a plain file); nothing was run")
@@ -667,10 +658,19 @@ def _dirty_paths(raw: str) -> list[str]:
 # -- codex, its environment, and its argument list ------------------------------------------------------------------
 
 
-def _trusted_chain(path: str, what: str) -> None:
-    """Every component of `path`, from the root down, is owned by this user or root and is not writable by group or
-    other. A sticky folder (such as /tmp) passes when root or we own it: others cannot replace entries in it. A symlink
-    is judged by its owner, its target by the walk over the real path."""
+def _trusted_worktree_dir(st: os.stat_result, *, parent: bool) -> bool:
+    """Only root-owned ancestors may use the sticky directory exception."""
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if parent and st.st_uid == 0:
+        return not st.st_mode & 0o022 or bool(st.st_mode & stat.S_ISVTX)
+    if st.st_uid != os.geteuid() or st.st_mode & 0o002:
+        return False
+    return not st.st_mode & 0o020 or trust.private_group(st.st_gid)
+
+
+def _trusted_chain(path: str, what: str, *, worktree: bool = False) -> None:
+    """Check every component from root down. Only worktree directory walks allow private group writes."""
     parts = [p for p in path.split("/") if p]
     current = "/"
     for part in ["", *parts]:
@@ -679,6 +679,10 @@ def _trusted_chain(path: str, what: str) -> None:
             st = os.lstat(current)
         except OSError:
             raise CodexRunError(f"the {what} path cannot be examined; nothing was run") from None
+        if worktree:
+            if not _trusted_worktree_dir(st, parent=current != path):
+                raise CodexRunError(f"the {what} path has an untrusted directory; nothing was run")
+            continue
         if st.st_uid not in (0, os.geteuid()):
             raise CodexRunError(f"the {what} path has a component owned by someone else; nothing was run")
         if stat.S_ISLNK(st.st_mode):

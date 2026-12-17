@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, output, pace, trust
+from safo import bounded, highwater, output, pace, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -299,6 +299,11 @@ def _unknown_reading(pool: str, provider: str, reason: str, *, age: float | None
     )
 
 
+def _clamp_window(directory: Path, pool: str, label: str, window: WindowUsage, now: float) -> WindowUsage:
+    used = highwater.clamp(directory, pool, label, window.used_percent, window.resets_at, now)
+    return replace(window, used_percent=used)
+
+
 def evaluate_pool_reading(
     pool: str,
     provider: str,
@@ -308,6 +313,7 @@ def evaluate_pool_reading(
     now: float,
     captured_at: float | None = None,
     extra_full: bool = False,
+    state_dir: Path | None = None,
 ) -> PoolReading:
     """Compute a PoolReading (mode, weekly pace, staleness) from validated 5h/weekly windows."""
     if not math.isfinite(now):
@@ -353,6 +359,11 @@ def evaluate_pool_reading(
 
     clamped_age = max(age, 0.0)
     stale = age > pace.STALE_SECONDS
+    # File readers opt in after validation. Pure parsers and stale snapshots never update history.
+    if state_dir is not None and not stale:
+        weekly = _clamp_window(state_dir, pool, "weekly", weekly, now)
+        if active_5h is not None and active_5h.resets_at is not None:
+            active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
     elapsed = min(max(100.0 * (now - (resets - pace.WEEK_SECONDS)) / pace.WEEK_SECONDS, 0.0), 100.0)
     weekly_pace = round(weekly.used_percent / max(elapsed, pace.ELAPSED_FLOOR_PCT), 9)
     any_full = (
@@ -440,7 +451,9 @@ def _pick_claude_window(
     return max(matched, key=lambda item: item.captured_at), saw
 
 
-def _parse_windows_doc(data: object, now: float, *, pool: str, provider: str) -> PoolReading:
+def _parse_windows_doc(
+    data: object, now: float, *, pool: str, provider: str, state_dir: Path | None = None
+) -> PoolReading:
     """Parse a `{captured_at, windows: [{label, used_percent, resets_at}]}` JSON object into a PoolReading."""
     if type(data) is not dict:
         return _unknown_reading(pool, provider, "no-weekly-row")
@@ -480,6 +493,7 @@ def _parse_windows_doc(data: object, now: float, *, pool: str, provider: str) ->
         now=now,
         captured_at=weekly.captured_at,
         extra_full=extra_full,
+        state_dir=state_dir,
     )
 
 
@@ -500,7 +514,9 @@ def read_claude_usage(
     data, why = pace.read_json_reason(target)
     if why is not None:
         return _unknown_reading("claude-code", "claude", why)
-    return parse_claude_usage(data, clock)
+    return _parse_windows_doc(
+        data, clock, pool="claude-code", provider="claude", state_dir=pace.default_state_path(env).parent
+    )
 
 
 # -- Codex bounded rollout reader -------------------------------------------------------------------------------------
@@ -715,7 +731,9 @@ def _walk_newest_rollouts(
     return [(rel, name) for _mt, rel, name in best], saw_untrusted
 
 
-def read_codex_cache(cache: Path, *, now: float | None = None, pool: str = "codex-general") -> PoolReading:
+def read_codex_cache(
+    cache: Path, *, now: float | None = None, pool: str = "codex-general", env: Mapping[str, str] | None = None
+) -> PoolReading:
     """Read a dedicated prompt-free strict-0600 Codex quota cache JSON file."""
     clock = time.time() if now is None else now
     try:
@@ -726,7 +744,7 @@ def read_codex_cache(cache: Path, *, now: float | None = None, pool: str = "code
         doc = _parse_strict_json(raw, max_bytes=AGY_MAX_BYTES, max_depth=AGY_MAX_JSON_DEPTH)
     except _StrictJsonError as err:
         return _unknown_reading(pool, "codex", err.reason)
-    return _parse_windows_doc(doc, clock, pool=pool, provider="codex")
+    return _parse_windows_doc(doc, clock, pool=pool, provider="codex", state_dir=pace.default_state_path(env).parent)
 
 
 def read_kimi_usage(cache: Path | None = None, *, now: float | None = None) -> PoolReading:
@@ -783,6 +801,7 @@ def read_codex_rollout_file(path: Path, *, now: float | None = None) -> PoolRead
         weekly=weekly,
         now=clock,
         captured_at=stamp,
+        state_dir=pace.default_state_path().parent,
     )
 
 
@@ -796,7 +815,7 @@ def read_codex_usage(
     """Read Codex 5h and weekly rate limits from `codex_cache` if given, else newest rollout under `codex_home`."""
     clock = time.time() if now is None else now
     if codex_cache is not None:
-        return read_codex_cache(codex_cache, now=clock)
+        return read_codex_cache(codex_cache, now=clock, env=env)
     base = codex_home if codex_home is not None else default_codex_home(env)
     home_fd = -1
     sessions_fd = -1
@@ -855,6 +874,7 @@ def read_codex_usage(
                 weekly=weekly,
                 now=clock,
                 captured_at=stamp,
+                state_dir=pace.default_state_path(env).parent,
             )
         return _unknown_reading("codex-general", "codex", "untrusted-path" if saw_untrusted else last_reason)
     finally:
@@ -966,8 +986,9 @@ def parse_antigravity_usage(
     now: float,
     *,
     captured_at: float | None = None,
+    state_dir: Path | None = None,
 ) -> dict[str, PoolReading]:
-    """Pure parser for `agy usage --json` bytes producing independent `agy-gemini` and `agy-sonnet-3p` readings."""
+    """Parse independent Antigravity readings, tracking usage only when a state directory is supplied."""
     if not math.isfinite(now):
         return _agy_unknown_pair("bad-schema")
     try:
@@ -1025,10 +1046,10 @@ def parse_antigravity_usage(
             if rem is None:
                 pool_errors[pool_name] = "bad-schema"
                 continue
-            reset_raw = bucket.get("reset_time")
+            reset_raw = bucket.get("resets_at", bucket.get("reset_time"))
             resets_at: float | None = None
             if reset_raw is not None:
-                resets_at = _parse_iso_timestamp(reset_raw)
+                resets_at = _exact_num(reset_raw) if "resets_at" in bucket else _parse_iso_timestamp(reset_raw)
                 if resets_at is None or resets_at > now + MAX_RESET_HORIZON_S:
                     pool_errors[pool_name] = "bad-schema"
                     continue
@@ -1058,6 +1079,7 @@ def parse_antigravity_usage(
             weekly=wins.get("weekly"),
             now=now,
             captured_at=stamp,
+            state_dir=state_dir,
         )
     return result
 
@@ -1075,7 +1097,7 @@ def read_antigravity_usage(
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, captured_at=mtime)
+    return parse_antigravity_usage(raw, clock, captured_at=mtime, state_dir=pace.default_state_path(env).parent)
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------
@@ -1101,7 +1123,7 @@ def collect_pool_readings(
     if codex_cyber_reading is not None:
         codex_cyber = codex_cyber_reading
     elif codex_cyber_cache is not None:
-        codex_cyber = read_codex_cache(codex_cyber_cache, now=clock, pool="codex-cyber")
+        codex_cyber = read_codex_cache(codex_cyber_cache, now=clock, pool="codex-cyber", env=env)
     else:
         # Codex Daybreak shares the Codex rate-limit envelope unless a separate cache is provided.
         codex_cyber = replace(codex_general, pool="codex-cyber")

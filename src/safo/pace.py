@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, output
+from safo import bounded, highwater, output
 from safo.cyber_tier import CYBER_CLASSES, may_use_cyber_tier
 from safo.errors import ConfigError
 from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
@@ -156,24 +156,35 @@ def _num(value: object) -> float | None:
     return float(value)
 
 
-def _pick_weekly(data: object) -> tuple[dict[str, Any] | None, list[float]]:
-    """The weekly row with its document capture time, and every window's used percentage."""
+def _latest(data: object, labels: tuple[str, ...]) -> tuple[Mapping[str, Any] | None, float | None]:
+    """Select by capture time before consulting history, including document-level timestamps."""
     if not isinstance(data, Mapping) or not isinstance(data.get("windows"), Sequence):
-        return None, []
-    rows = [w for w in data["windows"] if isinstance(w, Mapping)]
-    used_all = [u for u in (_num(w.get("used_percent")) for w in rows) if u is not None]
+        return None, None
     captured = _num(data.get("captured_at"))
-    weekly: list[dict[str, Any]] = []
-    for raw in rows:
-        if raw.get("label") not in ("wk", "weekly"):
+    latest = stamp = None
+    for row in data["windows"]:
+        if not isinstance(row, Mapping) or row.get("label") not in labels:
             continue
-        row = dict(raw)
-        row["captured_at"] = _num(raw.get("captured_at")) if _num(raw.get("captured_at")) is not None else captured
-        if row["captured_at"] is not None:
-            weekly.append(row)
-    if not weekly:
-        return None, used_all
-    return max(weekly, key=lambda w: float(w["captured_at"])), used_all
+        when = _num(row.get("captured_at"))
+        if when is None:
+            when = captured
+        if when is not None and (stamp is None or when > stamp):
+            latest, stamp = row, when
+    return latest, stamp
+
+
+_WEEKLY = ("wk", "weekly")
+
+
+def _apply_history(data: object, directory: Path, now: float, persist: bool) -> None:
+    """Adjust just the selected fresh rows in the private copy loaded from disk."""
+    for field, labels in (("weekly", _WEEKLY), ("five_hour", ("5h", "5hr", "five_hour"))):
+        row, stamp = _latest(data, labels)
+        if not isinstance(row, dict) or stamp is None or not -FUTURE_SKEW_SECONDS <= now - stamp <= STALE_SECONDS:
+            continue
+        used, reset = _num(row.get("used_percent")), _num(row.get("resets_at"))
+        if used is not None and reset is not None and now < reset <= now + WEEK_SECONDS:
+            row["used_percent"] = highwater.clamp(directory, "claude-code", field, used, reset, now, persist=persist)
 
 
 def _raw_mode(pace: float, used: float, elapsed: float, any_full: bool) -> str:
@@ -211,10 +222,10 @@ def _unknown(reason: str, age: float | None = None) -> Decision:
 def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> tuple[Decision, dict[str, Any]]:
     """Pure: the cache content, the time and the saved state in; the decision and the new state out."""
     state = dict(state or {})
-    row, used_all = _pick_weekly(data)
+    row, captured = _latest(data, _WEEKLY)
     if row is None:
         return _unknown("no-weekly-row"), state
-    captured, resets, used = _num(row.get("captured_at")), _num(row.get("resets_at")), _num(row.get("used_percent"))
+    resets, used = _num(row.get("resets_at")), _num(row.get("used_percent"))
     if captured is None or resets is None or used is None:
         return _unknown("bad-field"), state
     age = now - captured
@@ -230,7 +241,10 @@ def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> 
     age = max(age, 0.0)
     elapsed = min(max(100.0 * (now - (resets - WEEK_SECONDS)) / WEEK_SECONDS, 0.0), 100.0)
     pace = round(used / max(elapsed, ELAPSED_FLOOR_PCT), 9)
-    any_full = any(u >= CAP_PCT for u in used_all)
+    any_full = isinstance(data, Mapping) and any(
+        isinstance(w, Mapping) and (pct := _num(w.get("used_percent"))) is not None and pct >= CAP_PCT
+        for w in data["windows"]
+    )
     raw = _raw_mode(pace, used, elapsed, any_full)
     if stale:
         # Within one window used percent only grows, so a stale reading is a lower bound: a high mode it already
@@ -350,9 +364,10 @@ def read_decision(
     def evaluate(write: bool) -> Decision:
         data, why = read_json_reason(cache or default_cache_path())
         saved = read_json(state_path) if state_path else None
-        decision, new_state = decide(
-            data, time.time() if now is None else now, saved if isinstance(saved, Mapping) else None
-        )
+        instant = time.time() if now is None else now
+        if state_path is not None:
+            _apply_history(data, state_path.parent, instant, write)
+        decision, new_state = decide(data, instant, saved if isinstance(saved, Mapping) else None)
         if why is not None:
             decision = _unknown(why)
         updated = _num(saved.get("updated")) if isinstance(saved, Mapping) else None
