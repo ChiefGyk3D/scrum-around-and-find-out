@@ -17,10 +17,21 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from safo import trust
+from safo import output, trust
 from safo.errors import ConfigError
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+_SENSITIVE_HOME_DIRS = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config",
+    ".kube",
+    ".docker",
+    ".gemini",
+    ".claude",
+    ".codex",
+)
 _COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _IMAGE = re.compile(
     rf"(?P<name>(?:[a-z0-9]+(?:[.-][a-z0-9]+)*:(?P<port>[0-9]{{1,5}})/)?"
@@ -46,6 +57,7 @@ def _worktree(path: Path) -> Path:
     try:
         fd = os.open("/", trust._DIR_FLAGS)
         try:
+            trust._check_directory(fd, allow_private_group=True)
             for part in path.parts[1:]:
                 child = os.open(part, trust._DIR_FLAGS, dir_fd=fd)
                 os.close(fd)
@@ -59,8 +71,14 @@ def _worktree(path: Path) -> Path:
             for home in (Path.home(), Path(pwd.getpwuid(os.geteuid()).pw_dir)):
                 if path == home or (home.exists() and os.path.samestat(info, home.stat())):
                     raise PodmanError("refusing to mount the home directory")
+                for subdir in _SENSITIVE_HOME_DIRS:
+                    blocked = home / subdir
+                    if path == blocked or blocked in path.parents:
+                        raise PodmanError("refusing to mount a sensitive home directory")
         finally:
             os.close(fd)
+    except PodmanError:
+        raise
     except (OSError, ConfigError, KeyError, RuntimeError, ValueError):
         raise PodmanError("cannot verify trusted worktree without following symlinks") from None
     return path
@@ -258,11 +276,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         status = preflight()
     except PodmanError as exc:
         if args.json:
-            print(json.dumps({"ok": False, "reason": exc.reason}))
+            output.write(sys.stdout, json.dumps({"ok": False, "reason": exc.reason}))
         else:
-            print(exc.reason, file=sys.stderr)
+            output.write(sys.stderr, exc.reason)
         return 2
-    print(json.dumps({"ok": True, **asdict(status)}) if args.json else f"Rootless Podman ready ({status.version})")
+    output.write(
+        sys.stdout,
+        json.dumps({"ok": True, **asdict(status)}) if args.json else f"Rootless Podman ready ({status.version})",
+    )
     return 0
 
 

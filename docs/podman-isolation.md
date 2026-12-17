@@ -32,7 +32,10 @@ that a particular image, mount or resource limit will work.
 Create a `PodmanConfig(image, worktree)` with a trusted image and a dedicated
 worktree. Use a `pathlib.Path` pointing to an existing directory you own.
 Use an absolute path without symlinks. The runner refuses `/`, your home
-directory itself and worktrees writable by the group or others.
+directory, sensitive credential subdirectories under home (`~/.ssh`,
+`~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.gemini`,
+`~/.claude`, `~/.codex`), and worktrees writable by others or a shared group
+(Linux user-private primary groups are allowed via `safo.trust`).
 Keep credentials and unrelated files out of the worktree.
 Review changes before using them on the host.
 
@@ -59,7 +62,9 @@ tag requires `allow_latest=True`.
 To enable networking, select `network="pasta"` or `network="slirp4netns"`
 and set `allow_network=True`. The default remains `none`. Pass only
 nonsecret values in `env` because they appear in the Podman arguments.
-Both Podman processes inherit only `PATH`. Use a trusted search path.
+The host Podman client inherits only `PATH`, plus `HOME` and `XDG_RUNTIME_DIR`
+when set (all host credentials are stripped), while `--env-host=false` blocks
+bulk host-environment import into the container. Use a trusted search path.
 The runner passes each allowed variable as a separate `-e KEY=VALUE` pair
 and places `--` before the validated image name.
 

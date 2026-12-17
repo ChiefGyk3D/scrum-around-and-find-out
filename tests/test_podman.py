@@ -355,3 +355,15 @@ def test_private_group_worktree_allowed(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(trust, "private_group", lambda gid: True)
     config = podman.PodmanConfig(IMAGE, work)
     assert config.worktree == work
+
+
+def test_sensitive_home_subdirs_refused() -> None:
+    fake_home = Path.home()
+    ssh_dir = fake_home / ".ssh"
+    cfg_sub = fake_home / ".config" / "safo"
+    ssh_dir.mkdir(parents=True)
+    cfg_sub.mkdir(parents=True)
+    with pytest.raises(podman.PodmanError, match="sensitive home directory"):
+        podman.PodmanConfig(IMAGE, ssh_dir)
+    with pytest.raises(podman.PodmanError, match="sensitive home directory"):
+        podman.PodmanConfig(IMAGE, cfg_sub)
