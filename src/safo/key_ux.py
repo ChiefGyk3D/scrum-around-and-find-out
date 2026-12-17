@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -194,10 +195,18 @@ def _hardware_signature(signature: bytes) -> None:
         raise KeyUxError("invalid SSH counter")
 
 
+def _ssh_keygen_bin() -> str:
+    found = shutil.which("ssh-keygen", path="/usr/local/bin:/usr/bin:/bin")
+    if not found:
+        raise KeyUxError("ssh-keygen not found in trusted system directories")
+    return found
+
+
 def _ssh(args: list[str], payload: bytes, timeout: int) -> bytes:
+    binary = _ssh_keygen_bin()
     try:
-        result = subprocess.run(  # noqa: S603 - fixed binary and argument list
-            ["/usr/bin/ssh-keygen", "-Y", *args, "-n", NAMESPACE],
+        result = subprocess.run(  # noqa: S603 - trusted system binary and argument list
+            [binary, "-Y", *args, "-n", NAMESPACE],
             input=payload,
             capture_output=True,
             shell=False,
@@ -352,6 +361,8 @@ def _parser() -> _Parser:
         sub = commands.add_parser(name, allow_abbrev=False)
         if name != "verify":
             sub.add_argument("--firmware")
+            sub.add_argument("--ctap-version", action="append", default=[])
+            sub.add_argument("--extension", action="append", default=[])
         if name != "detect":
             for arg in ("action", "digest", "scope"):
                 sub.add_argument("--" + arg, required=True)
@@ -392,7 +403,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             )
             output.write(sys.stdout, '{"valid":true}' if args.json else "Approval verified and consumed")
             return 0
-        tier = select_backend(args.firmware)
+        tier = select_backend(
+            args.firmware,
+            ctap_versions=args.ctap_version,
+            extensions=args.extension,
+        )
         if args.command == "detect":
             output.write(sys.stdout, json.dumps(asdict(tier)) if args.json else f"{tier.backend}: {tier.explanation}")
             return 0
