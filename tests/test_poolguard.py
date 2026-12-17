@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -310,6 +311,62 @@ def test_missing_snapshot_never_fabricates_zero(env: Env) -> None:
     assert code == 0 and "no fresh quota telemetry" in err
     env.write_config(fail_closed_on_missing=True)
     assert env.run(agent("inherit"))[0] == 2
+
+
+def test_snapshot_usage_tracks_provider_resets(env: Env) -> None:
+    cfg = poolguard.Config()
+    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 18000, 2)):
+        doc = snapshot(claude=pct, codex5=pct, gemini=pct)
+        quota = doc["quota"]
+        quota["claude"]["weekly"]["resets_at"] = NOW + 3600 + shift
+        quota["codex"]["5h"] = {**window(pct), "resets_at": NOW + 3600 + shift}
+        quota["antigravity"]["gemini_weekly"]["reset_time"] = datetime.fromtimestamp(
+            NOW + 3600 + shift, UTC
+        ).isoformat()
+        env.write_snapshot(doc)
+        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+        assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
+        assert usage[poolguard.POOL_CODEX]["five_hour"] == expected
+        assert usage[poolguard.POOL_GEMINI]["weekly"] == expected
+
+
+def test_cache_usage_tracks_resets(env: Env) -> None:
+    cache = env.home / ".cache" / "safo"
+    cache.mkdir(parents=True)
+    cfg = poolguard.Config()
+    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 86400, 2)):
+        reset = NOW + 3600 + shift
+        row = {"label": "weekly", "used_percent": pct, "resets_at": reset, "captured_at": NOW}
+        bucket = {
+            "id": "3p-weekly",
+            "remaining_fraction": 1 - pct / 100,
+            "reset_time": datetime.fromtimestamp(reset, UTC).isoformat(),
+        }
+        (cache / "claude-usage.json").write_text(json.dumps({"windows": [row]}))
+        (cache / "agy-usage.json").write_text(json.dumps({"command": {"data": {"groups": [{"buckets": [bucket]}]}}}))
+        for path in cache.iterdir():
+            path.chmod(0o600)
+            os.utime(path, (NOW, NOW))
+        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+        assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
+        assert usage[poolguard.POOL_SONNET]["weekly"] == expected
+
+
+def test_only_selected_fresh_readings_update_peak(env: Env) -> None:
+    cfg = poolguard.Config()
+    cache = env.home / ".cache" / "safo" / "claude-usage.json"
+    cache.parent.mkdir(parents=True)
+    reset = NOW + 3600
+    cache.write_text(json.dumps({"weekly": {**window(96), "resets_at": reset}}))
+    cache.chmod(0o600)
+    for pct in (38, 6):
+        # Missing five_hour forces a cache read, but weekly comes from the snapshot.
+        doc = snapshot(claude=pct, claude5=None)
+        doc["quota"]["claude"]["weekly"]["resets_at"] = reset
+        env.write_snapshot(doc)
+        assert poolguard.read_pool_usage(cfg, NOW, str(env.home))[poolguard.POOL_CLAUDE]["weekly"] == 38
+    env.write_snapshot(snapshot(claude=6, claude5=None))
+    assert poolguard.read_pool_usage(cfg, NOW, str(env.home))[poolguard.POOL_CLAUDE]["weekly"] == 6
 
 
 def test_cache_fallbacks_fill_missing_pools(env: Env) -> None:
