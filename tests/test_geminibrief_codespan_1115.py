@@ -54,6 +54,7 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
         "`x` $BIN --pa`id`, done",  # two backticks in the option word, even with punctuation after
         "`x` $BIN (--pa`id`)",  # two backticks inside parens still stays blocked
         "($BIN --pa`id)",  # letters after the backtick inside parens still stays blocked
+        "(`$BIN --pa`)",  # real subshell command substitution with expansion inside parens still stays blocked
     ],
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:

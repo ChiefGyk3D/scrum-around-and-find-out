@@ -1157,9 +1157,15 @@ def _adjacent_length(norm: str) -> int:
         # Fail closed: any backslash right before any backtick on the line (escaped or an escaped backslash) keeps it.
         opened = "\\`" not in norm and norm[: word.start()].count("`") % 2 == 1
         # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
+        # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
+        # before the option contains shell expansion/wild characters.
         closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
         if closing and opened:
-            text = closing.group(1) + closing.group(2)
+            open_idx = norm.rfind("`", 0, word.start())
+            span_prefix = norm[open_idx + 1 : word.start()] if open_idx >= 0 else ""
+            has_bracket = ")" in closing.group(2) or "]" in closing.group(2)
+            if not (has_bracket and any(ch in SHELL_WILD for ch in span_prefix)):
+                text = closing.group(1) + closing.group(2)
         if not re.search(_SPLICED_OPTION_TEXT, text):
             continue
         for s, e, _ in spans:
