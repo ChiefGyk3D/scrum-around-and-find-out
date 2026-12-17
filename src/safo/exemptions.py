@@ -1107,11 +1107,11 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     write = bool(write_verb or _SPONGE.search(loose) or redirect)
     interpreter = _INTERPRETER.search(loose) is not None
     destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
-    spans = _shell_spans(command, "|;&\n")
-    segments = spans[2] if spans else [command]
-    if any(_FIND_CMD.match(_loose_command(seg)) for seg in segments):
-        # Keep actions local to their command. If quoting is uncertain, check the whole command together.
-        if spans is None:
+    spans = _shell_spans(command, "|;&\n") if "find" in loose else None
+    segments = spans[2] if spans and len(spans[2]) <= 256 else [command]
+    if "find" in loose and any(len(seg) >= 4 and _FIND_CMD.match(_loose_command(seg)) for seg in segments):
+        # Keep actions local to their command. If quoting is uncertain or segments exceed 256, check whole command.
+        if spans is None or len(spans[2]) > 256:
             destructive = True
         if any(_protected_token(_loose_command(seg), files, folder, home, destructive) for seg in segments):
             return True
