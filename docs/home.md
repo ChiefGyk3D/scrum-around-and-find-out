@@ -71,6 +71,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [The review loop](review-loop.md): the implement, review, fix and adversarial cycle, with what the build showed.
 - [Claude Code plugins](plugins.md): set up the Codex and Ollama plugins, and where each one fits.
 - [Prerequisites](prerequisites.md): the tools, plugins, packs and accounts SAFO leans on, with verified minimum versions, and `safo doctor` to check them.
+- [Local memory](mem.md) covers storing, finding and checking notes by trust zone with `safo-mem`.
 - [Local LLM](local-llm.md): what a local model is good and bad at, and the guard that keeps it from evicting a resident model.
 - [Local drafts](local-draft.md): `safo-draft`, local-first drafts of issues, pull requests and comments, checked in code before filing, and short digests of CI logs and board drift.
 - [Coding model benchmark design](model-benchmark.md): a proposed coding model evaluation and task inventory.
