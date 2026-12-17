@@ -10,7 +10,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -195,10 +194,43 @@ def _input(path: Path) -> bytes:
         return _read(folder, path.name, bounded.MAX_BYTES)
 
 
+def _trusted_ssh_keygen() -> str:
+    """Resolve ssh-keygen from fixed system dirs with root-owned non-writable chain."""
+    for directory in trust.SYSTEM_EXECUTABLE_DIRS:
+        candidate = Path(directory) / "ssh-keygen"
+        try:
+            resolved = candidate.resolve(strict=True)
+            parts = resolved.parts
+            current = Path(parts[0])
+            ok = True
+            for part in parts[1:]:
+                info = os.lstat(current)
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or trust._owner_uid(info) != 0
+                    or info.st_mode & trust.GROUP_OR_OTHER_WRITE
+                ):
+                    ok = False
+                    break
+                current /= part
+            if not ok:
+                continue
+            info = os.lstat(resolved)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and trust._owner_uid(info) == 0
+                and not (info.st_mode & trust.GROUP_OR_OTHER_WRITE)
+                and not (info.st_mode & (stat.S_ISUID | stat.S_ISGID))
+                and bool(info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+            ):
+                return str(resolved)
+        except OSError:
+            continue
+    raise ValueError
+
+
 def _ssh(options: list[str], manifest: dict[str, Any], *, descriptors: tuple[int, ...] = ()) -> str:
-    binary = shutil.which("ssh-keygen", path=os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS))
-    if not binary:
-        raise ValueError
+    binary = _trusted_ssh_keygen()
     result = subprocess.run(  # noqa: S603 - fixed system search path and argument vector
         [binary, "-Y", *options, "-n", "safo-mem"],
         input=_json(manifest).encode(),
@@ -209,6 +241,19 @@ def _ssh(options: list[str], manifest: dict[str, Any], *, descriptors: tuple[int
         env={"PATH": os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS), "SSH_ASKPASS_REQUIRE": "never"},
     )
     return result.stdout.decode("ascii")
+
+
+_HARDWARE_KEY_TYPES = frozenset({"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"})
+
+
+def _check_hardware_signers(raw: bytes) -> None:
+    lines = [
+        line.strip() for line in raw.decode("utf-8").splitlines() if line.strip() and not line.lstrip().startswith("#")
+    ]
+    _require(bool(lines))
+    for line in lines:
+        tokens = line.split()
+        _require(any(tok in _HARDWARE_KEY_TYPES for tok in tokens))
 
 
 def _checkpoint(db: sqlite3.Connection, args: argparse.Namespace, head: dict[str, Any]) -> dict[str, Any]:
@@ -224,10 +269,13 @@ def _checkpoint(db: sqlite3.Connection, args: argparse.Namespace, head: dict[str
             (0, _ZERO) if not seq else db.execute("SELECT ts,entry_hash FROM entries WHERE seq=?", (seq,)).fetchone()
         )
         _require(_json(saved) == _json(dict(zone=args.zone, seq=seq, ts=ts, entry_hash=digest)))
+        allowed_bytes = _input(args.allowed_signers)
+        if args.require_hardware_key:
+            _check_hardware_signers(allowed_bytes)
         with tempfile.TemporaryDirectory(dir=args.base_dir) as temp:
             with _directory(Path(temp)) as folder:
                 _new(folder, "signature", signature.encode())
-                _new(folder, "allowed", _input(args.allowed_signers))
+                _new(folder, "allowed", allowed_bytes)
             _ssh(["verify", "-I", args.identity, "-f", temp + "/allowed", "-s", temp + "/signature"], saved)
         return {**saved, "verified": True}
     _require(args.allowed_signers is None and args.identity is None)
@@ -360,6 +408,7 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     mode.add_argument("--verify-sig", type=Path)
     cp.add_argument("--allowed-signers", type=Path)
     cp.add_argument("--identity")
+    cp.add_argument("--require-hardware-key", action="store_true")
     backup = commands.add_parser("backup").add_mutually_exclusive_group(required=True)
     backup.add_argument("--dest", type=Path)
     backup.add_argument("--command")

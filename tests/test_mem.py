@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from safo import bounded, mem
+from safo import bounded, mem, trust
 from sshkeys import write_ed25519
 
 
@@ -60,6 +60,12 @@ def mapped_ancestor_owner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         return info
 
     monkeypatch.setattr(os, "fstat", host_stat)
+    usr_path = Path("/usr")
+    if usr_path.exists() and usr_path.stat().st_uid == 65534:
+        real_owner = trust._owner_uid
+        monkeypatch.setattr(
+            trust, "_owner_uid", lambda info: 0 if info.st_uid in (65534, os.geteuid()) else real_owner(info)
+        )
 
 
 @pytest.fixture
@@ -208,6 +214,7 @@ def test_signed_checkpoint(store: Store) -> None:
     saved.chmod(0o600)
     args = ["checkpoint", "--verify-sig", str(saved), "--allowed-signers", str(allowed), "--identity"]
     store.run(*args, "reader")
+    store.run(*args, "reader", "--require-hardware-key", status=2)
     store.add("after signing")
     store.run(*args, "reader")
     store.run(*args, "unknown", status=2)

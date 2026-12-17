@@ -73,7 +73,8 @@ Use your signing key for `KEY`. Keep the key, saved checkpoint and allowed
 signers file at mode 0600 in private 0700 directories. Use a fresh
 checkpoint filename for each export. To check the signed checkpoint, supply the
 checkpoint path, a trusted allowed signers file and the expected signer
-identity. The signature covers the history through the recorded sequence.
+identity. Add `--require-hardware-key` to fail closed unless every signer
+entry uses a FIDO2 hardware key type (`sk-ssh-ed25519` or `sk-ecdsa-sha2-nistp256`). The signature covers the history through the recorded sequence.
 Later entries can coexist with that checkpoint and need a newer signature
 for the same assurance.
 
