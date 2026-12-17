@@ -1514,6 +1514,7 @@ def test_config_reference_uses_resolved_config_directory(command: str, denied: b
         "find . -path '*/.*' -prune -o -print | sort --reverse",
         "find . -path '*/.*' | grep -- '$pattern'",
         "find . -path '*/.*'; echo $ACT",
+        "grep find ~/.config/safo/board.yaml",
     ],
 )
 def test_read_only_find_allows_hidden_path_patterns(command: str) -> None:
@@ -1524,6 +1525,7 @@ def test_read_only_find_allows_hidden_path_patterns(command: str) -> None:
     "command",
     [
         "find ~/.config/safo -delete",
+        "find . -delete",
         "find . -exec rm {} +",
         "find . -execdir chmod 777 {} ;",
         "find . -ok rm {} ;",

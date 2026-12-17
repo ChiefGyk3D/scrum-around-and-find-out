@@ -925,7 +925,10 @@ _TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
 _CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
 _ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|sh|bash)(?![\w-])")
 _DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
-_FIND = re.compile(r"(?<![\w.-])find(?![\w-])")
+_FIND_CMD = re.compile(
+    r"^\s*(?:(?:[A-Za-z_]\w*=\S+|env|sudo|nice|command|nohup|time|ionice|stdbuf|setsid|builtin|"
+    r"timeout\s+\S+)\s+)*(?:/\S*/)?find(?:\s|$)"
+)
 _FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 _FIND_ACTIONS = _FIND_EXEC | {"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
 _SPONGE = re.compile(r"(?<![\w.-])sponge(?![\w-])")
@@ -1011,12 +1014,12 @@ def _glob_component_match(pattern: str, target: str) -> bool:
 def _protected_token(loose: str, files: list[Path], folder: Path | None, home: str, destructive: bool) -> bool:
     """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
     # Even a read-only traversal of an explicit config root can enumerate protected files.
-    find = _FIND.search(loose)
+    find = _FIND_CMD.match(loose)
     if find:
         args = loose[find.end() :]
         words = set(re.split(r"[\s<>]+", args))
-        # The working directory is unknown, so executing commands on its descendants is unverifiable.
-        if "." in words and words & _FIND_EXEC:
+        # The working directory is unknown, so deleting or executing commands on its descendants is unverifiable.
+        if "." in words and words & _FIND_ACTIONS:
             return True
         destructive = destructive or bool(words & _FIND_ACTIONS) or any(mark in args for mark in ("--", "$", "`"))
     elif not destructive and not _GLOB.search(loose):
@@ -1104,12 +1107,12 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     write = bool(write_verb or _SPONGE.search(loose) or redirect)
     interpreter = _INTERPRETER.search(loose) is not None
     destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
-    if _FIND.search(loose):
-        spans = _shell_spans(command, "|;&\n")
+    spans = _shell_spans(command, "|;&\n")
+    segments = spans[2] if spans else [command]
+    if any(_FIND_CMD.match(_loose_command(seg)) for seg in segments):
         # Keep actions local to their command. If quoting is uncertain, check the whole command together.
         if spans is None:
             destructive = True
-        segments = spans[2] if spans else [command]
         if any(_protected_token(_loose_command(seg), files, folder, home, destructive) for seg in segments):
             return True
     elif _protected_token(loose, files, folder, home, destructive or bool(_DELETE.search(loose))):
