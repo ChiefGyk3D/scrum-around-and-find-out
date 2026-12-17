@@ -583,6 +583,13 @@ def test_unknown_argument_returns_without_waiting_for_stdin(env: Env, arg: str) 
     assert "timed out" not in done.stderr
 
 
+def test_duplicate_config_returns_without_waiting_for_stdin(env: Env) -> None:
+    done = _open_pipe_cli(env, "--config", str(env.cfg_path))
+    assert done.returncode == 2 and done.stdout == ""
+    assert "duplicate --config" in done.stderr
+    assert "timed out" not in done.stderr
+
+
 def test_stalled_partial_hook_input_denies_with_reason(env: Env) -> None:
     done = _open_pipe_cli(env, partial=b'{"tool_name":')
     reason = "safo-pool-guard: timed out reading hook input; failing closed"
