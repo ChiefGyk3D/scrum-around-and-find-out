@@ -674,7 +674,14 @@ def test_module_imports_no_process_or_network_machinery() -> None:
     assert done.stdout.strip() == "[]"
 
 
-def test_end_to_end_through_safo_agy_hook(env: Env) -> None:
+def test_end_to_end_through_safo_agy_hook(env: Env, tmp_path: Path) -> None:
+    guard = tmp_path / "safo-pool-guard"
+    guard.write_text(
+        f"#!{sys.executable}\nfrom safo.poolguard import main\n"
+        f"raise SystemExit(main(['--config', {str(env.cfg_path)!r}]))\n",
+        encoding="utf-8",
+    )
+    guard.chmod(0o700)
     env.write_snapshot(snapshot(now=time.time()))
     env.write_config(snapshot_path=str(env.snap))
     payload: dict[str, Any] = {
@@ -701,11 +708,7 @@ def test_end_to_end_through_safo_agy_hook(env: Env) -> None:
         "10",
         "--silent-allow",
         "--",
-        sys.executable,
-        "-m",
-        "safo.poolguard",
-        "--config",
-        str(env.cfg_path),
+        str(guard),
     ]
     done = subprocess.run(  # noqa: S603 - fixed argv, no shell
         argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
