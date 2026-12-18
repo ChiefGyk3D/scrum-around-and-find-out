@@ -172,7 +172,7 @@ def test_agy_run_class_routing(env: Env) -> None:
 
 
 def test_claude_run_denied_when_hot(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=30.0, sonnet=2.0))
+    env.write_snapshot(snapshot(claude=85.0, sonnet=2.0))
     code, _, err = env.run(bash("safo-claude-run --class review"))
     assert code == 2 and "claude-code" in err
 
@@ -218,10 +218,84 @@ def test_ordinary_commands_and_tools_allowed_without_reading_telemetry(env: Env)
         assert env.run({"tool_name": tool, "tool_input": {"file_path": "/x"}}) == (0, "", "")
 
 
+@pytest.mark.parametrize(
+    ("weekly", "five", "codex", "expected"),
+    [
+        (23, 0, 11, 0),
+        (23, 20, 11, 2),
+        (23, None, 11, 2),
+        (45, 0, 11, 2),
+        (36, 5, 11, 0),
+        (70, 0, 55, 2),
+    ],
+)
+def test_worker_headroom(env: Env, weekly: int, five: int | None, codex: int, expected: int) -> None:
+    env.write_snapshot(snapshot(sonnet=weekly, sonnet5=five, codex=codex, claude=None))
+    code, _, err = env.run(bash("safo-agy-run --class implementer-sonnet"))
+    assert code == expected
+    assert ("weekly spread" in err) == (expected == 2)
+    assert ("allowed by 5h headroom" in env.run(b"", "--status")[1]) == (expected == 0)
+
+
+def test_headroom_configuration(env: Env) -> None:
+    env.write_snapshot(snapshot(sonnet=23, sonnet5=6, codex=11, claude=None))
+    event = bash("safo-agy-run --class implementer-sonnet")
+    env.write_config(short_window_idle_pct=6, short_window_max_spread=11)
+    assert env.run(event)[0] == 2
+    env.write_config(short_window_idle_pct=6, short_window_max_spread=12)
+    assert env.run(event)[0] == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "safo-agy-run --class review-sonnet",
+        "safo-agy-run --class research",
+        "safo-claude-run --class review",
+        "safo-claude-run --class research",
+    ],
+)
+def test_offload_ignores_cooler_codex(env: Env, command: str) -> None:
+    env.write_snapshot(snapshot(gemini=36, sonnet=23, sonnet5=20, claude=23, claude5=20, codex=11))
+    assert env.run(bash(command)) == (0, "", "")
+
+
+def test_critical_review_needs_a_cooler_non_codex_worker(env: Env) -> None:
+    event = bash("safo-agy-run --class review-sonnet")
+    env.write_snapshot(snapshot(sonnet=23, sonnet5=85, claude5=80, codex=11))
+    assert env.run(event) == (0, "", "")
+    env.write_snapshot(snapshot(sonnet=23, sonnet5=85, claude5=20, codex=11))
+    code, _, err = env.run(event)
+    assert code == 2 and "safo-claude-run --class review" in err and "codex" not in err
+    assert "recommended_review_pool: claude-code" in env.run(b"", "--status")[1]
+
+
+@pytest.mark.parametrize(
+    ("lead", "threshold", "show"), [(36, 10, True), (33, 10, True), (25, 10, False), (36, 14, False)]
+)
+def test_lead_drain_status(env: Env, lead: int, threshold: int, show: bool) -> None:
+    env.write_snapshot(snapshot(gemini=lead, sonnet=23, sonnet5=0, codex=11))
+    env.write_config(lead_drain_spread=threshold)
+    code, out, err = env.run(b"", "--status")
+    assert code == 0 and not err
+    assert "recommended_review_pool: agy-sonnet-3p (safo-agy-run --class review-sonnet)" in out
+    assert ("Lead drain" in out) == show
+    if show:
+        assert "research" in out and "safo-agy-run --class implementer-sonnet" in out
+
+
 def test_tie_prefers_the_earlier_worker_pool(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=10.0, sonnet=10.5, codex=30.0))
+    env.write_snapshot(snapshot(claude=10.0, sonnet=10.5, codex=30.0, codex5=20.0))
     code, _, err = env.run(bash("safo-codex-run --class implementer"))
     assert code == 2 and "Use `safo-agy-run --class implementer-sonnet`" in err
+
+
+def test_weekly_spread_uses_minimum_before_tie_break(env: Env) -> None:
+    env.write_config(spread_pct=8.0)
+    env.write_snapshot(snapshot(codex=18.2, codex5=20.0, sonnet=10.9, claude=10.0))
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "weekly spread 8.2pp" in err
+    assert "safo-agy-run --class implementer-sonnet" in err
 
 
 def test_locked_down_pool_is_not_recommended(env: Env) -> None:
@@ -304,6 +378,25 @@ def test_stale_future_and_flagged_readings_are_unknown(env: Env) -> None:
         env.write_config(fail_closed_on_missing=True)
         code, _, err = env.run(agent("inherit"))
         assert code == 2 and "fail_closed_on_missing" in err
+
+
+def test_stale_container_overrides_fresh_window(env: Env) -> None:
+    doc = snapshot()
+    doc["quota"]["antigravity"]["stale"] = True
+    env.write_snapshot(doc)
+    usage = poolguard.read_pool_usage(poolguard.Config(snapshot_path=str(env.snap)), NOW, str(env.home))
+    assert poolguard.POOL_GEMINI not in usage
+
+
+def test_stale_agy_cache_rejects_grouped_windows(env: Env) -> None:
+    cache = env.home / ".cache" / "safo" / "agy-usage.json"
+    cache.parent.mkdir(parents=True)
+    bucket = {"id": "gemini-weekly", "remaining_fraction": 0.83}
+    command = {"data": {"groups": [{"buckets": [bucket]}]}}
+    cache.write_text(json.dumps({"stale": True, "captured_at": NOW, "command": command}))
+    cache.chmod(0o600)
+    usage = poolguard.read_pool_usage(poolguard.Config(snapshot_path=str(env.snap)), NOW, str(env.home))
+    assert poolguard.POOL_GEMINI not in usage
 
 
 def test_missing_snapshot_never_fabricates_zero(env: Env) -> None:
@@ -504,7 +597,7 @@ def test_relative_config_path_fails_closed() -> None:
 
 
 def test_config_values_are_applied(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=14.0, sonnet=2.0, codex=30.0))
+    env.write_snapshot(snapshot(claude=14.0, claude5=20.0, sonnet=2.0, codex=30.0))
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 2
     env.write_config(spread_pct=20.0)
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
@@ -769,6 +862,22 @@ def test_hot_five_hour_target_without_weekly_reading_is_denied(env: Env) -> None
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
 
 
+def test_hook_denies_when_stdin_writer_stays_open(env: Env) -> None:
+    env.write_config()
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb") as sink:
+        sink.write(json.dumps(bash("pytest")).encode())
+        sink.flush()
+        done = subprocess.run(  # noqa: S603 - fixed argv
+            [sys.executable, "-m", "safo.poolguard", "--config", str(env.cfg_path)],
+            stdin=source,
+            capture_output=True,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+            timeout=3,
+        )
+    assert done.returncode == 2 and b"unreadable hook event" in done.stderr
+
+
 def test_huge_integer_in_config_exits_two_in_a_subprocess(env: Env) -> None:
     env.cfg_path.write_text('{"spread_pct": ' + "9" * 400 + "}", encoding="utf-8")
     env.cfg_path.chmod(0o600)
@@ -946,6 +1055,12 @@ def test_enforce_runner_decisions(tmp_path: Path) -> None:
     assert poolguard.enforce_runner(poolguard.POOL_SONNET, home=home) == poolguard.ALLOW
 
 
+def test_security_runner_denies_invalid_config(tmp_path: Path) -> None:
+    home = _runner_home(tmp_path, None, mode="invalid")
+    verdict = poolguard.enforce_runner(poolguard.POOL_CODEX, security=True, home=home)
+    assert verdict.kind == "deny"
+
+
 def test_enforce_runner_fails_closed_on_bad_config_and_honours_modes(tmp_path: Path) -> None:
     home = _runner_home(tmp_path, _hot(gemini=60.0, sonnet=2.0))
     cfg = Path(home) / ".config" / "safo" / "pool-guard.json"
@@ -984,6 +1099,26 @@ def _ns(cls: str) -> Any:
     import argparse
 
     return argparse.Namespace(cls=cls, prompt_file="p", worktree=None, allow_dirty=False, timeout=10)
+
+
+@pytest.mark.parametrize("cls", ["review-sonnet", "review", "research"])
+def test_review_runner_reaches_worktree_or_binary_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: str
+) -> None:
+    from safo import agyrun, clauderun
+
+    runner = agyrun if cls == "review-sonnet" else clauderun
+    _stub_prompt(monkeypatch, runner)
+    home = _runner_home(tmp_path, _hot(sonnet=23, sonnet5=20, claude=23, claude5=20, codex=11))
+
+    def reached(*args: Any, **kwargs: Any) -> None:
+        raise _Reached
+
+    monkeypatch.setattr(agyrun, "_check_worktree", reached)
+    monkeypatch.setattr(clauderun.codexrun, "check_worktree", reached)
+    monkeypatch.setattr(clauderun, "configured_claude", reached)
+    with pytest.raises(_Reached):
+        runner.execute(_ns(cls), {}, home)
 
 
 def test_agyrun_gate_blocks_hot_gemini_before_spawning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

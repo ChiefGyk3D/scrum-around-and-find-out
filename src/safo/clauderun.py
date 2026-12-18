@@ -950,7 +950,9 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     except CyberTierError as err:
         raise ClaudeRunError(str(err)) from None
     pace_mode = read_pace_mode(home)
-    verdict = poolguard.enforce_runner(poolguard.POOL_CLAUDE, home=home)
+    verdict = poolguard.enforce_runner(
+        poolguard.POOL_CLAUDE, review=cls == "review", research=cls == "research", home=home
+    )
     if verdict.kind == "deny":
         raise ClaudeRunError(verdict.message)
     if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):

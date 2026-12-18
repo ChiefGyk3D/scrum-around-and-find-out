@@ -18,7 +18,7 @@ WHAT IS JUDGED
   `python -m safo.agyrun|clauderun|codexrun`, also inside `bash -c` and behind wrappers such as `env`, `nice`,
   `timeout`). Every command is shell-parsed; an unparseable one naming a launcher, and a launcher given `--class`
   more than once, are denied. Anything else is allowed.
-- `safo-codex-run --class security*` is ALWAYS allowed: adversarial security review is never blocked by balance.
+- `safo-codex-run --class security*` skips balance checks after configuration validation.
 - Every other tool is allowed unread.
 
 CONFIG: `~/.config/safo/pool-guard.json` (the account home, not `$HOME`), or `--config PATH` (absolute) on the hook
@@ -32,10 +32,12 @@ treated as unknown. With no usable telemetry the hook prints one notice and allo
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import pwd
+import select
 import shlex
 import stat
 import sys
@@ -45,9 +47,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, Any, TextIO
 
-from safo import bounded, highwater
+from safo import bounded, highwater, output
 
 POOL_GEMINI = "agy-gemini"
 POOL_SONNET = "agy-sonnet-3p"
@@ -62,10 +64,17 @@ REPLACEMENT = {
     POOL_CODEX: "safo-codex-run --class implementer",
 }
 
+REVIEW_COMMAND = {
+    POOL_SONNET: "safo-agy-run --class review-sonnet",
+    POOL_CLAUDE: "safo-claude-run --class review",
+}
+REVIEW_CRITICAL_PCT = 85.0
+
 CONFIG_MAX_BYTES = 32 * 1024
 SNAPSHOT_MAX_BYTES = 524_288  # live FAFO snapshots are 15-60 KiB; a larger cap only slows the hook
 CACHE_MAX_BYTES = 256 * 1024
 EVENT_MAX_BYTES = bounded.MAX_BYTES
+EVENT_TIMEOUT_S = 1.0
 MAX_SKEW_S = 300.0
 LOCKDOWN_PCT = 95.0
 TIE_PP = 1.0
@@ -84,6 +93,9 @@ CONFIG_KEYS = frozenset(
     {
         "mode",
         "spread_pct",
+        "short_window_idle_pct",
+        "short_window_max_spread",
+        "lead_drain_spread",
         "five_hour_hot_pct",
         "five_hour_cool_pct",
         "weekly_high_pct",
@@ -124,6 +136,9 @@ class Config:
     fail_closed_on_missing: bool = False
     exempt_subagents: tuple[str, ...] = ("research", "image-generator")
     worker_pools: tuple[str, ...] = WORKER_POOLS
+    short_window_idle_pct: float = 5.0
+    short_window_max_spread: float = 25.0
+    lead_drain_spread: float = 10.0
 
 
 Usage = dict[str, dict[str, float]]  # pool -> {"weekly": pct, "five_hour": pct}; only fresh, valid readings
@@ -233,7 +248,15 @@ def parse_config(doc: object) -> Config:
             if value not in MODES:
                 raise ConfigError("bad mode")
             values[key] = value
-        elif key in ("spread_pct", "five_hour_hot_pct", "five_hour_cool_pct", "weekly_high_pct"):
+        elif key in (
+            "short_window_idle_pct",
+            "short_window_max_spread",
+            "lead_drain_spread",
+            "spread_pct",
+            "five_hour_hot_pct",
+            "five_hour_cool_pct",
+            "weekly_high_pct",
+        ):
             values[key] = _pct_value(value)
         elif key == "stale_seconds":
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 86_400:
@@ -295,19 +318,19 @@ def _pct_of(item: Mapping[str, Any]) -> float | None:
 
 def _fresh_pct(raw: object, container: Mapping[str, Any], now: float, limit: int) -> float | None:
     """The used percent of one window, or None when it is absent, malformed, stale, undated or future-dated."""
+    if container.get("stale") or (isinstance(raw, Mapping) and raw.get("stale")):
+        return None
     if isinstance(raw, Mapping):
         pct = _pct_of(raw)
         as_of = raw.get("as_of", raw.get("captured_at"))
         if as_of is None:
             as_of = container.get("as_of")
-        stale = raw["stale"] if "stale" in raw else container.get("stale")
     else:
         pct = _num(raw)
         pct = pct if pct is not None and 0.0 <= pct <= 100.0 else None
         as_of = container.get("as_of")
-        stale = container.get("stale")
     stamp = _num(as_of)
-    if pct is None or stamp is None or stale:
+    if pct is None or stamp is None:
         return None
     return pct if stamp <= now + MAX_SKEW_S and now - stamp <= limit else None
 
@@ -413,7 +436,7 @@ def _agy_cache_node(doc: object, mtime: float) -> Mapping[str, Any] | None:
             for bucket in buckets[:32] if isinstance(buckets, list) else []:
                 if isinstance(bucket, dict):
                     rows.append({**bucket, "as_of": doc.get("captured_at", mtime)})
-        return {"windows": rows}
+        return {"windows": rows, "stale": doc.get("stale")}
     return {"as_of": doc.get("captured_at", mtime), **doc}
 
 
@@ -531,13 +554,54 @@ def _cool_five_hour(cfg: Config, usage: Usage, target: str) -> str | None:
     return min(found)[2] if found else None
 
 
-def _deny(target: str, here: Mapping[str, float], pick: str, usage: Usage, reason: str) -> Verdict:
+def _deny(
+    target: str, here: Mapping[str, float], pick: str, usage: Usage, reason: str, *, command: str | None = None
+) -> Verdict:
     other = usage[pick]
     return Verdict(
         "deny",
         f"safo-pool-guard: {target} is hot (weekly {_show(here, 'weekly')}, 5h {_show(here, 'five_hour')}) and {pick} "
         f"is cooler (weekly {_show(other, 'weekly')}, 5h {_show(other, 'five_hour')}); {reason}. "
-        f"Use `{REPLACEMENT[pick]}` instead.",
+        f"Use `{command or REPLACEMENT[pick]}` instead.",
+    )
+
+
+def _review_available(window: Mapping[str, float]) -> bool:
+    return bool(window) and max(window.values()) < REVIEW_CRITICAL_PCT
+
+
+def judge_review(cfg: Config, usage: Usage, target: str, *, research: bool = False) -> Verdict:
+    """Compare a critical window only with the same window on a non-Codex worker."""
+    here = usage.get(target)
+    if not here:
+        return _missing(cfg, target)
+    for pool in cfg.worker_pools:
+        other = usage.get(pool, {})
+        if pool == target or pool not in REVIEW_COMMAND or not _review_available(other):
+            continue
+        for field, label in (("weekly", "weekly"), ("five_hour", "5h")):
+            used = here.get(field)
+            if used is None or used < REVIEW_CRITICAL_PCT or field not in other:
+                continue
+            spread = used - other[field]
+            if spread >= cfg.spread_pct:
+                reason = f"critical {label} usage, {spread:g}pp spread"
+                command = REVIEW_COMMAND[pool]
+                if research and pool == POOL_SONNET:
+                    reason += ", use Sonnet review for read-only research in a worktree"
+                return _deny(target, here, pool, usage, reason, command=command)
+    return ALLOW
+
+
+def _headroom(cfg: Config, target: str, here: Mapping[str, float], spread: float) -> bool:
+    five = here.get("five_hour")
+    return (
+        target in cfg.worker_pools
+        and five is not None
+        and five <= cfg.short_window_idle_pct
+        and five < cfg.five_hour_hot_pct
+        and here["weekly"] < cfg.weekly_high_pct
+        and spread <= cfg.short_window_max_spread
     )
 
 
@@ -559,11 +623,18 @@ def judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
     if not cands:
         return ALLOW
     weekly = here["weekly"]
-    _, best, best_w = _coolest(cands)
+    spread = weekly - min(window["weekly"] for _, _, window in cands)
     reason = ""
-    if weekly - best_w["weekly"] >= cfg.spread_pct:
-        reason = f"weekly spread {weekly - best_w['weekly']:.0f}pp >= {cfg.spread_pct:g}pp"
-    elif weekly >= cfg.weekly_high_pct and best_w["weekly"] < COOL_WEEKLY_FOR_HIGH:
+    if spread >= cfg.spread_pct:
+        if _headroom(cfg, target, here, spread):
+            return Verdict(
+                "allow",
+                f"{target}: allowed by 5h headroom ({_show(here, 'five_hour')} used, "
+                f"weekly spread {spread:g}pp <= {cfg.short_window_max_spread:g}pp)",
+            )
+        reason = f"weekly spread {spread:g}pp >= {cfg.spread_pct:g}pp"
+    _, best, best_w = _coolest(cands)
+    if not reason and weekly >= cfg.weekly_high_pct and best_w["weekly"] < COOL_WEEKLY_FOR_HIGH:
         reason = f"weekly {weekly:.0f}% >= {cfg.weekly_high_pct:g}% while a pool is under {COOL_WEEKLY_FOR_HIGH:g}%"
     if not reason:
         return ALLOW
@@ -637,7 +708,7 @@ _LAUNCHERS = {
 }
 _AGY_GEMINI = frozenset({"implementer-gemini", "review-gemini", "fast-gemini", "gemini-worker"})
 _AGY_RESEARCH = frozenset({"research", "gemini-research"})
-_AGY_SONNET = frozenset({"implementer-sonnet", "review-sonnet", "sonnet-worker", "sonnet-review"})
+_AGY_SONNET = frozenset({"implementer-sonnet", "sonnet-worker"})
 
 
 def _is_assignment(word: str) -> bool:
@@ -962,11 +1033,15 @@ def judge_launch(cfg: Config, usage_fn: UsageFn, kind: str, classes: Sequence[st
             return ALLOW  # adversarial security review is never blocked by balance; a bad class is codexrun's refusal
         return judge_pool(cfg, usage_fn(), POOL_CODEX)
     if kind == "claude":
+        if cls in ("review", "research"):
+            return judge_review(cfg, usage_fn(), POOL_CLAUDE, research=cls == "research")
         return judge_pool(cfg, usage_fn(), POOL_CLAUDE)
     if cls in _AGY_RESEARCH:
         return judge_exempt(cfg, usage_fn(), "agy research")
     if cls in _AGY_GEMINI:
         return judge_pool(cfg, usage_fn(), POOL_GEMINI)
+    if cls in ("review-sonnet", "sonnet-review"):
+        return judge_review(cfg, usage_fn(), POOL_SONNET)
     if cls in _AGY_SONNET:
         return judge_pool(cfg, usage_fn(), POOL_SONNET)
     return ALLOW
@@ -1009,23 +1084,27 @@ def enforce_runner(
     *,
     security: bool = False,
     research: bool = False,
+    review: bool = False,
     home: str | None = None,
     now: float | None = None,
 ) -> Verdict:
     """The runner-boundary gate: the same balance decision as the hook, made inside `safo-*-run` itself so no shell
-    trick (eval, `env -S`, a script, python) can skip it. Security is always allowed; a bad config fails closed."""
-    if security:
-        return ALLOW
+    trick (eval, `env -S`, a script, python) can skip it. Security skips only the balance check."""
     resolved_home = home if home is not None else account_home()
     try:
         cfg = load_config(f"{resolved_home}/.config/safo/pool-guard.json")
     except ConfigError as err:
         return Verdict("deny", f"safo-pool-guard: {err}")
-    if cfg.mode == "off":
+    if security or cfg.mode == "off":
         return ALLOW
     clock = time.time() if now is None else now
     usage = read_pool_usage(cfg, clock, resolved_home)
-    verdict = judge_exempt(cfg, usage, "research") if research else judge_pool(cfg, usage, target)
+    if research and target == POOL_GEMINI:
+        verdict = judge_exempt(cfg, usage, "research")
+    elif (review or research) and target in REVIEW_COMMAND:
+        verdict = judge_review(cfg, usage, target, research=research)
+    else:
+        verdict = judge_pool(cfg, usage, target)
     if verdict.kind == "deny" and cfg.mode == "warn":
         return Verdict("notice", WARN_PREFIX + verdict.message)
     return verdict
@@ -1044,6 +1123,14 @@ def sanitize(text: str) -> str:
     return cleaned if len(cleaned) <= MAX_REASON_CHARS else cleaned[: MAX_REASON_CHARS - 3] + "..."
 
 
+def recommended_review_pool(cfg: Config, usage: Usage) -> str | None:
+    candidates = [c for c in _candidates(cfg, usage, "") if c[1] in REVIEW_COMMAND and _review_available(c[2])]
+    lead = usage.get(POOL_GEMINI, {}).get("weekly")
+    if lead is not None and any(pool == POOL_SONNET and w["weekly"] < lead for _, pool, w in candidates):
+        return POOL_SONNET
+    return _coolest(candidates)[1] if candidates else None
+
+
 def status_text(cfg: Config, usage: Usage) -> str:
     lines = [f"{'pool':<15}{'weekly':>8}{'5h':>8}  role"]
     for pool in ALL_POOLS:
@@ -1054,6 +1141,22 @@ def status_text(cfg: Config, usage: Usage) -> str:
         lines.append(f"{pool:<15}{_show(window, 'weekly'):>8}{_show(window, 'five_hour'):>8}  {role}")
     best = recommend(cfg, usage)
     lines.append(f"mode: {cfg.mode}; stale after {cfg.stale_seconds}s")
+    review = recommended_review_pool(cfg, usage)
+    lines.append(
+        f"recommended_review_pool: {review} ({REVIEW_COMMAND[review]})" if review else "recommended_review_pool: none"
+    )
+    lead = usage.get(POOL_GEMINI, {}).get("weekly")
+    sonnet = usage.get(POOL_SONNET, {}).get("weekly")
+    if review == POOL_SONNET and lead is not None and sonnet is not None and lead - sonnet >= cfg.lead_drain_spread:
+        lines.append(
+            f"Lead drain: {POOL_GEMINI} is {lead - sonnet:g}pp above {POOL_SONNET} weekly. "
+            f"Offload reviews ({REVIEW_COMMAND[POOL_SONNET]}), research (safo-claude-run --class research), "
+            f"and secondary workers ({REPLACEMENT[POOL_SONNET]})."
+        )
+    for pool in cfg.worker_pools:
+        verdict = judge_pool(cfg, usage, pool)
+        if verdict.kind == "allow" and verdict.message:
+            lines.append(verdict.message)
     lines.append(
         f"recommended worker pool: {best} ({REPLACEMENT[best]})"
         if best
@@ -1071,11 +1174,37 @@ def _config_path(words: Sequence[str]) -> str | None:
     return None
 
 
+def _read_event(stream: IO[bytes]) -> bytes:
+    """Require EOF within one deadline, even when a writer sends a partial event and stalls."""
+    if isinstance(stream, io.BytesIO):
+        return stream.read(EVENT_MAX_BYTES + 1)
+    fd = stream.fileno()
+    deadline = time.monotonic() + EVENT_TIMEOUT_S
+    blocking = os.get_blocking(fd)
+    data = bytearray()
+    try:
+        os.set_blocking(fd, False)
+        while len(data) <= EVENT_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError("hook event timed out")
+            try:
+                chunk = os.read(fd, min(65_536, EVENT_MAX_BYTES + 1 - len(data)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+        raise ValueError("hook event exceeds size limit")
+    finally:
+        os.set_blocking(fd, blocking)
+
+
 def _main(
     argv: Sequence[str] | None = None,
     stdin: IO[bytes] | None = None,
-    stdout: IO[str] | None = None,
-    stderr: IO[str] | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
     env: Mapping[str, str] | None = None,
     home: str | None = None,
     now: float | None = None,
@@ -1085,8 +1214,8 @@ def _main(
     err = stderr or sys.stderr
     del env  # accepted for call compatibility; the caller's environment is never trusted for telemetry paths
 
-    def say(stream: IO[str], text: str) -> None:
-        stream.write(sanitize(text) + "\n")
+    def say(stream: TextIO, text: str) -> None:
+        output.write(stream, sanitize(text))
 
     try:
         home_dir = home or account_home()
@@ -1101,12 +1230,13 @@ def _main(
     clock = time.time() if now is None else now
     if "--status" in words:
         say_lines = status_text(cfg, read_pool_usage(cfg, clock, home_dir))
-        out.write(say_lines + "\n")
+        for line in say_lines.splitlines():
+            output.write(out, line)
         return 0
     if cfg.mode == "off":
         return 0
     try:
-        raw = (stdin or sys.stdin.buffer).read(EVENT_MAX_BYTES + 1)
+        raw = _read_event(stdin if stdin is not None else sys.stdin.buffer)
         event = bounded.loads(raw, EVENT_MAX_BYTES)
         if not isinstance(event, dict):
             raise ValueError("event is not an object")
@@ -1132,7 +1262,8 @@ def _main(
             return 0
         say(err, verdict.message)
         # Claude Code reads stderr on exit 2; the Antigravity shim reads this JSON for its protojson deny reason.
-        out.write(
+        output.write(
+            out,
             json.dumps(
                 {
                     "hookSpecificOutput": {
@@ -1141,8 +1272,7 @@ def _main(
                         "permissionDecisionReason": sanitize(verdict.message),
                     }
                 }
-            )
-            + "\n"
+            ),
         )
         return 2
     if verdict.kind == "notice":
@@ -1153,8 +1283,8 @@ def _main(
 def main(
     argv: Sequence[str] | None = None,
     stdin: IO[bytes] | None = None,
-    stdout: IO[str] | None = None,
-    stderr: IO[str] | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
     env: Mapping[str, str] | None = None,
     home: str | None = None,
     now: float | None = None,
@@ -1163,7 +1293,7 @@ def main(
     try:
         return _main(argv, stdin, stdout, stderr, env, home, now)
     except Exception:  # a bug in the gate must not look like an allow
-        (stderr or sys.stderr).write("safo-pool-guard: internal error; failing closed\n")
+        output.write(stderr or sys.stderr, "safo-pool-guard: internal error; failing closed")
         return 2
 
 

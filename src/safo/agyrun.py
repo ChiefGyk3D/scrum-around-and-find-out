@@ -742,7 +742,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     is_research = cls == "research"
     sonnet = spec.provider == "anthropic"
     verdict = poolguard.enforce_runner(
-        poolguard.POOL_SONNET if sonnet else poolguard.POOL_GEMINI, research=is_research, home=home
+        poolguard.POOL_SONNET if sonnet else poolguard.POOL_GEMINI,
+        research=is_research,
+        review=cls == "review-sonnet",
+        home=home,
     )
     if verdict.kind == "deny":
         raise AgyRunError(verdict.message)
