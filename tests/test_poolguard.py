@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from datetime import UTC, datetime
@@ -675,64 +676,66 @@ def test_module_imports_no_process_or_network_machinery() -> None:
 
 
 def test_end_to_end_through_safo_agy_hook(env: Env, tmp_path: Path) -> None:
-    guard = tmp_path / "safo-pool-guard"
-    guard.write_text(
-        f"#!{sys.executable}\nfrom safo.poolguard import main\n"
-        f"raise SystemExit(main(['--config', {str(env.cfg_path)!r}]))\n",
-        encoding="utf-8",
-    )
-    guard.chmod(0o700)
-    env.write_snapshot(snapshot(now=time.time()))
-    env.write_config(snapshot_path=str(env.snap))
-    payload: dict[str, Any] = {
-        "conversationId": "11111111-1111-4111-8111-111111111111",
-        "rootConversationId": "11111111-1111-4111-8111-111111111111",
-        "cwd": "/workspace/demo",
-        "hookEventName": "PreToolUse",
-        "toolCall": {
-            "id": "call_1",
-            "name": "invoke_subagent",
-            "args": {"Prompt": "do work", "Model": "inherit", "TypeName": "self"},
-        },
-    }
-    shim_env = {k: v for k, v in os.environ.items() if not k.startswith("SAFO_")}
-    shim_env["PYTHONPATH"] = str(ROOT / "src")
-    shim_env["HOME"] = str(env.home)
-    argv = [
-        sys.executable,
-        "-m",
-        "safo.agyhook",
-        "--event",
-        "pre-tool",
-        "--timeout",
-        "10",
-        "--silent-allow",
-        "--",
-        str(guard),
-    ]
-    done = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert done.returncode == 0
-    reply = bounded.loads(done.stdout)
-    assert reply["decision"] == "deny"
-    assert "safo-agy-run --class implementer-sonnet" in reply["reason"]
+    with tempfile.TemporaryDirectory(dir=ROOT) as private_dir:
+        guard_root = Path(private_dir) if any(p.stat().st_mode & 0o022 for p in tmp_path.parents) else tmp_path
+        guard = guard_root / "safo-pool-guard"
+        guard.write_text(
+            f"#!{sys.executable}\nfrom safo.poolguard import main\n"
+            f"raise SystemExit(main(['--config', {str(env.cfg_path)!r}]))\n",
+            encoding="utf-8",
+        )
+        guard.chmod(0o700)
+        env.write_snapshot(snapshot(now=time.time()))
+        env.write_config(snapshot_path=str(env.snap))
+        payload: dict[str, Any] = {
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "rootConversationId": "11111111-1111-4111-8111-111111111111",
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "call_1",
+                "name": "invoke_subagent",
+                "args": {"Prompt": "do work", "Model": "inherit", "TypeName": "self"},
+            },
+        }
+        shim_env = {k: v for k, v in os.environ.items() if not k.startswith("SAFO_")}
+        shim_env["PYTHONPATH"] = str(ROOT / "src")
+        shim_env["HOME"] = str(env.home)
+        argv = [
+            sys.executable,
+            "-m",
+            "safo.agyhook",
+            "--event",
+            "pre-tool",
+            "--timeout",
+            "10",
+            "--silent-allow",
+            "--",
+            str(guard),
+        ]
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert done.returncode == 0
+        reply = bounded.loads(done.stdout)
+        assert reply["decision"] == "deny"
+        assert "safo-agy-run --class implementer-sonnet" in reply["reason"]
 
-    payload["toolCall"]["args"]["TypeName"] = "research"
-    allowed = subprocess.run(  # noqa: S603
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert bounded.loads(allowed.stdout) == {"decision": "allow"}
+        payload["toolCall"]["args"]["TypeName"] = "research"
+        allowed = subprocess.run(  # noqa: S603
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert bounded.loads(allowed.stdout) == {"decision": "allow"}
 
-    payload["toolCall"] = {
-        "id": "c2",
-        "name": "run_command",
-        "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000},
-    }
-    plain = subprocess.run(  # noqa: S603
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert bounded.loads(plain.stdout) == {"decision": "allow"}
+        payload["toolCall"] = {
+            "id": "c2",
+            "name": "run_command",
+            "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000},
+        }
+        plain = subprocess.run(  # noqa: S603
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert bounded.loads(plain.stdout) == {"decision": "allow"}
 
 
 def test_generate_config_wires_pool_guard() -> None:
