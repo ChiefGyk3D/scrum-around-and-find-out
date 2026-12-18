@@ -22,10 +22,10 @@ The guard checks `git clone`, `gh repo clone`, and both `add` and `set-url` for 
 It also checks explicit sources for `git fetch`, `git pull`, `git ls-remote` and `git archive --remote`.
 Plain remote names such as `origin` pass without reading repository configuration. The guard checks each command in chains,
 transparent wrappers such as `env` and `timeout`, and literal `bash -c` or `sh -c` scripts. Use
-`https://github.com/OWNER/REPO`, `git@github.com:OWNER/REPO`, `ssh://git@github.com/OWNER/REPO` or, for gh only,
-`OWNER/REPO`. The gate normalizes these forms through `precheck.canonical_source`. Variables, other remotes
+`https://github.com/OWNER/REPO`, GitHub SSH addresses in SCP or URL form, or `OWNER/REPO` for `gh` only.
+The gate normalizes these forms through `precheck.canonical_source`. Variables, other remotes
 and local sources are refused. For isolated tests, `--allow-local` also permits explicit Git paths beginning
-with `/`, `./`, `../` or `file:///`. Leave this flag off in hook settings.
+with `/`, `./` or `../` and local file URLs with three slashes after the colon. Leave this flag off in hook settings.
 
 The default owner is `ChiefGyk3D`. An optional `~/.config/safo/clone-guard.json` replaces the list.
 For example, `{"trusted_owners":["example-org"]}` trusts only that owner, ignoring case. An empty list trusts

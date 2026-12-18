@@ -17,6 +17,22 @@ GOOD = "https://github.com/ChiefGyk3D/example.git"
 BAD = "https://github.com/other/example"
 
 
+def git_env() -> dict[str, str]:
+    home = Path.home()
+    return {"GIT_CONFIG_SYSTEM": str(home / "system.gitconfig"), "GIT_CEILING_DIRECTORIES": str(home.parent)}
+
+
+def isolate_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The guard rejects ambient GIT_CONFIG_* and builds a fresh environment.
+    # Isolate only Git's child environment, preserving real global and repo queries.
+    run = precheck._run_bounded
+
+    def isolated(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int, bytes]:
+        return run(argv, env | git_env(), timeout)
+
+    monkeypatch.setattr(precheck, "_run_bounded", isolated)
+
+
 @pytest.fixture(autouse=True)
 def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in list(os.environ):
@@ -26,6 +42,7 @@ def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.chdir(_private_home)
+    isolate_git(monkeypatch)
     return _private_home
 
 
@@ -216,7 +233,13 @@ def test_bad_config(capsys: pytest.CaptureFixture[str], config: Path, raw: str) 
     check(capsys, "bouncer scan " + BAD, allow=True)
 
 
-CLI = [sys.executable, "-m", "safo.clone_guard"]
+# Subprocesses need the same isolation as in-process calls to main().
+CLI = [sys.executable, str(Path(__file__).resolve())]
+
+if __name__ == "__main__":
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_git(patch)
+        clone_guard.run()
 
 
 def hook(raw: bytes) -> str:
@@ -308,7 +331,9 @@ def repo(home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = home / "my repo"
     path.mkdir()
     monkeypatch.chdir(path)
-    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main"], check=True, timeout=3)
+    subprocess.run(
+        ["/usr/bin/git", "init", "-q", "-b", "main"], env=dict(os.environ) | git_env(), check=True, timeout=3
+    )
     return path
 
 
@@ -361,7 +386,9 @@ def test_repository_context(capsys: pytest.CaptureFixture[str], repo: Path, monk
     configure(repo, f'[remote "origin"]\n url = {GOOD}\n')
     monkeypatch.chdir(repo.parent)
     # A worktree-local pytest basetemp must not inherit the checkout's remotes.
-    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main"], check=True, timeout=3)
+    subprocess.run(
+        ["/usr/bin/git", "init", "-q", "-b", "main"], env=dict(os.environ) | git_env(), check=True, timeout=3
+    )
     check(capsys, "git pull")
     check(capsys, "git -C missing fetch origin")
     check(capsys, "git -C 'my repo' fetch origin", allow=True)
@@ -708,3 +735,13 @@ def test_clone_from_non_repository(capsys: pytest.CaptureFixture[str], monkeypat
     # A TMPDIR below the source tree would otherwise make Git discover the project.
     monkeypatch.chdir("/")
     check(capsys, f"git clone {GOOD}", allow=True)
+
+
+def test_system_filter(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = home / "system.gitconfig"
+    config.write_text("[safe]\n directory = *\n")
+    check(capsys, f"git clone {GOOD}", allow=True)
+    config.write_text('[filter "lfs"]\n process = git-lfs filter-process\n')
+    check(capsys, f"git clone {GOOD}")
+    event = {"tool_name": "Bash", "tool_input": {"command": f"git clone {GOOD}"}}
+    decision(hook(json.dumps(event).encode()))
