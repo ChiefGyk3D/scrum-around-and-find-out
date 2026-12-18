@@ -272,3 +272,73 @@ def test_a_tool_that_needs_home_to_print_its_version_is_given_it(world: tuple[Pa
     (bindir / "doppler").chmod(0o755)
     _, out = doctor(bindir, home)
     assert line_for(out, "doppler").startswith("present")
+
+
+AGY_TOOLS = ("agy", "safo-agy-hook", "safo-agy-run")
+
+
+def agy_files(home: Path) -> tuple[Path, Path]:
+    hooks = home / ".gemini/config/hooks.json"
+    config = home / ".config/safo/agy-run.json"
+    hooks.parent.mkdir(parents=True)
+    config.parent.mkdir(parents=True)
+    handler = {"type": "command", "command": f"/bin/safo-agy-hook --event pre-tool -- {SECRET}"}
+    hooks.write_text(json.dumps({"safo": {"PreToolUse": [{"matcher": ".*", "hooks": [handler]}]}}))
+    config.write_text(json.dumps({"agy": f"/{SECRET}/agy"}))
+    config.chmod(0o600)
+    return hooks, config
+
+
+def test_antigravity_is_optional_and_never_launched(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    (bindir / "agy").touch()
+    names = (*AGY_TOOLS, "hooks.json", "agy-run.json")
+    code, out = doctor(bindir, home)
+    assert code == 0
+    for name in names:
+        assert line_for(out, name).startswith("missing") and "optional" in line_for(out, name)
+    log = home / "called"
+    for name in AGY_TOOLS:
+        fake(bindir, name, SECRET, log=log)
+    agy_files(home)
+    code, out = doctor(bindir, home)
+    assert code == 0 and SECRET not in out and not log.exists()
+    for name in names:
+        assert line_for(out, name).startswith("present") and "optional" in line_for(out, name)
+
+
+@pytest.mark.parametrize("problem", ["public", "readonly", "hardlink", "symlink", "invalid", "duplicate", "relative"])
+def test_antigravity_unsafe_config_is_advisory(world: tuple[Path, Path], problem: str) -> None:
+    bindir, home = world
+    stock(bindir)
+    hooks, config = agy_files(home)
+    hooks.write_text("{" + SECRET)
+    if problem == "public":
+        config.chmod(0o644)
+    elif problem == "readonly":
+        config.chmod(0o400)
+    elif problem == "hardlink":
+        (home / "other").hardlink_to(config)
+    elif problem == "symlink":
+        config.symlink_to(config.rename(home / "other"))
+    elif problem == "invalid":
+        config.write_text("{" + SECRET)
+    elif problem == "duplicate":
+        config.write_text('{"agy":"/first","agy":"/second"}')
+    else:
+        config.write_text(json.dumps({"agy": SECRET}))
+    code, out = doctor(bindir, home)
+    assert code == 0 and SECRET not in out
+    for name in ("hooks.json", "agy-run.json"):
+        assert line_for(out, name).startswith("unreadable")
+
+
+def test_antigravity_hook_must_be_the_command(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    hooks, _ = agy_files(home)
+    hooks.write_text(json.dumps({"safo": {"Stop": [{"command": f"echo safo-agy-hook {SECRET}"}]}}))
+    code, out = doctor(bindir, home)
+    assert code == 0 and SECRET not in out
+    assert line_for(out, "hooks.json").startswith("missing")

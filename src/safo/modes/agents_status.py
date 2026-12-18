@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""agents-status: one read-only view of what each agent (Claude, Codex, Copilot, ChatGPT, Ollama, RAG, Gemini) does."""
+"""agents-status: a read-only view of board assignments, agent sessions and worker runs."""
 
 from __future__ import annotations
 
 import argparse
 import time
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-from safo.agents import CodexLimits, read_codex, read_copilot
+from safo.agents import CodexLimits, read_antigravity, read_codex, read_copilot
 from safo.context import Context
 from safo.errors import EXIT_OK, ConfigError, MalformedDataError
 from safo.guardlog import guard_lines
@@ -19,6 +20,21 @@ HOURS_MAX = 24 * 366
 # Agents with no session or task list a shell can read: their work is only the cards that name them.
 CARD_ONLY_AGENTS = ("ChatGPT", "Ollama", "RAG", "Gemini")
 UNKNOWN = "(unknown agent)"
+
+
+def _clean_external(value: object, cap: int | None = None) -> str:
+    """Strip terminal control, format/bidi, and line-break characters from external text."""
+    text = str(value)
+    out: list[str] = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t", "\u2028", "\u2029"):
+            out.append(" ")
+        elif unicodedata.category(ch).startswith("C"):
+            continue
+        else:
+            out.append(ch)
+    cleaned = " ".join("".join(out).split())
+    return cleaned if cap is None else cleaned[:cap]
 
 
 def codex_limit_line(plan: CodexLimits) -> str:
@@ -61,33 +77,38 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
             continue
         status = (node.get("status") or {}).get("name") or ""
         named = (node.get("agent") or {}).get("name") or ""
-        agent = named or "unassigned"
+        agent = _clean_external(named) if named else "unassigned"
         repo, number = (content.get("repository") or {}).get("nameWithOwner"), content.get("number")
         if not isinstance(repo, str) or not isinstance(number, int) or isinstance(number, bool):
             raise MalformedDataError("agents-status: a card has no repository or number")
-        ref = f"{repo}#{number}"
+        ref = f"{_clean_external(repo)}#{number}"
         shown = agent
         # a value the board does not list is said so, never mapped to a listed agent or folded into "unassigned"
         if named and named not in known and (status in board.agents.working or status in board.agents.waiting):
             unknown.add(agent)
             shown = f"{agent} {UNKNOWN}"
         if status in board.agents.waiting:
-            waiting.append(f"  {shown:<12} {ref}  {str(content['title'])[:80]}  {content['url']}")
+            title = _clean_external(content["title"], 80)
+            url = _clean_external(content["url"])
+            waiting.append(f"  {shown:<12} {ref}  {title}  {url}")
         if status in board.agents.working:
-            working[shown].append(f"  {shown:<12} {status:<12} {ref}  {str(content['title'])[:70]}")
+            title = _clean_external(content["title"], 70)
+            working[shown].append(f"  {shown:<12} {status:<12} {ref}  {title}")
 
     ctx.say(f"Waiting on you (Status = {', '.join(board.agents.waiting)})")
     for line in sorted(waiting) or ["  nothing"]:
         ctx.say(line)
-    ctx.say(f"\nBoard: {', '.join(board.agents.working)}, by agent ({board.project.owner}/{board.project.number})")
+    ctx.say()
+    ctx.say(f"Board: {', '.join(board.agents.working)}, by agent ({board.project.owner}/{board.project.number})")
     for agent in sorted(working):
         for line in sorted(working[agent]):
             ctx.say(line)
     if not working:
         ctx.say("  nothing")
     if unknown:
+        ctx.say()
         ctx.say(
-            f"\nUnknown agent values (not options of {board.agents.field} in board.yaml): {', '.join(sorted(unknown))}"
+            f"Unknown agent values (not options of {board.agents.field} in board.yaml): {', '.join(sorted(unknown))}"
         )
 
     if not args.no_guard:
@@ -101,21 +122,28 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         except RuntimeError:  # no home directory to expand ~ against
             root = Path(args.codex_dir)
         report = read_codex(root, args.hours, time.time())
-        ctx.say(f"\nCodex: sessions active in the last {args.hours:g} h, and plan limits")
+        ctx.say()
+        ctx.say(f"Codex: sessions active in the last {args.hours:g} h, and plan limits")
         if not report.sessions:
             ctx.say("  no Codex sessions in that window")
         for s in report.sessions:
             ctx.say(f"  {time.strftime('%H:%M', time.localtime(s.when))}  {s.state:<10} {s.cwd:<32} {s.last}")
         if report.limits:
             ctx.say(codex_limit_line(report.limits))
+    ctx.say()
+    ctx.say(f"Antigravity: worker runs in the last {args.hours:g} h")
+    for line in read_antigravity(ctx.env, args.hours, time.time()):
+        ctx.say(line)
     if not args.no_copilot:
-        ctx.say("\nCopilot coding agent: recent tasks")
+        ctx.say()
+        ctx.say("Copilot coding agent: recent tasks")
         tasks = read_copilot()
         if tasks is None:
             ctx.say("  (gh agent-task unavailable: needs gh >= 2.80 and a Copilot plan)")
         for line in tasks or []:
-            ctx.say(f"  {line}")
-    ctx.say("\nClaude")
+            ctx.say(f"  {_clean_external(line)}")
+    ctx.say()
+    ctx.say("Claude")
     ctx.say("  Subagents run inside the Claude Code session and cannot be listed from a shell: watch its panel.")
     ctx.say(f"  Their tasks are the board cards with {board.agents.field} = Claude above.")
     for name in CARD_ONLY_AGENTS:
@@ -128,7 +156,9 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--hours", type=float, default=12.0, help="Codex sessions active in the last N hours")
+    parser.add_argument(
+        "--hours", type=float, default=12.0, help="Codex sessions and Antigravity runs in the last N hours"
+    )
     parser.add_argument("--codex-dir", default="~/.codex/sessions", help="where Codex writes its session files")
     parser.add_argument("--no-guard", action="store_true", help="skip the routing-guard counts")
     parser.add_argument("--no-codex", action="store_true", help="skip the Codex section")
@@ -138,7 +168,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 register(
     Mode(
         "agents-status",
-        "what each agent (Claude, Codex, Copilot, ChatGPT, Ollama, RAG, Gemini) is doing (read-only)",
+        "what each agent (Claude, Codex, Antigravity, Copilot, ChatGPT, Ollama, RAG, Gemini) is doing (read-only)",
         add_arguments,
         run,
     )

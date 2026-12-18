@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -517,3 +518,44 @@ def test_a_card_without_a_repository_is_a_malformed_read_not_a_silent_skip(
     args = argparse.Namespace(hours=1.0, codex_dir="", no_codex=True, no_copilot=True, no_guard=True)
     with pytest.raises(MalformedDataError, match="repository or number"):
         run(ctx, args)
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "runs"])
+def test_antigravity_section(tmp_path: Path, state: str) -> None:
+    ledger = tmp_path / ".local/state/safo/agy-runs.jsonl"
+    if state != "missing":
+        ledger.parent.mkdir(parents=True)
+        ledger.touch()
+    if state == "runs":
+        row = {
+            "run": "first",
+            "class": "fast-gemini",
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "status": "started",
+            "prompt": "private-marker",
+        }
+        ledger.write_text(
+            guard_rows(
+                row,
+                row | {"run": "second"},
+                row | {"status": "finished", "exit": 1},
+                row | {"run": "old-run", "ts": "2000-01-01T00:00:00Z"},
+            )
+            + '{"run":"first","run":"second","status":"finished"}\n{broken'
+        )
+    ctx, out = make_context(FakeGitHub(), load_test_board(), MagicMock(spec=Client))
+    ctx.env = {"HOME": str(tmp_path)}
+    args = argparse.Namespace(hours=12.0, codex_dir=str(tmp_path), no_codex=False, no_copilot=False, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"), patch("safo.modes.agents_status.read_copilot", return_value=[]):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    assert r"\x0a" not in text
+    for header in ("Board:", "Codex:", "Antigravity:", "Copilot coding agent:", "Claude"):
+        assert f"\n\n{header}" in text
+    assert "private-marker" not in text and "old-run" not in text
+    if state == "runs":
+        assert text.count("first  fast-gemini") == 1
+        assert "first  fast-gemini  finished (exit 1)" in text
+        assert "second  fast-gemini  started" in text
+    else:
+        assert ("no run ledger yet" if state == "missing" else "no runs in that window") in text
