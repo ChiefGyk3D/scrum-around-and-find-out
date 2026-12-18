@@ -487,9 +487,7 @@ def _api_creation(command: str, tokens: set[str]) -> bool:
         return False
     if "createpullrequest" in tokens:
         return True
-    if "graphql" in tokens and bool(
-        re.search(r"--input\b|(?:-[fF]|--(?:field|raw-field))(?:=|\s+)\S*@", command)
-    ):
+    if "graphql" in tokens and bool(re.search(r"--input\b|(?:-[fF]|--(?:field|raw-field))(?:=|\s+)\S*@", command)):
         return True
     return "pulls" in tokens and (
         "post" in tokens or bool(re.search(r"-XPOST|-[fF]|--(?:raw-field|field|input)\b", command))
