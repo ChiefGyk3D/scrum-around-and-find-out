@@ -10,24 +10,24 @@ CIA applies to every change. The reviewer checks what the change could disclose,
 | OWASP_WEB_API | Web and static sites, templates, HTTP, GraphQL, API routes and views, authentication and sessions |
 | OWASP_CICD | GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins, Bitbucket Pipelines, Buildkite, Travis CI, build and container files, dependency manifests and lockfiles, Dependabot, release and deployment scripts |
 
-Use complete repository-relative paths with forward slashes. Empty inputs, traversal, absolute paths, control characters and oversized inputs fail closed. Both report and path list have a UTF-8 byte budget of `safo.bounded.MAX_BYTES`, counting one separator per path. The optional `enabled` allowlist must contain CIA and distinct known names. Omit it to enable all frameworks. Names are heuristics. A generic filename can hide a sensitive change, so include additional required frameworks when the diff warrants them.
+Use complete repository-relative paths with forward slashes. Empty inputs, traversal, absolute paths, control characters and oversized inputs fail closed. The report and path list each have a UTF-8 byte limit of `MAX_BYTES` from `src/safo/bounded.py`. Count one separator per path. The optional `enabled` allowlist must contain CIA and distinct known names. Omit it to enable all frameworks. Names are heuristics. A generic filename can hide a sensitive change, so include additional required frameworks when the diff warrants them.
 
 ## Gate integration
 
 This checkout provides the library. Wiring it into `safo-review-gate` is pending. The gate should compute requirements from the trusted diff and configuration, inject the prompt block into Daybreak, and validate the returned report against those same requirements. A report cannot choose its own requirements.
 
-```python
-from safo.frameworks import format_framework_prompt, required_frameworks, validate_framework_coverage
+Import the three functions below from the `frameworks` module in the `safo` package.
 
+```python
 required = required_frameworks(paths, enabled=enabled)
 block = format_framework_prompt(paths, enabled=enabled)
 # After Daybreak returns the review for this diff
 verdict = validate_framework_coverage(report_text, required)
-if not verdict.ok:
-    raise ValueError(verdict.errors[0])
+if not verdict:
+    raise ValueError("Framework coverage check failed")
 ```
 
-Stop on classification errors, a missing report, or a failed verdict. Check reviewer identity, reviewed revision, and finding disposition separately. The validator checks syntax and presence. The reviewer verifies exclusion reasons and the relevance of each citation.
+Stop on classification errors, a missing report, or a failed verdict. The verdict’s `errors` tuple lists the reasons for failure. Check reviewer identity, reviewed revision, and finding disposition separately. The validator checks syntax and presence. The reviewer verifies exclusion reasons and the relevance of each citation.
 
 ## Receipt
 

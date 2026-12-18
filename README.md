@@ -304,6 +304,7 @@ replaced are gone.
 - [Untrusted-data-canaries](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-data-canaries): data block, per-call canary and counts-only events log for text that reaches a model
 - [Profiles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Profiles)
 - [Review-loop](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-loop)
+- [Multi-framework review](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Multi-framework-review)
 - [Personas](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Personas)
 - [Plugins](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Plugins)
 - [Local-llm](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Local-llm)
