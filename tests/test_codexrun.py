@@ -2044,7 +2044,7 @@ def tracked_brief(world: World, monkeypatch: pytest.MonkeyPatch) -> str:
     from test_dispatch_check import BRIEF_OK, write_tracked_agents
 
     write_tracked_agents(world.home / ".config" / "safo" / "agents.yaml")
-    monkeypatch.setattr(codexrun.dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
+    monkeypatch.setattr("safo.dispatchcheck.make_resolver", lambda ctx: lambda ref: "open")
     fake_confinement(world)
     world.write_prompt(BRIEF_OK)
     return BRIEF_OK
@@ -2168,7 +2168,7 @@ def test_attach_requires_text(world: World, content: bytes) -> None:
 
 def test_attach_bounds_include_headers(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_confinement(world)
-    monkeypatch.setattr(codexrun.secrets, "token_hex", lambda n: "0" * (2 * n))
+    monkeypatch.setattr("safo.codexrun.secrets.token_hex", lambda n: "0" * (2 * n))
     source = world.home / "src" / "a.py"
     source.parent.mkdir()
     source.write_text("a")
@@ -2204,7 +2204,7 @@ def test_attach_scans_all_sources(world: World, secret: str, capsys: pytest.Capt
 def test_attach_dispatch_and_ledger(
     world: World, tracked_brief: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(codexrun.secrets, "token_hex", lambda n: "a" * (2 * n))
+    monkeypatch.setattr("safo.codexrun.secrets.token_hex", lambda n: "a" * (2 * n))
     text = "import safo.geminisign\n# agy-gemini --status\n# safo gemini ask\n"
     first = world.home / "src" / "guard.py"
     first.parent.mkdir()
