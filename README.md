@@ -299,6 +299,7 @@ replaced are gone.
 - [Threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threat-model)
 - [Safo-threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Safo-threat-model)
 - [Agent-sandbox-policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agent-sandbox-policy)
+- [MCP confinement](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Mcp-confinement) ([source](docs/mcp-confinement.md))
 - [Untrusted-model-paths](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-model-paths)
 - [Model-output-validation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Model-output-validation)
 - [Untrusted-data-canaries](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-data-canaries): data block, per-call canary and counts-only events log for text that reaches a model

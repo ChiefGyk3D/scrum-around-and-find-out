@@ -100,6 +100,7 @@
 - [Model output validation](model-output-validation.md)
 - [Untrusted-data canaries](untrusted-data-canaries.md)
 - [Agent sandbox policy](agent-sandbox-policy.md)
+- [MCP confinement](mcp-confinement.md)
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)

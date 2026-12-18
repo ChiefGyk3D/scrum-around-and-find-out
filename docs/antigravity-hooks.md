@@ -32,13 +32,20 @@ Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
 
 When translating to Claude-compatible guard stdin, `safo-agy-hook` sets `"agent_id"` only when the launcher envelope role is `"worker"` or `"reviewer"` (never for lead, publisher, unknown, differing payload conversation IDs, or text inside a prompt).
 
+## Basic Memory MCP calls
+
+The adapter matches the `name` field in `toolCall` against exact names of the form `mcp__basic-memory__<tool>`. When `name` is absent, it also accepts `mcp_server` set to `basic-memory` and `mcp_tool` set to one of the short names below. The hook shim still requires a named call. Other MCP servers and unlisted tools return `unknown` and the shim denies the call.
+
+- `read_only` covers `read_note`, `search_notes`, `recent_activity`, `list_directory`, `list_memory_projects`, `build_context`, `canvas`, `read_content`, and `view_note`.
+- `file_write` covers `write_note`, `edit_note`, `move_note`, `delete_note`, and `sync_changes`. The adapter collects all string values from `path`, `file_path`, `identifier`, `destination_path`, and `folder` in `args`. The shim denies writes with no target or multiple distinct targets, including moves with distinct source and destination paths.
+
 ## Payload translation
 
 - `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
 - `PreToolUse` + `unknown` (unmapped) tools -> denied fail-closed immediately (`{"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}`, exit `0`).
 - `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer in `0..500`, rejecting negative numbers and booleans).
 - `PreToolUse` + `invoke_subagent` -> `Agent` with `tool_input.prompt`, `tool_input.model`, and `tool_input.subagent_type`.
-- `PreToolUse` + file write tools -> `Write` with `tool_input.file_path` when all present path keys (`Path`, `TargetFile`, `path`, `file_path`) name one unambiguous non-empty path; zero paths or multiple distinct paths deny fail-closed (`"safo-agy-hook fail-closed: ambiguous write target paths"`).
+- `PreToolUse` + file write tools -> `Write` with `tool_input.file_path` when the adapter returns one distinct non-empty path. Native tools use `Path`, `TargetFile`, `path`, and `file_path`. Basic Memory tools use the keys listed above. Zero paths or multiple distinct paths deny fail-closed (`"safo-agy-hook fail-closed: ambiguous write target paths"`).
 - `SessionStart` -> `SessionStart` with `session_id` and `cwd`.
 - `Stop` -> `Stop` with `session_id`, `cwd`, `transcript_path`, and `stop_hook_active` (`true` only when `continuationActive` is boolean `true`).
 

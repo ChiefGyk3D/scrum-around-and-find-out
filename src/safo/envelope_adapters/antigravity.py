@@ -37,10 +37,6 @@ READ_ONLY_TOOLS = (
     "read_url_content",
     "update_steps",
     "ask_question",
-    "manage_subagents",
-    "define_subagent",
-    "send_message",
-    "schedule",
 )
 
 WRITE_TOOLS = (
@@ -52,6 +48,28 @@ WRITE_TOOLS = (
 )
 
 WRITE_PATH_KEYS = ("Path", "TargetFile", "path", "file_path")
+
+MCP_READ_ONLY_TOOLS = (
+    "mcp__basic-memory__read_note",
+    "mcp__basic-memory__search_notes",
+    "mcp__basic-memory__recent_activity",
+    "mcp__basic-memory__list_directory",
+    "mcp__basic-memory__list_memory_projects",
+    "mcp__basic-memory__build_context",
+    "mcp__basic-memory__canvas",
+    "mcp__basic-memory__read_content",
+    "mcp__basic-memory__view_note",
+)
+
+MCP_WRITE_TOOLS = (
+    "mcp__basic-memory__write_note",
+    "mcp__basic-memory__edit_note",
+    "mcp__basic-memory__move_note",
+    "mcp__basic-memory__delete_note",
+    "mcp__basic-memory__sync_changes",
+)
+
+MCP_WRITE_PATH_KEYS = ("path", "file_path", "identifier", "destination_path", "folder")
 
 
 def _role(env: Mapping[str, str]) -> tuple[Role, Source]:
@@ -133,6 +151,10 @@ def action(payload: dict[str, Any]) -> Action:
     if not isinstance(tool_call, dict):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     tool = tool_call.get("name")
+    if "name" not in tool_call and tool_call.get("mcp_server") == "basic-memory":
+        mcp_tool = tool_call.get("mcp_tool")
+        if isinstance(mcp_tool, str):
+            tool = f"mcp__basic-memory__{mcp_tool}"
     if not isinstance(tool, str):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     args = tool_call.get("args")
@@ -141,8 +163,9 @@ def action(payload: dict[str, Any]) -> Action:
 
     if tool == "run_command":
         return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))
-    if tool in WRITE_TOOLS:
-        paths = tuple(path for key in WRITE_PATH_KEYS if isinstance(path := args.get(key), str))
+    if tool in WRITE_TOOLS or tool in MCP_WRITE_TOOLS:
+        keys = MCP_WRITE_PATH_KEYS if tool in MCP_WRITE_TOOLS else WRITE_PATH_KEYS
+        paths = tuple(path for key in keys if isinstance(path := args.get(key), str))
         return Action(event="pre_action", kind="file_write", cwd=cwd, paths=paths)
     if tool == "invoke_subagent":
         return Action(
@@ -153,6 +176,11 @@ def action(payload: dict[str, Any]) -> Action:
             dispatch_model=string(args.get("Model")),
             dispatch_agent_type=string(args.get("TypeName")),
         )
-    if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):
+    if (
+        tool in READ_ONLY_TOOLS
+        or tool in MCP_READ_ONLY_TOOLS
+        or (tool == "manage_task" and args.get("Action") in ("list", "status"))
+        or (tool == "manage_subagents" and args.get("Action") == "list")
+    ):
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     return Action(event="pre_action", kind="unknown", cwd=cwd)
