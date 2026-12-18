@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import argparse
 import time
-import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
+from safo import output
 from safo.agents import CodexLimits, read_antigravity, read_codex, read_copilot
 from safo.context import Context
 from safo.errors import EXIT_OK, ConfigError, MalformedDataError
@@ -23,17 +23,8 @@ UNKNOWN = "(unknown agent)"
 
 
 def _clean_external(value: object, cap: int | None = None) -> str:
-    """Strip terminal control, format/bidi, and line-break characters from external text."""
-    text = str(value)
-    out: list[str] = []
-    for ch in text:
-        if ch in ("\r", "\n", "\t", "\u2028", "\u2029"):
-            out.append(" ")
-        elif unicodedata.category(ch).startswith("C"):
-            continue
-        else:
-            out.append(ch)
-    cleaned = " ".join("".join(out).split())
+    """Escape external text before applying the display width limit."""
+    cleaned = " ".join(output.line(str(value)).split())
     return cleaned if cap is None else cleaned[:cap]
 
 
