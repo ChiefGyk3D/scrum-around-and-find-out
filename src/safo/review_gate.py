@@ -29,8 +29,27 @@ LIMIT = 65536
 CLASSES = frozenset(["F1", "S1", "O1", "L1", "P1", "B1", "E1", "K1", "T1", "D1", "G1", "X1"])
 SEVERITIES = ("Critical", "High", "Medium", "Low")
 REMEDY = (
-    "Run safo-codex-run --class security --prompt-file PROMPT for the committed diff, then "
-    "safo-review-gate record --worktree PATH --report FILE and retry from that worktree."
+    "Run safo-codex-run --class security --reviewed-commit COMMIT --prompt-file PROMPT for the committed diff, "
+    "then safo-review-gate record --worktree PATH --report FILE and retry from that worktree."
+)
+AMBIENT_TARGET_ENV = frozenset(
+    {
+        "GH_REPO",
+        "CDPATH",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+    }
 )
 ERRORS = (OSError, ValueError, SafoError, subprocess.SubprocessError, shellunits.Unreadable)
 Data = dict[str, Any]
@@ -120,8 +139,18 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
     return report
 
 
+_AGENT_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md", "COPILOT.md"})
+_AGENT_DIR_NAMES = frozenset({".github", ".agents", ".claude", ".gemini", ".codex"})
+_NON_DOC_PREFIXES = ("scripts/", "src/", "tools/", "tests/")
+
+
 def _docs(path: str) -> bool:
-    return path.endswith((".md", ".txt")) and not path.startswith((".github/", "scripts/", "src/", "tools/", "tests/"))
+    parts = Path(path).parts
+    if not parts or parts[-1] in _AGENT_DOC_NAMES:
+        return False
+    if any(part in _AGENT_DIR_NAMES for part in parts[:-1]):
+        return False
+    return path.endswith((".md", ".txt")) and not path.startswith(_NON_DOC_PREFIXES)
 
 
 def inspect_worktree(worktree_path: Path | str, base_ref: str | None = None) -> Data:
@@ -336,7 +365,8 @@ def _verified_report(
                 continue
         else:
             raw, _ = _read(out, 262144)
-        if "reviewed_commit" in row and (row["reviewed_commit"] != state["head_sha"] or len(state["head_sha"]) != 40):
+        reviewed_commit = row.get("reviewed_commit")
+        if not isinstance(reviewed_commit, str) or len(state["head_sha"]) != 40 or reviewed_commit != state["head_sha"]:
             raise Refusal("Ledger commit does not match the current commit.")
         return {
             **parse_daybreak_report(raw.decode(), state=state),
@@ -457,6 +487,10 @@ def _api_creation(command: str, tokens: set[str]) -> bool:
         return False
     if "createpullrequest" in tokens:
         return True
+    if "graphql" in tokens and bool(
+        re.search(r"--input\b|(?:-[fF]|--(?:field|raw-field))(?:=|\s+)\S*@", command)
+    ):
+        return True
     return "pulls" in tokens and (
         "post" in tokens or bool(re.search(r"-XPOST|-[fF]|--(?:raw-field|field|input)\b", command))
     )
@@ -519,6 +553,13 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
         if call.cmd != "gh":
             continue
         args = [w.value for w in call.args]
+        if "api" in args:
+            if None in args:
+                raise ambiguous
+            parsed_cmd = "gh " + " ".join(v for v in args if v)
+            if _api_creation(parsed_cmd, set(re.findall(r"\b\w+\b", parsed_cmd.lower()))):
+                raise ambiguous
+            continue
         if args and args[0] and not args[0].startswith("-") and args[0] != "pr":
             continue
         if "pr" not in args and None not in args:
@@ -563,7 +604,12 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
         if args[:1] == ["-C"] and len(args) > 2 and args[1]:
             target /= args[1]
             args = args[2:]
-        if args[:2] != ["pr", "create"] or re.search(r"\b(?:GH_REPO|GIT_\w+|CDPATH)=", command):
+        if (
+            args[:2] != ["pr", "create"]
+            or re.search(r"\b(?:GH_REPO|GIT_\w+|CDPATH)=", command)
+            or any(os.environ.get(name) for name in AMBIENT_TARGET_ENV)
+            or any(k.startswith("GIT_CONFIG") and v for k, v in os.environ.items())
+        ):
             raise ambiguous
         found = target, _base(args[2:])
     if found is None and creates and wrapped:

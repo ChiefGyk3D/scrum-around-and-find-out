@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -230,6 +231,12 @@ def bind_report(repo: Path, label: str = "Reviewed-Commit") -> Path:
     ref = "HEAD^{tree}" if label.endswith("Tree") else "HEAD"
     report = repo.parent / "report"
     report.write_text(f"{label}: {git(repo, 'rev-parse', ref)}\n" + CLEAN)
+    ledger = repo.parent / "ledger"
+    if ledger.exists():
+        row = bounded.loads(ledger.read_bytes())
+        if isinstance(row, dict):
+            row["reviewed_commit"] = git(repo, "rev-parse", "HEAD")
+            ledger.write_text(json.dumps(row))
     return report
 
 
@@ -254,7 +261,22 @@ def test_docs(repo: Path, path: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "path", ["src/a.md", "scripts/b.txt", "tools/t.md", ".github/a.md", "tests/a.txt", "pyproject.toml"]
+    "path",
+    [
+        "src/a.md",
+        "scripts/b.txt",
+        "tools/t.md",
+        ".github/a.md",
+        ".agents/rule.md",
+        "packages/app/.claude/rules/review.md",
+        "AGENTS.md",
+        "nested/AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "SKILL.md",
+        "tests/a.txt",
+        "pyproject.toml",
+    ],
 )
 def test_code(repo: Path, path: str) -> None:
     commit(repo, path)
@@ -418,9 +440,35 @@ def test_adapter(repo: Path) -> None:
             "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create", "Cwd": str(repo)}},
         }
     )
-    assert bounded.loads(cli(stdin=payload, adapter=True).stdout)["decision"] == "deny"
-    gate.record_receipt(repo, repo.parent / "report")
-    assert bounded.loads(cli(stdin=payload, adapter=True).stdout)["decision"] == "allow"
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(dir=root) as wrapper_dir:
+        os.chmod(wrapper_dir, 0o700)
+        wrapper = Path(wrapper_dir) / "safo-review-gate"
+        wrapper.write_text(
+            f"#!{sys.executable}\nfrom safo.review_gate import main\nraise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        env = {**os.environ, "PYTHONPATH": str(root / "src")}
+
+        def run_adapter() -> dict[str, Any]:
+            proc = subprocess.run(  # noqa: S603 - explicit python -m argv list, never a shell
+                [sys.executable, "-m", "safo.agyhook", "--event", "pre-tool", "--silent-allow", "--", str(wrapper)],
+                env=env,
+                capture_output=True,
+                text=True,
+                input=payload,
+                timeout=10,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            data = bounded.loads(proc.stdout)
+            assert isinstance(data, dict)
+            return data
+
+        assert run_adapter()["decision"] == "deny"
+        gate.record_receipt(repo, repo.parent / "report")
+        assert run_adapter()["decision"] == "allow"
 
 
 def test_help() -> None:
@@ -547,7 +595,17 @@ def test_alternate_ledger(repo: Path) -> None:
     bind_report(repo)
     report = repo.parent / "report"
     ledger = repo.parent / "alternate"
-    ledger.write_text(json.dumps({"run_id": "x", "cls": "security", "exit": 0, "out": str(report)}))
+    ledger.write_text(
+        json.dumps(
+            {
+                "run_id": "x",
+                "cls": "security",
+                "exit": 0,
+                "out": str(report),
+                "reviewed_commit": git(repo, "rev-parse", "HEAD"),
+            }
+        )
+    )
     assert gate.record_receipt(repo, report, ledger_path=ledger)["ledger_run_id"] == "x"
     assert gate.check_worktree(repo, ledger_path=ledger)["cleared"]
 
@@ -577,6 +635,10 @@ def test_non_document_modes(repo: Path, kind: str) -> None:
         """node -e 'spawn("gh", ["pr", "create"])'""",
         """ruby -e 'exec "gh", "api", "-X", "POST", "repos/a/b/pulls"'""",
         "gh api -X POST repos/a/b/pulls",
+        "gh api -X P'OST' repos/a/b/pulls",
+        "gh api graphql --input payload.json",
+        "gh api graph'ql' --input payload.json",
+        "gh api graphql -F query=@body.gql",
         "echo pr create | xargs gh",
         "env gh pr create --fill",
         "env FOO=1 gh pr create",
@@ -704,10 +766,17 @@ def test_compound_denied_even_for_docs(repo: Path, command: str) -> None:
 def test_stale_review_cannot_be_recorded(repo: Path) -> None:
     report = bind_report(repo)
     commit(repo, "app.py")
-    with pytest.raises(gate.ReviewGateError, match="binding"):
+    with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
         gate.record_receipt(repo, report)
     assert cli("record", "--worktree", str(repo), "--report", str(report)).returncode == 2
     assert not (repo.parent / "receipts").exists()
+    # Even if a ledger row matches HEAD, a report whose Reviewed-Commit line is stale is still refused.
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = git(repo, "rev-parse", "HEAD")
+    ledger.write_text(json.dumps(row))
+    with pytest.raises(gate.ReviewGateError, match="binding"):
+        gate.record_receipt(repo, report)
 
 
 @pytest.mark.parametrize("label", ["Reviewed-Commit", "Commit", "Reviewed-Tree", "Tree"])
@@ -725,6 +794,19 @@ def test_report_binding(repo: Path, label: str) -> None:
     assert decision(repo) == "deny"
     with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
         gate.record_receipt(repo, report)
+    del row["reviewed_commit"]
+    ledger.write_text(json.dumps(row))
+    assert decision(repo) == "deny"
+    with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
+        gate.record_receipt(repo, report)
+
+
+@pytest.mark.parametrize("var", ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_NOSYSTEM", "CDPATH"])
+def test_ambient_target_env_denied(repo: Path, monkeypatch: pytest.MonkeyPatch, var: str) -> None:
+    recorded(repo)
+    assert decision(repo) == "allow"
+    monkeypatch.setenv(var, "other-owner/other-repo")
+    assert decision(repo) == "deny"
 
 
 @pytest.mark.parametrize("kind", ["missing", "short", "uppercase", "duplicate", "wrong-tree"])
