@@ -13,7 +13,9 @@ else is fixed here, in code, so it is not remembered per call:
 | security    | gpt-6-sol            | daybreak_blue + daybreak=true | read-only     | an EMPTY temp dir  |
 
 `security` always carries the cyber tier flags and runs from an empty temporary folder (the owner's Daybreak rule of
-2026-10-24); the material to review goes in the prompt file. No flag chooses a model or a sandbox: `--model` and
+2026-10-24); only this class accepts repeated `--attach FILE` under bubblewrap.
+Dispatch checks the brief alone. The secret scan, byte limit and ledger hash cover the full framed input.
+No flag chooses a model or a sandbox: `--model` and
 `--sandbox` are not accepted, and any unknown option is a refusal that runs nothing. `implementer` gets `-s
 workspace-write` with the named worktree as its only root and the sandbox's network switch pinned off.
 
@@ -95,6 +97,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import io
+import itertools
 import os
 import pwd
 import re
@@ -108,13 +111,14 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, NoReturn
 
 from safo import agentpolicy, dispatchcheck, gitconfig, output, poolguard, trust
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.cyber_tier import CYBER_MODEL, is_cyber_model, may_use_cyber_tier, names_cyber_tier, refuse_env_override
-from safo.errors import EXIT_OK, EXIT_UNKNOWN, SafoError
+from safo.errors import EXIT_OK, EXIT_UNKNOWN, ConfigError, SafoError
 
 SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 LOCALE = "C.UTF-8"
@@ -148,6 +152,7 @@ DAYBREAK_TIER = "daybreak_blue"
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 3600
 MAX_PROMPT_BYTES = 512 * 1024
+MAX_ATTACHMENTS = 16
 MAX_EVENT_LINE = 4 * 1024 * 1024  # longest event line read whole; a longer one is read in pieces and not parsed
 FILTER_PHRASE = "flagged for possible cybersecurity risk"
 FILTER_EVENT_TYPES = ("error", "turn.failed")
@@ -240,6 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="safo-codex-run", allow_abbrev=False, add_help=True)
     parser.add_argument("--class", dest="cls", required=True, choices=sorted(SPECS))
     parser.add_argument("--prompt-file", required=True)
+    parser.add_argument("--attach", action="append", default=[], metavar="FILE")
     parser.add_argument("--worktree", default=None)
     parser.add_argument("--allow-dirty", action="append", default=[], metavar="PATH")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
@@ -256,6 +262,10 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
             f"not accepted: {shown}; the model, tier, sandbox and prompt are fixed by --class and --prompt-file; "
             "nothing was run"
         )
+    if args.attach and args.cls != "security":
+        raise CodexRunError("--attach is only allowed with --class security; nothing was run")
+    if len(args.attach) > MAX_ATTACHMENTS:
+        raise CodexRunError(f"at most {MAX_ATTACHMENTS} attachments are allowed; nothing was run")
     if not 1 <= args.timeout <= MAX_TIMEOUT:
         raise CodexRunError(f"--timeout must be 1 to {MAX_TIMEOUT} seconds; nothing was run")
     if args.cls in NEEDS_WORKTREE and not args.worktree:
@@ -351,6 +361,225 @@ def read_prompt(path: str, home: str) -> Prompt:
     if not data or len(data) > MAX_PROMPT_BYTES:
         raise CodexRunError(f"the prompt file must be 1 to {MAX_PROMPT_BYTES} bytes; nothing was run")
     return Prompt(data, hashlib.sha256(data).hexdigest())
+
+
+_SENSITIVE_PARTS = frozenset(
+    {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".config",
+        ".env",
+        ".git",
+        ".kube",
+        ".docker",
+        ".codex",
+        ".claude",
+        ".gemini",
+        "credentials",
+        "secrets",
+    }
+)
+_SENSITIVE_CONFIG_STEMS = frozenset(
+    {
+        "auth",
+        "token",
+        "tokens",
+        "credential",
+        "credentials",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "private",
+        "apikey",
+        "apikeys",
+        "api_key",
+        "api_keys",
+        "api-key",
+        "access_key",
+        "access_keys",
+        "private_key",
+        "private_keys",
+        "signing_key",
+        "ssh_key",
+        "netrc",
+        "npmrc",
+        "pypirc",
+        "htpasswd",
+        "kubeconfig",
+        "shadow",
+    }
+)
+_CONFIG_DATA_SUFFIXES = frozenset(
+    {
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".txt",
+        ".xml",
+        ".tf",
+        ".hcl",
+        ".service",
+        ".timer",
+        ".sql",
+    }
+)
+_ALLOWED_ATTACH_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".sh",
+        ".bash",
+        ".md",
+        ".rst",
+        ".txt",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".sql",
+        ".css",
+        ".html",
+        ".xml",
+        ".tf",
+        ".hcl",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".service",
+        ".timer",
+    }
+)
+_ALLOWED_ATTACH_NAMES = frozenset({"Makefile", "Dockerfile", "Containerfile", "Justfile", "LICENSE", "NOTICE"})
+_ALLOWED_HIDDEN_DIRS = frozenset({".github"})
+_TOO_LARGE = f"the prompt including attachments exceeds {MAX_PROMPT_BYTES} bytes; nothing was run"
+
+
+def _attachment_path(path: str, home: str) -> tuple[Path, str]:
+    """Validate the lexical path against a source-file allowlist and sensitive-file denylist."""
+    if not path or path.endswith("/"):
+        raise CodexRunError("expected an attachment file path; nothing was run")
+    source = Path(path).absolute()
+    if not source.is_relative_to(home) or ".." in source.parts or not path.isprintable():
+        raise CodexRunError("unsafe attachment path; nothing was run")
+    relative = source.relative_to(home)
+    parts = relative.parts
+    src = len(parts) >= 2 and parts[0] == "src"
+    dev = (
+        len(parts) >= 4
+        and parts[:2] == (".local", "share")
+        and len(parts[2]) > len("-dev")
+        and parts[2].endswith("-dev")
+    )
+    if not (src or dev):
+        raise CodexRunError("attachment outside ~/src or ~/.local/share/<name>-dev; nothing was run")
+    check_parts = parts[3:] if dev else parts[1:]
+    if not check_parts:
+        raise CodexRunError("unsafe attachment path; nothing was run")
+    for part in check_parts[:-1]:
+        name = part.casefold()
+        if name in _SENSITIVE_PARTS or name.startswith((".env.", "credentials.", "secrets.")):
+            raise CodexRunError("sensitive attachment path; nothing was run")
+        if part.startswith(".") and part not in _ALLOWED_HIDDEN_DIRS:
+            raise CodexRunError("sensitive attachment path; nothing was run")
+    leaf = check_parts[-1]
+    leaf_low = leaf.casefold()
+    leaf_path = Path(leaf)
+    suffix = leaf_path.suffix.casefold()
+    stem = leaf_path.stem.casefold()
+    stem_parts = [tok for tok in re.split(r"[._-]+", stem) if tok]
+    stem_tokens = set(stem_parts)
+    for left, right in itertools.pairwise(stem_parts):
+        stem_tokens.add(left + "_" + right)
+    if (
+        leaf.startswith(".")
+        or leaf_low in _SENSITIVE_PARTS
+        or leaf_low in _SENSITIVE_CONFIG_STEMS
+        or leaf_low.startswith((".env", "credentials.", "secrets."))
+        or (
+            suffix in _CONFIG_DATA_SUFFIXES
+            and (stem in _SENSITIVE_CONFIG_STEMS or not stem_tokens.isdisjoint(_SENSITIVE_CONFIG_STEMS))
+        )
+    ):
+        raise CodexRunError("sensitive attachment path; nothing was run")
+    if leaf not in _ALLOWED_ATTACH_NAMES and suffix not in _ALLOWED_ATTACH_SUFFIXES:
+        raise CodexRunError("unsupported attachment file type; nothing was run")
+    return source, str(relative)
+
+
+def _read_attachment(source: Path, remaining: int) -> bytes:
+    """Use the descriptor walk shared with trusted config reads, with root-owned files allowed."""
+    fd, before = trust._open_checked(source, allow_root=True)
+    try:
+        if before.st_nlink != 1 or os.readlink(f"/proc/self/fd/{fd}") != str(source):
+            raise CodexRunError("attachment must have one verified path; nothing was run")
+        if before.st_size > remaining:
+            raise CodexRunError(_TOO_LARGE)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(remaining + 1)
+        after = os.fstat(fd)
+        if trust._snapshot(before) != trust._snapshot(after) or len(data) != before.st_size or after.st_nlink != 1:
+            raise CodexRunError("attachment changed during read; nothing was run")
+    finally:
+        os.close(fd)
+    if len(data) > remaining:
+        raise CodexRunError(_TOO_LARGE)
+    if b"\0" in data:
+        raise CodexRunError("binary attachment; nothing was run")
+    data.decode("utf-8")
+    return data
+
+
+def _attach_frame(boundary: str, display: str, data: bytes) -> tuple[bytes, bytes]:
+    start = f"\n\n<<<SAFO-ATTACH-{boundary} START path={display} bytes={len(data)}>>>\n".encode()
+    end = f"\n<<<SAFO-ATTACH-{boundary} END path={display}>>>\n".encode()
+    return start, end
+
+
+def attach_sources(prompt: Prompt, paths: Sequence[str], home: str, *, _boundary: str | None = None) -> Prompt:
+    combined = bytearray(prompt.data)
+    boundary = secrets.token_hex(12) if _boundary is None else _boundary
+    boundary_bytes = boundary.encode("ascii")
+    for path in paths:
+        try:
+            source, display = _attachment_path(path, home)
+            min_start, end = _attach_frame(boundary, display, b"")
+            min_overhead = len(min_start) + len(end)
+            max_data = MAX_PROMPT_BYTES - len(combined) - min_overhead
+            if max_data < 0:
+                raise CodexRunError(_TOO_LARGE)
+            data = _read_attachment(source, max_data)
+            if boundary_bytes in data:
+                raise CodexRunError("attachment collided with framing boundary; nothing was run")
+            start, end = _attach_frame(boundary, display, data)
+            if len(combined) + len(start) + len(data) + len(end) > MAX_PROMPT_BYTES:
+                raise CodexRunError(_TOO_LARGE)
+            combined.extend(start)
+            combined.extend(data)
+            combined.extend(end)
+        except UnicodeError:
+            raise CodexRunError("attachment must be valid UTF-8; nothing was run") from None
+        except (ConfigError, OSError):
+            raise CodexRunError("cannot safely read attachment; nothing was run") from None
+    return Prompt(bytes(combined), hashlib.sha256(combined).hexdigest())
 
 
 def scan_web_prompt(prompt: Prompt, home: str, codex_home: str = "") -> None:
@@ -1428,6 +1657,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     if cls == "web":
         scan_web_prompt(prompt, home, cfg.codex_home)
     confined = confined_class and cfg.confine
+    if args.attach:
+        if cls != "security" or not confined:
+            raise CodexRunError("--attach requires read confinement with --class security; nothing was run")
+        prompt = attach_sources(prompt, args.attach, home)
+        scan_prompt(prompt, home)
     if confined and not confinement_works(cfg):
         raise CodexRunError(
             f"the {cls} class must run in a read-confined namespace and bubblewrap cannot make one here; "
