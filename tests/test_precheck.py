@@ -14,8 +14,10 @@ import pickle
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Any, cast
 import pytest
 
 from safo import precheck as pc
+from safo import trust
 from safo.errors import ConfigError
 
 NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
@@ -94,6 +97,22 @@ class Fake:
 
     def was_run(self) -> bool:
         return (self.folder / "calls.json").exists()
+
+
+@pytest.fixture(name="tmp_path")
+def trusted_tmp_path() -> Iterator[Path]:
+    """Keep test executables outside /tmp even when pytest uses it for TMPDIR."""
+    root = Path(__file__).resolve().parents[1]
+    assert not root.is_relative_to("/tmp")
+    for directory in (*reversed(root.parents), root):
+        info = directory.lstat()
+        assert info.st_uid in {0, os.geteuid()}, directory
+        assert not info.st_mode & trust.GROUP_OR_OTHER_WRITE, directory
+    with tempfile.TemporaryDirectory(dir=root, prefix=".tmp-test-precheck-") as name:
+        folder = Path(name)
+        info = folder.lstat()
+        assert info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700
+        yield folder
 
 
 @pytest.fixture
@@ -1359,6 +1378,7 @@ def test_snyk_opt_in(fake: Fake, enabled: bool) -> None:
 
 def test_default_scanner_ignores_caller_path(fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", str(fake.folder))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     folder = Path.home() / ".local/bin"
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(Path.home() / ".local", 0o700)
@@ -1367,6 +1387,13 @@ def test_default_scanner_ignores_caller_path(fake: Fake, tmp_path: Path, monkeyp
     run(fake, config=cfg(fake, bouncer_command=("bouncer",), checker_env_passthrough=("PATH",)))
     assert not fake.was_run()
     assert trusted.calls()["env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+
+
+def test_scanner_under_tmp_is_refused() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        scanner = Fake(Path(name))
+        refused(pc.R_START, scanner)
+        assert not scanner.was_run()
 
 
 def test_binary_trust(fake: Fake) -> None:
@@ -1396,7 +1423,7 @@ def test_destination_ancestor_permissions(
     parent = ancestor / "parent"
     parent.mkdir(parents=True, mode=0o700)
     ancestor.chmod(mode)
-    monkeypatch.setattr(pc.trust, "private_group", lambda gid: private)
+    monkeypatch.setattr(trust, "private_group", lambda gid: private)
     dest = parent / "checkout"
     if allowed:
         assert get(fake, authority, dest).path == dest

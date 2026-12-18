@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from safo import clone_guard
+from safo import clone_guard, precheck
 
 GOOD = "https://github.com/ChiefGyk3D/example.git"
 BAD = "https://github.com/other/example"
@@ -141,7 +141,8 @@ def test_untrusted(capsys: pytest.CaptureFixture[str], target: str) -> None:
 def test_all_commands(capsys: pytest.CaptureFixture[str], command: str, home: Path) -> None:
     (home / "dir").mkdir()
     reason = check(capsys, command.replace("GOOD", GOOD).replace("BAD", BAD))
-    assert ("other/foo" if "other/foo" in command else "evil.com" if "evil.com" in command else BAD) in reason
+    expected = command.removeprefix("gh repo clone ") if command.startswith("gh repo clone ") else BAD
+    assert reason.partition(". Use ")[0] == f"Untrusted clone target {expected}"
 
 
 def test_dynamic_and_redacted(capsys: pytest.CaptureFixture[str]) -> None:
@@ -153,7 +154,8 @@ def test_dynamic_and_redacted(capsys: pytest.CaptureFixture[str]) -> None:
     check(capsys, f"git $OPTIONS clone {BAD}")
     check(capsys, f"git clone --branch $BRANCH {GOOD}")
     reason = check(capsys, "git clone https://user:secret@evil.com/a/b?key=private")
-    assert "evil.com" in reason and "secret" not in reason and "private" not in reason
+    assert reason.partition(". Use ")[0] == "Untrusted clone target https://evil.com/a/b"
+    assert "secret" not in reason and "private" not in reason
 
 
 @pytest.mark.parametrize("path", ["/tmp/repo.git", "./repo", "../repo", "file:///tmp/repo.git"])
@@ -690,7 +692,7 @@ def test_global_helper_reset_and_verification(
         checked.append(path)
         return path
 
-    monkeypatch.setattr(clone_guard.precheck, "_checked_binary", verify)
+    monkeypatch.setattr(precheck, "_checked_binary", verify)
     config = home / ".gitconfig"
     reset = '[credential "https://github.com"]\n helper =\n'
     config.write_text(reset + " helper = !/usr/bin/gh auth git-credential\n")
