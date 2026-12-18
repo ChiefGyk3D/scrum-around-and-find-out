@@ -132,9 +132,30 @@ def _anchor(directory: int, name: str) -> Record | None:
     return data
 
 
-def _scan(stream: BinaryIO, anchor: Record | None, after: int | None = None) -> tuple[Record, list[Record]]:
+def _scan(
+    stream: BinaryIO,
+    anchor: Record | None,
+    after: int | None = None,
+    limit: int = 0,
+    expected_seq: int | None = None,
+    expected_hash: str | None = None,
+    *,
+    recover: bool = False,
+) -> tuple[Record, list[Record]]:
+    if not recover and anchor is None:
+        raise AuditChainError("missing checkpoint")
+    if (expected_seq is not None or expected_hash is not None) and (
+        type(expected_seq) is not int
+        or expected_seq < 1
+        or not isinstance(expected_hash, str)
+        or not re.fullmatch("[0-9a-f]{64}", expected_hash)
+    ):
+        raise AuditChainError("anchor requires a positive sequence and a lowercase 64-hex hash")
+    if recover and (expected_seq is None or expected_hash is None):
+        raise AuditChainError("recovery requires both expected_seq and expected_hash")
     seq, tip = 0, _GENESIS
-    records = []
+    anchor_seen = False
+    records: list[Record] = []
     while raw := stream.readline(_LIMIT + 1):
         record = _decode(raw)
         seq += 1
@@ -149,13 +170,36 @@ def _scan(stream: BinaryIO, anchor: Record | None, after: int | None = None) -> 
         tip = _digest({k: v for k, v in record.items() if k != "entry_hash"})
         if record["entry_hash"] != tip:
             raise AuditChainError(f"hash mismatch at entry {seq}")
-        if anchor and seq == anchor["tip_seq"] and tip != anchor["tip_hash"]:
-            raise AuditChainError("checkpoint mismatch")
-        if after is not None and seq > after:
+        if anchor is not None and seq == anchor["tip_seq"]:
+            if tip != anchor["tip_hash"]:
+                raise AuditChainError("checkpoint mismatch")
+            anchor_seen = True
+        if seq == expected_seq and tip != expected_hash:
+            raise AuditChainError("external anchor mismatch")
+        if after is not None and seq > after and len(records) < limit:
             records.append(record)
-    if not seq or (anchor and seq < anchor["tip_seq"]):
+    if seq < 1:
         raise AuditChainError("empty or rolled back ledger")
-    return {"entry_count": seq, "tip_seq": seq, "tip_hash": tip}, records
+    if anchor is not None:
+        if seq < anchor["tip_seq"] or not anchor_seen:
+            raise AuditChainError("empty or rolled back ledger")
+        if not recover and seq > anchor["tip_seq"]:
+            raise AuditChainError(
+                "ledger tip ahead of published checkpoint; run checkpoint recovery with trusted anchor"
+            )
+        if not recover and tip != anchor["tip_hash"]:
+            raise AuditChainError("checkpoint mismatch")
+    if expected_seq is not None and seq < expected_seq:
+        raise AuditChainError("external anchor ahead of ledger tip")
+    if recover and (seq != expected_seq or tip != expected_hash):
+        raise AuditChainError("external anchor must match ledger tip for checkpoint recovery")
+    if after is not None and after > seq:
+        raise AuditChainError("cursor ahead of ledger tip")
+    return _summary(seq, tip), records
+
+
+def _summary(seq: int, tip: str) -> Record:
+    return {"entry_count": seq, "tip_seq": seq, "tip_hash": tip}
 
 
 def append(ledger_path: Path | str, event: str, actor: str, detail: Record | None = None) -> Record:
@@ -187,60 +231,195 @@ def append(ledger_path: Path | str, event: str, actor: str, detail: Record | Non
         raw = _canonical(record) + b"\n"
         # Apply the reader's size and nesting limits before creating or extending the file.
         record = _decode(raw)
+        was_new = stream is None
         if stream is None:
             stream = stack.enter_context(_open(directory, path.name, flags | os.O_CREAT | os.O_EXCL))
-        view = memoryview(raw)
-        written = 0
-        while written < len(view):
-            chunk = os.write(stream.fileno(), view[written:])
-            if chunk <= 0:
-                raise AuditChainError("short ledger write")
-            written += chunk
-        os.fsync(stream.fileno())
-        if seq == 1:
-            os.fsync(directory)
+        fd = stream.fileno()
+        prior_size = 0 if was_new else os.fstat(fd).st_size
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise AuditChainError("short ledger write")
+                written += chunk
+            os.fsync(fd)
+            if was_new:
+                os.fsync(directory)
+            _publish(directory, path.name, _summary(seq, record["entry_hash"]))
+        except Exception as exc:
+            rollback_err: Exception | None = None
+            try:
+                if was_new:
+                    _rollback_unanchored(directory, path.name)
+                elif _anchor(directory, path.name) == anchor:
+                    # A final directory sync failure can leave the new checkpoint visible.
+                    os.ftruncate(fd, prior_size)
+                    os.fsync(fd)
+            except (OSError, AuditChainError) as rb_exc:
+                rollback_err = rb_exc
+            if rollback_err is not None:
+                raise AuditChainError(
+                    "could not publish audit checkpoint and rollback failed; run recover with trusted anchor"
+                ) from rollback_err
+            raise AuditChainError("could not publish audit checkpoint") from exc
         return record
 
 
-def _read(directory: int, name: str, after: int | None = None) -> tuple[Record, list[Record]]:
-    with _open(directory, name) as stream:
-        return _scan(stream, _anchor(directory, name), after)
-
-
-def verify(ledger_path: Path | str) -> Record:
-    path = Path(ledger_path)
-    with _locked(path) as directory:
-        return _read(directory, path.name)[0]
-
-
-def checkpoint(ledger_path: Path | str) -> Record:
-    path = Path(ledger_path)
-    with _locked(path) as directory:
-        summary, _ = _read(directory, path.name)
-        data = {"schema": 1, **summary, "created_at": int(time.time())}
-        temp = ".audit-" + secrets.token_hex(16)
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as out:
-                os.fchmod(fd, 0o600)
-                out.write(_canonical(data) + b"\n")
-                out.flush()
-                os.fsync(fd)
-            os.replace(temp, path.name + _SUFFIX, src_dir_fd=directory, dst_dir_fd=directory)
-        except BaseException:
-            os.unlink(temp, dir_fd=directory)
-            raise
+def _rollback_unanchored(directory: int, name: str) -> None:
+    # The final directory sync can fail after the checkpoint is visible.
+    try:
+        os.stat(name + _SUFFIX, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        os.unlink(name, dir_fd=directory)
         os.fsync(directory)
-        return data
 
 
-def export_since(ledger_path: Path | str, after_seq: int = 0) -> list[Record]:
+def _read(
+    directory: int,
+    name: str,
+    after: int | None = None,
+    limit: int = 0,
+    expected_seq: int | None = None,
+    expected_hash: str | None = None,
+    *,
+    recover: bool = False,
+) -> tuple[Record, list[Record]]:
+    with _open(directory, name) as stream:
+        return _scan(
+            stream,
+            _anchor(directory, name),
+            after,
+            limit,
+            expected_seq,
+            expected_hash,
+            recover=recover,
+        )
+
+
+def verify(ledger_path: Path | str, expected_seq: int | None = None, expected_hash: str | None = None) -> Record:
+    path = Path(ledger_path)
+    with _locked(path) as directory:
+        return _read(directory, path.name, expected_seq=expected_seq, expected_hash=expected_hash)[0]
+
+
+def checkpoint(
+    ledger_path: Path | str,
+    expected_seq: int | None = None,
+    expected_hash: str | None = None,
+) -> Record:
+    """Publish a checkpoint. Pass both expected_seq and expected_hash to recover an uncheckpointed tip."""
+    recover_mode = expected_seq is not None or expected_hash is not None
+    path = Path(ledger_path)
+    with _locked(path) as directory:
+        summary, _ = _read(
+            directory,
+            path.name,
+            expected_seq=expected_seq,
+            expected_hash=expected_hash,
+            recover=recover_mode,
+        )
+        return _publish(directory, path.name, summary)
+
+
+def recover(ledger_path: Path | str, expected_seq: int, expected_hash: str) -> Record:
+    """Verify the prefix through a trusted external anchor, truncate any uncheckpointed tail, and republish.
+
+    Pass expected_seq=0 and expected_hash="0"*64 to clear an unanchored failed first-append ledger.
+    """
+    if (
+        type(expected_seq) is not int
+        or expected_seq < 0
+        or not isinstance(expected_hash, str)
+        or not re.fullmatch("[0-9a-f]{64}", expected_hash)
+    ):
+        raise AuditChainError("anchor requires a nonnegative sequence and a lowercase 64-hex hash")
+    if expected_seq == 0 and expected_hash != _GENESIS:
+        raise AuditChainError("genesis recovery requires the all-zero hash")
+    path = Path(ledger_path)
+    with _locked(path) as directory:
+        anchor = _anchor(directory, path.name)
+        if expected_seq == 0:
+            if anchor is not None:
+                raise AuditChainError("recovery anchor behind published checkpoint")
+            with _open(directory, path.name, os.O_RDONLY):
+                pass
+            os.unlink(path.name, dir_fd=directory)
+            os.fsync(directory)
+            return _summary(0, _GENESIS)
+        with _open(directory, path.name, os.O_RDWR) as stream:
+            if anchor is not None and expected_seq < anchor["tip_seq"]:
+                raise AuditChainError("recovery anchor behind published checkpoint")
+            seq, tip = 0, _GENESIS
+            anchor_seen = anchor is None
+            good_offset = 0
+            while seq < expected_seq:
+                raw = stream.readline(_LIMIT + 1)
+                if not raw:
+                    raise AuditChainError("external anchor ahead of ledger tip")
+                record = _decode(raw)
+                seq += 1
+                if (
+                    record.keys() != {"seq", "ts", "event", "actor", "detail", "prev_hash", "entry_hash"}
+                    or type(record["seq"]) is not int
+                    or record["seq"] != seq
+                    or record["prev_hash"] != tip
+                ):
+                    raise AuditChainError(f"invalid chain at entry {seq}")
+                _validate(record)
+                tip = _digest({k: v for k, v in record.items() if k != "entry_hash"})
+                if record["entry_hash"] != tip:
+                    raise AuditChainError(f"hash mismatch at entry {seq}")
+                if anchor is not None and seq == anchor["tip_seq"]:
+                    if tip != anchor["tip_hash"]:
+                        raise AuditChainError("checkpoint mismatch")
+                    anchor_seen = True
+                good_offset = stream.tell()
+            if not anchor_seen:
+                raise AuditChainError("empty or rolled back ledger")
+            if tip != expected_hash:
+                raise AuditChainError("external anchor mismatch")
+            fd = stream.fileno()
+            if os.fstat(fd).st_size > good_offset:
+                os.ftruncate(fd, good_offset)
+                os.fsync(fd)
+            return _publish(directory, path.name, _summary(seq, tip))
+
+
+def _publish(directory: int, name: str, summary: Record) -> Record:
+    data = {"schema": 1, **summary, "created_at": int(time.time())}
+    temp = ".audit-" + secrets.token_hex(16)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(fd, 0o600)
+            out.write(_canonical(data) + b"\n")
+            out.flush()
+            os.fsync(fd)
+        os.replace(temp, name + _SUFFIX, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        os.unlink(temp, dir_fd=directory)
+        raise
+    os.fsync(directory)
+    return data
+
+
+def export_since(
+    ledger_path: Path | str,
+    after_seq: int = 0,
+    limit: int = 1000,
+    expected_seq: int | None = None,
+    expected_hash: str | None = None,
+) -> list[Record]:
     """Return a verified snapshot without reopening the ledger after verification."""
+    if type(limit) is not int or not 1 <= limit <= 10_000:
+        raise AuditChainError("export limit must be between 1 and 10000")
     if type(after_seq) is not int or after_seq < 0:
         raise AuditChainError("expected a nonnegative sequence")
     path = Path(ledger_path)
     with _locked(path) as directory:
-        return _read(directory, path.name, after_seq)[1]
+        return _read(directory, path.name, after_seq, limit, expected_seq, expected_hash)[1]
 
 
 def format_syslog_event(record: Record) -> str:
@@ -256,10 +435,17 @@ def _emit(record: Record) -> None:
 def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="safo-audit-chain")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("append", "verify", "checkpoint", "export"):
+    for name in ("append", "verify", "checkpoint", "recover", "export"):
         command = commands.add_parser(name)
         command.add_argument("--ledger", type=Path, required=True)
+        if name in ("verify", "export", "checkpoint"):
+            command.add_argument("--anchor-seq", type=int)
+            command.add_argument("--anchor-hash")
+        if name == "recover":
+            command.add_argument("--anchor-seq", type=int, required=True)
+            command.add_argument("--anchor-hash", required=True)
         if name == "export":
+            command.add_argument("--limit", type=int, default=1000)
             command.add_argument("--after-seq", type=int, default=0)
         else:
             command.add_argument("--json", action="store_true")
@@ -270,7 +456,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
-            for entry in export_since(args.ledger, args.after_seq):
+            for entry in export_since(args.ledger, args.after_seq, args.limit, args.anchor_seq, args.anchor_hash):
                 _emit(entry)
             return 0
         if args.command == "append":
@@ -279,9 +465,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 raise AuditChainError("expected a detail object")
             result = append(args.ledger, args.event, args.actor, detail)
         elif args.command == "checkpoint":
-            result = checkpoint(args.ledger)
+            result = checkpoint(args.ledger, args.anchor_seq, args.anchor_hash)
+        elif args.command == "recover":
+            result = recover(args.ledger, args.anchor_seq, args.anchor_hash)
         else:
-            result = verify(args.ledger)
+            result = verify(args.ledger, args.anchor_seq, args.anchor_hash)
         if args.json:
             _emit(result)
         else:
