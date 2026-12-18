@@ -29,15 +29,31 @@ of the intended target. Use fresh output paths in a private working directory.
 
 ```sh
 safo-key-ux prompt --action deploy --target release-bundle --digest "$DIGEST" --scope staging --firmware 5.8.0
+RECEIPT=approval
 safo-key-ux sign --action deploy --target release-bundle --digest "$DIGEST" --scope staging \
-  --key "$KEY" --out approval.json
-safo-key-ux verify --receipt approval.json --sig approval.json.sig --action deploy \
+  --key "$KEY" --out "$RECEIPT"
+safo-key-ux verify --receipt "$RECEIPT" --sig "${RECEIPT}.sig" --action deploy \
   --digest "$DIGEST" --scope staging --allowed-signers "$SIGNERS" --principal "$PRINCIPAL" \
-  --replay-dir ./replay --json
+  --replay-dir "$REPLAY_DIR" --json
 ```
 
 The verifier must derive the expected action, digest and scope independently. Only exit 0 authorizes
 use. Exit 2 means refusal. Verification consumes the receipt even if the subsequent action fails.
+
+Configure one persistent replay directory with `--replay-dir` or `SAFO_KEY_UX_REPLAY_DIR`.
+The CLI flag and the Python `verify_receipt(replay_dir=...)` argument take precedence over
+the environment variable. Without explicit configuration, verification fails closed.
+There is no home directory default.
+
+Use the same absolute path for every verifier. The verifying account must own the directory,
+so route requests from multiple accounts through one trusted verification account. Use mode
+0700 or 0770 with a verified Linux user private group. Keep the path under trusted configuration
+control. A receipt or untrusted caller could bypass replay protection by selecting a fresh ledger.
+
+Every active signer must use a FIDO2 Ed25519 or P-256 key. Certificate authorities are refused.
+The verifier copies the checked, single-link signers file into a private directory.
+Use `--allow-software-key` only for tests or non-FIDO verification. It disables the hardware
+and touch requirements. Signing still requires a security key.
 
 ## Confidentiality, integrity and availability
 
@@ -50,4 +66,5 @@ use. Exit 2 means refusal. Verification consumes the receipt even if the subsequ
   replay protection. Protect the signers file and ledger from untrusted writers.
 - **Availability**. A missing key, timeout, failed signature or unreadable ledger blocks approval.
   Expired entries are pruned on the next successful claim. Keep clocks synchronized. Issuance up to
-  30 seconds ahead is accepted. There is no unsigned or software-key fallback.
+  30 seconds ahead is accepted. The ledger and signers file each have a
+  65,536-byte limit. If active entries fill the ledger, wait for entries to expire and retry.

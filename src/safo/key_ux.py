@@ -23,8 +23,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import NoReturn
 
-from safo import bounded, output
+from safo import bounded, output, trust
+from safo.errors import ConfigError
 
+_LIMIT = 65_536
+_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+_ED25519 = b"sk-ssh-ed25519@openssh.com"
+_ECDSA = b"sk-ecdsa-sha2-nistp256@openssh.com"
 NAMESPACE = "safo-key-ux-v1"
 SSH = "fido2_ssh_keygen"
 PREVIEW = "ctap23_preview"
@@ -122,7 +127,7 @@ def _canonical(data: object) -> bytes:
 
 def _parse(data: bytes) -> dict[str, object]:
     try:
-        obj = bounded.loads(data, 65_536)
+        obj = bounded.loads(data, _LIMIT)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise KeyUxError("invalid JSON") from exc
     if not isinstance(obj, dict) or _canonical(obj) != data:
@@ -184,10 +189,11 @@ def _hardware_signature(signature: bytes) -> None:
     string(wire)  # reserved
     string(wire)  # hash algorithm
     signed = io.BytesIO(string(wire))
-    algorithm = b"sk-ssh-ed25519@openssh.com"
-    if namespace != NAMESPACE.encode() or string(public) != algorithm or string(signed) != algorithm:
-        raise KeyUxError("expected a FIDO2 Ed25519 signature in the approval namespace")
-    if len(string(signed)) != 64 or wire.read(1):
+    algorithm = string(public)
+    if namespace != NAMESPACE.encode() or algorithm not in (_ED25519, _ECDSA) or string(signed) != algorithm:
+        raise KeyUxError("expected a FIDO2 signature in the approval namespace")
+    signature_data = string(signed)
+    if (algorithm == _ED25519 and len(signature_data) != 64) or not signature_data or wire.read(1):
         raise KeyUxError("invalid SSH signature")
     if not int.from_bytes(signed.read(1)) & 1:
         raise KeyUxError("security key touch required")
@@ -196,10 +202,31 @@ def _hardware_signature(signature: bytes) -> None:
 
 
 def _ssh_keygen_bin() -> str:
-    found = shutil.which("ssh-keygen", path="/usr/local/bin:/usr/bin:/bin")
+    found = shutil.which("ssh-keygen", path=_SYSTEM_PATH)
     if not found:
         raise KeyUxError("ssh-keygen not found in trusted system directories")
-    return found
+    # OpenSSH may use dynamic linking, so the static-only trust helper does not apply.
+    try:
+        binary = Path(found).resolve(strict=True)
+        for parent in reversed(binary.parents):
+            info = parent.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or trust._owner_uid(info) != 0
+                or info.st_mode & trust.GROUP_OR_OTHER_WRITE
+            ):
+                raise KeyUxError("unsafe ssh-keygen directory")
+        info = binary.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or trust._owner_uid(info) != 0
+            or info.st_mode & (trust.GROUP_OR_OTHER_WRITE | stat.S_ISUID | stat.S_ISGID)
+            or not info.st_mode & 0o111
+        ):
+            raise KeyUxError("unsafe ssh-keygen executable")
+    except (OSError, RuntimeError) as exc:
+        raise KeyUxError("cannot validate ssh-keygen") from exc
+    return str(binary)
 
 
 def _ssh(args: list[str], payload: bytes, timeout: int) -> bytes:
@@ -207,6 +234,7 @@ def _ssh(args: list[str], payload: bytes, timeout: int) -> bytes:
     try:
         result = subprocess.run(  # noqa: S603 - trusted system binary and argument list
             [binary, "-Y", *args, "-n", NAMESPACE],
+            env={"PATH": _SYSTEM_PATH, "LC_ALL": "C", "SSH_ASKPASS_REQUIRE": "never"},
             input=payload,
             capture_output=True,
             shell=False,
@@ -234,21 +262,117 @@ def _new_file(path: Path, data: bytes) -> None:
         raise
 
 
-def verify_payload_ssh(payload: bytes, signature: bytes, *, allowed_signers: Path, principal: str) -> None:
-    _hardware_signature(signature)
+def _read_fd(fd: int, limit: int) -> bytes:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        raise KeyUxError("expected a bounded regular file")
+    with os.fdopen(fd, "rb", buffering=0, closefd=False) as handle:
+        data = handle.read(info.st_size)
+    if len(data) != info.st_size or trust._snapshot(info) != trust._snapshot(os.fstat(fd)):
+        raise KeyUxError("file changed during read")
+    return data
+
+
+# Only allow the non-CA signer options. Quoted lists can contain commas.
+_OPTION = rb'(?:namespaces|valid-after|valid-before)="[^"\x00\r\n\\]+"'
+_SIGNER = re.compile(
+    rb"[^, \t]+(?:,[^, \t]+)*[ \t]+"
+    rb"(?:(" + _OPTION + rb"(?:," + _OPTION + rb"){0,2})[ \t]+)?"
+    rb"([^ \t]+)[ \t]+([^ \t]+)(?:[ \t]+.*)?"
+)
+
+
+def _hardware_signers(data: bytes) -> None:
+    found = False
+    for raw in data.split(b"\n"):
+        line = raw.removesuffix(b"\r").strip(b" \t")
+        if not line or line.startswith(b"#"):
+            continue
+        match = _SIGNER.fullmatch(line)
+        if not match or b"\0" in line or b"\r" in line or match[2] not in (_ED25519, _ECDSA):
+            raise KeyUxError("expected a FIDO2 allowed signer")
+        if match[1]:
+            options = [option.partition(b"=")[0] for option in re.findall(_OPTION, match[1])]
+            if len(options) != len(set(options)):
+                raise KeyUxError("duplicate allowed signer option")
+        algorithm, encoded = match[2], match[3]
+        try:
+            blob = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise KeyUxError("invalid allowed signer key") from exc
+        if not blob.startswith(len(algorithm).to_bytes(4) + algorithm):
+            raise KeyUxError("mismatched allowed signer key type")
+        found = True
+    if not found:
+        raise KeyUxError("no active FIDO2 signers")
+
+
+def _signers(path: Path) -> bytes:
+    try:
+        fd, info = trust._open_checked(path, allow_private_group=True, allow_root=True)
+    except ConfigError as exc:
+        raise KeyUxError("unsafe allowed signers file") from exc
+    try:
+        if info.st_nlink != 1:
+            raise KeyUxError("allowed signers must have one link")
+        data = _read_fd(fd, _LIMIT)
+        if trust._snapshot(info) != trust._snapshot(os.fstat(fd)):
+            raise KeyUxError("allowed signers changed during read")
+        return data
+    finally:
+        os.close(fd)
+
+
+def verify_payload_ssh(
+    payload: bytes, signature: bytes, *, allowed_signers: Path, principal: str, require_hardware_key: bool = True
+) -> None:
+    signers = _signers(allowed_signers)
+    if require_hardware_key:
+        _hardware_signers(signers)
+        _hardware_signature(signature)
     with tempfile.TemporaryDirectory() as folder:
         sig_path = Path(folder) / "receipt.sig"
+        signer_path = Path(folder) / "signers"
         _new_file(sig_path, signature)
-        _ssh(["verify", "-f", str(allowed_signers), "-I", principal, "-s", str(sig_path)], payload, _timeout())
+        _new_file(signer_path, signers)
+        _ssh(["verify", "-f", str(signer_path), "-I", principal, "-s", str(sig_path)], payload, _timeout())
 
 
 @contextlib.contextmanager
-def _private_fd(name: str | Path, flags: int, directory: int | None = None) -> Iterator[int]:
+def _replay_directory(path: Path) -> Iterator[int]:
+    parts = path.absolute().parts
+    if len(parts) < 2 or ".." in parts:
+        raise KeyUxError("invalid replay directory")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open("/", flags)
+    try:
+        trust._check_directory(fd)
+        for part in parts[1:]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=fd)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            trust._check_directory(fd, allow_private_group=True)
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid != os.geteuid() or not (
+            mode == 0o700 or (mode == 0o770 and sys.platform == "linux" and trust._private_group_dir(info, True))
+        ):
+            raise KeyUxError("unsafe replay directory ownership or permissions")
+        yield fd
+    except ConfigError as exc:
+        raise KeyUxError("unsafe replay directory") from exc
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _private_fd(name: str, flags: int, directory: int) -> Iterator[int]:
     fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
     try:
         info = os.fstat(fd)
-        mode = (stat.S_IFDIR | 0o700) if flags & os.O_DIRECTORY else (stat.S_IFREG | 0o600)
-        if info.st_uid != os.geteuid() or info.st_mode != mode:
+        if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or info.st_nlink != 1:
             raise KeyUxError("unsafe replay store ownership or permissions")
         yield fd
     finally:
@@ -260,9 +384,8 @@ class ReplayStore:
     directory: Path
 
     def claim(self, nonce: str, expires_at: int, now: int | None = None) -> None:
-        self.directory.mkdir(mode=0o700, exist_ok=True)
         # Lock the directory inode, which survives replacement of the ledger.
-        with _private_fd(self.directory, os.O_RDONLY | os.O_DIRECTORY) as root:
+        with _replay_directory(self.directory) as root:
             for _ in range(100):
                 try:
                     fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -278,8 +401,8 @@ class ReplayStore:
             name = "used.json"
             entries: dict[str, object] = {}
             try:
-                with _private_fd(name, os.O_RDONLY, root) as fd, os.fdopen(fd, "rb", closefd=False) as handle:
-                    entries = _parse(handle.read())
+                with _private_fd(name, os.O_RDONLY, root) as fd:
+                    entries = _parse(_read_fd(fd, _LIMIT))
             except FileNotFoundError:
                 pass
             active: dict[str, int] = {}
@@ -291,11 +414,14 @@ class ReplayStore:
             if nonce in active:
                 raise KeyUxError("receipt already used")
             active[nonce] = expires_at
+            data = _canonical(active)
+            if len(data) > _LIMIT:
+                raise KeyUxError("replay ledger full")
             temp = secrets.token_hex(16) + ".tmp"
             with _private_fd(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, root) as fd:
                 try:
                     with os.fdopen(fd, "wb", closefd=False) as handle:
-                        handle.write(_canonical(active))
+                        handle.write(data)
                     os.fsync(fd)
                     os.replace(temp, name, src_dir_fd=root, dst_dir_fd=root)
                     os.fsync(root)
@@ -313,9 +439,14 @@ def verify_receipt(
     expected_scope: str,
     allowed_signers: Path,
     principal: str,
-    replay_dir: Path,
+    replay_dir: Path | str | None = None,
+    require_hardware_key: bool = True,
     now: int | None = None,
 ) -> ApprovalReceipt:
+    if replay_dir is None:
+        replay_dir = os.environ.get("SAFO_KEY_UX_REPLAY_DIR")
+    if replay_dir is None or not str(replay_dir).strip():
+        raise KeyUxError("replay directory must be explicitly configured via --replay-dir or SAFO_KEY_UX_REPLAY_DIR")
     if len(receipt_bytes) > 8192 or len(sig_bytes) > 16384:
         raise KeyUxError("oversized approval")
     obj = _parse(receipt_bytes)
@@ -339,8 +470,14 @@ def verify_receipt(
     current = int(time.time()) if now is None else now
     if issued > current + 30 or current > expires:
         raise KeyUxError("receipt expired or not yet valid")
-    verify_payload_ssh(receipt_bytes, sig_bytes, allowed_signers=allowed_signers, principal=principal)
-    ReplayStore(replay_dir).claim(nonce, expires, now)
+    verify_payload_ssh(
+        receipt_bytes,
+        sig_bytes,
+        allowed_signers=allowed_signers,
+        principal=principal,
+        require_hardware_key=require_hardware_key,
+    )
+    ReplayStore(Path(replay_dir)).claim(nonce, expires, now)
     return receipt
 
 
@@ -375,15 +512,20 @@ def _parser() -> _Parser:
             sub.add_argument("--key", type=Path, required=True)
             sub.add_argument("--out", type=Path, required=True)
         if name == "verify":
-            for arg in ("receipt", "sig", "allowed-signers", "replay-dir"):
+            for arg in ("receipt", "sig", "allowed-signers"):
                 sub.add_argument("--" + arg, type=Path, required=True)
+            sub.add_argument("--replay-dir", help="trusted shared replay directory (overrides SAFO_KEY_UX_REPLAY_DIR)")
+            sub.add_argument("--allow-software-key", action="store_true", help="only for tests or non-FIDO workflows")
             sub.add_argument("--principal", required=True)
     return parser
 
 
 def _read(path: Path, limit: int) -> bytes:
-    with path.open("rb") as handle:
-        return handle.read(limit + 1)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        return _read_fd(fd, limit)
+    finally:
+        os.close(fd)
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
@@ -400,6 +542,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 allowed_signers=args.allowed_signers,
                 principal=args.principal,
                 replay_dir=args.replay_dir,
+                require_hardware_key=not args.allow_software_key,
             )
             output.write(sys.stdout, '{"valid":true}' if args.json else "Approval verified and consumed")
             return 0
