@@ -33,6 +33,8 @@ def test_real_briefs_with_options_in_code_spans_are_allowed(name: str) -> None:
         "No `--dangerously-*` flag anywhere; trust lives in `.codex/hooks.json`",
         "check `tool --help` then open `$HOME/notes.txt`",
         "$BIN `agy --help`, then `agy --version`. Read `$HOME/a.txt`;",  # punctuation after the span (PR 1116 review)
+        "Emits `bwrap` argv: `--die-with-parent` (note: includes `--unshare-net`!), and [`--json`]",
+        "Use `safo-mem` with (`--root`) and (`--zone`)",
     ],
 )
 def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> None:
@@ -50,6 +52,9 @@ def test_an_option_closed_by_a_code_span_backtick_is_prose(sentence: str) -> Non
         "echo \\`; $BIN --pa` x",  # an escaped backtick opens no span, so the backtick after --pa still splices
         "echo \\\\`true`; $BIN --pa` printf id`",  # an escaped backslash before a real backtick: fail closed
         "`x` $BIN --pa`id`, done",  # two backticks in the option word, even with punctuation after
+        "`x` $BIN (--pa`id`)",  # two backticks inside parens still stays blocked
+        "($BIN --pa`id)",  # letters after the backtick inside parens still stays blocked
+        "(`$BIN --pa`)",  # real subshell command substitution with expansion inside parens still stays blocked
     ],
 )
 def test_spliced_or_risk_options_stay_blocked(brief: str) -> None:
