@@ -57,7 +57,7 @@ def doc(**over: Any) -> dict[str, Any]:
         "outcome": "pass",
         "verdict": "pass",
         "reason_codes": [],
-        "scanner_version": "1.1.1",
+        "scanner_version": "1.1.2",
         "sandbox_only": False,
         "counts": {"critical": 0, "high": 0, "medium": 0, "low": 1, "info": 0, "unknown": 0},
         "target": DISPLAY,
@@ -132,7 +132,7 @@ def refused(reason: str, fake: Fake, **kw: Any) -> None:
 def test_a_clean_pass_makes_a_sealed_envelope_with_ids_only(fake: Fake) -> None:
     env = run(fake)
     assert (env.source_url, env.requested_ref, env.commit, env.tree) == (URL, "main", COMMIT, TREE)
-    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.1", "1")
+    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.2", "1")
     assert env.allowed_operations == ("clone",)
     assert (env.created_at, env.expires_at) == ("2026-11-29T12:00:00Z", "2026-11-29T13:00:00Z")
     assert env.finding_ids == ("LOW-THING",)
@@ -151,7 +151,7 @@ def test_the_scanner_is_called_with_an_argument_list_and_a_scrubbed_environment(
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1")
     run(fake)
     call = fake.calls()
-    assert call["argv"] == ["scan", URL, "--ref", "main", "--json"]
+    assert call["argv"] == ["scan", URL, "--ref", "main", "--runtime", "podman", "--json"]
     assert set(call["env"]) == {"PATH", "HOME", "LC_ALL"}
 
 
@@ -670,7 +670,7 @@ def test_settings_are_validated_and_configurable() -> None:
             "allowed_operations": ["clone"],
             "policy_version": "p7",
             "ttl_seconds": 60,
-            "bouncer_command": ["podman-wrapper", "bouncer"],
+            "bouncer_command": ["/usr/local/bin/podman-wrapper", "bouncer"],
         }
     )
     assert config.allowed_hosts == ("git.example.org",) and config.ttl_seconds == 60
@@ -678,6 +678,7 @@ def test_settings_are_validated_and_configurable() -> None:
     bad_settings: list[dict[str, Any]] = [
         {"unknown": 1},
         {"enabled": "yes"},
+        {"snyk": "yes"},
         {"ttl_seconds": 0},
         {"ttl_seconds": pc.MAX_TTL_SECONDS + 1},
         {"scan_timeout_seconds": True},
@@ -1250,12 +1251,21 @@ def test_the_scanner_identity_is_only_the_version_it_reports_a_documented_limit(
 
 
 def test_v111_clean_pass_and_unverified_builds(fake: Fake) -> None:
-    clean = doc(sandbox_only=False, scanner_version="1.1.1")
+    clean = doc(sandbox_only=False, scanner_version="1.1.2")
     fake.say(clean, 0)
-    assert run(fake).scanner_version == "1.1.1"
+    assert run(fake).scanner_version == "1.1.2"
     for reason in ("BUILD-UNVERIFIED-CARGO", "BUILD-UNVERIFIED-ANT", "SCAN-INCOMPLETE", "SANDBOX-ERROR"):
         fake.say({**clean, "reason_codes": [reason]}, 0)
         refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_runtime_config_defaults_to_podman_and_validates(fake: Fake) -> None:
+    assert pc.PrecheckConfig().runtime == "podman"
+    fake.say(doc(), 0)
+    run(fake, config=cfg(fake, runtime="auto"))
+    assert fake.calls()["argv"] == ["scan", URL, "--ref", "main", "--json"]
+    with pytest.raises(ConfigError, match=r"precheck\.runtime"):
+        pc.PrecheckConfig.from_mapping({"runtime": "kvm"})
 
 
 @pytest.mark.parametrize("value", [True, None, 0, "false"])
@@ -1331,3 +1341,67 @@ def test_precheck_changelog_fragments_preserve_entries() -> None:
         "Parse early scanner exits consistently and recognize all unverified build reasons (#736). "
         "Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.\n"
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_snyk_opt_in(fake: Fake, enabled: bool) -> None:
+    config = cfg(fake, checker_env_passthrough=("SNYK_TOKEN",))
+    if enabled:
+        config = replace(config, snyk=True)
+    run(fake, config=config, environ={"SNYK_TOKEN": "fixture"})
+    call = fake.calls()
+    assert call["argv"].count("--snyk") == int(enabled)
+    assert call["env"].get("SNYK_TOKEN") == ("fixture" if enabled else None)
+    assert pc.scanner_env(pc.PrecheckConfig(snyk=enabled), "/", {"SNYK_TOKEN": "fixture"}).get("SNYK_TOKEN") == (
+        "fixture" if enabled else None
+    )
+
+
+def test_default_scanner_ignores_caller_path(fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(fake.folder))
+    folder = Path.home() / ".local/bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(Path.home() / ".local", 0o700)
+    os.chmod(folder, 0o700)
+    trusted = Fake(folder)
+    run(fake, config=cfg(fake, bouncer_command=("bouncer",), checker_env_passthrough=("PATH",)))
+    assert not fake.was_run()
+    assert trusted.calls()["env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+
+
+def test_binary_trust(fake: Fake) -> None:
+    link = fake.folder / "link"
+    link.symlink_to(fake.script)
+    for path in (str(link), "./bouncer"):
+        refused(pc.R_START, fake, config=cfg(fake, bouncer_command=(path,)))
+        with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
+            pc.check_git(path)
+    for item in (fake.script, fake.folder):
+        item.chmod(0o720)
+        refused(pc.R_START, fake)
+        with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
+            pc.check_git(str(fake.script))
+        item.chmod(0o700)
+    assert not fake.was_run()
+
+
+@pytest.mark.parametrize(
+    ("mode", "private", "allowed"), [(0o775, True, True), (0o775, False, False), (0o777, True, False)]
+)
+def test_destination_ancestor_permissions(
+    fake: Fake, seam: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, private: bool, allowed: bool
+) -> None:
+    authority = verified_for(fake, seam)
+    ancestor = tmp_path / "ancestor"
+    parent = ancestor / "parent"
+    parent.mkdir(parents=True, mode=0o700)
+    ancestor.chmod(mode)
+    monkeypatch.setattr(pc.trust, "private_group", lambda gid: private)
+    dest = parent / "checkout"
+    if allowed:
+        assert get(fake, authority, dest).path == dest
+    else:
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            get(fake, authority, dest)
+        assert err.value.reason == pc.R_ACQUIRE
+        assert not dest.exists()

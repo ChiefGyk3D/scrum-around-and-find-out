@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from safo import bounded, output
+from safo import bounded, output, trust
 from safo.errors import ConfigError, SafoError
 
 SCHEMA_VERSION = 1
@@ -126,13 +126,15 @@ class PrecheckConfig:
     git_timeout_seconds: int = 300
     allowed_hosts: tuple[str, ...] = ("github.com",)
     allowed_operations: tuple[str, ...] = ("clone", "read")
-    scanner_pin: str = "1.1.1"
+    scanner_pin: str = "1.1.2"
+    runtime: str = "podman"
     policy_version: str = "1"
     ttl_seconds: int = 3600
     # Names (never values) copied from the caller's environment into the scanner's, which otherwise gets only PATH, an
     # empty temporary HOME and LC_ALL. EACH NAME WIDENS THE TRUST BOUNDARY: a container socket variable lets the
     # scanned repository's sandbox talk to that daemon. Default: none.
     checker_env_passthrough: tuple[str, ...] = ()
+    snyk: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> PrecheckConfig:
@@ -149,6 +151,8 @@ class PrecheckConfig:
     def validate(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ConfigError("precheck.enabled must be true or false")
+        if not isinstance(self.snyk, bool):
+            raise ConfigError("precheck.snyk must be true or false")
         _check_str_tuple("bouncer_command", self.bouncer_command, minimum=1)
         for name in ("scan_timeout_seconds", "git_timeout_seconds"):
             value = getattr(self, name)
@@ -167,6 +171,8 @@ class PrecheckConfig:
             raise ConfigError(f"precheck.allowed_operations: each must be one of {', '.join(KNOWN_OPERATIONS)}")
         if not isinstance(self.scanner_pin, str) or not VERSION.fullmatch(self.scanner_pin):
             raise ConfigError("precheck.scanner_pin must be a version string")
+        if not isinstance(self.runtime, str) or self.runtime not in ("podman", "docker", "codespace", "auto"):
+            raise ConfigError("precheck.runtime must be one of podman, docker, codespace, auto")
         if not isinstance(self.policy_version, str) or not POLICY_VERSION.fullmatch(self.policy_version):
             raise ConfigError("precheck.policy_version must be a short plain string")
         _check_str_tuple("checker_env_passthrough", self.checker_env_passthrough, minimum=0)
@@ -379,10 +385,34 @@ def _check_operations(requested: Sequence[str], config: PrecheckConfig) -> tuple
 # ---------------------------------------------------------------------------------------------- scanner
 
 
+def _checked_binary(path: str, reason: str) -> str:
+    """Walk from / without symlinks or writable ancestors, including sticky directories."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise PrecheckRefusal(reason, "path")
+    binary = Path(path)
+    if ".." in binary.parts or binary.anchor != "/" or binary.parts[1:2] == ("tmp",):
+        raise PrecheckRefusal(reason, "path")
+    owners = {0, trust.effective_uid()}
+    try:
+        for component in (*reversed(binary.parents), binary):
+            info = component.lstat()
+            expected = stat.S_ISREG if component == binary else stat.S_ISDIR
+            if not expected(info.st_mode) or info.st_uid not in owners or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+                raise PrecheckRefusal(reason, "type, owner or mode")
+        if binary.resolve(strict=True) != binary or not os.access(binary, os.X_OK):
+            raise PrecheckRefusal(reason, "executable")
+    except (OSError, ValueError, RuntimeError):
+        raise PrecheckRefusal(reason, "path") from None
+    return str(binary)
+
+
 def scanner_env(config: PrecheckConfig, home: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """PATH, an empty temporary HOME, LC_ALL and the configured names; nothing else (no token, proxy or socket)."""
+    """Use a fixed system PATH and reserve SNYK_TOKEN for explicit host scans."""
     source = os.environ if environ is None else environ
-    env = {n: source[n] for n in ("PATH", *config.checker_env_passthrough) if n in source}
+    env = {n: source[n] for n in config.checker_env_passthrough if n != "SNYK_TOKEN" and n in source}
+    if config.snyk is True and "SNYK_TOKEN" in source:
+        env["SNYK_TOKEN"] = source["SNYK_TOKEN"]
+    env["PATH"] = os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)
     env["HOME"] = home
     env["LC_ALL"] = "C"
     return env
@@ -558,7 +588,15 @@ def run_check(
     requested_ref = _check_ref(ref)
     ops = _check_operations(operations, config)
 
-    argv = [*config.bouncer_command, "scan", source, "--ref", requested_ref, "--json"]
+    scanner, *args = config.bouncer_command
+    if scanner == "bouncer":
+        scanner = str(Path.home() / ".local/bin/bouncer")
+    argv = [_checked_binary(scanner, R_START), *args, "scan", source, "--ref", requested_ref]
+    if config.runtime != "auto":
+        argv.extend(["--runtime", config.runtime])
+    argv.append("--json")
+    if config.snyk:
+        argv.append("--snyk")
     home = tempfile.mkdtemp(prefix="safo-precheck-")  # an empty HOME, removed below: the scanner never sees ours
     try:
         code, out = _run_bounded(argv, scanner_env(config, home, environ), config.scan_timeout_seconds)
@@ -826,6 +864,7 @@ _GIT_HARDENING = (
     "filter.lfs.process=",
     "filter.lfs.clean=",
     "submodule.recurse=false",
+    "http.followRedirects=false",
     "fetch.recurseSubmodules=false",
     "transfer.fsckObjects=true",
     "advice.detachedHead=false",
@@ -857,16 +896,8 @@ def _git_env(git: str) -> dict[str, str]:
 
 
 def check_git(path: str) -> str:
-    """The configured git binary, or a refusal: absolute, a regular executable, not world-writable. No PATH lookup."""
-    if not isinstance(path, str) or not path or not os.path.isabs(path):
-        raise PrecheckRefusal(R_GIT, "path")
-    try:
-        info = os.stat(path)
-    except OSError:
-        raise PrecheckRefusal(R_GIT, "missing") from None
-    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK) or info.st_mode & stat.S_IWOTH:
-        raise PrecheckRefusal(R_GIT, "mode")
-    return path
+    """Validate the configured git executable without a PATH lookup."""
+    return _checked_binary(path, R_GIT)
 
 
 def acquire(
@@ -907,9 +938,46 @@ def acquire(
     if "file" in _PROTOCOLS.split(":"):
         prefix += ["-c", "protocol.file.allow=always"]
 
+    parent = dest.parent
+    owners = {0, trust.effective_uid()}
+    try:
+        for anc in (*reversed(parent.parents), parent):
+            ainfo = anc.lstat()
+            if (
+                not stat.S_ISDIR(ainfo.st_mode)
+                or ainfo.st_uid not in owners
+                or (ainfo.st_mode & trust.GROUP_OR_OTHER_WRITE and not trust._private_group_dir(ainfo, allowed=True))
+            ):
+                raise PrecheckRefusal(R_ACQUIRE, "untrusted or writable destination ancestor")
+        if parent.resolve(strict=True) != parent:
+            raise PrecheckRefusal(R_ACQUIRE, "symlinked destination parent")
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise PrecheckRefusal(R_ACQUIRE, "parent unavailable") from exc
+
+    try:
+        os.mkdir(dest.name, 0o700, dir_fd=parent_fd)
+        created = os.stat(dest.name, dir_fd=parent_fd, follow_symlinks=False)
+        dest_id = (created.st_dev, created.st_ino)
+    finally:
+        os.close(parent_fd)
+
+    def _same_dest(expected_id: tuple[int, int]) -> bool:
+        try:
+            st = dest.lstat()
+        except OSError:
+            return False
+        return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == expected_id
+
+    start_mono = time.monotonic()
+
     def git(*args: str, inside: bool = True) -> str:
+        if not _same_dest(dest_id):
+            raise PrecheckRefusal(R_ACQUIRE, "destination replaced")
         argv = [*prefix, *(["-C", str(dest)] if inside else []), *args]
         code, out = _run_bounded(argv, env, config.git_timeout_seconds)
+        if not _same_dest(dest_id):
+            raise PrecheckRefusal(R_ACQUIRE, "destination replaced")
         if code != 0:
             raise PrecheckRefusal(R_ACQUIRE, args[0])
         return out.decode("utf-8", "replace").strip()
@@ -918,7 +986,6 @@ def acquire(
         if git("rev-parse", "--verify", "--quiet", name) != expected:
             raise PrecheckRefusal(reason)
 
-    os.mkdir(dest, 0o700)
     ok = False
     try:
         git("init", "--quiet", "--template=", str(dest), inside=False)
@@ -932,17 +999,27 @@ def acquire(
             "origin",
             f"{envelope.commit}:{_REF}",
         )
+        # Re-check envelope expiry using elapsed wall time after fetch before checking out files.
+        elapsed = time.monotonic() - start_mono
+        post_now = (now + timedelta(seconds=elapsed)) if now is not None else None
+        verify(envelope, config, operations, now=post_now)
         # Before a single file is checked out: the fetched commit and its tree are the attested ones.
         check(f"{_REF}^{{commit}}", envelope.commit, R_COMMIT_MISMATCH)
         check(f"{envelope.commit}^{{tree}}", envelope.tree, R_TREE_MISMATCH)
+        # Re-check envelope expiry immediately before checkout.
+        elapsed = time.monotonic() - start_mono
+        verify(envelope, config, operations, now=(now + timedelta(seconds=elapsed)) if now is not None else None)
         git("checkout", "--quiet", "--detach", envelope.commit)
         check("HEAD^{commit}", envelope.commit, R_COMMIT_MISMATCH)
         check("HEAD^{tree}", envelope.tree, R_TREE_MISMATCH)
         git("remote", "remove", "origin")
         if git("remote"):
             raise PrecheckRefusal(R_REMOTE_LEFT)
+        # Final expiry verification before accepting checkout (otherwise finally cleans up dest).
+        elapsed = time.monotonic() - start_mono
+        verify(envelope, config, operations, now=(now + timedelta(seconds=elapsed)) if now is not None else None)
         ok = True
     finally:
-        if not ok:
-            shutil.rmtree(dest, ignore_errors=True)  # the exact directory this call created
+        if not ok and _same_dest(dest_id):
+            shutil.rmtree(dest, ignore_errors=True)  # only remove the exact directory inode this call created
     return Checkout(path=dest, commit=envelope.commit, tree=envelope.tree)
