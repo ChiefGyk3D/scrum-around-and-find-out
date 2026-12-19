@@ -1070,11 +1070,18 @@ class ApprovalUnavailable(Exception):
     """An approval check could not be completed."""
 
 
-def payload_client(payload: Mapping[str, Any]) -> str:
-    """The antigravity-cli client only when the host-side adapter said so exactly; anything else is Claude Code."""
+HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
+
+
+def payload_client(payload: Mapping[str, Any], env: Mapping[str, str] | None = None) -> str:
+    """The antigravity-cli client only when the trusted shim said so exactly through its launch environment.
+
+    Nothing in the JSON payload can select it: a `safo_client` key on stdin is attacker-reachable input and is ignored,
+    so a Claude Code payload can never turn on the Gemini aliases. Anything else is Claude Code."""
+    del payload
     return (
         dispatch_hooks.ANTIGRAVITY_CLIENT
-        if payload.get("safo_client") == dispatch_hooks.ANTIGRAVITY_CLIENT
+        if env is not None and env.get(HOST_CLIENT_ENV) == dispatch_hooks.ANTIGRAVITY_CLIENT
         else "claude-code"
     )
 
@@ -1696,7 +1703,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    client = payload_client(payload)
+    client = payload_client(payload, ctx.env)
     doc = load_or_degrade(
         ctx, args, deadline, run, payload["tool_input"], client
     )  # None after the visible degraded allow

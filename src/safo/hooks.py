@@ -571,8 +571,11 @@ def _pace_mode() -> str:
     return decision.mode if decision is not None else "unknown"
 
 
-def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:
+def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any], client: str = "claude-code") -> bool:
     agents = known_agents(doc, model) if model else []
+    if not agents and client == ANTIGRAVITY_CLIENT and antigravity_model(model):
+        # A Gemini dispatch spends no Claude Code quota, so Claude pace-routing does not apply to it.
+        return False
     return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
@@ -837,7 +840,7 @@ def check_dispatch(
     pace_route_error = False
     try:
         pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
-        claude = _claude_dispatch(doc, raw, tool_input)
+        claude = _claude_dispatch(doc, raw, tool_input, client)
         raw_type = tool_input.get("subagent_type")
         # A missing or non-text type is the Agent tool's default, general-purpose: the hook always cross-checks.
         subagent_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "general-purpose"

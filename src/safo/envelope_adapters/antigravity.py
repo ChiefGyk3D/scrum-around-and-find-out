@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -47,7 +48,51 @@ READ_ONLY_TOOLS = (
 # object) are unmapped, so they fail closed.
 SWARM_READ_ONLY_TOOLS = ("post_message", "read_board", "swarm_wait")
 SWARM_READ_ONLY_ACTIONS = ("status", "models")
-SWARM_DISPATCH_ACTIONS = ("add", "model", "kill", "title")
+_FORBIDDEN_WORKFLOW_MODEL = re.compile(r"(?<![a-z0-9])(opus|fable|gpt-6-sol)(?![a-z0-9])", re.IGNORECASE)
+RUN_WORKFLOW_KEYS = ("Description", "Script", "ScriptPath")
+
+
+def _nonempty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _swarm_action(args: dict[str, Any], cwd: str | None) -> Action:
+    from safo import cyber_tier, hooks
+
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    swarm_action = args.get("action")
+    if not isinstance(swarm_action, str):
+        return unknown
+    if swarm_action in SWARM_READ_ONLY_ACTIONS:
+        return Action(event="pre_action", kind="read_only", cwd=cwd)
+    if swarm_action == "title":
+        # UI metadata only: no worker is started and no model is chosen.
+        return Action(event="pre_action", kind="read_only", cwd=cwd) if _nonempty(args.get("title")) else unknown
+    if swarm_action == "kill":
+        # Worker termination, like manage_subagents kill: nothing is dispatched.
+        return Action(event="pre_action", kind="read_only", cwd=cwd) if _nonempty(args.get("name")) else unknown
+    if swarm_action == "model":
+        # Switching a worker's model needs no brief, but the new model must be an approved Gemini one.
+        model = args.get("model")
+        if _nonempty(args.get("name")) and hooks.antigravity_model(model) and not cyber_tier.names_cyber_tier(model):
+            return Action(event="pre_action", kind="read_only", cwd=cwd)
+        return unknown
+    if swarm_action == "add":
+        # An omitted model means the lead's own model (`inherit`); an explicit one is validated by the dispatch rules.
+        model = args.get("model")
+        if "model" not in args or model is None:
+            model = "inherit"
+        elif not isinstance(model, str):
+            model = "invalid-model"
+        return Action(
+            event="pre_action",
+            kind="dispatch",
+            cwd=cwd,
+            dispatch_prompt=string(args.get("brief")),
+            dispatch_model=model,
+        )
+    return unknown
+
 
 WRITE_TOOLS = (
     "write_file",
@@ -149,31 +194,32 @@ def action(payload: dict[str, Any]) -> Action:
     if tool in SWARM_READ_ONLY_TOOLS:
         return Action(event="pre_action", kind="unknown" if args_malformed else "read_only", cwd=cwd)
     if tool == "swarm":
-        swarm_action = args.get("action")
-        if args_malformed or not isinstance(swarm_action, str):
+        if args_malformed:
             return Action(event="pre_action", kind="unknown", cwd=cwd)
-        if swarm_action in SWARM_READ_ONLY_ACTIONS:
-            return Action(event="pre_action", kind="read_only", cwd=cwd)
-        if swarm_action in SWARM_DISPATCH_ACTIONS:
-            return Action(
-                event="pre_action",
-                kind="dispatch",
-                cwd=cwd,
-                dispatch_prompt=string(args.get("brief")),
-                dispatch_model=string(args.get("model")),
-            )
-        return Action(event="pre_action", kind="unknown", cwd=cwd)
+        return _swarm_action(args, cwd)
     if tool == "run_workflow":
-        parts = [text for key in ("Description", "Script", "ScriptPath") if (text := string(args.get(key)))]
-        if args_malformed or not parts:
+        # The schema has Description, Script, ScriptPath, Args, Cwd and WaitMsBeforeAsync, and no model: inner agents
+        # run on the lead's model, so the model is `inherit`. Exactly one of Script and ScriptPath is required, any
+        # present text field must be a string, and a script that names a forbidden model is refused.
+        texts = [args.get(key) for key in RUN_WORKFLOW_KEYS if key in args and args.get(key) is not None]
+        has_script, has_path = args.get("Script") is not None, args.get("ScriptPath") is not None
+        if (
+            args_malformed
+            or has_script == has_path
+            or not all(_nonempty(text) for text in texts)
+            or any(_FORBIDDEN_WORKFLOW_MODEL.search(str(text)) for text in texts)
+        ):
             return Action(event="pre_action", kind="unknown", cwd=cwd)
-        # The inner agents' models are not visible here, so no model is claimed: the dispatch rules then deny.
+        from safo import cyber_tier
+
+        if cyber_tier.names_cyber_tier(texts):
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
         return Action(
             event="pre_action",
             kind="dispatch",
             cwd=cwd,
-            dispatch_prompt="\n".join(parts),
-            dispatch_model=string(args.get("Model")),
+            dispatch_prompt="\n".join(str(text) for text in texts),
+            dispatch_model="inherit",
         )
 
     if tool == "run_command":

@@ -48,6 +48,7 @@ MAX_STDERR_BYTES = 65_536
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 120.0
 GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
 MIN_GUARD_TIMEOUT_ENV = 1
 MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
@@ -601,6 +602,10 @@ def _active_run(run_id: str, role: str) -> bool:
         return False
 
 
+def act_is_dispatch(payload: dict[str, Any]) -> bool:
+    return antigravity.action(payload).kind == "dispatch"
+
+
 def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
@@ -681,7 +686,6 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         }
     elif act.kind == "dispatch":
         translated["tool_name"] = "Agent"
-        translated["safo_client"] = "antigravity-cli"
         translated["tool_input"] = {
             "prompt": act.dispatch_prompt,
             "model": act.dispatch_model,
@@ -1173,10 +1177,14 @@ def main(
             guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
-            guard_env: Mapping[str, str] = proc_env
+            guard_env: dict[str, str] = dict(proc_env)
+            # The client identity travels only in the launch environment the shim controls, never in the JSON.
+            guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
+                if act_is_dispatch(payload):
+                    guard_env[HOST_CLIENT_ENV] = "antigravity-cli"
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
-                guard_env = {**proc_env, GUARD_TIMEOUT_ENV: str(clamped_timeout)}
+                guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
             result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
 
             if event == "pre-tool":

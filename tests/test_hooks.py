@@ -2553,17 +2553,74 @@ def test_antigravity_model_rejects_non_strings(value: object) -> None:
 
 
 @pytest.mark.parametrize(
-    ("payload", "expected"),
+    ("payload", "env", "expected"),
     [
-        ({"safo_client": "antigravity-cli"}, "antigravity-cli"),
-        ({}, "claude-code"),
-        ({"safo_client": "Antigravity-CLI"}, "claude-code"),
-        ({"safo_client": ["antigravity-cli"]}, "claude-code"),
-        ({"safo_client": None}, "claude-code"),
-        ({"tool_input": {"safo_client": "antigravity-cli"}}, "claude-code"),
+        ({}, {"SAFO_HOST_CLIENT": "antigravity-cli"}, "antigravity-cli"),
+        ({}, {}, "claude-code"),
+        ({}, {"SAFO_HOST_CLIENT": "Antigravity-CLI"}, "claude-code"),
+        ({}, {"SAFO_HOST_CLIENT": ""}, "claude-code"),
+        # Untrusted JSON can never select the client, whatever it carries.
+        ({"safo_client": "antigravity-cli"}, {}, "claude-code"),
+        ({"safo_client": "antigravity-cli"}, None, "claude-code"),
+        ({"tool_input": {"safo_client": "antigravity-cli"}}, {}, "claude-code"),
     ],
 )
-def test_only_the_exact_host_client_marker_selects_antigravity(payload: dict[str, Any], expected: str) -> None:
+def test_only_the_trusted_launch_environment_selects_antigravity(
+    payload: dict[str, Any], env: dict[str, str] | None, expected: str
+) -> None:
     from safo.modes.hooks import payload_client
 
-    assert payload_client(payload) == expected
+    assert payload_client(payload, env) == expected
+
+
+def _agy_dispatch_input(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    from safo.envelope_adapters import antigravity
+
+    act = antigravity.action({"hookEventName": "PreToolUse", "cwd": "/w", "toolCall": {"name": tool, "args": args}})
+    assert act.kind == "dispatch"
+    return {"prompt": act.dispatch_prompt, "model": act.dispatch_model, "subagent_type": act.dispatch_agent_type}
+
+
+AGY_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code work"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "allowed"),
+    [
+        ("swarm", {"action": "add", "brief": AGY_BRIEF}, True),
+        ("swarm", {"action": "add", "brief": AGY_BRIEF, "model": "pro"}, True),
+        ("swarm", {"action": "add", "brief": AGY_BRIEF, "model": "opus"}, False),
+        ("swarm", {"action": "add", "brief": AGY_BRIEF, "model": ""}, False),
+        ("swarm", {"action": "add", "brief": AGY_BRIEF, "model": 5}, False),
+        ("swarm", {"action": "add", "brief": "no discipline"}, False),
+        ("run_workflow", {"Description": AGY_BRIEF, "Script": "print(1)"}, True),
+        ("run_workflow", {"Description": AGY_BRIEF, "ScriptPath": "/w/flow.py"}, True),
+        ("run_workflow", {"Description": "no discipline", "Script": "print(1)"}, False),
+    ],
+)
+def test_swarm_and_workflow_dispatch_end_to_end(tool: str, args: dict[str, Any], allowed: bool) -> None:
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, _agy_dispatch_input(tool, args), True, client="antigravity-cli")
+    assert (safo_hooks.decide(verdict, "block") != "deny") is allowed, verdict.rules
+    if allowed:
+        assert safo_hooks.NO_MODEL not in verdict.rules
+
+
+def test_spoofed_json_client_marker_is_ignored_and_gemini_alias_denied() -> None:
+    from safo.modes.hooks import payload_client
+
+    payload = {"tool_name": "Agent", "safo_client": "antigravity-cli", "tool_input": {"model": "pro"}}
+    client = payload_client(payload, {})
+    assert client == "claude-code"
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": AGY_BRIEF, "model": "pro"}, False, client=client)
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_gemini_alias_is_not_claude_pace_routed_for_antigravity_only() -> None:
+    doc = parse_agents(agents_dict())
+    assert safo_hooks._claude_dispatch(doc, "pro", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "inherit", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "pro", {}) is True
+    assert safo_hooks._claude_dispatch(doc, "opus", {}, "antigravity-cli") is True

@@ -170,6 +170,25 @@ def test_pre_tool_explicit_allow_and_warning_context(tmp_path: Path) -> None:
     assert parse_out(proc3) == {"decision": "allow", "reason": "merge via safo-ship"}
 
 
+def test_client_identity_travels_only_in_the_trusted_launch_environment(tmp_path: Path) -> None:
+    echo = write_fake_guard(
+        tmp_path,
+        "echo.py",
+        "import json, os, sys\n"
+        "seen = json.loads(sys.stdin.read())\n"
+        'note = os.environ.get("SAFO_HOST_CLIENT", "none") + "/" + str("safo_client" in seen)\n'
+        'emit(json.dumps({"systemMessage": note}))',
+    )
+    dispatch = pre_tool_payload("swarm", {"action": "add", "brief": "b", "model": "flash"})
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(dispatch)))
+    assert out["reason"] == "antigravity-cli/False"
+    # A non-dispatch tool never claims the client, and a caller-supplied value is scrubbed.
+    plain = json.dumps(pre_tool_payload())
+    spoof = {"SAFO_HOST_CLIENT": "antigravity-cli"}
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], plain, extra_env=spoof))
+    assert out["reason"] == "none/False"
+
+
 def test_pre_tool_silent_allow_flag_vs_default_fail_closed(tmp_path: Path) -> None:
     silent = write_fake_guard(tmp_path, "silent.py", "import sys; sys.exit(0)")
 
@@ -708,11 +727,23 @@ def test_native_orchestration_tool_translation() -> None:
     )
     assert event is not None
     assert event["tool_name"] == "Agent"
-    assert event["safo_client"] == "antigravity-cli"
+    assert "safo_client" not in event
     assert event["tool_input"]["prompt"] == "b" and event["tool_input"]["model"] == "flash"
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", {"action": "add", "brief": "b"}), {})
+    assert event is not None and event["tool_input"]["model"] == "inherit"
     event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": "s"}), {})
     assert event is not None
-    assert event["tool_input"]["model"] is None and event["tool_input"]["prompt"] == "s"
+    assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "s"
+    for name, args in (
+        ("swarm", {"action": "kill", "name": "w"}),
+        ("swarm", {"action": "title", "title": "t"}),
+        ("swarm", {"action": "model", "name": "w", "model": "pro"}),
+    ):
+        assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
+    with pytest.raises(agyhook.PayloadError):
+        agyhook.translate_payload(
+            "pre-tool", pre_tool_payload("swarm", {"action": "model", "name": "w", "model": "opus"}), {}
+        )
 
 
 def test_external_worker_without_conversation_or_run_id() -> None:

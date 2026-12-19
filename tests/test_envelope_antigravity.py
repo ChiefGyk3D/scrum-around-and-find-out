@@ -364,19 +364,70 @@ def test_swarm_native_tools_fail_closed_on_malformed_args() -> None:
         assert action(pre_tool_fixture("swarm", bad_args)).kind == "unknown", bad_args
 
 
-def test_swarm_mutating_actions_are_dispatch_with_brief_and_model() -> None:
-    for value in ("add", "model", "kill", "title"):
-        act = action(pre_tool_fixture("swarm", {"action": value, "brief": "issue: o/r#1", "model": "flash"}))
-        assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", "issue: o/r#1", "flash"), value
-    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": 5, "model": ["pro"]}))
-    assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", None, None)
+def test_swarm_add_is_dispatch_and_omitted_model_inherits() -> None:
+    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": "issue: o/r#1", "model": "flash"}))
+    assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", "issue: o/r#1", "flash")
+    for args in ({"action": "add", "brief": "b"}, {"action": "add", "brief": "b", "model": None}):
+        act = action(pre_tool_fixture("swarm", args))
+        assert (act.kind, act.dispatch_model) == ("dispatch", "inherit"), args
+    # An explicit model is never defaulted: empty and non-string values stay invalid for the dispatch rules.
+    assert action(pre_tool_fixture("swarm", {"action": "add", "brief": "b", "model": ""})).dispatch_model == ""
+    assert action(pre_tool_fixture("swarm", {"action": "add", "brief": "b", "model": 5})).dispatch_model == (
+        "invalid-model"
+    )
+    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": 5, "model": "opus"}))
+    assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", None, "opus")
 
 
-def test_run_workflow_is_dispatch_and_claims_no_model() -> None:
-    act = action(pre_tool_fixture("run_workflow", {"Description": "d", "Script": "print(1)", "ScriptPath": "/x.py"}))
+def test_swarm_kill_and_title_are_non_dispatch_with_valid_args() -> None:
+    assert action(pre_tool_fixture("swarm", {"action": "kill", "name": "w-1"})).kind == "read_only"
+    assert action(pre_tool_fixture("swarm", {"action": "title", "title": "Swarm"})).kind == "read_only"
+    for args in (
+        {"action": "kill"},
+        {"action": "kill", "name": 5},
+        {"action": "kill", "name": "  "},
+        {"action": "title"},
+        {"action": "title", "title": ["x"]},
+        {"action": "title", "title": ""},
+    ):
+        assert action(pre_tool_fixture("swarm", args)).kind == "unknown", args
+
+
+def test_swarm_model_switch_needs_an_approved_gemini_model_and_no_brief() -> None:
+    for model in ("flash", "pro", "inherit", "flash_lite", "gemini-3.1-pro"):
+        args = {"action": "model", "name": "w-1", "model": model}
+        assert action(pre_tool_fixture("swarm", args)).kind == "read_only", model
+    for bad in ("opus", "fable", "gpt-6-sol", "", None, 5, ["pro"], "unknown-model"):
+        bad_args: dict[str, Any] = {"action": "model", "name": "w-1", "model": bad}
+        assert action(pre_tool_fixture("swarm", bad_args)).kind == "unknown", bad
+    assert action(pre_tool_fixture("swarm", {"action": "model", "name": "w-1"})).kind == "unknown"
+    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "pro"})).kind == "unknown"
+
+
+WORKFLOW_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code"
+
+
+def test_run_workflow_is_dispatch_and_inherits_the_model() -> None:
+    act = action(pre_tool_fixture("run_workflow", {"Description": WORKFLOW_BRIEF, "Script": "print(1)"}))
     assert act.kind == "dispatch"
-    assert act.dispatch_prompt == "d\nprint(1)\n/x.py"
-    assert act.dispatch_model is None
+    assert act.dispatch_prompt == f"{WORKFLOW_BRIEF}\nprint(1)"
+    assert act.dispatch_model == "inherit"
+    act = action(pre_tool_fixture("run_workflow", {"Description": "d", "ScriptPath": "/x.py"}))
+    assert (act.kind, act.dispatch_prompt) == ("dispatch", "d\n/x.py")
     assert action(pre_tool_fixture("run_workflow", {"Script": "s"})).dispatch_prompt == "s"
-    for args in ({}, {"Script": 5}, {"Description": ""}, {"Cwd": "/x"}):
+    for args in (
+        {},
+        {"Script": 5},
+        {"Description": ""},
+        {"Description": 5, "Script": "s"},
+        {"Cwd": "/x"},
+        {"Description": "d", "Script": "s", "ScriptPath": "/x.py"},
+        {"Description": "d"},
+        {"Script": "s", "ScriptPath": 5},
+        {"Script": "agent(model='opus')"},
+        {"Script": "agent(model='Fable')"},
+        {"Description": "use gpt-6-sol", "Script": "s"},
+        {"Script": "s", "Description": "daybreak tier"},
+    ):
         assert action(pre_tool_fixture("run_workflow", args)).kind == "unknown", args
+    assert action(pre_tool_fixture("run_workflow", {"Script": "if able = 1"})).kind == "dispatch"
