@@ -8,10 +8,11 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from safo import multipool, pace
+from safo import multipool, pace, poolguard
 from safo.cyber_tier import CYBER_CLASSES, may_use_cyber_tier
 
 RESETS = 1_800_000_000.0
@@ -172,6 +173,92 @@ def agy_payload_bytes(
     if captured_at is not None:
         doc["captured_at"] = captured_at
     return json.dumps(doc).encode("utf-8")
+
+
+def test_only_fresh_windows_with_resets_use_history(tmp_path: Path) -> None:
+    now = at(50)
+    stale = now - pace.STALE_SECONDS - 1
+    weekly = multipool.WindowUsage(6, RESETS, pace.WEEK_SECONDS, now)
+    with patch("safo.multipool.highwater.clamp", return_value=100) as clamp:
+        for five in (
+            multipool.WindowUsage(6, now + 3600, multipool.FIVE_HOUR_SECONDS, stale),
+            multipool.WindowUsage(6, None, multipool.FIVE_HOUR_SECONDS, now),
+        ):
+            reading = multipool.evaluate_pool_reading(
+                "codex-general", "codex", weekly=weekly, five_hour=five, now=now, state_dir=tmp_path
+            )
+            assert reading.mode == "lockdown" and not reading.available
+            clamp.assert_called_once_with(tmp_path, "codex-general", "weekly", 6, RESETS, now)
+            clamp.reset_mock()
+        reading = multipool.evaluate_pool_reading(
+            "codex-general",
+            "codex",
+            weekly=multipool.WindowUsage(6, RESETS, pace.WEEK_SECONDS, stale),
+            five_hour=None,
+            now=now,
+            state_dir=tmp_path,
+        )
+        assert reading.reason == "stale"
+        clamp.assert_not_called()
+
+
+def test_claude_readers_share_weekly_and_five_hour_history() -> None:
+    now = at(50)
+    path = pace.default_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_claude_cache(path, weekly_used=38, five_used=100, now=now)
+    assert pace.read_decision(now=now).mode == "lockdown"
+    write_claude_cache(path, weekly_used=6, five_used=3, now=now)
+    usage = poolguard.read_pool_usage(poolguard.Config(), now, str(Path.home()))
+    assert usage["claude-code"] == {"weekly": 38, "five_hour": 100}
+    reading = multipool.read_claude_usage(now=now)
+    assert reading.weekly is not None and reading.weekly.used_percent == 38
+    assert reading.mode == "lockdown"
+
+
+def test_antigravity_epoch_reset() -> None:
+    now = at(50)
+    doc = json.loads(agy_payload_bytes(now=now, captured_at=now))
+    bucket = doc["command"]["data"]["groups"][0]["buckets"][1]
+    del bucket["reset_time"]
+    bucket["resets_at"] = RESETS
+    result = multipool.parse_antigravity_usage(json.dumps(doc).encode(), now)["agy-gemini"]
+    assert result.weekly is not None and result.weekly.resets_at == RESETS
+
+
+def test_usage_high_water_precedes_pool_decisions(tmp_path: Path) -> None:
+    claude = tmp_path / "claude.json"
+    codex = tmp_path / "codex"
+    cyber = tmp_path / "cyber.json"
+    agy = tmp_path / "agy.json"
+    start = at(20)
+    for delta, used, expected in [(0, 38, 38), (0, 6, 38), (-60, 6, 38), (60, 6, 38), (pace.WEEK_SECONDS, 2, 2)]:
+        now = start + delta
+        resets = RESETS + delta
+        write_claude_cache(claude, weekly_used=used, five_used=used + 1, now=now, resets=resets)
+        write_claude_cache(cyber, weekly_used=used, five_used=used + 1, now=now, resets=resets)
+        write_codex_rollout(codex, weekly_used=used, five_used=used + 1, now=now, resets_wk=resets)
+        agy.write_bytes(
+            agy_payload_bytes(
+                gemini_5h_rem=1 - (used + 1) / 100,
+                gemini_wk_rem=1 - used / 100,
+                now=now,
+                captured_at=now,
+                resets_wk=resets,
+            )
+        )
+        agy.chmod(0o600)
+        readings = multipool.collect_pool_readings(
+            claude_cache=claude, codex_home=codex, codex_cyber_cache=cyber, agy_cache=agy, now=now
+        )
+        for pool in ("claude-code", "codex-general", "codex-cyber", "agy-gemini"):
+            reading = readings[pool]
+            assert reading.weekly is not None and reading.weekly.used_percent == expected
+            assert reading.five_hour is not None and reading.five_hour.used_percent == expected + 1
+            assert reading.weekly_pace == expected / 20
+            assert reading.mode == pace._raw_mode(expected / 20, expected, 20, False)
+        third = readings["agy-sonnet-3p"]
+        assert third.weekly is not None and third.weekly.used_percent == 50
 
 
 # -- Claude reader ----------------------------------------------------------------------------------------------------
