@@ -132,8 +132,40 @@ GIT_SAFE_URL_PREFIXES = ("https://", "git@github.com:")
 GIT_CONFIG_BAD_KEYS = _names(
     """
     sshcommand fsmonitor hookspath gitproxy uploadpack receivepack vcs proxy worktree twohead octopus driver
-    askpass recurse
+    askpass recurse pager editor
     """
+)
+# (section, key) pairs that run a program or a driver: a content filter, a diff or merge driver, a signing program.
+# Section `diff` and `merge` carry a subsection (the driver name) that is not part of the pair.
+GIT_CONFIG_BAD_PAIRS = frozenset(
+    {
+        ("filter", "smudge"),
+        ("filter", "clean"),
+        ("filter", "process"),
+        ("diff", "textconv"),
+        ("diff", "command"),
+        ("diff", "external"),
+        ("merge", "driver"),
+        ("gpg", "program"),
+        ("gpg", "defaultkeycommand"),
+    }
+)
+GIT_CREDENTIAL_HELPERS = frozenset(
+    {
+        "",
+        '""',
+        "store",
+        "cache",
+        "libsecret",
+        "osxkeychain",
+        "manager",
+        "manager-core",
+        "!/usr/bin/gh auth git-credential",
+        "!/usr/local/bin/gh auth git-credential",
+    }
+)
+GIT_TODO_VERBS = _names(
+    "pick p reword r edit e squash s fixup f drop d break b label l reset t merge m update-ref u noop"
 )
 _PARENT_SEGMENT = re.compile(r"(?:^|/)\.\.(?:/|$)")
 GIT_GLOBAL_LONG = _names(
@@ -244,7 +276,7 @@ _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CON
 # GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
-    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL)(?![A-Za-z0-9_])"
+    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME)(?![A-Za-z0-9_])"
 )
 # Names that, when inherited from the guard's own environment, defeat the agent root fast path. PAGER, EDITOR, VISUAL
 # and SSH_ASKPASS are left out here (a desktop sets them for the owner) but are still caught in the command text.
@@ -1500,10 +1532,153 @@ class Checker:
                 return False
         if any(_GIT_INHERITED_BAD.match(name) for name in os.environ):
             return False
+        if not self.git_home_ok():
+            return False
         skip = self.git_strategy_skip(sub, rest)
         if skip is None or not self.agent_git_args(sub, rest):
             return False
+        if not self.git_repo_ok(base):
+            return False
+        if sub == "rebase":
+            return self.git_rebase_ok(base)
         return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
+
+    def git_home_ok(self) -> bool:
+        """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
+        the home this guard was told about would make git read a file the guard never checked."""
+        env_home = os.environ.get("HOME")
+        if env_home and os.path.realpath(env_home) != os.path.realpath(self.home):
+            return False
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            return os.path.isabs(xdg) and os.path.realpath(xdg) == xdg and xdg != "/"
+        return True
+
+    def git_config_paths(self, base: str) -> list[tuple[str, bool]] | None:
+        """Every configuration file git reads for this work tree, each with a flag that is True for a file inside the
+        repository (which an attacker may have written). None when the repository layout cannot be trusted."""
+        local = self.git_dir_config_paths(base)
+        if local is None:
+            return None
+        paths = [(path, True) for path in local]
+        paths.append((posixpath.join(self.home, ".gitconfig"), False))
+        paths.append((posixpath.join(self.home, ".config", "git", "config"), False))
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            paths.append((posixpath.join(xdg, "git", "config"), False))
+        paths.append(("/etc/gitconfig", False))
+        return paths
+
+    def git_hooks_ok(self, base: str) -> bool:
+        """No hook git could run: the hooks folder of the common git dir and of the git dir may be missing or hold
+        only `*.sample` files; a symlink, an executable file or anything unreadable fails closed."""
+        dirs = self.git_dirs(base)
+        if dirs is None:
+            return False
+        for folder in dict.fromkeys(posixpath.join(d, "hooks") for d in dirs):
+            try:
+                mode = os.lstat(folder).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if not stat.S_ISDIR(mode):
+                return False  # a symlink or a file where the hooks folder belongs
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".sample"):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111:
+                            return False
+            except OSError:
+                return False
+        return True
+
+    @staticmethod
+    def git_rebase_file(folder: int, name: str) -> str:
+        """Read a bounded regular file relative to the open rebase directory."""
+        limit = 256 * 1024
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValueError("invalid rebase state file")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(limit + 1)
+            if len(data) != info.st_size or b"\x00" in data:
+                raise ValueError("invalid rebase state contents")
+            return data.decode("utf-8")
+        finally:
+            os.close(fd)
+
+    def git_rebase_ok(self, base: str) -> bool:
+        """Only resume a merge-backend sequence with a complete, non-executing todo list."""
+        dirs = self.git_dirs(base)
+        if dirs is None:
+            return False
+        gitdir = dirs[1]
+        try:
+            try:
+                os.lstat(posixpath.join(gitdir, "rebase-apply"))
+            except FileNotFoundError:
+                pass
+            else:
+                return False  # the apply backend has a different state format
+            try:
+                folder = os.open(
+                    posixpath.join(gitdir, "rebase-merge"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+            except FileNotFoundError:
+                return True
+            try:
+                if not re.fullmatch(r"[0-9]+\n?", self.git_rebase_file(folder, "end")):
+                    return False
+                for name in ("git-rebase-todo", "done"):
+                    try:
+                        contents = self.git_rebase_file(folder, name)
+                    except FileNotFoundError:
+                        if name == "done":
+                            continue
+                        return False
+                    for line in contents.split("\n"):
+                        words = line.split(maxsplit=1)
+                        if words and not words[0].startswith("#") and words[0].lower() not in GIT_TODO_VERBS:
+                            return False
+                return True
+            finally:
+                os.close(folder)
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def git_entry_bad(section: str, key: str, value: str, repo: bool) -> bool:
+        """The parser folds dotted and quoted subsections into the same base section."""
+        if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
+            return True
+        if (section, key) in GIT_CONFIG_BAD_PAIRS:
+            return True
+        if section == "credential" and key == "helper":
+            return repo or value not in GIT_CREDENTIAL_HELPERS
+        return repo and section == "url"
+
+    def git_repo_ok(self, base: str) -> bool:
+        """The checks every agent root git command gets: the hooks folders and every configuration file (no program, no
+        filter, no include). `pull_remote_ok` judges the remote URLs on top of this."""
+        if not self.git_hooks_ok(base):
+            return False
+        paths = self.git_config_paths(base)
+        if paths is None:
+            return False
+        for path, repo in paths:
+            entries = self.git_config_file(path)
+            if entries is None:
+                return False
+            for section, _sub_section, key, value in entries:
+                if self.git_entry_bad(section, key, value, repo):
+                    return False
+        return True
 
     @staticmethod
     def git_strategy_skip(sub: str, rest: list[Word]) -> set[int] | None:
@@ -1591,6 +1766,11 @@ class Checker:
                 if head is None:
                     return None
                 section, sub_section, rest = head.group(1).lower(), head.group(2) or "", head.group(3).strip()
+                if head.group(2) is None and "." in section:
+                    # old style `[remote.origin]`: git reads the text after the first dot as the subsection
+                    section, _, sub_section = head.group(1).partition(".")
+                    section = section.lower()
+                    sub_section = sub_section.lower()
                 if not rest or rest[0] in "#;":
                     continue
             key = _CONFIG_KEY.match(rest)
@@ -1599,9 +1779,9 @@ class Checker:
             entries.append((section, sub_section, key.group(1).lower(), (key.group(2) or "").strip()))
         return entries
 
-    def git_dir_config_paths(self, base: str) -> list[str] | None:
-        """The configuration files of the work tree at `base`: the common git dir's `config` and the worktree one.
-        None when the layout is not a plain `.git` directory or a `.git` file naming a real, symlink-free git dir."""
+    def git_dirs(self, base: str) -> tuple[str, str] | None:
+        """The (common git dir, git dir) of the work tree at `base`, or None when the layout is not a plain `.git`
+        directory or a `.git` file naming a real, symlink-free git dir."""
         dot = posixpath.join(base, ".git")
         try:
             mode = os.lstat(dot).st_mode
@@ -1633,7 +1813,14 @@ class Checker:
                 return None
             if os.path.realpath(common) != common:
                 return None
-        return [posixpath.join(common, "config"), posixpath.join(gitdir, "config.worktree")]
+        return common, gitdir
+
+    def git_dir_config_paths(self, base: str) -> list[str] | None:
+        """The configuration files of the work tree at `base`: the common git dir's `config` and the worktree one."""
+        dirs = self.git_dirs(base)
+        if dirs is None:
+            return None
+        return [posixpath.join(dirs[0], "config"), posixpath.join(dirs[1], "config.worktree")]
 
     def pull_remote_ok(self, base: str, rest: list[Word], skip: set[int]) -> bool:
         """`git pull` fetches from a remote: the first plain word must be a remote NAME (never a URL, a path or a
@@ -1643,25 +1830,23 @@ class Checker:
         positional: list[str] = []
         for n, word in enumerate(rest):
             if word.text == "--":
-                break
+                return False  # no real pull needs it, and git would read the next word as a remote or a URL
             if n not in skip and not word.text.startswith("-"):
                 positional.append(word.text)
         name = positional[0] if positional else ""
         if name and not _REMOTE_NAME.match(name):
             return False
-        local = self.git_dir_config_paths(base)
-        if local is None:
+        paths = self.git_config_paths(base)
+        if paths is None:
             return False
-        paths = [*local, posixpath.join(self.home, ".gitconfig"), posixpath.join(self.home, ".config", "git", "config")]
-        paths.append("/etc/gitconfig")
         remotes: dict[str, list[str]] = {}
         branch_remotes: list[str] = []
-        for path in paths:
+        for path, repo in paths:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
+                if self.git_entry_bad(section, key, value, repo):
                     return False
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):
