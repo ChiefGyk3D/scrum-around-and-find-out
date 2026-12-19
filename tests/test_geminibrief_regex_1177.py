@@ -108,3 +108,32 @@ def test_anchored_regex_with_trailing_punctuation_is_prose(tail: str) -> None:
 )
 def test_spliced_options_with_trailing_punctuation_stay_blocked(command: str) -> None:
     assert GEMINI_PAID in dict(findings(command, prose=True))
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["$(" * 1300 + ")", "$a " * 1000, "$a" * 1300, "$(" * 1999 + ")", "'" * 4000, '"$X"' * 1000, "${" * 1300 + "}"],
+)
+def test_adversarial_expansions_scan_in_linear_time(line: str) -> None:
+    assert len(line) <= LINE_CAP
+    start = perf_counter()
+    relevant(line, prose=True)
+    findings(line, prose=True)
+    elapsed = perf_counter() - start
+
+    assert elapsed < 0.25
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$(" * 600 + "approve" + ")" * 600,
+        "$(" * 600 + "which x --paid" + ")" * 600,
+        "$(" * 600 + ") approve",
+        "$a" * 600 + "sk",
+        "$(echo $(echo $(approve)))",
+        "$BIN " * 300 + "paid",
+    ],
+)
+def test_nested_expansion_bypasses_stay_blocked_when_deep(command: str) -> None:
+    assert GEMINI_PAID in dict(findings(command, prose=True))

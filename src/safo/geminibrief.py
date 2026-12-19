@@ -1049,10 +1049,12 @@ _SIMPLE_EXPANSION = r"\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])"
 _BRACE_BODY = r"\{([^{}\s]*)\}"
 _WORD_RUN = r"[\w./-]+"
 _EXPANSION_CLOSE = {"(": ")", "{": "}", "'": "'"}
-_ADJACENT_RISK = (
-    r"[\s|;&()<>`'\"]*(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-])"
+_ADJACENT_SEPARATORS = r"[\s|;&()<>`'\"]"
+_ADJACENT_BODY = (
+    r"(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-])"
     r"|(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-]))"
 )
+_ADJACENT_RISK = _ADJACENT_SEPARATORS + "*" + _ADJACENT_BODY
 
 
 _RISK_OPTION_TEXT = r"(?<![\w-])(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-]))"
@@ -1131,10 +1133,19 @@ def _collapsed(text: str) -> str:
     wildcard, then every quote and backslash goes. A standalone expansion is kept as it is."""
     text = re.sub(r"\$'([^']*)'|\$\"([^\"]*)\"", lambda m: m.group(1) or m.group(2) or "", text)
 
+    size = len(text)
+
     def glue(m: re.Match[str]) -> str:
         # quotes around the expansion are skipped: `"$BIN" x` stands alone, `a"$X"sk` is glued to its word
-        before = text[: m.start()].rstrip("'\"\\")[-1:]
-        after = text[m.end() :].lstrip("'\"\\")[:1]
+        # #1177: walk by offset, never copying the prefix or suffix of the line for each match.
+        left = m.start() - 1
+        while left >= 0 and text[left] in "'\"\\":
+            left -= 1
+        right = m.end()
+        while right < size and text[right] in "'\"\\":
+            right += 1
+        before = text[left] if left >= 0 else ""
+        after = text[right] if right < size else ""
         if any(c and (c.isalnum() or c in "_-") for c in (before, after)):
             return _WILD
         return m.group(0)
@@ -1142,16 +1153,36 @@ def _collapsed(text: str) -> str:
     return _dequoted(re.sub(_GLUED_WORDS, glue, text))
 
 
+_ACTION_WORDS = ("ask", "approve", "paid", "paid-dryrun")
+_ACTION_WORD_RUN = r"[\w\0-]+"
+
+
+def _separator_ends(text: str) -> list[int]:
+    """For each offset, where the run of separators starting there ends (the offset itself when none), in one pass."""
+    ends = list(range(len(text) + 1))
+    for run in re.finditer(_ADJACENT_SEPARATORS + "+", text):
+        ends[run.start() : run.end()] = [run.end()] * (run.end() - run.start())
+    return ends
+
+
+def _action_at(text: str, pos: int) -> bool:
+    """Whether a risk action word, or a word that may expand to one (its wildcards read as any letters), starts at
+    offset `pos`."""
+    token = re.compile(_ACTION_WORD_RUN).match(text, pos)
+    if token is None:
+        return False
+    # adjacent wildcards match the same words as one, so merge them (keeps the shape small and the match fast)
+    parts = re.sub(_WILD + "+", _WILD, token.group(0)).split(_WILD)
+    if sum(len(part) for part in parts) > 12:
+        return False
+    shape = re.compile("[A-Za-z-]*".join(re.escape(part) for part in parts), re.IGNORECASE)
+    return any(shape.fullmatch(word) for word in _ACTION_WORDS)
+
+
 def _action_after(text: str, end: int) -> bool:
     """Whether a risk action word, or a word that may expand to one (its wildcards read as any letters), directly
     follows offset `end`, past whitespace, quotes and the shell separators."""
-    pos = re.compile(r"[\s|;&()<>`'\"]*").match(text, end)
-    token = re.compile(r"[\w\0-]+").match(text, pos.end() if pos else end)
-    if token is None:
-        return False
-    parts = [re.escape(part) for part in token.group(0).split(_WILD)]
-    shape = re.compile("[A-Za-z-]*".join(parts), re.IGNORECASE)
-    return any(shape.fullmatch(word) for word in ("ask", "approve", "paid", "paid-dryrun"))
+    return _action_at(text, _separator_ends(text)[end])
 
 
 def _adjacent_length(norm: str) -> int:
@@ -1161,7 +1192,7 @@ def _adjacent_length(norm: str) -> int:
     if not spans:
         return 0
     flags = re.IGNORECASE
-    adjacent = re.compile(_ADJACENT_RISK, flags)
+    body = re.compile(_ADJACENT_BODY, flags)
     risk_option = re.compile(_RISK_OPTION_TEXT, flags)
     action = re.compile(_RISK_ACTION_TEXT, flags)
 
@@ -1169,25 +1200,51 @@ def _adjacent_length(norm: str) -> int:
         """A risk option in the text as written or with every quote and backslash removed (`--pa"i"d` is `--paid`)."""
         return bool(risk_option.search(text) or risk_option.search(_dequoted(text)))
 
+    # #1177: a separator run is skipped once per offset and each end is judged once. Among the spans that share an
+    # end and a kind of check, the first in order (the earliest start) holds every later one as a suffix, so it
+    # matches whenever any of them would; the later ones are never sliced or searched again.
+    def adjacent_at(text: str) -> Callable[[int], bool]:
+        sep_ends = _separator_ends(text)
+        seen: dict[int, bool] = {}
+
+        def adjacent(end: int) -> bool:
+            pos = sep_ends[end]
+            if pos not in seen:
+                seen[pos] = body.match(text, pos) is not None
+            return seen[pos]
+
+        return adjacent
+
+    adjacent = adjacent_at(norm)
+    judged: set[tuple[int, bool]] = set()
     for start, end, kind in spans:
-        if adjacent.match(norm, end):
+        if adjacent(end):
             return max(1, end - start)
-        inner = norm[start:end]
-        if (kind == -1 or inner.startswith(("$(", "${", "$'", "{"))) and (
-            option(inner) or (kind != -1 and action.search(inner))
-        ):
-            return max(1, end - start)
+        if kind == -1 or norm.startswith(("$(", "${", "$'", "{"), start):
+            key = (end, kind == -1)
+            if key in judged:
+                continue
+            judged.add(key)
+            inner = norm[start:end]
+            if option(inner) or (kind != -1 and action.search(inner)):
+                return max(1, end - start)
     # the same adjacency on the dequoted line, for an action split by quotes (`$BIN as"k"`); adjacency only
     plain = _dequoted(norm)
     if plain != norm:
+        adjacent_plain = adjacent_at(plain)
         for start, end, _ in sorted(set(_built_spans(plain))):
-            if adjacent.match(plain, end):
+            if adjacent_plain(end):
                 return max(1, end - start)
     # an action word that expansions glued inside it build (`a$'s'k`, `a${E}sk`, `as$X`): the collapsed view, adjacency
     collapsed = _collapsed(norm)
     if collapsed != plain:
+        sep_ends = _separator_ends(collapsed)
+        actions: dict[int, bool] = {}
         for start, end, _ in sorted(set(_built_spans(collapsed))):
-            if _action_after(collapsed, end):
+            pos = sep_ends[end]
+            if pos not in actions:
+                actions[pos] = _action_at(collapsed, pos)
+            if actions[pos]:
                 return max(1, end - start)
     # order-free: a risk option anywhere on the line, before or after a built word (`set -- --paid; "$BIN" "$@"`)
     start, end, _ = min(spans, key=lambda span: span[1])
