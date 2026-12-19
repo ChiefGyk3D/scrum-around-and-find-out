@@ -255,6 +255,7 @@ replaced are gone.
 - [Done-means-verified](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Done-means-verified)
 - [Access-planning](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Access-planning)
 - [Act-then-report](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Act-then-report)
+- [Audit chain](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Audit-chain) ([docs/audit-chain.md](docs/audit-chain.md))
 - [Security-findings](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Security-findings)
 - [Orchestrator](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Orchestrator)
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
