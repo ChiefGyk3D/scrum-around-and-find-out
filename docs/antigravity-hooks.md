@@ -28,7 +28,7 @@ Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
 - `provider` is read only from `SAFO_PROVIDER` (`anthropic`, `openai`, `google`, `local`); it is never inferred from the client name.
 - `session_id` is the validated `rootConversationId` (falling back to `conversationId` only when `rootConversationId` is absent).
 - `role` checks `SAFO_ENVELOPE_VERSION` (default `"1"`; any other value yields `"unknown"`). When `SAFO_ROLE` is `"worker"`, `"reviewer"`, or `"publisher"`, the adapter accepts it with source `"launcher"`. `SAFO_ROLE=lead`, any invalid value, or an absent `SAFO_ROLE` yields `("unknown", "none")` so controls take their strict path; payload conversation IDs never grant `worker`.
-- Tool classification maps `run_command` to `shell`, `write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content` to `file_write`, `invoke_subagent` to `dispatch`, and an explicit allowlist of 17 read-only and non-mutating UI/coordination tools (plus `manage_task` only when `Action` is `"list"`, `"status"`, or `"kill"`) to `read_only`. Unmapped tools (such as `run_workflow`, `swarm`, and `manage_task` with `Action="send_input"` or any other value) return `kind="unknown"`.
+- Tool classification maps `run_command` to `shell`, `write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content` to `file_write`, `invoke_subagent` to `dispatch`. The read-only allowlist includes `update_steps` and `ask_question`. Only `list` and `status` qualify for `manage_task`, and only `list` qualifies for `manage_subagents`. Other actions, including `kill`, return `unknown`, as do `define_subagent`, `send_message`, and `schedule`.
 
 When translating to Claude-compatible guard stdin, `safo-agy-hook` sets `"agent_id"` only when the launcher envelope role is `"worker"` or `"reviewer"` (never for lead, publisher, unknown, differing payload conversation IDs, or text inside a prompt).
 
@@ -36,8 +36,8 @@ When translating to Claude-compatible guard stdin, `safo-agy-hook` sets `"agent_
 
 The adapter matches the `name` field in `toolCall` against exact names of the form `mcp__basic-memory__<tool>`. When `name` is absent, it also accepts `mcp_server` set to `basic-memory` and `mcp_tool` set to one of the short names below. The hook shim still requires a named call. Other MCP servers and unlisted tools return `unknown` and the shim denies the call.
 
-- `read_only` covers `read_note`, `search_notes`, `recent_activity`, `list_directory`, `list_memory_projects`, `build_context`, `canvas`, `read_content`, and `view_note`.
-- `file_write` covers `write_note`, `edit_note`, `move_note`, `delete_note`, and `sync_changes`. The adapter collects all string values from `path`, `file_path`, `identifier`, `destination_path`, and `folder` in `args`. The shim denies writes with no target or multiple distinct targets, including moves with distinct source and destination paths.
+- `read_only` covers `bm_project_list`, `bm_list`, `bm_read`, `bm_search`, `bm_recent`, `bm_context`, `read_note`, `search_notes`, `recent_activity`, `list_directory`, `list_memory_projects`, `build_context`, `read_content`, and `view_note`.
+- `file_write` covers `bm_write`, `bm_edit`, `bm_move`, `bm_delete`, `bm_canvas`, `canvas`, `write_note`, `edit_note`, `move_note`, `delete_note`, and `sync_changes`. The adapter collects all string values from `path`, `file_path`, `identifier`, `destination_path`, and `folder` in `args`. The shim denies writes with no target or multiple distinct targets, including moves with distinct source and destination paths.
 
 ## Payload translation
 

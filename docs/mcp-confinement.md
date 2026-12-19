@@ -7,6 +7,13 @@ the home directory, its ancestors, and sensitive folders such as `.ssh` and `.co
 Only trusted ancestors and private user groups may have write access. The server can read, change and delete files there.
 Keep credentials, unrelated files and host sockets out of it.
 
+The data directory cannot equal, contain or sit inside a system executable
+directory or the resolved backend directory. The wrapper checks open directory
+descriptors, then closes them and passes a pathname to the backend. A process
+that can rename or replace path components between validation and the mount
+can change what gets mounted. Keep the path and its ancestors under trusted
+control throughout launch, including processes running as your user.
+
 ```text
 safo-mcp-wrap --backend bwrap|podman --data-dir DIR [--image IMAGE] [--env KEY=VAL] [--dry-run] -- CMD ARGS
 ```
@@ -21,6 +28,15 @@ still carry a sensitive value.
 
 Bubblewrap clears the inherited environment and runs the server offline.
 The data directory is the only writable host mount and keeps its host path.
+The wrapper limits virtual address space per process with `RLIMIT_AS`
+(default 512 MiB). It imposes no process count limit. Both an explicit
+`--pids-limit` and a non-None `pids_limit` in Python are rejected, including
+during a dry run. Linux counts threads across the real user ID for
+`RLIMIT_NPROC`, so it cannot provide a per-server limit.
+Bubblewrap has no built-in cgroup PID limit. For a strict fork-bomb cap,
+use Podman with PID limits enforced or run the wrapper in an external
+cgroup with `pids.max` set, such as a systemd unit with `TasksMax=`.
+
 For example, preview a server installed under `/usr/bin` using an existing
 data directory in the current workspace.
 
@@ -31,7 +47,15 @@ safo-mcp-wrap --backend bwrap --data-dir "$PWD/mcp-data" --dry-run \
 
 ## Podman
 
-Podman uses `--userns=keep-id` and `--network=none`. The host data directory
+The wrapper runs rootless Podman with the global option
+`--default-mounts-file=/dev/null` before `run`. This selects an empty list
+instead of automatic host mounts from user or system `mounts.conf` files.
+Changing `CONTAINERS_CONF` alone would leave that separate lookup in place.
+Podman versions that reject the option stop the launch. The wrapper never
+retries without it.
+
+Podman receives `--pids-limit` (default 64) for the container. Supply a
+positive integer to override it. Podman uses `--userns=keep-id` and `--network=none`. The host data directory
 appears at `/data` inside the container. Supply a locally available image with an explicit tag
 other than `latest` or a SHA-256 digest. Prefer a digest because tags can move.
 
@@ -42,5 +66,11 @@ safo-mcp-wrap --backend podman --data-dir "$PWD/mcp-data" \
 
 Replace the example image, executable and storage option with those for your
 server. Check the paths in the preview, then remove `--dry-run` to launch it.
+
+## Backend trust
+
 Install the backend in a system binary directory under `/usr/local/bin`, `/usr/bin`, or `/bin`.
+The resolved executable must keep its backend name in one of those directories.
+Root must own the executable and every ancestor directory. None may allow
+group or other writes. The wrapper rejects setuid and setgid executables.
 Invalid settings or a missing backend stop the launch with exit code 2.

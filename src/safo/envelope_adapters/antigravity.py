@@ -50,18 +50,29 @@ WRITE_TOOLS = (
 WRITE_PATH_KEYS = ("Path", "TargetFile", "path", "file_path")
 
 MCP_READ_ONLY_TOOLS = (
+    "mcp__basic-memory__bm_project_list",
+    "mcp__basic-memory__bm_list",
+    "mcp__basic-memory__bm_read",
+    "mcp__basic-memory__bm_search",
+    "mcp__basic-memory__bm_recent",
+    "mcp__basic-memory__bm_context",
     "mcp__basic-memory__read_note",
     "mcp__basic-memory__search_notes",
     "mcp__basic-memory__recent_activity",
     "mcp__basic-memory__list_directory",
     "mcp__basic-memory__list_memory_projects",
     "mcp__basic-memory__build_context",
-    "mcp__basic-memory__canvas",
     "mcp__basic-memory__read_content",
     "mcp__basic-memory__view_note",
 )
 
 MCP_WRITE_TOOLS = (
+    "mcp__basic-memory__bm_write",
+    "mcp__basic-memory__bm_edit",
+    "mcp__basic-memory__bm_move",
+    "mcp__basic-memory__bm_delete",
+    "mcp__basic-memory__bm_canvas",
+    "mcp__basic-memory__canvas",
     "mcp__basic-memory__write_note",
     "mcp__basic-memory__edit_note",
     "mcp__basic-memory__move_note",

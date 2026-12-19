@@ -11,6 +11,7 @@ import pwd
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -39,27 +40,53 @@ class McpConfineConfig:
     timeout_s: float | None
     image: str | None = None
     memory_mb: int = 512
-    pids_limit: int = 64
+    pids_limit: int | None = None
 
 
-def _data_directory(value: Path | str) -> str:
+def _data_directory(value: Path | str, binary: str) -> str:
     path = Path(value)
     if path == Path("/") or path.anchor != "/" or ".." in path.parts or any(c in str(path) for c in ',"\x00\r\n'):
         raise ValueError("expected an absolute directory safe for a bind mount")
-    for home in {Path.home(), Path(pwd.getpwuid(os.geteuid()).pw_dir)}:
-        if home.is_relative_to(path) or any(path.is_relative_to(home / name) for name in _SENSITIVE):
-            raise ValueError("refusing the home directory, its ancestors or sensitive data")
+    refusal = "refusing the home directory, its ancestors or sensitive data"
+    homes = {Path.home(), Path(pwd.getpwuid(os.geteuid()).pw_dir)}
+    homes |= {Path(os.path.realpath(home)) for home in homes}
+    protected = homes | {parent for home in homes for parent in home.parents}
+    secrets = {home / name for home in homes for name in _SENSITIVE}
+    secrets |= {Path(os.path.realpath(secret)) for secret in secrets}
+    overlap = "data directory overlaps an executable directory"
+    executable_dirs = {Path(directory) for directory in trust.SYSTEM_EXECUTABLE_DIRS}
+    if Path(binary).is_absolute():
+        executable_dirs.add(Path(binary).parent)
+    executable_dirs |= {directory.resolve() for directory in executable_dirs}
+    for candidate in (path, Path(os.path.realpath(path))):
+        if any(candidate.is_relative_to(d) or d.is_relative_to(candidate) for d in executable_dirs):
+            raise ValueError(overlap)
+        if candidate in protected or any(candidate.is_relative_to(secret) for secret in secrets):
+            raise ValueError(refusal)
     # Check each open descriptor, including the leaf. Sticky shared parents like /tmp
     # are acceptable, but a shared directory must never be the writable mount.
     fd = os.open("/", trust._DIR_FLAGS)
     try:
         trust._check_directory(fd)
+        opened = set()
         for part in path.parts[1:]:
             child = os.open(part, trust._DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
             trust._check_directory(fd, allow_private_group=True)
-        info = os.fstat(fd)
+            info = os.fstat(fd)
+            opened.add((info.st_dev, info.st_ino))
+        # Bind mounts can give the same directory unrelated canonical names.
+        # Only the leaf must avoid home and its parents. No component may be a secret.
+        if any(os.path.samestat(info, os.stat(directory)) for directory in protected):
+            raise ValueError(refusal)
+        for directory in secrets | executable_dirs:
+            try:
+                metadata = directory.stat()
+            except FileNotFoundError:
+                continue
+            if (metadata.st_dev, metadata.st_ino) in opened:
+                raise ValueError(overlap if directory in executable_dirs else refusal)
         if info.st_uid != os.geteuid() or (
             info.st_mode & trust.GROUP_OR_OTHER_WRITE and not trust._private_group_dir(info, True)
         ):
@@ -69,7 +96,7 @@ def _data_directory(value: Path | str) -> str:
     return str(path)
 
 
-def _validate(config: McpConfineConfig, backend: str) -> str:
+def _validate(config: McpConfineConfig, backend: str, binary: str) -> str:
     if config.backend != backend:
         raise ValueError("unexpected confinement backend")
     if (
@@ -81,16 +108,22 @@ def _validate(config: McpConfineConfig, backend: str) -> str:
         raise ValueError("expected a nonempty command without NUL bytes")
     if config.timeout_s is not None and (not math.isfinite(config.timeout_s) or config.timeout_s <= 0):
         raise ValueError("timeout must be positive and finite")
-    if any(type(limit) is not int or limit <= 0 for limit in (config.memory_mb, config.pids_limit)):
+    if backend == "bwrap" and config.pids_limit is not None:
+        raise ValueError("--pids-limit is supported only by Podman")
+    if (
+        type(config.memory_mb) is not int
+        or config.memory_mb <= 0
+        or (config.pids_limit is not None and (type(config.pids_limit) is not int or config.pids_limit <= 0))
+    ):
         raise ValueError("memory and process limits must be positive integers")
     for key, value in config.env.items():
         if not _KEY.fullmatch(key) or _CREDENTIAL.fullmatch(key) or "\x00" in value:
             raise ValueError("invalid or credential-bearing environment setting")
-    return _data_directory(config.data_dir)
+    return _data_directory(config.data_dir, binary)
 
 
 def build_bwrap_command(config: McpConfineConfig, *, binary: str = "bwrap") -> list[str]:
-    data = _validate(config, "bwrap")
+    data = _validate(config, "bwrap", binary)
     argv = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--clearenv"]
     for directory in ("/usr", "/bin", "/lib", "/lib64"):
         if directory != "/lib64" or Path(directory).exists():
@@ -102,11 +135,13 @@ def build_bwrap_command(config: McpConfineConfig, *, binary: str = "bwrap") -> l
 
 
 def build_podman_command(config: McpConfineConfig, *, binary: str = "podman") -> list[str]:
-    data = _validate(config, "podman")
+    data = _validate(config, "podman", binary)
     if not config.image or not _IMAGE.fullmatch(config.image) or config.image.lower().endswith(":latest"):
         raise ValueError("expected an image with an explicit non-latest tag or SHA-256 digest")
     argv = [
         binary,
+        # Global Podman option. containers.conf alone does not disable mounts.conf.
+        "--default-mounts-file=/dev/null",
         "run",
         "-i",
         "--rm",
@@ -116,7 +151,7 @@ def build_podman_command(config: McpConfineConfig, *, binary: str = "podman") ->
         "--security-opt=no-new-privileges:true",
         "--userns=keep-id",
         "--network=none",
-        f"--pids-limit={config.pids_limit}",
+        f"--pids-limit={config.pids_limit if config.pids_limit is not None else 64}",
         f"--memory={config.memory_mb}m",
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m",
         f"--mount=type=bind,src={data},dst=/data,rw",
@@ -133,9 +168,31 @@ DEFAULT_TIMEOUT_S = 3600.0
 
 
 def _bwrap_rlimits(memory_mb: int) -> None:
-    """Apply virtual memory and file-size bounds in the child before execing bwrap."""
+    """Apply a virtual memory bound in the child before execing bwrap."""
     mem_bytes = memory_mb * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+
+
+def _backend_binary(name: str) -> str:
+    candidate = shutil.which(name)
+    if candidate is None or os.path.dirname(candidate) not in trust.SYSTEM_EXECUTABLE_DIRS:
+        raise ValueError(f"{name} is unavailable")
+    path = Path(candidate).resolve(strict=True)
+    if path.name != name or str(path.parent) not in trust.SYSTEM_EXECUTABLE_DIRS:
+        raise ValueError(f"untrusted {name} path")
+    # Execute only the canonical path checked here. Unlike data paths, even
+    # sticky writable directories are forbidden for launcher binaries.
+    for parent in reversed(path.parents):
+        info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+            raise ValueError(f"untrusted {name} directory")
+    info = os.lstat(path)
+    if info.st_uid != 0:
+        raise ValueError(f"{name} executable must be owned by root")
+    trust._judge(info, allow_root=True)
+    if info.st_mode & (stat.S_ISUID | stat.S_ISGID) or not os.access(path, os.X_OK):
+        raise ValueError(f"unsafe {name} executable")
+    return str(path)
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
@@ -145,7 +202,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--image")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--memory-mb", type=int, default=512)
-    parser.add_argument("--pids-limit", type=int, default=64)
+    parser.add_argument("--pids-limit", type=int, help="Podman only (default 64)")
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -170,15 +227,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             args.pids_limit,
         )
         build = build_bwrap_command if args.backend == "bwrap" else build_podman_command
-        command = build(config)
+        binary = args.backend if args.dry_run else _backend_binary(args.backend)
+        command = build(config, binary=binary)
         if args.dry_run:
             # Keep output.line's workflow-command escaping from breaking JSON.
             output.write(sys.stdout, json.dumps(command).replace("::", r"\u003a\u003a"))
             return 0
-        binary = shutil.which(args.backend)
-        if binary is None or os.path.dirname(binary) not in trust.SYSTEM_EXECUTABLE_DIRS:
-            raise ValueError(f"{args.backend} is unavailable")
-        command[0] = binary
         if args.backend == "podman" and os.geteuid() == 0:
             raise ValueError("Podman requires a non-root user")
         # Keep stdio inherited. Only the launcher gets host runtime settings.

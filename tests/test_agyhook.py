@@ -380,11 +380,11 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     read_out = parse_out(run_shim(argv, json.dumps(pre_tool_payload("read_file", {"Path": "/workspace/demo/a.py"}))))
     assert read_out == {"decision": "allow"}
 
-    for tool in ("update_steps", "ask_question", "manage_subagents", "define_subagent", "send_message", "schedule"):
+    for tool in ("update_steps", "ask_question"):
         proc = run_shim(argv, json.dumps(pre_tool_payload(tool, {})))
         assert parse_out(proc) == {"decision": "allow"}, tool
         assert proc.stderr == b""
-    for value in ("list", "status", "kill"):
+    for value in ("list", "status"):
         proc = run_shim(argv, json.dumps(pre_tool_payload("manage_task", {"Action": value})))
         assert parse_out(proc) == {"decision": "allow"}, value
         assert proc.stderr == b""
@@ -396,10 +396,18 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     )
     unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", sys.executable, str(allow_all)]
     denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
-    for tool_name in ("run_workflow", "swarm", "BrandNewTool"):
+    for tool_name in (
+        "run_workflow",
+        "swarm",
+        "BrandNewTool",
+        "manage_subagents",
+        "define_subagent",
+        "send_message",
+        "schedule",
+    ):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
         assert out == denied, tool_name
-    for args in ({}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
+    for args in ({}, {"Action": "kill"}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload("manage_task", args))))
         assert out == denied, args
 

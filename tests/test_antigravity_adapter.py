@@ -20,7 +20,12 @@ def _pre_tool(**call: object) -> Action:
         "list_directory",
         "list_memory_projects",
         "build_context",
-        "canvas",
+        "bm_project_list",
+        "bm_list",
+        "bm_read",
+        "bm_search",
+        "bm_recent",
+        "bm_context",
         "read_content",
         "view_note",
     ],
@@ -31,7 +36,22 @@ def test_basic_memory_read(tool: str) -> None:
     assert _pre_tool(mcp_server="basic-memory", mcp_tool=tool) == expected
 
 
-@pytest.mark.parametrize("tool", ["write_note", "edit_note", "move_note", "delete_note", "sync_changes"])
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "bm_write",
+        "bm_edit",
+        "bm_move",
+        "bm_delete",
+        "bm_canvas",
+        "canvas",
+        "write_note",
+        "edit_note",
+        "move_note",
+        "delete_note",
+        "sync_changes",
+    ],
+)
 def test_basic_memory_write(tool: str) -> None:
     args = {"folder": "notes", "path": "a", "identifier": "b", "file_path": "c", "destination_path": "d"}
     expected = Action(event="pre_action", kind="file_write", cwd="/workspace", paths=("a", "c", "b", "d", "notes"))
@@ -45,6 +65,9 @@ def test_basic_memory_write(tool: str) -> None:
     "call",
     [
         {"name": "mcp__evil__exec"},
+        {"name": "bm_list"},
+        {"name": "mcp__evil__bm_list"},
+        {"name": "mcp__basic-memory__bm_list_extra"},
         {"name": "mcp__evil__read_note"},
         {"name": "mcp__basic-memory__read_note_extra"},
         {"name": "mcp__basic-memory__exec"},
