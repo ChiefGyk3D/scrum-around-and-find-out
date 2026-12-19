@@ -53,8 +53,8 @@ What it does, in order, and stops at the first refusal with NO codex call (exit 
    never falls back to another model (the Daybreak fallback is not active; only the owner decides one).
 5. Writes a `started` row to `~/.local/state/safo/codex-runs.jsonl` BEFORE codex starts (no row, no run), then a
    `finished` row with the same `run` id: ts, class, model, sandbox, tier, confined, exit, codex_exit, seconds,
-   prompt_bytes, prompt_sha256. Never the prompt, never the output text. If the closing row cannot be written the exit
-   is 50, never 0.
+   prompt_bytes, prompt_sha256 and the out path for successful security runs. Never the prompt or output text.
+   If the closing row cannot be written the exit is 50, never 0.
 6. Prints one summary line on standard output with the result path (the final message, under
    `~/.local/state/safo/codex-runs/`, mode 0600).
 
@@ -243,6 +243,7 @@ class _Parser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="safo-codex-run", allow_abbrev=False, add_help=True)
+    parser.add_argument("--reviewed-commit", metavar="SHA", help="record the reviewed commit for a security run")
     parser.add_argument("--class", dest="cls", required=True, choices=sorted(SPECS))
     parser.add_argument("--prompt-file", required=True)
     parser.add_argument("--attach", action="append", default=[], metavar="FILE")
@@ -268,6 +269,10 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
         raise CodexRunError(f"at most {MAX_ATTACHMENTS} attachments are allowed; nothing was run")
     if not 1 <= args.timeout <= MAX_TIMEOUT:
         raise CodexRunError(f"--timeout must be 1 to {MAX_TIMEOUT} seconds; nothing was run")
+    if args.reviewed_commit is not None and (
+        args.cls != "security" or not re.fullmatch("[0-9a-f]{40}", args.reviewed_commit)
+    ):
+        raise CodexRunError("--reviewed-commit requires class security and 40 lowercase hexadecimal digits")
     if args.cls in NEEDS_WORKTREE and not args.worktree:
         raise CodexRunError(f"class {args.cls} needs --worktree; nothing was run")
     if args.cls not in NEEDS_WORKTREE and args.worktree:
@@ -1357,13 +1362,13 @@ def open_ledger(home: str) -> int:
     try:
         fd = os.open(
             os.path.join(folder, LEDGER_NAME),
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
             stat.S_IRUSR | stat.S_IWUSR,
         )
     except OSError as err:
         raise CodexRunError(f"the ledger cannot be opened ({err.strerror}); nothing was run") from None
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid() or st.st_mode & 0o022:
         os.close(fd)
         raise CodexRunError("the ledger is not a plain private file; nothing was run")
     return fd
@@ -1380,6 +1385,7 @@ def ledger_row(
     run: str,
     status: str,
     confined: bool,
+    reviewed_commit: str | None = None,
     cpu_slice: str | None = None,
 ) -> dict[str, object]:
     """Counts, names and a hash. Never the prompt, never the output. Two rows per run share `run`: `started` (written
@@ -1401,6 +1407,8 @@ def ledger_row(
         "prompt_bytes": len(prompt.data),
         "prompt_sha256": prompt.sha256,
     }
+    if reviewed_commit is not None:
+        row["reviewed_commit"] = reviewed_commit
     if cpu_slice is not None:
         row["cpu_slice"] = cpu_slice
     return row
@@ -1715,6 +1723,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
                     run=run_id,
                     status="started",
                     confined=confined,
+                    reviewed_commit=args.reviewed_commit,
                     cpu_slice=cfg.cpu_slice,
                 ),
             )
@@ -1755,8 +1764,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
             run=run_id,
             status="finished",
             confined=confined,
+            reviewed_commit=args.reviewed_commit,
             cpu_slice=cfg.cpu_slice,
         )
+        if cls == "security" and final == EXIT_OK:
+            row["out"] = result
         try:
             append_row(ledger, row)
         except OSError:
