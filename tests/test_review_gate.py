@@ -302,6 +302,11 @@ def test_commands(repo: Path, command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls/1171/comments",
+        "gh api repos/a/post-find/pulls -H 'X-Note: -f text'",
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls/1171/reviews",
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls",
+        "timeout 10 gh api repos/a/b--input--field--raw-field-XPOST-F/pulls",
         "gh pr list",
         "echo 'gh pr create'",
         "git status",
@@ -314,6 +319,28 @@ def test_commands(repo: Path, command: str) -> None:
 )
 def test_unrelated(command: str) -> None:
     assert gate.evaluate_hook_event(event(Path("/missing"), command)) is None
+
+
+@pytest.mark.parametrize("prefix", ["", "timeout -k 2 10 "])
+@pytest.mark.parametrize(
+    "endpoint", ["repos/ChiefGyk3D/scrum-around-and-find-out/pulls", "graphql", "createPullRequest"]
+)
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "-X POST",
+        "-XPOST",
+        "--method=POST",
+        "-f x=y",
+        "-Fx=y",
+        "'-f' x=y",
+        "--field=x=y",
+        "--raw-field x=y",
+        "--input data",
+    ],
+)
+def test_api_mutations(prefix: str, endpoint: str, flag: str) -> None:
+    assert decision(Path("/missing"), f"{prefix}gh api {endpoint} {flag}") == "deny"
 
 
 @pytest.mark.parametrize(

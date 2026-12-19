@@ -532,7 +532,7 @@ def _attachment_path(path: str, home: str) -> tuple[Path, str]:
 
 def _read_attachment(source: Path, remaining: int) -> bytes:
     """Use the descriptor walk shared with trusted config reads, with root-owned files allowed."""
-    fd, before = trust._open_checked(source, allow_root=True)
+    fd, before = trust._open_checked(source, allow_private_group=True, allow_root=True, allow_private_group_file=True)
     try:
         if before.st_nlink != 1 or os.readlink(f"/proc/self/fd/{fd}") != str(source):
             raise CodexRunError("attachment must have one verified path; nothing was run")
@@ -1417,10 +1417,22 @@ def ledger_row(
 def append_row(fd: int, row: Mapping[str, object]) -> None:
     import json
 
-    line = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    view = memoryview(payload)
     fcntl.flock(fd, fcntl.LOCK_EX)
     try:
-        os.write(fd, line)
+        size = os.fstat(fd).st_size
+        written = 0
+        try:
+            while written < len(payload):
+                count = os.write(fd, view[written:])
+                if count == 0:
+                    raise OSError("zero-byte ledger write")
+                written += count
+            os.fsync(fd)
+        except BaseException:
+            os.ftruncate(fd, size)
+            raise
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
