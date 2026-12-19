@@ -23,19 +23,20 @@ Consecutive dots and path separators are invalid.
 The resolver checks the root-owned, read-only system policy in `/etc/safo`
 first. A trusted `/etc/safo/policy.yaml` takes precedence over
 `~/.config/safo/policy.yaml`. Only an absent system file allows the user
-path for that name, even if other system policies exist.
+path for that name. If the system directory exists, every entry must pass
+the audit before fallback. If the requested file appears during the audit,
+the resolver refuses the lookup.
 
 Every directory from the filesystem root through `/etc/safo` must belong to
 root. The target `/etc/safo` directory and each system file must not be
 group- or world-writable; root-owned sticky directories (such as `/tmp`) are
 allowed only for intermediate ancestor components. Each system file must be a
 regular file owned by root with exactly one hard link.
-The fallback file must belong to the effective user and pass the private
-file checks. Neither lookup follows symbolic links.
+The fallback file must belong to the effective user, have exactly one hard
+link, and pass the private file checks. Neither lookup follows symbolic links.
 
 `status` reports `absent`, `trusted` or `unsafe`. An unexpected entry such as
-a subdirectory makes the directory audit unsafe. `resolve` checks just the
-requested name and reports `system`, `user` or `missing` on success.
+a subdirectory makes the directory audit unsafe. `resolve` reports `system`, `user` or `missing` on success.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -48,6 +49,20 @@ The commands check metadata. When loading content, the reader uses the
 verified file descriptor and refuses a file that changes during the read
 or exceeds the default limit of 65,536 bytes. A refusal never authorizes
 fallback to the user copy.
+
+## Reading JSON policies
+
+`read_policy_bytes()` is the raw transport primitive. It checks the file and
+returns its source and bytes without interpreting the contents.
+
+JSON policy consumers must use `read_policy_json()`. It reads through
+`read_policy_bytes()`, parses with `safo.bounded.loads(raw, MAX_POLICY_BYTES)`,
+and returns the source and a JSON object. It refuses malformed UTF-8 or JSON,
+duplicate keys, non-finite numbers, non-object roots and files over 65,536 bytes.
+
+Before applying a policy, validate the object against a closed schema. Reject
+unknown fields, missing required fields and invalid types or values. Stop on
+any read, parse or validation error, even if a user copy exists.
 
 ## Separation of duties
 

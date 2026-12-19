@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -14,10 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from safo import output, trust
+from safo import bounded, output, trust
 from safo.errors import ConfigError
 
 SYSTEM_DIR = Path("/etc/safo")
+MAX_POLICY_BYTES = 65_536
 Scope = Literal["system", "user"]
 
 
@@ -31,7 +33,7 @@ class SystemPolicyError(ValueError):
 
 @dataclass(frozen=True)
 class PolicySource:
-    """Diagnostic metadata only. Use read_policy_bytes for the actual contents."""
+    """Diagnostic metadata only. Use read_policy_json for JSON policies."""
 
     path: Path
     scope: Scope
@@ -106,10 +108,41 @@ def _file(parent: int, name: str, scope: Scope) -> Iterator[tuple[int, os.stat_r
             info = os.fstat(fd)
             _check_system(info, directory=False)
         else:
-            info = trust._check_file(fd)
+            try:
+                info = trust._check_file(fd)
+            except ConfigError as exc:
+                raise SystemPolicyError(str(exc)) from None
+            if info.st_nlink != 1:
+                raise SystemPolicyError("user policy must have exactly one link")
         yield fd, info
     finally:
         os.close(fd)
+
+
+def _audit_entries(parent: int) -> tuple[list[str], str | None]:
+    """Collect trusted names and the first refusal on the already checked directory."""
+    files: list[str] = []
+    reason = None
+    for name in sorted(os.listdir(parent)):
+        try:
+            _validate(name)
+            with _file(parent, name, "system") as opened:
+                if opened is None:
+                    raise SystemPolicyError("policy disappeared during audit")
+                files.append(name)
+        except SystemPolicyError as exc:
+            reason = reason or exc.reason
+    return files, reason
+
+
+def _check_fallback(parent: int, filename: str) -> None:
+    files, reason = _audit_entries(parent)
+    if reason:
+        raise SystemPolicyError(reason)
+    # A file can appear after listdir took its snapshot.
+    with _file(parent, filename, "system") as opened:
+        if filename in files or opened is not None:
+            raise SystemPolicyError("system policy appeared during audit")
 
 
 @contextmanager
@@ -124,6 +157,8 @@ def _resolve(
                 continue
             with _file(parent, filename, scope) as opened:
                 if opened is None:
+                    if scope == "system":
+                        _check_fallback(parent, filename)
                     continue
                 fd, info = opened
                 source = PolicySource(
@@ -145,9 +180,9 @@ def resolve_policy_file(filename: str, *, user_dir: Path, system_dir: Path = SYS
 
 
 def read_policy_bytes(
-    filename: str, *, user_dir: Path, limit: int = 65536, system_dir: Path = SYSTEM_DIR
+    filename: str, *, user_dir: Path, limit: int = MAX_POLICY_BYTES, system_dir: Path = SYSTEM_DIR
 ) -> tuple[PolicySource, bytes]:
-    """Read from the same descriptor we checked. Missing or unstable policy is an error."""
+    """Read raw bytes from the checked descriptor without validating the content."""
     with _resolve(filename, user_dir, system_dir) as opened:
         if opened is None:
             raise SystemPolicyError("policy is missing")
@@ -168,6 +203,33 @@ def read_policy_bytes(
         return source, bytes(data)
 
 
+def _check_finite(value: object) -> None:
+    # JSON exponents can overflow to infinity without triggering parse_constant.
+    if isinstance(value, dict):
+        for child in value.values():
+            _check_finite(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_finite(child)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise SystemPolicyError("invalid policy JSON")
+
+
+def read_policy_json(
+    filename: str, *, user_dir: Path, system_dir: Path = SYSTEM_DIR
+) -> tuple[PolicySource, dict[str, object]]:
+    """Read a strict JSON object. Consumers must validate their closed schema before use."""
+    source, raw = read_policy_bytes(filename, user_dir=user_dir, system_dir=system_dir, limit=MAX_POLICY_BYTES)
+    try:
+        data = bounded.loads(raw, MAX_POLICY_BYTES)
+    except ValueError:
+        raise SystemPolicyError("invalid policy JSON") from None
+    if not isinstance(data, dict):
+        raise SystemPolicyError("invalid policy JSON")
+    _check_finite(data)
+    return source, data
+
+
 def audit_system_dir(system_dir: Path = SYSTEM_DIR) -> dict[str, object]:
     """Inspect every entry relative to the verified directory without reading its contents."""
     files: list[str] = []
@@ -176,15 +238,7 @@ def audit_system_dir(system_dir: Path = SYSTEM_DIR) -> dict[str, object]:
         with _directory(system_dir, "system") as parent:
             if parent is None:
                 return {"status": "absent", "files": []}
-            for name in sorted(os.listdir(parent)):
-                try:
-                    _validate(name)
-                    with _file(parent, name, "system") as opened:
-                        if opened is None:
-                            raise SystemPolicyError("policy disappeared during audit")
-                        files.append(name)
-                except SystemPolicyError as exc:
-                    reason = reason or exc.reason
+            files, reason = _audit_entries(parent)
     except SystemPolicyError as exc:
         reason = exc.reason
     if reason:

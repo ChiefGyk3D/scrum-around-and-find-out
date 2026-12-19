@@ -67,6 +67,43 @@ def test_system_wins(roots: tuple[Path, Path], name: str) -> None:
     assert audit["files"] == [name]
 
 
+def test_read_policy_json(roots: tuple[Path, Path]) -> None:
+    system, user = roots
+    (system / NAME).write_bytes(b'{"rules":[true,1.5]}')
+    source, data = policy.read_policy_json(NAME, user_dir=user, system_dir=system)
+    assert source.scope == "system"
+    assert data == {"rules": [True, 1.5]}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"key":1,"key":2}',
+        b'{"value":NaN}',
+        b'{"value":Infinity}',
+        b'{"value":-Infinity}',
+        b'{"values":[1e999]}',
+        b"[]",
+        b"null",
+        b'{"key":',
+        b'{"key":"\xff"}',
+    ],
+)
+def test_invalid_policy_json_blocks_fallback(roots: tuple[Path, Path], raw: bytes) -> None:
+    system, user = roots
+    (user / NAME).write_bytes(b"{}")
+    (system / NAME).write_bytes(raw)
+    with pytest.raises(policy.SystemPolicyError, match=r"^invalid policy JSON$"):
+        policy.read_policy_json(NAME, user_dir=user, system_dir=system)
+
+
+def test_policy_json_size_limit(roots: tuple[Path, Path]) -> None:
+    system, user = roots
+    (user / NAME).write_bytes(b"{}".ljust(policy.MAX_POLICY_BYTES + 1))
+    with pytest.raises(policy.SystemPolicyError, match="size limit"):
+        policy.read_policy_json(NAME, user_dir=user, system_dir=system)
+
+
 @pytest.mark.parametrize("missing_dir", [False, True])
 def test_fallback_only_when_absent(roots: tuple[Path, Path], missing_dir: bool) -> None:
     system, user = roots
@@ -84,6 +121,70 @@ def test_fallback_only_when_absent(roots: tuple[Path, Path], missing_dir: bool) 
     assert policy.resolve_policy_file(NAME, user_dir=user, system_dir=system) is None
     with pytest.raises(policy.SystemPolicyError):
         policy.read_policy_bytes(NAME, user_dir=user, system_dir=system)
+
+
+@pytest.mark.parametrize("problem", ["symlink", "world"])
+def test_unsafe_sibling_blocks_fallback(roots: tuple[Path, Path], problem: str) -> None:
+    system, user = roots
+    sibling = system / "other.json"
+    if problem == "symlink":
+        sibling.symlink_to(user / NAME)
+    else:
+        sibling.touch()
+        sibling.chmod(0o646)
+    assert_refused(system, user)
+
+
+@pytest.mark.parametrize("before_listing", [True, False])
+def test_system_policy_appears_during_audit(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, before_listing: bool
+) -> None:
+    system, user = roots
+    real_listdir = os.listdir
+
+    def racing_listdir(parent: int) -> list[str]:
+        if before_listing:
+            (system / NAME).touch()
+        names = real_listdir(parent)
+        if not before_listing:
+            (system / NAME).touch()
+        return names
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", racing_listdir)
+        with pytest.raises(policy.SystemPolicyError, match="appeared"):
+            policy.resolve_policy_file(NAME, user_dir=user, system_dir=system)
+
+
+def test_hardlinked_user_policy_refused(roots: tuple[Path, Path]) -> None:
+    system, user = roots
+    (user / "alias").hardlink_to(user / NAME)
+    with pytest.raises(policy.SystemPolicyError, match="user policy must have exactly one link"):
+        policy.resolve_policy_file(NAME, user_dir=user, system_dir=system)
+    with pytest.raises(policy.SystemPolicyError):
+        policy.read_policy_bytes(NAME, user_dir=user, system_dir=system)
+
+
+def test_user_file_translates_config_error(roots: tuple[Path, Path]) -> None:
+    _, user = roots
+    (user / NAME).chmod(0o660)
+    parent = os.open(user, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(policy.SystemPolicyError, match="writable"), policy._file(parent, NAME, "user"):
+            pass
+    finally:
+        os.close(parent)
+
+
+def test_cli_unsafe_user_policy(roots: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    _, user = roots
+    (user / NAME).chmod(0o660)
+    assert policy.run_cli(["resolve", NAME, "--json"]) == 2
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert report["status"] == "unsafe"
+    assert "writable" in report["reason"]
+    assert not output.err
 
 
 @pytest.mark.parametrize("directory", [True, False])
