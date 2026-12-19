@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
+from agentsdata import agents_dict
 from safo import agyhook, bounded
 
 ROOT = Path(__file__).parent.parent
@@ -83,14 +85,44 @@ def stop_payload(*, continuation_active: bool = False) -> dict[str, Any]:
     }
 
 
+def _clean_ancestors(path: Path) -> bool:
+    owners = (0, os.geteuid())
+    try:
+        for entry in (path, *path.parents):
+            info = entry.stat()
+            if info.st_uid not in owners or info.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 @pytest.fixture
 def tmp_path(tmp_path: Path) -> Iterator[Path]:
     """Keep executable fixtures out of shared writable pytest temp roots."""
-    if any(parent.stat().st_mode & 0o022 for parent in tmp_path.parents):
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
-            yield Path(directory)
-    else:
+    if _clean_ancestors(tmp_path):
         yield tmp_path
+        return
+
+    candidates = [ROOT]
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime and Path(xdg_runtime).is_absolute():
+        candidates.append(Path(xdg_runtime))
+    candidates.append(ROOT.parent)
+
+    for candidate in candidates:
+        try:
+            if not candidate.is_dir() or not _clean_ancestors(candidate):
+                continue
+            temporary = tempfile.TemporaryDirectory(dir=candidate)
+        except OSError:
+            continue
+        with temporary as directory:
+            yield Path(directory)
+        return
+
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        yield Path(directory)
 
 
 def write_fake_guard(tmp_path: Path, name: str, body: str, binary: str = "safo-guard") -> Path:
@@ -205,6 +237,35 @@ def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(t
     assert out["reason"] == "SwarmModel/flash"
     bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "flash"})
     assert parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(bad)))["decision"] == "deny"
+
+
+def test_swarm_model_switch_needs_host_client() -> None:
+    assert agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    assert not agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "status"}))
+
+
+def test_swarm_model_switch_enforces_agents_yaml_only(tmp_path: Path, _private_home: Path) -> None:
+    guard = write_fake_guard(
+        tmp_path,
+        "bin",
+        'from safo.guard import run\nassert sys.argv[1:] == ["--host-client", "antigravity-cli"]\nrun()',
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(guard)]
+    config = _private_home / ".config" / "safo" / "agents.yaml"
+    config.parent.parent.mkdir(mode=0o700)
+    config.parent.mkdir(mode=0o700)
+    config.touch(mode=0o600)
+    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    data = agents_dict()
+    for required in (False, True):
+        data["agents"]["claude-opus"].update(model="pro", approval_required=required)
+        config.write_text(yaml.safe_dump(data), encoding="utf-8")
+        result = parse_out(run_shim(argv, payload))
+        if required:
+            assert result["decision"] == "deny"
+            assert "Approval is required for this Antigravity model" in result["reason"]
+        else:
+            assert result["decision"] == "allow", result
 
 
 def test_pre_tool_silent_allow_flag_vs_default_fail_closed(tmp_path: Path) -> None:
@@ -1476,3 +1537,22 @@ def test_stop_exit_zero_block_suppressed_when_continuation_active() -> None:
         "reason": "backlog remains",
     }
     assert agyhook.translate_stop_result(result, continuation_active=True) == {}
+
+
+@pytest.mark.parametrize(("host", "target"), [("Claude Opus 5", "opus"), ("Claude Sonnet 5", "sonnet"), ("pro", "pro")])
+def test_invoke_subagent_inherits_host(host: str, target: str) -> None:
+    payload = pre_tool_payload("invoke_subagent", {"Prompt": "work", "Model": " InHerit "})
+    for env in ({"SAFO_MODEL": host}, {}):
+        payload["modelName"] = "flash" if env else host
+        event = agyhook.translate_payload("pre-tool", payload, env)
+        assert event is not None and event["tool_input"]["model"] == target
+
+
+def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.py"
+    path.write_text("agent('x', model='pro')")
+    with pytest.raises(agyhook.PayloadError, match="inline Script"):
+        agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"ScriptPath": str(path)}), {})
+    script = "agent('x', model='flash')\nagent('y', Model='pro')"
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": script}), {})
+    assert event is not None and event["tool_input"]["extra_models"] == ["flash", "pro"]

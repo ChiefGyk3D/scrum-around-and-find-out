@@ -418,7 +418,7 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool 
                     break
                 tool = value
         index += 1
-    if not parse_failure and tool is not None and tool not in AGENT_TOOLS:
+    if not parse_failure and tool is not None and tool not in AGENT_TOOLS and tool != "SwarmModel":
         return None
     try:
         floor, _ = dispatch_hooks.approval_policy()
@@ -1085,6 +1085,9 @@ def payload_client(payload: Mapping[str, Any], host_client: str | None = None) -
 
 
 def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        # A missing configuration or timed-out check cannot clear inner model approvals.
+        return True
     try:
         policy = dispatch_hooks.approval_policy()
     except Exception:
@@ -1693,15 +1696,34 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             if run.outage_note:
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
         return
+    client = payload_client(payload, getattr(args, "host_client", None))
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
+        tool_input = payload.get("tool_input")
+        if payload.get("hook_event_name") != "PreToolUse" or not isinstance(tool_input, dict):
+            raise ApprovalUnavailable
+        try:
+            switch_doc = load_config(ctx, args, deadline, run)
+            denial = dispatch_hooks.antigravity_model_denial(
+                switch_doc, [tool_input.get("model")], dispatch_hooks.approval_policy()
+            )
+        except Exception:
+            raise ApprovalUnavailable from None
+        if denial is not None:
+            emit(ctx, run, json.loads(guard_output("deny", denial)))
+        return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
     if payload.get("hook_event_name") != "PreToolUse" or not isinstance(payload.get("tool_input"), dict):
         raise ValueError("invalid dispatch")
-    session = session_id(payload)
+    try:
+        session = session_id(payload)
+    except ValueError:
+        if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in payload["tool_input"]:
+            raise ApprovalUnavailable from None
+        raise
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    client = payload_client(payload, getattr(args, "host_client", None))
     doc = load_or_degrade(
         ctx, args, deadline, run, payload["tool_input"], client
     )  # None after the visible degraded allow
@@ -2008,7 +2030,7 @@ def watchdog_potential(prefix: bytes) -> bool:
         if not isinstance(payload, dict):
             return True
         tool = payload.get("tool_name")
-        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS
+        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS or tool == "SwarmModel"
     except (ValueError, UnicodeError):
         return True
 

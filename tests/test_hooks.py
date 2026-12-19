@@ -2649,19 +2649,15 @@ def test_swarm_and_workflow_dispatch_end_to_end(tool: str, args: dict[str, Any],
 
 
 def test_workflow_script_path_dispatch_end_to_end(tmp_path: Path) -> None:
-    doc = parse_agents(agents_dict())
     good = tmp_path / "good.py"
     good.write_text("agent('x', model='flash')\n")
     good.chmod(0o600)
     bad = tmp_path / "bad.py"
     bad.write_text("agent('x', model='opus')\n")
     bad.chmod(0o600)
-    args = {"Description": AGY_BRIEF, "ScriptPath": str(good.resolve())}
-    verdict = safo_hooks.check_dispatch(doc, _agy_dispatch_input("run_workflow", args), True, client="antigravity-cli")
-    assert safo_hooks.decide(verdict, "block") != "deny", verdict.rules
     from safo.envelope_adapters import antigravity
 
-    for path in (bad.resolve(), tmp_path / "missing.py"):
+    for path in (good.resolve(), bad.resolve(), tmp_path / "missing.py"):
         payload = {
             "hookEventName": "PreToolUse",
             "toolCall": {"name": "run_workflow", "args": {"Description": AGY_BRIEF, "ScriptPath": str(path)}},
@@ -2717,3 +2713,87 @@ def test_gemini_alias_is_not_claude_pace_routed_for_antigravity_only() -> None:
     assert safo_hooks._claude_dispatch(doc, "inherit", {}, "antigravity-cli") is False
     assert safo_hooks._claude_dispatch(doc, "pro", {}) is True
     assert safo_hooks._claude_dispatch(doc, "opus", {}, "antigravity-cli") is True
+
+
+@pytest.mark.parametrize("gate", ["agents", "policy", "invalid", "missing", "none"])
+@pytest.mark.parametrize("tool", ["swarm", "run_workflow"])
+def test_antigravity_swarm_and_workflow_model_guard(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, gate: str, tool: str
+) -> None:
+    from safo import agyhook
+    from safo.context import LocalContext
+    from safo.guard import scan
+    from safo.modes.hooks import run_guard
+
+    data = agents_dict()
+    data["agents"]["claude-opus"].update(model="pro", approval_required=gate == "agents")
+    agents.write_text(yaml.safe_dump(data))
+    args = (
+        {"action": "model", "model": "pro"}
+        if tool == "swarm"
+        else {
+            "Description": "issue: TEST-1\nlocal-llm: n/a - code",
+            "Script": "agent('a', model='flash')\nagent('b', model='pro')",
+        }
+    )
+    payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "session-a",
+        "toolCall": {"name": tool, "args": args},
+        "modelName": "flash",
+    }
+    event = agyhook.translate_payload("pre-tool", payload, {})
+    assert event is not None
+    if gate == "policy":
+        monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
+    if gate == "invalid":
+        monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("invalid", frozenset()))
+    config = agents if gate != "missing" else agents.with_name("missing.yaml")
+    flags = scan(["--host-client", "antigravity-cli", "--agents", str(config)])
+    output = io.StringIO()
+    ctx = LocalContext(output, {"HOME": str(_private_home), "PATH": ""}, NOW, stdin=io.StringIO(json.dumps(event)))
+    assert run_guard(ctx, flags) == 0
+    result = output.getvalue()
+    if gate == "none":
+        assert not result or "permissionDecision" not in json.loads(result).get("hookSpecificOutput", {})
+    else:
+        assert json.loads(result)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        if gate in ("agents", "policy"):
+            assert "Approval is required for this Antigravity model" in reason(result)
+        else:
+            assert "approval" in reason(result).lower()
+
+
+@pytest.mark.parametrize(
+    ("host", "allowed", "claude"),
+    [("Claude Opus 5", False, True), ("Claude Sonnet 5", True, True), ("flash", True, False)],
+)
+def test_antigravity_inherit_invoke_routing(host: str, allowed: bool, claude: bool) -> None:
+    from safo import agyhook
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"Model": "inherit", "Prompt": AGY_BRIEF}},
+        "modelName": host,
+    }
+    event = agyhook.translate_payload("pre-tool", payload, {})
+    assert event is not None
+    inputs = event["tool_input"]
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    assert (safo_hooks.decide(verdict, "block") != "deny") is allowed
+    assert safo_hooks._claude_dispatch(doc, inputs["model"], inputs, "antigravity-cli") is claude
+
+
+@pytest.mark.parametrize("models", [["flash", "pro"], ["pro"], ["inherit"], ["opus"], ["daybreak"], [None], [], "pro"])
+def test_antigravity_nested_model_denials(models: object) -> None:
+    data = agents_dict()
+    data["agents"]["claude-opus"].update(model="pro", approval_required=True)
+    doc = parse_agents(data)
+    policy: tuple[str, frozenset[str]] = ("none", frozenset())
+    assert safo_hooks.antigravity_model_denial(doc, ["flash"], policy) is None
+    assert safo_hooks.antigravity_model_denial(doc, models, policy) is not None
+    inputs = {"model": "flash", "prompt": AGY_BRIEF, "extra_models": models}
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "warn") == "deny"
+    assert safo_hooks.decide(verdict, "block") == "deny"

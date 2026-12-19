@@ -34,7 +34,7 @@ from typing import Any
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
-from safo.cyber_tier import may_use_cyber_tier
+from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsSource, findings
 from safo.guardlog import (
@@ -733,6 +733,22 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
+def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str, frozenset[str]]) -> Verdict | None:
+    """Switches and inner calls have no independent brief to authorize a gated model."""
+    if policy[0] == "invalid":
+        return Verdict(("approval-unavailable",), ("The approval policy is unavailable.",), "", False, False)
+    if not isinstance(models, list) or not models:
+        return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
+    for model in models:
+        if not antigravity_model(model) or model.strip().lower() == "inherit" or names_cyber_tier(model):
+            return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
+        if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
+            return Verdict(
+                ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
+            )
+    return None
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -765,6 +781,10 @@ def check_dispatch(
     count = enrolled_key_count()
     method = effective_method(hooks, count)
     floor, policy_models = approval_policy()
+    if client == ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        denial = antigravity_model_denial(doc, tool_input["extra_models"], (floor, policy_models))
+        if denial is not None:
+            return denial
     policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
     potential = potentially_gated(tool_input, doc, (floor, policy_models), client)
     downgrade_blocked = floor == "key" and method == "token"

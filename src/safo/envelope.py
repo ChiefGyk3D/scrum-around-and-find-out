@@ -52,6 +52,7 @@ class Action:
     cwd: str | None = None
     last_message: str | None = None
     transcript_ref: str | None = None
+    extra_models: tuple[str, ...] = ()
 
 
 def string(value: object) -> str | None:

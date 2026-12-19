@@ -602,8 +602,8 @@ def _active_run(run_id: str, role: str) -> bool:
         return False
 
 
-def act_is_dispatch(payload: dict[str, Any]) -> bool:
-    return antigravity.action(payload).kind == "dispatch"
+def needs_host_client(payload: dict[str, Any]) -> bool:
+    return antigravity.action(payload).kind in ("dispatch", "model_switch")
 
 
 def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
@@ -675,6 +675,8 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
     if act.kind == "read_only":
         return None
     if act.kind == "unknown":
+        if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
+            raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
     if act.kind == "shell":
         if act.command is None:
@@ -691,10 +693,12 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "model": act.dispatch_model,
             "subagent_type": act.dispatch_agent_type,
         }
+        if act.extra_models:
+            translated["tool_input"]["extra_models"] = list(act.extra_models)
         if role := string(args.get("Role")):
             translated["tool_input"]["description"] = role
     elif act.kind == "model_switch":
-        # Never read-only: the other guards see it. The model was already checked against the approval policy.
+        # The guard checks the target against agents.yaml without requiring a brief.
         translated["tool_name"] = "SwarmModel"
         translated["tool_input"] = {"model": act.dispatch_model}
     elif act.kind == "file_write":
@@ -1186,7 +1190,7 @@ def main(
             # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
             guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
-                if act_is_dispatch(payload) and Path(options.guard_argv[0]).name == "safo-guard":
+                if needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard":
                     guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)

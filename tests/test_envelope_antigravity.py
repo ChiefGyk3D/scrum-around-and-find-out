@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -527,6 +528,31 @@ def test_run_workflow_is_dispatch_and_inherits_the_model() -> None:
         assert action(pre_tool_fixture("run_workflow", args)).kind == "unknown", args
 
 
+@pytest.mark.parametrize(
+    "script",
+    (
+        'f = agent\nf(**{"mo" + "del": "op" + "us", "prompt": "hi"})',
+        "f = agent",
+        "agent('hi')\nf = agent",
+        "f = obj.agent",
+        "[agent][0]('hi')",
+        "run(agent)",
+        "f = parallel",
+        "f = pipeline",
+        "f = invoke_subagent",
+        "f = swarm",
+        "foo(**kwargs)",
+        "foo(*args)",
+        "{**other}",
+        "{'mo' + 'del': 'flash'}",
+        "print(dict(**kw))",
+        "dict(Model=target)",
+    ),
+)
+def test_run_workflow_rejects_indirect_dispatch_and_dynamic_arguments(script: str) -> None:
+    assert run_workflow(Script=script).kind == "unknown"
+
+
 def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
     for script in (
         "agent('x', model='op' + 'us')",
@@ -543,6 +569,18 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
         "getattr(x, 'agent')(model='flash')",
         "e = eval\ne('1')",
         "import builtins\nbuiltins.eval('1')",
+        'builtins.__dict__["ex"+"ec"]("x")',
+        "chr(111)",
+        "import importlib as loader",
+        "from sys import modules as items",
+        "from package import inspect as check",
+        "d['x']()",
+        "factory()()",
+        "agent(*args)",
+        "obj.pipeline(*args)",
+        "obj.__class__",
+        "__builtins__",
+        "dict(model=target)",
         "agent('x', **kw)",
         "parallel(**kw)",
         "pipeline(**kw)",
@@ -553,7 +591,7 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
     for script in (
         CLEAN_SCRIPT,
         "agent('x', model='gemini-3.1-pro')\nparallel([agent('y', Model='pro')])",
-        "print(dict(**kw))",
+        "print(dict(Model='flash'))",
         "agent('x')",
     ):
         assert run_workflow(Script=script, Description=WORKFLOW_BRIEF).kind == "dispatch", script
@@ -567,14 +605,41 @@ def test_run_workflow_script_models_honor_the_approval_policy(monkeypatch: pytes
     assert run_workflow(Script="agent('x', model='flash')").kind == "dispatch"
 
 
-def test_run_workflow_script_path_is_read_safely(tmp_path: Path) -> None:
+def test_run_workflow_script_path_is_read_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = write_script(tmp_path, CLEAN_SCRIPT)
     real = str(script.resolve())
+    assert run_workflow(ScriptPath=real).kind == "unknown"
+    assert run_workflow(Script=CLEAN_SCRIPT).kind == "dispatch"
+
+    # Keep the actual file reads and file types. Simulate a protected installation prefix.
+    def trusted(info: os.stat_result, uid: int = 0, writable: int = 0) -> os.stat_result:
+        fields = list(info)
+        fields[0] = (info.st_mode & ~0o022) | writable
+        fields[4] = uid
+        return os.stat_result(fields)
+
+    filesystem = Mock(wraps=os)
+    filesystem.O_RDONLY, filesystem.O_NOFOLLOW = os.O_RDONLY, os.O_NOFOLLOW
+    filesystem.O_NONBLOCK, filesystem.O_CLOEXEC = os.O_NONBLOCK, os.O_CLOEXEC
+    monkeypatch.setattr(antigravity, "os", filesystem)
+    for uid, write_bits in ((1000, 0), (0, 0o020), (0, 0o002)):
+        filesystem.lstat.side_effect = lambda path, uid=uid, write_bits=write_bits: (
+            trusted(os.lstat(path), uid, write_bits) if path == tmp_path else trusted(os.lstat(path))
+        )
+        assert run_workflow(ScriptPath=real).kind == "unknown"
+        filesystem.lstat.side_effect = lambda path: trusted(os.lstat(path))
+        filesystem.fstat.side_effect = lambda fd, uid=uid, write_bits=write_bits: trusted(os.fstat(fd), uid, write_bits)
+        assert run_workflow(ScriptPath=real).kind == "unknown"
+    filesystem.fstat.side_effect = lambda fd: trusted(os.fstat(fd), writable=os.fstat(fd).st_mode & 0o022)
     act = run_workflow(Description=WORKFLOW_BRIEF, ScriptPath=real)
     assert act.kind == "dispatch"
     assert act.dispatch_prompt == f"{WORKFLOW_BRIEF}\n{CLEAN_SCRIPT}"
     assert real not in (act.dispatch_prompt or "")
 
+    duplicate = tmp_path / "duplicate.py"
+    duplicate.hardlink_to(script)
+    assert run_workflow(ScriptPath=real).kind == "unknown"
+    duplicate.unlink()
     bad = write_script(tmp_path, "agent('x', model='opus')\n", "bad.py")
     assert run_workflow(ScriptPath=str(bad.resolve())).kind == "unknown"
     dynamic = write_script(tmp_path, "agent('x', model=m)\n", "dyn.py")

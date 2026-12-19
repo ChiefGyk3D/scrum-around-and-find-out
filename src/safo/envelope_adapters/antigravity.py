@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from safo.envelope import (
@@ -55,7 +56,36 @@ _FORBIDDEN_WORKFLOW_MODEL = re.compile(r"(?<![a-z0-9])(opus|fable|gpt-6-sol)(?![
 RUN_WORKFLOW_KEYS = ("Description", "Script", "ScriptPath")
 MAX_SCRIPT_BYTES = 262_144
 # Names a workflow script may never use: each one builds a model name or a call at run time, past this check.
-_FORBIDDEN_SCRIPT_NAMES = frozenset({"eval", "exec", "compile", "__import__", "getattr", "globals", "locals", "vars"})
+_FORBIDDEN_SCRIPT_NAMES = frozenset(
+    [
+        "builtins",
+        "importlib",
+        "sys",
+        "ctypes",
+        "subprocess",
+        "codecs",
+        "marshal",
+        "pickle",
+        "types",
+        "inspect",
+        "operator",
+        "chr",
+        "ord",
+        "bytes",
+        "bytearray",
+        "eval",
+        "exec",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "open",
+        "breakpoint",
+    ]
+)
 _DISPATCH_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm"})
 _MODEL_KEYS = frozenset({"model", "Model"})
 SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
@@ -105,9 +135,14 @@ def _read_script_path(path: object) -> str | None:
     """The text of a workflow script file, or None for anything that is not a plain, trusted, small UTF-8 file."""
     if not isinstance(path, str) or not path or "\0" in path or not os.path.isabs(path):
         return None
-    if os.path.normpath(path) != path or os.path.realpath(path) != path:
+    if os.path.normpath(path) != path or path.startswith("//") or path == "/":
         return None
     try:
+        # Check from the root down so an untrusted parent can never replace a checked child.
+        for parent in reversed(Path(path).parents):
+            directory = os.lstat(parent)
+            if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o022:
+                return None
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
@@ -115,8 +150,9 @@ def _read_script_path(path: object) -> str | None:
         info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid not in (0, os.geteuid())
-            or info.st_mode & stat.S_IWOTH
+            or info.st_uid != 0
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
             or not 1 <= info.st_size <= MAX_SCRIPT_BYTES
         ):
             return None
@@ -143,18 +179,12 @@ def _read_script_path(path: object) -> str | None:
         return None
 
 
-def _call_name(func: ast.expr) -> str | None:
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return None
+def _forbidden_name(name: str) -> bool:
+    return any(part.startswith("__") or part in _FORBIDDEN_SCRIPT_NAMES for part in name.split("."))
 
 
 def _script_models(source: str) -> list[str] | None:
-    """Every model a workflow script names, or None when the script cannot be shown to name only approved ones: a
-    syntax error, a dynamic-evaluation name, a model that is not a literal approved Gemini string, or `**kwargs` into a
-    dispatching call."""
+    """Collect approved literal models, rejecting indirect dispatch, unpacking and computed dictionary keys."""
     from safo import cyber_tier, hooks
 
     try:
@@ -171,21 +201,34 @@ def _script_models(source: str) -> list[str] | None:
         models.append(value.value)
         return True
 
+    # Match the exact expression so one direct call cannot authorize another reference to the same name.
+    callees = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_SCRIPT_NAMES:
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if _forbidden_name(name) or (name in _DISPATCH_CALLS and node not in callees):
+                return None
+        if isinstance(node, ast.ImportFrom) and _forbidden_name(node.module or ""):
             return None
-        if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_SCRIPT_NAMES:
+        if isinstance(node, ast.alias) and (
+            _forbidden_name(node.name) or _forbidden_name(node.asname or "") or node.name == "*"
+        ):
             return None
         if isinstance(node, ast.Call):
-            dispatching = _call_name(node.func) in _DISPATCH_CALLS
+            if not isinstance(node.func, (ast.Name, ast.Attribute)):
+                return None
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return None
             for keyword in node.keywords:
-                if keyword.arg is None and dispatching:
+                if keyword.arg is None:
                     return None
                 if keyword.arg in _MODEL_KEYS and not literal(keyword.value):
                     return None
         if isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
-                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS and not literal(value):
+                if not isinstance(key, ast.Constant):
+                    return None
+                if key.value in _MODEL_KEYS and not literal(value):
                     return None
     return models
 
@@ -307,7 +350,8 @@ def build(payload: dict[str, Any], env: Mapping[str, str]) -> Envelope:
         return unknown_envelope()
     role, source = _role(env)
     run_id = validated(env.get("SAFO_RUN_ID"), RUN_ID)
-    model = model_name(env.get("SAFO_MODEL")) or model_name(payload.get("modelName"))
+    host_model = model_name(env.get("SAFO_MODEL")) or model_name(payload.get("modelName"))
+    model = host_model
     tool_call = payload.get("toolCall")
     if (
         payload.get("hookEventName") == "PreToolUse"
@@ -315,7 +359,9 @@ def build(payload: dict[str, Any], env: Mapping[str, str]) -> Envelope:
         and tool_call.get("name") == "invoke_subagent"
         and isinstance(tool_call.get("args"), dict)
     ):
-        model = model_name(tool_call["args"].get("Model")) or model
+        target = model_name(tool_call["args"].get("Model"))
+        if target and target.strip().lower() != "inherit":
+            model = target
     return Envelope(
         client="antigravity-cli",
         provider=_provider(env.get("SAFO_PROVIDER")),
@@ -379,6 +425,7 @@ def _run_workflow(args: dict[str, Any], malformed: bool, cwd: str | None, host_m
         cwd=cwd,
         dispatch_prompt="\n".join(texts),
         dispatch_model=_host_model(host_model),
+        extra_models=tuple(models),
     )
 
 
