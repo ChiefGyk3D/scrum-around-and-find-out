@@ -29,6 +29,7 @@ def test_default_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "podman",
         "run",
         "--rm",
+        "--default-mounts-file=/dev/null",
         "--init",
         "--read-only",
         "--cap-drop=ALL",
@@ -381,17 +382,12 @@ def test_run_stops_on_failed_preflight(tmp_path: Path, monkeypatch: pytest.Monke
     launch.assert_not_called()
 
 
-def test_run(tmp_path: Path, worker: list[subprocess.Popen[bytes]]) -> None:
-    config = podman.PodmanConfig(IMAGE, tmp_path, max_output_bytes=3)
-    result = podman.run_isolated(config, ["import os; os.write(1,b'out'); os.write(2,b'err'); exit(7)"])
-    assert (result.returncode, result.stdout, result.stderr) == (7, "out", "err")
-
-
 @pytest.mark.parametrize("fd", [1, 2])
 def test_output_overflow(tmp_path: Path, worker: list[subprocess.Popen[bytes]], fd: int) -> None:
     config = podman.PodmanConfig(IMAGE, tmp_path, max_output_bytes=128, timeout_s=5)
+    code = f"import os,time; os.write({fd}, b'x'*65536); time.sleep(10)"
     with pytest.raises(podman.PodmanError, match="output exceeds"):
-        podman.run_isolated(config, [f"import os,time; os.write({fd}, b'x'*65536); time.sleep(10)"])
+        podman._execute(["/bin/podman", "run", code], 5, "run", config)
     assert worker[0].returncode == -signal.SIGKILL
 
 
@@ -484,3 +480,225 @@ def test_sensitive_home_subdirs_refused() -> None:
         podman.PodmanConfig(IMAGE, ssh_dir)
     with pytest.raises(podman.PodmanError, match="sensitive home directory"):
         podman.PodmanConfig(IMAGE, cfg_sub)
+
+
+def test_default_mounts_file_disabled(tmp_path: Path) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    assert "--default-mounts-file=/dev/null" in podman.build_command(config, ["tool"])
+    create = podman._build_create_command(config, ["tool"], "safo-iso-x")
+    assert create[create.index("--name") + 1] == "safo-iso-x"
+    assert "--default-mounts-file=/dev/null" in create
+    assert "--rm" not in create
+    assert create[1] == "create"
+
+
+def _inspect(config: podman.PodmanConfig, extra: list[dict[str, str]] | None = None) -> str:
+    mounts = [
+        {"Type": "bind", "Source": str(config.worktree), "Destination": config.container_workdir},
+        {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+        *(extra or []),
+    ]
+    return json.dumps([{"Mounts": mounts}])
+
+
+class FakeEngine:
+    """Record podman calls and answer create, inspect, start, kill and rm."""
+
+    def __init__(
+        self,
+        inspect_out: str,
+        *,
+        start: object = None,
+        rm_rc: int = 0,
+        exists_rc: int = 1,
+        create_rc: int = 0,
+    ) -> None:
+        self.calls: list[list[str]] = []
+        self.inspect_out = inspect_out
+        self.start = start
+        self.rm_rc = rm_rc
+        self.exists_rc = exists_rc
+        self.create_rc = create_rc
+
+    def __call__(
+        self,
+        command: list[str],
+        timeout: float,
+        operation: str,
+        config: object = None,
+        *,
+        on_launch: Any = None,
+    ) -> Any:
+        if on_launch is not None:
+            on_launch()
+        self.calls.append(command)
+        verb = command[1]
+        if verb == "create":
+            return subprocess.CompletedProcess(command, self.create_rc, "", "")
+        if verb == "rm":
+            return subprocess.CompletedProcess(command, self.rm_rc, "", "")
+        if verb == "container" and len(command) >= 3 and command[2] == "exists":
+            return subprocess.CompletedProcess(command, self.exists_rc, "", "")
+        if verb == "inspect":
+            return subprocess.CompletedProcess(command, 0, self.inspect_out, "")
+        if verb == "start":
+            if isinstance(self.start, BaseException):
+                raise self.start
+            return subprocess.CompletedProcess(command, 7, "out", "err")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def verbs(self) -> list[str]:
+        return [call[1] for call in self.calls]
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, engine: FakeEngine) -> None:
+    monkeypatch.setattr(podman, "_execute", engine)
+
+
+def test_run_isolated_sequence(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(_inspect(config))
+    _install(monkeypatch, engine)
+    result = podman.run_isolated(config, ["tool"])
+    assert (result.returncode, result.stdout, result.stderr) == (7, "out", "err")
+    assert engine.verbs() == ["create", "inspect", "start", "rm", "container"]
+    create = engine.calls[0]
+    name = create[create.index("--name") + 1]
+    assert name.startswith("safo-iso-")
+    assert "--default-mounts-file=/dev/null" in create
+    assert "--rm" not in create
+    assert engine.calls[1] == ["/bin/podman", "inspect", "--format", "json", name]
+    assert engine.calls[2] == ["/bin/podman", "start", "--attach", name]
+    assert engine.calls[3] == ["/bin/podman", "rm", "-f", name]
+    assert engine.calls[4] == ["/bin/podman", "container", "exists", name]
+
+
+def test_run_isolated_refuses_injected_mount(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    extra = [{"Type": "bind", "Source": str(Path.home() / ".ssh"), "Destination": "/root/.ssh"}]
+    engine = FakeEngine(_inspect(config, extra))
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError, match="unexpected container mount"):
+        podman.run_isolated(config, ["tool"])
+    assert "start" not in engine.verbs()
+    assert "rm" in engine.verbs()
+    assert engine.calls[-2][1:3] == ["rm", "-f"]
+    assert engine.calls[-1][1:3] == ["container", "exists"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        "{}",
+        '[{"Mounts": null}]',
+        "[{}]",
+        '[{"Mounts": {}}]',
+        '[{"Mounts": []}, {"Mounts": []}]',
+        "not json",
+    ],
+)
+def test_run_isolated_refuses_bad_inspect(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch, payload: str
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(payload)
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError):
+        podman.run_isolated(config, ["tool"])
+    assert "start" not in engine.verbs()
+    assert engine.calls[-2][1:3] == ["rm", "-f"]
+    assert engine.calls[-1][1:3] == ["container", "exists"]
+
+
+def test_run_isolated_refuses_duplicate_or_wrong_source(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    dup = {"Type": "bind", "Source": str(tmp_path), "Destination": "/work"}
+    other = {"Type": "bind", "Source": str(tmp_path / "sub"), "Destination": "/work"}
+    for extra in (dup, other):
+        engine = FakeEngine(_inspect(config, [extra]))
+        _install(monkeypatch, engine)
+        with pytest.raises(podman.PodmanError, match="unexpected container mount"):
+            podman.run_isolated(config, ["tool"])
+        assert "start" not in engine.verbs()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [podman.PodmanError("Podman run timed out"), podman.PodmanError("Podman output exceeds byte limit")],
+)
+def test_run_isolated_kills_on_abnormal_exit(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(_inspect(config), start=error)
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError, match=str(error)):
+        podman.run_isolated(config, ["tool"])
+    assert engine.verbs() == ["create", "inspect", "start", "kill", "rm", "container"]
+    name = engine.calls[0][engine.calls[0].index("--name") + 1]
+    assert engine.calls[3] == ["/bin/podman", "kill", name]
+    assert engine.calls[4] == ["/bin/podman", "rm", "-f", name]
+    assert engine.calls[5] == ["/bin/podman", "container", "exists", name]
+
+
+def test_run_isolated_unverified_cleanup(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(
+        _inspect(config),
+        start=podman.PodmanError("Podman run timed out"),
+        rm_rc=1,
+        exists_rc=0,
+    )
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError, match="could not verify container cleanup"):
+        podman.run_isolated(config, ["tool"])
+    assert engine.verbs()[-3:] == ["kill", "rm", "container"]
+
+
+def test_run_isolated_rm_failure_but_gone(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(_inspect(config), rm_rc=1, exists_rc=1)
+    _install(monkeypatch, engine)
+    result = podman.run_isolated(config, ["tool"])
+    assert result.returncode == 7
+    assert engine.verbs() == ["create", "inspect", "start", "rm", "container"]
+    assert engine.calls[-2][1:3] == ["rm", "-f"]
+    assert engine.calls[-1][1:3] == ["container", "exists"]
+
+
+def test_run_isolated_refuses_missing_required_mounts(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    bind = {"Type": "bind", "Source": str(tmp_path), "Destination": config.container_workdir}
+    tmpfs = {"Type": "tmpfs", "Source": "", "Destination": "/tmp"}
+    for mounts in ([], [bind], [tmpfs]):
+        engine = FakeEngine(json.dumps([{"Mounts": mounts}]))
+        _install(monkeypatch, engine)
+        with pytest.raises(podman.PodmanError, match="unexpected container mount"):
+            podman.run_isolated(config, ["tool"])
+        assert "start" not in engine.verbs()
+
+
+def test_run_isolated_cleans_up_after_nonzero_create(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(_inspect(config), create_rc=1)
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError, match="create exited"):
+        podman.run_isolated(config, ["tool"])
+    assert engine.verbs() == ["create", "kill", "rm", "container"]
+
+
+def test_run_isolated_storage_error_on_exists_fails_closed(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path)
+    engine = FakeEngine(_inspect(config), rm_rc=0, exists_rc=125)
+    _install(monkeypatch, engine)
+    with pytest.raises(podman.PodmanError, match="could not verify container cleanup"):
+        podman.run_isolated(config, ["tool"])

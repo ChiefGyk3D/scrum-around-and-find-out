@@ -9,13 +9,14 @@ import math
 import os
 import pwd
 import re
+import secrets
 import selectors
 import signal
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,6 +27,7 @@ from safo.errors import ConfigError
 
 _OUTPUT_LIMIT = 1 << 20
 _MAX_ENTRIES = 250_000
+_CLEANUP_TIMEOUT_S = 30
 _SENSITIVE_HOME_DIRS = (
     ".ssh",
     ".gnupg",
@@ -259,13 +261,20 @@ def _capture(proc: subprocess.Popen[bytes], timeout: float, limit: int) -> tuple
 
 
 def _execute(
-    command: list[str], timeout: float, operation: str, config: PodmanConfig | None = None
+    command: list[str],
+    timeout: float,
+    operation: str,
+    config: PodmanConfig | None = None,
+    *,
+    on_launch: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
         env = _client_env()
         limit = config.max_output_bytes if config else _OUTPUT_LIMIT
         if config is not None:
             _worktree(config.worktree, config._identity)
+        if on_launch is not None:
+            on_launch()
         proc = subprocess.Popen(  # noqa: S603 - trusted absolute executable and argv, no shell
             command,
             stdin=subprocess.DEVNULL,
@@ -323,8 +332,9 @@ def preflight(binary: str = "podman", *, timeout_s: float = 5.0) -> PodmanStatus
     )
 
 
-def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman") -> list[str]:
-    """Construct argv only. Use run_isolated for the mandatory engine check."""
+def _build(
+    config: PodmanConfig, argv: Sequence[str], binary: str, verb: Sequence[str], *, init_flags: Sequence[str]
+) -> list[str]:
     _binary_name(binary)
     if not isinstance(config, PodmanConfig) or not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
         raise PodmanError("expected PodmanConfig and command arguments")
@@ -335,8 +345,9 @@ def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "p
     _worktree(source, config._identity, scan=True)
     command = [
         binary,
-        "run",
-        "--rm",
+        *verb,
+        "--default-mounts-file=/dev/null",
+        *init_flags,
         "--init",
         "--read-only",
         "--cap-drop=ALL",
@@ -356,12 +367,93 @@ def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "p
     return [*command, "--", config.image, *args]
 
 
+def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman") -> list[str]:
+    """Construct argv only. Use run_isolated for the mandatory engine check."""
+    return _build(config, argv, binary, ["run", "--rm"], init_flags=[])
+
+
+def _build_create_command(config: PodmanConfig, argv: Sequence[str], name: str, *, binary: str = "podman") -> list[str]:
+    """Construct a `podman create` argv for a named container that is removed explicitly."""
+    return _build(config, argv, binary, ["create"], init_flags=["--name", name])
+
+
+def _field(entry: Mapping[str, object], key: str) -> object:
+    return entry.get(key, entry.get(key.lower()))
+
+
+def _verify_mounts(config: PodmanConfig, container: object) -> None:
+    mounts = _field(container, "Mounts") if isinstance(container, dict) else None
+    if not isinstance(mounts, list):
+        raise PodmanError("unexpected container mount detected")
+    seen_bind = seen_tmpfs = False
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            raise PodmanError("unexpected container mount detected")
+        kind, source, dest = (_field(mount, key) for key in ("Type", "Source", "Destination"))
+        if kind == "bind" and not seen_bind and source == str(config.worktree) and dest == config.container_workdir:
+            seen_bind = True
+        elif (
+            kind == "tmpfs"
+            and not seen_tmpfs
+            and dest == "/tmp"  # noqa: S108 - container tmpfs destination
+            and source in (None, "", "tmpfs")
+        ):
+            seen_tmpfs = True
+        else:
+            raise PodmanError("unexpected container mount detected")
+    if not (seen_bind and seen_tmpfs):
+        raise PodmanError("unexpected container mount detected")
+
+
+def _cleanup(binary: str, name: str, *, abnormal: bool) -> None:
+    """Stop and remove the named container, then confirm with `container exists` that it is gone."""
+    if abnormal:
+        with suppress(PodmanError):
+            _execute([binary, "kill", name], _CLEANUP_TIMEOUT_S, "kill")
+    with suppress(PodmanError):
+        _execute([binary, "rm", "-f", name], _CLEANUP_TIMEOUT_S, "rm")
+    try:
+        # Podman `container exists`: 0 = exists, 1 = does not exist, 125/other = engine or storage error.
+        gone = _execute([binary, "container", "exists", name], _CLEANUP_TIMEOUT_S, "exists").returncode == 1
+    except PodmanError:
+        gone = False
+    if not gone:
+        raise PodmanError("could not verify container cleanup")
+
+
 def run_isolated(
     config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman"
 ) -> subprocess.CompletedProcess[str]:
     status = preflight(binary)
-    command = build_command(config, argv, binary=status.binary)
-    return _execute(command, config.timeout_s, "run", config)
+    exe = status.binary
+    name = f"safo-iso-{secrets.token_hex(12)}"
+    command = _build_create_command(config, argv, name, binary=exe)
+    abnormal, created = True, False
+
+    def mark_created() -> None:
+        nonlocal created
+        created = True
+
+    try:
+        made = _execute(command, config.timeout_s, "create", config, on_launch=mark_created)
+        if made.returncode:
+            raise PodmanError(f"Podman create exited with status {made.returncode}")
+        inspected = _execute([exe, "inspect", "--format", "json", name], config.timeout_s, "inspect", config)
+        if inspected.returncode:
+            raise PodmanError(f"Podman inspect exited with status {inspected.returncode}")
+        try:
+            data = bounded.loads(inspected.stdout.encode("utf-8"), _OUTPUT_LIMIT)
+        except (ValueError, TypeError, RecursionError):
+            raise PodmanError("Podman inspect returned malformed JSON") from None
+        if not isinstance(data, list) or len(data) != 1:
+            raise PodmanError("unexpected container mount detected")
+        _verify_mounts(config, data[0])
+        result = _execute([exe, "start", "--attach", name], config.timeout_s, "run", config)
+        abnormal = False
+        return result
+    finally:
+        if created:
+            _cleanup(exe, name, abnormal=abnormal)
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
