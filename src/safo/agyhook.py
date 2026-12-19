@@ -629,6 +629,13 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         if envelope.role in ("worker", "reviewer") and run_id and _active_run(run_id, envelope.role):
             translated["agent_id"] = run_id
             translated["agent_type"] = envelope.role
+        else:
+            # Native child: same host-supplied check as SessionStart and Stop. A lead (equal ids) or any
+            # absent or invalid id stays without agent_id.
+            root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+            if root_id is not None and conv_id is not None and root_id != conv_id:
+                translated["agent_id"] = conv_id
+                translated["agent_type"] = envelope.agent_type or "subagent"
     elif envelope.role in ("worker", "reviewer"):
         translated["agent_id"] = envelope.run_id or conv_id or envelope.role
         translated["agent_type"] = envelope.agent_type or envelope.role
@@ -674,6 +681,7 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         }
     elif act.kind == "dispatch":
         translated["tool_name"] = "Agent"
+        translated["safo_client"] = "antigravity-cli"
         translated["tool_input"] = {
             "prompt": act.dispatch_prompt,
             "model": act.dispatch_model,

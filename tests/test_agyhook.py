@@ -630,9 +630,89 @@ def test_forged_pre_tool_identity_never_reaches_lead_role_guard(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("env", [{}, {"SAFO_ROLE": "lead", "SAFO_AGENT_TYPE": "research"}])
-def test_child_conversation_does_not_grant_pre_tool_identity(env: dict[str, str]) -> None:
+def test_native_child_conversation_grants_pre_tool_identity(env: dict[str, str]) -> None:
     event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    assert event is not None
+    assert event["agent_id"] == CHILD_ID
+    assert event["agent_type"] == env.get("SAFO_AGENT_TYPE", "subagent")
+
+
+@pytest.mark.parametrize(
+    ("conversation_id", "root_id"),
+    [
+        (ROOT_ID, ROOT_ID),
+        (ROOT_ID, None),
+        (None, ROOT_ID),
+        (None, None),
+        ("", ROOT_ID),
+        (CHILD_ID, ""),
+        (CHILD_ID, "bad\nid"),
+        ("bad\nid", ROOT_ID),
+        (CHILD_ID, 7),
+        (7, ROOT_ID),
+        (CHILD_ID, [ROOT_ID]),
+        (CHILD_ID, "x" * 257),
+    ],
+)
+def test_lead_or_invalid_ids_never_get_pre_tool_identity(conversation_id: object, root_id: object) -> None:
+    payload = pre_tool_payload()
+    for key, value in (("conversationId", conversation_id), ("rootConversationId", root_id)):
+        if value is None:
+            del payload[key]
+        else:
+            payload[key] = value
+    for env in ({}, {"SAFO_ROLE": "lead"}):
+        event = agyhook.translate_payload("pre-tool", payload, env)
+        assert event is not None
+        assert "agent_id" not in event and "agent_type" not in event
+
+
+def test_active_ledger_takes_precedence_over_native_child_identity(run_ledger: Path) -> None:
+    run = "c" * 32
+    env = {"SAFO_RUN_ID": run, "SAFO_ROLE": "reviewer", "SAFO_AGENT_TYPE": "other"}
+    run_ledger.write_text(json.dumps({"run": run, "role": "reviewer", "status": "started"}) + "\n")
+    run_ledger.chmod(0o600)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    assert event and (event["agent_id"], event["agent_type"]) == (run, "reviewer")
+
+
+def test_forged_payload_identity_fields_do_not_grant_native_identity() -> None:
+    payload = dict(pre_tool_payload(), agent_id="forged", agent_type="worker")
+    event = agyhook.translate_payload("pre-tool", payload, {})
     assert event and "agent_id" not in event and "agent_type" not in event
+
+
+def test_native_orchestration_tool_translation() -> None:
+    for name, args in (
+        ("read_board", {}),
+        ("swarm_wait", {}),
+        ("post_message", {"Message": "x"}),
+        ("swarm", {"action": "status"}),
+        ("swarm", {"action": "models"}),
+    ):
+        assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, name
+    for bad_name, bad_args in (
+        ("swarm", {}),
+        ("swarm", {"action": "nope"}),
+        ("swarm", {"action": 3}),
+        ("run_workflow", {}),
+    ):
+        with pytest.raises(agyhook.PayloadError):
+            agyhook.translate_payload("pre-tool", pre_tool_payload(bad_name, bad_args), {})
+    malformed = pre_tool_payload("read_board", {})
+    malformed["toolCall"]["args"] = "bad"
+    with pytest.raises(agyhook.PayloadError):
+        agyhook.translate_payload("pre-tool", malformed, {})
+    event = agyhook.translate_payload(
+        "pre-tool", pre_tool_payload("swarm", {"action": "add", "brief": "b", "model": "flash"}), {}
+    )
+    assert event is not None
+    assert event["tool_name"] == "Agent"
+    assert event["safo_client"] == "antigravity-cli"
+    assert event["tool_input"]["prompt"] == "b" and event["tool_input"]["model"] == "flash"
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": "s"}), {})
+    assert event is not None
+    assert event["tool_input"]["model"] is None and event["tool_input"]["prompt"] == "s"
 
 
 def test_external_worker_without_conversation_or_run_id() -> None:
@@ -717,7 +797,7 @@ def test_unverified_run_has_no_identity(run_ledger: Path, case: str) -> None:
             run_ledger.symlink_to(target)
         elif case == "hardlink":
             run_ledger.with_suffix(".alias").hardlink_to(target)
-    event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(), env)
     assert event and "agent_id" not in event and "agent_type" not in event
 
 

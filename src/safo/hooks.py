@@ -675,20 +675,43 @@ def is_clearly_ungated(model: str) -> bool:
     )
 
 
+ANTIGRAVITY_CLIENT = "antigravity-cli"
+ANTIGRAVITY_ALIASES = frozenset({"inherit", "flash", "flash_lite", "pro"})
+_GEMINI_ID = re.compile(r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?")
+_GEMINI_NAME = re.compile(r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?")
+
+
+def antigravity_model(model: object) -> bool:
+    """True for an Antigravity Gemini alias, approved Gemini model id or display name. Anything else (Opus, cyber-tier
+    names, arbitrary text, non-ASCII, non-strings) is False. Only the antigravity-cli client may call this."""
+    if not isinstance(model, str) or not model.isascii():
+        return False
+    lowered = " ".join(model.strip().lower().split())
+    return (
+        lowered in ANTIGRAVITY_ALIASES
+        or _GEMINI_ID.fullmatch(lowered) is not None
+        or _GEMINI_NAME.fullmatch(lowered) is not None
+    )
+
+
 def potentially_gated(
-    tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
+    tool_input: Mapping[str, Any],
+    doc: AgentsFile | None,
+    policy: tuple[str, frozenset[str]],
+    client: str = "claude-code",
 ) -> bool:
     """Conservatively classify dispatches whose effective model may require approval."""
     raw = tool_input.get("model")
     model = raw.strip().lower() if isinstance(raw, str) else ""
     if model in policy[1]:
         return True
+    alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
     if doc is None:
-        return not is_clearly_ungated(model)
+        return not (is_clearly_ungated(model) or alias)
     agents = known_agents(doc, model) if model else []
     if agents:
         return any(agent.approval_required for agent in agents)
-    return model not in ("sonnet", "haiku")
+    return model not in ("sonnet", "haiku") and not alias
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -716,6 +739,7 @@ def check_dispatch(
     pace_mode_override: str | None = None,
     *,
     confirmed_outage: bool = False,
+    client: str = "claude-code",
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -728,14 +752,15 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    gemini = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
+    unknown = (bool(raw) and not agents and not gemini) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()
     method = effective_method(hooks, count)
     floor, policy_models = approval_policy()
     policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
-    potential = potentially_gated(tool_input, doc, (floor, policy_models))
+    potential = potentially_gated(tool_input, doc, (floor, policy_models), client)
     downgrade_blocked = floor == "key" and method == "token"
     if downgrade_blocked:
         method = "key"

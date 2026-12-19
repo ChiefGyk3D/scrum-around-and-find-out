@@ -43,6 +43,12 @@ READ_ONLY_TOOLS = (
     "schedule",
 )
 
+# Native swarm observation and messaging tools, read-only like send_message. Malformed args (present but not an
+# object) are unmapped, so they fail closed.
+SWARM_READ_ONLY_TOOLS = ("post_message", "read_board", "swarm_wait")
+SWARM_READ_ONLY_ACTIONS = ("status", "models")
+SWARM_DISPATCH_ACTIONS = ("add", "model", "kill", "title")
+
 WRITE_TOOLS = (
     "write_file",
     "edit_file",
@@ -136,8 +142,39 @@ def action(payload: dict[str, Any]) -> Action:
     if not isinstance(tool, str):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     args = tool_call.get("args")
+    args_malformed = args is not None and not isinstance(args, dict)
     if not isinstance(args, dict):
         args = {}
+
+    if tool in SWARM_READ_ONLY_TOOLS:
+        return Action(event="pre_action", kind="unknown" if args_malformed else "read_only", cwd=cwd)
+    if tool == "swarm":
+        swarm_action = args.get("action")
+        if args_malformed or not isinstance(swarm_action, str):
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        if swarm_action in SWARM_READ_ONLY_ACTIONS:
+            return Action(event="pre_action", kind="read_only", cwd=cwd)
+        if swarm_action in SWARM_DISPATCH_ACTIONS:
+            return Action(
+                event="pre_action",
+                kind="dispatch",
+                cwd=cwd,
+                dispatch_prompt=string(args.get("brief")),
+                dispatch_model=string(args.get("model")),
+            )
+        return Action(event="pre_action", kind="unknown", cwd=cwd)
+    if tool == "run_workflow":
+        parts = [text for key in ("Description", "Script", "ScriptPath") if (text := string(args.get(key)))]
+        if args_malformed or not parts:
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        # The inner agents' models are not visible here, so no model is claimed: the dispatch rules then deny.
+        return Action(
+            event="pre_action",
+            kind="dispatch",
+            cwd=cwd,
+            dispatch_prompt="\n".join(parts),
+            dispatch_model=string(args.get("Model")),
+        )
 
     if tool == "run_command":
         return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))

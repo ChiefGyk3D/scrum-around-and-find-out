@@ -1070,16 +1070,30 @@ class ApprovalUnavailable(Exception):
     """An approval check could not be completed."""
 
 
-def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None) -> bool:
+def payload_client(payload: Mapping[str, Any]) -> str:
+    """The antigravity-cli client only when the host-side adapter said so exactly; anything else is Claude Code."""
+    return (
+        dispatch_hooks.ANTIGRAVITY_CLIENT
+        if payload.get("safo_client") == dispatch_hooks.ANTIGRAVITY_CLIENT
+        else "claude-code"
+    )
+
+
+def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
     try:
         policy = dispatch_hooks.approval_policy()
     except Exception:
         policy = ("invalid", frozenset())
-    return dispatch_hooks.potentially_gated(tool_input, doc, policy)
+    return dispatch_hooks.potentially_gated(tool_input, doc, policy, client)
 
 
 def load_or_degrade(
-    ctx: LocalContext, args: argparse.Namespace, deadline: float, run: Run, tool_input: dict[str, Any] | None = None
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    deadline: float,
+    run: Run,
+    tool_input: dict[str, Any] | None = None,
+    client: str = "claude-code",
 ) -> AgentsFile | None:
     """The configuration, or None after the visible degraded allow: every rule else is off without a configuration.
     The Gemini rules need nothing from agents.yaml, so a brief that violates them is still denied."""
@@ -1094,7 +1108,7 @@ def load_or_degrade(
             return None
     except Exception:
         timed_out = False
-    if tool_input is not None and approval_may_be_required(tool_input, None):
+    if tool_input is not None and approval_may_be_required(tool_input, None, client):
         raise ApprovalUnavailable from None
     reasons = (
         gemini_reasons(ctx, tool_input, time.monotonic() + ISOLATED_CHECK_SECONDS if timed_out else deadline)
@@ -1682,7 +1696,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    doc = load_or_degrade(ctx, args, deadline, run, payload["tool_input"])  # None after the visible degraded allow
+    client = payload_client(payload)
+    doc = load_or_degrade(
+        ctx, args, deadline, run, payload["tool_input"], client
+    )  # None after the visible degraded allow
     if doc is None:
         return
     # A load that finished but used the budget leaves no time for the optional lookups: they are skipped (the re-probe
@@ -1765,9 +1782,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 terms=private_terms_provider,
                 deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
                 confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
+                client=client,
             )
 
-        if approval_may_be_required(payload["tool_input"], doc):
+        if approval_may_be_required(payload["tool_input"], doc, client):
             done, result = run_bounded(
                 check,
                 max(0.0, min(decide_by - 1.5, begun + 0.6 * budget_total()) - time.monotonic()),
@@ -1779,7 +1797,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         else:
             verdict = check()
     except Exception:
-        if approval_may_be_required(payload["tool_input"], doc):
+        if approval_may_be_required(payload["tool_input"], doc, client):
             raise ApprovalUnavailable from None
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a
         # failure elsewhere can never cancel a denial: a violation is denied, a clean brief is the degraded allow.

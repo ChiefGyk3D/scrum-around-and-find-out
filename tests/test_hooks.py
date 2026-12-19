@@ -40,7 +40,7 @@ from hooksdata import (
 )
 from meterdata import NOW
 from safo import hooks as safo_hooks
-from safo.agentsfile import Endpoint
+from safo.agentsfile import Endpoint, parse_agents
 from safo.cli import main
 from safo.errors import ConfigError
 from safo.guardlog import file_lock, summarise
@@ -1615,7 +1615,7 @@ def test_model_label_is_normalized_in_every_output(_private_home: Path, agents: 
 
 
 def test_probe_does_not_emit_endpoint_or_loaded_model_labels() -> None:
-    from safo.agentsfile import Endpoint, parse_agents
+    from safo.agentsfile import Endpoint
     from safo.hooks import probe_state, session_message
     from safo.ollama import Probe
 
@@ -2469,3 +2469,101 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+AGY_ALLOWED_MODELS = (
+    "inherit",
+    "flash",
+    "flash_lite",
+    "pro",
+    "PRO",
+    "gemini-3-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-pro-preview",
+    "Gemini 3 Pro",
+    "Gemini 2.5 Flash Lite",
+    "Gemini 3 Pro (High)",
+)
+AGY_REFUSED_MODELS = (
+    "opus",
+    "claude-opus-4-1",
+    "fable",
+    "sonnet-pro",
+    "gemini-3-opus",
+    "gemini-3-pro-opus",
+    "gemini 3 ultra",
+    "flash; opus",
+    "",
+    "arbitrary-model",
+    "\uff50\uff52\uff4f",
+)
+
+
+@pytest.mark.parametrize("model", AGY_ALLOWED_MODELS)
+def test_antigravity_client_accepts_gemini_aliases(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    agy = safo_hooks.check_dispatch(doc, tool_input, False, client="antigravity-cli")
+    assert safo_hooks.UNKNOWN_MODEL not in agy.rules
+    assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset()), "antigravity-cli") is False
+    assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "antigravity-cli") is False
+
+
+@pytest.mark.parametrize("model", AGY_ALLOWED_MODELS)
+def test_claude_code_client_still_rejects_gemini_aliases(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    for client in (None, "claude-code", "unknown", "Antigravity-CLI"):
+        extra = {} if client is None else {"client": client}
+        verdict = (
+            safo_hooks.check_dispatch(doc, tool_input, False)
+            if client is None
+            else safo_hooks.check_dispatch(doc, tool_input, False, client=client)
+        )
+        assert safo_hooks.UNKNOWN_MODEL in verdict.rules, extra
+    assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset())) is True
+    assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "claude-code") is True
+
+
+@pytest.mark.parametrize("model", AGY_REFUSED_MODELS)
+def test_antigravity_client_still_refuses_unapproved_models(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    verdict = safo_hooks.check_dispatch(doc, tool_input, False, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "deny"
+    assert safo_hooks.antigravity_model(model) is False
+    if model:
+        assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset()), "antigravity-cli") is True
+        assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "antigravity-cli") is True
+
+
+def test_antigravity_alias_never_overrides_the_approval_policy() -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "x", "model": "pro"}
+    assert safo_hooks.potentially_gated(tool_input, doc, ("key", frozenset({"pro"})), "antigravity-cli") is True
+
+
+@pytest.mark.parametrize("value", [None, 5, ["pro"], {"model": "pro"}, b"pro"])
+def test_antigravity_model_rejects_non_strings(value: object) -> None:
+    assert safo_hooks.antigravity_model(value) is False
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": "x", "model": value}, False, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"safo_client": "antigravity-cli"}, "antigravity-cli"),
+        ({}, "claude-code"),
+        ({"safo_client": "Antigravity-CLI"}, "claude-code"),
+        ({"safo_client": ["antigravity-cli"]}, "claude-code"),
+        ({"safo_client": None}, "claude-code"),
+        ({"tool_input": {"safo_client": "antigravity-cli"}}, "claude-code"),
+    ],
+)
+def test_only_the_exact_host_client_marker_selects_antigravity(payload: dict[str, Any], expected: str) -> None:
+    from safo.modes.hooks import payload_client
+
+    assert payload_client(payload) == expected

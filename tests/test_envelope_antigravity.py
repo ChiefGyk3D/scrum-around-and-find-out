@@ -335,3 +335,48 @@ def test_antigravity_adapter_does_not_import_safo_modes_hooks() -> None:
     )
     assert done.stdout.strip() == "False"
     assert antigravity.READ_ONLY_TOOLS
+
+
+def test_swarm_read_only_tools_and_actions() -> None:
+    for tool in ("post_message", "read_board", "swarm_wait"):
+        for args in ({}, {"Message": "hi"}, {"anything": [1]}):
+            assert action(pre_tool_fixture(tool, args)).kind == "read_only", (tool, args)
+    for value in ("status", "models"):
+        assert action(pre_tool_fixture("swarm", {"action": value})).kind == "read_only", value
+
+
+def test_swarm_native_tools_fail_closed_on_malformed_args() -> None:
+    for tool in ("post_message", "read_board", "swarm_wait", "swarm", "run_workflow"):
+        for args in ("bad", 7, ["status"], True):
+            payload = pre_tool_fixture(tool, args)
+            assert action(payload).kind == "unknown", (tool, args)
+    for bad_args in (
+        {},
+        {"action": None},
+        {"action": 5},
+        {"action": ["status"]},
+        {"action": ""},
+        {"action": "STATUS"},
+        {"action": "status "},
+        {"action": "delete"},
+        {"Action": "status"},
+    ):
+        assert action(pre_tool_fixture("swarm", bad_args)).kind == "unknown", bad_args
+
+
+def test_swarm_mutating_actions_are_dispatch_with_brief_and_model() -> None:
+    for value in ("add", "model", "kill", "title"):
+        act = action(pre_tool_fixture("swarm", {"action": value, "brief": "issue: o/r#1", "model": "flash"}))
+        assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", "issue: o/r#1", "flash"), value
+    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": 5, "model": ["pro"]}))
+    assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", None, None)
+
+
+def test_run_workflow_is_dispatch_and_claims_no_model() -> None:
+    act = action(pre_tool_fixture("run_workflow", {"Description": "d", "Script": "print(1)", "ScriptPath": "/x.py"}))
+    assert act.kind == "dispatch"
+    assert act.dispatch_prompt == "d\nprint(1)\n/x.py"
+    assert act.dispatch_model is None
+    assert action(pre_tool_fixture("run_workflow", {"Script": "s"})).dispatch_prompt == "s"
+    for args in ({}, {"Script": 5}, {"Description": ""}, {"Cwd": "/x"}):
+        assert action(pre_tool_fixture("run_workflow", args)).kind == "unknown", args
