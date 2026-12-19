@@ -803,6 +803,36 @@ USER = {"type": "user", "message": {"content": "hi"}}
 ASSISTANT = {"type": "assistant", "message": {"content": []}}
 
 
+@pytest.mark.parametrize("owner", ["user", "USER_INPUT"])
+@pytest.mark.parametrize("reply", ["assistant", "PLANNER_RESPONSE"])
+def test_latest_turn_across_schemas(tmp_path: Path, owner: str, reply: str) -> None:
+    user = USER if owner == "user" else {"type": owner}
+    answer, tool = {"type": reply}, {"type": "TOOL_CALL"}
+    assert idlecheck.owner_message_answered(transcript(tmp_path, user, answer, tool))
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, answer, user, tool))
+
+
+@pytest.mark.parametrize(("owner", "reply"), [("USER_INPUT", "PLANNER_RESPONSE"), ("user", "assistant")])
+def test_reply_requires_preceding_owner(tmp_path: Path, owner: str, reply: str) -> None:
+    answer = {"type": reply}
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, answer))
+    user = USER if owner == "user" else {"type": owner}
+    assert idlecheck.owner_message_answered(transcript(tmp_path, user, answer))
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+        {**USER, "isMeta": True},
+        {"type": "user"},
+    ],
+)
+def test_non_owner_rows_do_not_start_a_turn(tmp_path: Path, row: dict[str, Any]) -> None:
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, row, ASSISTANT))
+    assert idlecheck.owner_message_answered(transcript(tmp_path, USER, ASSISTANT, row))
+
+
 def test_owner_answered_truth(tmp_path: Path) -> None:
     assert idlecheck.owner_message_answered(transcript(tmp_path, USER, ASSISTANT))
     assert not idlecheck.owner_message_answered(transcript(tmp_path, ASSISTANT, USER))

@@ -606,19 +606,33 @@ def test_lead_role_guard_blocks_lead(tmp_path: Path, root_id: str | None) -> Non
     assert parse_out(run_shim(argv, json.dumps(payload))) == {"decision": "deny", "reason": agyhook.FIXED_DENY_REASON}
 
 
-@pytest.mark.parametrize(
-    ("env", "agent_id", "agent_type"),
-    [
-        ({}, CHILD_ID, "subagent"),
-        ({"SAFO_ROLE": "lead", "SAFO_AGENT_TYPE": "research"}, CHILD_ID, "research"),
-        ({"SAFO_ROLE": "worker", "SAFO_RUN_ID": "a" * 32}, "a" * 32, "worker"),
-        ({"SAFO_ROLE": "reviewer", "SAFO_AGENT_TYPE": "review"}, CHILD_ID, "review"),
-    ],
-)
-def test_agent_identity_precedence(env: dict[str, str], agent_id: str, agent_type: str) -> None:
+def test_forged_identity_without_active_run(run_ledger: Path) -> None:
+    payload = dict(pre_tool_payload(), agent_id="forged", agent_type="worker")
+    env = {"SAFO_ROLE": "worker", "SAFO_RUN_ID": "a" * 32}
+    event = agyhook.translate_payload("pre-tool", payload, env)
+    assert event and "agent_id" not in event and "agent_type" not in event
+
+
+def test_forged_pre_tool_identity_never_reaches_lead_role_guard(tmp_path: Path) -> None:
+    payload = dict(pre_tool_payload(), agent_id="forged", agent_type="worker")
+    capture = tmp_path / "captured.json"
+    guard = write_fake_guard(
+        tmp_path,
+        "tools",
+        f"from pathlib import Path\nPath({str(capture)!r}).write_bytes(sys.stdin.buffer.read())",
+        "lead-role-guard",
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(guard)]
+    assert parse_out(run_shim(argv, json.dumps(payload))) == {"decision": "allow"}
+    received = bounded.loads(capture.read_bytes())
+    assert received["hook_event_name"] == "PreToolUse"
+    assert "agent_id" not in received and "agent_type" not in received
+
+
+@pytest.mark.parametrize("env", [{}, {"SAFO_ROLE": "lead", "SAFO_AGENT_TYPE": "research"}])
+def test_child_conversation_does_not_grant_pre_tool_identity(env: dict[str, str]) -> None:
     event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
-    assert event is not None
-    assert (event["agent_id"], event["agent_type"]) == (agent_id, agent_type)
+    assert event and "agent_id" not in event and "agent_type" not in event
 
 
 def test_external_worker_without_conversation_or_run_id() -> None:
@@ -626,7 +640,85 @@ def test_external_worker_without_conversation_or_run_id() -> None:
     del payload["conversationId"]
     event = agyhook.translate_payload("pre-tool", payload, {"SAFO_ROLE": "worker"})
     assert event is not None
-    assert (event["agent_id"], event["agent_type"]) == ("worker", "worker")
+    assert "agent_id" not in event and "agent_type" not in event
+
+
+@pytest.fixture
+def run_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "agy-runs.jsonl"
+    monkeypatch.setattr(agyhook, "_ledger_path", lambda: path)
+    return path
+
+
+@pytest.mark.parametrize("role", ["worker", "reviewer"])
+def test_active_ledger_identity(run_ledger: Path, role: str) -> None:
+    run = "a" * 32
+    env = {"SAFO_RUN_ID": run, "SAFO_ROLE": role, "SAFO_AGENT_TYPE": "other"}
+    start = json.dumps({"run": run, "role": role, "status": "started"}) + "\n"
+    run_ledger.write_text("x" * agyhook._LEDGER_TAIL + "\n" + start)
+    run_ledger.chmod(0o600)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(), env)
+    assert event and (event["agent_id"], event["agent_type"]) == (run, role)
+    payload = dict(pre_tool_payload(), agent_id="original", agent_type="explicit")
+    event = agyhook.translate_payload("pre-tool", payload, env)
+    assert event and (event["agent_id"], event["agent_type"]) == (run, role)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "unknown",
+        "uppercase",
+        "short",
+        "role",
+        "finished",
+        "duplicate",
+        "duplicate-key",
+        "non-object",
+        "hardlink",
+        "malformed",
+        "partial",
+        "symlink",
+        "fifo",
+        "group",
+        "world",
+        "old",
+    ],
+)
+def test_unverified_run_has_no_identity(run_ledger: Path, case: str) -> None:
+    run = "a" * 32
+    env = {"SAFO_ROLE": "worker", "SAFO_RUN_ID": run}
+    if case in ("unknown", "uppercase", "short"):
+        env["SAFO_RUN_ID"] = {"unknown": "b" * 32, "uppercase": run.upper(), "short": run[:-1]}[case]
+    row = {"role": "reviewer" if case == "role" else "worker", "run": run, "status": "started"}
+    data = json.dumps(row) + "\n"
+    if case == "finished":
+        data += json.dumps(dict(row, status="finished")) + "\n"
+    elif case == "duplicate":
+        data += data
+    elif case == "duplicate-key":
+        data += '{"run":"a","run":"b"}\n'
+    elif case == "non-object":
+        data += "[]\n"
+    elif case == "malformed":
+        data += "bad\n"
+    elif case == "partial":
+        data += "{"
+    elif case == "old":
+        data += (json.dumps(dict(row, run="b" * 32)) + "\n") * 4000
+    if case == "fifo":
+        os.mkfifo(run_ledger)
+    elif case != "missing":
+        target = run_ledger.with_suffix(".real") if case == "symlink" else run_ledger
+        target.write_text(data)
+        target.chmod({"group": 0o660, "world": 0o602}.get(case, 0o600))
+        if case == "symlink":
+            run_ledger.symlink_to(target)
+        elif case == "hardlink":
+            run_ledger.with_suffix(".alias").hardlink_to(target)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    assert event and "agent_id" not in event and "agent_type" not in event
 
 
 def test_session_start_injection_and_degraded_fallback(tmp_path: Path) -> None:

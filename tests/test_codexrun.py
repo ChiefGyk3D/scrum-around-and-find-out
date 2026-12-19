@@ -18,6 +18,7 @@ import pytest
 from codexrundata import OUTPUT_CANARY, PROMPT_CANARY, World, make_world
 from gitrepo import git, make_repo
 from safo import codexrun, trust
+from safo.errors import ConfigError
 
 
 @pytest.fixture(autouse=True)
@@ -1135,6 +1136,41 @@ def test_result_file_is_private_and_holds_the_final_message(world: World, capsys
 # -- 5. the ledger --------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("outcome", ["complete", "zero", "error", "sync_error"])
+def test_append_row_short_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    ledger = tmp_path / "ledger"
+    original = b'{"run":1}\n'
+    ledger.write_bytes(original)
+    real_write = os.write
+    synced: list[bytes] = []
+
+    def short_write(fd: int, data: memoryview) -> int:
+        if os.fstat(fd).st_size > len(original):
+            if outcome == "zero":
+                return 0
+            if outcome == "error":
+                raise OSError("write failed")
+        return real_write(fd, data[:3])
+
+    def sync(fd: int) -> None:
+        synced.append(ledger.read_bytes())
+        if outcome == "sync_error":
+            raise OSError("sync failed")
+
+    with ledger.open("ab") as stream, monkeypatch.context() as patch:
+        patch.setattr(os, "write", short_write)
+        patch.setattr(os, "fsync", sync)
+        if outcome == "complete":
+            codexrun.append_row(stream.fileno(), {"run": 2})
+        else:
+            with pytest.raises(OSError):
+                codexrun.append_row(stream.fileno(), {"run": 2})
+
+    complete = original + b'{"run":2}\n'
+    assert synced == ([complete] if outcome in ("complete", "sync_error") else [])
+    assert ledger.read_bytes() == (complete if outcome == "complete" else original)
+
+
 def test_one_ledger_row_per_run_with_counts_and_a_hash_only(world: World) -> None:
     assert go(world, "review") == 0
     assert go(world, "security") == 0
@@ -2136,7 +2172,8 @@ def test_attach_allows_github_workflow_and_standard_buildfiles(world: World) -> 
 
 
 @pytest.mark.parametrize("case", ["link", "parent-link", "hardlink", "group", "other", "parent", "fifo", "folder"])
-def test_attach_unsafe_file(world: World, case: str) -> None:
+def test_attach_unsafe_file(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
     fake_confinement(world)
     source = world.dev / "source.py"
     if case == "link":
@@ -2155,7 +2192,7 @@ def test_attach_unsafe_file(world: World, case: str) -> None:
         if case == "parent":
             source.parent.chmod(0o775)
         else:
-            source.chmod(0o620 if case == "group" else 0o602)
+            source.chmod(0o664 if case == "group" else 0o602)
     refused(world, go(world, "security", "--attach", str(source)))
 
 
@@ -2165,6 +2202,32 @@ def test_attach_requires_text(world: World, content: bytes) -> None:
     source = world.dev / "source.py"
     source.write_bytes(content)
     refused(world, go(world, "security", "--attach", str(source)))
+
+
+@pytest.mark.parametrize("case", ["other-user", "wrong-gid", "shared", "world", "root-group"])
+def test_attach_rejects_unsafe_metadata(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "effective_uid", lambda: 1001)
+    monkeypatch.setattr(trust, "private_group", lambda gid: case != "shared")
+    uid = {"other-user": 1002, "root-group": 0}.get(case, 1001)
+    gid = os.getegid() + int(case == "wrong-gid")
+    mode = 0o666 if case == "world" else 0o664
+    info = os.stat_result((stat.S_IFREG | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+    with pytest.raises(ConfigError):
+        trust._judge(info, allow_root=True, allow_private_group_file=True)
+
+
+def test_attach_private_group_only(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = world.dev / "source.py"
+    source.write_bytes(b"data")
+    source.chmod(0o664)
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    with pytest.raises(ConfigError, match="file is writable"):
+        trust.trusted_regular_file(source)
+    source.parent.chmod(0o775)
+    assert codexrun._read_attachment(source, 4) == b"data"
+    source.chmod(0o666)
+    with pytest.raises(ConfigError):
+        codexrun._read_attachment(source, 4)
 
 
 def test_attach_bounds_include_headers(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
