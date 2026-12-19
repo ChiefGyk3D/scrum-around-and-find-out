@@ -355,9 +355,7 @@ def test_export_pages_and_cursor(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert not capsys.readouterr().out
 
 
-def test_failed_sync_after_write_rolls_back_existing_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_failed_sync_after_write_rolls_back_existing_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "events"
     first = append(path, "start", "runner")
     prior_tip = verify(path)
@@ -389,9 +387,7 @@ def test_failed_sync_after_write_rolls_back_existing_ledger(
     assert export_since(path) == [first, second]
 
 
-def test_partial_write_failure_rolls_back_existing_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_partial_write_failure_rolls_back_existing_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "events"
     append(path, "start", "runner")
     prior_tip = verify(path)
@@ -400,11 +396,11 @@ def test_partial_write_failure_rolls_back_existing_ledger(
     real_write = os.write
     calls = 0
 
-    def fail_second_chunk(fd: int, data: object) -> int:
+    def fail_second_chunk(fd: int, data: memoryview) -> int:
         nonlocal calls
         calls += 1
         if calls == 1:
-            return real_write(fd, bytes(data)[:5])  # type: ignore[arg-type]
+            return real_write(fd, bytes(data)[:5])
         raise OSError("mid-write disk fault")
 
     with monkeypatch.context() as patch:
@@ -417,9 +413,7 @@ def test_partial_write_failure_rolls_back_existing_ledger(
     assert verify(path) == prior_tip
 
 
-def test_checkpoint_recovery_requires_trusted_tip_anchor(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_checkpoint_recovery_requires_trusted_tip_anchor(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = tmp_path / "events"
     sibling = tmp_path / "events.checkpoint.json"
     first = append(path, "start", "runner")
@@ -472,11 +466,11 @@ def test_partial_write_with_failed_rollback_recovers_checkpointed_prefix(
     write_calls = 0
     trunc_calls = 0
 
-    def fail_second_write(fd: int, data: object) -> int:
+    def fail_second_write(fd: int, data: memoryview) -> int:
         nonlocal write_calls
         write_calls += 1
         if write_calls == 1:
-            return real_write(fd, bytes(data)[:5])  # type: ignore[arg-type]
+            return real_write(fd, bytes(data)[:5])
         raise OSError("mid-write disk fault")
 
     def fail_first_truncate(fd: int, length: int) -> None:
@@ -540,11 +534,11 @@ def test_first_append_failed_rollback_reports_and_recovers_to_genesis(
     write_calls = 0
     unlink_calls = 0
 
-    def fail_second_write(fd: int, data: object) -> int:
+    def fail_second_write(fd: int, data: memoryview) -> int:
         nonlocal write_calls
         write_calls += 1
         if write_calls == 1:
-            return real_write(fd, bytes(data)[:5])  # type: ignore[arg-type]
+            return real_write(fd, bytes(data)[:5])
         raise OSError("first-append mid-write fault")
 
     def fail_first_unlink(target: object, *args: object, **kwargs: object) -> None:
