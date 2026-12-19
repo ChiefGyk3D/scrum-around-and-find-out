@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from safo import rmguard
+from safo import bounded, rmguard
 
 HOME = "/home/u"
 DEV = f"{HOME}/.local/share/reach-around-dev"
@@ -311,13 +314,62 @@ def run_hook(raw: str, capsys: pytest.CaptureFixture[str], argv: list[str] | Non
     return str(parsed["hookSpecificOutput"]["permissionDecisionReason"])
 
 
+def test_raw_stdin_stops_at_first_excess_byte(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "event"
+    path.write_bytes(b" " * (bounded.MAX_BYTES + 100) + b"{}")
+    with path.open() as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert rmguard.main([], home=str(tmp_path)) == 0
+        assert stream.tell() == bounded.MAX_BYTES + 1
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert "too large" in answer["permissionDecisionReason"]
+
+
+def test_hook_event_limit_counts_utf8_bytes(capsys: pytest.CaptureFixture[str]) -> None:
+    raw = json.dumps({"text": "é"}, ensure_ascii=False)
+    raw += " " * (bounded.MAX_BYTES - len(raw.encode("utf-8")))
+    assert run_hook(raw, capsys) == ""
+    assert "too large" in run_hook(raw + " ", capsys)
+
+
+def test_stalled_stdin_denied(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    reader, writer = os.pipe()
+    with os.fdopen(reader) as stream, os.fdopen(writer, "wb", buffering=0) as sender:
+        sender.write(b"{")
+        monkeypatch.setattr(sys, "stdin", stream)
+        monkeypatch.setattr(rmguard, "TIMEOUT_SECONDS", 0.05)
+        # Release the reader even if the hook loses its deadline.
+        fallback = threading.Timer(2, sender.close)
+        fallback.start()
+        try:
+            assert rmguard.main([], home=str(tmp_path)) == 0
+        finally:
+            fallback.cancel()
+            fallback.join(timeout=2)
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert "timed out" in answer["permissionDecisionReason"]
+
+
+def test_oversized_delete_after_benign_prefix_is_denied(capsys: pytest.CaptureFixture[str]) -> None:
+    prefix = "echo " + "x" * 65_536
+    command = f"{prefix}; rm -rf {DEV}/logs"
+    assert rmguard.check(command, HOME, "/work") is not None
+    assert "too large" in run_hook(event(command, "/work"), capsys)
+
+
 def test_hook_denies_the_damage_command_with_a_message_that_says_what_to_do(capsys: pytest.CaptureFixture[str]) -> None:
     reason = run_hook(event(DAMAGE, "/home/u"), capsys)
     assert "per-agent folder" in reason
     assert "agents/<issue>-<role>" in reason
     assert "EXACT path" in reason
     assert "owner" in reason and "batch" in reason
-    assert "—" not in reason  # no em dash
+    assert "\u2014" not in reason  # no em dash
 
 
 def test_hook_allows_the_own_folder_command(capsys: pytest.CaptureFixture[str]) -> None:
@@ -514,3 +566,102 @@ def test_the_guard_bites_a_negative_control() -> None:
     # the same command moved outside every zone passes, so the rule is about the zone, not about `rm`
     assert rmguard.check("rm -rf *.py *.log", HOME, "/work/repo") is None
     assert rmguard.check("rm -rf *.py *.log", HOME, DEV) is not None
+
+
+@pytest.mark.parametrize("driver", ["smudge", "process", "clean"])
+@pytest.mark.parametrize("action", ["clone /repo", "checkout topic", "worktree add other"])
+def test_git_filter_program(driver: str, action: str) -> None:
+    assert rmguard.check(f"git {action}", HOME, "/work") is None
+    command = f"git -c filter.demo.{driver}='rm -rf {DEV}/logs' {action}"
+    assert rmguard.check(command, HOME, "/work") is not None
+
+
+@pytest.mark.parametrize("key", ["filter.x.clean", "core.fsmonitor"])
+def test_git_attached_program_outside_zone(key: str) -> None:
+    assert rmguard.check("git -ccolor.ui=false status", HOME, "/work/repo") is None
+    command = f"git -c{key}='rm -rf {DEV}/logs' status"
+    assert rmguard.check(command, HOME, "/work/repo") is not None
+
+
+@pytest.mark.parametrize("separator", ["=", " "])
+def test_git_config_env_program_outside_zone(separator: str) -> None:
+    command = f"git --config-env{separator}filter.x.clean=PROGRAM status"
+    assert rmguard.check(command, HOME, "/work/repo") is not None
+    assert rmguard.check(f"PROGRAM=true {command}", HOME, "/work/repo") is not None
+    assert rmguard.check(f"git --config-env{separator}user.name=NAME status", HOME, "/work/repo") is None
+
+
+def test_worktree_add_cannot_reset_branch() -> None:
+    command = f"git -C {DEV} worktree add {{flag}} topic agents/422-reviewer origin/main"
+    assert rmguard.check(command.format(flag="-b"), HOME, DEV) is None
+    assert rmguard.check(command.format(flag="-B"), HOME, DEV) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"git worktree add {AGENT}",
+        f"git -C {DEV}/repo worktree add -b topic/1147 {AGENT} HEAD",
+        "git worktree add agents/new",
+        f"git -C /repo worktree add -b feature {AGENT} main",
+    ],
+)
+def test_worktree_add_agent(command: str) -> None:
+    assert rmguard.check(command, HOME, DEV) is None
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        f"remove {AGENT}",
+        f"remove --force {AGENT}",
+        "prune",
+        f"add --force {AGENT}",
+        f"add {AGENT} -f",
+        f"add -b topic {AGENT} --force",
+        f"add -B --force {AGENT}",
+        f"add {DEV}/agents",
+        f"add {DEV}/logs",
+        f"add {AGENT}/nested",
+        f"add {AGENT}/../other",
+        f"add {AGENT}/../../logs",
+        "add /outside",
+        f"add {DEV}/agents/*",
+        f"add {DEV}/agents/$UNKNOWN",
+        f"add {AGENT} HEAD extra",
+        f"add {AGENT} && rm -rf {AGENT}",
+    ],
+)
+def test_worktree_protected(args: str) -> None:
+    for repo in (DEV, "/repo"):
+        assert rmguard.check(f"git -C {repo} worktree {args}", HOME, AGENT) is not None
+
+
+def test_worktree_add_checks_prior_writes_and_git_environment() -> None:
+    add = f"git worktree add {AGENT}"
+    for prefix in (f"ln -s /outside {DEV}/agents && ", f"{add} && ", "GIT_WORK_TREE=/repo "):
+        assert rmguard.check(prefix + add, HOME, DEV) is not None
+    assert rmguard.check("git worktree list", HOME, f"{AGENT}/repo") is None
+
+
+def test_worktree_add_requires_new_unlinked_destination(tmp_path: Path) -> None:
+    dev = tmp_path / ".local/share/test-dev"
+    agents = dev / "agents"
+    agents.mkdir(parents=True)
+    dest = agents / "new"
+    command = f"git worktree add {dest}"
+
+    def denied() -> bool:
+        return rmguard.check(command, str(tmp_path), str(dev)) is not None
+
+    assert not denied()
+    dest.mkdir()
+    assert denied()
+    assert rmguard.check(f"git worktree add --force {dest}", str(tmp_path), str(dev)) is not None
+    dest.rmdir()
+    dest.symlink_to(tmp_path / "missing")
+    assert denied()
+    dest.unlink()
+    agents.rmdir()
+    agents.symlink_to(tmp_path)
+    assert denied()

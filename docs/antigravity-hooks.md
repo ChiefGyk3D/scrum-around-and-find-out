@@ -65,6 +65,20 @@ safo-agy-hook --event pre-tool|session-start|stop [--timeout SECONDS] [--silent-
 
 Each event accepts only its listed guard commands and arguments. Bare SAFO names resolve only beside the resolved Python interpreter. The shim ignores `PATH` for guard lookup. Every directory from the guard to the filesystem root, including the resolved target’s parents, must belong to root or the effective user and forbid group and other writes. This excludes guards under `/tmp`. External tools require absolute paths. The executable and resolved target must belong to the current user or root. The target must be a regular executable file with no group or other write permission.
 
+## Check the installed settings
+
+An explicit `--settings PATH` takes priority. Otherwise `safo hooks status` and
+`safo hooks status --client antigravity` inspect the first existing Antigravity file in this order.
+
+1. Workspace `.agents/hooks.json`
+2. `~/.agents/hooks.json`
+3. `~/.gemini/config/hooks.json`
+4. `~/.gemini/config/plugins/safo/hooks.json`
+
+An unreadable file stops the search. Auto mode also reports `~/.claude/settings.json` when present
+and defaults to Claude when no Antigravity file exists. Status reads commands without running them and checks
+that each shim timeout is strictly shorter than its outer timeout.
+
 ## Generate a template
 
 The generator prints JSON to stdout. The following options apply only to `--generate-config`.

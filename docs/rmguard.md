@@ -20,7 +20,8 @@ The hook judges these program families, and only these.
 | :- | :- |
 | `rm`, `rmdir`, `unlink`, `shred` | every target (also through `sudo`, `env`, `nice`, `timeout`, `bash -c`, `eval`, `$(...)`, backticks, `xargs`, `parallel`) |
 | `find` | `-delete`, or `-exec`/`-execdir`/`-ok`/`-okdir` of anything that is not a known read-only tool; the start paths, after the GNU global options `-H -L -P -Olevel -D opt`; an unknown `--long` option or `-files0-from` fails closed |
-| `git` | only status, log, diff, show, fetch, branch, tag, add, commit, push and a few other read-mostly subcommands pass; every other subcommand (`clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree`, an alias, an unknown global option) is judged by the work tree it would run in (the cwd, `git -C dir`, `--work-tree`); `git clean` is parsed like git does (`-e` takes a value, only `-n` and exactly `--dry-run` are dry runs) and `GIT_WORK_TREE`, `GIT_DIR` and `GIT_CONFIG*` fail closed when a zone is in sight |
+| `git worktree` | Near shared directories, only `git [-C repo] worktree add [-b branch] <dev>/agents/<name> [commit]` can create a new agent root. The destination must be absent and free of symlinks and `..` components. Branch resets (`-B`), force, remove and prune are blocked. Listing follows the ordinary Git rules. |
+| `git` | only status, log, diff, show, fetch, branch, tag, add, commit, push and a few other read-mostly subcommands pass; every other subcommand (`clean`, `reset`, `checkout`, `restore`, `rm`, `stash`, `switch`, `merge`, `rebase`, `pull`, `worktree list`, an alias, an unknown global option) is judged by the work tree it would run in (the cwd, `git -C dir`, `--work-tree`); `git clean` is parsed like git does (`-e` takes a value, only `-n` and exactly `--dry-run` are dry runs) and `GIT_WORK_TREE`, `GIT_DIR` and `GIT_CONFIG*` fail closed when a zone is in sight |
 | `truncate` | every target file |
 | `rsync` | with any `--delete*`, `--remove-*files` option or an abbreviation of one, or an option it does not know: every source and destination operand |
 | `tar --remove-files` | also `--recursive-unlink` and `--unlink-first`, an abbreviation of one (3+ letters), or an unknown long option: every member operand, after any `-C dir` |
@@ -73,9 +74,9 @@ For an evaluated command, whatever the hook cannot read is a deny: a syntax erro
 timeout (3 seconds, a signal timer) or an internal error. `bash -c "$X"` whose whole body is an expansion is denied when
 a zone is in sight, the cwd is in or above a zone, or the line holds a delete word anywhere.
 
-A command longer than 64 KB is decided by its first 64 KB, deterministically: a delete word or a zone name there, or a cwd
-inside a zone, is a deny; otherwise it is allowed and one line goes to `~/.local/share/reach-around-lead/rmguard-error.log`.
-For a command that was never evaluated, a crash is an allow and the same log gets a line.
+An evaluated command longer than 65,536 characters is denied even when only its last words trigger evaluation.
+If the hook crashes before evaluation, it allows the command and logs the failure in
+`~/.local/share/reach-around-lead/rmguard-error.log`.
 
 How the shell is read: redirections are dropped before the command word is chosen; `$'...'` is decoded and `$"..."` read
 as double quotes; a leading `//` is the same path as `/`; `cd`, `pushd` and `popd` are followed in order, a subshell
@@ -248,8 +249,7 @@ runs a program; and inline programs that name a zone outside an agent folder or 
 Known gaps, accepted for now:
 
 - The list of git settings that run a program is a name pattern, not complete. Settings such as a proxy or driver
-  command, a clean or smudge filter, a process filter, a hooks path, protocol allowance and `ext::` URLs can still run
-  a program.
+  command, a hooks path, protocol allowance and `ext::` URLs can still run a program.
 - The agent-folder and scratchpad exemption is judged one token at a time, after normalizing the path. A program that
   joins path pieces itself or changes its working directory before acting can still reach a zone path.
 - An interpreter run with `-m` is treated as not reading its program from standard input, though some modules do read

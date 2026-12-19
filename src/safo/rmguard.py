@@ -10,7 +10,7 @@ more PreToolUse entry for Bash (docs/rmguard.md); nothing installs it for you.
 
 PROGRAM FAMILIES JUDGED (and only these; docs/rmguard.md has the table): `rm`, `rmdir`, `unlink`, `shred`; `find` with
 `-delete` or an `-exec` of anything not read-only (after the GNU global options); `git` (a short list of read-mostly
-subcommands passes, every other subcommand is judged by its work tree); `truncate`; `rsync` and `tar` with delete or
+subcommands passes, worktree add also checks the destination); `truncate`; `rsync` and `tar` with delete or
 remove options or an unknown long option (abbreviations included); `mv`; `cp` onto /dev/null sources or an existing
 file; `dd of=`; `tee`; `sed -i`, `perl -i`, `awk -i inplace`, `ed`, `install`, `ln -f` on existing files; an inline
 `python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`; and truncating redirections. Not covered: any other program, a
@@ -21,9 +21,8 @@ Elsewhere, a command whose text
 (backslash-newline pairs removed) holds a delete word (`rm`, `rmdir`, `unlink`, `shred`, a whole-word `-delete`, `find`
 with `-exec`/`-execdir`/`-ok`/`-okdir`; quotes and backslashes removed first, so `r''m` counts), a character that can
 build one (`$`, a backtick, `?`, `*`, `[`, `{`), or a shared zone name (`-dev`, `/tmp/claude`, `.local`; also with its
-quotes or backslashes removed, so `reach-around-d''ev` counts). Every other command returns allow at once, unparsed. A
-command over MAX_SCAN_CHARS is decided by its first MAX_SCAN_CHARS characters (a delete word or zone name there is a
-deny, otherwise an allow that is logged).
+quotes or backslashes removed, so `reach-around-d''ev` counts). Every other command returns allow at once, unparsed. An
+evaluated command over MAX_SCAN_CHARS is always denied.
 
 MODE: `safo-rmguard --mode enforce` (the default, and what any other value means) or `--mode warn`. The mode lives in
 the hook command in the settings entry the owner controls, never in an environment variable an agent could set. In warn
@@ -50,8 +49,8 @@ timeout after TIMEOUT_SECONDS, an internal error) is a deny; so is an unreadable
 For a command that was never evaluated a crash is an allow, logged to `rmguard-error.log`. Not Bash, or no command:
 allowed.
 
-It is a tokenizer for the common shapes, not a shell parser. NOT covered: paths are compared as text, never resolved
-through the file system (a symlink into a zone), `xargs` input the command does not show, a command word built from an
+Only the new worktree destination check inspects each path component for symlinks. Other checks compare paths as
+text. Also outside this tokenizer's scope are hidden `xargs` input, a command word built from an
 expansion whose own arguments name no zone, HOME changed by means the text scan does not see, and which agent is
 running (the hook has no session identity).
 """
@@ -73,14 +72,14 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
 from safo import output
-from safo.bounded import loads
+from safo.bounded import MAX_BYTES, loads
 from safo.leadwait import WRAPPERS, _ansi_c
 
 # The shared scratch parent. Built, not written as a literal: this module only compares paths against it and never
 # creates anything there, so the temp-file lint (S108) does not apply.
 TMP = os.sep + "tmp"
 MAX_DEPTH = 3
-MAX_SCAN_CHARS = 64 * 1024  # a command longer than this is decided by its first MAX_SCAN_CHARS characters
+MAX_SCAN_CHARS = 64 * 1024
 TIMEOUT_SECONDS = 3.0
 LEAD_FOLDER = (".local", "share", "reach-around-lead")
 MAX_LOGGED_CHARS = 500
@@ -162,7 +161,10 @@ SHELL_KNOWN_LONG = frozenset(
 SHELL_KNOWN_SHORT = frozenset("abefhilmnprstuvxBCDEHILOPTcokCNPV+")
 STDIN_PATHS = frozenset({"/dev/stdin", "/proc/self/fd/0", "/dev/fd/0"})
 # Program-running settings of git: a configuration key that names a command, and the environment names that do.
-_GIT_EXEC_KEY = re.compile(r"(?i)(?:pager|fsmonitor|command|editor|external|helper|program|textconv|askpass|cmd|exec)")
+_GIT_EXEC_KEY = re.compile(
+    r"(?i)(?:pager|fsmonitor|command|editor|external|helper|program|textconv|askpass|cmd|exec"
+    r"|^filter\..+\.(?:smudge|process|clean)\Z)"
+)
 _GIT_EXEC_ENV = frozenset(
     {
         "GIT_PAGER",
@@ -338,7 +340,7 @@ def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) 
     relative path from there reaches a zone without naming it), when the text holds a delete word as written,
     when it holds a character that can build one (`$`, a backtick, `?`, `*`, `[`, `{`: `r?`, `r[m]`, `/bin/r*`, `$RM`,
     `r$'m'`), or when it mentions a shared zone, also with its name quoted or split by backslashes. Backslash-newline
-    pairs are removed first. Only a command that does none of these is allowed without being parsed."""
+    pairs are removed first. Git's --config-env can hide a program entirely in the environment."""
     if cwd and home and cwd.startswith("/"):
         zones = Zones(home)
         here = norm(cwd)
@@ -346,7 +348,12 @@ def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) 
         if zones.roots(here) is not None or zones.is_parent(here):
             return True
     text = text.replace("\\\n", "")
-    return plain_delete_word(text) or bool(_SUSPECT.search(text)) or zone_text(text)
+    return (
+        plain_delete_word(text)
+        or bool(_SUSPECT.search(text))
+        or zone_text(text)
+        or "--config-env" in _QUOTES.sub("", text)
+    )
 
 
 def shifted(glob: int | None) -> int | None:
@@ -1288,7 +1295,7 @@ class Checker:
         base = self.cwd
         unknown = False
         lost = False  # a `-C` directory that could not be resolved
-        configs: list[Word] = []  # the values of `-c key=value`
+        configs: list[Word] = []  # the values of `-c key=value` and `-ckey=value`
         env_configs: list[str] = []  # the values of `--config-env key=ENVVAR`
         i = 0
         while i < len(args):
@@ -1301,6 +1308,9 @@ class Checker:
                 attached = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
                 base = self.chdir_of(attached)[0]
                 lost = lost or base is None
+                i += 1
+            elif t.startswith("-c") and len(t) > 2:
+                configs.append(args[i]._replace(text=t[2:], glob=shifted(args[i].glob)))
                 i += 1
             elif t in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env") and i + 1 < len(args):
                 if t == "-c":
@@ -1366,6 +1376,15 @@ class Checker:
             # the work tree may come from GIT_WORK_TREE or GIT_DIR: it cannot be told, so a zone in sight decides
             if env_set and self.near_zone():
                 return Finding("a git command whose work tree is set by the environment, aimed near a zone", "")
+            # A worktree destination is independent of the repository selected by -C.
+            if (
+                sub == "worktree"
+                and not (rest and rest[0].text == "list")
+                and (self.near_zone() or (saved and self.zones.roots(saved)))
+            ):
+                if self.new_agent_worktree(args[:i], rest):
+                    return None
+                return Finding("a git worktree command outside the permitted new agent directory form", "")
             if pathspecs:
                 return self.judge_all(pathspecs)
             if base is None:
@@ -1376,6 +1395,50 @@ class Checker:
             return Finding("`git " + (sub or "?") + "` in " + found.reason, found.target, found.hint) if found else None
         finally:
             self.cwd = saved
+
+    def new_agent_worktree(self, options: list[Word], args: list[Word]) -> bool:
+        """Accept only [-C repo] worktree add [-b branch] new-agent-root [commit].
+
+        PreToolUse cannot prevent a same-user symlink swap between inspection and Git execution (TOCTOU).
+        """
+        if options and (len(options) != 2 or options[0].text != "-C" or ".." in options[1].text.split("/")):
+            return False
+        if not args or args[0].text != "add" or self.unknown_write:
+            return False
+        if any(w.expands or w.glob is not None or "\0" in w.text for w in args):
+            return False
+        operands = args[1:]
+        if operands and operands[0].text == "-b":
+            if len(operands) < 3 or not operands[1].text or operands[1].text.startswith("-"):
+                return False
+            operands = operands[2:]
+        if len(operands) not in (1, 2) or any(not w.text or w.text.startswith("-") for w in operands):
+            return False
+        dest = operands[0]
+        resolved = resolve(dest, self.cwd)
+        if resolved is None or ".." in dest.text.split("/") or posixpath.basename(dest.text.rstrip("/")) == ".":
+            return False
+        path = resolved[0]
+        root = self.zones.roots(path)
+        if not root or not self.zones.is_agent_root(path, root):
+            return False
+        # Check every component without following links, including dangling ones. An earlier
+        # write in the same shell command may have installed a link the filesystem cannot show yet.
+        current = "/"
+        for part in path.lstrip("/").split("/"):
+            current = posixpath.join(current, part)
+            if current in self.created:
+                return False
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if current == path or not stat.S_ISDIR(mode):
+                return False
+        self.created.add(path)
+        return True
 
     def git_config_item(self, key: str, value: str | None, expands: bool = False) -> Finding | None:
         """One configuration pair that came from the environment. A value that names a program (or an alias that runs
@@ -1396,6 +1459,8 @@ class Checker:
             known[name] = value
         for item in env_configs:
             key, _, var = item.partition("=")
+            if _GIT_EXEC_KEY.search(key):
+                return Finding("a git program setting supplied through --config-env", "")
             found = self.git_config_item(key, known.get(var))
             if found:
                 return found
@@ -2129,25 +2194,17 @@ def home_unknown(command: str) -> bool:
     return bool(_HOME_REDEFINED.search(flat) or _HOME_COMMANDS.search(flat))
 
 
-def too_large(command: str, home: str, cwd: str | None) -> Finding | None:
-    """A command longer than MAX_SCAN_CHARS is decided by its first MAX_SCAN_CHARS characters, deterministically: a
-    delete word or a zone name there (or a cwd inside a zone) is a deny, anything else an allow (the caller logs it)."""
-    head = command[:MAX_SCAN_CHARS]
-    inside = bool(cwd and cwd.startswith("/") and Zones(home).roots(norm(cwd)) is not None)
-    if inside or plain_delete_word(head) or zone_text(head):
-        return Finding("a command too large to check, with a delete word or a zone in its first 64 KB", "")
-    return None
+def too_large() -> Finding:
+    """An evaluated command must fit in the scan budget in full."""
+    return Finding("a command too large to check safely (over 65,536 characters)", "")
 
 
 def check(command: str, home: str, cwd: str | None) -> Finding | None:
-    """The finding that makes `command` a deny, or None to allow. A command that holds no delete word, no character
-    that can build one, no zone and whose cwd is outside every zone is allowed at once, unparsed. Anything else is
-    evaluated, and what cannot be read (a syntax error, nesting, a timeout, an internal error) is a deny. A command
-    over MAX_SCAN_CHARS is decided by its head (see too_large)."""
+    """Allow commands outside the gate. Deny evaluated commands that exceed the limit or cannot be parsed."""
     if not has_delete_word(command, cwd, home):
         return None
     if len(command) > MAX_SCAN_CHARS:
-        return too_large(command, home, cwd)
+        return too_large()
     checker = Checker(home, cwd, None if home_unknown(command) else home)
     checker.zone_named = any(
         _ZONE_NAME.search(v) for v in (command, _QUOTES.sub("", command), _QUOTES.sub(" ", command))
@@ -2447,9 +2504,34 @@ def evaluate(raw: str, home: str, default_cwd: str | None) -> Outcome:
     except Exception:  # fail closed: an evaluated command that crashes or times out is blocked
         reason = "safo rmguard: blocked, an internal error while checking the command (fail closed). Retry it."
         return Outcome(reason, command, "")
-    if found is None and len(command) > MAX_SCAN_CHARS:
-        return Outcome("", command, "command too large to check; allowed (no delete word or zone in its first 64 KB)")
     return Outcome(message(found) if found else "", command, "")
+
+
+def _read_event(stdin: Iterable[str] | None) -> str:
+    """Use one deadline for all chunks and stop at the first excess byte."""
+    data = bytearray()
+    old = signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, TIMEOUT_SECONDS)
+        if stdin is None:
+            fd = sys.stdin.fileno()
+            while len(data) <= MAX_BYTES:
+                chunk = os.read(fd, min(65536, MAX_BYTES + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+        else:
+            for part in stdin:
+                remaining = MAX_BYTES + 1 - len(data)
+                data.extend(part[:remaining].encode("utf-8")[:remaining])
+                if len(data) > MAX_BYTES:
+                    break
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    if len(data) > MAX_BYTES:
+        raise OverflowError
+    return data.decode("utf-8")
 
 
 def main(
@@ -2469,13 +2551,18 @@ def main(
     if mode == "warn":
         integrity_check(home, when)
     try:
-        raw = "".join(stdin) if stdin is not None else sys.stdin.read()
-    except (OSError, UnicodeError):
-        raw = ""
-    try:
-        outcome = evaluate(raw, home, os.getcwd())
-    except Exception:  # a bug outside the checked region: the command was never shown to hold a delete word
-        outcome = Outcome("", "", "internal error while reading the event; allowed")
+        raw = _read_event(stdin)
+    except Timeout:
+        outcome = Outcome("safo rmguard: blocked, reading the hook event timed out.", "", "")
+    except OverflowError:
+        outcome = Outcome("safo rmguard: blocked, the hook event is too large.", "", "")
+    except (OSError, ValueError, AttributeError):
+        outcome = Outcome("safo rmguard: blocked, the hook event could not be read.", "", "")
+    else:
+        try:
+            outcome = evaluate(raw, home, os.getcwd())
+        except Exception:
+            outcome = Outcome("", "", "internal error while reading the event; allowed")
     if outcome.note:
         append_log(home, "rmguard-error.log", log_line(mode, outcome.note, outcome.command, home, when))
     if not outcome.reason:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import stat
 from collections.abc import Mapping
@@ -16,8 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from safo import prereqs
+from agentsdata import agents_with
+from safo import prereqs, trust
 from safo.cli import main
+from safo.modes import doctor as doctor_mode
 
 ROOT = Path(__file__).parent.parent
 SECRET = "-".join(["planted", "marker", "never", "printed"])  # a fake, built at run time; never printed
@@ -44,10 +47,16 @@ def fake(bindir: Path, name: str, text: str, *, code: int = 0, log: Path | None 
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> tuple[Path, Path]:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     bindir, home = tmp_path / "bin", tmp_path / "home"
     bindir.mkdir()
     home.mkdir()
+    # Treat the fixture as the trust boundary. Host ancestors may include a shared /tmp
+    # or unmapped UIDs in a user namespace. Every component in the fixture is checked.
+    trusted_directory = prereqs._trusted_directory
+    monkeypatch.setattr(prereqs, "_trusted_directory", lambda path: path in tmp_path.parents or trusted_directory(path))
+    # Doctor ignores tools under cwd, including when TMPDIR is inside the checkout.
+    monkeypatch.chdir(home)
     return bindir, home
 
 
@@ -114,6 +123,68 @@ def test_a_missing_optional_tool_is_reported_and_exits_0(world: tuple[Path, Path
     assert "optional" in line_for(out, name)
 
 
+def test_configured_safo_local_satisfies_local_step_without_wrapper(
+    world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindir, home = world
+    stock(bindir)
+    doc = agents_with()
+    monkeypatch.setattr(doctor_mode, "load_agents_for", lambda ctx, args: doc)
+    code, out = doctor(bindir, home)
+    assert code == 0
+    assert line_for(out, "safo local").startswith("present")
+    assert "llm-local" not in out
+
+
+def test_local_wrapper_is_presence_only_and_bad_config_stays_private(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir)
+    agents = home / SECRET
+    agents.write_text(SECRET)
+    env = {"SAFO_AGENTS": str(agents)}
+    code, out = doctor(bindir, home, env=env)
+    assert code == 0 and SECRET not in out
+    assert line_for(out, "llm-local").startswith("missing")
+    log = home / "ran"
+    fake(bindir, "llm-local", SECRET, log=log)
+    _, out = doctor(bindir, home, env=env)
+    assert line_for(out, "llm-local").startswith("present")
+    assert not log.exists()
+
+
+def test_sandbox_hidden_config_qualifies_cli_results_but_keeps_required_failures(world: tuple[Path, Path]) -> None:
+    bindir, home = world
+    stock(bindir, codex="codex-cli 0.1.0", gh="gh 2.1.0")
+    (bindir / "claude").unlink()
+    env = {"CODEX_SANDBOX_NETWORK_DISABLED": "1", "XDG_CONFIG_HOME": str(home / SECRET)}
+    code, out = doctor(bindir, home, env=env)
+    assert code == 1 and line_for(out, "gh").startswith("too old")
+    assert "sandbox" in out and SECRET not in out
+    for name in ("claude", "codex"):
+        assert line_for(out, name).startswith("unreadable")
+    (home / SECRET / "safo").mkdir(parents=True)
+    _, out = doctor(bindir, home, env=env)
+    assert "sandbox" not in out
+    assert line_for(out, "claude").startswith("missing")
+    assert line_for(out, "codex").startswith("too old")
+
+
+def test_sandbox_config_permission_error_is_nonfatal(world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir, home = world
+    stock(bindir)
+    original = Path.is_dir
+
+    def denied(path: Path) -> bool:
+        if path == home / ".config" / "safo":
+            raise PermissionError(SECRET)
+        return original(path)
+
+    monkeypatch.setattr(Path, "is_dir", denied)
+    code, out = doctor(bindir, home, env={"CODEX_SANDBOX": "1"})
+    assert code == 0 and "sandbox" in out and SECRET not in out
+    assert line_for(out, "codex").startswith("present")
+
+
 def test_a_required_tool_whose_version_cannot_be_read_does_not_pass(world: tuple[Path, Path]) -> None:
     bindir, home = world
     stock(bindir, gh="no digits here")
@@ -156,6 +227,39 @@ def test_a_tool_in_a_relative_path_entry_is_never_run(
     code, out = doctor(bindir, home, env={"PATH": f"{bindir}:.:"})
     assert not marker.exists()
     assert code == 1 and line_for(out, "gh").startswith("missing")
+
+
+@pytest.mark.parametrize("unsafe", ["directory", "ancestor", "target", "file"])
+def test_untrusted_absolute_tool_is_never_run(world: tuple[Path, Path], unsafe: str) -> None:
+    bindir, home = world
+    marker = home / "ran"
+    fake(bindir, "git", GOOD["git"])
+    outside = bindir.parent / "outside"
+    tools = outside / "tools"
+    tools.mkdir(parents=True)
+    fake(tools, "gh", GOOD["gh"], log=marker)
+    if unsafe == "target":
+        (bindir / "gh").symlink_to(tools / "gh")
+    component = {"ancestor": outside, "file": tools / "gh"}.get(unsafe, tools)
+    component.chmod(0o777)
+    search = str(bindir) if unsafe == "target" else f"{tools}:{bindir}"
+    code, out = doctor(bindir, home, env={"PATH": search})
+    assert not marker.exists()
+    assert line_for(out, "git").startswith("present")
+    assert code == 1 and line_for(out, "gh").startswith("missing")
+
+
+def test_private_group_write_requires_verified_membership(
+    world: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindir, _ = world
+    fake(bindir, "gh", GOOD["gh"])
+    bindir.chmod(0o775)
+    env = {"PATH": str(bindir)}
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    assert prereqs.find_tool("gh", env) is None
+    monkeypatch.setattr(trust, "private_group", lambda gid: gid == os.getegid())
+    assert prereqs.find_tool("gh", env) == str((bindir / "gh").resolve())
 
 
 def test_python_is_checked_without_running_anything() -> None:
@@ -255,13 +359,13 @@ def test_the_probe_child_gets_no_token_or_account_setting(world: tuple[Path, Pat
     bindir, home = world
     stock(bindir)
     seen = home / "seen"
-    dump = 'printf \'%s|%s|%s\' "$SAFO_TOKEN" "$GH_TOKEN" "$GH_HOST"'
+    dump = """printf '%s|%s|%s|%s' "$SAFO_TOKEN" "$GH_TOKEN" "$GH_HOST" "$PATH" """
     body = f"#!/bin/sh\n{dump} > '{seen}'\necho 'gh version 2.100.0'\n"
     (bindir / "gh").write_text(body, encoding="utf-8")
     (bindir / "gh").chmod(0o755)
     env = {"SAFO_TOKEN": SECRET, "GH_TOKEN": SECRET, "GH_HOST": "example.invalid"}
     assert doctor(bindir, home, env=env)[0] == 0
-    assert seen.read_text(encoding="utf-8") == "||"
+    assert seen.read_text(encoding="utf-8") == f"|||{os.defpath}"
 
 
 def test_a_tool_that_needs_home_to_print_its_version_is_given_it(world: tuple[Path, Path]) -> None:

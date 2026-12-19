@@ -242,23 +242,20 @@ def test_thousands_of_assignment_words_are_scanned_in_linear_time() -> None:
         assert rmguard.check(command, HOME, "/work") is None
 
 
-def test_an_oversized_command_is_decided_by_its_head() -> None:
-    big = rmguard.MAX_SCAN_CHARS
-    filler = "echo " + "x" * (big * 2)
-    assert (
-        rmguard.check(f"{filler}; rm -rf {DEV}/a", HOME, "/work") is None
-    )  # the delete word is past the head: allowed
-    assert rmguard.check(f"rm -rf {DEV}/a; {filler}", HOME, "/work") is not None  # in the head: denied
-    assert rmguard.check(f"ls {DEV}; {filler}", HOME, "/work") is not None  # a zone word in the head: denied
-    assert rmguard.check(filler, HOME, "/work") is None  # nothing in the head: allowed
-    assert rmguard.check(filler, HOME, DEV) is not None  # the cwd is in a zone: denied
+def test_oversized_commands_are_denied_when_evaluated() -> None:
+    filler = "echo " + "x" * (rmguard.MAX_SCAN_CHARS * 2)
+    assert deny(f"{filler}; rm -rf {DEV}/a", "/work")
+    assert deny(f"rm -rf {DEV}/a; {filler}", "/work")
+    assert deny(f"ls {DEV}; {filler}", "/work")
+    assert not deny(filler, "/work")
+    assert deny(filler, DEV)
 
 
-def test_an_oversized_allow_is_logged(tmp_path: Path) -> None:
+def test_an_oversized_denial_is_logged_in_warn_mode(tmp_path: Path) -> None:
     filler = "echo " + "x" * (rmguard.MAX_SCAN_CHARS * 2)
     event = json.dumps({"tool_name": "Bash", "cwd": "/work", "tool_input": {"command": filler + "; rm -rf /x/y"}})
-    assert rmguard.main([], io.StringIO(event), str(tmp_path)) == 0
-    assert "too large" in tmp_path.joinpath(*LEAD, "rmguard-error.log").read_text()
+    assert rmguard.main(["--mode", "warn"], io.StringIO(event), str(tmp_path)) == 0
+    assert "too large" in tmp_path.joinpath(*LEAD, "rmguard-warn.log").read_text()
 
 
 # -- 7: the integrity self-check in warn mode ----------------------------------------------------------------------

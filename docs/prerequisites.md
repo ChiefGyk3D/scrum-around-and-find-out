@@ -18,10 +18,15 @@ exit code is 0 only when every **required** item is present at its minimum, and 
 skill packs are reported and never change the code.
 
 It is read-only. The only thing it runs is `<tool> --version`, with stdin closed, a five-second timeout and a clean
-environment (`PATH` and `HOME` only), so no token or account setting reaches the child. It prints the digits of the version and
-nothing else the tool said. A relative or empty `PATH` entry is never searched. `llm-local` is a maintainer's wrapper with
+environment (system default `PATH`, `HOME` when set, and `LC_ALL=C`), so no token or account setting reaches the child. It prints the digits of the version and
+nothing else the tool said. Doctor skips relative and empty `PATH` entries and tools inside the working directory.
+It probes the resolved regular executable only when the file and all directories on both paths are owned
+by root or the current user. Other users cannot have write access. Group write is accepted only for the
+current user's own files or directories in their verified private group. `llm-local` is a maintainer's wrapper with
 no version flag we may call, so it is checked for presence only and never run. Plugins and packs are read from
 `~/.claude/plugins/installed_plugins.json` and `~/.claude/skills/`; nothing there is executed.
+
+When a sandbox hides the SAFO configuration directory, doctor flags missing or outdated Claude and Codex versions as unverified on the host. Required tool checks still apply.
 
 ## Python
 
@@ -53,7 +58,7 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `ollama` | optional | none | not installed | inferred. SAFO talks to the server over HTTP (`GET /api/tags`, `GET /api/ps`, generate), so the CLI is needed only on the server host. Reachability is `safo hooks probe` and `safo usage` |
 | `codex` | optional | 0.164.0 | 0.164.0 | inferred. SAFO reads Codex's own session files and never runs it. 0.164.0 is the maintainer's recorded floor for the `--cyber-access-program` flag used for security reviews (see [Claude Code plugins](plugins.md)); older builds ignore that flag. Not found in a vendor release note |
 | `claude` | optional | none | 2.1.312 | inferred. `safo hooks` installs a `SessionStart` and a `PreToolUse` hook into Claude Code's `settings.json`; no first version that has both was looked up |
-| `llm-local` | optional | none | present | The maintainer's wrapper over the Ollama box (not published with SAFO). Briefs may name it as the local step. Presence only |
+| `llm-local` | optional | none | present | A configured `safo local` route also satisfies this check. Doctor does not contact the model. |
 
 Two more version facts that are not checked by `doctor`: `gh agent-task` (used by the Copilot meter) needs gh 2.80.0
 (verified: cli/cli release v2.80.0 introduces the `agent-task` command set; SAFO's own message in `safo agents-status` says
