@@ -102,6 +102,10 @@ def test_a_valid_codex_brief_is_allowed(home: Path) -> None:
     assert run(home, BRIEF_OK) == (0, "")
 
 
+def test_a_brief_with_a_comment_end_regex_is_allowed(home: Path) -> None:
+    assert run(home, BRIEF_OK + r"Check `-->\s*$` against the output of $(date)") == (0, "")
+
+
 def test_a_brief_without_an_issue_line_is_denied_with_the_reason(home: Path) -> None:
     code, err = run(home, BRIEF_NO_ISSUE)
     assert code == 2

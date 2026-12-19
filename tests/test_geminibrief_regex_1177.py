@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+"""#1177: anchored regex literals beside substitutions in dispatch prose."""
+
+from time import perf_counter
+
+import pytest
+
+from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, LINE_CAP, TOTAL_CAP, findings, relevant
+
+LITERALS = [r"-->\s*$", "-->$", "--[a-z]+$", "--[A-Za-z0-9_-]*$", r"--[^\n]*$", "--.*$"]
+
+
+@pytest.mark.parametrize("literal", LITERALS)
+@pytest.mark.parametrize("wrapper", ["{}", "`{}`", "`{}`,"])
+def test_regex_in_prose_does_not_mask_a_paid_invocation(literal: str, wrapper: str) -> None:
+    sentence = f"Match {wrapper.format(literal)} in the output of $(date)"
+    assert findings(sentence, prose=True) == []
+    assert not relevant(sentence, prose=True)
+    assert GEMINI_PAID in dict(findings(sentence + "\nsafo gemini paid --prompt-file p.md", prose=True))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$BIN --$OPT",
+        "$BIN --pa''id",
+        r"$BIN --pa\id",
+        'set -- --$OPT; "$BIN" "$@"',
+        "$BIN --.*$OPT",
+        "$BIN --[$OPT]+$",
+        "$BIN --[a-z]+$suffix",
+        "$BIN --[" + "a" * 65 + "]+$",
+        "$BIN --[a-z]+$ --$OPT",
+    ],
+)
+def test_constructed_options_stay_blocked(command: str) -> None:
+    assert GEMINI_PAID in dict(findings(command, prose=True))
+
+
+def test_free_ask_still_requires_material_disclosure() -> None:
+    assert GEMINI_MATERIAL in dict(findings("safo gemini ask --prompt-file p.md", prose=True))
+
+
+def test_overlong_prose_fails_closed_before_adjacency_scan() -> None:
+    line = "a" * 16_000 + '""--[a-z]+$'
+    start = perf_counter()
+    is_relevant = relevant(line, prose=True)
+    result = dict(findings(line, prose=True))
+    elapsed = perf_counter() - start
+
+    assert elapsed < 0.25
+    assert is_relevant
+    assert f"longer than {LINE_CAP} characters" in result[GEMINI_PAID]
+
+
+def test_repeated_full_length_prose_scans_within_budget() -> None:
+    suffix = '""--[a-z]+$'
+    line = "a" * (LINE_CAP - len(suffix)) + suffix
+    prompt = "\n".join([line] * 20)
+    start = perf_counter()
+    is_relevant = relevant(prompt, prose=True)
+    result = findings(prompt, prose=True)
+    elapsed = perf_counter() - start
+
+    assert elapsed < 0.25
+    assert not is_relevant
+    assert result == []
+
+
+def test_total_limit_fails_closed_on_short_lines() -> None:
+    prompt = "a\n" * (TOTAL_CAP // 2) + "a"
+    assert relevant(prompt, prose=True)
+    assert set(dict(findings(prompt, prose=True))) == {GEMINI_PAID, GEMINI_MATERIAL}
+
+
+def test_expired_deadline_fails_closed_in_prefilter() -> None:
+    assert relevant("ordinary prose", prose=True, deadline=0)
+    assert set(dict(findings("ordinary prose", prose=True, deadline=0))) == {GEMINI_PAID, GEMINI_MATERIAL}
