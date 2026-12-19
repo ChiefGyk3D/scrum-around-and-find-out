@@ -1146,6 +1146,7 @@ def test_one_ledger_row_per_run_with_counts_and_a_hash_only(world: World) -> Non
     }  # fmt: skip
     assert first["class"] == "review" and first["model"] == "gpt-6.3-astra" and first["tier"] == "none"
     assert second["class"] == "security" and second["tier"] == "daybreak_blue"
+    assert Path(second["out"]).is_file()
     assert first["prompt_bytes"] == len(data)
     assert first["prompt_sha256"] == hashlib.sha256(data).hexdigest()
     assert first["exit"] == 0 and first["codex_exit"] == 0
@@ -2262,3 +2263,28 @@ def test_attach_framing_and_scan_in_memory(tmp_path: Path, monkeypatch: pytest.M
     deny.write_text("src/guard.py\n")
     with pytest.raises(codexrun.CodexRunError, match="private deny list"):
         codexrun.scan_prompt(prompt, home)
+
+
+def test_security_reviewed_commit(world: World) -> None:
+    sha = "ab" * 20
+    assert go(world, "security", "--reviewed-commit", sha) == 0
+    assert [row["reviewed_commit"] for row in world.ledger_all()] == [sha, sha]
+
+
+@pytest.mark.parametrize("sha", ["A" * 40, "f" * 39, "f" * 41, "g" * 40, ""])
+def test_invalid_reviewed_commit(world: World, sha: str) -> None:
+    refused(world, go(world, "security", "--reviewed-commit", sha))
+
+
+def test_reviewed_commit_requires_security(world: World) -> None:
+    refused(world, go(world, "review", "--reviewed-commit", "a" * 40))
+
+
+def test_hardlinked_run_ledger(world: World) -> None:
+    state = world.home / ".local" / "state" / "safo"
+    state.mkdir(parents=True, exist_ok=True)
+    ledger = state / "codex-runs.jsonl"
+    ledger.touch(mode=0o600)
+    (world.home / "alias").hardlink_to(ledger)
+    with pytest.raises(codexrun.CodexRunError, match="ledger"):
+        codexrun.open_ledger(str(world.home))
