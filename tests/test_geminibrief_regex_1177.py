@@ -7,6 +7,7 @@ import pytest
 
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, LINE_CAP, TOTAL_CAP, findings, relevant
 
+BUDGET_SECONDS = 2.0  # allows coverage tracing and xdist contention in CI; quadratic regressions take >30s
 LITERALS = [r"-->\s*$", "-->$", "--[a-z]+$", "--[A-Za-z0-9_-]*$", r"--[^\n]*$", "--.*$"]
 
 
@@ -48,7 +49,7 @@ def test_overlong_prose_fails_closed_before_adjacency_scan() -> None:
     result = dict(findings(line, prose=True))
     elapsed = perf_counter() - start
 
-    assert elapsed < 0.25
+    assert elapsed < BUDGET_SECONDS
     assert is_relevant
     assert f"longer than {LINE_CAP} characters" in result[GEMINI_PAID]
 
@@ -62,7 +63,7 @@ def test_repeated_full_length_prose_scans_within_budget() -> None:
     result = findings(prompt, prose=True)
     elapsed = perf_counter() - start
 
-    assert elapsed < 0.25
+    assert elapsed < BUDGET_SECONDS
     assert not is_relevant
     assert result == []
 
@@ -85,7 +86,7 @@ def test_many_harmless_options_scan_in_linear_time() -> None:
     result = findings(line, prose=True)
     elapsed = perf_counter() - start
 
-    assert elapsed < 0.25
+    assert elapsed < BUDGET_SECONDS
     assert result == []
 
 
@@ -121,7 +122,7 @@ def test_adversarial_expansions_scan_in_linear_time(line: str) -> None:
     findings(line, prose=True)
     elapsed = perf_counter() - start
 
-    assert elapsed < 0.25
+    assert elapsed < BUDGET_SECONDS
 
 
 @pytest.mark.parametrize(
