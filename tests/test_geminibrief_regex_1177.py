@@ -76,3 +76,35 @@ def test_total_limit_fails_closed_on_short_lines() -> None:
 def test_expired_deadline_fails_closed_in_prefilter() -> None:
     assert relevant("ordinary prose", prose=True, deadline=0)
     assert set(dict(findings("ordinary prose", prose=True, deadline=0))) == {GEMINI_PAID, GEMINI_MATERIAL}
+
+
+def test_many_harmless_options_scan_in_linear_time() -> None:
+    line = "$X " + "--foo " * ((LINE_CAP - 3) // 6)
+    assert len(line) <= LINE_CAP
+    start = perf_counter()
+    result = findings(line, prose=True)
+    elapsed = perf_counter() - start
+
+    assert elapsed < 0.25
+    assert result == []
+
+
+@pytest.mark.parametrize("tail", [".", ",", ";", ")", "]", ":"])
+def test_anchored_regex_with_trailing_punctuation_is_prose(tail: str) -> None:
+    sentence = f"Explain $HOME; regex --[a-z]${tail}"
+    assert findings(sentence, prose=True) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Explain $BIN --model=$MODEL.",
+        "Explain $BIN --flag=$X",
+        "$BIN --[a-z]$?",
+        "$BIN --[a-z]$!",
+        "$BIN --[a-z]$X.",
+        "$BIN --pa''id.",
+    ],
+)
+def test_spliced_options_with_trailing_punctuation_stay_blocked(command: str) -> None:
+    assert GEMINI_PAID in dict(findings(command, prose=True))

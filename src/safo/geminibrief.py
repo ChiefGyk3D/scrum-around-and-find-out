@@ -1061,7 +1061,7 @@ _RISK_ACTION_TEXT = r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])"
 _SPLICED_OPTION_TEXT = r"(?<![\w-])--[^\s]*(?:''|\"\"|\\|\$|`|\{)"
 # #1177: a comment terminator or one simple regex atom with a literal end anchor.
 # Bound the class body and keep shell expansions and quote splices out of it.
-_ANCHORED_REGEX_TEXT = r"--(?:>(?:\\s[*+?]?)?|(?:\.|\[\^?(?:[-A-Za-z0-9_>]|\\[nrt]){1,64}\])[*+?]?)\$"
+_ANCHORED_REGEX_TEXT = r"--(?:>(?:\\s[*+?]?)?|(?:\.|\[\^?(?:[-A-Za-z0-9_>]|\\[nrt]){1,64}\])[*+?]?)\$[.,;:)\]]*"
 # Three more cases, all on one line (#1059): a risk OPTION anywhere after a built word (`$BIN job.md --paid`); a built
 # or spliced `--` word after one; and a risk option or action INSIDE a built word (`$(approve)`, `$(which x --paid)`;
 # a backtick span counts for an option only, since `ask` in backticks is ordinary prose). A bare risk ACTION after a
@@ -1194,12 +1194,18 @@ def _adjacent_length(norm: str) -> int:
     if option(norm):
         return max(1, end - start)
     # a built or spliced `--` word is a possible option, but only beside a built word that is not that word itself
+    # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
+    has_escaped_tick = "\\`" in norm
+    ticks_before = 0
+    cursor = 0
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
         text = word.group(0)
+        ticks_before += norm.count("`", cursor, word.start())
+        cursor = word.start()
         # #1115: a single trailing backtick that closes a code span opened earlier on the line (`agy --help`) is
         # Markdown, not a splice; a backtick anywhere else in the word still counts. An escaped backtick opens no span.
         # Fail closed: any backslash right before any backtick on the line (escaped or an escaped backslash) keeps it.
-        opened = "\\`" not in norm and norm[: word.start()].count("`") % 2 == 1
+        opened = not has_escaped_tick and ticks_before % 2 == 1
         # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
