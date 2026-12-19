@@ -299,11 +299,6 @@ def _unknown_reading(pool: str, provider: str, reason: str, *, age: float | None
     )
 
 
-def _clamp_window(directory: Path, pool: str, label: str, window: WindowUsage, now: float) -> WindowUsage:
-    used = highwater.clamp(directory, pool, label, window.used_percent, window.resets_at, now)
-    return replace(window, used_percent=used)
-
-
 def evaluate_pool_reading(
     pool: str,
     provider: str,
@@ -356,14 +351,28 @@ def evaluate_pool_reading(
                 if active_5h.used_percent >= pace.CAP_PCT:
                     extra_full = True
                 active_5h = None
+            elif active_5h.resets_at is not None and not now < active_5h.resets_at <= now + FIVE_HOUR_SECONDS:
+                active_5h = replace(active_5h, resets_at=None)
 
     clamped_age = max(age, 0.0)
     stale = age > pace.STALE_SECONDS
     # File readers opt in after validation. Pure parsers and stale snapshots never update history.
+    verified = True
     if state_dir is not None and not stale:
-        weekly = _clamp_window(state_dir, pool, "weekly", weekly, now)
+        used = highwater.clamp(state_dir, pool, "weekly", weekly.used_percent, resets, now)
+        if used is None:
+            verified = False
+        else:
+            weekly = replace(weekly, used_percent=used)
         if active_5h is not None and active_5h.resets_at is not None:
-            active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
+            used = highwater.clamp(state_dir, pool, "five_hour", active_5h.used_percent, active_5h.resets_at, now)
+            if used is None:
+                verified = False
+            else:
+                active_5h = replace(active_5h, used_percent=used)
+        if not verified and active_5h is not None:
+            # Preserve hot and full readings, but downgrade any apparent headroom to unknown.
+            active_5h = replace(active_5h, resets_at=None)
     elapsed = min(max(100.0 * (now - (resets - pace.WEEK_SECONDS)) / pace.WEEK_SECONDS, 0.0), 100.0)
     weekly_pace = round(weekly.used_percent / max(elapsed, pace.ELAPSED_FLOOR_PCT), 9)
     any_full = (
@@ -396,13 +405,13 @@ def evaluate_pool_reading(
         provider=provider,
         family=POOL_FAMILIES[pool],
         mode=raw,
-        reason="ok",
+        reason="ok" if verified else "history-unavailable",
         five_hour=active_5h,
         weekly=weekly,
         weekly_pace=weekly_pace,
         weekly_elapsed=elapsed,
         age=clamped_age,
-        available=(raw != "lockdown"),
+        available=verified and raw != "lockdown",
     )
 
 
@@ -424,31 +433,33 @@ def pool_reading_to_decision(reading: PoolReading) -> pace.Decision:
 def _pick_claude_window(
     rows: Sequence[Mapping[str, Any]], labels: frozenset[str], doc_captured: float | None, window_seconds: int
 ) -> tuple[WindowUsage | None, bool]:
-    """Return (newest valid WindowUsage for `labels`, saw_matching_label)."""
-    matched: list[WindowUsage] = []
-    saw = False
+    """Validate only the newest matching rows. An undated row cannot be safely ordered."""
+    newest: float | None = None
+    candidates: list[Mapping[str, Any]] = []
     for raw in rows:
         label = raw.get("label")
         if type(label) is not str or label not in labels:
             continue
-        saw = True
-        row_cap = _exact_num(raw.get("captured_at"))
-        captured = row_cap if row_cap is not None else doc_captured
+        captured = _exact_num(raw.get("captured_at", doc_captured))
+        if captured is None:
+            return None, True
+        if newest is None or captured > newest:
+            newest = captured
+            candidates = [raw]
+        elif captured == newest:
+            candidates.append(raw)
+    if newest is None:
+        return None, False
+
+    selected: WindowUsage | None = None
+    for raw in candidates:
         used = _exact_num(raw.get("used_percent"))
         resets = _exact_num(raw.get("resets_at"))
-        if captured is None or used is None or resets is None:
-            continue
-        matched.append(
-            WindowUsage(
-                used_percent=used,
-                resets_at=resets,
-                window_seconds=window_seconds,
-                captured_at=captured,
-            )
-        )
-    if not matched:
-        return None, saw
-    return max(matched, key=lambda item: item.captured_at), saw
+        if used is None or resets is None or (selected is not None and selected.resets_at != resets):
+            return None, True
+        if selected is None or used > selected.used_percent:
+            selected = WindowUsage(used, resets, window_seconds, newest)
+    return selected, True
 
 
 def _parse_windows_doc(

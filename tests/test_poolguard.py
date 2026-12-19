@@ -38,12 +38,15 @@ def snapshot(
     codex5: float | None = 4.0,
     now: float = NOW,
     age: float = 60.0,
+    five_reset: float | None = None,
 ) -> dict[str, Any]:
     """The shapes FAFO really emits: quota.antigravity (dict keys), quota.claude, quota.codex (flat)."""
     agy: dict[str, Any] = {}
     for key, pct in (("gemini_weekly", gemini), ("3p_weekly", sonnet), ("gemini_5h", gemini5), ("3p_5h", sonnet5)):
         if pct is not None:
             agy[key] = {**window(pct, age), "as_of": now - age}
+    if gemini5 is not None:
+        agy["gemini_5h"]["resets_at"] = now + 3600
     quota: dict[str, Any] = {"antigravity": agy}
     cl: dict[str, Any] = {}
     if claude is not None:
@@ -57,6 +60,12 @@ def snapshot(
     if codex5 is not None:
         cx["5h"] = codex5
     quota["codex"] = cx
+    if five_reset is not None:
+        for node, field in ((agy, "3p_5h"), (cl, "five_hour"), (cx, "5h")):
+            if field in node:
+                if field == "5h":
+                    node[field] = window(node[field], age)
+                node[field]["resets_at"] = five_reset
     return {"quota": quota}
 
 
@@ -149,6 +158,36 @@ def test_exempt_subagents_allowed_until_gemini_lockdown(env: Env, kind: str) -> 
         assert code == 2 and "lockdown" in err
 
 
+@pytest.mark.parametrize(("fail_closed", "expected"), [(True, "deny"), (False, "notice")])
+@pytest.mark.parametrize("gemini5", [None, -1.0], ids=["missing", "malformed"])
+def test_judge_exempt_requires_fresh_gemini_5h(
+    env: Env, fail_closed: bool, expected: str, gemini5: float | None
+) -> None:
+    env.write_snapshot(snapshot(gemini5=gemini5))
+    cfg = poolguard.Config(fail_closed_on_missing=fail_closed)
+    usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+    assert usage[poolguard.POOL_GEMINI] == {"weekly": 17.0}
+
+    verdict = poolguard.judge_exempt(cfg, usage, "research")
+    assert verdict.kind == expected
+    assert "no fresh quota telemetry for agy-gemini" in verdict.message
+
+
+@pytest.mark.parametrize(
+    ("windows", "expected"),
+    [
+        ({"weekly": 17.0, "five_hour": 0.0}, "allow"),
+        ({"five_hour": 5.0}, "notice"),
+        ({"weekly": 17.0, "five_hour": 90.0, "five_hour_unverified": 90.0}, "notice"),
+        ({"weekly": 96.0}, "deny"),
+        ({"five_hour": 95.0}, "deny"),
+    ],
+)
+def test_judge_exempt_checks_lockdown_before_missing_policy(windows: dict[str, float], expected: str) -> None:
+    usage = {poolguard.POOL_GEMINI: windows}
+    assert poolguard.judge_exempt(poolguard.Config(), usage, "research").kind == expected
+
+
 def test_security_codex_always_allowed_but_general_codex_denied(env: Env) -> None:
     env.write_snapshot(snapshot(codex=90.0, sonnet=2.0))
     for cls in ("--class security", "--class=security", "--class security-report", "--class security-remediation"):
@@ -230,7 +269,7 @@ def test_ordinary_commands_and_tools_allowed_without_reading_telemetry(env: Env)
     ],
 )
 def test_worker_headroom(env: Env, weekly: int, five: int | None, codex: int, expected: int) -> None:
-    env.write_snapshot(snapshot(sonnet=weekly, sonnet5=five, codex=codex, claude=None))
+    env.write_snapshot(snapshot(five_reset=NOW + 3600, sonnet=weekly, sonnet5=five, codex=codex, claude=None))
     code, _, err = env.run(bash("safo-agy-run --class implementer-sonnet"))
     assert code == expected
     assert ("weekly spread" in err) == (expected == 2)
@@ -238,7 +277,7 @@ def test_worker_headroom(env: Env, weekly: int, five: int | None, codex: int, ex
 
 
 def test_headroom_configuration(env: Env) -> None:
-    env.write_snapshot(snapshot(sonnet=23, sonnet5=6, codex=11, claude=None))
+    env.write_snapshot(snapshot(five_reset=NOW + 3600, sonnet=23, sonnet5=6, codex=11, claude=None))
     event = bash("safo-agy-run --class implementer-sonnet")
     env.write_config(short_window_idle_pct=6, short_window_max_spread=11)
     assert env.run(event)[0] == 2
@@ -264,7 +303,7 @@ def test_critical_review_needs_a_cooler_non_codex_worker(env: Env) -> None:
     event = bash("safo-agy-run --class review-sonnet")
     env.write_snapshot(snapshot(sonnet=23, sonnet5=85, claude5=80, codex=11))
     assert env.run(event) == (0, "", "")
-    env.write_snapshot(snapshot(sonnet=23, sonnet5=85, claude5=20, codex=11))
+    env.write_snapshot(snapshot(five_reset=NOW + 3600, sonnet=23, sonnet5=85, claude5=20, codex=11))
     code, _, err = env.run(event)
     assert code == 2 and "safo-claude-run --class review" in err and "codex" not in err
     assert "recommended_review_pool: claude-code" in env.run(b"", "--status")[1]
@@ -298,6 +337,22 @@ def test_weekly_spread_uses_minimum_before_tie_break(env: Env) -> None:
     assert "safo-agy-run --class implementer-sonnet" in err
 
 
+def test_weekly_replacement_skips_hot_five_hour_pool(env: Env) -> None:
+    env.write_config(five_hour_hot_pct=65)
+    env.write_snapshot(snapshot(sonnet=2, sonnet5=65, claude=10, claude5=None, codex=40, codex5=20))
+    code, _, err = env.run(bash("safo-codex-run --class implementer"))
+    assert code == 2 and "safo-claude-run --class implementer" in err
+
+
+@pytest.mark.parametrize(("five", "expected"), [(59, 2), (60, 0)])
+def test_cool_five_hour_threshold_clamped_to_hot(env: Env, five: int, expected: int) -> None:
+    env.write_config(five_hour_hot_pct=60, five_hour_cool_pct=75)
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=30, claude5=85, sonnet=30, sonnet5=five, codex=30, codex5=90)
+    )
+    assert env.run(bash("safo-claude-run --class implementer"))[0] == expected
+
+
 def test_locked_down_pool_is_not_recommended(env: Env) -> None:
     env.write_snapshot(snapshot(claude=50.0, sonnet=2.0, sonnet5=96.0, codex=45.0))
     assert env.run(bash("safo-claude-run --class implementer")) == (0, "", "")
@@ -311,12 +366,18 @@ def test_weekly_high_and_five_hour_hot_rules(env: Env) -> None:
     env.write_snapshot(snapshot(claude=72.0, sonnet=62.0, codex=80.0))
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
     # 5h rule: hot target, a confirmed cool 5h pool with weekly < 90.
-    env.write_snapshot(snapshot(claude=30.0, claude5=85.0, sonnet=30.0, sonnet5=20.0, codex=30.0, codex5=90.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=30.0, claude5=85.0, sonnet=30.0, sonnet5=20.0, codex=30.0, codex5=90.0)
+    )
     code, _, err = env.run(bash("safo-claude-run --class implementer"))
     assert code == 2 and "5h 85%" in err
-    env.write_snapshot(snapshot(claude=30.0, claude5=85.0, sonnet=92.0, sonnet5=20.0, codex=30.0, codex5=90.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=30.0, claude5=85.0, sonnet=92.0, sonnet5=20.0, codex=30.0, codex5=90.0)
+    )
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
-    env.write_snapshot(snapshot(claude=30.0, claude5=85.0, sonnet=30.0, sonnet5=60.0, codex=30.0, codex5=90.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=30.0, claude5=85.0, sonnet=30.0, sonnet5=60.0, codex=30.0, codex5=90.0)
+    )
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
 
 
@@ -406,18 +467,55 @@ def test_missing_snapshot_never_fabricates_zero(env: Env) -> None:
     assert env.run(agent("inherit"))[0] == 2
 
 
+@pytest.mark.parametrize("age", [0, 60])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_five_hour_keeps_newest_or_hottest_tie(env: Env, age: int, reverse: bool) -> None:
+    doc = snapshot(claude5=None, five_reset=NOW + 3600)
+    rows = [{**window(pct, seconds), "label": "5h", "resets_at": NOW + 3600} for pct, seconds in [(1, 60), (95, age)]]
+    doc["quota"]["claude"]["windows"] = rows[::-1] if reverse else rows
+    env.write_snapshot(doc)
+    usage = poolguard.read_pool_usage(poolguard.Config(), NOW, str(env.home))
+    assert usage[poolguard.POOL_CLAUDE]["five_hour"] == 95
+    assert poolguard._locked(usage[poolguard.POOL_CLAUDE])
+
+
+def test_antigravity_sonnet_routes_to_third_party_pool(env: Env) -> None:
+    env.write_snapshot(snapshot(sonnet=95, claude=2))
+    for event in (
+        {"toolCall": {"name": "invoke_subagent", "args": {"Model": "sonnet"}}},
+        {**agent("sonnet"), "host": "antigravity"},
+        agent("claude-sonnet-4-6-3p"),
+        agent("antigravity/claude-sonnet"),
+    ):
+        code, _, err = env.run(event)
+        assert code == 2 and "agy-sonnet-3p is hot" in err
+    assert env.run(agent("sonnet"))[0] == 0
+
+
+def reset_samples(shift: int) -> list[tuple[int, int, int, float]]:
+    # Usage, reset shift, expected peak, observation time.
+    return [
+        (38, 0, 38, NOW),
+        (6, 0, 38, NOW),
+        (6, -60, 38, NOW),
+        (6, 60, 38, NOW),
+        (2, shift, 38, NOW),
+        (2, shift, 2, NOW + 3600),
+    ]
+
+
 def test_snapshot_usage_tracks_provider_resets(env: Env) -> None:
     cfg = poolguard.Config()
-    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 18000, 2)):
-        doc = snapshot(claude=pct, codex5=pct, gemini=pct)
+    for pct, shift, expected, now in reset_samples(14400):
+        doc = snapshot(claude=pct, codex5=pct, gemini=pct, now=now)
         quota = doc["quota"]
         quota["claude"]["weekly"]["resets_at"] = NOW + 3600 + shift
-        quota["codex"]["5h"] = {**window(pct), "resets_at": NOW + 3600 + shift}
+        quota["codex"]["5h"] = {**window(pct), "as_of": now, "resets_at": NOW + 3600 + shift}
         quota["antigravity"]["gemini_weekly"]["reset_time"] = datetime.fromtimestamp(
             NOW + 3600 + shift, UTC
         ).isoformat()
         env.write_snapshot(doc)
-        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+        usage = poolguard.read_pool_usage(cfg, now, str(env.home))
         assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
         assert usage[poolguard.POOL_CODEX]["five_hour"] == expected
         assert usage[poolguard.POOL_GEMINI]["weekly"] == expected
@@ -427,9 +525,9 @@ def test_cache_usage_tracks_resets(env: Env) -> None:
     cache = env.home / ".cache" / "safo"
     cache.mkdir(parents=True)
     cfg = poolguard.Config()
-    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 86400, 2)):
+    for pct, shift, expected, now in reset_samples(86400):
         reset = NOW + 3600 + shift
-        row = {"label": "weekly", "used_percent": pct, "resets_at": reset, "captured_at": NOW}
+        row = {"label": "weekly", "used_percent": pct, "resets_at": reset, "captured_at": now}
         bucket = {
             "id": "3p-weekly",
             "remaining_fraction": 1 - pct / 100,
@@ -439,8 +537,8 @@ def test_cache_usage_tracks_resets(env: Env) -> None:
         (cache / "agy-usage.json").write_text(json.dumps({"command": {"data": {"groups": [{"buckets": [bucket]}]}}}))
         for path in cache.iterdir():
             path.chmod(0o600)
-            os.utime(path, (NOW, NOW))
-        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+            os.utime(path, (now, now))
+        usage = poolguard.read_pool_usage(cfg, now, str(env.home))
         assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
         assert usage[poolguard.POOL_SONNET]["weekly"] == expected
 
@@ -668,6 +766,14 @@ def test_unreadable_event_fails_closed(env: Env, raw: bytes) -> None:
     assert code == 2 and "failing closed" in err
 
 
+def test_deny_json_preserves_double_colons(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    reason = "quota ::notice:: café"
+    monkeypatch.setattr(poolguard, "judge_event", lambda *_: poolguard.Verdict("deny", reason))
+    code, out, _ = env.run(agent(None))
+    assert code == 2 and "::" not in out and out.isascii()
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] == reason
+
+
 def test_reason_is_single_line_and_sanitized(env: Env) -> None:
     env.write_snapshot(snapshot(gemini=97.0))
     env.write_config(exempt_subagents=["research\n\x1b[31mevil"])
@@ -745,6 +851,13 @@ def test_end_to_end_through_safo_agy_hook(env: Env) -> None:
     assert reply["decision"] == "deny"
     assert "safo-agy-run --class implementer-sonnet" in reply["reason"]
 
+    env.write_snapshot(snapshot(now=time.time(), sonnet=95, claude=2))
+    payload["toolCall"]["args"]["Model"] = "sonnet"
+    routed = subprocess.run(  # noqa: S603
+        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+    )
+    assert "agy-sonnet-3p is hot" in bounded.loads(routed.stdout)["reason"]
+    payload["toolCall"]["args"]["Model"] = "inherit"
     payload["toolCall"]["args"]["TypeName"] = "research"
     allowed = subprocess.run(  # noqa: S603
         argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
@@ -853,10 +966,14 @@ def test_exempt_subagent_with_a_claude_model_is_judged_against_claude(env: Env) 
 
 
 def test_hot_five_hour_target_without_weekly_reading_is_denied(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=None, claude5=85.0, sonnet=40.0, sonnet5=20.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=None, claude5=85.0, sonnet=40.0, sonnet5=20.0, codex=40.0, codex5=70.0)
+    )
     code, _, err = env.run(bash("safo-claude-run --class implementer"))
     assert code == 2 and "5h 85%" in err and "weekly n/a" in err and "agy-sonnet-3p" in err
-    env.write_snapshot(snapshot(claude=None, claude5=85.0, sonnet=40.0, sonnet5=60.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=None, claude5=85.0, sonnet=40.0, sonnet5=60.0, codex=40.0, codex5=70.0)
+    )
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0  # no cool candidate: missing weekly allowed
     env.write_snapshot(snapshot(claude=None, claude5=30.0, sonnet=40.0, sonnet5=20.0))
     assert env.run(bash("safo-claude-run --class implementer"))[0] == 0
@@ -951,13 +1068,17 @@ def test_symlinked_ancestor_directory_fails_closed(env: Env) -> None:
 
 
 def test_hot_five_hour_denies_even_when_the_only_alternative_has_no_weekly(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=72.0, claude5=85.0, sonnet=None, sonnet5=20.0, codex=None, codex5=None))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=72.0, claude5=85.0, sonnet=None, sonnet5=20.0, codex=None, codex5=None)
+    )
     code, _, err = env.run(bash("safo-claude-run --class implementer"))
     assert code == 2 and "5h 85%" in err and "agy-sonnet-3p" in err
 
 
 def test_locked_pool_does_not_hide_a_cool_five_hour_alternative_without_weekly(env: Env) -> None:
-    env.write_snapshot(snapshot(claude=65.0, claude5=85.0, sonnet=95.0, sonnet5=95.0, codex=None, codex5=20.0))
+    env.write_snapshot(
+        snapshot(five_reset=NOW + 3600, claude=65.0, claude5=85.0, sonnet=95.0, sonnet5=95.0, codex=None, codex5=20.0)
+    )
     code, _, err = env.run(bash("safo-claude-run --class implementer"))
     assert code == 2 and "5h 85%" in err and "codex-general" in err
 
@@ -1105,7 +1226,7 @@ def _ns(cls: str) -> Any:
 def test_review_runner_reaches_worktree_or_binary_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cls: str
 ) -> None:
-    from safo import agyrun, clauderun
+    from safo import agyrun, clauderun, codexrun
 
     runner = agyrun if cls == "review-sonnet" else clauderun
     _stub_prompt(monkeypatch, runner)
@@ -1115,7 +1236,7 @@ def test_review_runner_reaches_worktree_or_binary_check(
         raise _Reached
 
     monkeypatch.setattr(agyrun, "_check_worktree", reached)
-    monkeypatch.setattr(clauderun.codexrun, "check_worktree", reached)
+    monkeypatch.setattr(codexrun, "check_worktree", reached)
     monkeypatch.setattr(clauderun, "configured_claude", reached)
     with pytest.raises(_Reached):
         runner.execute(_ns(cls), {}, home)
@@ -1263,3 +1384,77 @@ def test_companion_parity_bypass_forms_are_denied(env: Env, command: str) -> Non
 def test_literal_security_codex_args_stay_allowed(env: Env) -> None:
     env.write_snapshot(snapshot(gemini=60.0, codex=90.0, sonnet=2.0))
     assert env.run(bash("safo-codex-run --class security --prompt-file /tmp/p.md"))[0] == 0
+
+
+@pytest.mark.parametrize("reset", [None, False, "later", NOW, NOW + 18001])
+def test_unverified_five_hour_cannot_unlock_headroom(env: Env, reset: object) -> None:
+    doc = snapshot(sonnet=23, sonnet5=80, codex=11, claude=None)
+    row = doc["quota"]["antigravity"]["3p_5h"]
+    row["resets_at"] = NOW + 3600
+    event = bash("safo-agy-run --class implementer-sonnet")
+    env.write_snapshot(doc)
+    assert env.run(event)[0] == 2
+    row["used_pct"] = 1
+    if reset is None:
+        del row["resets_at"]
+    else:
+        row["resets_at"] = reset
+    env.write_snapshot(doc)
+    assert "weekly spread" in env.run(event)[2]
+
+
+@pytest.mark.parametrize("failure", ["missing-reset", "corrupt", "unsafe"])
+def test_unverified_five_hour_cannot_prove_cool(env: Env, failure: str) -> None:
+    doc = snapshot(claude=23, claude5=85, sonnet=23, sonnet5=1, codex=11, codex5=80)
+    if failure != "missing-reset":
+        doc["quota"]["antigravity"]["3p_5h"]["resets_at"] = NOW + 3600
+        history = env.home / ".local/state/safo/usage-highwater.json"
+        history.parent.mkdir(parents=True)
+        history.write_text("{" if failure == "corrupt" else "{}")
+        history.chmod(0o600 if failure == "corrupt" else 0o644)
+    env.write_snapshot(doc)
+    cfg = poolguard.Config()
+    usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+    assert usage[poolguard.POOL_CLAUDE]["five_hour"] == 85
+    assert poolguard._cool_five_hour(cfg, usage, poolguard.POOL_CLAUDE) is None
+    doc["quota"]["codex"]["5h"] = 40
+    env.write_snapshot(doc)
+    assert "weekly spread" in env.run(bash("safo-agy-run --class implementer-sonnet"))[2]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {},
+        {"tool_name": "Bash"},
+        {"tool_input": {}},
+        {"tool_name": " ", "args": {}},
+        {"tool_name": "Agent", "tool_input": {}},
+        {"tool_name": "Agent", "tool_input": [], "args": {}},
+        {"tool_name": "Bash", "args": {"command": 42}},
+        {"tool_name": "Bash", "args": {"command": " "}},
+        {"tool_name": "Bash", "args": {"command": "pwd", "CommandLine": "ls"}},
+        {"tool_name": "Read", "toolCall": {"name": "Bash", "args": {"command": "pwd"}}},
+        {**bash("pwd"), "toolCall": {"name": "Bash", "args": {"command": "ls"}}},
+        {**bash("pwd"), "args": {"command": "ls"}},
+        {**bash("pwd"), "toolCall": None},
+        {**bash("pwd"), "toolCall": {"name": "Bash"}},
+        {"tool_name": "Agent", "args": {"model": "inherit", "Model": "opus"}},
+    ],
+)
+def test_invalid_hook_fields_deny(env: Env, event: dict[str, Any]) -> None:
+    assert env.run(event)[0] == 2
+
+
+def test_consistent_hook_fields_are_judged(env: Env) -> None:
+    event = bash("pwd")
+    event["toolCall"] = {"name": "Bash", "args": event["tool_input"]}
+    assert env.run(event)[0] == 0
+
+
+def test_unverified_critical_reading_only_blocks(env: Env) -> None:
+    env.write_snapshot(snapshot(sonnet=23, sonnet5=86, codex=11, claude=None))
+    cfg = poolguard.Config(five_hour_hot_pct=95, five_hour_cool_pct=90, short_window_idle_pct=90)
+    usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+    assert poolguard._cool_five_hour(cfg, usage, poolguard.POOL_CODEX) is None
+    assert poolguard.judge_pool(cfg, usage, poolguard.POOL_SONNET).kind == "deny"

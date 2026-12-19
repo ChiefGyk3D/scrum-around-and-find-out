@@ -21,7 +21,8 @@ sanitized line on stderr to deny (the same reason is also written to stdout as a
 ## What is judged
 
 - `Agent` / `invoke_subagent`: the model decides the pool. An omitted model, `inherit`, `pro`, `flash`, `flash_lite`
-  or any name that starts with the vendor word for the Gemini family is `agy-gemini`. A name holding `sonnet`, `haiku`, `opus` or `claude` is `claude-code`. Any other model is
+  or any name that starts with the vendor word for the Gemini family is `agy-gemini`. Sonnet through Antigravity
+  or with an explicit third-party (`3p`) model name uses `agy-sonnet-3p`. Otherwise a name holding `sonnet`, `haiku`, `opus` or `claude` is `claude-code`. Any other model is
   allowed. The `research` and `image-generator` subagents are exempt unless `agy-gemini` is at 95% or more (weekly or 5h).
 
 - `Bash` / `run_command`: launches of `safo-agy-run`, `safo-claude-run` and `safo-codex-run`, by program name or
@@ -40,13 +41,17 @@ sanitized line on stderr to deny (the same reason is also written to stdout as a
 
 ## Rules (block mode)
 
-A launch aimed at pool T is denied when a fresh worker pool C (not T, not Gemini, under 95% on every present window;
-with a fresh weekly reading for rules 1 and 2, and a confirmed 5h reading for rule 3) has:
+A replacement must be a worker pool other than the target or Gemini, with usage under 95% on every known window.
+Any known 5h usage must be below `five_hour_hot_pct`. Rules 1 and 2 require a fresh weekly reading for the
+replacement. Rule 3 requires a fresh 5h reading.
+
+The guard denies a launch when an eligible replacement C meets one of these conditions:
 
 1. spread: the target's weekly percent minus the coolest pool's weekly percent is at least `spread_pct` (default 8); ties within 1 point go to the
    earlier pool in `worker_pools` (3P Sonnet, then Claude Code, then Codex);
 2. weekly high: the target's weekly percent is at least `weekly_high_pct` (70) while C is under 60%;
-3. 5h hot: the target's 5h percent is at least `five_hour_hot_pct` (80) while C has a confirmed 5h under `five_hour_cool_pct` (50) and weekly under 90.
+3. 5h hot: the target's 5h percent is at least `five_hour_hot_pct` (80) while C has confirmed 5h usage below both
+   `five_hour_cool_pct` (50) and `five_hour_hot_pct`. C's weekly usage must be unknown or below 90%.
 
 The replacement commands are `safo-agy-run --class implementer-sonnet`, `safo-claude-run --class implementer` and
 `safo-codex-run --class implementer`.
@@ -60,6 +65,9 @@ not be group or world writable, the caches must be mode 0600). It reads the real
 `antigravity` entry (dict keys for the Gemini and 3P weekly and 5h windows, or a `windows` list), the `claude` entry
 (`weekly`, `five_hour`) and the `codex` entry (`wk`, `5h`, or nested `weekly`/`five_hour`).
 
+Within each source, the newest fresh reading wins for each pool and window. A tie uses the higher percentage.
+When usage history is available, the stored peak holds until its original reset time even if the forecast changes.
+
 A reading counts only when it carries a time no older than `stale_seconds` (1800) and no more than 300 s in the future,
 and is not flagged stale. A missing or stale reading is unknown, never 0%. With no usable telemetry the hook prints one
 notice and allows, so a stopped collector cannot lock you out. Set `fail_closed_on_missing` to deny instead.
@@ -70,8 +78,17 @@ notice and allows, so a stopped collector cannot lock you out. Set `fail_closed_
 environment override. An absent file means the defaults. A present file must be a regular file, owned by you, mode with
 no group or other bits (0600), at most 32 KiB, strict JSON, with only these keys: `mode` (`block`, `warn`, `off`),
 `spread_pct`, `five_hour_hot_pct`, `five_hour_cool_pct`, `weekly_high_pct`, `stale_seconds`, `snapshot_path`,
-`fail_closed_on_missing`, `exempt_subagents`, `worker_pools`. Anything else fails closed (exit 2), in every mode, and so
-does an unreadable hook event.
+`fail_closed_on_missing`, `exempt_subagents`, `worker_pools`, `short_window_idle_pct`, `short_window_max_spread`,
+and `lead_drain_spread`. Anything else fails closed (exit 2), in every mode, and so does an unreadable hook event.
+
+A worker can bypass the weekly spread rule when its weekly usage is below `weekly_high_pct`, its confirmed 5h
+usage is below `five_hour_hot_pct`, and it meets both limits below.
+
+- `short_window_idle_pct` sets the maximum 5h usage for this exception (default 5%).
+- `short_window_max_spread` sets the maximum weekly gap above the least-used eligible replacement (default 25 percentage points).
+
+`lead_drain_spread` affects only the status report. When 3P Sonnet is recommended for review and Gemini's weekly
+usage exceeds Sonnet's by at least this many percentage points (default 10), the report suggests offloading work.
 
 `warn` writes the would-be denial to stderr and allows. `off` allows everything (after the config check).
 

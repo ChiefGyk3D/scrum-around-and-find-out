@@ -12,7 +12,8 @@ deny into a protojson `{"decision": "deny", ...}`. It makes no network call and 
 
 WHAT IS JUDGED
 - `Agent` / `invoke_subagent`: the pool comes from the model (omitted, `inherit`, `pro`, `flash`, `flash_lite` or
-  `gemini*` is the Gemini pool; a name holding `sonnet`, `haiku`, `opus` or `claude` is Claude Code). The `research`
+  `gemini*` is the Gemini pool. Antigravity Sonnet uses the third-party pool. Other names holding `sonnet`,
+  `haiku`, `opus` or `claude` use Claude Code). The `research`
   and `image-generator` subagents are exempt unless the Gemini pool is in lockdown (>= 95% weekly or 5h).
 - `Bash` / `run_command`: launches of `safo-agy-run`, `safo-claude-run` and `safo-codex-run` (by program name or
   `python -m safo.agyrun|clauderun|codexrun`, also inside `bash -c` and behind wrappers such as `env`, `nice`,
@@ -141,7 +142,7 @@ class Config:
     lead_drain_spread: float = 10.0
 
 
-Usage = dict[str, dict[str, float]]  # pool -> {"weekly": pct, "five_hour": pct}; only fresh, valid readings
+Usage = dict[str, dict[str, float]]  # Fresh percentages by pool. five_hour_unverified marks blocking-only 5h data.
 UsageFn = Callable[[], Usage]
 
 
@@ -316,8 +317,10 @@ def _pct_of(item: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _fresh_pct(raw: object, container: Mapping[str, Any], now: float, limit: int) -> float | None:
-    """The used percent of one window, or None when it is absent, malformed, stale, undated or future-dated."""
+def _fresh_reading(
+    raw: object, container: Mapping[str, Any], now: float, limit: int
+) -> tuple[float, float] | None:
+    """Return the timestamp and used percent only for fresh, dated windows."""
     if container.get("stale") or (isinstance(raw, Mapping) and raw.get("stale")):
         return None
     if isinstance(raw, Mapping):
@@ -332,7 +335,7 @@ def _fresh_pct(raw: object, container: Mapping[str, Any], now: float, limit: int
     stamp = _num(as_of)
     if pct is None or stamp is None:
         return None
-    return pct if stamp <= now + MAX_SKEW_S and now - stamp <= limit else None
+    return (stamp, pct) if stamp <= now + MAX_SKEW_S and now - stamp <= limit else None
 
 
 def _norm(label: object) -> str:
@@ -349,7 +352,7 @@ _AGY_WINDOWS = {
 _PLAIN_WINDOWS = {"weekly": "weekly", "wk": "weekly", "5h": "five_hour", "five-hour": "five_hour"}
 
 
-_Readings = dict[str, dict[str, tuple[float, object]]]  # used percent and absolute reset per selected window
+_Readings = dict[str, dict[str, tuple[float, float, object]]]  # timestamp, used percent, absolute reset
 
 
 def _reset_at(raw: object) -> object:
@@ -368,9 +371,14 @@ def _reset_at(raw: object) -> object:
         return None
 
 
-def _set(usage: _Readings, pool: str, field: str, pct: float | None, raw: object) -> None:
-    if pct is not None:
-        usage.setdefault(pool, {}).setdefault(field, (pct, _reset_at(raw)))
+def _set(usage: _Readings, pool: str, field: str, reading: tuple[float, float] | None, raw: object) -> None:
+    if reading is None:
+        return
+    windows = usage.setdefault(pool, {})
+    previous = windows.get(field)
+    # Compare within one source, preferring the higher usage on equal timestamps.
+    if previous is None or reading > previous[:2]:
+        windows[field] = (*reading, _reset_at(raw))
 
 
 def _read_antigravity(node: Mapping[str, Any], now: float, limit: int, usage: _Readings) -> None:
@@ -386,7 +394,7 @@ def _read_antigravity(node: Mapping[str, Any], now: float, limit: int, usage: _R
     for label, raw in rows:
         target = _AGY_WINDOWS.get(label)
         if target is not None:
-            _set(usage, target[0], target[1], _fresh_pct(raw, node, now, limit), raw)
+            _set(usage, target[0], target[1], _fresh_reading(raw, node, now, limit), raw)
 
 
 def _read_plain(node: Mapping[str, Any], pool: str, now: float, limit: int, usage: _Readings) -> None:
@@ -402,7 +410,7 @@ def _read_plain(node: Mapping[str, Any], pool: str, now: float, limit: int, usag
     for label, raw in rows:
         field = _PLAIN_WINDOWS.get(label)
         if field is not None:
-            _set(usage, pool, field, _fresh_pct(raw, node, now, limit), raw)
+            _set(usage, pool, field, _fresh_reading(raw, node, now, limit), raw)
 
 
 def _read_snapshot(doc: object, now: float, limit: int, usage: _Readings) -> None:
@@ -446,12 +454,16 @@ def _fill_from_cache(path: str, pools: Sequence[str], now: float, limit: int, us
         doc = bounded.loads(raw, CACHE_MAX_BYTES)
     except (_Absent, _Unsafe, ValueError, UnicodeError, RecursionError):
         return
+    cached: _Readings = {}
     if agy:
         node = _agy_cache_node(doc, mtime)
         if node is not None:
-            _read_antigravity(node, now, limit, usage)
+            _read_antigravity(node, now, limit, cached)
     elif isinstance(doc, dict):
-        _read_plain({"as_of": doc.get("captured_at", mtime), **doc}, pools[0], now, limit, usage)
+        _read_plain({"as_of": doc.get("captured_at", mtime), **doc}, pools[0], now, limit, cached)
+    for pool, windows in cached.items():
+        for field, reading in windows.items():
+            usage.setdefault(pool, {}).setdefault(field, reading)
 
 
 def default_snapshot_paths(home: str) -> tuple[str, ...]:
@@ -489,14 +501,21 @@ def read_pool_usage(cfg: Config, now: float, home: str) -> Usage:
         _fill_from_cache(f"{home}/.cache/safo/claude-usage.json", (POOL_CLAUDE,), now, limit, usage, agy=False)
     if missing((POOL_GEMINI, POOL_SONNET)):
         _fill_from_cache(f"{home}/.cache/safo/agy-usage.json", (POOL_GEMINI, POOL_SONNET), now, limit, usage, agy=True)
-    # Only the first fresh reading for each field may update its high-water mark.
+    # Only the selected fresh reading for each field may update its high-water mark.
     directory = Path(home) / ".local" / "state" / "safo"
-    return {
-        pool: {
-            field: highwater.clamp(directory, pool, field, pct, reset, now) for field, (pct, reset) in windows.items()
-        }
-        for pool, windows in usage.items()
-    }
+    result: Usage = {}
+    for pool, windows in usage.items():
+        for field, (_, pct, reset) in windows.items():
+            checked = highwater.clamp(directory, pool, field, pct, reset, now)
+            # Weekly balance still works with flat telemetry. Unverified 5h rows can only block.
+            if checked is None:
+                if field == "five_hour":
+                    if pct < min(cfg.five_hour_hot_pct, LOCKDOWN_PCT, REVIEW_CRITICAL_PCT):
+                        continue
+                    result.setdefault(pool, {})["five_hour_unverified"] = pct
+                checked = pct
+            result.setdefault(pool, {})[field] = checked
+    return result
 
 
 # -- the balance decision ----------------------------------------------------------------------------------------------
@@ -524,6 +543,8 @@ def _candidates(cfg: Config, usage: Usage, target: str) -> list[tuple[int, str, 
         window = usage.get(pool)
         if pool in (target, POOL_GEMINI) or not window or "weekly" not in window or _locked(window):
             continue
+        if "five_hour" in window and window["five_hour"] >= cfg.five_hour_hot_pct:
+            continue
         found.append((rank, pool, window))
     return found
 
@@ -547,7 +568,11 @@ def _cool_five_hour(cfg: Config, usage: Usage, target: str) -> str | None:
             continue
         five = window.get("five_hour")
         weekly = window.get("weekly")
-        if five is None or five >= cfg.five_hour_cool_pct:
+        if (
+            "five_hour_unverified" in window
+            or five is None
+            or five >= min(cfg.five_hour_cool_pct, cfg.five_hour_hot_pct)
+        ):
             continue
         if weekly is None or weekly < COOL_WEEKLY_CEILING_FOR_FIVE_HOUR:
             found.append((five, rank, pool))
@@ -597,6 +622,7 @@ def _headroom(cfg: Config, target: str, here: Mapping[str, float], spread: float
     five = here.get("five_hour")
     return (
         target in cfg.worker_pools
+        and "five_hour_unverified" not in here
         and five is not None
         and five <= cfg.short_window_idle_pct
         and five < cfg.five_hour_hot_pct
@@ -642,10 +668,8 @@ def judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
 
 
 def judge_exempt(cfg: Config, usage: Usage, who: str) -> Verdict:
-    """Research-style launches ride on Gemini: allowed unless the Gemini pool is in lockdown."""
-    gemini = usage.get(POOL_GEMINI)
-    if not gemini:
-        return _missing(cfg, POOL_GEMINI)
+    """Honor either Gemini lockdown before applying the missing-telemetry policy."""
+    gemini = usage.get(POOL_GEMINI, {})
     if _locked(gemini):
         return Verdict(
             "deny",
@@ -653,16 +677,20 @@ def judge_exempt(cfg: Config, usage: Usage, who: str) -> Verdict:
             f"5h {_show(gemini, 'five_hour')}); {who} is blocked. "
             f"Use `{REPLACEMENT[POOL_SONNET]}` or wait for a reset.",
         )
+    if "weekly" not in gemini or "five_hour" not in gemini or "five_hour_unverified" in gemini:
+        return _missing(cfg, POOL_GEMINI)
     return ALLOW
 
 
 # -- tool call routing -------------------------------------------------------------------------------------------------
 
 
-def _agent_target(model: object) -> str | None:
+def _agent_target(model: object, *, antigravity: bool = False) -> str | None:
     name = model.strip().lower() if isinstance(model, str) else ""
     if name in ("", "inherit", "pro", "flash", "flash_lite") or name.startswith("gemini"):
         return POOL_GEMINI
+    if "sonnet" in name and (antigravity or "3p" in name or "antigravity" in name or name.startswith("agy-")):
+        return POOL_SONNET
     if any(word in name for word in ("sonnet", "haiku", "opus", "claude")):
         return POOL_CLAUDE
     return None
@@ -673,10 +701,12 @@ def _short(value: object) -> str:
     return "".join(c for c in text[:40] if c.isprintable() and not c.isspace()) or "subagent"
 
 
-def judge_agent(cfg: Config, usage_fn: UsageFn, tool_input: Mapping[str, Any]) -> Verdict:
+def judge_agent(
+    cfg: Config, usage_fn: UsageFn, tool_input: Mapping[str, Any], *, antigravity: bool = False
+) -> Verdict:
     kind = tool_input.get("subagent_type", tool_input.get("TypeName"))
     model = tool_input.get("model", tool_input.get("Model"))
-    target = _agent_target(model)
+    target = _agent_target(model, antigravity=antigravity)
     if isinstance(kind, str) and kind in cfg.exempt_subagents and target == POOL_GEMINI:
         return judge_exempt(cfg, usage_fn(), f"subagent {_short(kind)}")
     return ALLOW if target is None else judge_pool(cfg, usage_fn(), target)
@@ -1051,23 +1081,31 @@ _FAST_WORDS = (*_LAUNCHERS, "agyrun", "clauderun", "codexrun")
 
 
 def judge_event(cfg: Config, usage_fn: UsageFn, event: Mapping[str, Any]) -> Verdict:
-    call = event.get("toolCall")
-    name = event.get("tool_name")
-    if not isinstance(name, str) and isinstance(call, Mapping):
-        name = call.get("name")
-    tool_input = event.get("tool_input")
+    invalid = Verdict("deny", "safo-pool-guard: missing, malformed or conflicting tool call")
+    call = event.get("toolCall", {})
+    if not isinstance(call, Mapping) or ("toolCall" in event and not {"name", "args"} <= call.keys()):
+        return invalid
+    name = event.get("tool_name", call.get("name"))
+    if not isinstance(name, str) or not name or name.strip() != name or call.get("name", name) != name:
+        return invalid
+    tool_input = event.get("tool_input", event.get("args", call.get("args")))
     if not isinstance(tool_input, Mapping):
-        tool_input = event.get("args")
-    if not isinstance(tool_input, Mapping) and isinstance(call, Mapping):
-        tool_input = call.get("args")
-    if not isinstance(tool_input, Mapping):
-        tool_input = {}
+        return invalid
+    if event.get("args", tool_input) != tool_input or call.get("args", tool_input) != tool_input:
+        return invalid
     if name in ("Agent", "invoke_subagent"):
-        return judge_agent(cfg, usage_fn, tool_input)
+        if not tool_input:
+            return invalid
+        for key, alias in (("model", "Model"), ("subagent_type", "TypeName"), ("prompt", "Prompt")):
+            value = tool_input.get(key, tool_input.get(alias))
+            if (value is not None and not isinstance(value, str)) or tool_input.get(alias, value) != value:
+                return invalid
+        agy = name == "invoke_subagent" or _norm(event.get("host")) in ("antigravity", "antigravity-cli", "agy")
+        return judge_agent(cfg, usage_fn, tool_input, antigravity=agy)
     if name in ("Bash", "run_command"):
         command = tool_input.get("command", tool_input.get("CommandLine"))
-        if not isinstance(command, str):
-            return ALLOW
+        if not isinstance(command, str) or not command.strip() or tool_input.get("CommandLine", command) != command:
+            return invalid
         result = ALLOW
         for kind, classes in launches(command):
             verdict = judge_launch(cfg, usage_fn, kind, classes)
@@ -1262,18 +1300,18 @@ def _main(
             return 0
         say(err, verdict.message)
         # Claude Code reads stderr on exit 2; the Antigravity shim reads this JSON for its protojson deny reason.
-        output.write(
-            out,
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": sanitize(verdict.message),
-                    }
+        payload = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": sanitize(verdict.message),
                 }
-            ),
+            },
+            ensure_ascii=True,
         )
+        # Escape double colons before output.write can introduce a non-JSON escape.
+        output.write(out, payload.replace("::", r":\u003a"))
         return 2
     if verdict.kind == "notice":
         say(err, verdict.message)

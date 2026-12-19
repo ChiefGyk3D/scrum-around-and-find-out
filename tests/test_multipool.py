@@ -232,7 +232,8 @@ def test_usage_high_water_precedes_pool_decisions(tmp_path: Path) -> None:
     cyber = tmp_path / "cyber.json"
     agy = tmp_path / "agy.json"
     start = at(20)
-    for delta, used, expected in [(0, 38, 38), (0, 6, 38), (-60, 6, 38), (60, 6, 38), (pace.WEEK_SECONDS, 2, 2)]:
+    samples = [(0, 38, 38), (0, 6, 38), (-60, 6, 38), (60, 6, 38), (61, 6, 38), (pace.WEEK_SECONDS, 2, 2)]
+    for delta, used, expected in samples:
         now = start + delta
         resets = RESETS + delta
         write_claude_cache(claude, weekly_used=used, five_used=used + 1, now=now, resets=resets)
@@ -262,6 +263,18 @@ def test_usage_high_water_precedes_pool_decisions(tmp_path: Path) -> None:
 
 
 # -- Claude reader ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label", ["wk", "5h"])
+@pytest.mark.parametrize("field", ["used_percent", "resets_at", "captured_at"])
+def test_malformed_latest_claude_window_is_unavailable(label: str, field: str) -> None:
+    now = at(50)
+    weekly = {"label": "wk", "used_percent": 1, "resets_at": RESETS, "captured_at": now - 10}
+    five = {**weekly, "label": "5h", "resets_at": now + 3600}
+    latest = {**(weekly if label == "wk" else five), "captured_at": now, field: "invalid"}
+    for rows in ([latest, weekly, five], [weekly, five, latest]):
+        reading = multipool.parse_claude_usage({"windows": rows, "captured_at": now}, now)
+        assert not reading.available and reading.reason == "bad-field"
 
 
 def test_claude_reader_reads_5h_and_weekly(tmp_path: Path) -> None:
@@ -1266,3 +1279,36 @@ def test_cli_balance_kimi_cache_end_to_end(tmp_path: Path, capsys: pytest.Captur
     out_priv = json.loads(capsys.readouterr().out)
     assert out_priv["pool"] == "claude-code"
     assert out_priv["skipped"]["kimi"] == "public-data-only"
+
+
+@pytest.mark.parametrize("pct,tier", [(1, 1), (85, 2), (100, 2)])
+def test_invalid_history_precludes_cool_routing(tmp_path: Path, pct: int, tier: int) -> None:
+    now = at(50)
+    history = tmp_path / "usage-highwater.json"
+    history.write_text("{")
+    history.chmod(0o600)
+    reading = multipool.evaluate_pool_reading(
+        "codex-general",
+        "codex",
+        now=now,
+        state_dir=tmp_path,
+        weekly=multipool.WindowUsage(6, RESETS, pace.WEEK_SECONDS, now),
+        five_hour=multipool.WindowUsage(pct, now + 3600, multipool.FIVE_HOUR_SECONDS, now),
+    )
+    assert multipool._five_hour_tier(reading, 80) == tier
+    assert not reading.available
+    assert (reading.mode == "lockdown") == (pct == 100)
+
+
+@pytest.mark.parametrize("pct, tier", [(1, 1), (100, 2)])
+def test_implausible_five_hour_reset_cannot_prove_cool(pct: int, tier: int) -> None:
+    now = at(50)
+    reading = multipool.evaluate_pool_reading(
+        "codex-general",
+        "codex",
+        now=now,
+        weekly=multipool.WindowUsage(6, RESETS, pace.WEEK_SECONDS, now),
+        five_hour=multipool.WindowUsage(pct, now + 18001, multipool.FIVE_HOUR_SECONDS, now),
+    )
+    assert multipool._five_hour_tier(reading, 80) == tier
+    assert (reading.mode == "lockdown") == (pct == 100)

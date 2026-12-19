@@ -484,6 +484,7 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "run_in_background": _is_background_run_command(args),
         }
     elif act.kind == "dispatch":
+        translated["host"] = "antigravity"
         translated["tool_name"] = "Agent"
         translated["tool_input"] = {
             "prompt": act.dispatch_prompt,

@@ -34,7 +34,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -176,15 +176,21 @@ def _latest(data: object, labels: tuple[str, ...]) -> tuple[Mapping[str, Any] | 
 _WEEKLY = ("wk", "weekly")
 
 
-def _apply_history(data: object, directory: Path, now: float, persist: bool) -> None:
+def _apply_history(data: object, directory: Path, now: float, persist: bool) -> bool:
     """Adjust just the selected fresh rows in the private copy loaded from disk."""
+    verified = True
     for field, labels in (("weekly", _WEEKLY), ("five_hour", ("5h", "5hr", "five_hour"))):
         row, stamp = _latest(data, labels)
         if not isinstance(row, dict) or stamp is None or not -FUTURE_SKEW_SECONDS <= now - stamp <= STALE_SECONDS:
             continue
         used, reset = _num(row.get("used_percent")), _num(row.get("resets_at"))
-        if used is not None and reset is not None and now < reset <= now + WEEK_SECONDS:
-            row["used_percent"] = highwater.clamp(directory, "claude-code", field, used, reset, now, persist=persist)
+        if used is not None:
+            checked = highwater.clamp(directory, "claude-code", field, used, reset, now, persist=persist)
+            if checked is None:
+                verified = False
+            else:
+                row["used_percent"] = checked
+    return verified
 
 
 def _raw_mode(pace: float, used: float, elapsed: float, any_full: bool) -> str:
@@ -365,11 +371,17 @@ def read_decision(
         data, why = read_json_reason(cache or default_cache_path())
         saved = read_json(state_path) if state_path else None
         instant = time.time() if now is None else now
-        if state_path is not None:
-            _apply_history(data, state_path.parent, instant, write)
+        verified = state_path is None or _apply_history(data, state_path.parent, instant, write)
         decision, new_state = decide(data, instant, saved if isinstance(saved, Mapping) else None)
         if why is not None:
             decision = _unknown(why)
+        if not verified and decision.reason == "ok":
+            # Keep stricter modes and never advance a step-down on unverified history.
+            previous = saved.get("mode") if isinstance(saved, Mapping) else None
+            mode = decision.mode
+            if previous in LADDER and LADDER.index(previous) > LADDER.index(mode):
+                mode = previous
+            return replace(decision, mode="unknown" if mode == "normal" else mode, reason="history-unavailable")
         updated = _num(saved.get("updated")) if isinstance(saved, Mapping) else None
         new_updated = _num(new_state.get("updated"))
         if updated is not None and new_updated is not None and new_updated < updated:
