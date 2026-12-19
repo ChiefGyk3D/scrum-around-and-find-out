@@ -7,11 +7,13 @@ and prints a canned answer and exit code."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
 import os
 import pickle
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1257,16 +1259,73 @@ def test_one_id_may_name_many_findings(fake: Fake, seam: Origin, tmp_path: Path)
     assert run(fake).finding_ids == ("F-1", "F-2")
 
 
-def test_the_scanner_identity_is_only_the_version_it_reports_a_documented_limit(fake: Fake, tmp_path: Path) -> None:
-    """Known limit, tracked with the signature work (#738): no executable digest or image id is recorded or checked,
-    so a different executable that prints the same version gives the same attestation. This pins that behavior."""
+def test_without_a_digest_pin_the_envelope_records_only_the_scanner_version(fake: Fake, tmp_path: Path) -> None:
+    """By default, different executables can report the same scanner version."""
     first = run(fake)
     assert not {"scanner_sha256", "scanner_path", "scanner_digest", "image_id"} & set(pc.Envelope.__dataclass_fields__)
     other = tmp_path / "other"
     other.mkdir()
     twin = Fake(other)
+    twin.script.write_bytes(twin.script.read_bytes() + b"# different executable\n")
     assert run(twin, config=cfg(twin)).scanner_version == first.scanner_version
     assert "scanner_version" in pc.Envelope.__dataclass_fields__
+
+
+def test_matching_scanner_sha256_allows_execution(fake: Fake) -> None:
+    digest = hashlib.sha256(fake.script.read_bytes()).hexdigest()
+    assert run(fake, config=cfg(fake, scanner_sha256=digest)).verdict == "pass"
+    assert fake.was_run()
+
+
+@pytest.mark.parametrize("case", ["match", "oversize", "timeout", "modified"])
+def test_scanner_digest_limits(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"x" * 65537
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryFile() as scanner:
+        scanner.write(data)
+        scanner.seek(0)
+        fd = scanner.fileno()
+        opened = os.fstat(fd)
+        if case == "match":
+            monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data))
+            pc._verify_scanner_digest(fd, opened, digest)
+            return
+        if case == "oversize":
+            monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data) - 1)
+        elif case == "timeout":
+            ticks = iter([0.0, 0.1, pc.SCANNER_HASH_TIMEOUT_SECONDS + 1])
+            monkeypatch.setattr(pc.time, "monotonic", lambda: next(ticks))
+        else:
+            os.utime(fd, ns=(opened.st_atime_ns, opened.st_mtime_ns - 1_000_000_000))
+        with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+            pc._verify_scanner_digest(fd, opened, digest)
+        assert err.value.reason == pc.R_START
+        if case == "oversize":
+            assert scanner.tell() == 0
+
+
+def test_oversized_pinned_scanner_is_refused(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = fake.script.read_bytes()
+    monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data) - 1)
+    with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+        run(fake, config=cfg(fake, scanner_sha256=hashlib.sha256(data).hexdigest()))
+    assert err.value.reason == pc.R_START
+    assert not fake.was_run()
+
+
+def test_changed_scanner_is_refused_before_execution(fake: Fake) -> None:
+    config = cfg(fake, scanner_sha256=hashlib.sha256(fake.script.read_bytes()).hexdigest())
+    fake.script.write_bytes(fake.script.read_bytes() + b"# changed\n")
+    with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+        run(fake, config=config)
+    assert err.value.reason == pc.R_START
+    assert not fake.was_run()
+
+
+@pytest.mark.parametrize("value", ["g" * 64, "A" * 64, "a" * 63, "a" * 65, 42])
+def test_scanner_sha256_requires_64_lowercase_hex_digits(value: Any) -> None:
+    with pytest.raises(ConfigError, match=r"precheck\.scanner_sha256"):
+        pc.PrecheckConfig.from_mapping({"scanner_sha256": value})
 
 
 def test_v111_clean_pass_and_unverified_builds(fake: Fake) -> None:
@@ -1394,6 +1453,26 @@ def test_scanner_under_tmp_is_refused() -> None:
         scanner = Fake(Path(name))
         refused(pc.R_START, scanner)
         assert not scanner.was_run()
+
+
+@pytest.mark.parametrize("bit", [stat.S_ISUID, stat.S_ISGID], ids=["setuid", "setgid"])
+def test_privileged_executable_is_refused(fake: Fake, monkeypatch: pytest.MonkeyPatch, bit: int) -> None:
+    original = Path.lstat
+
+    def privileged(path: Path) -> os.stat_result:
+        info = original(path)
+        if path != fake.script:
+            return info
+        fields = list(info)
+        fields[stat.ST_MODE] = info.st_mode | bit
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", privileged)
+    refused(pc.R_START, fake)
+    assert not fake.was_run()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.check_git(str(fake.script))
+    assert err.value.reason == pc.R_GIT
 
 
 def test_binary_trust(fake: Fake) -> None:

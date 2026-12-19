@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,7 @@ def home(_private_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         if key.startswith("GIT_") or clone_guard._OVERRIDE.fullmatch(key):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(_private_home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.chdir(_private_home)
@@ -439,6 +441,15 @@ def test_chain_override(capsys: pytest.CaptureFixture[str], prefix: str, separat
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
         "GIT_EXEC_PATH",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GH_CONFIG_DIR",
     ],
 )
 def test_environment(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, key: str) -> None:
@@ -448,6 +459,65 @@ def test_environment(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.Mon
     check(capsys, "gh repo clone ChiefGyk3D/foo")
     check(capsys, "$cmd status")
     check(capsys, "git status", allow=True)
+
+
+@pytest.mark.parametrize("bit", [stat.S_ISUID, stat.S_ISGID])
+def test_privileged_git(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, bit: int) -> None:
+    lstat = Path.lstat
+
+    def privileged(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if path == Path("/usr/bin/git"):
+            return os.stat_result((info.st_mode | bit, *info[1:]))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", privileged)
+    check(capsys, f"git clone {GOOD}")
+
+
+@pytest.mark.parametrize("command", ["./git clone", "/tmp/git clone", "../gh repo clone", "/tmp/gh repo clone"])
+def test_untrusted_explicit_command(capsys: pytest.CaptureFixture[str], command: str) -> None:
+    check(capsys, f"{command} {GOOD}")
+
+
+def test_system_git_path(capsys: pytest.CaptureFixture[str]) -> None:
+    check(capsys, f"/usr/bin/git clone {GOOD}", allow=True)
+
+
+@pytest.mark.parametrize("path", ["", ":/usr/bin", "bin:/usr/bin", ".:/usr/bin"])
+def test_unsafe_path(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    monkeypatch.setenv("PATH", path)
+    check(capsys, f"git clone {GOOD}")
+    check(capsys, "git status", allow=True)
+
+
+@pytest.mark.parametrize("command", [f"git clone {GOOD}", "gh repo clone ChiefGyk3D/foo"])
+@pytest.mark.parametrize("mode", [0o700, 0o777])
+def test_shadowed_command(
+    capsys: pytest.CaptureFixture[str], home: Path, monkeypatch: pytest.MonkeyPatch, command: str, mode: int
+) -> None:
+    directory = home / ".local/bin"
+    directory.mkdir(parents=True)
+    directory.chmod(mode)
+    monkeypatch.setenv("PATH", f"{directory}:/usr/bin:/bin")
+    check(capsys, command, allow=True)
+    shadow = directory / command.split()[0]
+    shadow.touch()
+    shadow.chmod(0o700)
+    check(capsys, command)
+
+
+def test_inherited_config_home(capsys: pytest.CaptureFixture[str], home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    check(capsys, f"git clone {GOOD}", allow=True)
+    check(capsys, "gh repo clone ChiefGyk3D/foo", allow=True)
+    config = home / ".config"
+    config.mkdir(exist_ok=True)
+    config.chmod(0o775)
+    check(capsys, f"git clone {GOOD}")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "other"))
+    check(capsys, f"git clone {GOOD}")
+    check(capsys, "gh repo clone ChiefGyk3D/foo")
 
 
 @pytest.mark.parametrize(
@@ -521,9 +591,9 @@ def test_explicit_rewrite(
     elif scope == "home":
         (home / ".gitconfig").write_text(rule)
     else:
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
-        (home / "git").mkdir()
-        (home / "git/config").write_text(rule)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+        (home / ".config/git").mkdir(parents=True)
+        (home / ".config/git/config").write_text(rule)
     for verb in ("clone", "fetch", "pull", "ls-remote", "remote add origin", "submodule add"):
         check(capsys, f"git {verb} {GOOD}")
     check(capsys, "gh repo clone ChiefGyk3D/example")

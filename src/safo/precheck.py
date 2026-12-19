@@ -53,6 +53,8 @@ SCHEMA_VERSION = 1
 KNOWN_OPERATIONS = ("clone", "read", "build", "test", "run")
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 MAX_OUTPUT_BYTES = 1_048_576
+MAX_SCANNER_BINARY_BYTES = 256 * 1024 * 1024
+SCANNER_HASH_TIMEOUT_SECONDS = 10.0
 MAX_FINDINGS = 10_000
 MAX_TTL_SECONDS = 86_400
 CLOCK_SKEW_SECONDS = 60
@@ -135,6 +137,7 @@ class PrecheckConfig:
     # scanned repository's sandbox talk to that daemon. Default: none.
     checker_env_passthrough: tuple[str, ...] = ()
     snyk: bool = False
+    scanner_sha256: str = ""
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> PrecheckConfig:
@@ -171,6 +174,10 @@ class PrecheckConfig:
             raise ConfigError(f"precheck.allowed_operations: each must be one of {', '.join(KNOWN_OPERATIONS)}")
         if not isinstance(self.scanner_pin, str) or not VERSION.fullmatch(self.scanner_pin):
             raise ConfigError("precheck.scanner_pin must be a version string")
+        if not isinstance(self.scanner_sha256, str) or (
+            self.scanner_sha256 and not re.fullmatch(r"[0-9a-f]{64}", self.scanner_sha256)
+        ):
+            raise ConfigError("precheck.scanner_sha256 must be empty or 64 lowercase hexadecimal characters")
         if not isinstance(self.runtime, str) or self.runtime not in ("podman", "docker", "codespace", "auto"):
             raise ConfigError("precheck.runtime must be one of podman, docker, codespace, auto")
         if not isinstance(self.policy_version, str) or not POLICY_VERSION.fullmatch(self.policy_version):
@@ -385,7 +392,32 @@ def _check_operations(requested: Sequence[str], config: PrecheckConfig) -> tuple
 # ---------------------------------------------------------------------------------------------- scanner
 
 
-def _checked_binary(path: str, reason: str) -> str:
+def _verify_scanner_digest(fd: int, opened: os.stat_result, sha256: str) -> None:
+    if opened.st_size > MAX_SCANNER_BINARY_BYTES:
+        raise PrecheckRefusal(R_START, "digest")
+    deadline = time.monotonic() + SCANNER_HASH_TIMEOUT_SECONDS
+    digest = hashlib.sha256()
+    total = 0
+    while chunk := os.read(fd, 65536):
+        total += len(chunk)
+        if total > MAX_SCANNER_BINARY_BYTES or time.monotonic() > deadline:
+            raise PrecheckRefusal(R_START, "digest")
+        digest.update(chunk)
+    final = os.fstat(fd)
+    # Reading can update atime. Compare change and modification times at full precision.
+    if (
+        time.monotonic() > deadline
+        or total != opened.st_size
+        or not os.path.samestat(opened, final)
+        or final.st_size != opened.st_size
+        or final.st_mtime_ns != opened.st_mtime_ns
+        or final.st_ctime_ns != opened.st_ctime_ns
+        or digest.hexdigest() != sha256
+    ):
+        raise PrecheckRefusal(R_START, "digest")
+
+
+def _checked_binary(path: str, reason: str, *, sha256: str = "") -> str:
     """Walk from / without symlinks or writable ancestors, including sticky directories."""
     if not isinstance(path, str) or not os.path.isabs(path):
         raise PrecheckRefusal(reason, "path")
@@ -393,14 +425,31 @@ def _checked_binary(path: str, reason: str) -> str:
     if ".." in binary.parts or binary.anchor != "/" or binary.parts[1:2] == ("tmp",):
         raise PrecheckRefusal(reason, "path")
     owners = {0, trust.effective_uid()}
+    unsafe = trust.GROUP_OR_OTHER_WRITE | stat.S_ISUID | stat.S_ISGID
     try:
-        for component in (*reversed(binary.parents), binary):
+        for component in reversed(binary.parents):
             info = component.lstat()
-            expected = stat.S_ISREG if component == binary else stat.S_ISDIR
-            if not expected(info.st_mode) or info.st_uid not in owners or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
                 raise PrecheckRefusal(reason, "type, owner or mode")
+        info = binary.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_mode & unsafe:
+            raise PrecheckRefusal(reason, "type, owner or mode")
         if binary.resolve(strict=True) != binary or not os.access(binary, os.X_OK):
             raise PrecheckRefusal(reason, "executable")
+        if sha256:
+            if info.st_size > MAX_SCANNER_BINARY_BYTES:
+                raise PrecheckRefusal(R_START, "digest")
+            fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if (
+                    not os.path.samestat(info, opened)
+                    or not stat.S_ISREG(opened.st_mode)
+                    or opened.st_uid not in owners
+                    or opened.st_mode & unsafe
+                ):
+                    raise PrecheckRefusal(reason, "type, owner or mode")
+                _verify_scanner_digest(fd, opened, sha256)
     except (OSError, ValueError, RuntimeError):
         raise PrecheckRefusal(reason, "path") from None
     return str(binary)
@@ -591,7 +640,14 @@ def run_check(
     scanner, *args = config.bouncer_command
     if scanner == "bouncer":
         scanner = str(Path.home() / ".local/bin/bouncer")
-    argv = [_checked_binary(scanner, R_START), *args, "scan", source, "--ref", requested_ref]
+    argv = [
+        _checked_binary(scanner, R_START, sha256=config.scanner_sha256),
+        *args,
+        "scan",
+        source,
+        "--ref",
+        requested_ref,
+    ]
     if config.runtime != "auto":
         argv.extend(["--runtime", config.runtime])
     argv.append("--json")

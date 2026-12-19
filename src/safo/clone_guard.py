@@ -243,21 +243,30 @@ def _source(args: list[str], gh: bool = False) -> str:
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
+def _check_system_binary(binary: Path) -> None:
+    if ".." in binary.parts or binary.anchor != "/":
+        raise ValueError
+    # System paths can have a mapped root UID in a read-only user namespace.
+    system_uid = Path("/").stat().st_uid
+    for path in (*reversed(binary.parents), binary):
+        info = path.lstat()
+        expected = stat.S_ISREG if path == binary else stat.S_ISDIR
+        if not expected(info.st_mode) or info.st_uid != system_uid or info.st_mode & 0o022:
+            raise ValueError
+        if path == binary and info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            raise ValueError
+    if not os.access(binary, os.X_OK):
+        raise ValueError
+
+
 def _query(cwd: Path | None, deadline: float, *args: str, optional: bool = False, end: bytes = b"\n") -> str:
     """Only local Git queries. Never pass an input command or a URL to Git."""
     if cwd is None:
         raise ValueError
     binary = Path("/usr/bin/git")
-    # System paths can have a mapped root UID in a read-only user namespace.
-    system_uid = Path("/").stat().st_uid
-    for path in (*binary.parents, binary):
-        info = path.lstat()
-        expected = stat.S_ISREG if path == binary else stat.S_ISDIR
-        if not expected(info.st_mode) or info.st_uid != system_uid or info.st_mode & 0o022:
-            raise ValueError
+    _check_system_binary(binary)
+    # Git defaults to HOME/.config. Never forward an inherited config path.
     env = {"PATH": "/usr/bin", "HOME": str(Path.home()), "LC_ALL": "C", "GIT_ALLOW_PROTOCOL": ""}
-    if "XDG_CONFIG_HOME" in os.environ:
-        env["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
 
     if time.monotonic() >= deadline:
         raise TimeoutError
@@ -622,9 +631,11 @@ def _sources(verb: str, args: list[str], gh: bool, cwd: Path | None, deadline: f
 _OVERRIDE = re.compile(
     r"(?:GIT_(?:CONFIG\w*|SSH\w*|ASKPASS|PROXY\w*|ALLOW_PROTOCOL|PROTOCOL_FROM_USER|"
     r"TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|EXEC_PATH|PAGER|EDITOR|SEQUENCE_EDITOR|"
+    r"INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|SUPER_PREFIX|"
+    r"GRAFT_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|"
     r"EXTERNAL_DIFF|DIFF_OPTS|CREDENTIAL_HELPER|SSL\w*|CURL_\w+)|"
     r"LD_(?:PRELOAD|AUDIT|LIBRARY_PATH)|DYLD_\w+|BASH_ENV|BASH_FUNC_\S+|"
-    r"PAGER|EDITOR|VISUAL|SSH_ASKPASS|GH_HOST)(?:\+?=|$)"
+    r"PAGER|EDITOR|VISUAL|SSH_ASKPASS|GH_HOST|GH_CONFIG_DIR)(?:\+?=|$)"
 )
 _CONFIG_HOME = re.compile(r"(?:HOME|XDG_CONFIG_HOME|PATH)(?:\+?=|$)")
 _ACQUISITION = re.compile(
@@ -666,6 +677,45 @@ def _is_indirect(name: str) -> bool:
     return name in _INDIRECT or bool(_INTERPRETER_RE.fullmatch(name))
 
 
+def _config_override() -> bool:
+    value = os.environ.get("XDG_CONFIG_HOME")
+    if value is None:
+        return False
+    default = Path.home() / ".config"
+    if not default.is_absolute() or value != str(default):
+        return True
+    try:
+        if default.resolve() != default:
+            return True
+        info = default.lstat()
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError):
+        return True
+    return not stat.S_ISDIR(info.st_mode) or bool(info.st_mode & 0o022)
+
+
+def _path_override() -> bool:
+    if "PATH" not in os.environ:
+        return False
+    # gh may be installed after /usr/bin, even when Git is provided by the system.
+    remaining = {"git", "gh"}
+    for entry in os.environ["PATH"].split(os.pathsep):
+        if not os.path.isabs(entry):
+            return True
+        for name in remaining.copy():
+            candidate = Path(entry) / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                try:
+                    _check_system_binary(candidate)
+                except (OSError, ValueError):
+                    return True
+                remaining.remove(name)
+        if not remaining:
+            break
+    return False
+
+
 def _targets(command: str, cwd: Path | None) -> tuple[list[tuple[str, bool]], bool]:
     override = any(_OVERRIDE.match(key) for key in os.environ)
     unresolved = False
@@ -700,6 +750,14 @@ def _targets(command: str, cwd: Path | None) -> tuple[list[tuple[str, bool]], bo
                 if any(_ACQUISITION.search(w.text) for w in cmd.words):
                     raise ValueError
             elif name in ("git", "gh"):
+                if first.text != name:
+                    if first.text not in {f"/usr/bin/{name}", f"/usr/local/bin/{name}", f"/bin/{name}"}:
+                        override = True
+                    else:
+                        try:
+                            _check_system_binary(Path(first.text))
+                        except (OSError, ValueError):
+                            override = True
                 pending.append((words, name == "gh", here))
             elif name in ("cd", "pushd", "popd"):
                 base = None
@@ -728,6 +786,8 @@ def _targets(command: str, cwd: Path | None) -> tuple[list[tuple[str, bool]], bo
             scan(nested, base, depth + 1)
 
     scan(command, cwd, 0)
+    if pending or unresolved:
+        override = override or _config_override() or _path_override()
     deadline = time.monotonic() + 2.0
     acquisitions: list[tuple[str, bool]] = []
     for words, gh, directory in pending:

@@ -33,12 +33,17 @@ no owners. Names use 1 to 39 ASCII letters, digits and single internal hyphens. 
 by the current user, at most 64 KiB, with no group or world write access. Symlinks, unreadable files,
 invalid JSON and unexpected fields block clones. Configuration is read only when the guard finds a source to check.
 
+`safo-clone-guard` is an offline PreToolUse hook that checks literal commands and makes zero network
+requests per command. `trusted_owners` authorizes repositories by owner name regardless of public or
+private visibility. Only list an owner if you trust their public repositories and forks too.
+
 A trusted root does not establish trust in its submodules. The hook denies recursive clones, including
 `--recursive`, `--recurse-submodules`, `--also-filter-submodules` and clone configuration overrides.
 It also denies `git submodule update` with `--init` or `--remote`. Acquire the root without recursion and
 precheck each additional source separately. The hook cannot redeem a scan receipt.
 
-For an untrusted source, use `bouncer scan` and the verified acquisition flow below. The scanner commands
+For an untrusted source, use `bouncer scan` and the verified acquisition flow below (Python import
+`from safo import precheck`). The scanner commands
 `bouncer scan`, `bouncer clone` and `safo-precheck` can run independently. They grant no exception to later
 commands. The gate reuses the rmguard shell tokenizer and checks literal commands only. It cannot determine
 what aliases, external scripts, runtime-generated commands, Git URL rewrites or SSH settings will actually
@@ -115,17 +120,28 @@ container. Acquisition uses a separate environment without the token.
 
 ## Known limit: scanner identity
 
-The approved build is git-bouncer 1.1.2 at commit 772cb6f, approved with conditions on 2026-12-18 (inspection record ai-hardening issue 23). Point the wrapper at exactly that build; any update requires a new inspection. The `scanner_pin` setting defaults to `1.1.2` and must equal the reported version, or the check refuses with `missing-scanner-version`. The envelope records the scanner version the checker reports about itself (`scanner_version`). It does not record or check a
-digest of the executable behind `bouncer_command`, nor a container image id, so a different executable that prints the same
-version would produce an apparently valid attestation. Pinning the build is deployment work (install the checker from a pinned
-release and keep its folder write-protected); binding an immutable scanner identity into a signed envelope is tracked with the
-signature work (#738). A test pins the current behavior.
+The approved build is git-bouncer 1.1.2 at commit 772cb6f, approved with conditions on 2026-12-18 (inspection record ai-hardening issue 23). Point the wrapper at exactly that build. Any update requires a new inspection.
+The reported version must match `scanner_pin` (default `1.1.2`) or the check refuses with `missing-scanner-version`.
+
+Set `scanner_sha256` to the approved executable's SHA-256 digest (64 lowercase hexadecimal characters).
+When configured, precheck hashes the scanner through its open file descriptor immediately before `Popen`.
+Precheck reports `scanner-not-startable` if the binary exceeds 256 MiB, hashing takes more than 10 seconds,
+the file changes during hashing, or the digest differs. It checks elapsed time between reads, so a blocked
+read can delay refusal. The default empty string skips this check, so a different executable can report
+the same version. If the command starts a wrapper, the digest covers only that wrapper.
+
+Because `Popen` reopens the path, verification alone cannot prevent replacement before launch.
+To close that window, install the root-owned scanner in a root-owned directory and ensure the unprivileged
+agent cannot modify the executable, its directory, or any ancestor directory.
+
+The envelope records `scanner_version` only for scanner identity. Binding an executable digest or container
+image ID into a signed envelope is tracked with the signature work (#738).
 
 ## Settings (`PrecheckConfig.from_mapping`)
 
 `enabled` (false), `bouncer_command` (`["bouncer"]`), `git_path` (absolute path of git; required to acquire, never looked up
 on PATH), `scan_timeout_seconds`, `git_timeout_seconds`, `allowed_hosts` (`["github.com"]`), `allowed_operations`
-(`["clone", "read"]`), `scanner_pin` (`1.1.2`), `runtime` (`podman`, passes `--runtime podman`; set `auto` to let the scanner pick), `policy_version`, `ttl_seconds` (at most 86400), `checker_env_passthrough` (names only, default none).
+(`["clone", "read"]`), `scanner_pin` (`1.1.2`), `scanner_sha256` (empty), `runtime` (`podman`, passes `--runtime podman`; set `auto` to let the scanner pick), `policy_version`, `ttl_seconds` (at most 86400), `checker_env_passthrough` (names only, default none).
 Nothing is tied to a machine. WARNING: each name in `checker_env_passthrough` widens the trust boundary. A container socket
 variable such as `DOCKER_HOST` or `XDG_RUNTIME_DIR` gives the checker's sandbox a path to that daemon, so list only what the
 container engine on that host needs. The lab config sets what podman needs. SHIT port: same module, same settings.
