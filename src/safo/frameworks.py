@@ -155,7 +155,7 @@ _ZERO_ITEM = (
 )
 _ZERO_CLAUSE = re.compile(rf"{_ZERO_ITEM}\b(?!\.\d)", re.I)
 _ZERO_COUNT = re.compile(rf"(?:(?:Result|open findings)\s*:\s*)?{_ZERO_ITEM}(?:\s*,\s*{_ZERO_ITEM})*\.?", re.I)
-_HTML = re.compile(r"<(?:/?[A-Za-z]|[!?])|-->")
+_HTML = re.compile(r"<(?:/?[A-Za-z]|[!?])|--!?>")
 _PLACEHOLDER = re.compile(
     r"\b(?:no reason|not provided|no justification|unspecified|missing|omitted|without (?:reason|justification)|"
     r"not applicable|does not apply|not needed|not required|"

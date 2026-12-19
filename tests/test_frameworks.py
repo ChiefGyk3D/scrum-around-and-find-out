@@ -464,6 +464,7 @@ def test_unquoted_coverage_after_quote() -> None:
         "FRAMEWORKS_COVERED: CIA\nHigh | CIA | T1195.002 | <span></span>",
         "FRAMEWORKS_COVERED: CIA\n<!-- note -->",
         "FRAMEWORKS_COVERED: CIA\n-->",
+        "FRAMEWORKS_COVERED: CIA\n--!>",
         "FRAMEWORKS_COVERED: CIA\n> <br/>",
         "FRAMEWORKS_COVERED: CIA\n<!DOCTYPE html>",
         "FRAMEWORKS_COVERED: CIA\n<?xml?>",
