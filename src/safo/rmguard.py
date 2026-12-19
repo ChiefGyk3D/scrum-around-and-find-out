@@ -105,6 +105,21 @@ GIT_SAFE = _names(
     ref tag var verify-commit verify-tag version whatchanged
     """
 )
+# Per-worktree git subcommands that may run at an agent folder root: they change files inside that one work tree and
+# never remove the folder itself. Each one still has its arguments vetted (see `agent_git_args`).
+GIT_AGENT_ROOT_OK = _names("merge rebase switch checkout restore stash pull reset")
+GIT_STASH_OK = _names("push save pop apply list show create store branch")
+# Long options (matched by any abbreviation) that run a program, move the work tree or the repository, read paths
+# from a file or write to a named file: never allowed on the root fast path.
+GIT_AGENT_BAD_LONG = tuple(
+    _names(
+        """
+        exec upload-pack receive-pack work-tree git-dir exec-path config super-prefix namespace output
+        pathspec-from-file template separate-git-dir reference
+        """
+    )
+)
+_PARENT_SEGMENT = re.compile(r"(?:^|/)\.\.(?:/|$)")
 GIT_GLOBAL_LONG = _names(
     """
     --bare --config-env --exec-path --git-dir --glob-pathspecs --help --html-path --icase-pathspecs --info-
@@ -1289,6 +1304,7 @@ class Checker:
         unknown = False
         lost = False  # a `-C` directory that could not be resolved
         configs: list[Word] = []  # the values of `-c key=value`
+        moved_git = False  # a global option that moves the work tree, the repository or the configuration
         env_configs: list[str] = []  # the values of `--config-env key=ENVVAR`
         i = 0
         while i < len(args):
@@ -1303,6 +1319,7 @@ class Checker:
                 lost = lost or base is None
                 i += 1
             elif t in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env") and i + 1 < len(args):
+                moved_git = True
                 if t == "-c":
                     configs.append(args[i + 1])
                 elif t == "--config-env":
@@ -1310,18 +1327,23 @@ class Checker:
                 i += 2
             elif t.startswith("--config-env="):
                 env_configs.append(t.split("=", 1)[1])
+                moved_git = True
                 i += 1
             elif t.startswith(("--work-tree=", "--git-dir=")):
+                moved_git = True
                 if t.startswith("--work-tree="):
                     base = self.chdir_of(Word(t.split("=", 1)[1], None, False, False))[0]
                 i += 1
             elif t in ("--work-tree", "--git-dir") and i + 1 < len(args):
+                moved_git = True
                 if t == "--work-tree":
                     base = self.chdir_of(args[i + 1])[0]
                 i += 2
             elif t.startswith("--"):
                 if t.split("=", 1)[0] not in GIT_GLOBAL_LONG:
                     unknown = True
+                if t.split("=", 1)[0] not in ("--no-pager", "--paginate", "--no-optional-locks", "--no-advice"):
+                    moved_git = True  # fail closed: only the plain presentation options keep the root fast path
                 i += 1
             elif t.startswith("-") and t not in ("-p", "-P", "-h", "-v"):
                 unknown = True
@@ -1351,6 +1373,8 @@ class Checker:
         rest = args[i + 1 :]
         if not unknown and sub in GIT_SAFE:
             return self.git_safe(sub, rest, base, lost)
+        if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base):
+            return None
         dry = False
         pathspecs: list[Word] = []
         if sub == "clean" and not unknown:
@@ -1376,6 +1400,54 @@ class Checker:
             return Finding("`git " + (sub or "?") + "` in " + found.reason, found.target, found.hint) if found else None
         finally:
             self.cwd = saved
+
+    def agent_git_ok(self, sub: str, rest: list[Word], base: str | None) -> bool:
+        """A per-worktree git command run exactly at an agent folder root, with nothing that could aim it elsewhere or
+        make it run a program. Anything doubtful returns False, and the caller then judges it as before."""
+        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd or self.git_env:
+            return False
+        root = self.zones.roots(base)
+        if root is None or not self.zones.is_agent_root(base, root):
+            return False
+        for assign in self.assigns:
+            name = assign.text.partition("=")[0]
+            if _GIT_ENV.match(name) or name in _GIT_EXEC_ENV:
+                return False
+        return self.agent_git_args(sub, rest)
+
+    @staticmethod
+    def agent_bad_text(text: str) -> bool:
+        return text.startswith(("/", "~", ":")) or "::" in text or "\0" in text or bool(_PARENT_SEGMENT.search(text))
+
+    def agent_git_args(self, sub: str, rest: list[Word]) -> bool:
+        """Every argument (a branch, a pathspec, an option value) must stay inside the work tree: no expansion, no
+        absolute or home path, no `..` segment, no pathspec magic, no transport helper (`ext::`), and no option that
+        runs a program (`rebase -x`/`--exec`, `--upload-pack`) or redirects git (`--work-tree`, `--git-dir`)."""
+        stash_seen = False
+        for a in rest:
+            t = a.text
+            if a.expands or a.redir:
+                return False
+            if t.startswith("--") and t != "--":
+                name, _, value = t[2:].partition("=")
+                if any(full.startswith(name) for full in GIT_AGENT_BAD_LONG) and name:
+                    return False
+                if self.agent_bad_text(value):
+                    return False
+                continue
+            if t.startswith("-") and t != "-":
+                if sub == "rebase" and "x" in t[1:]:
+                    return False
+                if self.agent_bad_text(t[2:]) and len(t) > 2:
+                    return False
+                continue
+            if self.agent_bad_text(t):
+                return False
+            if sub == "stash" and not stash_seen:
+                stash_seen = True
+                if t not in GIT_STASH_OK:
+                    return False
+        return True
 
     def git_config_item(self, key: str, value: str | None, expands: bool = False) -> Finding | None:
         """One configuration pair that came from the environment. A value that names a program (or an alias that runs

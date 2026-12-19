@@ -514,3 +514,99 @@ def test_the_guard_bites_a_negative_control() -> None:
     # the same command moved outside every zone passes, so the rule is about the zone, not about `rm`
     assert rmguard.check("rm -rf *.py *.log", HOME, "/work/repo") is None
     assert rmguard.check("rm -rf *.py *.log", HOME, DEV) is not None
+
+
+# SAFO#1183: per-worktree git operations at an agent folder root are not a removal of that root.
+AGENT_ROOT_GIT_ALLOWED = [
+    "git merge origin/main",
+    "git rebase origin/main",
+    "git rebase -i origin/main",
+    "git switch -c feat/x",
+    "git checkout -b feat/x",
+    "git checkout main",
+    "git restore foo.py",
+    "git restore --source=HEAD~1 -- foo.py",
+    "git restore .",
+    "git stash",
+    "git stash push -m wip",
+    "git stash pop",
+    "git pull",
+    "git pull --rebase origin main",
+    "git reset --soft HEAD~1",
+    "git reset HEAD foo.py",
+    "git reset --hard origin/main",
+    "git -C . merge origin/main",
+]
+AGENT_ROOT_GIT_BLOCKED = [
+    f"git worktree remove {AGENT}",
+    "git worktree remove .",
+    f"git worktree remove --force {DEV}/agents/other",
+    "git worktree prune",
+    "git rebase -x 'rm -rf .' origin/main",
+    "git rebase -x true origin/main",
+    "git rebase -ix true origin/main",
+    "git rebase --exec='rm -rf .' origin/main",
+    "git rebase --exec true origin/main",
+    "git rebase --exe=true origin/main",
+    "git rebase --ex true origin/main",
+    "git -C .. checkout main",
+    f"git -C {DEV}/agents/other checkout main",
+    f"git -C {AGENT}/.. checkout main",
+    f"GIT_WORK_TREE={DEV} git checkout main",
+    f"GIT_DIR={DEV}/.git git checkout main",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=.. git checkout main",
+    "git -c core.worktree=.. checkout main",
+    "git -c alias.checkout='!rm -rf .' checkout main",
+    "git --work-tree=.. checkout main",
+    "git --git-dir=../.git checkout main",
+    "git --exec-path=/x checkout main",
+    "GIT_SEQUENCE_EDITOR='rm -rf .' git rebase -i origin/main",
+    "git clean -fd",
+    "git clean -fdx",
+    "git checkout -- ../other",
+    "git checkout -- ..",
+    "git checkout ../other",
+    f"git checkout -- {DEV}/agents/other",
+    "git restore ../other",
+    "git restore --source=../x foo.py",
+    "git restore --pathspec-from-file=../list",
+    "git reset --hard ../x",
+    "git reset -- ../x",
+    "git checkout :/",
+    "git checkout '~/x'",
+    "git pull --upload-pack='rm -rf .'",
+    "git pull --upload-pack=true origin main",
+    "git pull ext::'sh -c rm -rf .'",
+    "git stash drop",
+    "git stash clear",
+    "git checkout $BRANCH",
+    "git merge $(rm -rf .)",
+    "rm -rf .",
+    "rmdir .",
+    "find . -delete",
+    f"rm -rf {AGENT}",
+    f"rmdir {AGENT}",
+]
+
+
+@pytest.mark.parametrize("command", AGENT_ROOT_GIT_ALLOWED)
+def test_agent_root_git_worktree_operations_are_allowed(command: str) -> None:
+    assert rmguard.check(command, HOME, AGENT) is None, command
+
+
+@pytest.mark.parametrize("command", AGENT_ROOT_GIT_BLOCKED)
+def test_agent_root_git_escapes_and_removals_stay_blocked(command: str) -> None:
+    assert rmguard.check(command, HOME, AGENT) is not None, command
+
+
+def test_agent_root_git_allowance_is_only_at_the_exact_root() -> None:
+    # at the shared dev folder or its parents the same commands still block; below the root they never did
+    for cwd in (DEV, f"{DEV}/agents", f"{HOME}/.local/share"):
+        assert rmguard.check("git merge origin/main", HOME, cwd) is not None, cwd
+    assert rmguard.check("git merge origin/main", HOME, f"{AGENT}/work") is None
+    assert rmguard.check("git merge origin/main", HOME, "/work/repo") is None
+
+
+def test_agent_root_git_table_is_not_empty() -> None:
+    assert len(AGENT_ROOT_GIT_ALLOWED) >= 15
+    assert len(AGENT_ROOT_GIT_BLOCKED) >= 40
