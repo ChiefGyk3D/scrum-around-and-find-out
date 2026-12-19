@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import html
 import re
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from safo.bounded import MAX_BYTES
@@ -74,6 +76,10 @@ _WEB = re.compile(
     r"web|site|hugo|nginx|caddy|"
     r"template|static|middleware|\.j2\b"
 )
+_IAC = re.compile(
+    r"\.(?:tf|tfvars|hcl)$|(?:^|/)(?:infra|terraform|tofu|k8s|kubernetes|helm|ansible|pulumi)/|"
+    r"docker-compose|compose\.ya?ml"
+)
 _CICD = re.compile(
     r"\.github/(?:actions|workflows)/|gitlab-ci|\.circleci/|azure-pipelines|jenkinsfile|bitbucket-pipelines|"
     r"\.buildkite/|\.travis\.yml|makefile|dockerfile|containerfile|justfile|release|deploy|"
@@ -83,7 +89,7 @@ _CICD = re.compile(
 
 
 def required_frameworks(paths: Sequence[str], *, enabled: Sequence[str] | None = None) -> tuple[str, ...]:
-    """Return the ordered union for repository-relative paths, subject to the configured allowlist."""
+    """Return the ordered union for repository-relative paths, rejecting incomplete allowlists."""
     allowed = _names(FRAMEWORKS if enabled is None else enabled)
     if not isinstance(paths, Sequence) or isinstance(paths, str | bytes) or not paths:
         raise FrameworkError("Provide at least one changed path")
@@ -100,6 +106,8 @@ def required_frameworks(paths: Sequence[str], *, enabled: Sequence[str] | None =
         ):
             raise FrameworkError("Expected bounded repository-relative paths without traversal")
         name = path.lower()
+        if _IAC.search(name):
+            found.update(("STRIDE", "MITRE_ATTACK", "OWASP_CICD"))
         if _BOUNDARY.search(name):
             found.update(("STRIDE", "MITRE_ATTACK"))
         if _EXEC.search(name):
@@ -110,14 +118,17 @@ def required_frameworks(paths: Sequence[str], *, enabled: Sequence[str] | None =
             found.add("OWASP_WEB_API")
         if _CICD.search(name):
             found.update(("MITRE_ATTACK", "OWASP_CICD"))
-    return tuple(key for key in FRAMEWORKS if key in found and key in allowed)
+    required = tuple(key for key in FRAMEWORKS if key in found)
+    if missing := [key for key in required if key not in allowed]:
+        raise FrameworkError("Enable required frameworks: " + ", ".join(missing))
+    return required
 
 
 _IDS = {
-    "MITRE_ATTACK": r"T1(?!000)[0-9]{3}(?:\.[0-9]{3})?",
-    "MITRE_ATLAS": r"AML\.T0[0-9]{3}(?:\.0[0-9]{2})?",
+    "MITRE_ATTACK": r"T\d{4}(?:\.\d{3})?",
+    "MITRE_ATLAS": r"AML\.T\d{4}(?:\.\d{3})?",
     "OWASP_LLM": r"LLM(?:0[1-9]|10)",
-    "OWASP_WEB_API": r"(?:A(?:0[1-9]|10)(?::202[15])?|API(?:[1-9]|10)(?::2023)?)",
+    "OWASP_WEB_API": r"(?:A(?:0[1-9]|10):2021|API(?:[1-9]|10):2023)",
     "OWASP_CICD": r"CICD-SEC-(?:[1-9]|10)",
 }
 _CANDIDATE = re.compile(r"(?i)(?<!\w)(?:AML[.:-]|CICD-SEC|(?:LLM|API|A|T)(?=[.:-]?\d))[\w.:-]*")
@@ -131,104 +142,138 @@ _STRIDE = {
     "Denial of Service",
     "Elevation of Privilege",
 }
-_SEVERITY = re.compile(r"(critical|high|medium|low)\b", re.I)
-_DECL = re.compile(r"FRAMEWORKS(?:_COVERED)?:[ \t]*(.*)")
+_SEVERITY = re.compile(r"\b(critical|high|medium|low)\b", re.I)
+_DECL = re.compile(r"FRAMEWORKS_COVERED:[ \t]*(.*)")
 _NA = re.compile(r"([A-Z_]+)(?:\s*+:\s*+|\s++)N/A:\s*+(.*)")
 _FINDING_NA = re.compile(r"(?:([A-Z_]+)(?:\s*+:\s*+|\s++))?N/A(?:\s*+:\s*+(.*)|\s*+\((.*)\))?")
 _MARKER = re.compile(r"^(?:(?:#{1,6}|[-*+]|[0-9]+[.)])\s++)*+[*_`]*")
-_PLAIN_FINDING = re.compile(r"(?:critical|high|medium|low)\b\s*+(?:[:-]|$)", re.I)
-_HTML = re.compile(r"<!--|-->|<(/)?(blockquote|pre|code|details)(?=[\s/>]|$)(?(1)\s*>)", re.I)
-_BREAK = re.compile(r"#{1,6}(?:\s|$)|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$")
-
-
-_PLACEHOLDER_WAIVERS = frozenset(
-    {
-        "not applicable",
-        "no reason",
-        "no reason given",
-        "does not apply",
-        "not needed",
-        "not required",
-        "none applicable",
-    }
+_REPORT_METADATA = re.compile(r"^(?:FRAMEWORKS_COVERED|COVERED|NOT COVERED|Stop rule)[*_]*\s*:", re.I)
+_ZERO_ITEM = (
+    rf"(?:\b(?:no|0|zero|none)\s+(?:open\s+)?{_SEVERITY.pattern}"
+    rf"(?:\s+or\s+{_SEVERITY.pattern}(?=\s+findings?\b|[.\s]*$))?(?:\s+findings?)?"
+    rf"|{_SEVERITY.pattern}(?:\s*/\s*{_SEVERITY.pattern})?(?:\s+findings?)?\s*[:=-]\s*(?:0|none|zero)\b)"
+)
+_ZERO_CLAUSE = re.compile(rf"{_ZERO_ITEM}\b(?!\.\d)", re.I)
+_ZERO_COUNT = re.compile(rf"(?:(?:Result|open findings)\s*:\s*)?{_ZERO_ITEM}(?:\s*,\s*{_ZERO_ITEM})*\.?", re.I)
+_HTML = re.compile(r"<(?:/?[A-Za-z]|[!?])|-->")
+_PLACEHOLDER = re.compile(
+    r"\b(?:no reason|not provided|no justification|unspecified|missing|omitted|without (?:reason|justification)|"
+    r"not applicable|does not apply|not needed|not required|"
+    r"n a|none|nothing|skip|skipped|tbd|todo|placeholder|unknown|irrelevant|unused|unneeded|deferred)\b"
 )
 
 
 def _substantive(reason: str) -> bool:
-    normalized = " ".join(re.findall(r"[^\W_]+", reason.casefold()))
-    if not normalized or normalized in _PLACEHOLDER_WAIVERS:
+    if not reason.isascii():
         return False
-    words = re.findall(r"[^\W_]+", reason.casefold().replace("n/a", " "))
-    return (
-        len("".join(reason.split())) >= 10
-        and len(words) >= 2
-        and any(word not in {"x", "none", "tbd", "todo"} for word in words)
-    )
+    normalized = " ".join(re.findall(r"[^\W_]+", reason.casefold()))
+    if _PLACEHOLDER.search(normalized):
+        return False
+    words = re.findall(r"[^\W\d_]{2,}", normalized)
+    return len(words) >= 3 and len("".join(words)) >= 10
 
 
-def _outside_html(line: str, stack: list[str]) -> str:
-    """Track nested blocks, treating comment contents as opaque."""
+def _reject_invisible(text: str) -> None:
+    if any(unicodedata.category(ch) in ("Cf", "Mn", "Me") for ch in text):
+        raise FrameworkError("Invisible Unicode format characters are not allowed in review receipts")
+
+
+def _decode_checked(text: str) -> str:
+    try:
+        decoded = html.unescape(text)
+    except ValueError as exc:
+        raise FrameworkError("Invalid HTML character reference") from exc
+    _reject_invisible(decoded)
+    return decoded
+
+
+def _render_plain(text: str) -> str:
+    """Render a severity scan copy, leaving framework names and evidence intact."""
+    text = _decode_checked(unicodedata.normalize("NFKC", text))
+    text = re.sub(r"\\([^\w\s])", r"\1", text)
+    text = re.sub(r"\\(?=[^\W\d_])", "", text)
+    # Start only at run boundaries so long punctuation runs take linear time.
+    return re.sub(r"(?<=[^\W\d_])[*_~]++|(?<![*_~])[*_~]++(?=[^\W\d_])", "", text)
+
+
+def _outside_inline_code(line: str) -> str:
+    """Pair equal-length backtick runs without repeatedly scanning unmatched suffixes."""
+    if "`" not in line:
+        return line
+    runs = list(re.finditer(r"`+", line))
+    following: dict[int, int] = {}
+    next_run: dict[int, int] = {}
+    for i in reversed(range(len(runs))):
+        width = len(runs[i][0])
+        if width in next_run:
+            following[i] = next_run[width]
+        next_run[width] = i
+
     visible = []
     start = 0
-    for tag in _HTML.finditer(line):
-        if not stack:
-            visible.append(line[start : tag.start()])
-        if stack and stack[-1] == "<!--":
-            if tag[0] == "-->":
-                stack.pop()
-        elif tag[0] == "<!--":
-            stack.append("<!--")
-        elif tag[2]:
-            name = tag[2].lower()
-            if not tag[1]:
-                stack.append(name)
-            elif stack and stack[-1] == name:
-                stack.pop()
-        start = tag.end()
-    if not stack:
-        visible.append(line[start:])
+    for i, run in enumerate(runs):
+        if run.start() < start or i not in following:
+            continue
+        pos = run.start()
+        while pos > start and line[pos - 1] == "\\":
+            pos -= 1
+        if (run.start() - pos) % 2:
+            continue
+        visible.append(line[start : run.start()])
+        closing = runs[following[i]]
+        # A backtick-wrapped severity label still marks a finding. Keep examples hidden.
+        label = _render_plain(line[run.end() : closing.start()].strip())
+        if _SEVERITY.fullmatch(label.rstrip(":")):
+            visible.append(label)
+        start = closing.end()
+    visible.append(line[start:])
     return " ".join(visible).strip()
 
 
-def _visible_lines(report: str) -> list[tuple[int, str]]:
-    """Only top-level evidence counts. Track the opener's character and minimum closing length."""
+def _visible_lines(report: str) -> list[tuple[int, str, bool]]:
+    """Keep the original declaration position before stripping indentation or inline code."""
     _size(report)
+    _reject_invisible(report)
+    _decode_checked(report)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", report):
         raise FrameworkError("Invalid report control character")
     lines = []
     fence = ""
-    quoted = False
-    html: list[str] = []
     for number, raw in enumerate(report.split("\n"), 1):
-        line = raw.strip()
+        line = raw.strip(" \t\r")
+        indented = re.match(r" {0,3}\t|    ", raw)
         if fence:
-            if line.startswith(fence) and not line.strip(fence[0]) and not raw.startswith(("    ", "\t")):
+            if line.startswith(fence) and not line.strip(fence[0]) and not indented:
                 fence = ""
             continue
-        if html:
-            lines.append((number, _outside_html(line, html)))
-            continue
-        if line.startswith(">"):
-            quoted = bool(line.lstrip("> \t"))
-            continue
-        if not line or _BREAK.match(line):
-            quoted = False
-        if match := re.match(r"(?:`{3,}|~{3,})", line):
-            quoted = False
+        if not indented and (match := re.match(r"`{3,}+(?=[^`]*$)|~{3,}", line)):
             fence = match[0]
-        elif not quoted and not re.match(r" {0,3}\t|    ", raw):
-            lines.append((number, _outside_html(line, html)))
+            continue
+        visible = _outside_inline_code(line)
+        if _HTML.search(visible):
+            raise FrameworkError("raw HTML markup is not allowed in review receipts")
+        if not line.startswith(">"):
+            lines.append((number, visible, raw.startswith("FRAMEWORKS_COVERED:")))
     if fence:
         raise FrameworkError("Close the report code fence")
     return lines
 
 
-def _coverage(lines: list[tuple[int, str]], required: set[str]) -> set[str]:
+def _check_waiver(key: str, reason: str, approved: Collection[str]) -> None:
+    if key == "CIA":
+        raise FrameworkError("CIA can never be N/A")
+    if key not in FRAMEWORKS or key not in approved:
+        raise FrameworkError("N/A requires explicit caller approval for that framework")
+    if not _substantive(reason):
+        raise FrameworkError("Give each N/A framework a substantive reason")
+
+
+def _coverage(lines: list[tuple[int, str, bool]], required: set[str], approved: Collection[str]) -> set[str]:
     covered: set[str] = set()
     waived: set[str] = set()
     declared = False
-    for _, line in lines:
-        if match := _DECL.fullmatch(line):
+    for _, line, declaration in lines:
+        if declaration and (match := _DECL.fullmatch(line)):
             if declared:
                 raise FrameworkError("Provide exactly one FRAMEWORKS_COVERED line")
             declared = True
@@ -240,10 +285,9 @@ def _coverage(lines: list[tuple[int, str]], required: set[str]) -> set[str]:
         for entry in entries:
             if waiver := _NA.fullmatch(entry.strip()):
                 key, reason = waiver.groups()
-                if key == "CIA":
-                    raise FrameworkError("CIA can never be N/A")
-                if key not in FRAMEWORKS or key in waived or not _substantive(reason):
-                    raise FrameworkError("Give each N/A framework one substantive reason")
+                _check_waiver(key, reason, approved)
+                if key in waived:
+                    raise FrameworkError(f"Duplicate waiver for {key}")
                 waived.add(key)
             else:
                 keys = entry.split()
@@ -269,7 +313,55 @@ def _cells(line: str) -> list[str]:
     ]
 
 
-def _finding(cells: list[str], header: list[str], active: set[str]) -> None:
+_FILLER = {
+    "note",
+    "notes",
+    "info",
+    "misc",
+    "item",
+    "items",
+    "issue",
+    "issues",
+    "finding",
+    "findings",
+    "detail",
+    "details",
+    "comment",
+    "comments",
+    "description",
+    "remark",
+    "remarks",
+    "summary",
+    "entry",
+    "row",
+    "cell",
+    "see",
+    "ref",
+    "refs",
+    "link",
+    "general",
+    "other",
+    "yes",
+    "no",
+    "ok",
+    "pass",
+    "fail",
+    "true",
+    "false",
+}
+_METADATA = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(_CIA | _STRIDE | set(FRAMEWORKS)))) + r")\b", re.I)
+
+
+def _context_words(cell: str) -> set[str]:
+    text = unicodedata.normalize("NFKC", cell)
+    text = _METADATA.sub(" ", _CANDIDATE.sub(" ", text))
+    text = " ".join(re.findall(r"[^\W\d_]+", _SEVERITY.sub(" ", text.replace("_", " ")).casefold()))
+    if _PLACEHOLDER.search(text):
+        return set()
+    return {word for word in text.split() if len(word) >= 3 and word not in _FILLER}
+
+
+def _finding(cells: list[str], header: list[str], active: set[str], approved: Collection[str]) -> None:
     def indices(name: str) -> Sequence[int]:
         return [header.index(name)] if name in header else range(len(cells))
 
@@ -277,54 +369,85 @@ def _finding(cells: list[str], header: list[str], active: set[str]) -> None:
         raise FrameworkError("Match the finding table header width")
     if not any(cells[i] in _CIA for i in indices("CIA")):
         raise FrameworkError("Add CIA, Confidentiality, Integrity or Availability")
-    if "STRIDE" in active and not any(cells[i] in _STRIDE for i in indices("STRIDE")):
-        raise FrameworkError("Add a separate STRIDE category or STRIDE-prefixed letter")
-
     evidence = set()
+    cited = False
+    context: set[str] = set()
     for i, cell in enumerate(cells):
         column = header[i] if header else ""
-        if match := _FINDING_NA.fullmatch(cell):
-            key = match[1] or column
-            if key not in _IDS or (column in _IDS and column != key):
-                raise FrameworkError("Identify the ID framework for N/A in its own cell")
-            if not _substantive(match[2] or match[3] or ""):
-                raise FrameworkError("Give finding-level N/A a substantive reason")
+        if cell.upper().startswith("STRIDE-") and cell not in _STRIDE:
+            raise FrameworkError("Use a canonical STRIDE category")
+        waiver = _FINDING_NA.fullmatch(cell)
+        if waiver:
+            key = waiver[1] or column
+            if key not in FRAMEWORKS or (column in FRAMEWORKS and column != key):
+                raise FrameworkError("Identify the framework for N/A in its own cell")
+            _check_waiver(key, waiver[2] or waiver[3] or "", approved)
             evidence.add(key)
+        else:
+            context.update(_context_words(cell))
         for token in _CANDIDATE.finditer(cell):
             for key, pattern in _IDS.items():
                 if re.fullmatch(pattern, token[0], re.ASCII):
                     if column in _IDS and column != key:
                         raise FrameworkError(f"Move the {key} ID to its own column")
-                    evidence.add(key)
+                    if not waiver:
+                        evidence.add(key)
+                        cited = True
                     break
             else:
                 raise FrameworkError("Replace malformed framework ID with a canonical ID")
+    if "STRIDE" in active and "STRIDE" not in evidence and not any(cells[i] in _STRIDE for i in indices("STRIDE")):
+        raise FrameworkError("Add a separate STRIDE category or STRIDE-prefixed letter")
+
+    if cited and (len(context) < 2 or sum(map(len, context)) < 10):
+        raise FrameworkError("Add a technique name or finding description alongside the IDs")
     for key in _IDS:
         if key in active and key not in evidence:
             raise FrameworkError(f"Add a canonical {key} ID or explain N/A")
 
 
-def validate_framework_coverage(report_text: str, required: Sequence[str]) -> FrameworkVerdict:
+def validate_framework_coverage(
+    report_text: str, required: Sequence[str], *, approved_waivers: Collection[str] | None = None
+) -> FrameworkVerdict:
     """Return the first actionable error without echoing untrusted report contents."""
     try:
         names = _names(required)
         lines = _visible_lines(report_text)
-        active = _coverage(lines, names)
+        if isinstance(approved_waivers, str | bytes):
+            raise FrameworkError("Provide a collection of approved framework names")
+        approved = frozenset(approved_waivers or ())
+        active = _coverage(lines, names, approved)
         header: list[str] = []
-        for number, line in lines:
-            content = _MARKER.sub("", line)
-            if "|" not in line:
+        for number, line, _ in lines:
+            content = _MARKER.sub("", unicodedata.normalize("NFKC", line))
+            # Keep existing word boundaries too, e.g. risk_High and open_findings.
+            views = (content.replace("_", " "), _render_plain(content))
+            if _REPORT_METADATA.match(content):
                 header = []
-                if content == line and not _PLAIN_FINDING.match(line):
+                if not any(_SEVERITY.search(_ZERO_CLAUSE.sub(" ", view)) for view in views):
                     continue
-            cells = _cells(content)
-            if any(_SEVERITY.match(re.sub(r"[*_`]+", " ", cell).strip()) for cell in cells):
-                try:
-                    _finding(cells, header, active)
-                except FrameworkError as exc:
-                    raise FrameworkError(f"Line {number}: {exc}") from exc
-            elif any(cell.lower() in {"severity", "sev"} for cell in cells):
-                header = [cell.upper() for cell in cells]
+            if "|" in line:
+                cells = _cells(_MARKER.sub("", line))
+                normalized = [unicodedata.normalize("NFKC", cell) for cell in cells]
+                if not any(
+                    _SEVERITY.search(cell.replace("_", " ")) or _SEVERITY.search(_render_plain(cell))
+                    for cell in normalized
+                ):
+                    if any(cell.lower() in {"severity", "sev"} for cell in normalized):
+                        header = [cell.upper() for cell in normalized]
+                    continue
+            else:
+                header = []
+                # Only a complete summary can exempt a plain line from finding checks.
+                if not any(_SEVERITY.search(view) for view in views) or any(
+                    _ZERO_COUNT.fullmatch(view) for view in views
+                ):
+                    continue
+                cells = [line]
+            try:
+                _finding(cells, header, active, approved)
+            except FrameworkError as exc:
+                raise FrameworkError(f"Line {number}: {exc}") from exc
     except FrameworkError as exc:
         return FrameworkVerdict((str(exc),))
     return FrameworkVerdict(())
@@ -336,16 +459,19 @@ def format_framework_prompt(paths: Sequence[str], *, enabled: Sequence[str] | No
     lines = [
         "FRAMEWORKS: " + ", ".join(required),
         "Return one top-level FRAMEWORKS_COVERED: line listing the covered names, separated by commas.",
-        "For a verified exclusion replace the name with NAME N/A: reason (no commas or semicolons).",
-        "CIA is mandatory and can never be N/A. Every N/A needs at least two words and 10 non-whitespace characters.",
+        "Only for a caller-approved exclusion replace the name with NAME N/A: reason (no commas or semicolons).",
+        "CIA is mandatory and can never be N/A. Use ASCII waiver reasons with at least three words and 10 letters.",
+        "Avoid placeholder reasons and raw HTML tags or comments. Put examples in code blocks.",
         "Use a Markdown findings table with Severity (Critical, High, Medium, Low) and CIA.",
         "Use CIA, Confidentiality, Integrity or Availability.",
+        "Describe each row citing IDs with two or more distinct words of 3+ letters totaling 10+ letters.",
     ]
     if "STRIDE" in required:
         lines.append("Include a separate STRIDE column (full category or STRIDE-[STRIDE]) unless excluded.")
     for key, pattern in _IDS.items():
         if key in required:
             lines.append(
-                f"Unless excluded, give each finding an ID for {key} matching {pattern} or a '{key} N/A: reason' cell."
+                f"Unless excluded, give each finding an ID for {key} matching {pattern} "
+                f"or a caller-approved '{key} N/A: reason' cell."
             )
     return "\n".join(lines)
