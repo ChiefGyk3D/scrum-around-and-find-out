@@ -1294,7 +1294,7 @@ def test_scanner_digest_limits(case: str, monkeypatch: pytest.MonkeyPatch) -> No
             monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data) - 1)
         elif case == "timeout":
             ticks = iter([0.0, 0.1, pc.SCANNER_HASH_TIMEOUT_SECONDS + 1])
-            monkeypatch.setattr(pc.time, "monotonic", lambda: next(ticks))
+            monkeypatch.setattr("safo.precheck.time.monotonic", lambda: next(ticks))
         else:
             os.utime(fd, ns=(opened.st_atime_ns, opened.st_mtime_ns - 1_000_000_000))
         with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
