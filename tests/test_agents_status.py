@@ -278,6 +278,77 @@ def test_a_valid_json_object_without_a_terminating_newline_is_not_counted(tmp_pa
 # ---- hostile inputs -------------------------------------------------------------------------------------------
 
 
+HOSTILE_TEXT = [
+    pytest.param("\x1b[31m", r"\x1b[31m", id="csi"),
+    pytest.param("\x1b]0;title\x07", r"\x1b]0;title\x07", id="osc"),
+    pytest.param("\x00\x07\x08\x7f\x9b", r"\x00\x07\x08\x7f\x9b", id="controls"),
+    pytest.param("\u202e\u2066\u2069\u200e\u200f", r"\u202e\u2066\u2069\u200e\u200f", id="bidi"),
+    pytest.param("\n", r"\x0a", id="lf"),
+    pytest.param("\r", r"\x0d", id="cr"),
+    pytest.param("\r\n", r"\x0d\x0a", id="crlf"),
+    pytest.param("\u2028", r"\u2028", id="line-separator"),
+    pytest.param("\u2029", r"\u2029", id="paragraph-separator"),
+]
+
+
+@pytest.mark.parametrize(("raw", "escaped"), HOSTILE_TEXT)
+def test_agent_and_title_stay_on_their_card_line(raw: str, escaped: str) -> None:
+    client = MagicMock(spec=Client)
+    client.nodes.return_value = [
+        {
+            "agent": {"name": f"Agent{raw}Forged"},
+            "status": {"name": status},
+            "content": {
+                "__typename": "Issue",
+                "state": "OPEN",
+                "repository": {"nameWithOwner": "acme/widgets"},
+                "number": number,
+                "title": f"Title{raw}Forged",
+                "url": f"https://example.invalid/{number}",
+            },
+        }
+        for number, status in enumerate(("Blocked", "In progress"), start=1)
+    ]
+    ctx, out = make_context(FakeGitHub(), load_test_board(), client)
+    args = argparse.Namespace(hours=12.0, no_codex=True, no_copilot=True, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    shown = f"Agent{escaped}Forged (unknown agent)"
+    title = f"Title{escaped}Forged"
+    assert [line for line in text.splitlines() if "Forged" in line] == [
+        f"  {shown} acme/widgets#1  {title}  https://example.invalid/1",
+        f"  {shown} In progress  acme/widgets#2  {title}",
+        f"Unknown agent values (not options of Agent in board.yaml): Agent{escaped}Forged",
+    ]
+    assert all(char.isprintable() or char == "\n" for char in text)
+
+
+@pytest.mark.parametrize(("raw", "escaped"), HOSTILE_TEXT)
+def test_antigravity_metadata_cannot_add_status_lines(tmp_path: Path, raw: str, escaped: str) -> None:
+    ledger = tmp_path / ".local/state/safo/agy-runs.jsonl"
+    ledger.parent.mkdir(parents=True)
+    now = time.gmtime()
+    hostile = f"first{raw}Forged"
+    row = {"run": "valid", "class": "fast", "status": "finished", "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", now)}
+    ledger.write_text(
+        guard_rows(
+            row | {"run": hostile},
+            row | {"run": "bad-status", "status": hostile},
+            row | {"class": hostile, "exit": hostile},
+        )
+    )
+    ctx, out = make_context(FakeGitHub(), load_test_board(), MagicMock(spec=Client))
+    ctx.env = {"HOME": str(tmp_path)}
+    args = argparse.Namespace(hours=12.0, no_codex=True, no_copilot=True, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    assert "Forged" not in text and escaped not in text
+    stamp = time.strftime("%H:%M", now)
+    assert f"Antigravity: worker runs in the last 12 h\n  {stamp} +0000  valid  unknown  finished\n\nClaude\n" in text
+
+
 def good_row() -> dict[str, Any]:
     row: dict[str, Any] = record("2026-10-07T09:00:00", "allow", "sonnet", [])
     return row
