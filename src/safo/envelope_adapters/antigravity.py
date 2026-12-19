@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import ast
+import os
 import re
+import stat
 from collections.abc import Mapping
 from typing import Any
 
@@ -50,15 +53,197 @@ SWARM_READ_ONLY_TOOLS = ("post_message", "read_board", "swarm_wait")
 SWARM_READ_ONLY_ACTIONS = ("status", "models")
 _FORBIDDEN_WORKFLOW_MODEL = re.compile(r"(?<![a-z0-9])(opus|fable|gpt-6-sol)(?![a-z0-9])", re.IGNORECASE)
 RUN_WORKFLOW_KEYS = ("Description", "Script", "ScriptPath")
+MAX_SCRIPT_BYTES = 262_144
+# Names a workflow script may never use: each one builds a model name or a call at run time, past this check.
+_FORBIDDEN_SCRIPT_NAMES = frozenset({"eval", "exec", "compile", "__import__", "getattr", "globals", "locals", "vars"})
+_DISPATCH_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm"})
+_MODEL_KEYS = frozenset({"model", "Model"})
+SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
+SWARM_MODEL_KEYS = frozenset({"action", "name", "model"})
+SWARM_WORKSPACES = frozenset({"inherit", "share", "branch"})
 
 
 def _nonempty(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _swarm_action(args: dict[str, Any], cwd: str | None) -> Action:
+def _host_model(host_model: str | None) -> str:
+    """The model `inherit` stands for. A concrete host model replaces the symbol so the approval and pace rules see
+    it; a Claude family name is reduced to its agent name (`opus`, `sonnet`, `haiku`) and anything else concrete is
+    passed on as is, where the dispatch rules refuse a name they do not know. No host model keeps `inherit`."""
+    from safo import hooks
+
+    if not isinstance(host_model, str) or not host_model.strip():
+        return "inherit"
+    raw = host_model.strip()
+    if hooks.antigravity_model(raw):
+        return raw
+    lowered = raw.lower()
+    if lowered.startswith("gemini"):
+        # A Gemini build name the alias table does not list: still the symbolic lead model, which the approval policy
+        # is consulted for (see hooks.potentially_gated).
+        return "inherit"
+    for family in ("opus", "sonnet", "haiku"):
+        if re.search(rf"(?<![a-z0-9]){family}(?![a-z0-9])", lowered):
+            return family
+    return raw
+
+
+def _resolve_model(model: object, host_model: str | None) -> str:
+    if model is None or (isinstance(model, str) and model.strip().lower() == "inherit"):
+        return _host_model(host_model)
+    return model if isinstance(model, str) else "invalid-model"
+
+
+def _invoke_model(model: object, host_model: str | None) -> str | None:
+    if isinstance(model, str) and model.strip().lower() == "inherit":
+        return _host_model(host_model)
+    return string(model)
+
+
+def _read_script_path(path: object) -> str | None:
+    """The text of a workflow script file, or None for anything that is not a plain, trusted, small UTF-8 file."""
+    if not isinstance(path, str) or not path or "\0" in path or not os.path.isabs(path):
+        return None
+    if os.path.normpath(path) != path or os.path.realpath(path) != path:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid not in (0, os.geteuid())
+            or info.st_mode & stat.S_IWOTH
+            or not 1 <= info.st_size <= MAX_SCRIPT_BYTES
+        ):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, MAX_SCRIPT_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_SCRIPT_BYTES:
+                return None
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if not data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _script_models(source: str) -> list[str] | None:
+    """Every model a workflow script names, or None when the script cannot be shown to name only approved ones: a
+    syntax error, a dynamic-evaluation name, a model that is not a literal approved Gemini string, or `**kwargs` into a
+    dispatching call."""
     from safo import cyber_tier, hooks
 
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    models: list[str] = []
+
+    def literal(value: ast.expr) -> bool:
+        if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
+            return False
+        if not hooks.antigravity_model(value.value) or cyber_tier.names_cyber_tier(value.value):
+            return False
+        models.append(value.value)
+        return True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_SCRIPT_NAMES:
+            return None
+        if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_SCRIPT_NAMES:
+            return None
+        if isinstance(node, ast.Call):
+            dispatching = _call_name(node.func) in _DISPATCH_CALLS
+            for keyword in node.keywords:
+                if keyword.arg is None and dispatching:
+                    return None
+                if keyword.arg in _MODEL_KEYS and not literal(keyword.value):
+                    return None
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS and not literal(value):
+                    return None
+    return models
+
+
+def _swarm_add(args: dict[str, Any], cwd: str | None, host_model: str | None) -> Action:
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    if not set(args) <= SWARM_ADD_KEYS or not _nonempty(args.get("name")) or not _nonempty(args.get("brief")):
+        return unknown
+    brief = str(args["brief"])
+    if "tasks" in args:
+        tasks = args["tasks"]
+        if not isinstance(tasks, list) or not 1 <= len(tasks) <= 32 or not all(_nonempty(task) for task in tasks):
+            return unknown
+        brief = "\n".join([brief, *tasks])
+    if "n" in args and (type(args["n"]) is not int or not 1 <= args["n"] <= 16):
+        return unknown
+    if "fork" in args and not _nonempty(args["fork"]):
+        return unknown
+    if "workspace" in args and args["workspace"] not in SWARM_WORKSPACES:
+        return unknown
+    model = args.get("model")
+    if "model" in args and model is not None and not _nonempty(model):
+        return unknown
+    return Action(
+        event="pre_action",
+        kind="dispatch",
+        cwd=cwd,
+        dispatch_prompt=brief,
+        dispatch_model=_resolve_model(model, host_model),
+    )
+
+
+def _swarm_model(args: dict[str, Any], cwd: str | None) -> Action:
+    """Switching a worker's model: no brief exists, but the model must be a concrete approved Gemini one that the
+    approval policy does not gate. `name` may be omitted (the lead itself) but not empty."""
+    from safo import cyber_tier, hooks
+
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    model = args.get("model")
+    if not set(args) <= SWARM_MODEL_KEYS or (args.get("name") is not None and not _nonempty(args.get("name"))):
+        return unknown
+    if not _nonempty(model) or str(model).strip().lower() == "inherit":
+        return unknown
+    if not hooks.antigravity_model(model) or cyber_tier.names_cyber_tier(model):
+        return unknown
+    try:
+        policy = hooks.approval_policy()
+        gated = policy[0] == "invalid" or hooks.potentially_gated(
+            {"model": model}, None, policy, hooks.ANTIGRAVITY_CLIENT
+        )
+    except Exception:
+        return unknown
+    if gated:
+        return unknown
+    return Action(event="pre_action", kind="model_switch", cwd=cwd, dispatch_model=str(model).strip())
+
+
+def _swarm_action(args: dict[str, Any], cwd: str | None, host_model: str | None = None) -> Action:
     unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
     swarm_action = args.get("action")
     if not isinstance(swarm_action, str):
@@ -72,25 +257,9 @@ def _swarm_action(args: dict[str, Any], cwd: str | None) -> Action:
         # Worker termination, like manage_subagents kill: nothing is dispatched.
         return Action(event="pre_action", kind="read_only", cwd=cwd) if _nonempty(args.get("name")) else unknown
     if swarm_action == "model":
-        # Switching a worker's model needs no brief, but the new model must be an approved Gemini one.
-        model = args.get("model")
-        if _nonempty(args.get("name")) and hooks.antigravity_model(model) and not cyber_tier.names_cyber_tier(model):
-            return Action(event="pre_action", kind="read_only", cwd=cwd)
-        return unknown
+        return _swarm_model(args, cwd)
     if swarm_action == "add":
-        # An omitted model means the lead's own model (`inherit`); an explicit one is validated by the dispatch rules.
-        model = args.get("model")
-        if "model" not in args or model is None:
-            model = "inherit"
-        elif not isinstance(model, str):
-            model = "invalid-model"
-        return Action(
-            event="pre_action",
-            kind="dispatch",
-            cwd=cwd,
-            dispatch_prompt=string(args.get("brief")),
-            dispatch_model=model,
-        )
+        return _swarm_add(args, cwd, host_model)
     return unknown
 
 
@@ -163,7 +332,58 @@ def build(payload: dict[str, Any], env: Mapping[str, str]) -> Envelope:
     )
 
 
-def action(payload: dict[str, Any]) -> Action:
+def _run_workflow(args: dict[str, Any], malformed: bool, cwd: str | None, host_model: str | None) -> Action:
+    """The schema has Description, Script, ScriptPath, Args, Cwd and WaitMsBeforeAsync, and no model: inner agents run
+    on the lead's model unless the script names one. Exactly one of Script and ScriptPath is required. The Python
+    source is always read here (a ScriptPath safely, size bounded), parsed, and refused unless every model it names is a
+    literal approved Gemini string; the text scanned and sent on for the dispatch rules is the Description plus the
+    source, never a path."""
+    from safo import cyber_tier, hooks
+
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    has_script, has_path = args.get("Script") is not None, args.get("ScriptPath") is not None
+    if malformed or has_script == has_path:
+        return unknown
+    description = args.get("Description")
+    if description is not None and not _nonempty(description):
+        return unknown
+    if has_script:
+        source = args["Script"]
+        if not _nonempty(source):
+            return unknown
+        try:
+            if len(source.encode("utf-8")) > MAX_SCRIPT_BYTES:
+                return unknown
+        except UnicodeEncodeError:
+            return unknown
+    else:
+        loaded = _read_script_path(args["ScriptPath"])
+        if loaded is None or not loaded.strip():
+            return unknown
+        source = loaded
+    texts = [text for text in (description, source) if text is not None]
+    if any(_FORBIDDEN_WORKFLOW_MODEL.search(text) for text in texts) or cyber_tier.names_cyber_tier(texts):
+        return unknown
+    models = _script_models(source)
+    if models is None:
+        return unknown
+    try:
+        policy = hooks.approval_policy()
+        if any(hooks.potentially_gated({"model": m}, None, policy, hooks.ANTIGRAVITY_CLIENT) for m in models):
+            return unknown
+    except Exception:
+        return unknown
+    return Action(
+        event="pre_action",
+        kind="dispatch",
+        cwd=cwd,
+        dispatch_prompt="\n".join(texts),
+        dispatch_model=_host_model(host_model),
+    )
+
+
+def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
+    """`host_model` is the lead's concrete model when the launcher or host supplied one; `inherit` resolves to it."""
     if not isinstance(payload, dict):
         return Action()
     cwd = string(payload.get("cwd"))
@@ -196,31 +416,9 @@ def action(payload: dict[str, Any]) -> Action:
     if tool == "swarm":
         if args_malformed:
             return Action(event="pre_action", kind="unknown", cwd=cwd)
-        return _swarm_action(args, cwd)
+        return _swarm_action(args, cwd, host_model)
     if tool == "run_workflow":
-        # The schema has Description, Script, ScriptPath, Args, Cwd and WaitMsBeforeAsync, and no model: inner agents
-        # run on the lead's model, so the model is `inherit`. Exactly one of Script and ScriptPath is required, any
-        # present text field must be a string, and a script that names a forbidden model is refused.
-        texts = [args.get(key) for key in RUN_WORKFLOW_KEYS if key in args and args.get(key) is not None]
-        has_script, has_path = args.get("Script") is not None, args.get("ScriptPath") is not None
-        if (
-            args_malformed
-            or has_script == has_path
-            or not all(_nonempty(text) for text in texts)
-            or any(_FORBIDDEN_WORKFLOW_MODEL.search(str(text)) for text in texts)
-        ):
-            return Action(event="pre_action", kind="unknown", cwd=cwd)
-        from safo import cyber_tier
-
-        if cyber_tier.names_cyber_tier(texts):
-            return Action(event="pre_action", kind="unknown", cwd=cwd)
-        return Action(
-            event="pre_action",
-            kind="dispatch",
-            cwd=cwd,
-            dispatch_prompt="\n".join(str(text) for text in texts),
-            dispatch_model="inherit",
-        )
+        return _run_workflow(args, args_malformed, cwd, host_model)
 
     if tool == "run_command":
         return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))
@@ -233,7 +431,7 @@ def action(payload: dict[str, Any]) -> Action:
             kind="dispatch",
             cwd=cwd,
             dispatch_prompt=string(args.get("Prompt")),
-            dispatch_model=string(args.get("Model")),
+            dispatch_model=_invoke_model(args.get("Model"), host_model),
             dispatch_agent_type=string(args.get("TypeName")),
         )
     if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):

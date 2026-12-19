@@ -365,18 +365,73 @@ def test_swarm_native_tools_fail_closed_on_malformed_args() -> None:
 
 
 def test_swarm_add_is_dispatch_and_omitted_model_inherits() -> None:
-    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": "issue: o/r#1", "model": "flash"}))
+    act = action(pre_tool_fixture("swarm", {"action": "add", "name": "w", "brief": "issue: o/r#1", "model": "flash"}))
     assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", "issue: o/r#1", "flash")
-    for args in ({"action": "add", "brief": "b"}, {"action": "add", "brief": "b", "model": None}):
+    for args in (
+        {"action": "add", "name": "w", "brief": "b"},
+        {"action": "add", "name": "w", "brief": "b", "model": None},
+        {"action": "add", "name": "w", "brief": "b", "model": "Inherit"},
+    ):
         act = action(pre_tool_fixture("swarm", args))
         assert (act.kind, act.dispatch_model) == ("dispatch", "inherit"), args
-    # An explicit model is never defaulted: empty and non-string values stay invalid for the dispatch rules.
-    assert action(pre_tool_fixture("swarm", {"action": "add", "brief": "b", "model": ""})).dispatch_model == ""
-    assert action(pre_tool_fixture("swarm", {"action": "add", "brief": "b", "model": 5})).dispatch_model == (
-        "invalid-model"
+    # An explicit model is never defaulted: empty and non-string values fail closed.
+    for bad in ("", 5, " "):
+        bad_add: dict[str, Any] = {"action": "add", "name": "w", "brief": "b", "model": bad}
+        assert action(pre_tool_fixture("swarm", bad_add)).kind == "unknown", bad
+    act = action(pre_tool_fixture("swarm", {"action": "add", "name": "w", "brief": "b", "model": "opus"}))
+    assert (act.kind, act.dispatch_model) == ("dispatch", "opus")
+    assert action(pre_tool_fixture("swarm", {"action": "add", "name": "w", "brief": 5})).kind == "unknown"
+
+
+def test_swarm_add_resolves_inherit_to_the_host_model() -> None:
+    payload = pre_tool_fixture("swarm", {"action": "add", "name": "w", "brief": "b"})
+    assert action(payload, "claude-opus-5-5").dispatch_model == "opus"
+    assert action(payload, "Claude Sonnet 5.5 (Medium)").dispatch_model == "sonnet"
+    assert action(payload, "Gemini 3.1 Pro (High)").dispatch_model == "Gemini 3.1 Pro (High)"
+    assert action(payload, "mystery-model").dispatch_model == "mystery-model"
+    assert action(payload, "").dispatch_model == "inherit"
+    assert action(payload, None).dispatch_model == "inherit"
+    explicit = pre_tool_fixture("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"})
+    assert action(explicit, "opus").dispatch_model == "flash"
+    sub = pre_tool_fixture("invoke_subagent", {"Prompt": "p", "Model": "inherit"})
+    assert action(sub, "opus").dispatch_model == "opus"
+    assert action(pre_tool_fixture("invoke_subagent", {"Prompt": "p"}), "opus").dispatch_model is None
+
+
+def test_swarm_add_validates_every_key() -> None:
+    base: dict[str, Any] = {"action": "add", "name": "w", "brief": "b", "model": "flash"}
+    good = {**base, "tasks": ["a", "b"], "n": 2, "fork": "coordinator", "workspace": "share"}
+    act = action(pre_tool_fixture("swarm", good))
+    assert (act.kind, act.dispatch_prompt) == ("dispatch", "b\na\nb")
+    bad_extras: tuple[dict[str, Any], ...] = (
+        {"extra": 1},
+        {"n": True},
+        {"n": 0},
+        {"n": 17},
+        {"n": "2"},
+        {"n": 2.0},
+        {"tasks": []},
+        {"tasks": "x"},
+        {"tasks": [""]},
+        {"tasks": [5]},
+        {"tasks": ["x"] * 33},
+        {"fork": ""},
+        {"fork": 5},
+        {"workspace": "other"},
+        {"workspace": ""},
+        {"workspace": None},
     )
-    act = action(pre_tool_fixture("swarm", {"action": "add", "brief": 5, "model": "opus"}))
-    assert (act.kind, act.dispatch_prompt, act.dispatch_model) == ("dispatch", None, "opus")
+    for extra in bad_extras:
+        assert action(pre_tool_fixture("swarm", {**base, **extra})).kind == "unknown", extra
+    for missing in ("name", "brief"):
+        assert action(pre_tool_fixture("swarm", {k: v for k, v in base.items() if k != missing})).kind == "unknown"
+    for name in ("", " ", 5):
+        assert action(pre_tool_fixture("swarm", {**base, "name": name})).kind == "unknown", name
+    for ok in ({"n": 1}, {"n": 16}, {"tasks": ["x"] * 32}, {"workspace": "inherit"}, {"workspace": "branch"}):
+        assert action(pre_tool_fixture("swarm", {**base, **ok})).kind == "dispatch", ok
+    # Forbidden content hidden in `tasks` reaches the dispatch rules through the prompt text.
+    hidden = action(pre_tool_fixture("swarm", {**base, "tasks": ["daybreak: probe"]}))
+    assert "daybreak: probe" in (hidden.dispatch_prompt or "")
 
 
 def test_swarm_kill_and_title_are_non_dispatch_with_valid_args() -> None:
@@ -393,41 +448,164 @@ def test_swarm_kill_and_title_are_non_dispatch_with_valid_args() -> None:
         assert action(pre_tool_fixture("swarm", args)).kind == "unknown", args
 
 
-def test_swarm_model_switch_needs_an_approved_gemini_model_and_no_brief() -> None:
-    for model in ("flash", "pro", "inherit", "flash_lite", "gemini-3.1-pro"):
-        args = {"action": "model", "name": "w-1", "model": model}
-        assert action(pre_tool_fixture("swarm", args)).kind == "read_only", model
-    for bad in ("opus", "fable", "gpt-6-sol", "", None, 5, ["pro"], "unknown-model"):
+def test_swarm_model_switch_is_never_read_only_and_needs_an_approved_model() -> None:
+    for model in ("flash", "pro", "flash_lite", "gemini-3.1-pro"):
+        switch: dict[str, Any] = {"action": "model", "name": "w-1", "model": model}
+        act = action(pre_tool_fixture("swarm", switch))
+        assert (act.kind, act.dispatch_model) == ("model_switch", model), model
+    # The name may be omitted (switch yourself) but not empty or non-string.
+    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "flash"})).kind == "model_switch"
+    assert action(pre_tool_fixture("swarm", {"action": "model", "name": None, "model": "flash"})).kind == "model_switch"
+    for bad_name in ("", " ", 5, ["w"]):
+        bad_name_args: dict[str, Any] = {"action": "model", "name": bad_name, "model": "flash"}
+        assert action(pre_tool_fixture("swarm", bad_name_args)).kind == "unknown", bad_name
+    for bad in ("opus", "fable", "gpt-6-sol", "", None, 5, ["pro"], "unknown-model", "inherit", "Inherit"):
         bad_args: dict[str, Any] = {"action": "model", "name": "w-1", "model": bad}
         assert action(pre_tool_fixture("swarm", bad_args)).kind == "unknown", bad
     assert action(pre_tool_fixture("swarm", {"action": "model", "name": "w-1"})).kind == "unknown"
-    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "pro"})).kind == "unknown"
+    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "pro", "extra": 1})).kind == "unknown"
+
+
+def test_swarm_model_switch_honors_the_approval_policy_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import hooks
+
+    payload = pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "pro"})
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
+    assert action(payload).kind == "unknown"
+    assert action(pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "flash"})).kind == "model_switch"
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("invalid", frozenset()))
+    assert action(payload).kind == "unknown"
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    assert action(payload).kind == "model_switch"
+
+    def boom() -> tuple[str, frozenset[str]]:
+        raise RuntimeError
+
+    monkeypatch.setattr(hooks, "approval_policy", boom)
+    assert action(payload).kind == "unknown"
 
 
 WORKFLOW_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code"
+CLEAN_SCRIPT = "agent('x', model='flash')\n"
+
+
+def write_script(directory: Path, text: str | bytes, name: str = "wf.py", mode: int = 0o600) -> Path:
+    path = directory / name
+    path.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
+    path.chmod(mode)
+    return path
+
+
+def run_workflow(**args: Any) -> Any:
+    return action(pre_tool_fixture("run_workflow", args))
 
 
 def test_run_workflow_is_dispatch_and_inherits_the_model() -> None:
-    act = action(pre_tool_fixture("run_workflow", {"Description": WORKFLOW_BRIEF, "Script": "print(1)"}))
+    act = run_workflow(Description=WORKFLOW_BRIEF, Script="print(1)")
     assert act.kind == "dispatch"
     assert act.dispatch_prompt == f"{WORKFLOW_BRIEF}\nprint(1)"
     assert act.dispatch_model == "inherit"
-    act = action(pre_tool_fixture("run_workflow", {"Description": "d", "ScriptPath": "/x.py"}))
-    assert (act.kind, act.dispatch_prompt) == ("dispatch", "d\n/x.py")
-    assert action(pre_tool_fixture("run_workflow", {"Script": "s"})).dispatch_prompt == "s"
+    assert run_workflow(Script="x = 1").dispatch_prompt == "x = 1"
+    assert run_workflow(Script=CLEAN_SCRIPT, Description=WORKFLOW_BRIEF).dispatch_model == "inherit"
+    assert action(pre_tool_fixture("run_workflow", {"Script": "x = 1"}), "opus").dispatch_model == "opus"
     for args in (
         {},
         {"Script": 5},
         {"Description": ""},
-        {"Description": 5, "Script": "s"},
+        {"Description": 5, "Script": "x = 1"},
         {"Cwd": "/x"},
-        {"Description": "d", "Script": "s", "ScriptPath": "/x.py"},
+        {"Description": "d", "Script": "x = 1", "ScriptPath": "/x.py"},
         {"Description": "d"},
-        {"Script": "s", "ScriptPath": 5},
+        {"Script": "x = 1", "ScriptPath": 5},
         {"Script": "agent(model='opus')"},
         {"Script": "agent(model='Fable')"},
-        {"Description": "use gpt-6-sol", "Script": "s"},
-        {"Script": "s", "Description": "daybreak tier"},
+        {"Description": "use gpt-6-sol", "Script": "x = 1"},
+        {"Script": "x = 1", "Description": "daybreak tier"},
+        {"Script": "if able = 1"},
+        {"Script": "x = 1\n" + "#" * 262_144},
     ):
         assert action(pre_tool_fixture("run_workflow", args)).kind == "unknown", args
-    assert action(pre_tool_fixture("run_workflow", {"Script": "if able = 1"})).kind == "dispatch"
+
+
+def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
+    for script in (
+        "agent('x', model='op' + 'us')",
+        "agent('x', model=name)",
+        "agent('x', Model=f'{a}')",
+        "agent('x', model='pro-max')",
+        "agent('x', model=5)",
+        "agent('x', model=None)",
+        "agent({'model': 'zzz'})",
+        "eval('1')",
+        "exec('1')",
+        "compile('1', 'f', 'exec')",
+        "__import__('os')",
+        "getattr(x, 'agent')(model='flash')",
+        "e = eval\ne('1')",
+        "import builtins\nbuiltins.eval('1')",
+        "agent('x', **kw)",
+        "parallel(**kw)",
+        "pipeline(**kw)",
+        "x.invoke_subagent(**kw)",
+        "swarm(**kw)",
+    ):
+        assert run_workflow(Script=script).kind == "unknown", script
+    for script in (
+        CLEAN_SCRIPT,
+        "agent('x', model='gemini-3.1-pro')\nparallel([agent('y', Model='pro')])",
+        "print(dict(**kw))",
+        "agent('x')",
+    ):
+        assert run_workflow(Script=script, Description=WORKFLOW_BRIEF).kind == "dispatch", script
+
+
+def test_run_workflow_script_models_honor_the_approval_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import hooks
+
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
+    assert run_workflow(Script="agent('x', model='pro')").kind == "unknown"
+    assert run_workflow(Script="agent('x', model='flash')").kind == "dispatch"
+
+
+def test_run_workflow_script_path_is_read_safely(tmp_path: Path) -> None:
+    script = write_script(tmp_path, CLEAN_SCRIPT)
+    real = str(script.resolve())
+    act = run_workflow(Description=WORKFLOW_BRIEF, ScriptPath=real)
+    assert act.kind == "dispatch"
+    assert act.dispatch_prompt == f"{WORKFLOW_BRIEF}\n{CLEAN_SCRIPT}"
+    assert real not in (act.dispatch_prompt or "")
+
+    bad = write_script(tmp_path, "agent('x', model='opus')\n", "bad.py")
+    assert run_workflow(ScriptPath=str(bad.resolve())).kind == "unknown"
+    dynamic = write_script(tmp_path, "agent('x', model=m)\n", "dyn.py")
+    assert run_workflow(ScriptPath=str(dynamic.resolve())).kind == "unknown"
+    link = tmp_path / "link.py"
+    link.symlink_to(script)
+    assert run_workflow(ScriptPath=str(link)).kind == "unknown"
+    linked_dir = tmp_path / "dir"
+    linked_dir.symlink_to(tmp_path, target_is_directory=True)
+    assert run_workflow(ScriptPath=str(linked_dir / "wf.py")).kind == "unknown"
+    for path in (
+        "wf.py",
+        "",
+        str(tmp_path / "missing.py"),
+        str(tmp_path),
+        real + "\0",
+        str(tmp_path / "sub" / ".." / "wf.py"),
+        5,
+    ):
+        assert run_workflow(ScriptPath=path).kind == "unknown", path
+    assert run_workflow(ScriptPath=str(write_script(tmp_path, "", "empty.py").resolve())).kind == "unknown"
+    assert run_workflow(ScriptPath=str(write_script(tmp_path, b"\xff\xfe", "bin.py").resolve())).kind == "unknown"
+    big = write_script(tmp_path, "x = 1\n" + "#" * 262_144, "big.py")
+    assert run_workflow(ScriptPath=str(big.resolve())).kind == "unknown"
+    syntax = write_script(tmp_path, "def (\n", "syn.py")
+    assert run_workflow(ScriptPath=str(syntax.resolve())).kind == "unknown"
+    writable = write_script(tmp_path, CLEAN_SCRIPT, "ww.py", mode=0o666)
+    assert run_workflow(ScriptPath=str(writable.resolve())).kind == "unknown"
+    fifo = tmp_path / "fifo.py"
+    os.mkfifo(fifo)
+    assert run_workflow(ScriptPath=str(fifo.resolve())).kind == "unknown"
+    # A forbidden name inside the loaded file is scanned like inline text.
+    cyber = write_script(tmp_path, "# daybreak tier\nx = 1\n", "cyber.py")
+    assert run_workflow(ScriptPath=str(cyber.resolve())).kind == "unknown"

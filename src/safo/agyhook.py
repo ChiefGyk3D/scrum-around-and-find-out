@@ -619,7 +619,7 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         raise PayloadError("unexpected hookEventName")
 
     envelope = antigravity.build(payload, env)
-    act = antigravity.action(payload)
+    act = antigravity.action(payload, envelope.model)
 
     translated: dict[str, Any] = {"hook_event_name": expected_name}
     if envelope.session_id is not None:
@@ -693,6 +693,10 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         }
         if role := string(args.get("Role")):
             translated["tool_input"]["description"] = role
+    elif act.kind == "model_switch":
+        # Never read-only: the other guards see it. The model was already checked against the approval policy.
+        translated["tool_name"] = "SwarmModel"
+        translated["tool_input"] = {"model": act.dispatch_model}
     elif act.kind == "file_write":
         unique_paths = set(act.paths)
         if len(unique_paths) != 1 or not act.paths[0]:
@@ -1178,11 +1182,12 @@ def main(
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
             guard_env: dict[str, str] = dict(proc_env)
-            # The client identity travels only in the launch environment the shim controls, never in the JSON.
+            # The client identity travels only as an explicit flag on the verified safo-guard command line, never in the
+            # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
             guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
-                if act_is_dispatch(payload):
-                    guard_env[HOST_CLIENT_ENV] = "antigravity-cli"
+                if act_is_dispatch(payload) and Path(options.guard_argv[0]).name == "safo-guard":
+                    guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
             result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)

@@ -1070,20 +1070,18 @@ class ApprovalUnavailable(Exception):
     """An approval check could not be completed."""
 
 
-HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
+HOST_CLIENT_FLAG = "--host-client"
 
 
-def payload_client(payload: Mapping[str, Any], env: Mapping[str, str] | None = None) -> str:
-    """The antigravity-cli client only when the trusted shim said so exactly through its launch environment.
+def payload_client(payload: Mapping[str, Any], host_client: str | None = None) -> str:
+    """The antigravity-cli client only when the trusted shim passed `--host-client antigravity-cli` on the guard's own
+    command line (`host_client` is that parsed flag value).
 
-    Nothing in the JSON payload can select it: a `safo_client` key on stdin is attacker-reachable input and is ignored,
-    so a Claude Code payload can never turn on the Gemini aliases. Anything else is Claude Code."""
+    Neither the environment nor the JSON payload can select it: a `safo_client` key on stdin and an environment variable
+    are both attacker-reachable, so a Claude Code payload can never turn on the Gemini aliases. Anything else is
+    Claude Code."""
     del payload
-    return (
-        dispatch_hooks.ANTIGRAVITY_CLIENT
-        if env is not None and env.get(HOST_CLIENT_ENV) == dispatch_hooks.ANTIGRAVITY_CLIENT
-        else "claude-code"
-    )
+    return dispatch_hooks.ANTIGRAVITY_CLIENT if host_client == dispatch_hooks.ANTIGRAVITY_CLIENT else "claude-code"
 
 
 def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
@@ -1703,7 +1701,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    client = payload_client(payload, ctx.env)
+    client = payload_client(payload, getattr(args, "host_client", None))
     doc = load_or_degrade(
         ctx, args, deadline, run, payload["tool_input"], client
     )  # None after the visible degraded allow

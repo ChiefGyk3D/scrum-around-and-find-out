@@ -170,23 +170,41 @@ def test_pre_tool_explicit_allow_and_warning_context(tmp_path: Path) -> None:
     assert parse_out(proc3) == {"decision": "allow", "reason": "merge via safo-ship"}
 
 
-def test_client_identity_travels_only_in_the_trusted_launch_environment(tmp_path: Path) -> None:
+def test_client_identity_travels_only_as_an_explicit_guard_flag(tmp_path: Path) -> None:
     echo = write_fake_guard(
         tmp_path,
         "echo.py",
         "import json, os, sys\n"
         "seen = json.loads(sys.stdin.read())\n"
-        'note = os.environ.get("SAFO_HOST_CLIENT", "none") + "/" + str("safo_client" in seen)\n'
+        'note = os.environ.get("SAFO_HOST_CLIENT", "none") + "/" + str("safo_client" in seen) + "/" '
+        '+ ",".join(sys.argv[1:])\n'
         'emit(json.dumps({"systemMessage": note}))',
     )
-    dispatch = pre_tool_payload("swarm", {"action": "add", "brief": "b", "model": "flash"})
+    dispatch = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"})
     out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(dispatch)))
-    assert out["reason"] == "antigravity-cli/False"
-    # A non-dispatch tool never claims the client, and a caller-supplied value is scrubbed.
+    assert out["reason"] == "none/False/--host-client,antigravity-cli"
+    # A non-dispatch tool never claims the client, and a caller-supplied variable is scrubbed.
     plain = json.dumps(pre_tool_payload())
     spoof = {"SAFO_HOST_CLIENT": "antigravity-cli"}
     out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], plain, extra_env=spoof))
-    assert out["reason"] == "none/False"
+    assert out["reason"] == "none/False/"
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(dispatch), extra_env=spoof))
+    assert out["reason"] == "none/False/--host-client,antigravity-cli"
+
+
+def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(tmp_path: Path) -> None:
+    echo = write_fake_guard(
+        tmp_path,
+        "seen.py",
+        "import json, sys\n"
+        "seen = json.loads(sys.stdin.read())\n"
+        'emit(json.dumps({"systemMessage": seen["tool_name"] + "/" + seen["tool_input"]["model"]}))',
+    )
+    payload = pre_tool_payload("swarm", {"action": "model", "model": "flash"})
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(payload)))
+    assert out["reason"] == "SwarmModel/flash"
+    bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "flash"})
+    assert parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(bad)))["decision"] == "deny"
 
 
 def test_pre_tool_silent_allow_flag_vs_default_fail_closed(tmp_path: Path) -> None:
@@ -723,27 +741,45 @@ def test_native_orchestration_tool_translation() -> None:
     with pytest.raises(agyhook.PayloadError):
         agyhook.translate_payload("pre-tool", malformed, {})
     event = agyhook.translate_payload(
-        "pre-tool", pre_tool_payload("swarm", {"action": "add", "brief": "b", "model": "flash"}), {}
+        "pre-tool", pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"}), {}
     )
     assert event is not None
     assert event["tool_name"] == "Agent"
     assert "safo_client" not in event
     assert event["tool_input"]["prompt"] == "b" and event["tool_input"]["model"] == "flash"
-    event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", {"action": "add", "brief": "b"}), {})
+    add = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b"})
+    event = agyhook.translate_payload("pre-tool", add, {})
     assert event is not None and event["tool_input"]["model"] == "inherit"
-    event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": "s"}), {})
+    # A concrete host model replaces `inherit` before the guard sees the call.
+    event = agyhook.translate_payload("pre-tool", add, {"SAFO_MODEL": "claude-opus-5-5"})
+    assert event is not None and event["tool_input"]["model"] == "opus"
+    event = agyhook.translate_payload("pre-tool", dict(add, modelName="Claude Sonnet 5.5 (Medium)"), {})
+    assert event is not None and event["tool_input"]["model"] == "sonnet"
+    flow = pre_tool_payload("run_workflow", {"Script": "x = 1"})
+    event = agyhook.translate_payload("pre-tool", flow, {})
     assert event is not None
-    assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "s"
+    assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "x = 1"
+    event = agyhook.translate_payload("pre-tool", flow, {"SAFO_MODEL": "opus"})
+    assert event is not None and event["tool_input"]["model"] == "opus"
     for name, args in (
         ("swarm", {"action": "kill", "name": "w"}),
         ("swarm", {"action": "title", "title": "t"}),
-        ("swarm", {"action": "model", "name": "w", "model": "pro"}),
     ):
         assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
-    with pytest.raises(agyhook.PayloadError):
-        agyhook.translate_payload(
-            "pre-tool", pre_tool_payload("swarm", {"action": "model", "name": "w", "model": "opus"}), {}
-        )
+    # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
+    for switch in (
+        {"action": "model", "name": "w", "model": "pro"},
+        {"action": "model", "model": "flash"},
+    ):
+        event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", switch), {})
+        assert event is not None and event["tool_name"] == "SwarmModel", switch
+    for bad_switch in (
+        {"action": "model", "name": "w", "model": "opus"},
+        {"action": "model", "name": "w", "model": "inherit"},
+        {"action": "model", "name": "", "model": "flash"},
+    ):
+        with pytest.raises(agyhook.PayloadError):
+            agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", bad_switch), {})
 
 
 def test_external_worker_without_conversation_or_run_id() -> None:

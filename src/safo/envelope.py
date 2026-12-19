@@ -11,7 +11,8 @@ Role = Literal["lead", "worker", "reviewer", "publisher", "unknown"]
 Source = Literal["launcher", "host", "inferred", "none"]
 Event = Literal["session_start", "pre_action", "stop"]
 # "unknown" is an unclassified tool: controls take their strict path. "read_only" is only what an adapter allowlists.
-Kind = Literal["shell", "file_write", "dispatch", "read_only", "unknown"]
+# "model_switch" changes a running worker's model: no brief, but never read-only (the guards still see it).
+Kind = Literal["shell", "file_write", "dispatch", "model_switch", "read_only", "unknown"]
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")

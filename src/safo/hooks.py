@@ -708,6 +708,9 @@ def potentially_gated(
     model = raw.strip().lower() if isinstance(raw, str) else ""
     if model in policy[1]:
         return True
+    if client == ANTIGRAVITY_CLIENT and model == "inherit" and (policy[1] or policy[0] == "invalid"):
+        # `inherit` is the lead's own model, which the hook cannot see: any gating policy must be consulted for it.
+        return True
     alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
     if doc is None:
         return not (is_clearly_ungated(model) or alias)
