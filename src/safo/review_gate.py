@@ -482,15 +482,19 @@ def _base(args: list[str | None]) -> str | None:
     return base
 
 
-_API_MUTATION = re.compile(r"(?<!\S)(?:-[fF]|-X=?(?i:post)(?=\s|$)|--(?:raw-field|field|input)(?==|\s|$))")
+# Keep path punctuation inside words. Quotes also delimit arguments in embedded commands.
+_API_BOUNDARY = r"""[\s;&|()<>'"]"""
+_API_MUTATION = re.compile(
+    rf"(?:^|{_API_BOUNDARY})(?:"
+    rf"(?:-X=?|--method=)?(?i:post)(?=$|{_API_BOUNDARY})"
+    rf"|-[fF]|--(?:raw-field|field|input)(?==|$|{_API_BOUNDARY}))"
+)
 
 
 def _api_creation(command: str, tokens: set[str]) -> bool:
     if not {"gh", "api"} <= tokens:
         return False
-    return "createpullrequest" in tokens or bool(
-        {"pulls", "graphql"} & tokens and ("post" in tokens or _API_MUTATION.search(command))
-    )
+    return "createpullrequest" in tokens or bool({"pulls", "graphql"} & tokens and _API_MUTATION.search(command))
 
 
 def _api_args_creation(args: list[str | None]) -> bool:
