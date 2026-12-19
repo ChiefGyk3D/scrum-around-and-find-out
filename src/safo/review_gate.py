@@ -482,15 +482,28 @@ def _base(args: list[str | None]) -> str | None:
     return base
 
 
+_API_MUTATION = re.compile(r"(?<!\S)(?:-[fF]|-X=?(?i:post)(?=\s|$)|--(?:raw-field|field|input)(?==|\s|$))")
+
+
 def _api_creation(command: str, tokens: set[str]) -> bool:
     if not {"gh", "api"} <= tokens:
         return False
-    if "createpullrequest" in tokens:
+    return "createpullrequest" in tokens or bool(
+        {"pulls", "graphql"} & tokens and ("post" in tokens or _API_MUTATION.search(command))
+    )
+
+
+def _api_args_creation(args: list[str | None]) -> bool:
+    if None in args:
         return True
-    if "graphql" in tokens and bool(re.search(r"--input\b|(?:-[fF]|--(?:field|raw-field))(?:=|\s+)\S*@", command)):
-        return True
-    return "pulls" in tokens and (
-        "post" in tokens or bool(re.search(r"-XPOST|-[fF]|--(?:raw-field|field|input)\b", command))
+    words = [arg for arg in args if arg]
+    tokens = set(re.findall(r"\b\w+\b", " ".join(words).lower()))
+    return "createpullrequest" in tokens or bool(
+        {"pulls", "graphql"} & tokens
+        and any(
+            arg.lower() in ("post", "--method=post") or (arg.startswith("-") and _API_MUTATION.match(arg))
+            for arg in words
+        )
     )
 
 
@@ -510,10 +523,7 @@ def _wrapped_creation(call: shellunits.Eff) -> bool:
         return True
     if "api" not in args:
         return False
-    if None in args or ("graphql" in args and any(arg and arg.startswith("--input") for arg in args)):
-        return True
-    command = "gh " + " ".join(value for value in args if value)
-    return _api_creation(command, set(re.findall(r"\b\w+\b", command.lower())))
+    return _api_args_creation(args)
 
 
 def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
@@ -540,9 +550,9 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
         or any(w.value and Path(w.value).name == "xargs" for w in c.unit.words)
         for c in calls
     )
-    if posts and (wrapped or any(c.cmd == "gh" for c in calls)):
+    if posts and wrapped:
         raise ambiguous
-    if (creates or posts) and any(shellunits._INTERPRETER.fullmatch(c.cmd) for c in calls):
+    if creates and any(shellunits._INTERPRETER.fullmatch(c.cmd) for c in calls):
         raise ambiguous
     found: tuple[Path, str | None] | None = None
     for index, call in enumerate(calls):
@@ -551,11 +561,10 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
         if call.cmd != "gh":
             continue
         args = [w.value for w in call.args]
+        if posts and None in args:
+            raise ambiguous
         if "api" in args:
-            if None in args:
-                raise ambiguous
-            parsed_cmd = "gh " + " ".join(v for v in args if v)
-            if _api_creation(parsed_cmd, set(re.findall(r"\b\w+\b", parsed_cmd.lower()))):
+            if _api_args_creation(args):
                 raise ambiguous
             continue
         if args and args[0] and not args[0].startswith("-") and args[0] != "pr":

@@ -9,10 +9,12 @@ valid Antigravity 1.5.31 protojson (`{"decision": "deny", "reason": "..."}` on a
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import math
 import os
+import pwd
 import selectors
 import shlex
 import signal
@@ -29,6 +31,7 @@ from typing import Any, Literal, TextIO
 from safo import bounded, output, trust
 from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
+from safo.errors import ConfigError
 
 EventMode = Literal["pre-tool", "session-start", "stop"]
 
@@ -558,6 +561,46 @@ def _translate_write(tool_name: str, args: dict[str, Any], path: str) -> tuple[s
     return "Edit", tool_input
 
 
+_LEDGER_TAIL = 262_144
+
+
+def _ledger_path() -> Path:
+    # A caller-supplied HOME must not select the identity ledger.
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/safo/agy-runs.jsonl"
+
+
+def _active_run(run_id: str, role: str) -> bool:
+    try:
+        fd, info = trust._open_checked(_ledger_path(), allow_private_group=True)
+        try:
+            if info.st_nlink != 1:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Include the preceding byte to recognize a row starting exactly at the boundary.
+            start = max(0, info.st_size - _LEDGER_TAIL - 1)
+            data = os.pread(fd, info.st_size - start, start)
+            if len(data) != info.st_size - start or trust._snapshot(info) != trust._snapshot(os.fstat(fd)):
+                return False
+        finally:
+            os.close(fd)
+        if info.st_size > _LEDGER_TAIL:
+            data = data.partition(b"\n")[2]
+        if not data.endswith(b"\n"):
+            return False
+        active = False
+        for line in data[:-1].split(b"\n"):
+            row = bounded.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("run"), str):
+                return False
+            if row["run"] == run_id:
+                if active or row.get("status") != "started" or row.get("role") != role:
+                    return False
+                active = True
+        return active
+    except (ConfigError, KeyError, OSError, ValueError):
+        return False
+
+
 def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
@@ -579,7 +622,14 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
     if act.cwd is not None:
         translated["cwd"] = act.cwd
     conv_id = validated(payload.get("conversationId"), SESSION_ID)
-    if envelope.role in ("worker", "reviewer"):
+    if event == "pre-tool":
+        # Match lead-role-guard's same-UID threat model. Antigravity's sandbox keeps
+        # ~/.local/state/safo outside workspace writes, so only the ledger can confirm identity.
+        run_id = envelope.run_id
+        if envelope.role in ("worker", "reviewer") and run_id and _active_run(run_id, envelope.role):
+            translated["agent_id"] = run_id
+            translated["agent_type"] = envelope.role
+    elif envelope.role in ("worker", "reviewer"):
         translated["agent_id"] = envelope.run_id or conv_id or envelope.role
         translated["agent_type"] = envelope.agent_type or envelope.role
     else:

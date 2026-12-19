@@ -34,6 +34,7 @@ from typing import Any, TextIO, cast
 from safo import output
 from safo.bounded import loads
 from safo.ready import QueueScan, QueueSourceAdapter, Result
+from safo.stophook import is_real_prompt
 
 IDLE_READ_DEADLINE_SECONDS = 8.0
 DEFAULT_FLOOR = 6
@@ -426,6 +427,7 @@ def owner_message_answered(payload: Mapping[str, Any]) -> bool:
     path = payload.get("transcript_path")
     if not isinstance(path, str) or not path:
         return False
+    saw_reply = False
     for raw in reversed(transcript_tail(path)):
         try:
             row = loads(raw)
@@ -433,8 +435,10 @@ def owner_message_answered(payload: Mapping[str, Any]) -> bool:
             return False
         if not isinstance(row, dict):
             return False
-        if row.get("type") in ("user", "assistant"):
-            return bool(row.get("type") == "assistant")
+        if row.get("type") == "USER_INPUT" or (not row.get("isMeta") and is_real_prompt(row)):
+            return saw_reply
+        if row.get("type") in ("assistant", "PLANNER_RESPONSE"):
+            saw_reply = True
     return False
 
 
