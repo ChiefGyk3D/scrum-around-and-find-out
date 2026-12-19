@@ -7,6 +7,7 @@ session and cannot be listed from a shell; the report says so. Nothing here star
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 import stat
@@ -67,10 +68,10 @@ def _session_files(root: Path, cutoff: float) -> list[tuple[Path, float]]:
 
 
 def _rows(path: Path) -> Iterator[Any]:
-    """The JSON objects of one session file; a line that does not parse is skipped. OSError/ValueError: unreadable."""
+    """Yield bounded JSONL records from a session or ledger, skipping malformed lines."""
     raw = read_bounded(path, MAX_FILE_BYTES + 1)
     if len(raw) > MAX_FILE_BYTES:
-        raise ValueError("session file exceeds size limit")
+        raise ValueError("JSONL file exceeds size limit")
     for line in raw.splitlines():
         if not line.strip():
             continue
@@ -78,6 +79,42 @@ def _rows(path: Path) -> Iterator[Any]:
             yield loads(line)
         except (ValueError, UnicodeError):
             continue
+
+
+def read_antigravity(env: Mapping[str, str], hours: float, now: float) -> list[str]:
+    """The launcher stamps both rows with the start time. The last row for a run gives its recorded state."""
+    home = env.get("HOME")
+    if not home:
+        return ["  no run ledger available"]
+    ledger = Path(home) / ".local/state/safo/agy-runs.jsonl"
+    runs: dict[str, tuple[float, str]] = {}
+    try:
+        for row in _rows(ledger):
+            if not isinstance(row, dict) or row.get("status") not in ("started", "finished"):
+                continue
+            run, stamp = row.get("run"), row.get("ts")
+            if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run) or not isinstance(stamp, str):
+                continue
+            try:
+                start = dt.datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            if start.tzinfo is None or not now - hours * 3600 <= start.timestamp() <= now:
+                continue
+            cls = row.get("class")
+            if not isinstance(cls, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", cls):
+                cls = "unknown"
+            status = row["status"]
+            code = row.get("exit")
+            if status == "finished" and type(code) is int and -255 <= code <= 255:
+                status += f" (exit {code})"
+            runs[run] = (start.timestamp(), f"  {start:%H:%M %z}  {run}  {cls}  {status}")
+    except FileNotFoundError:
+        return ["  no run ledger yet"]
+    except (OSError, ValueError):
+        return ["  run ledger unreadable or too large"]
+    recent = sorted(runs.values(), reverse=True)[:MAX_SESSIONS]
+    return [line for _, line in recent] or ["  no runs in that window"]
 
 
 def _percent(value: Any) -> str:
