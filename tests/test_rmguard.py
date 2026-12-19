@@ -589,9 +589,128 @@ AGENT_ROOT_GIT_BLOCKED = [
 ]
 
 
+GIT_ENV_NAMES = (
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_WORK_TREE",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_OBJECT_DIRECTORY",
+)
+
+
+class Tree:
+    """A real agent folder root under a temporary home, with a plain `.git` and one HTTPS remote."""
+
+    def __init__(self, base: Path) -> None:
+        self.home = str(base)
+        self.root = base / ".local" / "share" / "reach-around-dev" / "agents" / "422-reviewer"
+        (self.root / ".git").mkdir(parents=True)
+        self.config = self.root / ".git" / "config"
+        self.config.write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+        (self.root / "sub").mkdir()
+        (self.base_outside(base)).mkdir()
+        (self.root / "link").symlink_to(self.base_outside(base))
+
+    @staticmethod
+    def base_outside(base: Path) -> Path:
+        return base / "outside"
+
+    def check(self, command: str) -> rmguard.Finding | None:
+        return rmguard.check(command, self.home, str(self.root))
+
+
+@pytest.fixture
+def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tree:
+    for name in GIT_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    return Tree(tmp_path.resolve())
+
+
 @pytest.mark.parametrize("command", AGENT_ROOT_GIT_ALLOWED)
-def test_agent_root_git_worktree_operations_are_allowed(command: str) -> None:
-    assert rmguard.check(command, HOME, AGENT) is None, command
+def test_agent_root_git_worktree_operations_are_allowed(command: str, tree: Tree) -> None:
+    assert tree.check(command) is None, command
+
+
+# SAFO#1183 Daybreak R1 Highs: each one stays closed.
+R1_BLOCKED = [
+    # 1. `-C` through a symlink and `..`, or a plain `..`
+    "git -C link/.. merge origin/main",
+    "git -C sub/.. merge origin/main",
+    "git -Clink/.. checkout main",
+    "git -C link checkout main",
+    # 2. a custom merge strategy runs `git-merge-<name>` from PATH
+    "git merge -s custom origin/main",
+    "git merge --strategy=custom origin/main",
+    "git merge --strategy custom origin/main",
+    "git pull -s custom origin main",
+    "git pull --strategy=custom",
+    "git rebase -s custom origin/main",
+    # 3. pull from a transport helper, a file, a custom scheme or with submodule recursion
+    "git pull custom://host/repo main",
+    "git pull file:///etc main",
+    "git pull ../other main",
+    "git pull --recurse-submodules",
+    "git pull --recurse-submodules=on-demand origin main",
+    "git pull --upload-pack=true origin main",
+    # 4. environment that runs a program
+    "export GIT_SSH_COMMAND='touch /tmp/x' && git pull",
+    "GIT_SSH_COMMAND='touch /tmp/x' git pull",
+    "export GIT_PAGER='sh -c x'; git merge origin/main",
+    # 5. redirected to a work tree or directory outside the agent root
+    "git --work-tree=../outside checkout main",
+    "git --work-tree {outside} checkout main",
+    "git -C ../outside checkout main",
+    "git -C /tmp checkout main",
+]
+
+
+@pytest.mark.parametrize("command", R1_BLOCKED)
+def test_daybreak_r1_highs_stay_closed(command: str, tree: Tree) -> None:
+    command = command.replace("{outside}", str(tree.base_outside(Path(tree.home))))
+    assert tree.check(command) is not None, command
+
+
+def test_daybreak_r1_builtin_strategy_is_still_allowed(tree: Tree) -> None:
+    assert tree.check("git merge -s ours origin/main") is None
+    assert tree.check("git pull -s recursive origin main") is None
+
+
+@pytest.mark.parametrize("url", ["file:///etc/x", "custom://host/r", "ext::sh -c x", "/etc/repo", "../repo"])
+def test_daybreak_r1_pull_with_a_bad_configured_remote_is_blocked(url: str, tree: Tree) -> None:
+    tree.config.write_text(f'[remote "origin"]\n\turl = {url}\n')
+    assert tree.check("git pull") is not None
+    assert tree.check("git pull origin main") is not None
+
+
+def test_daybreak_r1_pull_with_recursing_or_included_config_is_blocked(tree: Tree) -> None:
+    tree.config.write_text('[remote "origin"]\n\turl = https://github.com/o/r.git\n[submodule]\n\trecurse = true\n')
+    assert tree.check("git pull") is not None
+
+
+@pytest.mark.parametrize("name", ["GIT_SSH_COMMAND", "GIT_PAGER", "GIT_EXEC_PATH", "GIT_DIR", "GIT_WORK_TREE"])
+def test_daybreak_r1_inherited_environment_blocks_the_fast_path(
+    name: str, tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert tree.check("git merge origin/main") is None
+    monkeypatch.setenv(name, "/x/y")
+    assert tree.check("git merge origin/main") is not None
+    assert tree.check("git pull") is not None
 
 
 @pytest.mark.parametrize("command", AGENT_ROOT_GIT_BLOCKED)

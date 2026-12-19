@@ -115,9 +115,25 @@ GIT_AGENT_BAD_LONG = tuple(
     _names(
         """
         exec upload-pack receive-pack work-tree git-dir exec-path config super-prefix namespace output
-        pathspec-from-file template separate-git-dir reference
+        pathspec-from-file template separate-git-dir reference recurse-submodules submodules
         """
     )
+)
+# The only merge strategies built into git: any other name runs `git-merge-<name>` from PATH.
+GIT_SAFE_STRATEGIES = _names("ort recursive resolve ours subtree octopus")
+_STRATEGY_OPTION = re.compile(r"[A-Za-z][A-Za-z0-9-]*(?:=[A-Za-z0-9._-]+)?\Z")
+_REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+# Short options of merge, pull and rebase that take a value (the rest of the cluster, else the next word).
+_SHORT_VALUE_NEXT = frozenset("sXmFoj")
+_SHORT_VALUE_ATTACHED = frozenset("SCx")
+# Remote URLs a pull from an agent root may use: an HTTPS URL or a GitHub SSH URL. Never a helper, a path or a file.
+GIT_SAFE_URL_PREFIXES = ("https://", "git@github.com:")
+# Configuration keys (any section) that run a program, move the repository or add a transport behind a name.
+GIT_CONFIG_BAD_KEYS = _names(
+    """
+    sshcommand fsmonitor hookspath gitproxy uploadpack receivepack vcs proxy worktree twohead octopus driver
+    askpass recurse
+    """
 )
 _PARENT_SEGMENT = re.compile(r"(?:^|/)\.\.(?:/|$)")
 GIT_GLOBAL_LONG = _names(
@@ -188,6 +204,7 @@ _GIT_EXEC_ENV = frozenset(
         "GIT_EDITOR",
         "GIT_SEQUENCE_EDITOR",
         "GIT_PROXY_COMMAND",
+        "SSH_ASKPASS",
         "PAGER",
         "EDITOR",
         "VISUAL",
@@ -223,6 +240,20 @@ _ZONE_WORDS = re.compile(r"-dev(?:/|\Z)|/tmp/claude")
 _ZONE_NAME = re.compile(r"-dev(?![A-Za-z0-9_.])|/tmp/claude")
 # Git environment that moves the work tree, the repository or the configuration (so an alias can appear from nowhere).
 _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*|ALTERNATE\w*|OBJECT_DIRECTORY)")
+# Environment names that make git run a program or load one from another place. Besides `_GIT_EXEC_ENV` these are
+# GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
+_GIT_RISK_ENV = re.compile(
+    r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
+    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL)(?![A-Za-z0-9_])"
+)
+# Names that, when inherited from the guard's own environment, defeat the agent root fast path. PAGER, EDITOR, VISUAL
+# and SSH_ASKPASS are left out here (a desktop sets them for the owner) but are still caught in the command text.
+_GIT_INHERITED_BAD = re.compile(
+    r"GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND|EXEC_PATH|TEMPLATE_DIR"
+    r"|WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*|ALTERNATE\w*|OBJECT_DIRECTORY)\Z"
+)
+_CONFIG_SECTION = re.compile(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(.*)\Z')
+_CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
 # Text that makes a shared zone worth a look even when no delete word shows: a dev folder, the scratchpad parent, or a
 # zone parent (`.local/share`, `.local`).
 _ZONE_TEXT = re.compile(r"-dev(?![A-Za-z0-9_.])|/tmp/claude|\.local(?![A-Za-z0-9_.-])")
@@ -883,6 +914,7 @@ class Checker:
         self.zone_named = False  # the text names a zone (as written, or with quotes and backslashes removed)
         self.plain = False  # the text holds a delete word as written
         self.git_env = False  # the text sets GIT_DIR, GIT_WORK_TREE or GIT_CONFIG*
+        self.exec_env = False  # the text names a program-running git variable (GIT_SSH_COMMAND, GIT_EXEC_PATH, ...)
         self.created: set[str] = set()  # targets an earlier command of this line wrote (so they exist by now)
         self.unknown_write = False  # an earlier command wrote somewhere that could not be resolved
         self.moved = False  # the command being checked changed the shell's directory
@@ -1303,6 +1335,9 @@ class Checker:
         base = self.cwd
         unknown = False
         lost = False  # a `-C` directory that could not be resolved
+        real_base: str | None = os.path.realpath(self.cwd) if self.cwd else None  # where git really stands (symlinks)
+        c_parent = False  # a `-C` directory with a `..` segment
+        redirected = False  # --work-tree, --git-dir, --namespace, --super-prefix, --bare
         configs: list[Word] = []  # the values of `-c key=value`
         moved_git = False  # a global option that moves the work tree, the repository or the configuration
         env_configs: list[str] = []  # the values of `--config-env key=ENVVAR`
@@ -1312,14 +1347,19 @@ class Checker:
             if t == "-C" and i + 1 < len(args):
                 base = self.chdir_of(args[i + 1])[0]
                 lost = lost or base is None
+                real_base = self.real_join(real_base, args[i + 1].text, base)
+                c_parent = c_parent or bool(_PARENT_SEGMENT.search(args[i + 1].text))
                 i += 2
             elif t.startswith("-C") and len(t) > 2:  # the attached form, `-C<dir>`
                 attached = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
                 base = self.chdir_of(attached)[0]
                 lost = lost or base is None
+                real_base = self.real_join(real_base, t[2:], base)
+                c_parent = c_parent or bool(_PARENT_SEGMENT.search(t[2:]))
                 i += 1
             elif t in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env") and i + 1 < len(args):
                 moved_git = True
+                redirected = redirected or t in ("--namespace", "--super-prefix")
                 if t == "-c":
                     configs.append(args[i + 1])
                 elif t == "--config-env":
@@ -1331,11 +1371,13 @@ class Checker:
                 i += 1
             elif t.startswith(("--work-tree=", "--git-dir=")):
                 moved_git = True
+                redirected = True
                 if t.startswith("--work-tree="):
                     base = self.chdir_of(Word(t.split("=", 1)[1], None, False, False))[0]
                 i += 1
             elif t in ("--work-tree", "--git-dir") and i + 1 < len(args):
                 moved_git = True
+                redirected = True
                 if t == "--work-tree":
                     base = self.chdir_of(args[i + 1])[0]
                 i += 2
@@ -1344,6 +1386,7 @@ class Checker:
                     unknown = True
                 if t.split("=", 1)[0] not in ("--no-pager", "--paginate", "--no-optional-locks", "--no-advice"):
                     moved_git = True  # fail closed: only the plain presentation options keep the root fast path
+                    redirected = redirected or t.split("=", 1)[0] in ("--bare", "--namespace", "--super-prefix")
                 i += 1
             elif t.startswith("-") and t not in ("-p", "-P", "-h", "-v"):
                 unknown = True
@@ -1373,8 +1416,10 @@ class Checker:
         rest = args[i + 1 :]
         if not unknown and sub in GIT_SAFE:
             return self.git_safe(sub, rest, base, lost)
-        if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base):
+        if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
             return None
+        if self.escapes_agent_folder(lost or redirected or base != self.cwd, redirected or lost, real_base):
+            return Finding("`git " + (sub or "?") + "` aimed outside its own agent folder by a redirecting option", "")
         dry = False
         pathspecs: list[Word] = []
         if sub == "clean" and not unknown:
@@ -1401,19 +1446,241 @@ class Checker:
         finally:
             self.cwd = saved
 
-    def agent_git_ok(self, sub: str, rest: list[Word], base: str | None) -> bool:
+    @staticmethod
+    def real_join(real: str | None, text: str, base: str | None) -> str | None:
+        """Where a `-C <text>` really leads from `real`: git follows each symlink before it resolves a `..`, so the
+        answer comes from the real file system and not from the lexical path."""
+        if real is None or base is None or "\0" in text or text.startswith("~"):
+            return None
+        return os.path.realpath(posixpath.join(real, text))
+
+    def agent_folder(self) -> str | None:
+        """The `agents/<name>` folder the working directory is in (or is), when it has no symlink in its path."""
+        if self.cwd is None:
+            return None
+        root = self.zones.roots(self.cwd)
+        if root is None or posixpath.dirname(root) == TMP:
+            return None
+        parts = self.cwd[len(root) :].strip("/").split("/")
+        if len(parts) < 2 or parts[0] != "agents" or not parts[1]:
+            return None
+        folder = posixpath.join(root, "agents", parts[1])
+        return folder if os.path.realpath(folder) == folder else None
+
+    def escapes_agent_folder(self, moved: bool, hard: bool, real_base: str | None) -> bool:
+        """A redirected git (`-C`, `--work-tree`, `--git-dir`, `--namespace`, `--super-prefix`) run from inside a shared
+        zone that does not end up, for real, inside the caller's own agent folder. It would be judged by the
+        directory it names, which can lie outside every zone: fail closed instead."""
+        if self.cwd is None or self.zones.roots(self.cwd) is None:
+            return False
+        if self.cwd and real_base != os.path.realpath(self.cwd):
+            moved = True
+        if not moved:
+            return False
+        if hard or real_base is None:
+            return True
+        folder = self.agent_folder()
+        return folder is None or not (real_base == folder or real_base.startswith(folder + "/"))
+
+    def agent_git_ok(
+        self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
+    ) -> bool:
         """A per-worktree git command run exactly at an agent folder root, with nothing that could aim it elsewhere or
         make it run a program. Anything doubtful returns False, and the caller then judges it as before."""
-        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd or self.git_env:
+        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd or self.git_env or self.exec_env:
             return False
+        if c_parent or real_base != os.path.realpath(base) or os.path.realpath(base) != base:
+            return False  # a `..` in `-C`, or a symlink between the lexical and the real directory
         root = self.zones.roots(base)
         if root is None or not self.zones.is_agent_root(base, root):
             return False
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
-            if _GIT_ENV.match(name) or name in _GIT_EXEC_ENV:
+            if _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
                 return False
-        return self.agent_git_args(sub, rest)
+        if any(_GIT_INHERITED_BAD.match(name) for name in os.environ):
+            return False
+        skip = self.git_strategy_skip(sub, rest)
+        if skip is None or not self.agent_git_args(sub, rest):
+            return False
+        return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
+
+    @staticmethod
+    def git_strategy_skip(sub: str, rest: list[Word]) -> set[int] | None:
+        """For merge, pull and rebase: only built-in strategies (any other name runs `git-merge-<name>` from PATH) and
+        plain strategy options. Returns the indexes of option values (not positional words), or None to refuse."""
+        skip: set[int] = set()
+        if sub not in ("merge", "pull", "rebase"):
+            return skip
+        i = 0
+        while i < len(rest):
+            t = rest[i].text
+            if t == "--":
+                break
+            kind = ""  # "s" (a strategy) or "X" (a strategy option) when this word holds one
+            value: str | None = None
+            if t.startswith("--"):
+                name, eq, val = t[2:].partition("=")
+                if name and "strategy".startswith(name):
+                    kind = "s"
+                elif name.startswith("strategy-") and "strategy-option".startswith(name):
+                    kind = "X"
+                if kind and eq:
+                    value = val
+                elif kind:
+                    if i + 1 >= len(rest):
+                        return None
+                    i += 1
+                    skip.add(i)
+                    value = rest[i].text
+            elif t.startswith("-") and len(t) > 1:
+                for j, ch in enumerate(t[1:], start=1):
+                    if ch in _SHORT_VALUE_ATTACHED:
+                        break
+                    if ch in _SHORT_VALUE_NEXT:
+                        value = t[j + 1 :]
+                        if not value:
+                            if i + 1 >= len(rest):
+                                return None if ch in "sX" else skip
+                            i += 1
+                            skip.add(i)
+                            value = rest[i].text
+                        kind = ch if ch in "sX" else ""
+                        break
+            if kind == "s" and value not in GIT_SAFE_STRATEGIES:
+                return None
+            if kind == "X" and (value is None or not _STRATEGY_OPTION.match(value)):
+                return None
+            i += 1
+        return skip
+
+    def git_config_file(self, path: str) -> list[tuple[str, str, str, str]] | None:
+        """Entries (section, subsection, key, value) of one git configuration file, read without following a symlink.
+        A missing file is an empty list; a file that cannot be read or understood is None (the caller fails closed)."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            raw = os.read(fd, 1_000_001)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        if len(raw) > 1_000_000:
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        entries: list[tuple[str, str, str, str]] = []
+        section = sub_section = ""
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.endswith("\\"):
+                return None  # a continued line
+            rest = line
+            head = _CONFIG_SECTION.match(line) if line.startswith("[") else None
+            if line.startswith("["):
+                if head is None:
+                    return None
+                section, sub_section, rest = head.group(1).lower(), head.group(2) or "", head.group(3).strip()
+                if not rest or rest[0] in "#;":
+                    continue
+            key = _CONFIG_KEY.match(rest)
+            if key is None or not section:
+                return None
+            entries.append((section, sub_section, key.group(1).lower(), (key.group(2) or "").strip()))
+        return entries
+
+    def git_dir_config_paths(self, base: str) -> list[str] | None:
+        """The configuration files of the work tree at `base`: the common git dir's `config` and the worktree one.
+        None when the layout is not a plain `.git` directory or a `.git` file naming a real, symlink-free git dir."""
+        dot = posixpath.join(base, ".git")
+        try:
+            mode = os.lstat(dot).st_mode
+        except OSError:
+            return None
+        gitdir = dot
+        if stat.S_ISLNK(mode):
+            return None
+        if stat.S_ISREG(mode):
+            try:
+                with open(dot, encoding="utf-8") as fh:
+                    first = fh.readline(4096).strip()
+            except (OSError, UnicodeDecodeError):
+                return None
+            if not first.startswith("gitdir:"):
+                return None
+            gitdir = norm(posixpath.join(base, first[len("gitdir:") :].strip()))
+        elif not stat.S_ISDIR(mode):
+            return None
+        if os.path.realpath(gitdir) != gitdir:
+            return None
+        common = gitdir
+        pointer = posixpath.join(gitdir, "commondir")
+        if os.path.lexists(pointer):
+            try:
+                with open(pointer, encoding="utf-8") as fh:
+                    common = norm(posixpath.join(gitdir, fh.readline(4096).strip()))
+            except (OSError, UnicodeDecodeError):
+                return None
+            if os.path.realpath(common) != common:
+                return None
+        return [posixpath.join(common, "config"), posixpath.join(gitdir, "config.worktree")]
+
+    def pull_remote_ok(self, base: str, rest: list[Word], skip: set[int]) -> bool:
+        """`git pull` fetches from a remote: the first plain word must be a remote NAME (never a URL, a path or a
+        helper),
+        and the configuration must give every remote an HTTPS or GitHub SSH URL with nothing that rewrites it or runs
+        a program. A configuration that cannot be read fails closed."""
+        positional: list[str] = []
+        for n, word in enumerate(rest):
+            if word.text == "--":
+                break
+            if n not in skip and not word.text.startswith("-"):
+                positional.append(word.text)
+        name = positional[0] if positional else ""
+        if name and not _REMOTE_NAME.match(name):
+            return False
+        local = self.git_dir_config_paths(base)
+        if local is None:
+            return False
+        paths = [*local, posixpath.join(self.home, ".gitconfig"), posixpath.join(self.home, ".config", "git", "config")]
+        paths.append("/etc/gitconfig")
+        remotes: dict[str, list[str]] = {}
+        branch_remotes: list[str] = []
+        for path in paths:
+            entries = self.git_config_file(path)
+            if entries is None:
+                return False
+            for section, sub_section, key, value in entries:
+                if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
+                    return False
+                if section == "url":
+                    if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):
+                        return False
+                elif section == "remote" and key in ("url", "pushurl"):
+                    if not value.startswith(GIT_SAFE_URL_PREFIXES) or any(c in value for c in '"\\#; \t\0'):
+                        return False
+                    remotes.setdefault(sub_section, []).append(value)
+                elif section == "branch" and key == "remote":
+                    branch_remotes.append(value)
+                elif section == "remote":
+                    remotes.setdefault(sub_section, [])
+        if any(not urls for urls in remotes.values()):
+            return False
+        if name:
+            return name in remotes
+        if any(b != "." and b not in remotes for b in branch_remotes):
+            return False
+        return "origin" in remotes or bool(branch_remotes)
 
     @staticmethod
     def agent_bad_text(text: str) -> bool:
@@ -2226,6 +2493,7 @@ def check(command: str, home: str, cwd: str | None) -> Finding | None:
     )
     checker.plain = plain_delete_word(command)
     checker.git_env = bool(_GIT_ENV.search(_QUOTES.sub("", command)))
+    checker.exec_env = bool(_GIT_RISK_ENV.search(_QUOTES.sub("", command)) or _GIT_RISK_ENV.search(command))
     try:
         return checker.scan(command)
     except UnknownCommand:
