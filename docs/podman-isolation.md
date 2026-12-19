@@ -1,6 +1,6 @@
 # Rootless Podman isolation
 
-Stage 1 of #1132 adds a standalone runner in `src/safo/podman.py`. Existing hooks
+Stage 1 of #1132 adds a standalone Podman runner. Existing hooks
 and dispatch paths stay unchanged.
 
 | Tier | Where the command runs |
@@ -22,7 +22,10 @@ safo-podman-check --json
 Exit 0 returns `"ok": true` when the rootless preflight passes. Exit 2
 returns `"ok": false` and a `reason` for refusal.
 An effective UID of 0 fails even if Podman reports rootless.
-For any other UID, `preflight` requires an explicit boolean `true` for
+The runner searches only `/usr/local/bin`, `/usr/bin` and `/bin` for Podman.
+The resolved executable and its parent directories must be root-owned,
+executable, free of setuid and setgid bits, and closed to group and other writes.
+For a nonzero UID, `preflight` requires an explicit boolean `true` for
 the `rootless` flag under `host` / `security` in Podman's JSON info output.
 Missing, malformed or unavailable information fails closed. A passing check
 alone cannot establish that a particular image, mount or resource limit will work.
@@ -34,8 +37,15 @@ worktree. Pass a `Path` pointing to an existing directory you own.
 Use an absolute path without symlinks. The runner refuses `/`, your home
 directory, sensitive credential subdirectories under home (`~/.ssh`,
 `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.gemini`,
-`~/.claude`, `~/.codex`), and worktrees writable by others or a shared group
-(Linux user-private primary groups are allowed through `src/safo/trust.py`).
+`~/.claude`, `~/.codex`), and worktrees writable by others or a shared group.
+The runner checks every parent directory. The trust policy allows a private
+primary group and root-owned sticky ancestors such as `/tmp`.
+
+Before launch, the runner scans the worktree without following symlinks.
+It refuses any hardlinked regular file, including files under `.git/objects`,
+even when both names are inside the worktree. The scan fails closed if it
+cannot inspect an entry or exceeds 250,000 entries or 128 directory levels.
+
 Keep credentials and unrelated files out of the worktree.
 Review changes before using them on the host.
 
@@ -51,11 +61,17 @@ tag requires `allow_latest=True`.
 To enable networking, select `network="pasta"` or `network="slirp4netns"`
 and set `allow_network=True`. The default remains `none`. Pass only
 nonsecret values in `env` because they appear in the Podman arguments.
-The host Podman client inherits only `PATH`, plus `HOME` and `XDG_RUNTIME_DIR`
-when set (all host credentials are stripped), while `--env-host=false` blocks
-bulk host-environment import into the container. Use a trusted search path.
+The host Podman client gets a fixed system `PATH` and inherits only `HOME`
+and `XDG_RUNTIME_DIR` when set. The `--env-host=false` flag blocks bulk
+host-environment import into the container.
 The runner passes each allowed variable as a separate `-e KEY=VALUE` pair
 and places `--` before the validated image name.
+
+The runner limits stdout and stderr separately to 1 MiB each. Set
+`max_output_bytes` to a value from 1 byte through 64 MiB per worker stream.
+The readiness check always uses 1 MiB per stream. If either stream exceeds
+its limit or the deadline expires, the runner kills the Podman client process
+group and raises `PodmanError`.
 
 ## Default launch options
 
@@ -71,15 +87,22 @@ and places `--` before the validated image name.
 
 ## What remains at risk
 
+Immediately before starting Podman, the runner reopens the worktree without
+following symlinks and checks the device and inode against the directory
+selected at configuration time. Podman receives a pathname. The kernel
+resolves that pathname later for the bind mount. Another process running
+as you can still replace the directory after the check or add hardlinks
+after the scan. Keep the worktree and its parents under exclusive control.
+
 - **Confidentiality.** The command can read files in the mounted worktree
   and disclose them through output. Container network settings do not govern
   image retrieval by the host.
 - **Integrity.** Writes under `/work` persist after container removal, even
   when a command fails. The container shares the host kernel.
 - **Availability.** Resource limits can interrupt a build. The temporary
-  storage limit does not limit writes to the host worktree or captured output.
-  The default 900-second timeout stops the Podman client. It cannot guarantee
-  that the container has exited. Check for a remaining worker after a timeout.
+  storage limit does not limit writes to the host worktree. Killing the client
+  group cannot guarantee that the container has exited. Check for a remaining
+  worker after an output overflow or timeout (900 seconds by default).
 
 Podman CLI behavior verified against local `podman info` and `podman run`
 manual pages (`podman-info(1)` and `podman-run(1)`) on December 16, 2026.

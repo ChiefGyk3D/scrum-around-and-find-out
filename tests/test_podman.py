@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import signal
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -125,6 +126,21 @@ def test_unsupported_network(tmp_path: Path, network: str) -> None:
         "lower",
         "1VAR",
         "INVALID-KEY",
+        "KEY",
+        "AUTH",
+        "COOKIE",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD_FILE",
+        "DB_PASS",
+        "SERVICE_APIKEY_ID",
+        "CREDENTIAL_PATH",
+        "APP_CREDENTIALS_FILE",
+        "HTTP_AUTHORIZATION",
+        "SESSION_ID",
+        "PRIVATE_DATA",
+        "APP_SIGNING_ID",
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "OPENAI_API_KEY",
@@ -148,6 +164,7 @@ def test_disallowed_env_key(tmp_path: Path, key: str) -> None:
         ("pids_limit", 16, 4096),
         ("tmpfs_mb", 16, 4096),
         ("timeout_s", 5, 7200),
+        ("max_output_bytes", 1, 64 << 20),
     ],
 )
 def test_resource_bounds(tmp_path: Path, field: str, low: float, high: int) -> None:
@@ -209,90 +226,190 @@ INFO = json.dumps({"host": {"security": {"rootless": True}, "cgroupVersion": "v2
 @pytest.fixture
 def engine(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(os, "geteuid", lambda: 1001)
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/podman")
-    return Mock(return_value=subprocess.CompletedProcess([], 0, INFO, ""))
+    monkeypatch.setattr(podman, "_trusted_binary", lambda name: "/bin/podman")
+    execute = Mock(return_value=subprocess.CompletedProcess([], 0, INFO, ""))
+    monkeypatch.setattr(podman, "_execute", execute)
+    return execute
 
 
 def test_preflight(engine: Mock) -> None:
-    assert podman.preflight(runner=engine) == podman.PodmanStatus("/bin/podman", "5.0", True, "v2")
-    engine.assert_called_once_with(
-        ["/bin/podman", "info", "--format", "json"],
-        shell=False,
-        timeout=5.0,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        env=podman._client_env(),
-        check=False,
-    )
+    assert podman.preflight() == podman.PodmanStatus("/bin/podman", "5.0", True, "v2")
+    engine.assert_called_once_with(["/bin/podman", "info", "--format", "json"], 5.0, "info")
 
 
 @pytest.mark.parametrize("security", [{}, {"rootless": False}, {"rootless": 1}, {"rootless": "true"}, None])
 def test_unverified_engine(engine: Mock, security: object) -> None:
     engine.return_value.stdout = json.dumps({"host": {"security": security, "remoteSocket": {"exists": True}}})
     with pytest.raises(podman.PodmanError, match="rootless"):
-        podman.preflight(runner=engine)
+        podman.preflight()
 
 
 def test_uid_zero(engine: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     with pytest.raises(podman.PodmanError, match="uid 0"):
-        podman.preflight(runner=engine)
+        podman.preflight()
     engine.assert_not_called()
 
 
-def test_missing(engine: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    with pytest.raises(podman.PodmanError, match="missing"):
-        podman.preflight(runner=engine)
-    engine.assert_not_called()
+def test_untrusted_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "podman"
+    fake.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(tmp_path / "empty"),))
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    for binary in ("podman", str(fake)):
+        with pytest.raises(podman.PodmanError, match="missing"):
+            podman.preflight(binary)
+    assert str(tmp_path) != podman._client_env()["PATH"]
+    launch.assert_not_called()
+
+
+def test_system_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binary = tmp_path / "podman"
+    binary.touch(mode=0o755)
+    monkeypatch.setattr(trust, "SYSTEM_EXECUTABLE_DIRS", (str(tmp_path),))
+    original = Path.lstat
+
+    def metadata(path: Path) -> os.stat_result:
+        fields = list(original(path))
+        if path in tmp_path.parents:
+            fields[0] &= ~trust.GROUP_OR_OTHER_WRITE
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    monkeypatch.setattr(trust, "_owner_uid", lambda info: 0)
+    assert podman._trusted_binary("podman") == str(binary)
+    for mode in (0o644, 0o775, 0o757, 0o4755, 0o2755):
+        binary.chmod(mode)
+        with pytest.raises(podman.PodmanError):
+            podman._trusted_binary("podman")
+    binary.chmod(0o755)
+    monkeypatch.setattr(trust, "_owner_uid", lambda info: 1001)
+    with pytest.raises(podman.PodmanError):
+        podman._trusted_binary("podman")
 
 
 @pytest.mark.parametrize(
     "result",
     [
-        subprocess.TimeoutExpired("private", 5),
         subprocess.CompletedProcess([], 1, INFO, "private"),
         subprocess.CompletedProcess([], 0, "private", ""),
         subprocess.CompletedProcess([], 0, "[]", ""),
         subprocess.CompletedProcess([], 0, '{"host":{"security":{"rootless":false,"rootless":true}}}', ""),
         subprocess.CompletedProcess([], 0, '{"host":{"security":{"rootless":true}},"value":NaN}', ""),
-        OSError("private"),
     ],
 )
 def test_preflight_failure(engine: Mock, result: object) -> None:
     engine.side_effect = [result]
     with pytest.raises(podman.PodmanError) as error:
-        podman.preflight(runner=engine)
+        podman.preflight()
     assert "private" not in error.value.reason
 
 
-def test_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    config = podman.PodmanConfig(IMAGE, tmp_path, timeout_s=20)
+@pytest.fixture
+def ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(podman, "preflight", Mock(return_value=podman.PodmanStatus("/bin/podman", "5", True, "v2")))
+
+
+def test_hardlink(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    objects = work / ".git" / "objects"
+    objects.mkdir(parents=True)
+    config = podman.PodmanConfig(IMAGE, work)
+    outside = tmp_path / "outside"
+    outside.touch()
+    (objects / "alias").hardlink_to(outside)
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(podman.PodmanError, match="worktree contains hardlinked file"):
+        podman.run_isolated(config, ["cmd"])
+    launch.assert_not_called()
+
+
+def test_scan_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(podman, "_MAX_ENTRIES", 1)
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "file").touch()
+    with pytest.raises(podman.PodmanError, match="scan limit"):
+        podman.build_command(podman.PodmanConfig(IMAGE, tmp_path), ["cmd"])
+
+
+def test_swap_before_launch(tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    config = podman.PodmanConfig(IMAGE, work)
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+    def swap() -> dict[str, str]:
+        work.rename(tmp_path / "old")
+        work.mkdir()
+        return {}
+
+    monkeypatch.setattr(podman, "_client_env", swap)
+    with pytest.raises(podman.PodmanError, match="identity changed"):
+        podman.run_isolated(config, ["cmd"])
+    launch.assert_not_called()
+
+
+@pytest.fixture
+def worker(ready: None, monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+    children = []
+    popen = subprocess.Popen
+
+    def launch(command: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        assert command[:2] == ["/bin/podman", "run"]
+        assert "GH_TOKEN" not in kwargs["env"]
+        assert kwargs["start_new_session"]
+        child = popen([sys.executable, "-c", command[-1]], **kwargs)
+        children.append(child)
+        return child
+
     monkeypatch.setenv("GH_TOKEN", "ambient")
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/podman")
-    if os.geteuid() == 0:
-        pytest.skip("root cannot run workers")
-    worker = subprocess.CompletedProcess([], 7, "out", "err")
-    runner = Mock(side_effect=[subprocess.CompletedProcess([], 0, INFO, ""), worker])
-    assert podman.run_isolated(config, ["cmd"], runner=runner) is worker
-    assert runner.call_count == 2
-    runner.assert_called_with(
-        podman.build_command(config, ["cmd"], binary="/bin/podman"),
-        shell=False,
-        timeout=20,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        env=podman._client_env(),
-        check=False,
-    )
-    assert "GH_TOKEN" not in podman._client_env()
-    runner.reset_mock()
-    runner.side_effect = [subprocess.CompletedProcess([], 0, "{}", "")]
-    with pytest.raises(podman.PodmanError):
-        podman.run_isolated(config, ["cmd"], runner=runner)
-    assert runner.call_count == 1
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    return children
+
+
+def test_run_stops_on_failed_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(podman, "preflight", Mock(side_effect=podman.PodmanError("refused")))
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(podman.PodmanError, match="refused"):
+        podman.run_isolated(podman.PodmanConfig(IMAGE, tmp_path), ["cmd"])
+    launch.assert_not_called()
+
+
+def test_run(tmp_path: Path, worker: list[subprocess.Popen[bytes]]) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path, max_output_bytes=3)
+    result = podman.run_isolated(config, ["import os; os.write(1,b'out'); os.write(2,b'err'); exit(7)"])
+    assert (result.returncode, result.stdout, result.stderr) == (7, "out", "err")
+
+
+@pytest.mark.parametrize("fd", [1, 2])
+def test_output_overflow(tmp_path: Path, worker: list[subprocess.Popen[bytes]], fd: int) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path, max_output_bytes=128, timeout_s=5)
+    with pytest.raises(podman.PodmanError, match="output exceeds"):
+        podman.run_isolated(config, [f"import os,time; os.write({fd}, b'x'*65536); time.sleep(10)"])
+    assert worker[0].returncode == -signal.SIGKILL
+
+
+def test_timeout(worker: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch) -> None:
+    kill_group = Mock(wraps=os.killpg)
+    monkeypatch.setattr(os, "killpg", kill_group)
+    with pytest.raises(podman.PodmanError, match="timed out"):
+        podman._execute(["/bin/podman", "run", "import time; time.sleep(10)"], 0.1, "run")
+    kill_group.assert_called_once_with(worker[0].pid, signal.SIGKILL)
+    assert worker[0].returncode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("error", [OSError("private"), subprocess.TimeoutExpired("private", 5)])
+def test_launch_failure(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=error))
+    with pytest.raises(podman.PodmanError) as exc:
+        podman._execute(["/bin/podman"], 5, "info")
+    assert "private" not in exc.value.reason
 
 
 @pytest.mark.parametrize("flag", ["-h", "--help"])

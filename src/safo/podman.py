@@ -9,10 +9,14 @@ import math
 import os
 import pwd
 import re
-import shutil
+import selectors
+import signal
+import stat
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -20,7 +24,8 @@ from types import MappingProxyType
 from safo import bounded, output, trust
 from safo.errors import ConfigError
 
-Runner = Callable[..., subprocess.CompletedProcess[str]]
+_OUTPUT_LIMIT = 1 << 20
+_MAX_ENTRIES = 250_000
 _SENSITIVE_HOME_DIRS = (
     ".ssh",
     ".gnupg",
@@ -38,7 +43,11 @@ _IMAGE = re.compile(
     rf"{_COMPONENT}(?:/{_COMPONENT})*)"
     r"(?:@sha256:[0-9a-f]{64}|:(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))"
 )
-_SECRET = re.compile(r"^(?:AWS_|DOPPLER_|SSH_AUTH_SOCK$)|(?:^|_)(?:TOKEN|API_KEY|PASSWORD|SECRET|PRIVATE_KEY)$")
+_SECRET = re.compile(
+    r"^(?:AWS_|DOPPLER_)|(?:^|_)"
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|KEY|APIKEY|CREDENTIALS?|AUTH|AUTHORIZATION|COOKIE|SESSION|PRIVATE|SIGNING)"
+    r"(?:_|$)"
+)
 
 
 class PodmanError(Exception):
@@ -49,7 +58,28 @@ class PodmanError(Exception):
         super().__init__(self.reason)
 
 
-def _worktree(path: Path) -> Path:
+def _scan_tree(fd: int, remaining: int, depth: int = 0) -> int:
+    """Stream entries, including Git metadata, without following symlinks."""
+    if depth > 128:
+        raise PodmanError("worktree exceeds scan depth")
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            remaining -= 1
+            if remaining < 0:
+                raise PodmanError("worktree exceeds scan limit")
+            info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise PodmanError("worktree contains hardlinked file")
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(entry.name, trust._DIR_FLAGS, dir_fd=fd)
+                try:
+                    remaining = _scan_tree(child, remaining, depth + 1)
+                finally:
+                    os.close(child)
+    return remaining
+
+
+def _worktree(path: Path, expected: os.stat_result | None = None, *, scan: bool = False) -> os.stat_result:
     if not isinstance(path, Path) or not path.is_absolute() or ".." in path.parts:
         raise PodmanError("invalid worktree path")
     if path.anchor != "/" or path == Path("/") or not str(path).isprintable() or any(c in str(path) for c in ',"'):
@@ -75,13 +105,17 @@ def _worktree(path: Path) -> Path:
                     blocked = home / subdir
                     if path == blocked or blocked in path.parents:
                         raise PodmanError("refusing to mount a sensitive home directory")
+            if expected is not None and not os.path.samestat(info, expected):
+                raise PodmanError("worktree identity changed")
+            if scan:
+                _scan_tree(fd, _MAX_ENTRIES)
+            return info
         finally:
             os.close(fd)
     except PodmanError:
         raise
     except (OSError, ConfigError, KeyError, RuntimeError, ValueError):
         raise PodmanError("cannot verify trusted worktree without following symlinks") from None
-    return path
 
 
 @dataclass(frozen=True)
@@ -99,6 +133,8 @@ class PodmanConfig:
     require_digest: bool = False
     allow_latest: bool = False
     allow_network: bool = False
+    max_output_bytes: int = _OUTPUT_LIMIT
+    _identity: os.stat_result = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if any(type(flag) is not bool for flag in (self.require_digest, self.allow_latest, self.allow_network)):
@@ -119,6 +155,7 @@ class PodmanConfig:
             ("pids_limit", self.pids_limit, 16, 4096),
             ("tmpfs_mb", self.tmpfs_mb, 16, 4096),
             ("timeout_s", self.timeout_s, 5, 7200),
+            ("max_output_bytes", self.max_output_bytes, 1, 64 << 20),
         ):
             if type(value) is not int or not low <= value <= high:
                 raise PodmanError(f"invalid {label}")
@@ -138,7 +175,7 @@ class PodmanConfig:
             if not isinstance(entry, str) or not entry.isprintable():
                 raise PodmanError("invalid environment value")
         object.__setattr__(self, "env", MappingProxyType(env))
-        object.__setattr__(self, "worktree", _worktree(self.worktree))
+        object.__setattr__(self, "_identity", _worktree(self.worktree))
 
 
 @dataclass(frozen=True)
@@ -157,7 +194,7 @@ def _binary_name(binary: str) -> None:
 
 
 def _client_env() -> dict[str, str]:
-    env = {"PATH": os.environ.get("PATH", os.defpath)}
+    env = {"PATH": os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)}
     for key in ("HOME", "XDG_RUNTIME_DIR"):
         value = os.environ.get(key)
         if value:
@@ -165,21 +202,93 @@ def _client_env() -> dict[str, str]:
     return env
 
 
-def _execute(command: list[str], runner: Runner, timeout: float, operation: str) -> subprocess.CompletedProcess[str]:
+def _trusted_binary(binary: str) -> str:
+    forbidden = trust.GROUP_OR_OTHER_WRITE | stat.S_ISUID | stat.S_ISGID
+    for directory in trust.SYSTEM_EXECUTABLE_DIRS:
+        candidate = Path(directory, "podman")
+        if binary not in ("podman", str(candidate)):
+            continue
+        try:
+            path = candidate.resolve(strict=True)
+            if str(path.parent) not in trust.SYSTEM_EXECUTABLE_DIRS or path.name != "podman":
+                continue
+            for component in (*reversed(path.parents), path):
+                info = component.lstat()
+                kind = stat.S_ISREG if component == path else stat.S_ISDIR
+                if (
+                    not kind(info.st_mode)
+                    or trust._owner_uid(info) != 0
+                    or info.st_mode & forbidden
+                    or not os.access(component, os.X_OK, effective_ids=True)
+                ):
+                    break
+            else:
+                return str(path)
+        except (OSError, RuntimeError):
+            continue
+    raise PodmanError("trusted system Podman binary missing or not executable")
+
+
+def _capture(proc: subprocess.Popen[bytes], timeout: float, limit: int) -> tuple[bytearray, bytearray]:
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    with selectors.DefaultSelector() as selector:
+        for pipe, buffer in ((proc.stdout, stdout), (proc.stderr, stderr)):
+            if pipe is None:
+                raise PodmanError("Podman output pipe unavailable")
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ, buffer)
+        while selector.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in selector.select(left):
+                room = limit - len(key.data)
+                try:
+                    chunk = os.read(key.fd, min(65536, room + 1))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fd)
+                elif len(chunk) > room:
+                    raise PodmanError("Podman output exceeds byte limit")
+                else:
+                    key.data.extend(chunk)
+    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    return stdout, stderr
+
+
+def _execute(
+    command: list[str], timeout: float, operation: str, config: PodmanConfig | None = None
+) -> subprocess.CompletedProcess[str]:
     try:
-        return runner(
+        env = _client_env()
+        limit = config.max_output_bytes if config else _OUTPUT_LIMIT
+        if config is not None:
+            _worktree(config.worktree, config._identity)
+        proc = subprocess.Popen(  # noqa: S603 - trusted absolute executable and argv, no shell
             command,
-            shell=False,
-            timeout=timeout,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=_client_env(),
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
         )
+        try:
+            stdout, stderr = _capture(proc, timeout, limit)
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            raise
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return subprocess.CompletedProcess(command, proc.returncode, stdout.decode(), stderr.decode())
     except subprocess.TimeoutExpired:
         raise PodmanError(f"Podman {operation} timed out") from None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         raise PodmanError(f"Podman {operation} could not execute or decode output") from None
 
 
@@ -187,21 +296,18 @@ def _label(value: object) -> str:
     return value if isinstance(value, str) and re.fullmatch(r"[\w.+-]{1,80}", value) else "unknown"
 
 
-def preflight(binary: str = "podman", *, runner: Runner = subprocess.run, timeout_s: float = 5.0) -> PodmanStatus:
+def preflight(binary: str = "podman", *, timeout_s: float = 5.0) -> PodmanStatus:
     if os.geteuid() == 0:
         raise PodmanError("refusing Podman as uid 0")
     _binary_name(binary)
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise PodmanError("invalid preflight timeout")
-    executable = shutil.which(binary)
-    if not executable:
-        raise PodmanError("Podman binary missing or not executable")
-    executable = os.path.abspath(executable)
-    result = _execute([executable, "info", "--format", "json"], runner, timeout_s, "info")
+    executable = _trusted_binary(binary)
+    result = _execute([executable, "info", "--format", "json"], timeout_s, "info")
     if result.returncode:
         raise PodmanError(f"Podman info exited with status {result.returncode}")
     try:
-        data = bounded.loads(result.stdout.encode("utf-8"), 1_048_576)
+        data = bounded.loads(result.stdout.encode("utf-8"), _OUTPUT_LIMIT)
     except (ValueError, TypeError, RecursionError):
         raise PodmanError("Podman info returned malformed JSON") from None
     host = data.get("host") if isinstance(data, dict) else None
@@ -225,7 +331,8 @@ def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "p
     args = list(argv)
     if not args or any(not isinstance(arg, str) or "\0" in arg for arg in args) or not args[0].strip():
         raise PodmanError("invalid worker command")
-    source = _worktree(config.worktree)
+    source = config.worktree
+    _worktree(source, config._identity, scan=True)
     command = [
         binary,
         "run",
@@ -250,11 +357,11 @@ def build_command(config: PodmanConfig, argv: Sequence[str], *, binary: str = "p
 
 
 def run_isolated(
-    config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman", runner: Runner = subprocess.run
+    config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman"
 ) -> subprocess.CompletedProcess[str]:
-    status = preflight(binary, runner=runner)
+    status = preflight(binary)
     command = build_command(config, argv, binary=status.binary)
-    return _execute(command, runner, config.timeout_s, "run")
+    return _execute(command, config.timeout_s, "run", config)
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
