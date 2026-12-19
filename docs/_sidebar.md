@@ -81,6 +81,7 @@
 
 - [Handoff](handoff.md)
 - [The review loop](review-loop.md)
+- [Multi-framework review](multi-framework-review.md)
 - [safo-ship](ship.md)
 - [safo merge](merge.md)
 - [safo-threads](threads.md)
