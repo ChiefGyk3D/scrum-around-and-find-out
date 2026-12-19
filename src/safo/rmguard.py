@@ -126,6 +126,14 @@ _REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 # Short options of merge, pull and rebase that take a value (the rest of the cluster, else the next word).
 _SHORT_VALUE_NEXT = frozenset("sXmFoj")
 _SHORT_VALUE_ATTACHED = frozenset("SCx")
+SYSTEM_GITCONFIG = "/etc/gitconfig"
+GIT_LFS_FILTERS = frozenset(
+    {
+        ("clean", "git-lfs clean -- %f"),
+        ("smudge", "git-lfs smudge -- %f"),
+        ("process", "git-lfs filter-process"),
+    }
+)
 # Remote URLs a pull from an agent root may use: an HTTPS URL or a GitHub SSH URL. Never a helper, a path or a file.
 GIT_SAFE_URL_PREFIXES = ("https://", "git@github.com:")
 # Configuration keys (any section) that run a program, move the repository or add a transport behind a name.
@@ -135,13 +143,10 @@ GIT_CONFIG_BAD_KEYS = _names(
     askpass recurse pager editor
     """
 )
-# (section, key) pairs that run a program or a driver: a content filter, a diff or merge driver, a signing program.
+# (section, key) pairs that run a program or a driver: a diff or merge driver, a signing program.
 # Section `diff` and `merge` carry a subsection (the driver name) that is not part of the pair.
 GIT_CONFIG_BAD_PAIRS = frozenset(
     {
-        ("filter", "smudge"),
-        ("filter", "clean"),
-        ("filter", "process"),
         ("diff", "textconv"),
         ("diff", "command"),
         ("diff", "external"),
@@ -276,7 +281,7 @@ _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CON
 # GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
-    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME)(?![A-Za-z0-9_])"
+    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=))(?![A-Za-z0-9_])"
 )
 # Names that, when inherited from the guard's own environment, defeat the agent root fast path. PAGER, EDITOR, VISUAL
 # and SSH_ASKPASS are left out here (a desktop sets them for the owner) but are still caught in the command text.
@@ -389,6 +394,20 @@ _PATH_BUILD = re.compile(
     r"\.\.|\bjoin|pathlib|\bPath\b|chdir|\bcd\b|os\.path|resolve|expanduser|getcwd|\bcwd\b|\+|%|\.format|\{|"
     r"\bf[\"']|\bsprintf|\bconcat|\$|`"
 )
+
+
+def _safe_path_env(base: str) -> bool:
+    """Keep Git helpers such as git-lfs from resolving to worktree executables."""
+    path = os.environ.get("PATH")
+    if path is None:
+        return True
+    for entry in path.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            return False
+        resolved = os.path.realpath(entry)
+        if resolved == base or resolved.startswith(base + "/"):
+            return False
+    return True
 
 
 def names_zone_outside_agents(text: str, home: str) -> bool:
@@ -1528,11 +1547,11 @@ class Checker:
             return False
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
-            if _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
+            if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
                 return False
         if any(_GIT_INHERITED_BAD.match(name) for name in os.environ):
             return False
-        if not self.git_home_ok():
+        if not _safe_path_env(base) or not self.git_home_ok():
             return False
         skip = self.git_strategy_skip(sub, rest)
         if skip is None or not self.agent_git_args(sub, rest):
@@ -1566,7 +1585,7 @@ class Checker:
         xdg = os.environ.get("XDG_CONFIG_HOME")
         if xdg:
             paths.append((posixpath.join(xdg, "git", "config"), False))
-        paths.append(("/etc/gitconfig", False))
+        paths.append((SYSTEM_GITCONFIG, False))
         return paths
 
     def git_hooks_ok(self, base: str) -> bool:
@@ -1653,10 +1672,18 @@ class Checker:
             return False
 
     @staticmethod
-    def git_entry_bad(section: str, key: str, value: str, repo: bool) -> bool:
+    def git_entry_bad(section: str, sub_section: str, key: str, value: str, repo: bool) -> bool:
         """The parser folds dotted and quoted subsections into the same base section."""
         if section in ("include", "includeif") or key in GIT_CONFIG_BAD_KEYS or key.startswith("recurse"):
             return True
+        if section == "filter":
+            if repo or sub_section.lower() != "lfs":
+                return True
+            if key == "required":
+                return value != "true"
+            if value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            return (key, value) not in GIT_LFS_FILTERS
         if (section, key) in GIT_CONFIG_BAD_PAIRS:
             return True
         if section == "credential" and key == "helper":
@@ -1664,8 +1691,8 @@ class Checker:
         return repo and section == "url"
 
     def git_repo_ok(self, base: str) -> bool:
-        """The checks every agent root git command gets: the hooks folders and every configuration file (no program, no
-        filter, no include). `pull_remote_ok` judges the remote URLs on top of this."""
+        """The checks every agent root git command gets: the hooks folders and every configuration file.
+        `pull_remote_ok` judges the remote URLs on top of this."""
         if not self.git_hooks_ok(base):
             return False
         paths = self.git_config_paths(base)
@@ -1675,8 +1702,8 @@ class Checker:
             entries = self.git_config_file(path)
             if entries is None:
                 return False
-            for section, _sub_section, key, value in entries:
-                if self.git_entry_bad(section, key, value, repo):
+            for section, sub_section, key, value in entries:
+                if self.git_entry_bad(section, sub_section, key, value, repo):
                     return False
         return True
 
@@ -1846,7 +1873,7 @@ class Checker:
             if entries is None:
                 return False
             for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, key, value, repo):
+                if self.git_entry_bad(section, sub_section, key, value, repo):
                     return False
                 if section == "url":
                     if key not in ("insteadof", "pushinsteadof") or not sub_section.startswith(GIT_SAFE_URL_PREFIXES):

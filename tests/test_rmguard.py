@@ -645,6 +645,8 @@ def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tree:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(tmp_path.resolve() / "etc-gitconfig"))
     return Tree(tmp_path.resolve())
 
 
@@ -717,6 +719,36 @@ def test_daybreak_r1_inherited_environment_blocks_the_fast_path(
     monkeypatch.setenv(name, "/x/y")
     assert tree.check("git merge origin/main") is not None
     assert tree.check("git pull") is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "PATH=.:/usr/bin:/bin git checkout main",
+        "export PATH=.:$PATH && git merge origin/main",
+        "PATH=/usr/bin:/bin git checkout main",
+        "export PATH+=:/bin && git checkout main",
+    ],
+)
+def test_agent_root_git_blocks_path_assignments(command: str, tree: Tree) -> None:
+    assert tree.check(command) is not None
+
+
+@pytest.mark.parametrize("path", [":/usr/bin", ".:/usr/bin", "bin:/usr/bin", "/usr/bin:", "/bin:./bin"])
+def test_agent_root_git_blocks_relative_search_paths(path: str, tree: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", path)
+    assert tree.check("git checkout main") is not None
+
+
+def test_agent_root_git_checks_resolved_search_paths(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    alias = Path(tree.home) / "alias"
+    alias.symlink_to(tree.root / "sub")
+    for entry in (tree.root, tree.root / "sub", alias):
+        monkeypatch.setenv("PATH", f"/usr/bin:{entry}")
+        assert tree.check("git checkout main") is not None, entry
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert tree.check("git checkout main") is None
+    assert tree.check("git checkout -- PATH") is None
 
 
 @pytest.mark.parametrize("command", AGENT_ROOT_GIT_BLOCKED)
@@ -863,6 +895,44 @@ def test_daybreak_r2_program_running_config_is_blocked_for_every_command(block: 
     tree.config.write_text(tree.config.read_text() + block)
     for command in ("git checkout main", "git merge origin/main", "git pull origin", "git stash"):
         assert tree.check(command) is not None, command
+
+
+def test_system_lfs_filters_are_allowed(tree: Tree) -> None:
+    Path(rmguard.SYSTEM_GITCONFIG).write_text(
+        '[filter "lfs"]\n'
+        "clean = git-lfs clean -- %f\n"
+        "smudge = git-lfs smudge -- %f\n"
+        "process = git-lfs filter-process\n"
+        "required = true\n"
+    )
+    assert tree.check("git checkout main") is None
+    assert tree.check("git pull origin") is None
+
+
+def test_quoted_user_lfs_filter_is_allowed(tree: Tree) -> None:
+    (Path(tree.home) / ".gitconfig").write_text('[filter "LFS"]\nclean = "git-lfs clean -- %f"\n')
+    assert tree.check("git checkout main") is None
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '[filter "lfs"]\nclean = sh -c id\n',
+        '[filter "evil"]\nclean = git-lfs clean -- %f\n',
+        '[filter "lfs"]\nclean = ""git-lfs clean -- %f""\n',
+        '[filter "lfs"]\nother = git-lfs clean -- %f\n',
+        '[filter "lfs"]\nrequired = false\n',
+    ],
+)
+def test_unapproved_system_filters_are_blocked(tree: Tree, config: str) -> None:
+    Path(rmguard.SYSTEM_GITCONFIG).write_text(config)
+    assert tree.check("git checkout main") is not None
+
+
+@pytest.mark.parametrize("entry", ["clean = git-lfs clean -- %f", "required = true"])
+def test_repo_lfs_filters_are_blocked(tree: Tree, entry: str) -> None:
+    tree.config.write_text(tree.config.read_text() + f'[filter "lfs"]\n{entry}\n')
+    assert tree.check("git checkout main") is not None
 
 
 def test_daybreak_r2_worktree_config_is_checked(tree: Tree) -> None:

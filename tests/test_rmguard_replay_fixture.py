@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+import safo.rmguard as rmguard
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -83,6 +85,7 @@ def test_replay_counts_and_blocks_over_the_fixture(
 ) -> None:
     # #1183 requires a real .git directory at the recorded cwd. Replay a copy under an isolated home.
     home = tmp_path.resolve()
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(home / "etc-gitconfig"))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for name in list(os.environ):
