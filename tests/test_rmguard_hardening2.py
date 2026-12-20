@@ -172,7 +172,7 @@ CASE_3_ALLOWED = [
     "git format-patch -o {agent}/work/patches -1",
     "git bundle create {new} HEAD",
     "git config -f {mine} a.b c",
-    "git -C {agent}/work log --output=mine.log",
+    # The verified agent repository case lives in test_rmguard.py with the Tree fixture.
 ]
 
 

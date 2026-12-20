@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+import safo.rmguard as rmguard
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +29,7 @@ rmguard_replay = load_tool("rmguard_replay")
 
 FIXTURE_DIR = ROOT / "tests" / "data" / "rmguard_replay"
 FAKE_HOME = "/home/dev"
-FIXTURE_FLOOR = 8  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
+FIXTURE_FLOOR = 11  # lines in the fixture; the same number is pinned in tools/guard_fix_gate.json
 
 # Private-looking text that must never be committed in a fixture. Each entry is (name, pattern).
 PRIVATE = {
@@ -78,14 +81,32 @@ def test_the_sanitization_check_passes_the_placeholders() -> None:
 
 
 def test_replay_counts_and_blocks_over_the_fixture(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("HOME", FAKE_HOME)
-    assert rmguard_replay.main(["--projects", str(FIXTURE_DIR)]) == 0
+    # #1183 requires a real .git directory at the recorded cwd. Replay a copy under an isolated home.
+    home = tmp_path.resolve()
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(home / "etc-gitconfig"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    for name in list(os.environ):
+        if name.startswith("GIT_") or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
+            monkeypatch.delenv(name)
+    (home / ".local/share/example-dev/agents/worker-a/.git").mkdir(parents=True)
+    projects = home / "projects"
+    for path in fixture_files():
+        copy = projects / path.relative_to(FIXTURE_DIR)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(path.read_text(encoding="utf-8").replace(FAKE_HOME, str(home)), encoding="utf-8")
+
+    assert rmguard_replay.main(["--projects", str(projects)]) == 0
     out = capsys.readouterr().out
-    assert "total Bash commands: 5\n" in out
-    assert "evaluated (a delete word, a character that can build one, or a zone): 3\n" in out
-    assert "blocked: 2 (2 distinct)\n" in out
+    assert "total Bash commands: 8\n" in out
+    assert "evaluated (a delete word, a character that can build one, or a zone): 6\n" in out
+    assert "blocked: 4 (4 distinct)\n" in out
+    assert "switch -c feat/test" not in out
+    assert "worktree remove" in out
+    assert "gpg.ssh.defaultKeyCommand" in out
     assert "internal errors: 0 " in out
     assert "a glob inside a shared dev directory" in out
     assert "removal of a shared dev directory or one of its parents" in out
