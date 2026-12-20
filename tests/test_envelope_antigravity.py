@@ -389,6 +389,8 @@ def test_swarm_add_resolves_inherit_to_the_host_model() -> None:
     assert action(payload, "claude-opus-5-5").dispatch_model == "opus"
     assert action(payload, "Claude Sonnet 5.5 (Medium)").dispatch_model == "sonnet"
     assert action(payload, "Gemini 3.1 Pro (High)").dispatch_model == "Gemini 3.1 Pro (High)"
+    for host in ("Gemini 3 Ultra", "gemini-3-opus", "flash", "gemini-3.1-pro"):
+        assert action(payload, host).dispatch_model == host
     assert action(payload, "mystery-model").dispatch_model == "mystery-model"
     assert action(payload, "").dispatch_model == "inherit"
     assert action(payload, None).dispatch_model == "inherit"
@@ -396,7 +398,14 @@ def test_swarm_add_resolves_inherit_to_the_host_model() -> None:
     assert action(explicit, "opus").dispatch_model == "flash"
     sub = pre_tool_fixture("invoke_subagent", {"Prompt": "p", "Model": "inherit"})
     assert action(sub, "opus").dispatch_model == "opus"
-    assert action(pre_tool_fixture("invoke_subagent", {"Prompt": "p"}), "opus").dispatch_model is None
+
+
+def test_invoke_subagent_omitted_model_inherits_host() -> None:
+    payload = pre_tool_fixture("invoke_subagent", {"Prompt": "p"})
+    payload.pop("modelName", None)
+    assert action(payload).dispatch_model == "inherit"
+    assert action(payload, "opus").dispatch_model == "opus"
+    assert action(payload, "gemini-4-hydrogen-low").dispatch_model == "gemini-4-hydrogen-low"
 
 
 def test_swarm_add_validates_every_key() -> None:
@@ -528,6 +537,38 @@ def test_run_workflow_is_dispatch_and_inherits_the_model() -> None:
         assert action(pre_tool_fixture("run_workflow", args)).kind == "unknown", args
 
 
+def test_workflow_accepts_only_documented_keys() -> None:
+    assert run_workflow(Script=CLEAN_SCRIPT, Args=["x"], Cwd="/work", WaitMsBeforeAsync=100).kind == "dispatch"
+    assert run_workflow(Script=CLEAN_SCRIPT, Extra=None).kind == "unknown"
+
+
+def test_workflow_rejects_ambiguous_sources_before_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    reader = Mock(return_value=CLEAN_SCRIPT)
+    monkeypatch.setattr(antigravity, "_read_script_path", reader)
+    for script in (None, "", CLEAN_SCRIPT):
+        assert run_workflow(Script=script, ScriptPath="/work/script.py").kind == "unknown"
+    assert run_workflow(Script=CLEAN_SCRIPT, ScriptPath=None).kind == "unknown"
+    assert run_workflow(ScriptPath="/work/script.py", Extra=True).kind == "unknown"
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "script",
+    (
+        "import os as host; host.system('true')",
+        "import math",
+        "from math import sqrt",
+        "obj.agent('x')",
+        "obj.print(1)",
+        "other('x')",
+        "print = other; print(1)",
+        "def agent(): pass",
+    ),
+)
+def test_workflow_allows_only_direct_primitive_calls(script: str) -> None:
+    assert run_workflow(Script=script).kind == "unknown"
+
+
 @pytest.mark.parametrize(
     "script",
     (
@@ -551,6 +592,35 @@ def test_run_workflow_is_dispatch_and_inherits_the_model() -> None:
 )
 def test_run_workflow_rejects_indirect_dispatch_and_dynamic_arguments(script: str) -> None:
     assert run_workflow(Script=script).kind == "unknown"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        'jobs = [{"model": "flash"}]; jobs[0]["model"] = "o" + "pus"; parallel(jobs)',
+        'job = {}; alias = job; alias["model"] = "pro"; parallel([job])',
+        'job = {}; other = job.model = "flash"',
+        "a, jobs[0] = pair",
+        "a, *rest = jobs",
+        'for job["model"] in models: pass',
+        'parallel([{} | {"model": "flash"}])',
+        'job = {"model": "flash"}; parallel([job | overrides])',
+        "parallel([(job := {})])",
+        "parallel([{k: v for k, v in pairs}])",
+        "parallel([job for job in jobs])",
+        "parallel({job for job in jobs})",
+        "parallel(job for job in jobs)",
+        'parallel([{"model": f"flash"}])',
+        'parallel([dict([("model", target)])])',
+    ],
+)
+def test_workflow_rejects_mutation_and_dynamic_specs(script: str) -> None:
+    assert run_workflow(Script=script).kind == "unknown"
+
+
+def test_workflow_literal_jobs_keep_their_models() -> None:
+    script = 'jobs = [{"model": "flash"}, dict(Model="pro")]; parallel(jobs)'
+    assert run_workflow(Script=script).extra_models == ("flash", "pro")
 
 
 def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
@@ -590,6 +660,10 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
         assert run_workflow(Script=script).kind == "unknown", script
     for script in (
         CLEAN_SCRIPT,
+        "jobs = [agent('x'), agent('y')]\nparallel(jobs)",
+        "pipeline([agent('x')])",
+        "invoke_subagent('x')",
+        "swarm('x')",
         "agent('x', model='gemini-3.1-pro')\nparallel([agent('y', Model='pro')])",
         "print(dict(Model='flash'))",
         "agent('x')",

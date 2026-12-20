@@ -809,7 +809,12 @@ def test_native_orchestration_tool_translation() -> None:
     assert "safo_client" not in event
     assert event["tool_input"]["prompt"] == "b" and event["tool_input"]["model"] == "flash"
     add = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b"})
+    # Use the allowlisted Gemini v4 host model when present. A missing host keeps `inherit`.
     event = agyhook.translate_payload("pre-tool", add, {})
+    assert event is not None and event["tool_input"]["model"] == "gemini-4-hydrogen-low"
+    no_host = add.copy()
+    del no_host["modelName"]
+    event = agyhook.translate_payload("pre-tool", no_host, {})
     assert event is not None and event["tool_input"]["model"] == "inherit"
     # A concrete host model replaces `inherit` before the guard sees the call.
     event = agyhook.translate_payload("pre-tool", add, {"SAFO_MODEL": "claude-opus-5-5"})
@@ -818,6 +823,12 @@ def test_native_orchestration_tool_translation() -> None:
     assert event is not None and event["tool_input"]["model"] == "sonnet"
     flow = pre_tool_payload("run_workflow", {"Script": "x = 1"})
     event = agyhook.translate_payload("pre-tool", flow, {})
+    assert event is not None
+    assert event["tool_input"]["model"] == "gemini-4-hydrogen-low"
+    assert event["tool_input"]["prompt"] == "x = 1"
+    no_host = flow.copy()
+    del no_host["modelName"]
+    event = agyhook.translate_payload("pre-tool", no_host, {})
     assert event is not None
     assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "x = 1"
     event = agyhook.translate_payload("pre-tool", flow, {"SAFO_MODEL": "opus"})

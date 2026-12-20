@@ -667,7 +667,7 @@ def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | No
         return (None, False)
 
 
-def is_clearly_ungated(model: str) -> bool:
+def is_clearly_ungated(model: object) -> bool:
     """Recognize only the supported ungated aliases and versioned model names."""
     if not isinstance(model, str) or not model.isascii():
         return False
@@ -679,9 +679,17 @@ def is_clearly_ungated(model: str) -> bool:
 
 
 ANTIGRAVITY_CLIENT = "antigravity-cli"
-ANTIGRAVITY_ALIASES = frozenset({"inherit", "flash", "flash_lite", "pro"})
-_GEMINI_ID = re.compile(r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?")
-_GEMINI_NAME = re.compile(r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?")
+ANTIGRAVITY_ALIASES = frozenset({"flash", "flash_lite", "pro"})
+_GEMINI_V4_FAMILY = r"(?:neon|carbon|helium|hydrogen)"
+_GEMINI_V4_EFFORT = r"(?:low|medium|high|xhigh)"
+_GEMINI_ID = re.compile(
+    r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?"
+    rf"|gemini-4-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
+)
+_GEMINI_NAME = re.compile(
+    r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?"
+    rf"|gemini (?:4 )?{_GEMINI_V4_FAMILY}(?: \({_GEMINI_V4_EFFORT}\))?"
+)
 
 
 def antigravity_model(model: object) -> bool:
@@ -708,10 +716,12 @@ def potentially_gated(
     model = raw.strip().lower() if isinstance(raw, str) else ""
     if model in policy[1]:
         return True
-    if client == ANTIGRAVITY_CLIENT and model == "inherit" and (policy[1] or policy[0] == "invalid"):
-        # `inherit` is the lead's own model, which the hook cannot see: any gating policy must be consulted for it.
+    if client == ANTIGRAVITY_CLIENT and model == "inherit":
+        # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
         return True
     alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
+    if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
+        return True
     if doc is None:
         return not (is_clearly_ungated(model) or alias)
     agents = known_agents(doc, model) if model else []
@@ -740,7 +750,7 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     if not isinstance(models, list) or not models:
         return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
     for model in models:
-        if not antigravity_model(model) or model.strip().lower() == "inherit" or names_cyber_tier(model):
+        if not antigravity_model(model) or names_cyber_tier(model):
             return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
         if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
             return Verdict(
@@ -774,8 +784,22 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    gemini = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
-    unknown = (bool(raw) and not agents and not gemini) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    known = bool(agents)
+    if client == ANTIGRAVITY_CLIENT:
+        # Only registered Sonnet and Haiku hosts can also use Claude routing.
+        known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+    if client == ANTIGRAVITY_CLIENT and not known:
+        return Verdict(
+            (UNKNOWN_MODEL, "approval-required"),
+            ("Supply a concrete, approved Antigravity dispatch model.",),
+            "unknown",
+            False,
+            False,
+            gate_warn_deny=True,
+            gate_block_deny=True,
+            gate_evaluated=True,
+        )
+    unknown = (bool(raw) and not known) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()

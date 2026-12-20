@@ -53,7 +53,7 @@ READ_ONLY_TOOLS = (
 SWARM_READ_ONLY_TOOLS = ("post_message", "read_board", "swarm_wait")
 SWARM_READ_ONLY_ACTIONS = ("status", "models")
 _FORBIDDEN_WORKFLOW_MODEL = re.compile(r"(?<![a-z0-9])(opus|fable|gpt-6-sol)(?![a-z0-9])", re.IGNORECASE)
-RUN_WORKFLOW_KEYS = ("Description", "Script", "ScriptPath")
+RUN_WORKFLOW_KEYS = frozenset({"Description", "Script", "ScriptPath", "Args", "Cwd", "WaitMsBeforeAsync"})
 MAX_SCRIPT_BYTES = 262_144
 # Names a workflow script may never use: each one builds a model name or a call at run time, past this check.
 _FORBIDDEN_SCRIPT_NAMES = frozenset(
@@ -86,7 +86,7 @@ _FORBIDDEN_SCRIPT_NAMES = frozenset(
         "breakpoint",
     ]
 )
-_DISPATCH_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm"})
+_WORKFLOW_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent", "swarm", "print", "dict"})
 _MODEL_KEYS = frozenset({"model", "Model"})
 SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
 SWARM_MODEL_KEYS = frozenset({"action", "name", "model"})
@@ -101,18 +101,13 @@ def _host_model(host_model: str | None) -> str:
     """The model `inherit` stands for. A concrete host model replaces the symbol so the approval and pace rules see
     it; a Claude family name is reduced to its agent name (`opus`, `sonnet`, `haiku`) and anything else concrete is
     passed on as is, where the dispatch rules refuse a name they do not know. No host model keeps `inherit`."""
-    from safo import hooks
-
     if not isinstance(host_model, str) or not host_model.strip():
         return "inherit"
     raw = host_model.strip()
-    if hooks.antigravity_model(raw):
-        return raw
     lowered = raw.lower()
+    # Keep even unrecognized Gemini names intact for dispatch validation before matching Claude family tokens.
     if lowered.startswith("gemini"):
-        # A Gemini build name the alias table does not list: still the symbolic lead model, which the approval policy
-        # is consulted for (see hooks.potentially_gated).
-        return "inherit"
+        return raw
     for family in ("opus", "sonnet", "haiku"):
         if re.search(rf"(?<![a-z0-9]){family}(?![a-z0-9])", lowered):
             return family
@@ -126,9 +121,7 @@ def _resolve_model(model: object, host_model: str | None) -> str:
 
 
 def _invoke_model(model: object, host_model: str | None) -> str | None:
-    if isinstance(model, str) and model.strip().lower() == "inherit":
-        return _host_model(host_model)
-    return string(model)
+    return _resolve_model(model, host_model) if model is None or isinstance(model, str) else None
 
 
 def _read_script_path(path: object) -> str | None:
@@ -179,10 +172,6 @@ def _read_script_path(path: object) -> str | None:
         return None
 
 
-def _forbidden_name(name: str) -> bool:
-    return any(part.startswith("__") or part in _FORBIDDEN_SCRIPT_NAMES for part in name.split("."))
-
-
 def _script_models(source: str) -> list[str] | None:
     """Collect approved literal models, rejecting indirect dispatch, unpacking and computed dictionary keys."""
     from safo import cyber_tier, hooks
@@ -204,18 +193,34 @@ def _script_models(source: str) -> list[str] | None:
     # Match the exact expression so one direct call cannot authorize another reference to the same name.
     callees = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
     for node in ast.walk(tree):
+        # Workflow primitives are supplied by the runtime. Only allow statements that cannot introduce
+        # imports, decorators or bindings outside the Name checks below.
+        if isinstance(node, ast.stmt) and not isinstance(node, (ast.Expr, ast.Assign, ast.If, ast.For, ast.Pass)):
+            return None
+        # Assignments and loop targets may bind names, never mutate an existing job through an alias.
+        if isinstance(node, (ast.Assign, ast.For)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, (ast.Tuple, ast.List)):
+                    if not all(isinstance(item, ast.Name) for item in target.elts):
+                        return None
+                elif not isinstance(target, ast.Name):
+                    return None
+        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return None
         if isinstance(node, (ast.Name, ast.Attribute)):
             name = node.id if isinstance(node, ast.Name) else node.attr
-            if _forbidden_name(name) or (name in _DISPATCH_CALLS and node not in callees):
+            if name.startswith("__") or name in _FORBIDDEN_SCRIPT_NAMES:
                 return None
-        if isinstance(node, ast.ImportFrom) and _forbidden_name(node.module or ""):
-            return None
-        if isinstance(node, ast.alias) and (
-            _forbidden_name(node.name) or _forbidden_name(node.asname or "") or node.name == "*"
-        ):
-            return None
+            if name in _WORKFLOW_CALLS and node not in callees:
+                return None
         if isinstance(node, ast.Call):
-            if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _WORKFLOW_CALLS:
+                return None
+            # Positional mappings or pairs can supply model keys outside the literal checks.
+            if node.func.id == "dict" and node.args:
                 return None
             if any(isinstance(arg, ast.Starred) for arg in node.args):
                 return None
@@ -387,8 +392,8 @@ def _run_workflow(args: dict[str, Any], malformed: bool, cwd: str | None, host_m
     from safo import cyber_tier, hooks
 
     unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
-    has_script, has_path = args.get("Script") is not None, args.get("ScriptPath") is not None
-    if malformed or has_script == has_path:
+    has_script, has_path = "Script" in args, "ScriptPath" in args
+    if malformed or not RUN_WORKFLOW_KEYS.issuperset(args) or has_script == has_path:
         return unknown
     description = args.get("Description")
     if description is not None and not _nonempty(description):
@@ -403,6 +408,8 @@ def _run_workflow(args: dict[str, Any], malformed: bool, cwd: str | None, host_m
         except UnicodeEncodeError:
             return unknown
     else:
+        if not _nonempty(args["ScriptPath"]):
+            return unknown
         loaded = _read_script_path(args["ScriptPath"])
         if loaded is None or not loaded.strip():
             return unknown
