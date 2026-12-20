@@ -31,7 +31,7 @@ BLOCKED = [
     pytest.param(": ${A:->\\\n(rm -rf /tmp/claude-example)}", "/", id="continued-process-out"),
     pytest.param(": ${A:-$\\\n(rm -rf /tmp/claude-example)}", "/", id="continued-parameter-command"),
     pytest.param("$\\\n(rm -rf /tmp/claude-example)", "/", id="continued-command"),
-    pytest.param(": \"$\\\n(rm -rf /tmp/claude-example)\"", "/", id="continued-double-quoted"),
+    pytest.param(': "$\\\n(rm -rf /tmp/claude-example)"', "/", id="continued-double-quoted"),
     pytest.param(": $\\\n{A:-<(rm -rf /tmp/claude-example)}", "/", id="continued-brace"),
     pytest.param("r\\\nm -rf /tmp/claude-example", "/", id="continued-word"),
     pytest.param(": ${A:-<(rm -rf /tmp/claude-example)}", "/", id="parameter-process-in"),
@@ -325,7 +325,7 @@ def test_continuation_literals_keep_their_contents() -> None:
 
 
 def test_parameter_queues_commands_in_order_without_recursing() -> None:
-    body = r'\}$(echo first)${B:-`echo second`}$((1 + $(echo 2)))'
+    body = r"\}$(echo first)${B:-`echo second`}$((1 + $(echo 2)))"
     scanner = rmguard.Scanner(': "' + "${A:-" * 1500 + body + "}" * 1500 + '"', HOME)
     scanner.run()
     assert scanner.nested == ["echo first", "echo second", "echo 2"]
