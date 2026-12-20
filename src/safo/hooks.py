@@ -34,7 +34,7 @@ from typing import Any
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
-from safo.cyber_tier import may_use_cyber_tier
+from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsSource, findings
 from safo.guardlog import (
@@ -571,8 +571,11 @@ def _pace_mode() -> str:
     return decision.mode if decision is not None else "unknown"
 
 
-def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:
+def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any], client: str = "claude-code") -> bool:
     agents = known_agents(doc, model) if model else []
+    if not agents and client == ANTIGRAVITY_CLIENT and antigravity_model(model):
+        # A Gemini dispatch spends no Claude Code quota, so Claude pace-routing does not apply to it.
+        return False
     return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
@@ -664,7 +667,7 @@ def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | No
         return (None, False)
 
 
-def is_clearly_ungated(model: str) -> bool:
+def is_clearly_ungated(model: object) -> bool:
     """Recognize only the supported ungated aliases and versioned model names."""
     if not isinstance(model, str) or not model.isascii():
         return False
@@ -675,20 +678,56 @@ def is_clearly_ungated(model: str) -> bool:
     )
 
 
+ANTIGRAVITY_CLIENT = "antigravity-cli"
+ANTIGRAVITY_ALIASES = frozenset({"flash", "flash_lite", "pro"})
+_GEMINI_V4_FAMILY = r"(?:neon|carbon|helium|hydrogen)"
+_GEMINI_V4_EFFORT = r"(?:low|medium|high|xhigh)"
+_GEMINI_ID = re.compile(
+    r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?"
+    rf"|gemini-[4]-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
+)
+_GEMINI_NAME = re.compile(
+    r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?"
+    rf"|gemini (?:4 )?{_GEMINI_V4_FAMILY}(?: \({_GEMINI_V4_EFFORT}\))?"
+)
+
+
+def antigravity_model(model: object) -> bool:
+    """True for an Antigravity Gemini alias, approved Gemini model id or display name. Anything else (Opus, cyber-tier
+    names, arbitrary text, non-ASCII, non-strings) is False. Only the antigravity-cli client may call this."""
+    if not isinstance(model, str) or not model.isascii():
+        return False
+    lowered = " ".join(model.strip().lower().split())
+    return (
+        lowered in ANTIGRAVITY_ALIASES
+        or _GEMINI_ID.fullmatch(lowered) is not None
+        or _GEMINI_NAME.fullmatch(lowered) is not None
+    )
+
+
 def potentially_gated(
-    tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
+    tool_input: Mapping[str, Any],
+    doc: AgentsFile | None,
+    policy: tuple[str, frozenset[str]],
+    client: str = "claude-code",
 ) -> bool:
     """Conservatively classify dispatches whose effective model may require approval."""
     raw = tool_input.get("model")
     model = raw.strip().lower() if isinstance(raw, str) else ""
     if model in policy[1]:
         return True
+    if client == ANTIGRAVITY_CLIENT and model == "inherit":
+        # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
+        return True
+    alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
+    if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
+        return True
     if doc is None:
-        return not is_clearly_ungated(model)
+        return not (is_clearly_ungated(model) or alias)
     agents = known_agents(doc, model) if model else []
     if agents:
         return any(agent.approval_required for agent in agents)
-    return model not in ("sonnet", "haiku")
+    return model not in ("sonnet", "haiku") and not alias
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -704,6 +743,22 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
+def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str, frozenset[str]]) -> Verdict | None:
+    """Switches and inner calls have no independent brief to authorize a gated model."""
+    if policy[0] == "invalid":
+        return Verdict(("approval-unavailable",), ("The approval policy is unavailable.",), "", False, False)
+    if not isinstance(models, list) or not models:
+        return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
+    for model in models:
+        if not antigravity_model(model) or names_cyber_tier(model):
+            return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
+        if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
+            return Verdict(
+                ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
+            )
+    return None
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -716,6 +771,7 @@ def check_dispatch(
     pace_mode_override: str | None = None,
     *,
     confirmed_outage: bool = False,
+    client: str = "claude-code",
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -728,14 +784,33 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    known = bool(agents)
+    if client == ANTIGRAVITY_CLIENT:
+        # Only registered Sonnet and Haiku hosts can also use Claude routing.
+        known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+    if client == ANTIGRAVITY_CLIENT and not known:
+        return Verdict(
+            (UNKNOWN_MODEL, "approval-required"),
+            ("Supply a concrete, approved Antigravity dispatch model.",),
+            "unknown",
+            False,
+            False,
+            gate_warn_deny=True,
+            gate_block_deny=True,
+            gate_evaluated=True,
+        )
+    unknown = (bool(raw) and not known) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()
     method = effective_method(hooks, count)
     floor, policy_models = approval_policy()
+    if client == ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        denial = antigravity_model_denial(doc, tool_input["extra_models"], (floor, policy_models))
+        if denial is not None:
+            return denial
     policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
-    potential = potentially_gated(tool_input, doc, (floor, policy_models))
+    potential = potentially_gated(tool_input, doc, (floor, policy_models), client)
     downgrade_blocked = floor == "key" and method == "token"
     if downgrade_blocked:
         method = "key"
@@ -812,7 +887,7 @@ def check_dispatch(
     pace_route_error = False
     try:
         pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
-        claude = _claude_dispatch(doc, raw, tool_input)
+        claude = _claude_dispatch(doc, raw, tool_input, client)
         raw_type = tool_input.get("subagent_type")
         # A missing or non-text type is the Agent tool's default, general-purpose: the hook always cross-checks.
         subagent_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "general-purpose"

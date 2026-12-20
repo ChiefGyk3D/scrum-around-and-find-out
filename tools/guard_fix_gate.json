@@ -4,7 +4,7 @@
       "name": "rmguard",
       "guards": ["src/safo/rmguard.py"],
       "companions": ["tests/test_rmguard*.py"],
-      "corpus": {"path": "tests/data/rmguard_replay/*/*.jsonl", "kind": "jsonl", "floor": 8}
+      "corpus": {"path": "tests/data/rmguard_replay/*/*.jsonl", "kind": "jsonl", "floor": 11}
     },
     {
       "name": "dispatch-guard",
