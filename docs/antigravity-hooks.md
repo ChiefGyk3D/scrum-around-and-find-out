@@ -39,7 +39,7 @@ The shim supplies Claude-compatible identity fields to guards such as `lead-role
 ## Payload translation
 
 - `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
-  - `update_focus` requires exactly `{}` in `toolCall.args`. The adapter classifies any field, missing arguments, or a non-object value as `unknown`. The tool name must match exactly.
+  - `update_focus` requires an exact empty `{}` `args` object in `toolCall`. The adapter classifies any field, missing arguments, or a non-object value as `unknown`. The tool name must match exactly.
   - `search_web` and `read_url_content` are read-only. Native `web_fetch` and `curl` remain unmapped. A `curl` command in `run_command` goes through the shell guards.
 - `PreToolUse` + `unknown` (unmapped) tools -> denied fail-closed immediately (`{"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}`, exit `0`).
 - `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer in `0..500`, rejecting negative numbers and booleans).
