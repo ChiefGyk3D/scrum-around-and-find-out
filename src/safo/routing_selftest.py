@@ -72,6 +72,7 @@ CASES = (
         "C",
         subagent_type="implementer",
     ),
+    Case("live-host", "lockdown", "class: live-host", "sonnet", "allow", (), "C", subagent_type="implementer"),
     Case("type-reviewer", "normal", "class: second-review", "sonnet", "allow", (), "C", subagent_type="reviewer"),
     Case(
         "type-unlisted",
@@ -100,9 +101,12 @@ PINNED_ROUTES = {
     "public-copy": ("X", "X", "X", "X", "X"),
     "text-local": ("L", "L", "L", "L", "L"),
     "implementer-specified": ("C", "X", "X", "X", "X"),
+    "implementer-network": ("C", "C", "C", "C", "C"),
+    "implementer-security": ("C", "X", "X", "X", "X"),
     "second-review": ("C", "X", "X", "X", "X"),
     "mechanical": ("C", "C", "C", "L", "X"),
     "design-judgment": ("C", "C", "C", "C", "C"),
+    "live-host": ("C", "C", "C", "C", "C"),
     "web-read": ("C", "C", "C", "C", "C"),
     "merge-ci-wait": ("S", "S", "S", "S", "S"),
 }
@@ -111,7 +115,7 @@ DOC = AgentsFile(
     (),
     (),
     (),
-    hooks=Hooks(approval_token=TEST_TOKEN),
+    hooks=Hooks(approval_token=TEST_TOKEN, approval_method="token"),
 )
 
 

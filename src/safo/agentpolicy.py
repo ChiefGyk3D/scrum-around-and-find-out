@@ -78,6 +78,7 @@ POLICY: Mapping[str, RolePolicy] = {
 # Adapter tables for the Codex command line (the only adapter today).
 CODEX_CLASS_ROLE: Mapping[str, str] = {
     "copy": "reader",
+    "web": "reader",
     "review": "reviewer",
     "security": "reviewer",
     # Reports about security work are security work (#721): same read-only role as the review itself.

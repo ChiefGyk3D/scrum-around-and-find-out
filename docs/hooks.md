@@ -11,11 +11,18 @@ approval token, and that includes a model that a prompt injection has talked int
 | `safo-guard` (or `python3 -m safo.guard`) | PreToolUse, matcher `Agent\|Task\|Bash` | The guard's own entry point, the command `install` writes (see [The guard's own entry point](#the-guards-own-entry-point)). Checks each subagent brief against four rules (below), and each Bash call of the lead against the lead-never-waits rule (the fifth). Two more rules cover Gemini (the sixth and seventh, which deny in every mode). A rerun of `install` moves an older `Agent\|Task` matcher to this one. |
 | `safo-merge-hint` | PreToolUse (Bash) | Advises using `safo-ship` and `safo-threads` for direct `gh pr merge` commands; always allows the command. |
 | `safo hooks mode warn\|block` | none | `warn` reports a broken rule and allows the dispatch (the default); `block` denies it. |
+| `safo hooks key-gate-active` | none | Read-only probe: succeeds only with the effective key method, a valid policy, an installed dispatch guard, and a readable non-empty key roster. Success prints `key-gate-active: yes` on standard output; failures print no standard output and give one reason on standard error. |
 | `safo hooks status [--session ID --agents PATH] [--settings PATH]` | none | Which form of the guard hook is installed (`new`, `legacy`, `mixed`, `absent`, `ineffective`, `unknown`), the mode, the retained counts, the health of the hooks and of the last probe. |
 
 A new top-level `safo` command (a new mode) must also be added to the `TOP_LEVEL_COMMANDS` tuple in `src/safo/modes/hooks.py`. The guard reads that tuple instead of importing the mode registry, so a command missing from it is read as a stray word after `hooks`. A test (`test_the_static_top_level_commands_match_the_real_registry`) fails when the tuple and the registry differ. The tuple is guard code: change it only with the owner's explicit OK (see [`safo-wait-ci`](ship.md)).
 
 The probe also runs the runner's read-only status command when `SAFO_RUNNER_STATUS` is set (a command line, no shell, 8 s; for example `ssh <host> status`). Exit 0 is reachable, exit 75 is busy (retry or wait, no notice), any other exit, a command that cannot start or a timeout is not seen. Unset or blank means not applicable, never an error. When the local LLM or the runner is not seen, the session line tells the owner to be told that turn, before troubleshooting or any workaround, and to be asked four choices: yes (continue without it, temporary, scoped to named tasks), no, retry, troubleshoot. A hook line is not approval (#462).
+
+A fresh unreachable probe also emits the NOT SEEN reminder for each Agent, Task, and Bash call, including a clean dispatch.
+
+The text of an Agent brief is read with the same rules as a Bash command, except for one: the rule that needs no provider word on the page (a risk option or action on a line whose command is built by an expansion) becomes an adjacency rule, so `$HOME`, backticks or a regex in a sentence are not a command (#1059). In a brief, a line is blocked when a word built at run time (an expansion, a brace list, a command substitution, a backtick span, a spliced quote) is directly followed by a risk option or action; when a built word and a risk option (`--paid`, `--approval`, `--max-usd`, `--cap`, `--job`) are anywhere on the same line, in either order (`set -- --paid; "$BIN" "$@"`), or a `--` word is itself built or spliced beside one; or when a risk option or action sits inside the built word (`$(approve)`). Risk options are matched both as written and after every quote and backslash is removed, so `--pa"i"d` counts as `--paid`; a built word is still found on the line as written, and the adjacency check for a bare action also runs on the dequoted line, so `$BIN as"k"` counts as `$BIN ask`. Expansions glued inside an action word are collapsed too: `$'..'` and `$".."` become their text and any other glued expansion (`${E}`, `$(..)`, `$X`, a backtick span, a brace list) may stand for any letters, so `$BIN a$'s'k`, `$BIN a${E}sk` and `$BIN as$X` count as `$BIN ask`; a sentence such as "use $BIN as$HOME today" is blocked, an accepted fail-closed cost. Not read, and stated residuals: a variable that holds the whole option (`$BIN $FLAG`), and single-dash forms assembled at run time (`-$X`, `$(echo -- paid)`). A bare action word after the built word counts only when adjacent, so "use $VAR then ask the team" passes and `use $VAR ask` does not. A sentence that holds both an expansion and a risk option, such as "Keep $HOME in the docs for --job scheduling.", is blocked: an accepted fail-closed cost, with no context logic to rescue it. Nothing in a denial repeats brief text: it names the line and the length of the matched word. More residuals that are not read: arithmetic `$((..))` and process-substitution `<(..)` forms, a risk word on another physical line than the built word, and a risk word spelled with a shell glob (`[p]aid` where a file named `paid` exists), which the Bash path does not read either. Everything that names the provider (the wrapper, the broker client, the vendor host, an SDK, the paid config) is still caught by the other rules.
+
+Each guarded Agent, Task and Bash call repeats the owner notice while a fresh probe confirms the local LLM is unreachable; it stops when the probe reports recovery (#911). For Bash calls, the reminder follows the decision checks only on an allow; a denial carries no reminder. The lookup is best effort, uses at most 1.5 seconds and at most a third of the remaining deadline, skips when less than 0.1 seconds would remain, and read failures stay silent.
 
 Session limit of the runner probe (#462): the probe runs the status command in its own process group. On timeout it kills that group and waits, for a short bounded grace, for the group to empty. A descendant that starts a new session (for example with `setsid()`) leaves the group, so the probe cannot see or kill it, and it may outlive the probe; a leader that exits 0 still reads as reachable. The status command is trusted operator configuration, set in the owner's own session environment with the same trust as the shell, and "reachable" means its exit code. A status command should not start detached background processes.
 
@@ -63,15 +70,14 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
 1. **An explicit, known model.** A brief with no `model` is flagged (`no-model`). A model counts as explicit only when it
    is an exact id or model name of an agent in `agents.yaml` (or a full `claude-<family>-<version>` id of one). `inherit`,
    any unrecognised name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
-   `unknown-model` unless the approval token is in the brief, the same as Opus; in `block` mode that is a denial. The log
+   `unknown-model` unless token approval is enabled and the approval token is in the brief; in `block` mode that is a denial. The log
    records the model as `unknown`, never the value that was sent.
 2. **The approval token.** A known model that `agents.yaml` marks `approval_required` needs `hooks.approval_token` in the
    brief, found however it is cased or wrapped. Put it there only with the maintainer's recorded OK. **The token is a
    speed bump against accidents, not proof of the maintainer's approval**: it travels in model-written text, so a
    prompt-injected model, or any quoted source material, can forge it. `block` mode therefore does not prove a human said
    yes; it only makes forgetting visible.
-3. **A local step or a reason for none**, while the last probe is fresh and found the local LLM reachable: a marker from
-   `hooks.local_step_markers`, or `hooks.na_marker` followed by a reason.
+3. **A local step or a reason for none** is required while the local model is reachable. During a fresh confirmed outage, text classes require `local-llm: n/a - outage` followed by an ISO 8601 timestamp with a timezone; code work still requires a reason. When probe state is unknown or stale, the local-step rule stands down and no outage exception is recorded. The decision log records accepted outage exceptions as a boolean, and the log reader rejects non-boolean values. This records the exception and does not grant approval for a workaround.
 4. **No hidden work.** A brief carries a line of its own, `issue: owner/repo#N` or `issue: KEY-N`, naming an issue that
    exists and is open (`no-issue`, `issue-unusable`, `issue-unverified`). A GitHub issue is checked over REST with a read-only
    `gh api repos/OWNER/REPO/issues/N` (its own rate-limit counter), then `gh issue view` (GraphQL) only if REST gave no
@@ -591,10 +597,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   a difference of two boot-time values, so a suspend does not distort it. The real entry
   (the module form and the console script, through the `run` function of the cli module) arms the guard with it; a test calling `main()` in a
   long-lived process does not, so its budget starts when the guard does. Interpreter start-up, package imports, the
-  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (10 s in the installed
-  settings, scaled in tests) the points are all measured from the process start:
-  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.2 T)`, clamped to 40% of T for a
-    very small scaled budget: 8 s for T = 10, 3 s for T = 5;
+  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (20 s in the installed
+  settings since #1084, which the guard learns from `SAFO_GUARD_TIMEOUT` and assumes to be 10 s when it is not set; scaled in tests) the points are all measured from the process start:
+  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.1 T)`, clamped to 40% of T for a
+    very small scaled budget: 8 s for T = 10, 18 s for T = 20, 3 s for T = 5;
   - lookups, the re-probe and every other pre-decision wait stop one reserve earlier, at `decide_by - min(1 s, 0.1 T)`
     (7 s for T = 10), so there is time to compute and write the line;
   - the post-delivery work (the log and the markers) is waited for until `T - 1 s`, plus 0.5 s, still before T (9.5 s).
@@ -634,12 +640,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   took; a short count is written again from where it stopped, and no progress, or a return that is not a count, is a
   failure), then it is flushed. If that fails (a closed or broken pipe) nothing else is done: no log append, no second
   line, no diagnostic, because once any byte of a decision was attempted nothing else is ever written to standard
-  output. The guard's decision path writes NOTHING to standard error (a stderr write cannot be made safe against a
-  second writer sharing the pipe, and it was advisory; the exit code and the next dispatch's notice carry the
-  information). The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
+  output. For an undelivered denial, the guard attempts a fixed warning on standard error; errors there cannot prevent blocking. The one exception is the start-up warning for an invalid `SAFO_APPEND_LOCK_TIMEOUT`, an operator
   misconfiguration, written once at import. The tests that run the guard as a real process use `posix_spawn` (POSIX
   only); none of them needs `/proc`. The exit code says what was lost: a denial that could not be delivered exits 2, which Claude Code reads as "block this call" (so it
-  never fails open); any other undelivered line exits 1, a non-blocking error. This is the one case where the guard
+  never fails open); an undelivered non-denial exits 0 for a known non-agent tool and 1 otherwise, both non-blocking. This is the one case where the guard
   exits 2. That the host treats exit 2 as a block and exit 1 as non-blocking is the host's documented hook contract,
   not verified by a test here. A failure in the diagnostic path is caught and becomes the same exit code.
 - The invariant, true by construction because the guard is a short-lived PROCESS: a thread cannot be cancelled, so
@@ -650,7 +654,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   - The decision is written and flushed by a thread that the main thread waits for until `decide_by` (see the clock
     above). A reader that keeps a full pipe open and never drains it
     cannot hold the decision back: at the deadline the line counts as undelivered and the process ends with exit 2
-    for a denial (the host then relies on exit 2) or exit 1 otherwise. Flags on the shared file description are never
+    for a denial (the host then relies on exit 2), 0 for a known non-agent tool, or 1 otherwise. Flags on the shared file description are never
     changed. A write that returns a short count is written again until complete; no progress is a failure.
   - If a PRE-decision worker overran (config load, state and mode reads, the re-probe), the verdict is computed from
     what is available, the line goes out, and the process ends at once: no audit or decision write is attempted in
@@ -660,8 +664,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
     notice or health, never a verdict. That short span, from the overrun to the exit, is the only time a left-behind
     thread can act.
   - Otherwise, after the line is out, the audit and decision writes run in one worker that the main thread waits for
-    until the same deadline: the `.repo` modification time (a hint), the clear of the log-failed marker whose notice
-    was in the line, the claim of the probe notice, the log append, and the recording of a failed append. If it is not
+    until the same deadline: the `.repo` modification time (a hint), the claim of the probe notice, the log append,
+    the clear of the log-failed marker whose notice was in the line after a successful append, and the recording of a
+    failed append. If it is not
     done by the deadline the process ends. What a deadline-driven exit can still allow: a system call already
     entered at the moment of the exit may complete; nothing is started after it. A wedged append therefore leaves no
     log-failed marker, and the next dispatch cannot report it.
@@ -703,7 +708,9 @@ A hook sits inside someone's session, so every error lets the work through, visi
 - Because the decision is printed before the log is touched, a failed or skipped log write can no longer appear in the
   same JSON line. Persistence is best effort and catches any exception (not only I/O errors). It is reported by a small
   marker file (`log-failed` in the state folder) that the NEXT guard run reads and reports as
-  `previous log write failed` in its own line (log diagnostic `log-write`). The marker is opened relative to a
+  `previous log write failed` in its own line (log diagnostic `log-write`), with the error class, errno name and
+  log directory when available. The home directory is abbreviated; exception messages and log contents are not saved.
+  The marker remains until a later append succeeds and its notice has been delivered. The marker is opened relative to a
   descriptor of the state folder (checked on the descriptor: ours, not writable by others), never blocks, never follows
   a link, and must be a regular file of ours. The first install of a failure is an atomic rename of a fresh file (new
   inode, new token) over the marker, so every failure has its own identity. A run records the identity it read (device,
@@ -748,7 +755,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   here: an actor running as the same user can damage, replace or delete the log and these files; the log is advisory
   telemetry, not tamper-evident evidence.
 - A re-probe that times out stores an unreachable state for `max_state_age_seconds` (300 s by default), so later
-  dispatches log health `healthy` and `local_reachable` false with no notice, as after a stale-state re-probe.
+  dispatches log health `healthy` and `local_reachable` false and repeat the owner notice.
 - The line shown after the first probe under a new configuration says there was no saved probe for it (an edit, or a
   session with no probe yet; SAFO cannot tell which) and that no `tracking_exempt_repos` binding carries over.
 - `safo hooks probe` run by hand on a terminal waits a quarter of a second for an event; if none arrives it prints a
@@ -764,7 +771,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   against accidents.
 - A denial that was computed survives a log failure.
 - stdout is exactly one JSON line or nothing. `probe` and `guard` never exit 2 (a host reads that as a denial), even for a bad flag. The one exception: a guard denial whose line could not be delivered exits 2 so the host blocks (see Failing safe).
-- The host's own timeout (15 s for the probe, 10 s for the guard in the installed settings) is the last backstop. How a
+- The host's own timeout (15 s for the probe, 20 s for the guard in the installed settings; the guard assumes 10 s until `SAFO_GUARD_TIMEOUT` says otherwise) is the last backstop. How a
   given Claude Code version treats a timed-out or crashed hook is not verified here.
 
 ## What is stored
@@ -836,7 +843,7 @@ the maximum of `5` is clamped to 5. A bad value never stops `safo` from starting
 The value is read with Python's `float` syntax, so `1_0`, non-ASCII digits and tiny values such as `1e-5` count as
 numbers; anything above 5 (including the underscore forms) is clamped.
 
-Budget: the host gives the guard 10 s, and the guard runs on one clock from the start of the process (see Failing safe
+Budget: the host gives the guard 20 s (10 s for an entry installed before #1084, see docs/exemptions.md), and the guard runs on one clock from the start of the process (see Failing safe
 for the arithmetic: the decision is out by 8 s). The decision is written and flushed first. The append then waits for the lock for the setting or for what is left until 9 s,
 whichever is less. If less than 0.05 s is left, or the clock is already past 9 s, the append is skipped: it is never
 started late and never stretched past 9 s. A longer setting therefore does not extend the hook. A skipped or failed
@@ -873,9 +880,10 @@ other lock users (mode, probe state) keep their 0.5 s wait.
   SAFO session; if it did not, a sub-agent's watch would be flagged as the lead's (a warning in `warn` mode, a denial in
   `block`). Test that in a disposable session before `block`.
 
-- The approval token is forgeable (see rule 2). A channel the model cannot write to, such as a signed or
-  session-bound approval the maintainer issues outside the conversation, is future work; v0.1.0 has none, and nothing in
-  `block` mode should be read as proof of approval.
+- The approval token is forgeable (see rule 2). Signed key approvals provide a separate single-use option; they are not
+  bound to a session; they bind the exact brief digest. See [key approval setup](key-approval-apply.md).
+  Hardware-key approval is the signed replacement; see [key approval](key-approval.md). The optional root-owned policy enforces a key approval floor and additional gated models.
+  The token roadmap includes future work on stronger protections.
 - Directory checks look at the SAFO directory itself, not the path above it, and the installer's own lock and temp file
   sit beside the settings file you name (for example `/tmp`), which it does not require to be private.
 - The installer narrows the replace race but pathname operations cannot close it: an external writer can still land
@@ -885,3 +893,13 @@ The installer merges three entries: the session probe, the Agent/Task/Bash guard
 
 The advisory merge hint points Bash `gh pr merge` calls to `safo-ship` and `safo-threads`; it never denies.
 `safo hooks status` reports `merge hint: installed` or `merge hint: absent`.
+
+Model approvals use either the existing token or a signed, single-use key approval. `hooks.approval_method` is `token` by default; set it to `key` to require a challenge and disable token exceptions. The decision log records the method and, for a key approval, its signer label. Verification or storage failures reject gated key approvals.
+
+A key approval binds the model, exact brief digest, creation and expiry times, a nonce and a digest of the reason. It expires after at most
+15 minutes and is consumed once. The verified signed text must be canonical. A missing key or verifier failure refuses
+key approval for gated models; ungated work is unaffected. The token remains available when enabled.
+
+The optional root-owned approval policy sets a key floor and can require approval for additional models. Invalid policy blocks gated dispatches. Status reports the effective method, floor, enrolled key count and blocked downgrade; decision records also flag a weaker method while keys are enrolled.
+
+The older dispatch guard can waive its model approval marker only when `safo hooks key-gate-active` exits successfully within two seconds and its stripped standard output equals `key-gate-active: yes`. The SAFO guard already denies a gated model without a valid signed approval for the exact brief digest; adding a marker after signing changes that digest. A missing command, timeout or failed probe keeps the marker requirement. This probe never reads or consumes approvals. The command is routed as a hooks subcommand by the CLI.

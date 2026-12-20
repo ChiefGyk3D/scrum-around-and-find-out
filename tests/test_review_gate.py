@@ -1,14 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Spec test 8, the schema part: review_gate is {required, reviewer_differs, checks:[{code, evidence}]}."""
+"""Review gate schema and Daybreak receipt, Git, CLI and hook boundaries."""
 
 from __future__ import annotations
 
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from profiledata import LESSON, OTHER_LESSON, doc, need, prof, profile, rejects
+from safo import bounded
+from safo import review_gate as gate
 from safo.agentsfile import parse_agents
+
+
+@pytest.fixture(autouse=True)
+def mapped_ancestor_owner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Model only root-mapped ancestors (uid 65534) of pytest scratch in user-namespace sandboxes."""
+    mapped = {(info.st_dev, info.st_ino) for parent in tmp_path.parents if (info := parent.stat()).st_uid == 65534}
+    if not mapped:
+        return
+    real_stat = os.fstat
+
+    def host_stat(fd: int) -> os.stat_result:
+        info = real_stat(fd)
+        if (info.st_dev, info.st_ino) in mapped:
+            fields = list(info)
+            fields[stat.ST_UID] = 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "fstat", host_stat)
 
 
 def gated(gate: Any) -> dict[str, Any]:
@@ -109,3 +137,781 @@ def test_a_model_layer_cannot_override_the_harness_gate() -> None:
     profile(d, "copilot")["do"] = [{"text": "Give it small single-repo pull requests.", "evidence": LESSON}]
     profile(d, "copilot")["models"] = {"gpt-x": {"status": "unmeasured", "review_gate": good()}}
     rejects(d, r"models\.gpt-x\.review_gate: unknown key")
+
+
+TABLE = "| id | severity | disposition |\n| --- | --- | --- |\n"
+END = "COVERED: F1 S1 O1 L1 P1 B1 E1 K1 T1 D1 G1 X1\nNOT COVERED: none\nStop rule: S1\n"
+CLEAN = TABLE + END
+
+
+@pytest.mark.parametrize("rule", ["S1", "S2"])
+def test_clean(rule: str) -> None:
+    result = gate.parse_daybreak_report(CLEAN.replace("Stop rule: S1", "Stop rule: " + rule))
+    assert result["stop_rule"] == rule
+    assert sum(result["open_findings"].values()) == 0
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        CLEAN.replace("Stop rule: S1", "Stop rule: CONTINUE"),
+        CLEAN.replace("Stop rule: S1", "Stop rule: S3"),
+        TABLE + "| f1 | Critical | FIX |\n" + END,
+        TABLE + "| f1 | **High** | ACCEPT-RESIDUAL |\n" + END,
+        CLEAN.replace("none", "paths"),
+        CLEAN.replace("none", "\n- paths"),
+        END,
+        CLEAN + "Stop rule: S1",
+        CLEAN.replace("NOT COVERED: none\n", ""),
+        TABLE + "| f1 | Unknown | FIX |\n" + END,
+    ],
+)
+def test_refused_report(report: str) -> None:
+    with pytest.raises(ValueError):
+        gate.parse_daybreak_report(report)
+
+
+def test_open_counts() -> None:
+    report = gate.parse_daybreak_report(
+        TABLE.replace("disposition", "status")
+        + "| f1 | Low | open |\n| f2 | Medium | open |\n| f3 | High | fixed |\n"
+        + END.replace("Stop rule: S1", "Stop rule: S2")
+    )
+    assert report["open_findings"] == dict(Critical=0, High=0, Medium=1, Low=1)
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        [
+            "/usr/bin/git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=repo,
+        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout.strip()
+
+
+def commit(repo: Path, name: str) -> None:
+    path = repo / name
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text("change\n")
+    git(repo, "add", "--", name)
+    git(repo, "commit", "-qm", "change")
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "work tree"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "topic")
+    commit(root, "base.md")
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    monkeypatch.setenv("SAFO_REVIEW_RECEIPTS_DIR", str(tmp_path / "receipts"))
+    ledger = tmp_path / "ledger"
+    ledger.write_text(json.dumps({"run": "r1", "class": "security", "exit": 0, "out": str(tmp_path / "report")}))
+    monkeypatch.setenv("SAFO_CODEX_RUNS_LEDGER", str(ledger))
+    bind_report(root)
+    return root
+
+
+def bind_report(repo: Path, label: str = "Reviewed-Commit") -> Path:
+    ref = "HEAD^{tree}" if label.endswith("Tree") else "HEAD"
+    report = repo.parent / "report"
+    report.write_text(f"{label}: {git(repo, 'rev-parse', ref)}\n" + CLEAN)
+    ledger = repo.parent / "ledger"
+    if ledger.exists():
+        row = bounded.loads(ledger.read_bytes())
+        if isinstance(row, dict):
+            row["reviewed_commit"] = git(repo, "rev-parse", "HEAD")
+            ledger.write_text(json.dumps(row))
+    return report
+
+
+def event(repo: Path, command: str = "gh pr create") -> dict[str, Any]:
+    return {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
+
+
+def decision(repo: Path, command: str = "gh pr create") -> str:
+    result = gate.evaluate_hook_event(event(repo, command))
+    assert result
+    specific = result["hookSpecificOutput"]
+    if specific["permissionDecision"] == "deny":
+        assert "safo-codex-run --class security" in specific["permissionDecisionReason"]
+        assert "safo-review-gate record" in specific["permissionDecisionReason"]
+    return str(specific["permissionDecision"])
+
+
+@pytest.mark.parametrize("path", ["note.md", "docs/topic.txt", "a\nb.md"])
+def test_docs(repo: Path, path: str) -> None:
+    commit(repo, path)
+    assert decision(repo) == "allow"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/a.md",
+        "scripts/b.txt",
+        "tools/t.md",
+        ".github/a.md",
+        ".agents/rule.md",
+        "packages/app/.claude/rules/review.md",
+        "AGENTS.md",
+        "nested/AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "SKILL.md",
+        "tests/a.txt",
+        "pyproject.toml",
+    ],
+)
+def test_code(repo: Path, path: str) -> None:
+    commit(repo, path)
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create",
+        "gh pr create --title 'a && b | c; d & e'",
+        "/usr/bin/gh pr create",
+    ],
+)
+def test_commands(repo: Path, command: str) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    assert decision(repo, command) == "deny"
+    gate.record_receipt(repo, repo.parent / "report")
+    assert decision(repo, command) == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls/1171/comments",
+        "gh api repos/a/post-find/pulls -H 'X-Note: -f text'",
+        "timeout 10 gh api repos/a/post-find/pulls",
+        "gh api repos/a/post/pulls",
+        "xargs gh api repos/a/post-find/pulls",
+        "xargs gh api repos/a/post/pulls",
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls/1171/reviews",
+        "gh api repos/ChiefGyk3D/scrum-around-and-find-out/pulls",
+        "timeout 10 gh api repos/a/b--input--field--raw-field-XPOST-F/pulls",
+        "gh pr list",
+        "echo 'gh pr create'",
+        "git status",
+        "gh issue create",
+        "env echo 'gh pr create'",
+        "timeout -s TERM 10 gh pr list",
+        "command gh api -X GET repos/a/b/pulls",
+        "env gh api -X POST repos/a/b/issues",
+    ],
+)
+def test_unrelated(command: str) -> None:
+    assert gate.evaluate_hook_event(event(Path("/missing"), command)) is None
+
+
+@pytest.mark.parametrize("prefix", ["", "timeout -k 2 10 "])
+@pytest.mark.parametrize(
+    "endpoint", ["repos/ChiefGyk3D/scrum-around-and-find-out/pulls", "graphql", "createPullRequest"]
+)
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "-X POST",
+        "-XPOST",
+        "--method=POST",
+        "-f x=y",
+        "-Fx=y",
+        "'-f' x=y",
+        "--field=x=y",
+        "--raw-field x=y",
+        "--input data",
+    ],
+)
+def test_api_mutations(prefix: str, endpoint: str, flag: str) -> None:
+    assert decision(Path("/missing"), f"{prefix}gh api {endpoint} {flag}") == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create '",
+        "gh pr $verb",
+        "gh $args",
+        "cd $DIR && gh pr create",
+        "gh pr create --head different",
+        "gh pr create --repo other",
+        "gh pr create --title $x",
+    ],
+)
+def test_ambiguous(repo: Path, command: str) -> None:
+    assert decision(repo, command) == "deny"
+
+
+@pytest.mark.parametrize("command", ["cd '{}' && gh pr create", "gh -C '{}' pr create"])
+def test_target(repo: Path, command: str) -> None:
+    invocation = command.format(repo)
+    assert decision(repo.parent, invocation) == "allow"
+    commit(repo, "app.py")
+    bind_report(repo)
+    assert decision(repo.parent, invocation) == "deny"
+
+
+def recorded(repo: Path) -> Path:
+    commit(repo, "app.py")
+    bind_report(repo)
+    receipt = gate.record_receipt(repo, repo.parent / "report")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    assert receipt["tree_hash"] == tree
+    assert receipt["changed_files"] == ["app.py"]
+    path = repo.parent / "receipts" / (tree + ".json")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert decision(repo) == "allow"
+    return path
+
+
+def test_changes(repo: Path) -> None:
+    recorded(repo)
+    (repo / "app.py").write_text("changed")
+    assert decision(repo) == "deny"
+    git(repo, "add", "app.py")
+    assert decision(repo) == "deny"
+    with pytest.raises(ValueError):
+        gate.record_receipt(repo, repo.parent / "report")
+    git(repo, "commit", "-qm", "new tree")
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize(
+    "change", ["mode", "symlink", "link", "duplicate", "tree", "count", "rule", "size", "directory"]
+)
+def test_tampering(repo: Path, change: str) -> None:
+    path = recorded(repo)
+    raw = path.read_text()
+    if change == "mode":
+        path.chmod(0o644)
+    elif change == "directory":
+        path.parent.chmod(0o755)
+    elif change == "symlink":
+        path.symlink_to(path.rename(repo.parent / "saved"))
+    elif change == "link":
+        (repo.parent / "extra").hardlink_to(path)
+    elif change == "duplicate":
+        path.write_text('{"stop_rule":"S1",' + raw[1:])
+    elif change == "size":
+        path.write_text(raw + " " * 65536)
+    else:
+        data = bounded.loads(raw)
+        if change == "tree":
+            data["tree_hash"] = "0" * 40
+        elif change == "count":
+            data["open_findings"]["High"] = True
+        else:
+            data["stop_rule"] = "S3"
+        path.write_text(json.dumps(data))
+    assert decision(repo) == "deny"
+
+
+def cli(*args: str, stdin: str = "", adapter: bool = False) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, "-m", "safo.review_gate", *args]
+    if adapter:
+        command = [sys.executable, "-m", "safo.agyhook", "--event", "pre-tool", "--silent-allow", "--", *command]
+    return subprocess.run(  # noqa: S603 - fixed module and interpreter
+        command,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        capture_output=True,
+        text=True,
+        input=stdin,
+        timeout=10,
+        check=False,
+    )
+
+
+def test_cli(repo: Path) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    args = ["--worktree", str(repo)]
+    assert cli("check", *args).returncode == 2
+    report = repo.parent / "report"
+    record = ["record", *args, "--report", str(report)]
+    report.chmod(0o666)
+    assert cli(*record).returncode == 2
+    report.chmod(0o600)
+    assert cli(*record).returncode == 0
+    result = cli("check", *args)
+    assert result.returncode == 0 and bounded.loads(result.stdout)["cleared"]
+    assert cli(stdin=json.dumps(event(repo, "gh pr list"))).stdout == ""
+    for payload in ("{", '{"tool_input":{},"tool_input":{}}', "[]"):
+        assert bounded.loads(cli("hook", stdin=payload).stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_adapter(repo: Path) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    payload = json.dumps(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create", "Cwd": str(repo)}},
+        }
+    )
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(dir=root) as wrapper_dir:
+        os.chmod(wrapper_dir, 0o700)
+        wrapper = Path(wrapper_dir) / "safo-review-gate"
+        wrapper.write_text(
+            f"#!{sys.executable}\nfrom safo.review_gate import main\nraise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        env = {**os.environ, "PYTHONPATH": str(root / "src")}
+
+        def run_adapter() -> dict[str, Any]:
+            proc = subprocess.run(  # noqa: S603 - explicit python -m argv list, never a shell
+                [sys.executable, "-m", "safo.agyhook", "--event", "pre-tool", "--silent-allow", "--", str(wrapper)],
+                env=env,
+                capture_output=True,
+                text=True,
+                input=payload,
+                timeout=10,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            data = bounded.loads(proc.stdout)
+            assert isinstance(data, dict)
+            return data
+
+        assert run_adapter()["decision"] == "deny"
+        gate.record_receipt(repo, repo.parent / "report")
+        assert run_adapter()["decision"] == "allow"
+
+
+def test_help() -> None:
+    with subprocess.Popen(
+        [sys.executable, "-m", "safo.review_gate", "--help"],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        stdin=subprocess.PIPE,
+    ) as proc:
+        assert proc.wait(timeout=3) == 0
+
+
+def test_stalled_stdin_denies() -> None:
+    with subprocess.Popen(
+        [sys.executable, "-m", "safo.review_gate"],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(b"{")
+        proc.stdin.flush()
+        assert proc.wait(timeout=8) == 0
+        assert bounded.loads(proc.stdout.read())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("kind", ["oversized", "symlink", "fifo", "writable", "uncovered"])
+def test_unsafe_report(repo: Path, kind: str) -> None:
+    report = repo.parent / "report"
+    if kind == "symlink":
+        report.symlink_to(report.rename(repo.parent / "real"))
+    elif kind == "fifo":
+        report.unlink()
+        os.mkfifo(report)
+    elif kind == "writable":
+        report.chmod(0o620)
+    elif kind == "uncovered":
+        report.write_text(report.read_text().replace("none", "files"))
+    else:
+        report.write_text(report.read_text().ljust(262145))
+    assert cli("record", "--worktree", str(repo), "--report", str(report)).returncode == 2
+    assert not (repo.parent / "receipts").exists()
+
+
+def test_rename_keeps_the_source_path(repo: Path) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "mv", "app.py", "notes.md")
+    git(repo, "commit", "-qm", "rename")
+    assert decision(repo) == "deny"
+
+
+def test_digest_edit(repo: Path) -> None:
+    path = recorded(repo)
+    data = bounded.loads(path.read_bytes())
+    data["report_sha256"] = "a" * 64
+    path.write_text(json.dumps(data))
+    assert decision(repo) == "deny"
+
+
+def test_same_tree_different_commit(repo: Path) -> None:
+    recorded(repo)
+    git(repo, "commit", "--allow-empty", "-qm", "new head")
+    assert decision(repo) == "deny"
+
+
+def test_receipt_directory_symlink(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = recorded(repo)
+    link = repo.parent / "link"
+    link.symlink_to(path.parent, target_is_directory=True)
+    monkeypatch.setenv("SAFO_REVIEW_RECEIPTS_DIR", str(link))
+    assert decision(repo) == "deny"
+
+
+def test_partial_coverage() -> None:
+    with pytest.raises(ValueError):
+        gate.parse_daybreak_report(TABLE + "COVERED: F1\nNOT COVERED: none\nStop rule: S1\n")
+
+
+def test_unrecorded_report(repo: Path) -> None:
+    fake = repo.parent / "handwritten"
+    fake.write_bytes((repo.parent / "report").read_bytes())
+    assert cli("record", "--worktree", str(repo), "--report", str(fake)).returncode == 2
+
+
+@pytest.mark.parametrize("change", ["class", "exit", "run", "report", "symlink", "missing", "duplicate", "out"])
+def test_recheck_provenance(repo: Path, change: str) -> None:
+    path = recorded(repo)
+    assert bounded.loads(path.read_bytes())["ledger_run_id"] == "r1"
+    ledger = repo.parent / "ledger"
+    if change == "report":
+        report = repo.parent / "report"
+        report.write_text(report.read_text() + "\n")
+    elif change == "symlink":
+        ledger.symlink_to(ledger.rename(repo.parent / "original"))
+    elif change == "missing":
+        ledger.unlink()
+    elif change == "duplicate":
+        ledger.write_text('{"exit":1,' + ledger.read_text()[1:])
+    else:
+        row = bounded.loads(ledger.read_bytes())
+        row[change] = 1 if change == "exit" else "other"
+        if change == "out":
+            copy = repo.parent / "copy"
+            copy.write_bytes((repo.parent / "report").read_bytes())
+            row["out"] = str(copy)
+        ledger.write_text(json.dumps(row))
+    assert decision(repo) == "deny"
+
+
+def test_hardlinked_report(repo: Path) -> None:
+    commit(repo, "app.py")
+    report = bind_report(repo)
+    alias = repo.parent / "alias"
+    os.link(report, alias)
+    for path in (report, alias):
+        with pytest.raises(gate.Refusal, match="single-link evidence"):
+            gate.record_receipt(repo, path)
+    assert not (repo.parent / "receipts").exists()
+
+
+def test_alternate_ledger(repo: Path) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    report = repo.parent / "report"
+    ledger = repo.parent / "alternate"
+    ledger.write_text(
+        json.dumps(
+            {
+                "run_id": "x",
+                "cls": "security",
+                "exit": 0,
+                "out": str(report),
+                "reviewed_commit": git(repo, "rev-parse", "HEAD"),
+            }
+        )
+    )
+    assert gate.record_receipt(repo, report, ledger_path=ledger)["ledger_run_id"] == "x"
+    assert gate.check_worktree(repo, ledger_path=ledger)["cleared"]
+
+
+@pytest.mark.parametrize("kind", ["executable", "symlink", "gitlink"])
+def test_non_document_modes(repo: Path, kind: str) -> None:
+    path = repo / "script.md"
+    if kind == "gitlink":
+        path.mkdir()
+        git(repo, "update-index", "--add", "--cacheinfo", "160000", git(repo, "rev-parse", "HEAD"), path.name)
+    else:
+        if kind == "symlink":
+            path.symlink_to("base.md")
+        else:
+            path.write_text("exit 0")
+            path.chmod(0o755)
+        git(repo, "add", path.name)
+    git(repo, "commit", "-qm", "special mode")
+    assert not gate.inspect_worktree(repo)["docs_only"]
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        """python3 -c 'import os; os.execvp("gh", ["gh", "pr", "create"])'""",
+        """node -e 'spawn("gh", ["pr", "create"])'""",
+        """ruby -e 'exec "gh", "api", "-X", "POST", "repos/a/b/pulls"'""",
+        "gh api -X POST repos/a/b/pulls",
+        "timeout 10 gh api -X POST repos/a/b/pulls",
+        "gh api --method=POST repos/a/b/pulls",
+        "gh api --method POST repos/a/b/pulls",
+        "timeout 10 gh api POST repos/a/b/pulls",
+        "xargs gh api repos/a/b/pulls --method=post; true",
+        "xargs gh api repos/a/b/pulls -Xpost",
+        "gh api -X P'OST' repos/a/b/pulls",
+        "gh api graphql --input payload.json",
+        "gh api graph'ql' --input payload.json",
+        "gh api graphql -F query=@body.gql",
+        "echo pr create | xargs gh",
+        "env gh pr create --fill",
+        "env FOO=1 gh pr create",
+        "env FOO=1 gh pr create --fill",
+        "command gh pr create",
+        "nice -n 5 gh pr create",
+        "timeout 10 gh pr create",
+        "timeout 30 gh pr create",
+        "exec gh pr create",
+        "nohup gh pr create",
+        "stdbuf -oL gh pr create",
+        "setsid -f gh pr create",
+        "timeout -s TERM 10 gh pr create",
+        "exec -a custom gh pr create",
+        "timeout -k 2 10 g'h' p'r' cr'eate'",
+        "timeout -k 2 10 gh api --input payload.json repos/a/b/pulls",
+        "env FOO=1 timeout --signal TERM 10 /usr/bin/gh api -XPOST repos/a/b/pulls",
+        "nice --adjustment 5 gh api graphql -f 'query=mutation { createPullRequest(input: {}) }'",
+    ],
+)
+def test_wrapped(repo: Path, command: str) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    assert decision(repo, command) == "deny"
+
+
+@pytest.mark.parametrize("flag", ["--base release", "-B release", "--base=release", "-Brelease"])
+def test_explicit_base(repo: Path, flag: str) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+    recorded(repo)
+    command = "gh pr create " + flag
+    assert decision(repo, command) == "deny"
+    receipt = gate.record_receipt(repo, repo.parent / "report", base_ref="origin/release")
+    assert receipt["base_ref"] == "origin/release"
+    assert decision(repo, command) == "allow"
+    assert decision(repo) == "deny"
+
+
+def test_default_base_and_local_fallback(repo: Path) -> None:
+    git(repo, "branch", "release")
+    git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    assert decision(repo) == "deny"
+    assert decision(repo, "gh pr create -B release") == "allow"
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release")
+    assert decision(repo) == "deny"
+    assert decision(repo, "gh pr create --base main") == "allow"
+    assert decision(repo, "gh pr create --base main -B release") == "deny"
+
+
+def test_git_output_limit(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commit(repo, "a" * 100 + ".md")
+    monkeypatch.setattr(bounded, "MAX_BYTES", 80)
+    with pytest.raises(gate.Refusal, match="output limit"):
+        gate.inspect_worktree(repo)
+
+
+def test_cli_explicit_base(repo: Path) -> None:
+    git(repo, "branch", "release")
+    commit(repo, "app.py")
+    bind_report(repo)
+    args = ["--worktree", str(repo), "--base", "release"]
+    assert cli("record", *args, "--report", str(repo.parent / "report")).returncode == 0
+    assert cli("check", *args).returncode == 0
+    assert decision(repo, "gh pr create -B release") == "allow"
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o755])
+def test_deleted_document_mode(repo: Path, mode: int) -> None:
+    path = repo / "old.md"
+    path.write_text("old")
+    path.chmod(mode)
+    git(repo, "add", path.name)
+    git(repo, "commit", "-qm", "old")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "rm", "-q", path.name)
+    git(repo, "commit", "-qm", "delete")
+    assert gate.inspect_worktree(repo)["docs_only"] is (mode == 0o644)
+
+
+def test_moved_base(repo: Path) -> None:
+    git(repo, "commit", "--allow-empty", "-qm", "advance base")
+    recorded(repo)
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~1")
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize("field,value", [("exit", False), ("exit", 1), ("class", "review"), ("status", "started")])
+def test_invalid_run(repo: Path, field: str, value: object) -> None:
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row[field] = value
+    ledger.write_text(json.dumps(row))
+    with pytest.raises(gate.Refusal):
+        gate.record_receipt(repo, repo.parent / "report")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ok; gh pr create",
+        "true && gh pr create",
+        "gh pr create | cat",
+        "(gh pr create)",
+        "env X=y gh pr create",
+        "env -C . gh pr create",
+        "X=y gh pr create",
+        "bash -c 'gh pr create'",
+        "echo $(gh pr create)",
+        "git add src/payload.py && git commit -m payload && gh pr create --fill",
+        "git commit || gh pr create",
+        "git commit & gh pr create",
+        "git commit\ngh pr create",
+        "gh pr create && true",
+        "cd . ; gh pr create --title '&&'",
+        "git commit && gh api -X POST repos/a/b/pulls",
+        "git commit && gh api graphql -f 'query=mutation { createPullRequest(input: {}) }'",
+    ],
+)
+def test_compound_denied_even_for_docs(repo: Path, command: str) -> None:
+    commit(repo, "note.md")
+    assert decision(repo, command) == "deny"
+
+
+def test_stale_review_cannot_be_recorded(repo: Path) -> None:
+    report = bind_report(repo)
+    commit(repo, "app.py")
+    with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
+        gate.record_receipt(repo, report)
+    assert cli("record", "--worktree", str(repo), "--report", str(report)).returncode == 2
+    assert not (repo.parent / "receipts").exists()
+    # Even if a ledger row matches HEAD, a report whose Reviewed-Commit line is stale is still refused.
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = git(repo, "rev-parse", "HEAD")
+    ledger.write_text(json.dumps(row))
+    with pytest.raises(gate.ReviewGateError, match="binding"):
+        gate.record_receipt(repo, report)
+
+
+@pytest.mark.parametrize("label", ["Reviewed-Commit", "Commit", "Reviewed-Tree", "Tree"])
+def test_report_binding(repo: Path, label: str) -> None:
+    commit(repo, "app.py")
+    report = bind_report(repo, label)
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = git(repo, "rev-parse", "HEAD")
+    ledger.write_text(json.dumps(row))
+    gate.record_receipt(repo, report)
+    assert decision(repo) == "allow"
+    row["reviewed_commit"] = None
+    ledger.write_text(json.dumps(row))
+    assert decision(repo) == "deny"
+    with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
+        gate.record_receipt(repo, report)
+    del row["reviewed_commit"]
+    ledger.write_text(json.dumps(row))
+    assert decision(repo) == "deny"
+    with pytest.raises(gate.ReviewGateError, match="Ledger commit"):
+        gate.record_receipt(repo, report)
+
+
+@pytest.mark.parametrize("var", ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_NOSYSTEM", "CDPATH"])
+def test_ambient_target_env_denied(repo: Path, monkeypatch: pytest.MonkeyPatch, var: str) -> None:
+    recorded(repo)
+    assert decision(repo) == "allow"
+    monkeypatch.setenv(var, "other-owner/other-repo")
+    assert decision(repo) == "deny"
+
+
+@pytest.mark.parametrize("kind", ["missing", "short", "uppercase", "duplicate", "wrong-tree"])
+def test_invalid_binding(repo: Path, kind: str) -> None:
+    head = git(repo, "rev-parse", "HEAD")
+    line = f"Reviewed-Commit: {head}\n"
+    prefix = {
+        "missing": "",
+        "short": line[:-2] + "\n",
+        "uppercase": line.upper(),
+        "duplicate": line * 2,
+        "wrong-tree": f"Tree: {head}\n",
+    }[kind]
+    report = repo.parent / "report"
+    report.write_text(prefix + CLEAN)
+    with pytest.raises(gate.ReviewGateError):
+        gate.record_receipt(repo, report)
+
+
+@pytest.mark.parametrize("kind", ["ledger-link", "ledger-dir", "receipt-dir", "ledger-mode", "broker"])
+def test_protected_state(repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    receipt = recorded(repo)
+    ledger = repo.parent / "ledger"
+    if kind == "ledger-link":
+        (repo.parent / "extra").hardlink_to(ledger)
+    elif kind == "ledger-dir":
+        ledger.parent.chmod(0o770)
+    elif kind == "receipt-dir":
+        receipt.parent.chmod(0o770)
+    elif kind == "ledger-mode":
+        ledger.chmod(0o620)
+    else:
+        monkeypatch.setenv("SAFO_REVIEW_GATE_BROKER", "1")
+    assert decision(repo) == "deny"
+    with pytest.raises(gate.ReviewGateError):
+        gate.record_receipt(repo, repo.parent / "report")
+
+
+def test_broker_reader_requires_root_owned_evidence(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    receipt = recorded(repo)
+    receipt.parent.chmod(0o750)
+    receipt.chmod(0o640)
+    report = repo.parent / "report"
+    ledger = repo.parent / "ledger"
+    monkeypatch.setenv("SAFO_REVIEW_GATE_BROKER", "1")
+    real_stat = os.fstat
+    # Model broker publication without requiring root or changing real ownership.
+    published = {
+        (info.st_dev, info.st_ino) for path in (*receipt.parents, receipt, ledger, report) if (info := path.stat())
+    }
+
+    def broker_stat(fd: int) -> os.stat_result:
+        info = real_stat(fd)
+        if (info.st_dev, info.st_ino) not in published:
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = 0
+        if stat.S_ISDIR(info.st_mode):
+            fields[stat.ST_MODE] = int(fields[stat.ST_MODE]) & ~0o022
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", broker_stat)
+    assert decision(repo) == "allow"
+    with pytest.raises(gate.ReviewGateError, match="read-only"):
+        gate.record_receipt(repo, report)
+    for path in (receipt, ledger, report):
+        identity = (path.stat().st_dev, path.stat().st_ino)
+        published.remove(identity)
+        if os.geteuid() != 0:
+            assert decision(repo) == "deny"
+        published.add(identity)

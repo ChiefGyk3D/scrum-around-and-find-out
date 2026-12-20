@@ -71,7 +71,7 @@ def private_group(gid: int) -> bool:
 
 
 def _private_group_dir(info: os.stat_result, allowed: bool) -> bool:
-    """Opt-in: a group write is fine when the directory is this user's, the group is their own and nobody shares it."""
+    """Allow group write only for the owner's sole-member effective group."""
     return (
         allowed
         and not info.st_mode & stat.S_IWOTH
@@ -90,20 +90,20 @@ def _check_directory(fd: int, allow_private_group: bool = False) -> None:
         raise ConfigError("a directory above the file is writable by its group or by others")
 
 
-def _check_file(fd: int, *, allow_root: bool = False) -> os.stat_result:
+def _check_file(fd: int, *, allow_root: bool = False, allow_private_group_file: bool = False) -> os.stat_result:
     """Judge the open file and return the metadata that was judged: the 'before' of the read's snapshot."""
     info = os.fstat(fd)
-    _judge(info, allow_root=allow_root)
+    _judge(info, allow_root=allow_root, allow_private_group_file=allow_private_group_file)
     return info
 
 
-def _judge(info: os.stat_result, *, allow_root: bool = False) -> None:
+def _judge(info: os.stat_result, *, allow_root: bool = False, allow_private_group_file: bool = False) -> None:
     """The file policy, judged on one set of descriptor metadata."""
     if not stat.S_ISREG(info.st_mode):
         raise ConfigError("the file is not a regular file")
     if info.st_uid != effective_uid() and not (allow_root and info.st_uid == 0):
         raise ConfigError("the file is not owned by this user")
-    if info.st_mode & GROUP_OR_OTHER_WRITE:
+    if info.st_mode & GROUP_OR_OTHER_WRITE and not _private_group_dir(info, allow_private_group_file):
         raise ConfigError("the file is writable by its group or by others")
 
 
@@ -121,7 +121,7 @@ def _snapshot(info: Any) -> tuple[int, ...]:
 
 
 def _open_checked(
-    path: Path, allow_private_group: bool = False, *, allow_root: bool = False
+    path: Path, allow_private_group: bool = False, *, allow_root: bool = False, allow_private_group_file: bool = False
 ) -> tuple[int, os.stat_result]:
     """A descriptor for the file, opened through checked directories, and the metadata it was judged on; the caller
     closes the descriptor."""
@@ -144,7 +144,10 @@ def _open_checked(
         if dir_fd is not None:
             os.close(dir_fd)
     try:
-        info = _check_file(file_fd, allow_root=True) if allow_root else _check_file(file_fd)
+        if allow_root or allow_private_group_file:
+            info = _check_file(file_fd, allow_root=allow_root, allow_private_group_file=allow_private_group_file)
+        else:
+            info = _check_file(file_fd)
     except BaseException:
         os.close(file_fd)
         raise

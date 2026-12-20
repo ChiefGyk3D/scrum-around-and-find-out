@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 
 from safo import pace
-from safo.cyber_tier import CYBER_CLASSES, may_use_cyber_tier
+from safo.cyber_tier import CYBER_CLASSES
 
 APPROVAL_NOTE = (
     "the token is a speed bump against accidents, not proof of approval: text a prompt injected into the session can "
@@ -19,17 +19,22 @@ MISSING_TEXT = (
     "pace-route: a Claude agent dispatch needs a line of its own class: <task class>; valid classes: "
     + ", ".join(sorted(set(pace._ROUTES) | CYBER_CLASSES))
 )
+CONFLICTING_TEXT = (
+    "pace-route: conflicting class markers in brief (class: and task-class: must agree on one valid class)"
+)
+OVERSIZE_TEXT = "pace-route: brief exceeds class marker size limit"
 
 
 # Declared subagent types constrain plausible classes; unlisted types require an override.
-_NON_SECURITY = frozenset(pace._ROUTES) - {"web-read"}
+_NON_SECURITY = frozenset(pace._ROUTES) - {"web-read", "live-host", "implementer-network"}
 _DESIGN = frozenset({"design-judgment", "text-local"})
 _WEB = _DESIGN | {"web-read"}
-_IMPLEMENTATION = frozenset({"implementer-specified", "mechanical"})
+_IMPLEMENTATION = frozenset({"implementer-specified", "implementer-security", "mechanical"})
+_LIVE_IMPLEMENTATION = _IMPLEMENTATION | {"live-host", "implementer-network"}
 ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
-    "implementer": _IMPLEMENTATION,
+    "implementer": _LIVE_IMPLEMENTATION,
     "transcriber": _IMPLEMENTATION,
-    "generalist": _IMPLEMENTATION | frozenset({"text-local", "public-copy"}),
+    "generalist": _LIVE_IMPLEMENTATION | frozenset({"text-local", "public-copy"}),
     "reviewer": frozenset({"second-review"}),
     "adversarial-reviewer": frozenset({"second-review"}) | CYBER_CLASSES,
     "analyst": _DESIGN,
@@ -40,8 +45,8 @@ ALLOWED_CLASSES_BY_TYPE: dict[str, frozenset[str]] = {
     "plan": _DESIGN,
     "web-fetch": _WEB,
     "claude-code-guide": _WEB,
-    "cloud-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
-    "devops-engineer": _IMPLEMENTATION | frozenset({"design-judgment"}),
+    "cloud-engineer": _LIVE_IMPLEMENTATION | frozenset({"design-judgment"}),
+    "devops-engineer": _LIVE_IMPLEMENTATION | frozenset({"design-judgment"}),
     "general-purpose": _NON_SECURITY,
     "statusline-setup": _NON_SECURITY,
     # Real agent types of this harness that the table must know, or the unlisted-type rule would flag them.
@@ -71,12 +76,11 @@ def _outside_fences(prompt: str) -> str:
 
 
 def parse_class(prompt: str) -> str | None:
-    """Return the first class marker's validated value; an invalid first marker wins too."""
-    match = CLASS_LINE.search(_outside_fences(prompt))
-    if not match:
+    """Return the validated class from `class:` or `task-class:`, or None on missing/invalid/conflict."""
+    try:
+        return pace.parse_class_marker(prompt)
+    except pace.ClassMarkerError:
         return None
-    cls = match.group(1).strip().lower()
-    return cls if cls in pace._ROUTES or may_use_cyber_tier(cls) else None
 
 
 def parse_override(prompt: str) -> str | None:
@@ -118,7 +122,15 @@ def route_findings(
                 + ".",
             )
         ]
-    cls = parse_class(prompt)
+    try:
+        cls = pace.parse_class_marker(prompt)
+    except pace.ClassMarkerError as err:
+        msg = str(err)
+        if "conflicting" in msg:
+            return [(PACE_ROUTE, CONFLICTING_TEXT)]
+        if "size limit" in msg:
+            return [(PACE_ROUTE, OVERSIZE_TEXT)]
+        return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
     if cls is None:
         return [(PACE_ROUTE, MISSING_TEXT)] if mode != "normal" else []
     allowed = ALLOWED_CLASSES_BY_TYPE.get(subagent_type or "", ALLOWED_CLASSES_BY_TYPE["general-purpose"])

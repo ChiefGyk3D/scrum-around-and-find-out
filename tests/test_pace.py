@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from safo import bounded, pace
+from safo.cyber_tier import may_use_cyber_tier
 
 RESETS = 1_800_000_000.0
 STEP = pace.STEP_DOWN_GAP_SECONDS
@@ -708,3 +709,76 @@ def test_concurrent_decisions_serialize_state(tmp_path: Path, monkeypatch: pytes
     second.join(3)
     assert not first.is_alive() and not second.is_alive()
     assert pace.read_json(state) == {"updated": 2}
+
+
+@pytest.mark.parametrize("mode", [*pace.MODES, "invalid"])
+def test_live_host_stays_on_claude(mode: str) -> None:
+    assert not may_use_cyber_tier("live-host")
+    assert pace.route("live-host", mode) == "C"
+
+
+def test_existing_pace_routes() -> None:
+    expected = {
+        "public-copy": "XXXXX",
+        "text-local": "LLLLL",
+        "implementer-specified": "CXXXX",
+        "second-review": "CXXXX",
+        "mechanical": "CCCLX",
+        "design-judgment": "CCCCC",
+        "web-read": "CCCCC",
+        "merge-ci-wait": "SSSSS",
+    }
+    for cls, letters in expected.items():
+        assert "".join(pace.route(cls, mode) for mode in pace.LADDER) == letters
+
+
+def test_usage_history_across_resets_and_read_only(tmp_path: Path) -> None:
+    source, state = tmp_path / "usage.json", tmp_path / "pace-mode.json"
+    history = tmp_path / "usage-highwater.json"
+    now = at(50)
+
+    def read(pct: float, reset: float, *, persist: bool = True) -> float | None:
+        source.write_text(json.dumps(cache(pct, now, resets=reset)))
+        return pace.read_decision(source, state, now=now, persist=persist).used
+
+    assert read(38, RESETS, persist=False) == 38
+    assert not history.exists()
+    assert read(38, RESETS) == 38
+    assert history.stat().st_mode & 0o777 == 0o600
+    before = history.stat()
+    now += 1
+    assert read(6, RESETS, persist=False) == 38
+    assert read(89, RESETS, persist=False) == 89
+    for jitter in (0, -60, 60):
+        assert read(6, RESETS + jitter) == 38
+    assert history.stat().st_ino == before.st_ino
+    assert read(40, RESETS) == 40
+    assert read(2, RESETS + 61) == 2
+    assert read(1, RESETS) == 2
+    assert read(1, RESETS + 61) == 2
+    assert json.loads(history.read_text())["claude-code:weekly"] == {
+        "used_pct": 2,
+        "resets_at": RESETS + 61,
+        "updated_at": now,
+    }
+
+
+@pytest.mark.parametrize("kind", ["symlink", "corrupt", "mode", "duplicate", "oversized", "invalid"])
+def test_untrusted_usage_history_is_untouched(tmp_path: Path, kind: str) -> None:
+    history = tmp_path / "usage-highwater.json"
+    target = tmp_path / "target" if kind == "symlink" else history
+    original = {
+        "corrupt": "{",
+        "duplicate": '{"a":1,"a":2}',
+        "invalid": '{"claude-code:weekly":{}}',
+        "oversized": " " * 65536 + "{}",
+    }.get(kind, "{}")
+    target.write_text(original)
+    target.chmod(0o644 if kind == "mode" else 0o600)
+    if kind == "symlink":
+        history.symlink_to(target)
+    source = tmp_path / "usage.json"
+    source.write_text(json.dumps(cache(6, at(50))))
+    assert pace.read_decision(source, tmp_path / "state.json", now=at(50)).used == 6
+    assert history.is_symlink() == (kind == "symlink")
+    assert target.read_text() == original

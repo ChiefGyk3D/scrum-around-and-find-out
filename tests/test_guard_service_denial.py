@@ -107,3 +107,10 @@ def test_status_prints_neither_line_when_there_is_nothing_to_count(tmp_path: Pat
     (folder / "log.jsonl").write_text(json.dumps(row("allow", "", "healthy")) + "\n")
     text = "\n".join(guard_lines({"XDG_STATE_HOME": str(tmp_path / "state"), "HOME": str(tmp_path / "none")}))
     assert "model-service denials" not in text and "input parse failures" not in text
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

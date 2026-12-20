@@ -10,6 +10,17 @@ import pytest
 from safo import guardlog, hooks, pace
 
 
+def test_conservative_detach_diagnostic_allowlist(tmp_path: Path) -> None:
+    row = hooks.log_record(
+        "2026-11-30T12:00:00", "warn", "block", None, False, "degraded", "detached-parse-conservative"
+    )
+    path = tmp_path / "log.jsonl"
+    hooks.append_log(path, row)
+    assert guardlog.read_log(path)[0]["diagnostic"] == "detached-parse-conservative"
+    with pytest.raises(ValueError, match="invalid or oversized record"):
+        hooks.append_log(path, {**row, "diagnostic": "detached-parse-unknown"})
+
+
 def test_schema_and_writer() -> None:
     old = hooks.log_record("2026-11-30T12:00:00", "allow", "warn", None, True)
     assert guardlog.valid_record(old)

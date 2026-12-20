@@ -36,7 +36,8 @@ CYBER_CLASSES: frozenset[str] = frozenset(
 
 # The one approved cyber-tier model. A security class resolves to an agent with exactly this model (exact,
 # case-sensitive equality; only the deny direction folds spelling), never to a general agent or an agent with no model.
-CYBER_MODEL = "gpt-daybreak-blue-latest"
+CYBER_MODEL = "gpt-6-sol"
+CYBER_FLAGS = ("--cyber-access-program", "daybreak_blue", "-c", "daybreak=true")
 
 # What names the tier once a value is lowercased and stripped of everything but letters and digits.
 _MARKERS = ("daybreak", "cyberaccess", "cyberprogram", "cybertier")
@@ -80,10 +81,31 @@ def names_cyber_tier(value: object) -> bool:
     return False
 
 
-def is_cyber_model(model: object) -> bool:
-    """The positive check: the exact approved identifier, nothing folded. Folding (case, punctuation, Unicode) is for
-    the deny direction only; an identifier that merely folds to the approved name is a different model."""
-    return isinstance(model, str) and model == CYBER_MODEL
+def is_cyber_model(model: object, argv: Iterable[str] = ()) -> bool:
+    """Identify the approved model only when both explicit tier flags accompany it."""
+    args = list(argv)
+    args = args[: args.index("--")] if "--" in args else args
+    # Codex accepts these two flag pairs in either order.
+    programs = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--cyber-access-program"]
+    settings = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-c"]
+    daybreak = [setting for setting in settings if setting.partition("=")[0] == "daybreak"]
+    return (
+        model == CYBER_MODEL
+        and args.count("--cyber-access-program") == 1
+        and programs == ["daybreak_blue"]
+        and not any(arg.startswith("--cyber-access-program=") for arg in args)
+        and daybreak == ["daybreak=true"]
+    )
+
+
+def _declared_flags(limits: Mapping[str, Any]) -> list[str]:
+    value = limits.get("cyber_argv")
+    return value if isinstance(value, list) and all(isinstance(item, str) for item in value) else []
+
+
+def _canonical_declaration(limits: Mapping[str, Any]) -> bool:
+    flags = _declared_flags(limits)
+    return flags in (list(CYBER_FLAGS), list(CYBER_FLAGS[2:] + CYBER_FLAGS[:2]))
 
 
 def _label(task_class: object) -> str:
@@ -161,7 +183,15 @@ def _raw_agent_on_tier(raw: Mapping[str, Any]) -> bool:
         if isinstance(e, Mapping)
         for m in _ids(e.get("models"))
     ]
-    return is_cyber_model(raw.get("model")) and all(is_cyber_model(m) for m in served)
+    limits = raw.get("limits", {})
+    flags = _declared_flags(limits if isinstance(limits, Mapping) else {})
+    return (
+        raw.get("kind") == "codex"
+        and not endpoints
+        and _canonical_declaration(limits if isinstance(limits, Mapping) else {})
+        and is_cyber_model(raw.get("model"), flags)
+        and all(is_cyber_model(m, flags) for m in served)
+    )
 
 
 def check_agents_document(top: Mapping[str, Any]) -> None:
@@ -224,7 +254,12 @@ def agent_on_cyber_tier(agent: Any) -> bool:
 
 def check_agent_for_shape(shape_name: str, agent: Any) -> None:
     if may_use_cyber_tier(shape_name):
-        if not is_cyber_model(agent.model):
+        if not (
+            agent.kind == "codex"
+            and not agent.endpoints
+            and _canonical_declaration(dict(agent.limits))
+            and is_cyber_model(agent.model, _declared_flags(dict(agent.limits)))
+        ):
             raise refuse_positive(shape_name, "routing")
     elif agent_on_cyber_tier(agent):
         raise refuse(shape_name, "routing")
@@ -241,7 +276,7 @@ def check_shape_request(doc: Any, shape: Any, model: str = "") -> None:
         for agent_id in reachable_agents(doc, shape):
             check_agent_for_shape(shape.name, doc.agent(agent_id))
         return
-    if (model and not is_cyber_model(model)) or shape.local_model or shape.local_role or not shape.prefer:
+    if (model and model != CYBER_MODEL) or shape.local_model or shape.local_role or not shape.prefer:
         raise refuse_positive(shape.name, "routing")
     for agent_id in reachable_agents(doc, shape):
         check_agent_for_shape(shape.name, doc.agent(agent_id))

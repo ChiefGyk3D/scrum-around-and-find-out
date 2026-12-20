@@ -331,10 +331,13 @@ def test_safo_and_gemini_far_apart_are_not_one_command() -> None:
     assert GEMINI_PAID in rules("safo status" + " word" * 30 + " gemini ask --paid\n", accepts()), "no distance cap"
 
 
-def test_a_brief_with_no_gemini_marker_is_untouched_by_a_past_deadline() -> None:
+def test_a_past_deadline_blocks_even_before_the_marker_check() -> None:
     import time
 
-    assert findings("issue: TEST-1\nrename a variable\n", accepts(), (), time.monotonic() - 1) == []
+    brief = "issue: TEST-1\nrename a variable\n"
+    assert findings(brief, accepts()) == []
+    found = findings(brief, accepts(), (), time.monotonic() - 1)
+    assert {rule for rule, _ in found} == {GEMINI_PAID, GEMINI_MATERIAL}
 
 
 # -- second review round -------------------------------------------------------------------------------------------
@@ -491,6 +494,14 @@ def test_the_guard_over_the_repos_own_docs_has_a_small_false_positive_ceiling() 
 
 
 FALSE_POSITIVE_CEILING = 0
+
+
+def test_generated_status_table_is_not_gemini_material() -> None:
+    from safo.readme_status import load_status, render_table
+
+    root = Path(__file__).parent.parent
+    table = render_table(load_status(root / "docs" / "status.yml"))
+    assert findings(table, accepts()) == []
 
 
 def test_more_than_fifty_commands_fail_closed_on_their_own() -> None:
@@ -665,6 +676,12 @@ def test_no_detector_pattern_is_missing_from_the_prefilter() -> None:
         # the broker client module reader (#299): gated by the "broker module" prefilter word or a risk line
         "_BM_ENTRY", "_BM_SCRIPT", "_BM_LOCAL", "_BM_IMPORT", "_BM_CODE", "_BM_DOTTED", "_BM_PATH", "_BM_RUNTIME",
         "_BM_FEED", "_BM_MFLAG", "_BM_OPTION", "_BM_PY_RE", "_BM_ANY_M", "_BM_DYNAMIC",
+        # the here-document destination text rule (#608): a shell command check, not a brief detector
+        "_HEREDOC_COMPONENT",
+        # the false-positive narrowing helpers (#1010): they only relax a verdict the detectors already gave
+        "_LITERAL_VALUE", "_PLAIN_REFERENCE", "_LIST_MARKER", "_NAME_WORD", "_PLAIN_OUTER", "_SCRIPT_REFUSED",
+        "_WHOLE_REFERENCE", "_DECLARE_OPTION", "_PIECES", "_DECLARE_WORD", "_PLAIN_OPERAND",
+        "_NUMBER_OPTION", "_QUOTED_NAME", "_ALIAS_WORD",
     }  # fmt: skip
     in_prefilter = {id(p) for _, p in gb.PREFILTER}
     compiled = {n: v for n, v in vars(gb).items() if isinstance(v, re.Pattern)}
@@ -1567,3 +1584,10 @@ def test_an_end_anchor_means_the_end_of_the_text_not_of_a_chunk() -> None:
     assert hit((term,), [text[:TERMS_CHUNK]]) is True  # it does end this text
     assert not hit((re.compile(r"\Asecret"),), ["x" * (TERMS_CHUNK - 200) + "secret" + "y" * 500])
     assert hit((re.compile(r"\Asecret"),), ["secret" + "y" * 9000])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

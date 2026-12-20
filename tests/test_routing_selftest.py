@@ -13,6 +13,11 @@ def test_selftest_passes() -> None:
     assert routing_selftest.run_selftest() == []
 
 
+def test_selftest_does_not_inherit_enrolled_key_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 1)
+    assert routing_selftest.run_selftest() == []
+
+
 @pytest.mark.parametrize("case", routing_selftest.CASES, ids=lambda c: c.name)
 def test_case(case: routing_selftest.Case) -> None:
     assert routing_selftest.check_case(case) == []

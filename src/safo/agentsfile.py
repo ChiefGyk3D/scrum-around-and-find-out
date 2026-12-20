@@ -78,13 +78,13 @@ class Agent:
     role: str
     model: str = ""
     approval_required: bool = False
-    limits: tuple[tuple[str, str], ...] = ()
+    limits: tuple[tuple[str, Any], ...] = ()
     strengths: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
     endpoints: tuple[Endpoint, ...] = ()
     profile: Profile | None = None  # how to brief this agent, each claim tied to a pointer to evidence
 
-    def limit(self, key: str) -> str | None:
+    def limit(self, key: str) -> Any:
         return next((v for k, v in self.limits if k == key), None)
 
 
@@ -228,6 +228,8 @@ class Hooks:
 
     # a brief for an approval_required model must contain this marker, which is typed by hand and is not a credential
     approval_token: str = "OPUS-APPROVED"  # noqa: S105
+    approval_method: str | None = None
+    approval_key_file: str = ""
     max_state_age_seconds: int = 300  # how long a probe is trusted; past it the guard re-probes lazily, bounded
     local_step_markers: tuple[str, ...] = ("safo local run", "llm-local")  # any one names the brief's local step
     na_marker: str = "local-llm: n/a -"  # followed by a reason, it says why the brief has no local step
@@ -421,6 +423,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
         "hooks",
         {
             "approval_token",
+            "approval_method",
+            "approval_key_file",
             "max_state_age_seconds",
             "local_step_markers",
             "na_marker",
@@ -433,6 +437,12 @@ def _hooks(r: Reader, value: object) -> Hooks:
     token = r.string(m.get("approval_token", default.approval_token), "hooks.approval_token")
     if len(token) < 8 or token != token.strip() or any(c.isspace() for c in token):
         raise r.fail("hooks.approval_token", "expected at least 8 characters with no whitespace")
+    method = r.string(m["approval_method"], "hooks.approval_method") if "approval_method" in m else None
+    if method not in (None, "key", "token"):
+        raise r.fail("hooks.approval_method", "expected key or token")
+    key_file = m.get("approval_key_file", default.approval_key_file)
+    if type(key_file) is not str or (key_file and (not key_file.startswith("/") or "\x00" in key_file)):
+        raise r.fail("hooks.approval_key_file", "expected an absolute path")
     age = r.integer(
         m.get("max_state_age_seconds", default.max_state_age_seconds), "hooks.max_state_age_seconds", minimum=60
     )
@@ -451,6 +461,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
         named[key] = tuple(names)
     return Hooks(
         token,
+        method,
+        key_file,
         age,
         tuple(x.lower() for x in markers),
         na.strip().lower(),
@@ -682,6 +694,8 @@ def parse_agents(
             raise r.fail(f"{path}.approval_required", "expected true or false")
         endpoints = _endpoints(r, m.get("endpoints"), f"{path}.endpoints")
         kind = r.choice(m["kind"], f"{path}.kind", KINDS)
+        if kind != "codex" and "cyber_argv" in limits_raw:
+            raise r.fail(f"{path}.limits.cyber_argv", "only a Codex wrapper agent may declare cyber_argv")
         if kind == "ollama" and not endpoints:
             raise r.fail(f"{path}.endpoints", "an ollama agent needs at least one endpoint")
         if kind != "ollama" and endpoints:
@@ -694,7 +708,7 @@ def parse_agents(
                 r.string(m["role"], f"{path}.role"),
                 r.string(m.get("model", ""), f"{path}.model", empty=True),
                 approval,
-                tuple((str(k), str(v)) for k, v in limits_raw.items()),
+                tuple((str(k), v if k == "cyber_argv" else str(v)) for k, v in limits_raw.items()),
                 _strings(r, m.get("strengths"), f"{path}.strengths"),
                 _strings(r, m.get("constraints"), f"{path}.constraints"),
                 endpoints,
@@ -749,13 +763,14 @@ def parse_agents(
                     "falling back to the endpoint's first allowed model"
                 )
                 local_model = ""
+        reviewers = agent_ids(m.get("reviewer"), f"{path}.reviewer")
         shapes.append(
             Shape(
                 str(name),
                 r.string(m["description"], f"{path}.description"),
                 prefer,
                 fallback,
-                agent_ids(m.get("reviewer"), f"{path}.reviewer"),
+                reviewers,
                 r.string(m.get("note", ""), f"{path}.note", empty=True),
                 local_role,
                 local_model,
@@ -777,6 +792,20 @@ def parse_agents(
                 agent_ids([m["then"]], f"{path}.then")[0],
             )
         )
+    # recommend() can also select the then target of a threshold that trips, and that target's own then, so every
+    # agent reachable from prefer and fallback through thresholds needs a distinct reviewer (any meter may trip)
+    then_of: dict[str, list[str]] = {}
+    for t in thresholds:
+        then_of.setdefault(t.agent, []).append(t.then)
+    for shape in shapes:
+        if not shape.reviewer:
+            continue
+        reachable = list(dict.fromkeys(shape.prefer + shape.fallback))
+        for author in reachable:  # the list grows while it is walked, so chains are followed
+            reachable.extend(x for x in then_of.get(author, ()) if x not in reachable)
+        for author in reachable:
+            if not any(reviewer != author for reviewer in shape.reviewer):
+                raise r.fail(f"shapes.{shape.name}.reviewer", f"{author} has no distinct reviewer")
     check_profiles(r, tuple(agents), tuple(shapes), warnings)
     return AgentsFile(
         tuple(agents),
@@ -832,15 +861,31 @@ def load_agents_merged(path: str | Path, local: str | Path | None, *, trusted: b
     return load_with_base(path, local, trusted=trusted)[0]
 
 
-def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool = True) -> tuple[AgentsFile, Any]:
+def load_with_base(
+    path: str | Path,
+    local: str | Path | None,
+    *,
+    trusted: bool = True,
+    candidate: tuple[Path, bytes] | None = None,
+) -> tuple[AgentsFile, Any]:
     """The merged document, and the base file's own data (never the merge) for `config:` evidence pointers."""
     base = Path(path)
-    base_data = _read_yaml(base, trusted=trusted)
+    base_data = _read_yaml(
+        base, trusted=trusted, raw_override=candidate[1] if candidate and candidate[0] == base else None
+    )
     data = base_data
     source = str(base)
     # a trusted overlay that is there in any form (a dangling link too) is read, and refused if it fails the checks
-    if local is not None and (os.path.lexists(local) if trusted else Path(local).exists()):
-        over = _read_yaml(Path(local), trusted=trusted, local=True)
+    if local is not None and (
+        (candidate is not None and candidate[0] == Path(local))
+        or (os.path.lexists(local) if trusted else Path(local).exists())
+    ):
+        over = _read_yaml(
+            Path(local),
+            trusted=trusted,
+            local=True,
+            raw_override=candidate[1] if candidate and candidate[0] == Path(local) else None,
+        )
         if isinstance(over, dict) and ("promotion" in over or _carries_profile(over)):
             raise ConfigError(f"{Path(local).name}: {LOCAL_FORBIDDEN}")
         data = merge(base_data, over)
@@ -848,11 +893,27 @@ def load_with_base(path: str | Path, local: str | Path | None, *, trusted: bool 
     return parse_agents(data, source, base_dir=base.parent), base_data
 
 
-def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False) -> Any:
+def approval_method_source(path: Path, local: Path) -> Path | None:
+    """Identify the winning explicit method using the same trusted YAML reader as the merge."""
+    for candidate, is_local in ((local, True), (path, False)):
+        if not os.path.lexists(candidate):
+            continue
+        data = _read_yaml(candidate, trusted=True, local=is_local)
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks, dict) and "approval_method" in hooks:
+            return candidate
+    return None
+
+
+def _read_yaml(p: Path, *, trusted: bool = False, local: bool = False, raw_override: bytes | None = None) -> Any:
     try:
         from safo.guardlog import bounded_read
 
-        if trusted:
+        if raw_override is not None:
+            raw = raw_override
+            if len(raw) > 1_048_576:
+                raise ConfigError("agents file exceeds maximum size")
+        elif trusted:
             # one checked open (no link, regular file, ours, not group- or world-writable, size cap); the bytes parsed
             # are the bytes of that descriptor, and nothing looks at the path again
             try:

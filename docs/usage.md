@@ -1,5 +1,34 @@
 # Usage, routing and outcomes
 
+
+The phrase `use the weaker token method` and the terminal requirement are accident rails: a program running as you can supply them through a pseudo-terminal. Until the root policy floor is applied, a program running as you can switch the method by editing the method line in a file the owner account can write. The root-owned policy floor is the barrier against weakening dispatch approval; key changes rely on the sudo password. Set it with `safo approve policy --floor key`.
+
+## Guided setup
+
+Run `safo approve setup` in a real terminal to inspect readiness and configure approval. Choose key (or press Enter) to select hardware-key approval; choose token to use the weaker typed-word method. The wizard checks for a usable roster key with a matching local public key and a usable private handle file before recording the key method; an explicitly configured public path can be used with an agent. If none is present, it offers enrollment into the existing roster or bootstraps a new roster. When offered a spare, answer yes to enroll it now or no to finish. Enroll two keys on two different physical devices and store the spare apart. A safe re-run shows readiness and offers only missing steps; existing keys, roster and configuration are preserved. If input or output is not a terminal, setup changes nothing and prints these commands with explanations for a real terminal:
+
+```
+safo approve keys add --bootstrap
+safo approve method key
+safo approve keys add
+safo approve doctor
+```
+
+Select hardware-key approval.
+Enroll the first key in a new roster.
+Enroll a spare on a different physical device.
+Check readiness.
+
+Select a different method later with `safo approve method`. Its report retains the spare key warning when the enrolled key count is unknown. A downgrade from key to token requires the downgrade guard's explicit acceptance and terminal confirmation, and a key policy floor cannot be overridden.
+
+Rehearsal checklist:
+
+- Use an isolated HOME: put copies of the agents files in their default configuration location under a temporary home directory. Unset `SAFO_AGENTS` and `SAFO_AGENTS_LOCAL`.
+- For root operations, use a throwaway Linux user or container with its own trust directory (unverified).
+- Run setup in that environment; setup follows the guard's own configuration. Inspect readiness, re-run setup and check that completed steps are skipped.
+- To edit an explicit target instead, run `safo approve method key --file /path/to/agents.yaml` with an absolute path to an existing copy. The method command refuses writes while `SAFO_AGENTS` or `SAFO_AGENTS_LOCAL` is set.
+
+
 These commands turn "which agent should do this?" from a feeling into a measurement, and `safo hooks` makes Claude Code
 hold the lead to the answer. None of them dispatches anything: the lead reads the answer and decides.
 
@@ -13,6 +42,39 @@ safo local report                   # how often briefs and sessions really used 
 safo hooks install                  # make Claude Code enforce the routing rules (warn mode first)
 safo hooks status                   # the guard mode and what it has logged
 ```
+
+## Approve a gated model
+
+In key mode, a denied dispatch names a challenge ID. After [setting up a hardware key](key-approval-apply.md), use a terminal:
+
+```sh
+safo approve --list
+safo approve CHALLENGE_ID
+safo approve --latest
+safo approve setup  # choose a method and enroll keys interactively
+safo approve doctor
+safo approve method [key|token] [--check] [--accept-weaker] [--allow-unlocked-replace]  # report, preview or select the approval method
+safo approve keys list
+safo approve keys add --bootstrap --label first  # initial enrollment when the trust directory is absent or empty
+safo approve keys add --label replacement
+safo approve keys add --check replacement
+safo approve keys revoke LABEL
+safo approve keys revoke --check LABEL
+safo approve keys remove LABEL
+safo approve keys remove --check LABEL
+```
+
+The list shows pending time remaining and up to three recently expired challenges. `--latest` selects the newest pending challenge when its creation time is unambiguous; review the displayed brief and confirm with a reason. Expired challenges cannot be approved.
+
+For an existing method file, the command fails closed if atomic exchange is unavailable. Use `safo approve method key --allow-unlocked-replace` to explicitly permit replacement; it warns that a concurrent edit could be lost.
+
+Review the displayed script and type yes to revoke an active key; the script backs up the revocation list and restores it if read-back fails. The check confirms the key is revoked. To remove a revoked key, review the displayed script and type yes; it backs up the roster and restores it if read-back fails. The removal check confirms the label is absent. The last active key cannot be revoked or removed in key mode unless `--i-understand-lockout` is supplied and `lock out all keys` is entered with terminal input and output. Enroll at least two keys and keep the spare elsewhere. For a lost key, revoke it, remove it, add a replacement, then list the keys to read them back. Run each change in a real terminal. See [key management](wiki-key-management.md) for rollback and recovery.
+
+The pending list shows the ID, model, digest prefix and the time remaining. The read-only key list has columns `LABEL FINGERPRINT STATE ENROLLED`, in that order. The last column shows a valid enrollment date only when the comment exactly matches `enrolled YYYY-MM-DD`; otherwise it shows `unknown`. The word `keys` is reserved for key commands; challenge IDs are hexadecimal. The confirmation shows the excerpt and issue; compare the digest
+prefix with the denial, confirm, type a reason at the prompt, then enter the PIN and touch the key. The approval lasts
+up to 15 minutes and permits one matching dispatch of the exact brief. Token mode uses the existing token instead.
+
+After the touch prompt, `invalid format` has several possible causes: OpenSSH uses it as a catch-all for security-key errors. A verified common cause is that the attached YubiKey does not hold the key file; the log shows `FIDO_ERR_NO_CREDENTIALS`, and `safo approve` identifies that pattern. See [signing failures](key-approval.md#signing-failures) for troubleshooting.
 
 ## What stays on your machine
 
@@ -235,8 +297,8 @@ every Agent dispatch and checks the brief:
 - A model that `agents.yaml` marks `approval_required` (Opus, in the shipped file), or a model the guard cannot identify
   (`inherit`, an unrecognised name), comes with the approval token from the
   `hooks` section of `agents.yaml` in the brief, which the maintainer adds only after saying yes.
-- While the local LLM was reachable at session start, the brief names a local step (`safo local run` or `llm-local`) or
-  says `local-llm: n/a - <reason>`.
+- A brief names a local step or gives a reason for none. During a fresh confirmed outage, text classes require
+  `local-llm: n/a - outage` and a timezone-aware ISO 8601 timestamp; code work still needs a reason. Unknown or stale probe state stands down this rule and grants no outage exception.
 - The brief has a line of its own, `issue: owner/repo#123` (or a Jira-style `issue: KEY-123`), naming an issue that exists and
   is open. No hidden work: file the issue and put it on the board first ([No hidden work](no-hidden-work.md)).
 
@@ -246,3 +308,26 @@ a rule. The guard is a speed bump and an audit trail, not a security boundary: w
 the token is not proof of approval (see [safo hooks](hooks.md) for the details and the known limits).
 It logs the decision, the model and the rules broken, never the brief, and a hook that hits an error of its own lets the
 dispatch through, because a broken guard that blocks work is worse than none.
+
+The `safo-askpass` helper supplies key approval signing prompts; `safo-askpass --selftest` tests its dialog without signing. Its resolver checks the executable beside the interpreter for ownership and write permissions, and never searches the caller’s path.
+On 2026-12-08 the installed ssh manual, OpenSSH_10.6p2 Debian-1~bpo13+1,
+OpenSSL 3.5.10 1 Dec 2026, documented askpass selection: never disables it,
+prefer favors it over the terminal, and force uses it for passphrases regardless
+of DISPLAY. The installed key generator manual describes passphrases; its binary
+contains PIN and passphrase prompt strings. Classification from those strings is
+inferred. Linux prefers zenity then kdialog, macOS uses osascript, and supported
+systems fall back to a terminal; Windows uses PowerShell on a best-effort basis.
+
+For key management, use `--print-script` to review without applying. The command displays the script for terminal confirmation and passes it directly to sudo in memory. It locks the update, verifies a backup, replaces the trust file atomically and checks the result after sudo exits. See [key management](wiki-key-management.md) for labels and lockout recovery.
+
+Key changes rely on the sudo password and typed confirmation; the hardware key does not protect these changes. A program running as you with passwordless sudo or a live sudo ticket on the same terminal can already do anything as root. The commands refuse passwordless sudo unless you explicitly accept it and type the required phrase. The preflight tests the same shell command used for the update, with empty input. The update script resets its command search path and shell environment before running tools. If no key is held, use the token method when policy permits, or make a root edit following the [recovery guide](key-approval-recovery.md).
+
+Run `safo approve doctor` to inspect key readiness, policy, recovery guidance and the sudo preflight without changing key files. Warnings do not change its exit status; failures return nonzero.
+
+## Recovery
+
+See the [recovery guide](key-approval-recovery.md) for lost or unavailable keys.
+
+Run `safo approve setup` at a terminal to choose the approval method and enroll security keys. The wizard recommends a spare on a different physical device stored apart and finishes with the readiness checks. The token method is weaker: a typed word does not identify who entered it.
+
+The method report notes environment overrides. Changing the method refuses them unless `--file PATH` explicitly selects an existing absolute regular file. The local override file in the home config directory is checked with the selected base; preview with `--check`.

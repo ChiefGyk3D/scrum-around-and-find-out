@@ -123,6 +123,10 @@ class StatusRules:
     draft_pr: str | None = None  # defaults to `opened`
 
 
+DEFAULT_EFFORT_POINTS: tuple[tuple[str, int], ...] = (("XS", 1), ("S", 2), ("M", 3), ("L", 5), ("XL", 8))
+_EFFORT_LABEL = re.compile(r"[A-Za-z0-9]{1,10}")
+
+
 @dataclass(frozen=True)
 class Tracking:
     """The no-hidden-work rule: which fields every card must hold, and the repositories that opt out of it.
@@ -140,6 +144,7 @@ class Tracking:
 
     effort_exempt_closed: bool = False
     effort_exempt_kinds: tuple[str, ...] = ()
+    effort_points: tuple[tuple[str, int], ...] = DEFAULT_EFFORT_POINTS  # size letter -> points, for a number Effort
 
 
 @dataclass(frozen=True)
@@ -712,6 +717,7 @@ def _parse_tracking(r: Reader, raw: object) -> Tracking:
             "exempt_authors",
             "effort_exempt_closed",
             "effort_exempt_kinds",
+            "effort_points",
         },
     )
     d = Tracking()
@@ -735,6 +741,7 @@ def _parse_tracking(r: Reader, raw: object) -> Tracking:
         r.string(name, f"rules.tracking.effort_exempt_kinds[{i}]")
         for i, name in enumerate(_capped(r, m.get("effort_exempt_kinds", []), "rules.tracking.effort_exempt_kinds", 20))
     )
+    points = _parse_effort_points(r, m.get("effort_points")) if "effort_points" in m else d.effort_points
     return Tracking(
         r.string(m.get("kind_field", d.kind_field), "rules.tracking.kind_field", empty=True),
         r.string(m.get("epic_field", d.epic_field), "rules.tracking.epic_field", empty=True),
@@ -743,7 +750,23 @@ def _parse_tracking(r: Reader, raw: object) -> Tracking:
         tuple(authors),
         closed,
         kinds,
+        points,
     )
+
+
+def _parse_effort_points(r: Reader, raw: object) -> tuple[tuple[str, int], ...]:
+    """The size-letter scale `safo card add` uses when the Effort field is a number: label -> points, 1 to 1000."""
+    path = "rules.tracking.effort_points"
+    if not isinstance(raw, Mapping) or not raw or len(raw) > 20:
+        raise r.fail(path, "expected a mapping of 1 to 20 size labels to points")
+    scale: list[tuple[str, int]] = []
+    for label, points in raw.items():
+        if not isinstance(label, str) or not _EFFORT_LABEL.fullmatch(label):
+            raise r.fail(path, "a size label is 1 to 10 letters or digits")
+        if isinstance(points, bool) or not isinstance(points, int) or not 1 <= points <= 1000:
+            raise r.fail(f"{path}.{label}", "expected a whole number of points from 1 to 1000")
+        scale.append((label, points))
+    return tuple(scale)
 
 
 def _parse_threat_model(r: Reader, raw: object) -> ThreatModel:

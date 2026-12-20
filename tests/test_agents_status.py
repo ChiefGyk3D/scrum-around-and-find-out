@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -277,9 +278,90 @@ def test_a_valid_json_object_without_a_terminating_newline_is_not_counted(tmp_pa
 # ---- hostile inputs -------------------------------------------------------------------------------------------
 
 
+HOSTILE_TEXT = [
+    pytest.param("\x1b[31m", r"\x1b[31m", id="csi"),
+    pytest.param("\x1b]0;title\x07", r"\x1b]0;title\x07", id="osc"),
+    pytest.param("\x00\x07\x08\x7f\x9b", r"\x00\x07\x08\x7f\x9b", id="controls"),
+    pytest.param("\u202e\u2066\u2069\u200e\u200f", r"\u202e\u2066\u2069\u200e\u200f", id="bidi"),
+    pytest.param("\n", r"\x0a", id="lf"),
+    pytest.param("\r", r"\x0d", id="cr"),
+    pytest.param("\r\n", r"\x0d\x0a", id="crlf"),
+    pytest.param("\u2028", r"\u2028", id="line-separator"),
+    pytest.param("\u2029", r"\u2029", id="paragraph-separator"),
+]
+
+
+@pytest.mark.parametrize(("raw", "escaped"), HOSTILE_TEXT)
+def test_agent_and_title_stay_on_their_card_line(raw: str, escaped: str) -> None:
+    client = MagicMock(spec=Client)
+    client.nodes.return_value = [
+        {
+            "agent": {"name": f"Agent{raw}Forged"},
+            "status": {"name": status},
+            "content": {
+                "__typename": "Issue",
+                "state": "OPEN",
+                "repository": {"nameWithOwner": "acme/widgets"},
+                "number": number,
+                "title": f"Title{raw}Forged",
+                "url": f"https://example.invalid/{number}",
+            },
+        }
+        for number, status in enumerate(("Blocked", "In progress"), start=1)
+    ]
+    ctx, out = make_context(FakeGitHub(), load_test_board(), client)
+    args = argparse.Namespace(hours=12.0, no_codex=True, no_copilot=True, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    shown = f"Agent{escaped}Forged (unknown agent)"
+    title = f"Title{escaped}Forged"
+    assert [line for line in text.splitlines() if "Forged" in line] == [
+        f"  {shown} acme/widgets#1  {title}  https://example.invalid/1",
+        f"  {shown} In progress  acme/widgets#2  {title}",
+        f"Unknown agent values (not options of Agent in board.yaml): Agent{escaped}Forged",
+    ]
+    assert all(char.isprintable() or char == "\n" for char in text)
+
+
+@pytest.mark.parametrize(("raw", "escaped"), HOSTILE_TEXT)
+def test_antigravity_metadata_cannot_add_status_lines(tmp_path: Path, raw: str, escaped: str) -> None:
+    ledger = tmp_path / ".local/state/safo/agy-runs.jsonl"
+    ledger.parent.mkdir(parents=True)
+    now = time.gmtime()
+    hostile = f"first{raw}Forged"
+    row = {"run": "valid", "class": "fast", "status": "finished", "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", now)}
+    ledger.write_text(
+        guard_rows(
+            row | {"run": hostile},
+            row | {"run": "bad-status", "status": hostile},
+            row | {"class": hostile, "exit": hostile},
+        )
+    )
+    ctx, out = make_context(FakeGitHub(), load_test_board(), MagicMock(spec=Client))
+    ctx.env = {"HOME": str(tmp_path)}
+    args = argparse.Namespace(hours=12.0, no_codex=True, no_copilot=True, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    assert "Forged" not in text and escaped not in text
+    stamp = time.strftime("%H:%M", now)
+    assert f"Antigravity: worker runs in the last 12 h\n  {stamp} +0000  valid  unknown  finished\n\nClaude\n" in text
+
+
 def good_row() -> dict[str, Any]:
     row: dict[str, Any] = record("2026-10-07T09:00:00", "allow", "sonnet", [])
     return row
+
+
+def test_outage_exception_round_trips_and_rejects_non_boolean(tmp_path: Path) -> None:
+    from safo.guardlog import read_log
+
+    good = {**good_row(), "outage_exception": True}
+    bad = {**good_row(), "outage_exception": "true"}
+    path = tmp_path / "log.jsonl"
+    path.write_text(guard_rows(good, bad))
+    assert read_log(path) == [good]
 
 
 def test_a_guard_line_over_the_record_cap_is_skipped_and_the_rest_counted(tmp_path: Path) -> None:
@@ -507,3 +589,44 @@ def test_a_card_without_a_repository_is_a_malformed_read_not_a_silent_skip(
     args = argparse.Namespace(hours=1.0, codex_dir="", no_codex=True, no_copilot=True, no_guard=True)
     with pytest.raises(MalformedDataError, match="repository or number"):
         run(ctx, args)
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "runs"])
+def test_antigravity_section(tmp_path: Path, state: str) -> None:
+    ledger = tmp_path / ".local/state/safo/agy-runs.jsonl"
+    if state != "missing":
+        ledger.parent.mkdir(parents=True)
+        ledger.touch()
+    if state == "runs":
+        row = {
+            "run": "first",
+            "class": "fast-gemini",
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "status": "started",
+            "prompt": "private-marker",
+        }
+        ledger.write_text(
+            guard_rows(
+                row,
+                row | {"run": "second"},
+                row | {"status": "finished", "exit": 1},
+                row | {"run": "old-run", "ts": "2000-01-01T00:00:00Z"},
+            )
+            + '{"run":"first","run":"second","status":"finished"}\n{broken'
+        )
+    ctx, out = make_context(FakeGitHub(), load_test_board(), MagicMock(spec=Client))
+    ctx.env = {"HOME": str(tmp_path)}
+    args = argparse.Namespace(hours=12.0, codex_dir=str(tmp_path), no_codex=False, no_copilot=False, no_guard=True)
+    with patch("safo.modes.agents_status.load_live"), patch("safo.modes.agents_status.read_copilot", return_value=[]):
+        assert run(ctx, args) == 0
+    text = out.getvalue()
+    assert r"\x0a" not in text
+    for header in ("Board:", "Codex:", "Antigravity:", "Copilot coding agent:", "Claude"):
+        assert f"\n\n{header}" in text
+    assert "private-marker" not in text and "old-run" not in text
+    if state == "runs":
+        assert text.count("first  fast-gemini") == 1
+        assert "first  fast-gemini  finished (exit 1)" in text
+        assert "second  fast-gemini  started" in text
+    else:
+        assert ("no run ledger yet" if state == "missing" else "no runs in that window") in text
