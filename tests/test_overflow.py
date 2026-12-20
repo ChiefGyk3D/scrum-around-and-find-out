@@ -6,9 +6,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import socket
 import ssl
 import stat
+import sys
+import threading
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -17,13 +21,46 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from safo import gemini, multipool, pace
+from safo import gemini, multipool, pace, trust
 from safo import overflow as oq
 from safo.cyber_tier import CYBER_CLASSES
 
+
+def _exhausted_readings(*, allow_kimi: bool = False) -> dict[str, multipool.PoolReading]:
+    readings: dict[str, multipool.PoolReading] = {
+        pool: multipool.PoolReading(
+            pool=pool,
+            provider="test",
+            family=multipool.POOL_FAMILIES[pool],
+            mode="lockdown",
+            reason="lockdown",
+            available=False,
+        )
+        for pool in ("codex-general", "agy-gemini", "agy-sonnet-3p", "claude-code")
+    }
+    if allow_kimi:
+        readings["kimi"] = multipool.PoolReading(
+            pool="kimi",
+            provider="test",
+            family=multipool.POOL_FAMILIES["kimi"],
+            mode="lockdown",
+            reason="lockdown",
+            available=False,
+        )
+    readings["llm-local"] = multipool.PoolReading(
+        pool="llm-local",
+        provider="local",
+        family="local",
+        mode="unknown",
+        reason="unavailable",
+        available=False,
+    )
+    return readings
+
+
 CFG = oq.SubQConfig(enabled=True)
 REQ = oq.SubQRequest("mechanical", "public", CFG.allowed_models[0], "Sort these colors", 100, 500, ("artifact:colors",))
-DECISION = multipool.select_pool("mechanical", {}, data_class="public", allow_subq=True)
+DECISION = multipool.select_pool("mechanical", _exhausted_readings(), data_class="public", allow_subq=True)
 
 
 class Host:
@@ -125,28 +162,92 @@ def test_snap_rejected_before_reservation_or_http(host: Host) -> None:
     host.approve.assert_not_called()
 
 
-def test_doppler_uses_exact_dev_project_and_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_doppler_uses_exact_dev_project_and_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises((ValueError, TypeError)):
         replace(CFG, doppler_config="prd")
+    # A writable fake doppler ahead of system dirs on PATH must never execute.
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    marker = tmp_path / "ran"
+    fake_doppler = fake_bin / "doppler"
+    fake_doppler.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('x')\n")
+    fake_doppler.chmod(0o700)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setenv("SUBQ_API_KEY", "never-use-the-environment")
-    with patch.object(oq, "find_executable", return_value="/bin/doppler"), patch("subprocess.run") as run:
-        run.return_value = Mock(returncode=0, stdout=b"test-placeholder-value\n")
+    with (
+        patch.object(trust, "trusted_executable", return_value=None),
+        pytest.raises(oq.OverflowDenied, match="Doppler unavailable"),
+    ):
+        oq._doppler(CFG)
+    assert not marker.exists()
+
+    # Verify exact argv, fixed system PATH, stripped SUBQ_API_KEY, and stderr discarded.
+    record = tmp_path / "args.json"
+    stub = tmp_path / "stub_doppler.py"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(record)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'env': dict(os.environ)}}))\n"
+        "sys.stderr.write('noise' * 20000)\n"
+        "sys.stdout.write('test-placeholder-value\\n')\n"
+    )
+    stub.chmod(0o700)
+    with patch.object(trust, "trusted_executable", return_value=str(stub)):
         assert oq._doppler(CFG) == "test-placeholder-value"
-        assert run.call_args.args[0] == [
-            "/bin/doppler",
-            "secrets",
-            "get",
-            "SUBQ_API_KEY",
-            "--plain",
-            "--project",
-            "ai-keys",
-            "--config",
-            "dev",
-        ]
-        assert "SUBQ_API_KEY" not in run.call_args.kwargs["env"]
-        run.return_value.returncode = 1
-        with pytest.raises(oq.OverflowDenied):
-            oq._doppler(CFG)
+    captured = json.loads(record.read_text())
+    assert captured["argv"] == [
+        "secrets",
+        "get",
+        "SUBQ_API_KEY",
+        "--plain",
+        "--project",
+        "ai-keys",
+        "--config",
+        "dev",
+    ]
+    assert captured["env"]["PATH"] == os.pathsep.join(trust.SYSTEM_EXECUTABLE_DIRS)
+    assert "SUBQ_API_KEY" not in captured["env"]
+
+
+def test_doppler_bounds_stdout_and_timeout(tmp_path: Path) -> None:
+    flood = tmp_path / "flood.py"
+    flood.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write('A' * 65536)\n")
+    flood.chmod(0o700)
+    with (
+        patch.object(trust, "trusted_executable", return_value=str(flood)),
+        pytest.raises(oq.OverflowDenied, match="too large"),
+    ):
+        oq._doppler(CFG)
+
+    bad_utf = tmp_path / "bad_utf.py"
+    bad_utf.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff' * 24)\n")
+    bad_utf.chmod(0o700)
+    with (
+        patch.object(trust, "trusted_executable", return_value=str(bad_utf)),
+        pytest.raises(oq.OverflowDenied, match="refused"),
+    ):
+        oq._doppler(CFG)
+
+    fail_exit = tmp_path / "fail_exit.py"
+    fail_exit.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.write('test-placeholder-value\\n')\nsys.exit(1)\n"
+    )
+    fail_exit.chmod(0o700)
+    with (
+        patch.object(trust, "trusted_executable", return_value=str(fail_exit)),
+        pytest.raises(oq.OverflowDenied, match="refused"),
+    ):
+        oq._doppler(CFG)
+
+    slow = tmp_path / "slow.py"
+    slow.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n")
+    slow.chmod(0o700)
+    with (
+        patch.object(trust, "trusted_executable", return_value=str(slow)),
+        patch.object(gemini, "SECRET_TOOL_TIMEOUT", 0.15),
+        pytest.raises(oq.OverflowDenied, match="timed out"),
+    ):
+        oq._doppler(CFG)
 
 
 def test_approval_bound_to_provider_model_and_request(host: Host) -> None:
@@ -344,12 +445,47 @@ def test_only_selector_can_mark_eligibility(host: Host) -> None:
 
 @pytest.mark.parametrize(("field", "value"), [("pool", "llm-local"), ("reason", "balanced"), ("mode", "normal")])
 def test_changed_selector_decision_denied(host: Host, field: str, value: str) -> None:
-    decision = multipool.select_pool("mechanical", {}, data_class="public", allow_subq=True)
+    decision = multipool.select_pool("mechanical", _exhausted_readings(), data_class="public", allow_subq=True)
     object.__setattr__(decision, field, value)
     assert not decision.subq_eligible
     with pytest.raises(oq.OverflowDenied):
         host.run(decision=decision)
     host.sources.assert_not_called()
+
+
+def test_missing_or_unknown_pool_readings_cannot_unlock_subq(host: Host) -> None:
+    # Empty readings fail closed.
+    empty = multipool.select_pool("mechanical", {}, data_class="public", allow_subq=True)
+    assert empty.reason == "no-eligible-pool" and not empty.subq_eligible
+    with pytest.raises(oq.OverflowDenied):
+        host.run(decision=empty)
+
+    # Missing a single ordinary cloud pool fails closed.
+    missing_one = _exhausted_readings()
+    del missing_one["codex-general"]
+    assert multipool.select_pool("mechanical", missing_one, data_class="public", allow_subq=True).reason == (
+        "no-eligible-pool"
+    )
+
+    # An unknown/stale reading on any ordinary cloud pool fails closed.
+    unknown_one = _exhausted_readings()
+    unknown_one["agy-gemini"] = replace(unknown_one["agy-gemini"], mode="unknown", reason="stale")
+    assert multipool.select_pool("mechanical", unknown_one, data_class="public", allow_subq=True).reason == (
+        "no-eligible-pool"
+    )
+
+    # Missing llm-local reading without explicit local_available=False fails closed.
+    no_local = _exhausted_readings()
+    del no_local["llm-local"]
+    assert multipool.select_pool("mechanical", no_local, data_class="public", allow_subq=True).reason == (
+        "no-eligible-pool"
+    )
+    assert (
+        multipool.select_pool(
+            "mechanical", no_local, data_class="public", allow_subq=True, local_available=False
+        ).reason
+        == DECISION.reason
+    )
 
 
 def test_reservation_floor(host: Host) -> None:
@@ -496,7 +632,15 @@ def test_deadline_includes_headers() -> None:
         connection.getresponse.assert_called_once()
 
 
-def test_invalid_usage_retains_reservation(host: Host) -> None:
+@pytest.mark.parametrize(
+    "usage_json",
+    [
+        b'"usage":{"prompt_tokens":true,"completion_tokens":-1}}',
+        b'"usage":{"prompt_tokens":1,"completion_tokens":0}}',
+        b'"usage":{"prompt_tokens":0,"completion_tokens":5}}',
+    ],
+)
+def test_invalid_usage_retains_reservation(host: Host, usage_json: bytes) -> None:
     host.send.side_effect = SEND
     with patch.object(http.client, "HTTPSConnection") as https:
         response = https.return_value.getresponse.return_value.__enter__.return_value
@@ -504,12 +648,94 @@ def test_invalid_usage_retains_reservation(host: Host) -> None:
         response.length = None
         response.read1.side_effect = [
             b'{"choices":[{"message":{"content":"ok"}}],',
-            b'"usage":{"prompt_tokens":true,"completion_tokens":-1}}',
+            usage_json,
             b"",
         ]
         with pytest.raises(oq.OverflowDenied, match="reservation retained"):
             host.run()
     assert sum(json.loads(host.path.read_text())["pending"].values()) == 500
+
+
+def test_ambiguous_and_settled_reconciliation_metadata(host: Host) -> None:
+    req1 = replace(REQ, prompt="Sort red blue")
+    req2 = replace(REQ, prompt="Sort green yellow")
+    sha1 = hashlib.sha256(oq._screen(req1, host.terms)).hexdigest()
+    sha2 = hashlib.sha256(oq._screen(req2, host.terms)).hexdigest()
+    assert sha1 != sha2
+
+    host.send.side_effect = TimeoutError("timed out")
+    with pytest.raises(oq.OverflowDenied, match="reservation retained"):
+        host.run(req1)
+    with pytest.raises(oq.OverflowDenied, match="reservation retained"):
+        host.run(req2)
+
+    state = json.loads(host.path.read_text())
+    assert len(state["pending"]) == 2
+    assert set(state["pending_meta"]) == set(state["pending"])
+    digests = {entry["request_sha256"] for entry in state["pending_meta"].values()}
+    assert digests == {sha1, sha2}
+    for entry in state["pending_meta"].values():
+        assert entry["model"] == REQ.model
+        assert entry["reserved_microdollars"] == REQ.max_microdollars
+        assert entry["reserved_at"].endswith("Z")
+    raw_text = host.path.read_text()
+    assert req1.prompt not in raw_text and req2.prompt not in raw_text and host.key.return_value not in raw_text
+
+    # Settled call persists history with reservation_id, model, digest, usage, and timestamps.
+    host.send.side_effect = None
+    host.send.return_value = oq._Reply("ok", (12, 3))
+    assert host.run(REQ) == "ok"
+    settled = json.loads(host.path.read_text())
+    assert len(settled["history"]) == 1
+    rec = settled["history"][0]
+    assert rec["model"] == REQ.model
+    assert rec["request_sha256"] == hashlib.sha256(oq._screen(REQ, host.terms)).hexdigest()
+    assert rec["outcome"] == "settled"
+    assert rec["prompt_tokens"] == 12 and rec["completion_tokens"] == 3
+    assert rec["reserved_at"].endswith("Z") and rec["settled_at"].endswith("Z")
+
+
+def test_stuck_connect_threads_are_bounded() -> None:
+    release = threading.Event()
+    started = threading.Event()
+    active_count = 0
+    lock = threading.Lock()
+
+    def hanging_connect() -> None:
+        nonlocal active_count
+        with lock:
+            active_count += 1
+        started.set()
+        release.wait(timeout=5.0)
+
+    def make_conn() -> Mock:
+        conn = Mock(spec=http.client.HTTPSConnection)
+        conn.connect.side_effect = hanging_connect
+        return conn
+
+    try:
+        for _ in range(oq._MAX_INFLIGHT_CONNECTS):
+            started.clear()
+            with pytest.raises(TimeoutError):
+                oq._connect(make_conn(), time.monotonic() + 0.05)
+            assert started.wait(timeout=1.0)
+        # Next call must fail immediately without spawning another connect thread.
+        before = active_count
+        with pytest.raises(oq.OverflowDenied, match="connection slots exhausted"):
+            oq._connect(make_conn(), time.monotonic() + 1.0)
+        assert active_count == before
+    finally:
+        release.set()
+    # Wait briefly for blocked worker threads to release slots, then verify recovery.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if oq._CONNECT_SLOTS.acquire(blocking=False):
+            oq._CONNECT_SLOTS.release()
+            break
+        time.sleep(0.02)
+    conn = Mock(spec=http.client.HTTPSConnection)
+    oq._connect(conn, time.monotonic() + 1.0)
+    conn.connect.assert_called_once()
 
 
 def test_regular_pool_available_skips_overflow(host: Host) -> None:
@@ -519,15 +745,17 @@ def test_regular_pool_available_skips_overflow(host: Host) -> None:
         host.run(decision=decision)
     host.key.assert_not_called()
     assert DECISION.pool is None and DECISION.reason == "subq-eligible-pending-approval"
-    assert multipool.select_pool("mechanical", {}, data_class="public").reason == "no-eligible-pool"
-    assert multipool.select_pool("mechanical", {}, allow_subq=True).reason == "no-eligible-pool"
+    assert multipool.select_pool("mechanical", _exhausted_readings(), data_class="public").reason == "no-eligible-pool"
+    assert multipool.select_pool("mechanical", _exhausted_readings(), allow_subq=True).reason == "no-eligible-pool"
 
 
 def test_security_review_never_uses_overflow(host: Host) -> None:
     for task in CYBER_CLASSES:
         host.denied(replace(REQ, task_class=task))
         if task in multipool.VALID_CLASSES:
-            decision = multipool.select_pool(task, {}, author_family="openai", allow_subq=True, data_class="public")
+            decision = multipool.select_pool(
+                task, _exhausted_readings(), author_family="openai", allow_subq=True, data_class="public"
+            )
             assert "subq" not in decision.reason and decision.pool != "subq"
     host.sources.assert_not_called()
 
@@ -535,6 +763,9 @@ def test_security_review_never_uses_overflow(host: Host) -> None:
 def test_cli_eligibility(capsys: pytest.CaptureFixture[str]) -> None:
     args = ["--balance", "--task-class", "mechanical", "--data-class", "public", "--json"]
     with patch.object(multipool, "collect_pool_readings", return_value={}):
+        assert pace.run([*args, "--allow-subq"]) == 0
+        assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
+    with patch.object(multipool, "collect_pool_readings", return_value=_exhausted_readings()):
         assert pace.run(args) == 0
         assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
         assert pace.run([*args, "--allow-subq"]) == 0

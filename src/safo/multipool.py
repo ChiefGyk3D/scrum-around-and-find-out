@@ -1251,6 +1251,27 @@ def _pick_best_pool(
     return ranked_names[0], ranked_names
 
 
+def _ordinary_pools_exhausted(
+    eligible: Sequence[str],
+    readings: Mapping[str, PoolReading],
+    *,
+    local_available: bool | None,
+    local_reading: PoolReading | None,
+) -> bool:
+    """Require positive exhaustion evidence on every eligible pool; missing or unknown readings fail closed."""
+    local_confirmed_out = local_available is False or (
+        local_reading is not None
+        and (_is_lockdown(local_reading) or (not local_reading.available and local_reading.reason == "unavailable"))
+    )
+    if not local_confirmed_out or not eligible:
+        return False
+    for pool in eligible:
+        reading = readings.get(pool)
+        if reading is None or reading.mode == "unknown" or not _is_lockdown(reading):
+            return False
+    return True
+
+
 def _select_pool(
     task_class: str,
     readings: Mapping[str, PoolReading],
@@ -1508,7 +1529,17 @@ def _select_pool(
         fail_reason = "no-eligible-pool"
         if task_class == "second-review":
             fail_reason = "no-independent-reviewer"
-        elif allow_subq is True and task_class == "mechanical" and data_class == "public":
+        elif (
+            allow_subq is True
+            and task_class == "mechanical"
+            and data_class == "public"
+            and _ordinary_pools_exhausted(
+                eligible,
+                readings,
+                local_available=local_available,
+                local_reading=local_reading,
+            )
+        ):
             # Advisory only. Paid dispatch requires separate approval and never enters the ranking.
             fail_reason = _SUBQ_REASON
         return BalanceDecision(
