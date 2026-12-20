@@ -238,6 +238,7 @@ replaced are gone.
 - [Port ledger](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Port-ledger)
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
 - [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
+- [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
 - [Key approval UX](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-ux): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback ([`docs/key-approval-ux.md`](docs/key-approval-ux.md))
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
@@ -255,6 +256,7 @@ replaced are gone.
 - [Done-means-verified](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Done-means-verified)
 - [Access-planning](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Access-planning)
 - [Act-then-report](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Act-then-report)
+- [Audit chain](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Audit-chain) ([docs/audit-chain.md](docs/audit-chain.md))
 - [Security-findings](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Security-findings)
 - [Orchestrator](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Orchestrator)
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
@@ -305,6 +307,7 @@ replaced are gone.
 - [Untrusted-data-canaries](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-data-canaries): data block, per-call canary and counts-only events log for text that reaches a model
 - [Profiles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Profiles)
 - [Review-loop](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-loop)
+- [Multi-framework review](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Multi-framework-review)
 - [Personas](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Personas)
 - [Plugins](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Plugins)
 - [Local-llm](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Local-llm)
