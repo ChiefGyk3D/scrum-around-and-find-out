@@ -474,6 +474,18 @@ def test_missing_or_unknown_pool_readings_cannot_unlock_subq(host: Host) -> None
         "no-eligible-pool"
     )
 
+    # A stale-lower-bound lockdown reading or stale age fails closed.
+    stale_lockdown = _exhausted_readings()
+    stale_lockdown["agy-gemini"] = replace(stale_lockdown["agy-gemini"], reason=pace.STALE_LOWER_BOUND)
+    assert multipool.select_pool("mechanical", stale_lockdown, data_class="public", allow_subq=True).reason == (
+        "no-eligible-pool"
+    )
+    aged_lockdown = _exhausted_readings()
+    aged_lockdown["codex-general"] = replace(aged_lockdown["codex-general"], age=pace.STALE_SECONDS + 1.0)
+    assert multipool.select_pool("mechanical", aged_lockdown, data_class="public", allow_subq=True).reason == (
+        "no-eligible-pool"
+    )
+
     # Missing llm-local reading without explicit local_available=False fails closed.
     no_local = _exhausted_readings()
     del no_local["llm-local"]
@@ -693,6 +705,14 @@ def test_ambiguous_and_settled_reconciliation_metadata(host: Host) -> None:
     assert rec["outcome"] == "settled"
     assert rec["prompt_tokens"] == 12 and rec["completion_tokens"] == 3
     assert rec["reserved_at"].endswith("Z") and rec["settled_at"].endswith("Z")
+
+    # Removing a pending_meta entry from a current ledger fails closed.
+    tampered = json.loads(host.path.read_text())
+    rid = next(iter(tampered["pending_meta"]))
+    del tampered["pending_meta"][rid]
+    host.path.write_text(json.dumps(tampered))
+    with pytest.raises(oq.OverflowDenied, match="invalid budget ledger"):
+        oq.BudgetLedger(host.path, CFG.prepaid_cap_microdollars)
 
 
 def test_stuck_connect_threads_are_bounded() -> None:

@@ -1251,6 +1251,19 @@ def _pick_best_pool(
     return ranked_names[0], ranked_names
 
 
+def _is_fresh_reading(reading: PoolReading) -> bool:
+    return reading.age is None or (math.isfinite(reading.age) and 0.0 <= reading.age <= pace.STALE_SECONDS)
+
+
+def _is_fresh_lockdown(reading: PoolReading) -> bool:
+    return (
+        reading.mode != "unknown"
+        and _is_lockdown(reading)
+        and reading.reason in ("ok", "lockdown")
+        and _is_fresh_reading(reading)
+    )
+
+
 def _ordinary_pools_exhausted(
     eligible: Sequence[str],
     readings: Mapping[str, PoolReading],
@@ -1258,16 +1271,19 @@ def _ordinary_pools_exhausted(
     local_available: bool | None,
     local_reading: PoolReading | None,
 ) -> bool:
-    """Require positive exhaustion evidence on every eligible pool; missing or unknown readings fail closed."""
+    """Require fresh positive exhaustion evidence on every eligible pool; missing, stale or unknown fail closed."""
     local_confirmed_out = local_available is False or (
         local_reading is not None
-        and (_is_lockdown(local_reading) or (not local_reading.available and local_reading.reason == "unavailable"))
+        and _is_fresh_reading(local_reading)
+        and (
+            _is_fresh_lockdown(local_reading) or (not local_reading.available and local_reading.reason == "unavailable")
+        )
     )
     if not local_confirmed_out or not eligible:
         return False
     for pool in eligible:
         reading = readings.get(pool)
-        if reading is None or reading.mode == "unknown" or not _is_lockdown(reading):
+        if reading is None or not _is_fresh_lockdown(reading):
             return False
     return True
 

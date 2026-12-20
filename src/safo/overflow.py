@@ -138,10 +138,10 @@ class BudgetLedger:
         # Older ledgers lack usage counters or reconciliation records. Reject partial upgrades.
         if isinstance(data, dict) and data.keys() == {"cap", "spent", "pending", "frozen"}:
             data.update(dict.fromkeys(_COUNTERS, 0))
-            data["pending_meta"] = {}
+            data["pending_meta"] = self._legacy_pending_meta(data.get("pending"))
             data["history"] = []
         elif isinstance(data, dict) and data.keys() == {"cap", "spent", "pending", "frozen", *_COUNTERS}:
-            data["pending_meta"] = {}
+            data["pending_meta"] = self._legacy_pending_meta(data.get("pending"))
             data["history"] = []
         if (
             not isinstance(data, dict)
@@ -165,13 +165,27 @@ class BudgetLedger:
             raise OverflowDenied("inconsistent budget ledger")
         return balance
 
+    @staticmethod
+    def _legacy_pending_meta(pending: object) -> dict[str, dict[str, Any]]:
+        if not isinstance(pending, dict):
+            return {}
+        return {
+            key: {
+                "model": "",
+                "request_sha256": "",
+                "reserved_microdollars": amount,
+                "reserved_at": "1970-01-01T00:00:00Z",
+            }
+            for key, amount in pending.items()
+            if isinstance(key, str) and _HEX32_RE.fullmatch(key) and _money(amount, 1)
+        }
+
     def _valid_pending_meta(self, meta: object, pending: Mapping[str, int]) -> bool:
-        if not isinstance(meta, dict):
+        if not isinstance(meta, dict) or meta.keys() != pending.keys():
             return False
         for key, entry in meta.items():
             if (
                 not isinstance(key, str)
-                or key not in pending
                 or not isinstance(entry, dict)
                 or entry.keys() != _META_KEYS
                 or not _valid_model_field(entry["model"])
