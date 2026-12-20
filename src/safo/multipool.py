@@ -33,11 +33,13 @@ import re
 import stat
 import sys
 import time
-from collections.abc import Mapping, Sequence
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, ParamSpec
 
 from safo import bounded, highwater, output, pace, trust
 from safo.cyber_tier import may_use_cyber_tier
@@ -163,6 +165,9 @@ class PoolReading:
         }
 
 
+_SUBQ_REASON = "subq-eligible-pending-approval"
+
+
 @dataclass(frozen=True)
 class BalanceDecision:
     pool: str | None
@@ -172,6 +177,10 @@ class BalanceDecision:
     mode: str
     candidates: tuple[str, ...] = ()
     skipped: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def subq_eligible(self) -> bool:
+        return verify_subq_decision(self)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1242,13 +1251,14 @@ def _pick_best_pool(
     return ranked_names[0], ranked_names
 
 
-def select_pool(
+def _select_pool(
     task_class: str,
     readings: Mapping[str, PoolReading],
     *,
     author_family: str | None = None,
     data_class: str = "private",
     allow_kimi: bool = False,
+    allow_subq: bool = False,
     local_available: bool | None = None,
     five_hour_hot_pct: float = FIVE_HOUR_HOT_PCT,
 ) -> BalanceDecision:
@@ -1495,11 +1505,12 @@ def select_pool(
         five_hour_hot_pct=float(five_hour_hot_pct),
     )
     if chosen is None:
-        fail_reason = (
-            "no-independent-reviewer"
-            if (task_class == "second-review" and norm_author is not None)
-            else "no-eligible-pool"
-        )
+        fail_reason = "no-eligible-pool"
+        if task_class == "second-review":
+            fail_reason = "no-independent-reviewer"
+        elif allow_subq is True and task_class == "mechanical" and data_class == "public":
+            # Advisory only. Paid dispatch requires separate approval and never enters the ranking.
+            fail_reason = _SUBQ_REASON
         return BalanceDecision(
             pool=None,
             family=None,
@@ -1518,6 +1529,46 @@ def select_pool(
         candidates=ranked,
         skipped=tuple(sorted(skipped.items())),
     )
+
+
+_P = ParamSpec("_P")
+
+
+def _with_subq_provenance(
+    select: Callable[_P, BalanceDecision],
+) -> tuple[Callable[_P, BalanceDecision], Callable[[BalanceDecision], bool]]:
+    # WeakSet and WeakKeyDictionary compare dataclass values, so an equal copy
+    # could pass. Check identity and retain a snapshot only while the original lives.
+    issued: dict[int, tuple[weakref.ReferenceType[BalanceDecision], BalanceDecision]] = {}
+
+    @wraps(select)
+    def select_pool(*args: _P.args, **kwargs: _P.kwargs) -> BalanceDecision:
+        decision = select(*args, **kwargs)
+        if decision.pool is None and decision.reason == _SUBQ_REASON:
+            key = id(decision)
+
+            def discard(ref: weakref.ReferenceType[BalanceDecision]) -> None:
+                entry = issued.get(key)
+                if entry is not None and entry[0] is ref:
+                    del issued[key]
+
+            issued[key] = (weakref.ref(decision, discard), replace(decision))
+        return decision
+
+    def verify(decision: BalanceDecision) -> bool:
+        entry = issued.get(id(decision))
+        return (
+            entry is not None
+            and entry[0]() is decision
+            and decision.pool is None
+            and decision.reason == _SUBQ_REASON
+            and decision == entry[1]
+        )
+
+    return select_pool, verify
+
+
+select_pool, verify_subq_decision = _with_subq_provenance(_select_pool)
 
 
 # -- CLI formatting and entry points ----------------------------------------------------------------------------------
@@ -1588,6 +1639,7 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
         author_family=args.author_family,
         data_class=args.data_class,
         allow_kimi=bool(args.allow_kimi),
+        allow_subq=getattr(args, "allow_subq", False),
         local_available=bool(args.local_available),
     )
     if args.json:
