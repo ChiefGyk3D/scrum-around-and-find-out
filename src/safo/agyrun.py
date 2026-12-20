@@ -592,13 +592,9 @@ def run_agy(
             deadline = time.monotonic() + timeout
             while True:
                 if is_terminated():
-                    _kill_group(proc.pid)
-                    proc.wait()
                     return -signal.SIGTERM, False, True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    _kill_group(proc.pid)
-                    proc.wait()
                     return -signal.SIGKILL, True, False
                 try:
                     code = proc.wait(timeout=min(0.2, remaining))
@@ -606,7 +602,8 @@ def run_agy(
                 except subprocess.TimeoutExpired:
                     continue
     finally:
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
+            # The group can still contain children after wait() reaps agy.
             _kill_group(proc.pid)
             proc.wait()
 
@@ -650,6 +647,30 @@ def _cleanup_dir(folder: str) -> None:
             if fixed >= 10_000:
                 break
     shutil.rmtree(folder, ignore_errors=True)
+
+
+def _report_stderr(path: str) -> None:
+    from safo.agyhook import sanitize_reason
+    from safo.gemini import has_secret_shape
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = _check_private_regular(fd, "stderr")
+            raw = os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    except (OSError, AgyRunError):
+        return
+    text = raw.decode("utf-8", errors="replace")
+    cleaned = sanitize_reason(text, limit=4096)
+    if has_secret_shape(text) or has_secret_shape(cleaned):
+        output.write(sys.stderr, "safo-agy-run: stderr suppressed (possible secret)")
+    elif cleaned:
+        # Avoid printing a partial credential when the scan could not cover the full line.
+        if info.st_size > len(raw):
+            cleaned = sanitize_reason(text.rpartition("\n")[0]) or "[truncated]"
+        output.write(sys.stderr, f"safo-agy-run: stderr: {sanitize_reason(cleaned)}")
 
 
 def _incomplete_reason(path: str) -> str:
@@ -742,14 +763,11 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     is_research = cls == "research"
     sonnet = spec.provider == "anthropic"
     verdict = poolguard.enforce_runner(
-        poolguard.POOL_SONNET if sonnet else poolguard.POOL_GEMINI,
-        research=is_research,
-        review=cls == "review-sonnet",
-        home=home,
+        poolguard.POOL_SONNET if sonnet else poolguard.POOL_GEMINI, research=is_research, home=home
     )
     if verdict.kind == "deny":
         raise AgyRunError(verdict.message)
-    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+    if verdict.kind == "notice":
         output.write(sys.stderr, verdict.message)
     worktree = _check_worktree(args, spec, home) if spec.needs_worktree else ""
     identity = codexrun.worktree_identity(worktree, home) if worktree else ()
@@ -837,6 +855,8 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         else:
             reason = _incomplete_reason(result)
             final = EXIT_INCOMPLETE if reason else EXIT_OK
+        if final in (EXIT_AGY_FAILED, EXIT_INCOMPLETE, EXIT_TIMEOUT, EXIT_TERMINATED):
+            _report_stderr(os.path.join(meta, "stderr"))
         wrote_empty, empty_unreadable = _check_empty_cwd(empty) if empty else (False, False)
         if wrote_empty:
             output.write(sys.stderr, "safo-agy-run: warning: the empty working folder was written to during the run")

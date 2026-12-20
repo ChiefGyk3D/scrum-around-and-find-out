@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -45,6 +47,9 @@ TOOLS: tuple[Tool, ...] = (
     Tool("ollama", False, None),
     Tool("codex", False, (0, 164, 0)),
     Tool("claude", False, None),
+    Tool("agy", False, None, probe=False),
+    Tool("safo-agy-hook", False, None, probe=False),
+    Tool("safo-agy-run", False, None, probe=False),
     Tool("llm-local", False, None, probe=False),
 )
 
@@ -153,13 +158,77 @@ def _installed_plugins(home: Path | None) -> list[str]:
     return [k for k in plugins if isinstance(k, str)] if isinstance(plugins, dict) else []
 
 
+def _agy_handler(value: object) -> bool:
+    """Match a command handler, including the nested handlers under PreToolUse matchers."""
+    if isinstance(value, list):
+        return any(_agy_handler(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    command = value.get("command")
+    if isinstance(command, str) and len(command) <= 4096 and value.get("type", "command") == "command":
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return False
+        return bool(argv) and os.path.basename(argv[0]) == "safo-agy-hook"
+    return _agy_handler(value.get("hooks"))
+
+
+def _agy_hooks(path: Path) -> Result:
+    try:
+        doc = loads(read_bounded(path, MAX_PLUGIN_FILE + 1), MAX_PLUGIN_FILE)
+    except FileNotFoundError:
+        return Result(path.name, "missing", False)
+    except (OSError, ValueError):
+        return Result(path.name, "unreadable", False, note="cannot read valid Antigravity JSON")
+    if isinstance(doc, dict):
+        for group in (doc, *doc.values()):
+            if isinstance(group, dict) and any(
+                _agy_handler(group.get(event)) for event in ("SessionStart", "PreToolUse", "Stop")
+            ):
+                return Result(path.name, "present", False, note="safo-agy-hook wired")
+    return Result(path.name, "missing", False, note="no safo-agy-hook wiring")
+
+
+def _agy_config(path: Path) -> Result:
+    """Check the same descriptor we read. Never run or report the configured binary."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                return Result(path.name, "unreadable", False, note="expected owner-only regular file (0600, one link)")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                doc = loads(handle.read(4097), 4096)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return Result(path.name, "missing", False)
+    except (OSError, ValueError):
+        return Result(path.name, "unreadable", False, note="cannot read valid JSON")
+    agy = doc.get("agy") if isinstance(doc, dict) else None
+    if not isinstance(agy, str) or not os.path.isabs(agy) or "\0" in agy or not os.path.basename(agy):
+        return Result(path.name, "unreadable", False, note="expected an absolute agy path")
+    return Result(path.name, "present", False, note="0600, valid configuration structure")
+
+
 def check_extras(home: Path | None) -> list[Result]:
-    """Plugins and skill packs, all optional: SAFO works without them and they never change the exit code."""
+    """Optional Antigravity files, plugins and skill packs never change the exit code."""
     keys = _installed_plugins(home)
     results = [
         Result(label, "present" if any(k.startswith(prefix) for k in keys) else "missing", False)
         for label, prefix in PLUGINS
     ]
+    if home is None:
+        results.extend(Result(name, "missing", False) for name in ("hooks.json", "agy-run.json"))
+    else:
+        results.append(_agy_hooks(home / ".gemini/config/hooks.json"))
+        results.append(_agy_config(home / ".config/safo/agy-run.json"))
     for pack in PACKS:
         skill = home / ".claude" / "skills" / pack / "SKILL.md" if home is not None else None
         results.append(Result(pack, "present" if skill is not None and skill.is_file() else "missing", False))

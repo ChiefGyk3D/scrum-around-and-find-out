@@ -9,10 +9,12 @@ valid Antigravity 1.5.31 protojson (`{"decision": "deny", "reason": "..."}` on a
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import math
 import os
+import pwd
 import selectors
 import shlex
 import signal
@@ -26,9 +28,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from safo import bounded, output
-from safo.envelope import SESSION_ID, validated
+from safo import bounded, output, trust
+from safo.envelope import SESSION_ID, string, validated
 from safo.envelope_adapters import antigravity
+from safo.errors import ConfigError
 
 EventMode = Literal["pre-tool", "session-start", "stop"]
 
@@ -45,6 +48,7 @@ MAX_STDERR_BYTES = 65_536
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 120.0
 GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
 MIN_GUARD_TIMEOUT_ENV = 1
 MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
@@ -69,6 +73,8 @@ class CliOptions:
     timeout: float
     silent_allow: bool
     guard_argv: tuple[str, ...]
+    tools_dir: str | None = None
+    include_review_gate: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,7 +194,9 @@ def parse_argv(argv: list[str]) -> CliOptions:
         guard_argv = ()
 
     generate_config = False
-    command_dir: str | None = None
+    without_tools_dir = False
+    directories: dict[str, str] = {}
+    include_review_gate = False
     event: EventMode | None = None
     timeout = DEFAULT_TIMEOUT
     timeout_set = False
@@ -231,13 +239,25 @@ def parse_argv(argv: list[str]) -> CliOptions:
             timeout = _parse_timeout(tok.split("=", 1)[1])
             timeout_set = True
             i += 1
-        elif tok == "--command-dir":
-            if i + 1 >= len(opts):
-                raise CliError("missing --command-dir value")
-            command_dir = opts[i + 1]
-            i += 2
-        elif tok.startswith("--command-dir="):
-            command_dir = tok.split("=", 1)[1]
+        elif tok == "--without-tools-dir":
+            without_tools_dir = True
+            i += 1
+        elif tok == "--include-review-gate":
+            include_review_gate = True
+            i += 1
+        elif (flag := tok.partition("=")[0]) in ("--tools-dir", "--command-dir"):
+            if flag in directories:
+                raise CliError(f"duplicate {flag}")
+            if tok == flag:
+                i += 1
+                if i >= len(opts):
+                    raise CliError(f"missing {flag} value")
+                value = opts[i]
+            else:
+                value = tok.split("=", 1)[1]
+            if not Path(value).is_absolute() or any(unicodedata.category(ch).startswith("C") for ch in value):
+                raise CliError(f"invalid {flag}")
+            directories[flag] = value
             i += 1
         else:
             raise CliError("unknown option")
@@ -245,26 +265,31 @@ def parse_argv(argv: list[str]) -> CliOptions:
     if generate_config:
         if has_sep or event is not None or silent_allow or timeout_set or guard_argv:
             raise CliError("--generate-config cannot be combined with hook options")
-        if command_dir is not None and (
-            not command_dir or any(unicodedata.category(ch).startswith("C") for ch in command_dir)
-        ):
-            raise CliError("invalid --command-dir")
+        tools_dir = directories.get("--tools-dir")
+        if without_tools_dir and tools_dir is not None:
+            raise CliError("--without-tools-dir conflicts with --tools-dir")
+        if not without_tools_dir:
+            tools_dir = _verified_tools_dir(tools_dir)
         return CliOptions(
             generate_config=True,
-            command_dir=command_dir,
+            tools_dir=tools_dir,
+            include_review_gate=include_review_gate,
+            command_dir=directories.get("--command-dir"),
             event=None,
             timeout=timeout,
             silent_allow=False,
             guard_argv=(),
         )
 
+    if directories or include_review_gate or without_tools_dir:
+        raise CliError("configuration options require --generate-config")
     if event is None:
         raise CliError("missing --event")
     if not guard_argv or not guard_argv[0] or any("\x00" in arg for arg in guard_argv):
         raise CliError("missing or invalid guard command")
     return CliOptions(
         generate_config=False,
-        command_dir=command_dir,
+        command_dir=None,
         event=event,
         timeout=timeout,
         silent_allow=silent_allow,
@@ -272,84 +297,157 @@ def parse_argv(argv: list[str]) -> CliOptions:
     )
 
 
-def _cmd_path(name: str, command_dir: str | None) -> str:
-    if command_dir is None:
-        return name
-    full = str(Path(command_dir) / name)
-    return shlex.quote(full)
+_PARITY_TOOLS = (
+    "lead-role-guard",
+    "llm-route-probe",
+    "agent-dispatch-guard",
+    "no-weakening-guard",
+    "commit-check",
+    "lead-text-guard",
+    "stop-idle-guard",
+)
 
 
-def generate_config(command_dir: str | None = None) -> dict[str, Any]:
+def _trusted(info: os.stat_result) -> bool:
+    if info.st_uid not in (0, os.geteuid()) or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP:
+        return info.st_uid == os.geteuid() and info.st_gid == os.getegid() and trust.private_group(info.st_gid)
+    return True
+
+
+def _trusted_dir(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and _trusted(info)
+
+
+def _trusted_executable(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and _trusted(info) and os.access(path, os.X_OK)
+
+
+def _trusted_ancestors(path: Path) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+        for parent in set(path.parents).union(resolved.parents):
+            if not _trusted_dir(parent.stat()):
+                return False
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
+def _verified_command_dir(directory: str | None) -> str:
+    cmd_dir = Path(directory) if directory is not None else _install_dir()
+    try:
+        info = cmd_dir.lstat()
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing command dir for safo-agy-hook") from err
+    if not cmd_dir.is_absolute() or not _trusted_dir(info) or not _trusted_ancestors(cmd_dir):
+        raise CliError("unsafe command dir for safo-agy-hook")
+    shim = cmd_dir / "safo-agy-hook"
+    try:
+        target = shim.resolve(strict=True)
+        if (
+            shim.lstat().st_uid not in (0, os.geteuid())
+            or not _trusted_ancestors(shim)
+            or not _trusted_executable(target)
+        ):
+            raise CliError("unsafe safo-agy-hook binary")
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing or inaccessible safo-agy-hook binary") from err
+    return str(cmd_dir.resolve(strict=True))
+
+
+def _verified_tools_dir(directory: str | None) -> str:
+    try:
+        tools = Path(directory) if directory is not None else Path.home() / "dotfiles/claude/tools"
+        info = tools.lstat()
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing tools dir for parity hooks (pass --without-tools-dir for SAFO-only config)") from err
+    if not tools.is_absolute() or not _trusted_dir(info) or not _trusted_ancestors(tools):
+        raise CliError("unsafe tools dir for parity hooks")
+    for name in _PARITY_TOOLS:
+        try:
+            tool_path = tools / name
+            target = tool_path.resolve(strict=True)
+            if (
+                tool_path.lstat().st_uid not in (0, os.geteuid())
+                or not _trusted_ancestors(tool_path)
+                or not _trusted_executable(target)
+            ):
+                raise CliError(f"unsafe parity tool: {name}")
+        except (OSError, RuntimeError) as err:
+            raise CliError(f"missing or inaccessible parity tool: {name}") from err
+    return str(tools.resolve(strict=True))
+
+
+def _install_dir() -> Path:
+    return Path(sys.executable).parent.resolve()
+
+
+def _cmd_path(name: str, command_dir: str) -> str:
+    path = Path(command_dir) / name
+    if not path.is_absolute() or any(unicodedata.category(ch).startswith("C") for ch in str(path)):
+        raise CliError("invalid command path")
+    return shlex.quote(str(path))
+
+
+def generate_config(
+    command_dir: str | None = None,
+    tools_dir: str | None = None,
+    include_review_gate: bool = False,
+) -> dict[str, Any]:
     """Build a `.agents/hooks.json` template matching Antigravity 1.5.31 schema."""
+    if command_dir is None:
+        command_dir = str(_install_dir())
     shim = _cmd_path("safo-agy-hook", command_dir)
     safo_bin = _cmd_path("safo", command_dir)
-    guard_bin = _cmd_path("safo-guard", command_dir)
-    rmguard_bin = _cmd_path("safo-rmguard", command_dir)
-    detachguard_bin = _cmd_path("safo-detachguard", command_dir)
-    merge_hint_bin = _cmd_path("safo-merge-hint", command_dir)
-    pool_guard_bin = _cmd_path("safo-pool-guard", command_dir)
-    idle_check_bin = _cmd_path("safo-idle-check", command_dir)
 
-    return {
-        "safo": {
-            "SessionStart": [
-                {
-                    "type": "command",
-                    "command": f"{shim} --event session-start --timeout 10 -- {safo_bin} hooks probe",
-                    "timeout": 15,
-                }
-            ],
-            "PreToolUse": [
-                {
-                    "matcher": ".*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f"{shim} --event pre-tool --timeout 20 --silent-allow -- {guard_bin}",
-                            "timeout": 25,
-                        }
-                    ],
-                },
-                {
-                    "matcher": "invoke_subagent|run_command",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {pool_guard_bin}",
-                            "timeout": 15,
-                        }
-                    ],
-                },
-                {
-                    "matcher": "run_command",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {rmguard_bin}",
-                            "timeout": 15,
-                        },
-                        {
-                            "type": "command",
-                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {detachguard_bin}",
-                            "timeout": 15,
-                        },
-                        {
-                            "type": "command",
-                            "command": f"{shim} --event pre-tool --timeout 10 --silent-allow -- {merge_hint_bin}",
-                            "timeout": 15,
-                        },
-                    ],
-                },
-            ],
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": f"{shim} --event stop --timeout 10 -- {idle_check_bin}",
-                    "timeout": 15,
-                }
-            ],
+    def handler(event: EventMode, command: str, timeout: int = 10) -> dict[str, Any]:
+        silent = " --silent-allow" if event == "pre-tool" else ""
+        return {
+            "type": "command",
+            "command": f"{shim} --event {event} --timeout {timeout}{silent} -- {command}",
+            "timeout": timeout + 5,
         }
-    }
+
+    start = [handler("session-start", f"{safo_bin} hooks probe")]
+    stop = [handler("stop", f"{safo_bin} hooks stop"), handler("stop", _cmd_path("safo-idle-check", command_dir))]
+    dispatch = [handler("pre-tool", _cmd_path("safo-pace-guard", command_dir))]
+    shell: list[dict[str, Any]] = []
+    pre_tool = [
+        {"matcher": ".*", "hooks": [handler("pre-tool", _cmd_path("safo-guard", command_dir), 20)]},
+        {
+            "matcher": "invoke_subagent|swarm|run_workflow|run_command",
+            "hooks": [handler("pre-tool", _cmd_path("safo-pool-guard", command_dir))],
+        },
+        {"matcher": "invoke_subagent", "hooks": dispatch},
+    ]
+    if tools_dir is not None:
+        start.insert(0, handler("session-start", _cmd_path("llm-route-probe", tools_dir), 8))
+        dispatch.insert(0, handler("pre-tool", _cmd_path("agent-dispatch-guard", tools_dir), 5))
+        pre_tool.append(
+            {
+                "matcher": (
+                    "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command"
+                ),
+                "hooks": [
+                    handler("pre-tool", _cmd_path("no-weakening-guard", tools_dir), 5),
+                    handler("pre-tool", _cmd_path("lead-role-guard", tools_dir), 10),
+                ],
+            }
+        )
+        shell.extend(handler("pre-tool", _cmd_path(name, tools_dir), 5) for name in ("commit-check", "lead-text-guard"))
+        stop.append(handler("stop", _cmd_path("stop-idle-guard", tools_dir)))
+
+    shell.extend(
+        handler("pre-tool", _cmd_path(name, command_dir))
+        for name in ("safo-rmguard", "safo-detachguard", "safo-merge-hint")
+    )
+    if include_review_gate:
+        shell.append(handler("pre-tool", _cmd_path("safo-review-gate", command_dir)))
+    pre_tool.append({"matcher": "run_command", "hooks": shell})
+    return {"safo": {"SessionStart": start, "PreToolUse": pre_tool, "Stop": stop}}
 
 
 def read_bounded_stdin(
@@ -427,7 +525,90 @@ def _is_background_run_command(args: Mapping[str, Any]) -> bool:
     return type(wait_ms) is int and 0 <= wait_ms <= BG_WAIT_MS_THRESHOLD
 
 
-def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
+def _edit_fields(args: object, suffix: str, source: str) -> dict[str, str]:
+    if not isinstance(args, dict):
+        raise PayloadError(f"invalid {source} entry")
+    target = args.get("Target" + suffix)
+    replacement = args.get("Replacement" + suffix)
+    if not isinstance(target, str) or not isinstance(replacement, str):
+        raise PayloadError(f"invalid {source} fields")
+    return {"old_string": target, "new_string": replacement}
+
+
+def _translate_write(tool_name: str, args: dict[str, Any], path: str) -> tuple[str, dict[str, Any]]:
+    tool_input: dict[str, Any] = {"file_path": path}
+    if tool_name in ("write_file", "write_to_file"):
+        key, conflict = ("Content", "CodeContent") if tool_name == "write_file" else ("CodeContent", "Content")
+        content = args.get(key)
+        if conflict in args or not isinstance(content, str):
+            raise PayloadError(f"conflicting or missing {tool_name} content")
+        tool_input["content"] = content
+        return "Write", tool_input
+
+    if tool_name not in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        raise PayloadError("unmapped write tool")
+    suffix = "" if tool_name == "edit_file" else "Content"
+    if tool_name == "multi_replace_file_content" or (tool_name == "edit_file" and "Edits" in args):
+        key = "Edits" if tool_name == "edit_file" else "ReplacementChunks"
+        entries = args.get(key)
+        if "Target" + suffix in args or "Replacement" + suffix in args:
+            raise PayloadError(f"conflicting {key} fields")
+        if not isinstance(entries, list) or not entries:
+            raise PayloadError(f"invalid {key}")
+        tool_input["edits"] = [_edit_fields(entry, suffix, key) for entry in entries]
+        return "MultiEdit", tool_input
+
+    tool_input.update(_edit_fields(args, suffix, tool_name))
+    return "Edit", tool_input
+
+
+_LEDGER_TAIL = 262_144
+
+
+def _ledger_path() -> Path:
+    # A caller-supplied HOME must not select the identity ledger.
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/safo/agy-runs.jsonl"
+
+
+def _active_run(run_id: str, role: str) -> bool:
+    try:
+        fd, info = trust._open_checked(_ledger_path(), allow_private_group=True)
+        try:
+            if info.st_nlink != 1:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Include the preceding byte to recognize a row starting exactly at the boundary.
+            start = max(0, info.st_size - _LEDGER_TAIL - 1)
+            data = os.pread(fd, info.st_size - start, start)
+            if len(data) != info.st_size - start or trust._snapshot(info) != trust._snapshot(os.fstat(fd)):
+                return False
+        finally:
+            os.close(fd)
+        if info.st_size > _LEDGER_TAIL:
+            data = data.partition(b"\n")[2]
+        if not data.endswith(b"\n"):
+            return False
+        active = False
+        for line in data[:-1].split(b"\n"):
+            row = bounded.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("run"), str):
+                return False
+            if row["run"] == run_id:
+                if active or row.get("status") != "started" or row.get("role") != role:
+                    return False
+                active = True
+        return active
+    except (ConfigError, KeyError, OSError, ValueError):
+        return False
+
+
+def needs_host_client(payload: dict[str, Any]) -> bool:
+    return antigravity.action(payload).kind in ("dispatch", "model_switch")
+
+
+def translate_payload(
+    event: EventMode, payload: dict[str, Any], env: Mapping[str, str], *, pool_guard: bool = False
+) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
     Returns None for allowlisted read-only PreToolUse tools (allowed immediately without invoking the inner guard).
@@ -440,16 +621,36 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         raise PayloadError("unexpected hookEventName")
 
     envelope = antigravity.build(payload, env)
-    act = antigravity.action(payload)
+    act = antigravity.action(payload, envelope.model)
 
     translated: dict[str, Any] = {"hook_event_name": expected_name}
     if envelope.session_id is not None:
         translated["session_id"] = envelope.session_id
     if act.cwd is not None:
         translated["cwd"] = act.cwd
-    if envelope.role in ("worker", "reviewer"):
-        conv_id = validated(payload.get("conversationId"), SESSION_ID)
+    conv_id = validated(payload.get("conversationId"), SESSION_ID)
+    if event == "pre-tool":
+        # Match lead-role-guard's same-UID threat model. Antigravity's sandbox keeps
+        # ~/.local/state/safo outside workspace writes, so only the ledger can confirm identity.
+        run_id = envelope.run_id
+        if envelope.role in ("worker", "reviewer") and run_id and _active_run(run_id, envelope.role):
+            translated["agent_id"] = run_id
+            translated["agent_type"] = envelope.role
+        else:
+            # Native child: same host-supplied check as SessionStart and Stop. A lead (equal ids) or any
+            # absent or invalid id stays without agent_id.
+            root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+            if root_id is not None and conv_id is not None and root_id != conv_id:
+                translated["agent_id"] = conv_id
+                translated["agent_type"] = envelope.agent_type or "subagent"
+    elif envelope.role in ("worker", "reviewer"):
         translated["agent_id"] = envelope.run_id or conv_id or envelope.role
+        translated["agent_type"] = envelope.agent_type or envelope.role
+    else:
+        root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+        if root_id is not None and conv_id is not None and root_id != conv_id:
+            translated["agent_id"] = conv_id
+            translated["agent_type"] = envelope.agent_type or "subagent"
 
     if event == "session-start":
         return translated
@@ -460,6 +661,8 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         translated["stop_hook_active"] = payload.get("continuationActive") is True
         return translated
 
+    if transcript := string(payload.get("transcriptPath")):
+        translated["transcript_path"] = transcript
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         raise PayloadError("missing toolCall object")
@@ -474,7 +677,13 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
     if act.kind == "read_only":
         return None
     if act.kind == "unknown":
+        if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
+            raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
+    if pool_guard and tool_name in ("swarm", "run_workflow"):
+        translated["tool_name"] = tool_name
+        translated["tool_input"] = args
+        return translated
     if act.kind == "shell":
         if act.command is None:
             raise PayloadError("missing CommandLine")
@@ -484,23 +693,75 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "run_in_background": _is_background_run_command(args),
         }
     elif act.kind == "dispatch":
-        translated["host"] = "antigravity"
         translated["tool_name"] = "Agent"
         translated["tool_input"] = {
             "prompt": act.dispatch_prompt,
             "model": act.dispatch_model,
             "subagent_type": act.dispatch_agent_type,
         }
+        if pool_guard and tool_name == "invoke_subagent" and "extra_models" in args:
+            translated["tool_input"]["extra_models"] = args["extra_models"]
+        elif act.extra_models:
+            translated["tool_input"]["extra_models"] = list(act.extra_models)
+        if role := string(args.get("Role")):
+            translated["tool_input"]["description"] = role
+    elif act.kind == "model_switch":
+        # The guard checks the target against agents.yaml without requiring a brief.
+        translated["tool_name"] = "SwarmModel"
+        translated["tool_input"] = {"model": act.dispatch_model}
     elif act.kind == "file_write":
         unique_paths = set(act.paths)
         if len(unique_paths) != 1 or not act.paths[0]:
             raise PayloadError("ambiguous write target paths")
-        translated["tool_name"] = "Write"
-        translated["tool_input"] = {"file_path": act.paths[0]}
+        translated["tool_name"], translated["tool_input"] = _translate_write(tool_name, args, act.paths[0])
     else:
         raise PayloadError("unmapped tool")
 
     return translated
+
+
+_GUARD_COMMANDS: dict[EventMode, set[tuple[str, ...]]] = {
+    "session-start": {("llm-route-probe",), ("safo", "hooks", "probe")},
+    "pre-tool": {
+        ("safo-guard",),
+        ("safo-pool-guard",),
+        ("safo-pace-guard",),
+        ("safo-rmguard",),
+        ("safo-detachguard",),
+        ("safo-merge-hint",),
+        ("safo-review-gate",),
+        ("agent-dispatch-guard",),
+        ("no-weakening-guard",),
+        ("lead-role-guard",),
+        ("commit-check",),
+        ("lead-text-guard",),
+    },
+    "stop": {("safo", "hooks", "stop"), ("safo-idle-check",), ("stop-idle-guard",)},
+}
+
+
+def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[str, str]) -> tuple[str, ...]:
+    """Accept only generated commands. Resolve bare SAFO names once before checking and launching."""
+    command, *args = argv
+    path = Path(command)
+    if (path.name, *args) not in _GUARD_COMMANDS[event]:
+        raise PayloadError("unsupported guard command")
+    if not path.is_absolute():
+        if command != path.name or not (command == "safo" or command.startswith("safo-")):
+            raise PayloadError("expected absolute guard path")
+        path = _install_dir() / command
+    try:
+        if path.lstat().st_uid not in (0, os.geteuid()):
+            raise PayloadError("untrusted guard owner")
+        target = path.resolve(strict=True)
+        for parent in set(path.parents).union(target.parents):
+            if not _trusted_dir(parent.stat()):
+                raise PayloadError("unsafe guard directory")
+        if not _trusted_executable(target):
+            raise PayloadError("unsafe guard binary")
+    except (OSError, RuntimeError) as err:
+        raise PayloadError("guard binary unavailable") from err
+    return (str(target), *args)
 
 
 def run_guard(
@@ -846,6 +1107,8 @@ def translate_stop_result(result: GuardResult, *, continuation_active: bool = Fa
             return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
     decision = parsed.get("decision")
     if decision == "block":
+        if continuation_active:
+            return {}
         reason = _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON)
         return {"decision": "continue", "reason": reason}
     if decision not in (None, "allow", "approve"):
@@ -889,6 +1152,11 @@ def main(
 
     try:
         options = parse_argv(raw_argv)
+        if options.generate_config:
+            cmd_dir = _verified_command_dir(options.command_dir)
+            config = generate_config(cmd_dir, options.tools_dir, options.include_review_gate)
+            emit_json(out_stream, config, pretty=True)
+            return 0
     except CliError as err:
         if _is_config_generation_invocation(raw_argv):
             output.write(err_stream, f"safo-agy-hook: {err}")
@@ -901,10 +1169,6 @@ def main(
             emit_json(out_stream, _fail_closed_stop("invalid hook arguments", continuation_active=False))
         else:
             emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
-        return 0
-
-    if options.generate_config:
-        emit_json(out_stream, generate_config(options.command_dir), pretty=True)
         return 0
 
     event = options.event
@@ -922,17 +1186,24 @@ def main(
             raise PayloadError("malformed stdin JSON") from err
         if isinstance(payload, dict):
             continuation_active = payload.get("continuationActive") is True
-        translated = translate_payload(event, payload, proc_env)
+        pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
+        translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard)
         if translated is None:
             response: dict[str, Any] = {"decision": "allow"}
         else:
+            guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
-            guard_env: Mapping[str, str] = proc_env
+            guard_env: dict[str, str] = dict(proc_env)
+            # The client identity travels only as an explicit flag on the verified safo-guard command line, never in the
+            # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
+            guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
+                if pool_guard or (needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard"):
+                    guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
-                guard_env = {**proc_env, GUARD_TIMEOUT_ENV: str(clamped_timeout)}
-            result = run_guard(options.guard_argv, guard_stdin, remaining, env=guard_env)
+                guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
+            result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
 
             if event == "pre-tool":
                 response = translate_pre_tool_result(result, silent_allow=options.silent_allow)

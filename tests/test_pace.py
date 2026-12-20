@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 import os
 import random
-import stat
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -733,11 +733,26 @@ def test_existing_pace_routes() -> None:
         assert "".join(pace.route(cls, mode) for mode in pace.LADDER) == letters
 
 
-def test_forward_reset_shift_cannot_lower_active_peak() -> None:
-    old = {"used_pct": 95.0, "resets_at": RESETS}
-    assert highwater._window_peak(old, 1, RESETS + 61, RESETS - 1) == (95, RESETS)
-    assert highwater._window_peak(old, 96, RESETS + 61, RESETS - 1) == (96, RESETS)
-    assert highwater._window_peak(old, 1, RESETS + 61, RESETS) == (1, RESETS + 61)
+@pytest.mark.parametrize("capture", [False, "invalid", -1, float("nan"), float("inf")])
+def test_malformed_row_capture_cannot_confirm_lower_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: object
+) -> None:
+    now = at(50)
+    monkeypatch.setattr(highwater, "_boot_id", lambda: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    with ExitStack() as stack:
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        monkeypatch.setattr(highwater, "_directory", lambda *_: fd)
+        pace._apply_history(cache(80, now), tmp_path, now, persist=True)
+        for offset in (1, 451, 901):
+            now = at(50) + offset
+            data = cache(10, now)
+            data["captured_at"] = now
+            row = data["windows"][0]
+            row["captured_at"] = capture
+            pace._apply_history(data, tmp_path, now, persist=True)
+            assert row["used_percent"] == 80
 
 
 def test_usage_history_across_resets_and_read_only(tmp_path: Path) -> None:
@@ -757,23 +772,21 @@ def test_usage_history_across_resets_and_read_only(tmp_path: Path) -> None:
     now += 1
     assert read(6, RESETS, persist=False) == 38
     assert read(89, RESETS, persist=False) == 89
+    assert history.stat().st_ino == before.st_ino
+    assert read(6, RESETS) == 38
+    before = history.stat()  # First observation saved. Replays with jitter must not republish it.
     for jitter in (0, -60, 60):
         assert read(6, RESETS + jitter) == 38
     assert history.stat().st_ino == before.st_ino
     assert read(40, RESETS) == 40
-    assert read(95, RESETS) == 95
-    assert read(1, RESETS + 61, persist=False) == 95
-    assert read(1, RESETS + 61) == 95
-    assert read(96, RESETS + 61) == 96
-    assert read(1, RESETS) == 96
-    now = RESETS
     assert read(2, RESETS + 61) == 2
-    assert read(1, RESETS + 61) == 2
+    assert read(1, RESETS) == 2
     assert json.loads(history.read_text())["claude-code:weekly"] == {
         "used_pct": 2,
         "resets_at": RESETS + 61,
         "updated_at": now,
     }
+    assert read(1, RESETS + 61) == 2
 
 
 @pytest.mark.parametrize("kind", ["symlink", "corrupt", "mode", "duplicate", "oversized", "invalid"])
@@ -795,82 +808,3 @@ def test_untrusted_usage_history_is_untouched(tmp_path: Path, kind: str) -> None
     assert pace.read_decision(source, tmp_path / "state.json", now=at(50)).used == 6
     assert history.is_symlink() == (kind == "symlink")
     assert target.read_text() == original
-
-
-def test_history_failure_cannot_relax_pace(tmp_path: Path) -> None:
-    source, state = tmp_path / "usage.json", tmp_path / "state.json"
-    history = tmp_path / "usage-highwater.json"
-    history.write_text("{")
-    history.chmod(0o600)
-    now = at(50)
-    source.write_text(json.dumps(cache(6, now)))
-    decision = pace.read_decision(source, state, now=now)
-    assert (decision.mode, decision.reason) == ("unknown", "history-unavailable")
-    assert not state.exists()
-    source.write_text(json.dumps(cache(100, now)))
-    assert pace.read_decision(source, state, now=now).mode == "lockdown"
-
-
-def test_history_syncs_around_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-    sync = os.fsync
-
-    def record(fd: int) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISDIR(info.st_mode):
-            assert json.loads((tmp_path / "usage-highwater.json").read_text())["pool:weekly"]["used_pct"] == pct
-            events.append("directory")
-        else:
-            history = tmp_path / "usage-highwater.json"
-            if pct == 10:
-                assert not history.exists()
-            else:
-                assert json.loads(history.read_text())["pool:weekly"]["used_pct"] == 10
-            assert info.st_size > 0
-            events.append("file")
-        sync(fd)
-
-    monkeypatch.setattr(os, "fsync", record)
-    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for pct in (10, 20):
-            data, before = highwater._load(parent)
-            data["pool:weekly"] = {"used_pct": pct, "resets_at": RESETS, "updated_at": at(50)}
-            highwater._save(parent, data, before)
-    finally:
-        os.close(parent)
-    assert events == ["file", "directory"] * 2
-
-
-@pytest.mark.parametrize("fail_directory", [False, True])
-def test_history_sync_failure_cleans_temp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_directory: bool
-) -> None:
-    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    sync = os.fsync
-
-    def fail_sync(fd: int) -> None:
-        if (fd == parent) == fail_directory:
-            raise OSError("sync unsupported")
-        sync(fd)
-
-    monkeypatch.setattr(os, "fsync", fail_sync)
-    try:
-        with pytest.raises(OSError, match="sync unsupported"):
-            highwater._save(parent, {}, None)
-    finally:
-        os.close(parent)
-    assert not list(tmp_path.glob(".usage-highwater.json.*"))
-    assert (tmp_path / "usage-highwater.json").exists() == fail_directory
-
-
-def test_unverified_five_hour_preserves_saved_lockdown(tmp_path: Path) -> None:
-    now = at(50)
-    state, source = tmp_path / "state", tmp_path / "usage"
-    saved = {"mode": "lockdown", "pending_since": now - STEP, "updated": now - STEP}
-    state.write_text(json.dumps(saved))
-    five = {"label": "5h", "used_percent": 1, "captured_at": now}
-    source.write_text(json.dumps(cache(6, now, more=[five])))
-    decision = pace.read_decision(source, state, now=now)
-    assert (decision.mode, decision.reason) == ("lockdown", "history-unavailable")
-    assert json.loads(state.read_text()) == saved

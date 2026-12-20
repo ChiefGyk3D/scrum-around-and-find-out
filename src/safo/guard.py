@@ -31,7 +31,7 @@ from safo.modes import hooks
 if TYPE_CHECKING:
     import argparse
 
-OPTIONS = ("--agents", "--agents-local")
+OPTIONS = ("--agents", "--agents-local", "--host-client")
 
 
 def scan(words: Sequence[str]) -> argparse.Namespace:
@@ -54,8 +54,13 @@ def scan(words: Sequence[str]) -> argparse.Namespace:
             index += 1
         if value:
             values[name] = value
-    # the guard reads only these two attributes; a SimpleNamespace stands in so argparse is never imported
-    return cast("argparse.Namespace", SimpleNamespace(agents=values["--agents"], agents_local=values["--agents-local"]))
+    # the guard reads only these attributes; a SimpleNamespace stands in so argparse is never imported. The host client
+    # is only ever the exact trusted name; any other value is dropped, so the default is Claude Code.
+    host = values["--host-client"] if values["--host-client"] == "antigravity-cli" else ""
+    return cast(
+        "argparse.Namespace",
+        SimpleNamespace(agents=values["--agents"], agents_local=values["--agents-local"], host_client=host),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -9,6 +9,11 @@ maintainer's machine reported on 2026-10-29, not requirements.
 
 ## The presence check
 
+Doctor checks the three Antigravity executables on PATH without running them. It looks for a `safo-agy-hook`
+handler in `~/.gemini/config/hooks.json` and an absolute `agy` path in `~/.config/safo/agy-run.json`. The latter
+must be a regular file owned by the effective user with mode 0600 and one link. These checks are optional.
+Doctor reports only status and does not verify the configured binary.
+
 ```sh
 safo doctor
 ```
@@ -53,6 +58,9 @@ To rehearse a machine without the binary, run pytest with `SAFO_TEST_NO_SSH_KEYG
 | `ollama` | optional | none | not installed | inferred. SAFO talks to the server over HTTP (`GET /api/tags`, `GET /api/ps`, generate), so the CLI is needed only on the server host. Reachability is `safo hooks probe` and `safo usage` |
 | `codex` | optional | 0.164.0 | 0.164.0 | inferred. SAFO reads Codex's own session files and never runs it. 0.164.0 is the maintainer's recorded floor for the `--cyber-access-program` flag used for security reviews (see [Claude Code plugins](plugins.md)); older builds ignore that flag. Not found in a vendor release note |
 | `claude` | optional | none | 2.1.312 | inferred. `safo hooks` installs a `SessionStart` and a `PreToolUse` hook into Claude Code's `settings.json`; no first version that has both was looked up |
+| `agy` | optional | none | presence only | Antigravity CLI |
+| `safo-agy-hook` | optional | none | presence only | Antigravity hook adapter |
+| `safo-agy-run` | optional | none | presence only | Antigravity worker launcher |
 | `llm-local` | optional | none | present | The maintainer's wrapper over the Ollama box (not published with SAFO). Briefs may name it as the local step. Presence only |
 
 Two more version facts that are not checked by `doctor`: `gh agent-task` (used by the Copilot meter) needs gh 2.80.0

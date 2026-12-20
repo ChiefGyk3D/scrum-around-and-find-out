@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, highwater, output, pace, trust
+from safo import bounded, highwater, output, pace, poolguard, trust
 from safo.cyber_tier import may_use_cyber_tier
 from safo.errors import ConfigError
 
@@ -106,12 +106,9 @@ POOL_FAMILIES: Mapping[str, str] = {name: spec.family for name, spec in POOL_SPE
 VALID_FAMILIES: frozenset[str] = frozenset(POOL_FAMILIES.values())
 VALID_DATA_CLASSES: frozenset[str] = frozenset({"public", "private", "internal"})
 NETWORK_CLASSES: frozenset[str] = frozenset({"implementer-network", "live-host", "web-read"})
-_NON_OPENAI_REVIEW_POOLS: tuple[str, ...] = ("agy-gemini", "agy-sonnet-3p", "claude-code")
+_NON_OPENAI_REVIEW_POOLS: tuple[str, ...] = ("agy-gemini", "agy-sonnet-3p")
 _GENERAL_POOL_ORDER: tuple[str, ...] = (
-    "codex-general",
-    "agy-gemini",
-    "agy-sonnet-3p",
-    "claude-code",
+    *poolguard.WORKER_POOLS,
     "kimi",
     "llm-local",
 )
@@ -123,6 +120,7 @@ class WindowUsage:
     resets_at: float | None
     window_seconds: int
     captured_at: float
+    inferred_time: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -299,6 +297,19 @@ def _unknown_reading(pool: str, provider: str, reason: str, *, age: float | None
     )
 
 
+def _clamp_window(directory: Path, pool: str, label: str, window: WindowUsage, now: float) -> WindowUsage:
+    used = highwater.clamp(
+        directory,
+        pool,
+        label,
+        window.used_percent,
+        window.resets_at,
+        now,
+        captured_at=None if window.inferred_time else window.captured_at,
+    )
+    return replace(window, used_percent=used)
+
+
 def evaluate_pool_reading(
     pool: str,
     provider: str,
@@ -351,28 +362,14 @@ def evaluate_pool_reading(
                 if active_5h.used_percent >= pace.CAP_PCT:
                     extra_full = True
                 active_5h = None
-            elif active_5h.resets_at is not None and not now < active_5h.resets_at <= now + FIVE_HOUR_SECONDS:
-                active_5h = replace(active_5h, resets_at=None)
 
     clamped_age = max(age, 0.0)
     stale = age > pace.STALE_SECONDS
     # File readers opt in after validation. Pure parsers and stale snapshots never update history.
-    verified = True
     if state_dir is not None and not stale:
-        used = highwater.clamp(state_dir, pool, "weekly", weekly.used_percent, resets, now)
-        if used is None:
-            verified = False
-        else:
-            weekly = replace(weekly, used_percent=used)
+        weekly = _clamp_window(state_dir, pool, "weekly", weekly, now)
         if active_5h is not None and active_5h.resets_at is not None:
-            used = highwater.clamp(state_dir, pool, "five_hour", active_5h.used_percent, active_5h.resets_at, now)
-            if used is None:
-                verified = False
-            else:
-                active_5h = replace(active_5h, used_percent=used)
-        if not verified and active_5h is not None:
-            # Preserve hot and full readings, but downgrade any apparent headroom to unknown.
-            active_5h = replace(active_5h, resets_at=None)
+            active_5h = _clamp_window(state_dir, pool, "five_hour", active_5h, now)
     elapsed = min(max(100.0 * (now - (resets - pace.WEEK_SECONDS)) / pace.WEEK_SECONDS, 0.0), 100.0)
     weekly_pace = round(weekly.used_percent / max(elapsed, pace.ELAPSED_FLOOR_PCT), 9)
     any_full = (
@@ -405,13 +402,13 @@ def evaluate_pool_reading(
         provider=provider,
         family=POOL_FAMILIES[pool],
         mode=raw,
-        reason="ok" if verified else "history-unavailable",
+        reason="ok",
         five_hour=active_5h,
         weekly=weekly,
         weekly_pace=weekly_pace,
         weekly_elapsed=elapsed,
         age=clamped_age,
-        available=verified and raw != "lockdown",
+        available=(raw != "lockdown"),
     )
 
 
@@ -433,33 +430,31 @@ def pool_reading_to_decision(reading: PoolReading) -> pace.Decision:
 def _pick_claude_window(
     rows: Sequence[Mapping[str, Any]], labels: frozenset[str], doc_captured: float | None, window_seconds: int
 ) -> tuple[WindowUsage | None, bool]:
-    """Validate only the newest matching rows. An undated row cannot be safely ordered."""
-    newest: float | None = None
-    candidates: list[Mapping[str, Any]] = []
+    """Return (newest valid WindowUsage for `labels`, saw_matching_label)."""
+    matched: list[WindowUsage] = []
+    saw = False
     for raw in rows:
         label = raw.get("label")
         if type(label) is not str or label not in labels:
             continue
-        captured = _exact_num(raw.get("captured_at", doc_captured))
-        if captured is None:
-            return None, True
-        if newest is None or captured > newest:
-            newest = captured
-            candidates = [raw]
-        elif captured == newest:
-            candidates.append(raw)
-    if newest is None:
-        return None, False
-
-    selected: WindowUsage | None = None
-    for raw in candidates:
+        saw = True
+        captured, evidence = highwater.window_times(raw.get("captured_at"), doc_captured)
         used = _exact_num(raw.get("used_percent"))
         resets = _exact_num(raw.get("resets_at"))
-        if used is None or resets is None or (selected is not None and selected.resets_at != resets):
-            return None, True
-        if selected is None or used > selected.used_percent:
-            selected = WindowUsage(used, resets, window_seconds, newest)
-    return selected, True
+        if captured is None or used is None or resets is None:
+            continue
+        matched.append(
+            WindowUsage(
+                used_percent=used,
+                resets_at=resets,
+                window_seconds=window_seconds,
+                captured_at=captured,
+                inferred_time=evidence is None,
+            )
+        )
+    if not matched:
+        return None, saw
+    return max(matched, key=lambda item: item.captured_at), saw
 
 
 def _parse_windows_doc(
@@ -472,7 +467,7 @@ def _parse_windows_doc(
     if type(raw_windows) is not list:
         return _unknown_reading(pool, provider, "no-weekly-row")
     rows = [w for w in raw_windows if type(w) is dict]
-    doc_captured = _exact_num(data.get("captured_at"))
+    doc_captured = bounded.number(data.get("captured_at"))
 
     weekly, saw_weekly = _pick_claude_window(rows, frozenset({"wk", "weekly"}), doc_captured, pace.WEEK_SECONDS)
     if weekly is None:
@@ -540,8 +535,11 @@ def default_codex_home(env: Mapping[str, str] | None = None) -> Path:
     return Path(given) if given and Path(given).is_absolute() else home / ".codex"
 
 
-def _extract_codex_window(raw: object, captured_at: float) -> tuple[str, WindowUsage] | None:
+def _extract_codex_window(raw: object, fallback: object) -> tuple[str, WindowUsage] | None:
     if type(raw) is not dict:
+        return None
+    captured_at = _parse_record_timestamp(highwater.first_timestamp(raw.get("captured_at"), fallback))
+    if captured_at is None:
         return None
     mins = raw.get("window_minutes")
     used = _exact_num(raw.get("used_percent"))
@@ -580,8 +578,8 @@ def parse_codex_rollout_tail(
 
     Walks lines from the end backwards. Only lines containing `"rate_limits"` under the
     size and depth caps are parsed; parsed dicts are cleared immediately after extracting
-    allowlisted rate-limit fields and the record's own timestamp. Records lacking a valid
-    timestamp on the entry itself are ignored (never falling back to file mtime).
+    allowlisted rate-limit fields. The most specific provider capture takes priority.
+    Only undated observations use the record timestamp, never file mtime.
     """
     if len(data) > CODEX_TAIL_BYTES:
         return None
@@ -605,13 +603,9 @@ def parse_codex_rollout_tail(
             limits = payload.get("rate_limits")
             if type(limits) is not dict:
                 continue
-            stamp = _parse_record_timestamp(doc.get("timestamp"))
-            if stamp is None:
-                stamp = _parse_record_timestamp(doc.get("captured_at"))
-            if stamp is None:
-                stamp = _parse_record_timestamp(payload.get("captured_at"))
-            if stamp is None or not math.isfinite(stamp):
-                continue
+            stamp = highwater.first_timestamp(
+                limits.get("captured_at"), payload.get("captured_at"), doc.get("captured_at"), doc.get("timestamp")
+            )
             five_hour: WindowUsage | None = None
             weekly: WindowUsage | None = None
             for slot in ("primary", "secondary"):
@@ -623,8 +617,9 @@ def parse_codex_rollout_tail(
                     five_hour = window
                 elif label == "weekly":
                     weekly = window
-            if weekly is not None or five_hour is not None:
-                return five_hour, weekly, stamp
+            selected = weekly or five_hour
+            if selected is not None:
+                return five_hour, weekly, selected.captured_at
         finally:
             doc.clear()
             del doc
@@ -998,6 +993,7 @@ def parse_antigravity_usage(
     *,
     captured_at: float | None = None,
     state_dir: Path | None = None,
+    file_mtime: float | None = None,
 ) -> dict[str, PoolReading]:
     """Parse independent Antigravity readings, tracking usage only when a state directory is supplied."""
     if not math.isfinite(now):
@@ -1019,8 +1015,14 @@ def parse_antigravity_usage(
     if type(groups) is not list or not 1 <= len(groups) <= AGY_MAX_GROUPS:
         return _agy_unknown_pair("bad-schema")
 
-    doc_captured = _exact_num(doc.get("captured_at"))
-    stamp = doc_captured if doc_captured is not None else (now if captured_at is None else captured_at)
+    raw_stamp = highwater.first_timestamp(
+        payload.get("captured_at"), command.get("captured_at"), doc.get("captured_at"), doc.get("as_of"), captured_at
+    )
+    stamp = bounded.number(raw_stamp)
+    if raw_stamp is not None and stamp is None:
+        return _agy_unknown_pair("bad-schema")
+    if stamp is None:
+        stamp = now if file_mtime is None else file_mtime
     if not math.isfinite(stamp):
         return _agy_unknown_pair("bad-schema")
 
@@ -1053,6 +1055,12 @@ def parse_antigravity_usage(
             if pool_name in pool_errors:
                 continue
 
+            # A refreshed document may still contain an older bucket observation.
+            raw_capture = highwater.first_timestamp(bucket.get("captured_at"), group.get("captured_at"))
+            bucket_captured = bounded.number(raw_capture)
+            if raw_capture is not None and bucket_captured is None:
+                pool_errors[pool_name] = "bad-schema"
+                continue
             rem = _parse_agy_fraction(bucket.get("remaining_fraction"))
             if rem is None:
                 pool_errors[pool_name] = "bad-schema"
@@ -1071,7 +1079,8 @@ def parse_antigravity_usage(
                 used_percent=used_pct,
                 resets_at=resets_at,
                 window_seconds=window_seconds,
-                captured_at=stamp,
+                captured_at=stamp if bucket_captured is None else bucket_captured,
+                inferred_time=bucket_captured is None and raw_stamp is None,
             )
 
     if not seen_ids:
@@ -1089,7 +1098,6 @@ def parse_antigravity_usage(
             five_hour=wins.get("5h"),
             weekly=wins.get("weekly"),
             now=now,
-            captured_at=stamp,
             state_dir=state_dir,
         )
     return result
@@ -1108,7 +1116,7 @@ def read_antigravity_usage(
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, captured_at=mtime, state_dir=pace.default_state_path(env).parent)
+    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=pace.default_state_path(env).parent)
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------
@@ -1262,6 +1270,7 @@ def select_pool(
     allow_kimi: bool = False,
     local_available: bool | None = None,
     five_hour_hot_pct: float = FIVE_HOUR_HOT_PCT,
+    readiness: Mapping[str, poolguard.Readiness] | None = None,
 ) -> BalanceDecision:
     """Select the best eligible pool for `task_class` honoring security, network, privacy, and 5h/weekly balance."""
     if type(task_class) is not str or task_class not in VALID_CLASSES:
@@ -1302,6 +1311,15 @@ def select_pool(
             reason="script-only",
             mode="normal",
         )
+
+    def ready(pool: str) -> bool:
+        if readiness is None or pool not in poolguard.WORKER_POOLS:
+            return True
+        worker = readiness.get(pool, poolguard.UNKNOWN)
+        if worker.state == "ready":
+            return True
+        skipped[pool] = worker.reason
+        return False
 
     # Cyber tier: pinned to codex-cyber unless author_family == "openai" (cross-family adversarial independence).
     if is_cyber:
@@ -1349,7 +1367,9 @@ def select_pool(
         skipped["codex-general"] = "same-author-family"
         skipped["llm-local"] = "not-eligible-for-security-review"
         skipped["kimi"] = "not-eligible-for-security-review"
-        independent_pools = tuple(p for p in _NON_OPENAI_REVIEW_POOLS if POOL_SPECS[p].family != norm_author)
+        independent_pools = tuple(
+            p for p in _NON_OPENAI_REVIEW_POOLS if POOL_SPECS[p].family != norm_author and ready(p)
+        )
         chosen, ranked = _pick_best_pool(
             independent_pools,
             readings,
@@ -1445,7 +1465,8 @@ def select_pool(
         if task_class == "second-review" and norm_author is not None and spec.family == norm_author:
             skipped[pool] = "same-author-family"
             continue
-        eligible.append(pool)
+        if ready(pool):
+            eligible.append(pool)
 
     # For `mechanical`, prefer any eligible cloud pool that is both non-hard and non-5h-hot;
     # spill over to `llm-local` only when no eligible cloud pool is both non-hard and non-5h-hot.
@@ -1593,9 +1614,14 @@ def run_balance_cli(args: argparse.Namespace, *, now: float | None = None) -> in
         local_available=bool(args.local_available),
         now=clock,
     )
+    readiness = None
+    pinned = may_use_cyber_tier(args.task_class) and _parse_valid_family(args.author_family) != "openai"
+    if not pinned and args.task_class not in ("merge-ci-wait", "text-local"):
+        readiness = poolguard.pool_readiness(poolguard.account_home(), clock)
     decision = select_pool(
         args.task_class,
         readings,
+        readiness=readiness,
         author_family=args.author_family,
         data_class=args.data_class,
         allow_kimi=bool(args.allow_kimi),
