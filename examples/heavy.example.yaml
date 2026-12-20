@@ -25,18 +25,22 @@ heavy_work:
   # Remote pytest runs get -q, --tb=line, -rfE and --maxfail=N unless you gave your own; the summary is printed from the output.
   pytest: {compact: true, maxfail: 500}
 
-  # Defaults for every job; each can be overridden on the command line (--timeout, --cpus, --memory, --py, --no-deps).
+  # Defaults for every job; each can be overridden on the command line
+  # (--timeout, --cpus, --memory, --py, --profile, --wait, --no-deps).
   limits:
     timeout_seconds: 3600 # 5..7200
     cpus: 8 # 1..16
     memory: 32g # 1g..64g
-    python: "3.13" # 3.11, 3.12 or 3.13
+    python: "3.13" # 3.11, 3.12 or 3.13 (ignored when profile is set)
+    profile: "" # optional: py311, py312, py313, node or visual (uses run2)
+    wait_seconds: 0 # 0..3600; wait while all reachable backends return busy (exit 75)
     no_deps: false
 
-  # The three settings ra-remote needs. Leave one out (or empty) to take it from RA_RUNNER_HOST, RA_RUNNER_KEY or
-  # RA_RUNNER_USER in your environment instead.
+  # Runner settings. Leave host/key/user empty when using ~/.config/ra-remote/backends/order
+  # (or RA_RUNNER_HOST, RA_RUNNER_KEY, RA_RUNNER_USER in your environment).
   ra_remote:
     command: ra-remote
+    backend: "" # optional: force one named backend from ~/.config/ra-remote/backends/order
     host: REPLACE-with-the-ssh-config-alias-of-the-runner
     key: /REPLACE/path/to/the/runner-only-key
     user: REPLACE-with-the-runner-account

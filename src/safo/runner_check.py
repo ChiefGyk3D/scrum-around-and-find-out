@@ -131,7 +131,7 @@ NON_RUNNER_HEADS = frozenset(
 )
 KNOWN_HEADS = frozenset(
     {"pytest", "py.test", "vitest", "jest", "make", "tox", "nox", "go", "cargo", "mvn", "mvnw", "gradle", "gradlew"}
-    | {"unittest", "ra-remote"}
+    | {"unittest", "ra-remote", "safo-suite"}
     | SWEEPS
     | NODE_MANAGERS
     | SHELLS
@@ -185,6 +185,7 @@ def _split(command: str) -> tuple[list[str], bool]:
     cur: list[str] = []
     quote = ""
     unsafe = False
+    backtick = False
     i, n = 0, len(command)
 
     def flush() -> None:
@@ -215,15 +216,24 @@ def _split(command: str) -> tuple[list[str], bool]:
             cur.append(c + nxt)
             i += 2
             continue
-        elif c == "$" and nxt == "(":
+        elif (c == "$" and nxt == "(") or c == "`":
             unsafe = True
+            opening = c == "$" or not backtick
+            if c == "`":
+                backtick = not backtick
+            # Preserve the opener when the substitution supplies the command name.
+            # In argument position, classify the nested command on its own.
+            marker = "$(" if c == "$" else "`"
+            prefix = "".join(cur).strip()
             flush()
-            i += 2
+            if opening and (not prefix or _command_words([*_tokens(prefix), marker]) == [marker]):
+                cur.append(marker)
+            i += 2 if c == "$" else 1
             continue
         elif c == "$" or c in "<>":
             unsafe = True
             cur.append(c)
-        elif c in "&;|\n()`":
+        elif c in "&;|\n()":
             unsafe = unsafe or c != "\n"
             flush()
         else:
@@ -307,6 +317,13 @@ def _command_words(words: Sequence[str]) -> list[str]:
 
 def _fail_closed(ws: Sequence[str]) -> tuple[str, bool] | None:
     """An unknown head that still carries a suite or sweep name is treated as a local run (false positives accepted)."""
+    if ws[0].startswith(("$(", "`")):
+        names = set(re.findall(r"[\w.-]+", " ".join(ws)))
+        if names & SWEEPS:
+            return MUTATION, False
+        if names & (FALLBACK_FULL | {"py.test"}) or ("test" in names and names & FALLBACK_TEST_AFTER):
+            return FULL, False
+        return None
     base = Path(ws[0]).name
     if base in NON_RUNNER_HEADS or (base == "uv" and ws[1:2] == ["pip"]):
         return None
@@ -400,10 +417,24 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
         return None
     if depth > SHELL_DEPTH_LIMIT:
         raise _TooDeep
+    if ws[0].startswith(("$(", "`")):
+        # Keep ordinary nested command detection as well as the dynamic head check.
+        first = ws[0].removeprefix("$(").removeprefix("`")
+        inner = [first, *ws[1:]] if first else ws[1:]
+        return _fail_closed(ws) or _classify_words(inner, depth + 1)
     base, rest = Path(ws[0]).name, ws[1:]
     if base == "ra-remote":
         inner = rest[rest.index("--") + 1 :] if "--" in rest else []
         found = _classify_words(inner, depth + 1) if inner else None
+        return (found[0], True) if found else None
+    if base == "safo-suite":
+        if "--" not in rest:
+            return None
+        sep = rest.index("--")
+        opts, inner = rest[:sep], rest[sep + 1 :]
+        found = _classify_words(inner, depth + 1) if inner else None
+        if "--local" in opts:
+            return found
         return (found[0], True) if found else None
     if base in SHELLS:
         for k, word in enumerate(rest[:-1]):
@@ -420,7 +451,12 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
 
 
 def classify(command: str, depth: int = 0) -> list[Finding]:
-    segs, unsafe = _split(command)
+    try:
+        segs, unsafe = _split(command)
+    except _TooDeep:
+        if depth:
+            raise
+        return [Finding(FULL, command, False, False, tuple(_tokens(command)), TOO_DEEP)]
     simple = not unsafe
     out: list[Finding] = []
     for seg in segs:
@@ -1358,7 +1394,12 @@ def worktree_allowed(worktree: Path, env: Mapping[str, str]) -> bool:
     if not home:
         return False
     real = worktree
-    for folder in DEV_FOLDERS:
+    extras = [
+        f".local/share/{name}"
+        for entry in env.get("SAFO_EXTRA_DEV_FOLDERS", "").split(",")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-dev", name := entry.strip())
+    ]
+    for folder in (*DEV_FOLDERS, *extras):
         root = Path(os.path.realpath(Path(home) / folder))
         if real != root and real.is_relative_to(root):
             return True
@@ -1415,6 +1456,94 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
         )
 
 
+def _runner_configured(env: Mapping[str, str]) -> bool:
+    """True when either an owner-only ra-remote backends/order file or runner env setting is present."""
+    if env.get("RA_RUNNER_HOST", "").strip() or env.get("SAFO_RUNNER_STATUS", "").strip():
+        return True
+    home = env.get("HOME", "")
+    if not home:
+        return False
+    order = Path(home) / ".config" / "ra-remote" / "backends" / "order"
+    walk = _ancestry(order, home)
+    if walk is not True:
+        return False
+    try:
+        info = os.lstat(order)
+    except OSError:
+        return False
+    return _owner_only(info, directory=False) and not (stat.S_IMODE(info.st_mode) & 0o177)
+
+
+def _hook_response(out: TextIO, enforce: bool, msg: str) -> None:
+    from safo import output as safo_output
+
+    response = {"hookEventName": "PreToolUse"}
+    if enforce:
+        response.update(permissionDecision="deny", permissionDecisionReason=msg)
+    else:
+        response["additionalContext"] = msg
+    safo_output.write(out, json.dumps({"hookSpecificOutput": response}))
+
+
+def _run_hook(
+    *,
+    env: Mapping[str, str],
+    out: TextIO,
+    err: TextIO,
+    stdin: TextIO | None,
+    enforce: bool,
+    default_repo: str,
+) -> int:
+    """Claude/Antigravity PreToolUse hook mode: warn (or deny with --enforce) on unwrapped local full suites."""
+    from safo import bounded
+    from safo import output as safo_output
+
+    def invalid_input() -> int:
+        msg = "safo-runner-check: invalid or unreadable hook input. Could not check the command."
+        safo_output.write(err, msg)
+        _hook_response(out, enforce, msg)
+        return 2 if enforce else 0
+
+    try:
+        raw = (stdin or sys.stdin).read(bounded.MAX_BYTES + 1)
+        event = bounded.loads(raw.encode("utf-8"))
+    except (OSError, ValueError):
+        return invalid_input()
+    if not isinstance(event, dict):
+        return invalid_input()
+    tool_name = event.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return invalid_input()
+    if tool_name != "Bash":
+        return 0
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command.strip():
+        return invalid_input()
+    findings = [f for f in classify(command) if not f.wrapped]
+    if not findings:
+        return 0
+    if not _runner_configured(env):
+        return 0
+    cwd_raw = event.get("cwd")
+    repo = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw and Path(cwd_raw).is_dir() else Path(default_repo)
+    top = _git(repo, env, "rev-parse", "--show-toplevel")
+    if not top:
+        return 0
+    worktree = Path(os.path.realpath(top))
+    rclass, _ = repo_class(repo, env)
+    if rclass != "public" or not worktree_allowed(worktree, env):
+        return 0
+    klass = findings[0].klass
+    msg = (
+        f"Bladerunner offload: detected local {klass} on a public repo in an allowed dev folder. "
+        "Run it via safo-suite (or ra-remote) to keep load off the workstation; "
+        "use safo-suite --local (or ai-run) only when approved."
+    )
+    _hook_response(out, enforce, msg)
+    return 0
+
+
 def main(
     argv: Sequence[str],
     *,
@@ -1428,11 +1557,16 @@ def main(
     parser.add_argument(
         "--strict", action="store_true", help="exit 1 when a public repo runs a full suite or sweep locally"
     )
+    parser.add_argument("--enforce", action="store_true", help="with --hook, deny instead of warning")
     parser.add_argument("--repo", default=".", help="repository directory (default: current)")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--command", help="one command line to check")
     source.add_argument("--brief", help="brief text file to scan, or - for stdin")
+    source.add_argument("--hook", action="store_true", help="read a PreToolUse hook JSON event on stdin")
     args = parser.parse_args(list(argv))
+
+    if args.hook:
+        return _run_hook(env=env, out=out, err=err, stdin=stdin, enforce=args.enforce, default_repo=args.repo)
 
     if args.command is not None:
         commands = [args.command]

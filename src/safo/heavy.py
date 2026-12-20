@@ -60,13 +60,17 @@ MAX_CONFIG_BYTES = 65_536
 MAX_LOG_BYTES = 256 * 1024 * 1024
 GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
+PROBE_WALL_SECONDS = 60.0
 WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
 TARGET_RA_REMOTE = "runner-ra-remote"
 TARGET_LOCAL = "local"
 PYTHONS = ("3.11", "3.12", "3.13")
+PROFILES = ("py311", "py312", "py313", "node", "visual")
+MAX_WAIT_SECONDS = 3600
 LOCK_NAME = "heavy-local.lock"
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_BACKEND = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _COMMAND = re.compile(r"/?[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}")
 _MEMORY = re.compile(r"([1-9][0-9]?)g")
 _HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -91,14 +95,17 @@ class Limits:
     memory: str = "32g"
     python: str = "3.13"
     no_deps: bool = False
+    profile: str = ""
+    wait_seconds: int = 0
 
 
 @dataclass(frozen=True)
 class RaRemoteSettings:
     command: str = "ra-remote"
-    host: str = ""  # the ssh config alias of the runner; empty means take RA_RUNNER_HOST from the environment
-    key: str = ""  # path to the key made for the runner only; empty means RA_RUNNER_KEY
-    user: str = ""  # account on the runner; empty means RA_RUNNER_USER
+    host: str = ""  # the ssh config alias of the runner; empty means take RA_RUNNER_HOST or backends/order
+    key: str = ""  # path to the key made for the runner only; empty means RA_RUNNER_KEY or backends/order
+    user: str = ""  # account on the runner; empty means RA_RUNNER_USER or backends/order
+    backend: str = ""  # optional backend name from the configured backend list
 
 
 @dataclass(frozen=True)
@@ -129,6 +136,10 @@ def limit_problem(limits: Limits) -> tuple[str, str] | None:
         return "memory", "expected 1g to 64g"
     if limits.python not in PYTHONS:
         return "python", f"expected one of {', '.join(PYTHONS)}"
+    if limits.profile and limits.profile not in PROFILES:
+        return "profile", f"expected one of {', '.join(PROFILES)}"
+    if not 0 <= limits.wait_seconds <= MAX_WAIT_SECONDS:
+        return "wait_seconds", f"expected 0 to {MAX_WAIT_SECONDS}"
     return None
 
 
@@ -184,7 +195,9 @@ def parse_config(data: object, source: str) -> HeavyConfig:
     limits = cfg.limits
     if "limits" in section:
         raw = reader.mapping(
-            section["limits"], "heavy_work.limits", {"timeout_seconds", "cpus", "memory", "python", "no_deps"}
+            section["limits"],
+            "heavy_work.limits",
+            {"timeout_seconds", "cpus", "memory", "python", "no_deps", "profile", "wait_seconds"},
         )
         limits = Limits(
             timeout=reader.integer(raw["timeout_seconds"], "heavy_work.limits.timeout_seconds")
@@ -194,13 +207,21 @@ def parse_config(data: object, source: str) -> HeavyConfig:
             memory=reader.string(raw["memory"], "heavy_work.limits.memory") if "memory" in raw else limits.memory,
             python=reader.string(raw["python"], "heavy_work.limits.python") if "python" in raw else limits.python,
             no_deps=_flag(reader, raw["no_deps"], "heavy_work.limits.no_deps") if "no_deps" in raw else limits.no_deps,
+            profile=reader.string(raw["profile"], "heavy_work.limits.profile", empty=True)
+            if "profile" in raw
+            else limits.profile,
+            wait_seconds=reader.integer(raw["wait_seconds"], "heavy_work.limits.wait_seconds")
+            if "wait_seconds" in raw
+            else limits.wait_seconds,
         )
         problem = limit_problem(limits)
         if problem:
             raise reader.fail(f"heavy_work.limits.{problem[0]}", problem[1])
     ra = cfg.ra_remote
     if "ra_remote" in section:
-        raw = reader.mapping(section["ra_remote"], "heavy_work.ra_remote", {"command", "host", "key", "user"})
+        raw = reader.mapping(
+            section["ra_remote"], "heavy_work.ra_remote", {"command", "host", "key", "user", "backend"}
+        )
         command = reader.string(raw["command"], "heavy_work.ra_remote.command") if "command" in raw else ra.command
         if not _COMMAND.fullmatch(command) or ".." in command.split("/"):
             raise reader.fail("heavy_work.ra_remote.command", "expected a command name or an absolute path")
@@ -210,10 +231,17 @@ def parse_config(data: object, source: str) -> HeavyConfig:
             if text and not _NAME.fullmatch(text):
                 raise reader.fail(f"heavy_work.ra_remote.{key}", "expected letters, digits, dot, dash or underscore")
             values[key] = text
+        backend = (
+            reader.string(raw["backend"], "heavy_work.ra_remote.backend", empty=True)
+            if "backend" in raw
+            else ra.backend
+        )
+        if backend and not _BACKEND.fullmatch(backend):
+            raise reader.fail("heavy_work.ra_remote.backend", "expected lowercase letters, digits or dash (max 32)")
         key_path = reader.string(raw["key"], "heavy_work.ra_remote.key") if "key" in raw else ra.key
         if key_path:
             _expanded(key_path, "heavy_work.ra_remote.key", reader)
-        ra = RaRemoteSettings(command=command, host=values["host"], key=key_path, user=values["user"])
+        ra = RaRemoteSettings(command=command, host=values["host"], key=key_path, user=values["user"], backend=backend)
     return HeavyConfig(
         enabled=enabled,
         preflight=preflight,
@@ -258,6 +286,7 @@ class Job:
     limits: Limits
     fetch: tuple[str, ...] = ()
     with_uncommitted: bool = False
+    backend: str = ""
 
 
 class Adapter(ABC):
@@ -301,17 +330,24 @@ class RaRemoteAdapter(Adapter):
 
     def _argv(self, job: Job, *, plan: bool) -> list[str]:
         limits = job.limits
-        argv = [
-            self._binary(),
+        argv = [self._binary()]
+        backend = job.backend or self.settings.backend
+        if backend:
+            argv += ["--backend", backend]
+        argv += [
             "--timeout",
             str(limits.timeout),
             "--cpus",
             str(limits.cpus),
             "--memory",
             limits.memory,
-            "--py",
-            limits.python,
         ]
+        if limits.profile:
+            argv += ["--profile", limits.profile]
+        else:
+            argv += ["--py", limits.python]
+        if limits.wait_seconds > 0:
+            argv += ["--wait", str(limits.wait_seconds)]
         if limits.no_deps:
             argv.append("--no-deps")
         for rel in job.fetch:
@@ -321,6 +357,12 @@ class RaRemoteAdapter(Adapter):
         if plan:
             argv.append("--plan")
         return [*argv, str(job.checkout), "--", *job.command]
+
+    def probe_argv(self, backend: str = "") -> list[str]:
+        chosen = backend or self.settings.backend
+        if chosen:
+            return [self._binary(), "--backend", chosen, "--probe"]
+        return [self._binary(), "--probe"]
 
     def plan_argv(self, job: Job) -> list[str] | None:
         return self._argv(job, plan=True)
@@ -344,6 +386,33 @@ class RaRemoteAdapter(Adapter):
         return None
 
 
+def _trusted_ai_run() -> str | None:
+    """Return a trusted `ai-run` executable when a user systemd session bus is reachable, else None."""
+    if os.environ.get("SAFO_LOCAL_NO_AI_RUN"):
+        return None
+    if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or Path(f"/run/user/{os.geteuid()}/bus").exists()):
+        return None
+    candidate = shutil.which("ai-run")
+    if candidate is None:
+        fallback = Path.home() / ".local" / "bin" / "ai-run"
+        candidate = str(fallback) if fallback.exists() else None
+    if not candidate:
+        return None
+    path = Path(candidate)
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or not os.access(path, os.X_OK)
+        or info.st_uid not in (0, os.geteuid())
+        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        return None
+    return str(path)
+
+
 class LocalAdapter(Adapter):
     name = TARGET_LOCAL
     local = True
@@ -352,6 +421,9 @@ class LocalAdapter(Adapter):
         return None
 
     def run_argv(self, job: Job) -> list[str]:
+        ai_run = _trusted_ai_run()
+        if ai_run is not None:
+            return [ai_run, *job.command]
         nice = shutil.which("nice")
         if not nice:
             refuse("the nice command is not on PATH, so a local heavy job cannot be niced")
@@ -393,12 +465,11 @@ def _git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
-def git(cwd: Path, *args: str) -> str:
+def _git_bytes(cwd: Path, *args: str) -> bytes:
     try:
         done = subprocess.run(  # noqa: S603 - fixed argument list, no shell
             ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH, as everywhere in this repository
             capture_output=True,
-            text=True,
             check=False,
             timeout=GIT_TIMEOUT,
             env=_git_env(),
@@ -408,7 +479,11 @@ def git(cwd: Path, *args: str) -> str:
         refuse(f"git could not run ({type(err).__name__})")
     if done.returncode != 0:
         refuse(f"git {args[0]} failed")
-    return done.stdout.strip()
+    return done.stdout
+
+
+def git(cwd: Path, *args: str) -> str:
+    return os.fsdecode(_git_bytes(cwd, *args)).strip()
 
 
 def resolve_worktree(arg: str) -> Path:
@@ -451,6 +526,14 @@ def _verified(checkout: Path, root_real: Path, worktree: Path, sha: str) -> bool
         refuse("the checkout location is a link or not a directory inside the allowed folder")
     if git(checkout, "rev-parse", "HEAD") != sha or not _same_repo(checkout, worktree):
         refuse("a checkout with this name exists but is not this repository at this commit")
+    if git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored"):
+        refuse("the suite checkout is not clean")
+    # Index flags can hide changes from both status and diff.
+    entries = _git_bytes(checkout, "ls-files", "-v", "-z").split(b"\0")
+    if entries.pop() or any(not entry.startswith(b"H ") for entry in entries):
+        refuse("the suite checkout is not clean")
+    git(checkout, "diff", "--no-ext-diff", "--quiet", "HEAD")
+    git(checkout, "diff", "--cached", "--no-ext-diff", "--quiet", "HEAD")
     return True
 
 
@@ -499,15 +582,17 @@ def log_dir() -> Path:
     return Path.home() / ".local" / "share" / "safo-dev" / "runner-logs"
 
 
-def private_dir(path: Path) -> Path:
+def private_dir(path: Path, *, read_only: bool = False) -> Path:
     if path.is_symlink():
         refuse("the log folder is a link")
     if not path.exists():
+        if read_only:
+            return path
         path.mkdir(parents=True, mode=0o700)
     info = path.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         refuse("the log folder is not a directory owned by this user and closed to others")
-    if stat.S_IMODE(info.st_mode) != 0o700:
+    if not read_only and stat.S_IMODE(info.st_mode) != 0o700:
         path.chmod(0o700)  # ours, and readable by others: close it (names and times of logs are not for them)
     return path
 
@@ -520,13 +605,22 @@ def open_log(directory: Path, sha: str) -> tuple[IO[bytes], Path]:
 
 
 @contextlib.contextmanager
-def local_slot(directory: Path) -> Iterator[bool]:
-    """True while this process holds the one local heavy-job slot; False at once when another job holds it."""
-    fd = os.open(directory / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def local_slot(directory: Path, *, probe: bool = False) -> Iterator[bool]:
+    """Try the slot without waiting. A probe reports a missing lock as free without creating it."""
+    flags = os.O_RDONLY if probe else os.O_RDWR | os.O_CREAT
     try:
+        fd = os.open(directory / LOCK_NAME, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if not probe:
+            raise
+        yield True
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            refuse("the local job lock is not a regular file")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             yield False
             return
         try:
@@ -626,7 +720,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cpus", type=int, help="CPU limit (1..16)")
     p.add_argument("--memory", help="memory limit, 1g..64g")
     p.add_argument("--py", help=f"Python for the dependency venv ({', '.join(PYTHONS)})")
+    p.add_argument("--profile", help=f"named runner container profile ({', '.join(PROFILES)})")
+    p.add_argument("--backend", help="force one named backend from the configured backend list")
+    p.add_argument("--wait", type=int, help=f"wait up to SECS (0..{MAX_WAIT_SECONDS}) while runners are busy")
     p.add_argument("--no-deps", action="store_true", help="skip the dependency install")
+    p.add_argument(
+        "--probe",
+        action="store_true",
+        help="only probe configured runner backends (read-only); no worktree staging and no COMMAND",
+    )
     p.add_argument(
         "--check", action="store_true", help="only check the target for the tools the tests need; no COMMAND"
     )
@@ -664,6 +766,11 @@ def check_fetch(paths: Sequence[str]) -> tuple[str, ...]:
 
 def effective_limits(cfg: HeavyConfig, args: argparse.Namespace) -> Limits:
     base = cfg.limits
+    if args.profile is not None and args.py is not None:
+        refuse("--profile cannot be combined with --py (the profile already implies the Python version)")
+    profile = base.profile if args.profile is None else args.profile
+    if args.py is not None and args.profile is None:
+        profile = ""
     limits = replace(
         base,
         timeout=base.timeout if args.timeout is None else args.timeout,
@@ -671,11 +778,20 @@ def effective_limits(cfg: HeavyConfig, args: argparse.Namespace) -> Limits:
         memory=base.memory if args.memory is None else args.memory,
         python=base.python if args.py is None else args.py,
         no_deps=base.no_deps or args.no_deps,
+        profile=profile,
+        wait_seconds=base.wait_seconds if args.wait is None else args.wait,
     )
     problem = limit_problem(limits)
     if problem:
         refuse(f"limit {problem[0]}: {problem[1]}")
     return limits
+
+
+def effective_backend(cfg: HeavyConfig, args: argparse.Namespace) -> str:
+    chosen = cfg.ra_remote.backend if args.backend is None else args.backend
+    if chosen and not _BACKEND.fullmatch(chosen):
+        refuse("limit backend: expected lowercase letters, digits or dash (max 32)")
+    return chosen
 
 
 def say(message: str) -> None:
@@ -764,14 +880,53 @@ def run_preflight(
     return None
 
 
+def run_backend_probe(adapter: Adapter, backend: str) -> int:
+    """Run a read-only availability probe against configured backends without creating a checkout or staging files."""
+    if adapter.local:
+        with local_slot(private_dir(log_dir(), read_only=True), probe=True) as available:
+            say(f"probe: target=local state={'ready' if available else 'busy'}")
+            return EXIT_OK if available else EXIT_UNAVAILABLE
+    if not isinstance(adapter, RaRemoteAdapter):
+        refuse(f"target '{adapter.name}' does not support --probe")
+    env = _child_env(adapter.environment(Job(checkout=Path("."), command=("true",), limits=Limits())))
+    argv = adapter.probe_argv(backend)
+    try:
+        done = subprocess.run(  # noqa: S603 - argument vector built by RaRemoteAdapter, no shell
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_WALL_SECONDS,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        warn("probe: timed out waiting for runner backend status")
+        return EXIT_TIMEOUT
+    except OSError as err:
+        refuse(f"probe could not start ({err.strerror or type(err).__name__})")
+    for ln in done.stdout.splitlines():
+        if ln.strip():
+            output.write(sys.stdout, ln)
+    for ln in done.stderr.splitlines():
+        if ln.strip():
+            output.write(sys.stderr, ln)
+    return done.returncode
+
+
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
+    if args.local and args.backend is not None:
+        refuse("--local cannot be combined with --backend")
     cfg = load_config(args.config)
     limits = effective_limits(cfg, args)
+    backend = effective_backend(cfg, args)
     fetch = check_fetch(args.fetch)
     if args.local or not cfg.enabled:
         adapter: Adapter = LocalAdapter()
     else:
         adapter = make_adapter(cfg)
+    if args.probe:
+        return run_backend_probe(adapter, backend)
     if args.check:
         command = probe_command()
     elif not adapter.local and cfg.pytest.compact and not args.no_compact:
@@ -793,7 +948,14 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                 "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
                 "Use --with-uncommitted to send them."
             )
-    job = Job(checkout=checkout, command=command, limits=limits, fetch=fetch, with_uncommitted=args.with_uncommitted)
+    job = Job(
+        checkout=checkout,
+        command=command,
+        limits=limits,
+        fetch=fetch,
+        with_uncommitted=args.with_uncommitted,
+        backend=backend,
+    )
     logs = private_dir(log_dir())
     stream_out, log_path = open_log(logs, sha)
     with stream_out:
@@ -844,11 +1006,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if "--" not in args and ("-h" in args or "--help" in args):
             build_parser().parse_args(args)  # prints the help and exits
-        if "--" not in args and "--check" in args:
+        if "--" not in args and ("--check" in args or "--probe" in args):
             args = [*args, "--"]
         head, command = split_command(args)
         parsed = build_parser().parse_args(head)
-        return execute(parsed, check_command(command, probing=parsed.check))
+        if parsed.probe and command:
+            refuse("--probe does not accept a command after --")
+        return execute(parsed, check_command(command, probing=parsed.check or parsed.probe))
     except SafoError as err:
         warn(f"refused: {err}")
         return EXIT_REFUSED

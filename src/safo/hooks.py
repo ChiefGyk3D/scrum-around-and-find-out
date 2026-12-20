@@ -22,7 +22,9 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -182,6 +184,13 @@ RUNNER_BUSY_EXIT = 75  # EX_TEMPFAIL, as llm-local uses it: busy is not unreacha
 RUNNER_OK, RUNNER_BUSY, RUNNER_DOWN, RUNNER_NA = "ok", "busy", "down", "n/a"
 
 RUNNER_GRACE_SECONDS = 1  # after SIGTERM on a timeout, before SIGKILL to the whole process group
+RUNNER_PROBE_MAX_BYTES = 4096
+RUNNER_BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+RUNNER_PROBE_LINE = re.compile(
+    r"^backend=([a-z0-9][a-z0-9-]{0,31}) state=(ready|busy|unreachable)(?: exit=[0-9]{1,3})?$"
+)
+RUNNER_LOG_NAME = re.compile(r"^[a-f0-9]{16}\.log$")
+RUNNER_LOG_MAX_BYTES = 65_536
 
 NOT_SEEN_CHOICES = (
     "Tell the owner this turn, before troubleshooting or any workaround, and ask exactly: "
@@ -213,71 +222,222 @@ def _wait_group_gone(pgid: int) -> None:
         time.sleep(0.01)
 
 
-def _probe_exit(argv: list[str], env: Mapping[str, str]) -> int | None:
-    """Run the status command with no pipes, in its own session, and return its exit code. None means no clean answer:
-    it timed out, or it left processes running in its group after it exited. Nothing it started survives this call."""
-    proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command, output discarded
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        env=dict(env),
-    )
-    code: int | None = None
+def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = False) -> tuple[int | None, bytes]:
+    """Run the status command in its own session and return (exit_code, bounded_stdout). None exit code means no clean
+    answer: it timed out, or it left processes running in its group after it exited. Nothing it started survives."""
+    with contextlib.ExitStack() as stack:
+        tmp_out = stack.enter_context(tempfile.TemporaryFile()) if capture_out else None
+        stdout_target: int = tmp_out.fileno() if tmp_out is not None else subprocess.DEVNULL
+        proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_target,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=dict(env),
+        )
+        code: int | None = None
+        try:
+            code = proc.wait(timeout=RUNNER_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=RUNNER_GRACE_SECONDS)
+        finally:
+            left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
+            _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()  # reap the leader
+            _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
+        captured = b""
+        if tmp_out is not None:
+            tmp_out.seek(0)
+            captured = tmp_out.read(RUNNER_PROBE_MAX_BYTES)
+        return (None if code is None or left_running else code), captured
+
+
+def configured_runner_backends(env: Mapping[str, str]) -> list[str]:
+    """Read backend names from an owner-only ~/.config/ra-remote/backends/order file; empty if absent or unsafe."""
+    home = env.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        return []
+    home_path = Path(home)
+    cfg_dir = home_path / ".config"
+    ra_dir = cfg_dir / "ra-remote"
+    be_dir = ra_dir / "backends"
+    order = be_dir / "order"
+    uid = os.geteuid()
+    for folder in (home_path, cfg_dir, ra_dir, be_dir):
+        try:
+            st = os.stat(folder)
+        except OSError:
+            return []
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+            return []
     try:
-        code = proc.wait(timeout=RUNNER_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        _signal_group(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=RUNNER_GRACE_SECONDS)
-    finally:
-        left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
-        _signal_group(proc.pid, signal.SIGKILL)
-        proc.wait()  # reap the leader
-        _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
-    return None if code is None or left_running else code
+        lst = os.lstat(order)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_uid != uid or (lst.st_mode & 0o7177):
+            return []
+        fd = os.open(order, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino) or fst.st_size > RUNNER_PROBE_MAX_BYTES:
+                return []
+            raw = os.read(fd, RUNNER_PROBE_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except OSError:
+        return []
+    names: list[str] = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        if not RUNNER_BACKEND_NAME.fullmatch(cleaned) or cleaned in names or len(names) >= 8:
+            return []
+        names.append(cleaned)
+    return names
+
+
+def _parse_probe_backends(raw: bytes) -> list[str]:
+    found: list[str] = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        m = RUNNER_PROBE_LINE.fullmatch(line.strip())
+        if m:
+            found.append(f"{m.group(1)}={m.group(2)}")
+            if len(found) >= 8:
+                break
+    return found
+
+
+def _resolve_on_path(binary: str, env: Mapping[str, str]) -> str | None:
+    if os.path.isabs(binary):
+        return binary if os.path.isfile(binary) and os.access(binary, os.X_OK) else None
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if os.path.isabs(entry):
+            cand = os.path.join(entry, binary)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def probe_runner_detail(env: Mapping[str, str]) -> tuple[str, list[str]]:
+    """Probe the configured runner (via SAFO_RUNNER_STATUS, else auto-detected ra-remote --probe when
+    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...])."""
+    raw_cmd = env.get(RUNNER_ENV, "")
+    try:
+        argv = shlex.split(raw_cmd)
+    except ValueError:
+        return RUNNER_DOWN, []  # configured, but not a command we can run
+    auto_probe = False
+    if not argv:
+        if not configured_runner_backends(env):
+            return RUNNER_NA, []
+        ra_remote = _resolve_on_path("ra-remote", env)
+        if ra_remote is None:
+            return RUNNER_NA, []
+        argv = [ra_remote, "--probe"]
+        auto_probe = True
+    elif not os.path.isabs(argv[0]):
+        found = _resolve_on_path(argv[0], env)
+        if found is not None:
+            argv[0] = found
+    try:
+        code, stdout = _probe_exit(argv, env, capture_out=auto_probe or "--probe" in argv)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return RUNNER_DOWN, []
+    details = _parse_probe_backends(stdout) if stdout else []
+    if code is None:
+        return RUNNER_DOWN, details
+    if code == 0:
+        return RUNNER_OK, details
+    return (RUNNER_BUSY if code == RUNNER_BUSY_EXIT else RUNNER_DOWN), details
 
 
 def runner_status(env: Mapping[str, str]) -> str:
     """Ask the configured runner status command (read-only, no shell, bounded) and classify the answer: ok, busy
     (exit 75), down (any other exit, a command that cannot start, a timeout, or processes left running) or n/a (nothing
     configured: no error)."""
-    try:
-        argv = shlex.split(env.get(RUNNER_ENV, ""))
-    except ValueError:
-        return RUNNER_DOWN  # configured, but not a command we can run
-    if not argv:
-        return RUNNER_NA
-    if not os.path.isabs(argv[0]):
-        found = (
-            c
-            for e in env.get("PATH", "").split(os.pathsep)
-            if os.path.isabs(e) and os.path.isfile(c := os.path.join(e, argv[0])) and os.access(c, os.X_OK)
-        )
-        argv[0] = next(found, argv[0])
-    try:
-        code = _probe_exit(argv, env)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return RUNNER_DOWN
-    if code is None:
-        return RUNNER_DOWN
-    if code == 0:
-        return RUNNER_OK
-    return RUNNER_BUSY if code == RUNNER_BUSY_EXIT else RUNNER_DOWN
+    return probe_runner_detail(env)[0]
 
 
-def runner_message(runner: str) -> str:
+def latest_runner_job(env: Mapping[str, str]) -> str | None:
+    """Read the most recent sanitized audit metadata (backend=, profile=, failover) from ra-remote logs."""
+    xdg = env.get("XDG_STATE_HOME", "")
+    home = env.get("HOME", "")
+    if xdg and os.path.isabs(xdg):
+        logs = Path(xdg) / "ra-remote" / "logs"
+    elif home and os.path.isabs(home):
+        logs = Path(home) / ".local" / "state" / "ra-remote" / "logs"
+    else:
+        return None
+    if not trusted_dir(logs):
+        return None
+    newest_path: Path | None = None
+    newest_mtime = -1.0
+    try:
+        for entry in os.scandir(logs):
+            if not RUNNER_LOG_NAME.fullmatch(entry.name):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                continue
+            if st.st_mtime > newest_mtime:
+                newest_mtime = st.st_mtime
+                newest_path = Path(entry.path)
+    except OSError:
+        return None
+    if newest_path is None:
+        return None
+    try:
+        fd = os.open(newest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            raw = os.read(fd, RUNNER_LOG_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    backend = ""
+    profile = ""
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("backend="):
+            val = line.removeprefix("backend=").strip()
+            if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}(?: forced)?", val):
+                backend = val
+        elif line.startswith("profile="):
+            val = line.removeprefix("profile=").strip()
+            if re.fullmatch(r"[a-z0-9]{1,16}", val):
+                profile = val
+    job_id = newest_path.stem
+    parts = [f"job={job_id}"]
+    if backend:
+        parts.append(f"backend={backend}")
+    if profile:
+        parts.append(f"profile={profile}")
+    return " ".join(parts)
+
+
+def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
+    suffix = f" Backends: {', '.join(backends)}." if backends else ""
     if runner == RUNNER_OK:
+        if suffix:
+            return f"Runner: reachable.{suffix} Offload full suites with safo-suite / ra-remote."
         return "Runner: reachable."
     if runner == RUNNER_BUSY:
-        return "Runner: busy (exit 75), not unreachable: retry or wait; no notice and no approval needed."
+        return f"Runner: busy (exit 75), not unreachable: retry or wait; no notice and no approval needed.{suffix}"
     if runner == RUNNER_DOWN:
-        return "Runner: NOT SEEN (its status command failed or timed out). " + NOT_SEEN_CHOICES
+        return f"Runner: NOT SEEN (its status command failed or timed out).{suffix} " + NOT_SEEN_CHOICES
     return ""
 
 
-def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str = RUNNER_NA) -> str:
+def session_message(
+    doc: AgentsFile | None,
+    state: dict[str, Any],
+    runner: str = RUNNER_NA,
+    runner_backends: Sequence[str] = (),
+) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
     if doc is None:
@@ -293,7 +453,7 @@ def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str =
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
-    extra = runner_message(runner)
+    extra = runner_message(runner, runner_backends)
     from safo import routing_health
 
     prefix = f"{local} {extra}" if extra else local
