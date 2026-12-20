@@ -61,7 +61,7 @@ class Observation:
     turns: int
     context_tokens: int | None
     degraded: bool = False
-    # Durable evidence loss (lost transcript prefix or skipped oversized row). Never cleared by a clean Stop.
+    # Durable evidence loss (lost prefix, skipped oversized/malformed/mismatched row). Never cleared by a clean Stop.
     incomplete: bool = field(default=False, compare=False)
 
 
@@ -95,15 +95,15 @@ def observe_session(
         try:
             row = loads(raw)
         except ValueError:
-            degraded = True
+            degraded = incomplete = True
             continue
         if not isinstance(row, dict):
-            degraded = True
+            degraded = incomplete = True
             continue
         if any(row.get(key) for key in ("isSidechain", "isMeta", "isSynthetic", "isCompactSummary", "synthetic")):
             continue
         if session_id and row.get("sessionId", session_id) != session_id:
-            degraded = True
+            degraded = incomplete = True
             continue
         msg = row.get("message")
         if (
@@ -119,7 +119,7 @@ def observe_session(
             continue
         ident, counts = msg.get("id"), msg["usage"]
         if not isinstance(ident, str) or not ident or not isinstance(counts, dict):
-            degraded = True
+            degraded = incomplete = True
             continue
         try:
             tokens = _counter(counts.get("input_tokens"))
@@ -127,9 +127,10 @@ def observe_session(
             tokens += _counter(counts.get("cache_creation_input_tokens", 0))
             output = _counter(counts.get("output_tokens", 0))
         except ValueError:
-            degraded = True
+            degraded = incomplete = True
             continue
         if ident not in usage or output >= usage[ident][0]:
+            usage.pop(ident, None)
             usage[ident] = output, tokens
     latest = next(reversed(usage.values()))[1] if usage else None
     return Observation(turns, latest, degraded, incomplete)

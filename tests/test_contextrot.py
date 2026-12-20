@@ -100,9 +100,9 @@ def test_filtered_turns_and_latest_streamed_usage(tmp_path: Path) -> None:
         {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
         *({**PROMPT, flag: True} for flag in ("isMeta", "isSidechain", "isSynthetic", "isCompactSummary")),
         usage(400000),
+        usage(5, output=8),
         last,
         usage(4, "last", 1),
-        usage(5, output=8),
         {**usage(1, "side"), "isSidechain": True},
         {**usage(2, "meta"), "isMeta": True},
         {"type": "token_count", "total_token_usage": 4000000},
@@ -315,6 +315,51 @@ def test_probe_failure_is_visible_and_stop_advice_survives_config_error(tmp_path
 def test_distinct_compact_events_without_a_transcript(tmp_path: Path) -> None:
     for event in ("a", "a", "b", "b"):
         rot.record_start(context(tmp_path), {**START, "source": "compact", "event_id": event})
+    assert json.loads(state(tmp_path).read_text())["compactions"] == 2
+
+
+def test_interleaved_streamed_usage_selects_latest_advancing_id(tmp_path: Path) -> None:
+    path = tmp_path / "log"
+    append(path, usage(120000, "a", 1), usage(1, "b", 1), usage(120000, "a", 2))
+    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(0, 120000)
+    stale = tmp_path / "stale"
+    append(stale, usage(120000, "a", 5), usage(1000, "b", 1), usage(120000, "a", 2))
+    assert rot.observe_session(read_snapshot(str(stale))) == rot.Observation(0, 1000)
+
+
+def test_corrupt_complete_row_latches_degraded_across_clean_stops(tmp_path: Path) -> None:
+    path = tmp_path / "log"
+    rot.record_start(context(tmp_path), START)
+    with path.open("wb") as stream:
+        stream.write(b"{corrupt\n")
+    append(path, PROMPT, usage(100, "ok", 1))
+    seen = rot.observe_session(read_snapshot(str(path)))
+    assert seen.degraded and seen.incomplete
+    assert "degraded" in stop(tmp_path, path)
+    assert json.loads(state(tmp_path).read_text())["degraded"] is True
+    # Scroll the corrupt row behind TAIL_BYTES in two bounded steps without losing prefix or exceeding MAX_LINES.
+    pad = (json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "a" * 2400}}) + "\n").encode()
+    for _ in range(2):
+        with path.open("ab") as stream:
+            stream.write(pad * 250)
+        assert "degraded" in stop(tmp_path, path)
+    last_offset = json.loads(state(tmp_path).read_text())["last_observation"]["offset"]
+    clean_seen = rot.observe_session(read_snapshot(str(path)), last_offset)
+    assert not clean_seen.degraded and not clean_seen.incomplete
+    assert "degraded" in stop(tmp_path, path)
+    assert json.loads(state(tmp_path).read_text())["degraded"] is True
+
+
+def test_compact_without_event_id_or_transcript_dedupes_at_same_cursor(tmp_path: Path) -> None:
+    rot.record_start(context(tmp_path), START)
+    compact = {**START, "source": "compact"}
+    rot.record_start(context(tmp_path, 1), compact)
+    rot.record_start(context(tmp_path, 2), compact)
+    assert json.loads(state(tmp_path).read_text())["compactions"] == 1
+    path = tmp_path / "log"
+    append(path, PROMPT)
+    assert stop(tmp_path, path, 3) == ""
+    rot.record_start(context(tmp_path, 4), compact)
     assert json.loads(state(tmp_path).read_text())["compactions"] == 2
 
 
