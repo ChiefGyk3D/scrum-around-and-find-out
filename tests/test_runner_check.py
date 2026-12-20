@@ -2305,6 +2305,11 @@ def test_safo_suite_remote_is_wrapped_and_local_is_not() -> None:
         assert len(cfg_hits) == 1 and cfg_hits[0].klass == rc.FULL and not cfg_hits[0].wrapped, cfg_cmd
     assert rc.classify("safo-suite --local -- pytest tests/test_one.py") == []
     assert rc.classify("echo $(echo pytest)") == []
+    assert rc.classify('echo "$(echo pytest)"') == []
+    assert [hit.klass for hit in rc.classify('echo "$(pytest)"')] == [rc.FULL]
+    assert [hit.klass for hit in rc.classify('echo "`pytest`"')] == [rc.FULL]
+    export_hits = rc.classify("export SAFO_HEAVY_CONFIG=local.yaml; safo-suite . -- pytest")
+    assert len(export_hits) == 1 and export_hits[0].klass == rc.FULL and not export_hits[0].wrapped
     assert [hit.klass for hit in rc.classify("$(printf mutmut)")] == [rc.MUTATION]
 
 
@@ -2438,6 +2443,25 @@ def test_hook_requires_complete_runner_configuration(tmp_path: Path) -> None:
     order.write_text("# comment\nlaptop\n", encoding="utf-8")
     assert rc._runner_configured({"HOME": str(home)})
 
+    # Complete heavy.yaml ra_remote config also counts as configured (when enabled and not placeholders).
+    order.unlink()
+    safo_cfg = home / ".config" / "safo"
+    safo_cfg.mkdir(parents=True, mode=0o700)
+    heavy_yaml = safo_cfg / "heavy.yaml"
+    heavy_yaml.write_text(
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        "  ra_remote:\n    host: runner\n    key: /opt/runner.key\n    user: runner\n",
+        encoding="utf-8",
+    )
+    heavy_yaml.chmod(0o600)
+    assert rc._runner_configured({"HOME": str(home)})
+    heavy_yaml.write_text(
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        "  ra_remote:\n    host: REPLACE-host\n    key: /opt/runner.key\n    user: runner\n",
+        encoding="utf-8",
+    )
+    assert not rc._runner_configured({"HOME": str(home)})
+
 
 def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_content_gate(tmp_path: Path) -> None:
     home = tmp_path / "home"
@@ -2470,6 +2494,8 @@ def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_conte
     for cmd in (
         f"cd {pub_wt} && pytest",
         f"(cd {pub_wt} && pytest)",
+        f"{{ cd {pub_wt}; pytest; }}",
+        f'PUBLIC_REPO={pub_wt}; cd "$PUBLIC_REPO" && pytest',
         f"env -C {pub_wt} pytest",
         f"nice env -C {pub_wt} pytest",
         f"cd {pub_wt} || true; pytest",
@@ -2480,6 +2506,22 @@ def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_conte
         code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
         assert code == 2, cmd
         assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # Environment variable expansion in `cd "$PUBLIC_REPO" && pytest`.
+    env_with_var = {**env, "PUBLIC_REPO": str(pub_wt)}
+    ev_var = json.dumps(
+        {"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": 'cd "$PUBLIC_REPO" && pytest'}}
+    )
+    out_var = io.StringIO()
+    code_var = rc.main(
+        ["--hook", "--enforce"],
+        env=env_with_var,
+        out=out_var,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_var),
+    )
+    assert code_var == 2
+    assert json.loads(out_var.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
 
     # Explicit --repo overrides untrusted event cwd.
     ev_spoof = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": "pytest"}})
@@ -2543,10 +2585,14 @@ def test_hook_rejects_local_heavy_config_subshell_cd_and_pytest_rootdir(tmp_path
     for cmd in (
         f"(cd {private_wt} && true); pytest",
         f"$(cd {private_wt} && true); pytest",
+        f"cd {private_wt}; pytest",
+        f"cd {private_wt}\npytest",
         f"cd {private_wt} || pytest",
         f"cd {private_wt} | pytest",
         f"pytest --rootdir {private_wt}",
         f"pytest --rootdir={private_wt}",
+        'echo "$(pytest)"',
+        "export SAFO_HEAVY_CONFIG=local.yaml; safo-suite . -- pytest",
     ):
         ev = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": cmd}})
         out = io.StringIO()

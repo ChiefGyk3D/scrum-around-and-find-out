@@ -831,6 +831,23 @@ def test_local_probe_refuses_an_explicit_backend(home: Path, fake: Path, capsys:
 @pytest.mark.parametrize(
     "body",
     [
+        "version: 1\nheavy_work:\n  enabled: false\n",
+        "version: 1\nheavy_work:\n  enabled: true\n  target: local\n",
+    ],
+)
+def test_local_config_refuses_an_explicit_backend(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], body: str
+) -> None:
+    cfg = write_config(home, body)
+    code_probe, _, err_probe = suite(capsys, "--backend", "laptop", "--probe", config=cfg)
+    assert code_probe == 2 and "--backend" in err_probe and not all_calls(fake)
+    code_run, _, err_run = suite(capsys, "--backend", "laptop", str(repo), "--", "true", config=cfg)
+    assert code_run == 2 and "--backend" in err_run and not all_calls(fake)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
         "version: 1\nheavy_work: {limits: {profile: python}}\n",
         "version: 1\nheavy_work: {limits: {wait_seconds: 5000}}\n",
         "version: 1\nheavy_work: {ra_remote: {backend: '../bad'}}\n",

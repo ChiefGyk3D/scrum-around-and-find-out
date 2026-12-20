@@ -990,6 +990,8 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         adapter: Adapter = LocalAdapter()
     else:
         adapter = make_adapter(cfg)
+    if adapter.local and args.backend is not None:
+        refuse("--backend cannot be used when the selected target is local")
     if args.probe:
         return run_backend_probe(adapter, backend)
     if args.check:
