@@ -102,6 +102,12 @@ def test_a_valid_codex_brief_is_allowed(home: Path) -> None:
     assert run(home, BRIEF_OK) == (0, "")
 
 
+def test_agy_client_allows_gemini_model_and_claude_client_rejects_it(home: Path) -> None:
+    assert run(home, BRIEF_OK, client="agy", model="gemini-4-neon-high") == (0, "")
+    code, err = run(home, BRIEF_OK, client="claude", model="gemini-4-neon-high")
+    assert code == 2 and "unknown-model" in err
+
+
 def test_a_brief_with_a_comment_end_regex_is_allowed(home: Path) -> None:
     assert run(home, BRIEF_OK + r"Check `-->\s*$` against the output of $(date)") == (0, "")
 

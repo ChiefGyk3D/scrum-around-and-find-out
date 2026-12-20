@@ -17,7 +17,7 @@ def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: True)
-    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
+    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code implementation"}, False)
     assert hooks.APPROVAL not in verdict.rules
     assert verdict.approval_method == "key"
     assert hooks.decide(verdict, "warn") == "allow"
@@ -27,7 +27,7 @@ def test_key_approval_allows_gated_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
 def test_token_method_and_key_only(monkeypatch: pytest.MonkeyPatch) -> None:
     doc = agents_with()
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: False)
-    prompt = {"model": "opus", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
+    prompt = {"model": "opus", "prompt": "OPUS-APPROVED\nlocal-llm: n/a - code implementation"}
     verdict = hooks.check_dispatch(doc, prompt, False)
     assert verdict.approval_method == "token"
     assert hooks.log_record("2026-01-01T00:00:00", "allow", "block", verdict, False)["method"] == "token"
@@ -108,10 +108,10 @@ def test_denial_writes_escaped_challenge(tmp_path: object, monkeypatch: pytest.M
     assert challenge.issue.startswith("issue:")
 
 
-def test_model_less_fork_token_requires_enabled_method() -> None:
+def test_model_less_fork_token_cannot_bypass_unknown_model() -> None:
     doc = agents_with()
-    dispatch = {"subagent_type": "fork", "prompt": "OPUS-APPROVED local-llm: n/a - code"}
-    assert hooks.UNKNOWN_MODEL not in hooks.check_dispatch(doc, dispatch, False).rules
+    dispatch = {"subagent_type": "fork", "prompt": "OPUS-APPROVED\nlocal-llm: n/a - code implementation"}
+    assert hooks.UNKNOWN_MODEL in hooks.check_dispatch(doc, dispatch, False).rules
     doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     assert hooks.UNKNOWN_MODEL in hooks.check_dispatch(doc, dispatch, False).rules
 
@@ -165,7 +165,7 @@ def test_replay_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_warn_mode_blocks_missing_key_but_warns_for_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
     doc = agents_with()
-    event = {"model": "opus", "prompt": "local-llm: n/a - code"}
+    event = {"model": "opus", "prompt": "local-llm: n/a - code implementation"}
     key_doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
     token_doc = replace(doc, hooks=replace(doc.hooks, approval_method="token"))
     assert hooks.decide(hooks.check_dispatch(key_doc, event, False), "warn") == "deny"
@@ -211,7 +211,7 @@ def test_failed_consumption_denies_with_plain_reason(tmp_path: object, monkeypat
     monkeypatch.setattr(keyapproval, "Store", lambda *args: store)
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method="key"))
-    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code"}, False)
+    verdict = hooks.check_dispatch(doc, {"model": "opus", "prompt": "local-llm: n/a - code implementation"}, False)
     assert hooks.decide(verdict, "block") == "deny"
     assert "the approval could not be recorded" in verdict.reasons
     assert not store.consume(ident)
@@ -357,7 +357,7 @@ def test_potentially_gated_matrix(
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
-    verdict = hooks.check_dispatch(doc, {**event, "prompt": "local-llm: n/a - code"}, False)
+    verdict = hooks.check_dispatch(doc, {**event, "prompt": "local-llm: n/a - code implementation"}, False)
     expected = "allow" if ungated else ("deny" if method == "key" or mode == "block" else "warn")
     assert hooks.decide(verdict, mode) == expected
     if method == "key" and not ungated and event.get("model") not in ("opus", "claude-opus-5-5"):
@@ -597,7 +597,7 @@ def test_config_controls_opus_and_policy_can_add_it(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
     monkeypatch.setattr(hooks, "_consume_key_approval", lambda *args: (None, False))
-    event = {"model": "opus", "prompt": "local-llm: n/a - code"}
+    event = {"model": "opus", "prompt": "local-llm: n/a - code implementation"}
     assert not hooks.potentially_gated(event, doc, ("none", frozenset()))
     assert hooks.decide(hooks.check_dispatch(doc, event, False), "block") == "allow"
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"opus"})))

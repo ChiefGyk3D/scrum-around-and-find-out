@@ -722,6 +722,8 @@ def potentially_gated(
     if client == ANTIGRAVITY_CLIENT and model == "inherit":
         # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
         return True
+    if client != ANTIGRAVITY_CLIENT and antigravity_model(raw):
+        return True
     alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
     if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
         return True
@@ -858,6 +860,10 @@ def check_dispatch(
     if client == ANTIGRAVITY_CLIENT:
         # Only registered Sonnet and Haiku hosts can also use Claude routing.
         known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+    elif antigravity_model(raw_model):
+        # Only the antigravity-cli client may dispatch Antigravity/Gemini models.
+        known = False
+        agents = []
     if client == ANTIGRAVITY_CLIENT and not known:
         return Verdict(
             (UNKNOWN_MODEL, "approval-required"),

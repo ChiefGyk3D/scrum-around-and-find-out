@@ -68,6 +68,7 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
         from safo.modes import hooks as guard_mode  # lazy: the guard module is large and a caller may never need it
 
         doc = load_agents_for(ctx, args)
+        dispatch_client = hooks.ANTIGRAVITY_CLIENT if client == "agy" else "claude-code"
         verdict = hooks.check_dispatch(
             doc,
             {"prompt": text, "model": model},
@@ -77,6 +78,7 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
             approval_check=guard_mode.approval_checker(ctx),
             terms=guard_mode.private_terms_provider,
             deadline=time.monotonic() + CHECK_SECONDS,
+            client=dispatch_client,
         )
         decision = hooks.decide(verdict, "block")
         return Result(decision != "deny", tuple(verdict.reasons))
