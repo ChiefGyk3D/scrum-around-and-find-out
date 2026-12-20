@@ -11,6 +11,7 @@ Touch security key within 20s (FIDO2 via ssh-keygen; single-use, expires in 120s
 ## Select and preview
 
 `safo-key-ux detect --firmware 5.8.0 --json` reports the preferred tier from supplied information.
+Both `detect` and `prompt` label supplied hints as `caller-asserted (unverified)`.
 Firmware 5.8.0 or newer, a FIDO_2_3 version or a previewSign extension selects
 `ctap23_preview`. Applications can pass versions and extensions to `select_backend`.
 Older firmware and unknown devices automatically select `fido2_ssh_keygen`. No upgrade is required.
@@ -52,8 +53,8 @@ control. A receipt or untrusted caller could bypass replay protection by selecti
 
 Every active signer must use a FIDO2 Ed25519 or P-256 key. Certificate authorities are refused.
 The verifier copies the checked, single-link signers file into a private directory.
-Use `--allow-software-key` only for tests or non-FIDO verification. It disables the hardware
-and touch requirements. Signing still requires a security key.
+Signing requires an interactive terminal on both stdin and stdout.
+Signing and verification always require a security key and a signed user-presence flag.
 
 ## Confidentiality, integrity and availability
 

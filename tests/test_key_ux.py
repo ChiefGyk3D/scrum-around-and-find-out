@@ -2,11 +2,13 @@
 """Standalone key approval behavior and offline OpenSSH round trips."""
 
 import base64
+import inspect
 import json
 import os
 import signal
 import stat
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -150,7 +152,6 @@ def test_roundtrip(tmp_path: Path, key: Path, monkeypatch: pytest.MonkeyPatch) -
         digest: str = DIGEST,
         scope: str = "stage",
         now: int = 100,
-        hardware: bool = False,
     ) -> ux.ApprovalReceipt:
         return ux.verify_receipt(
             payload,
@@ -162,11 +163,15 @@ def test_roundtrip(tmp_path: Path, key: Path, monkeypatch: pytest.MonkeyPatch) -
             principal="tester",
             replay_dir=tmp_path / "ledger",
             now=now,
-            require_hardware_key=hardware,
         )
 
     with pytest.raises(ux.KeyUxError, match="FIDO2"):
-        verify(hardware=True)
+        verify()
+    monkeypatch.setattr(ux, "_hardware_signers", lambda _: None)
+    with pytest.raises(ux.KeyUxError, match="FIDO2"):
+        verify()
+    # Keep software-key round trips confined to this test.
+    monkeypatch.setattr(ux, "_hardware_signature", lambda _: None)
     with pytest.raises(ux.KeyUxError, match="match"):
         verify(action="other")
     with pytest.raises(ux.KeyUxError, match="match"):
@@ -188,6 +193,37 @@ def test_roundtrip(tmp_path: Path, key: Path, monkeypatch: pytest.MonkeyPatch) -
         verify(now=220)
 
 
+@pytest.mark.parametrize(
+    "hint", [["--firmware", "5.7.0"], ["--ctap-version", "FIDO_2_3"], ["--extension", "previewSign"]]
+)
+def test_unverified_hints(hint: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    label = "caller-asserted (unverified)"
+    assert ux.run_cli(["detect", "--json", *hint]) == 0
+    assert bounded.loads(capsys.readouterr().out)["source"] == label
+    assert ux.run_cli(["detect", *hint]) == 0
+    assert label in capsys.readouterr().out
+    assert ux.run_cli(["prompt", *ARGS, "--target", "build", *hint]) == 0
+    assert label in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("input_tty", "output_tty"), [(False, True), (True, False), (False, False)])
+def test_sign_requires_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    input_tty: bool,
+    output_tty: bool,
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: input_tty)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: output_tty)
+    monkeypatch.setattr(ux, "sign_payload_ssh", lambda *a, **kw: pytest.fail("unexpected signing"))
+    out = tmp_path / "approval"
+    assert ux.run_cli(["sign", *ARGS, "--target", "build", "--key", "key", "--out", str(out)]) == 2
+    result = capsys.readouterr()
+    assert "interactive terminal" in result.err
+    assert not result.out and not out.exists() and not out.with_suffix(".sig").exists()
+
+
 def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert ux.run_cli(["detect", "--json", "--firmware", "5.8.0"]) == 0
     assert bounded.loads(capsys.readouterr().out)["backend"] == "ctap23_preview"
@@ -202,6 +238,8 @@ def test_cli_sign_verify(
     key: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(ux, "_hardware_signature", lambda _: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     out = tmp_path / "approval"
     sig = out.with_suffix(".sig")
     assert (
@@ -228,7 +266,10 @@ def test_cli_sign_verify(
     monkeypatch.setenv("SAFO_KEY_UX_REPLAY_DIR", str(ledger))
     assert ux.run_cli(args) == 2
     assert "FIDO2" in capsys.readouterr().err
-    args.append("--allow-software-key")
+    assert ux.run_cli([*args, "--allow-software-key"]) == 2
+    assert "unrecognized arguments: --allow-software-key" in capsys.readouterr().err
+    assert not ledger.exists()
+    monkeypatch.setattr(ux, "_hardware_signers", lambda _: None)
     monkeypatch.delenv("SAFO_KEY_UX_REPLAY_DIR")
     assert ux.run_cli(args) == 2
     assert "replay directory must be explicitly configured" in capsys.readouterr().err
@@ -258,6 +299,11 @@ def test_verify_requires_replay_directory(
         result.err.strip()
         == "replay directory must be explicitly configured via --replay-dir or SAFO_KEY_UX_REPLAY_DIR"
     )
+
+
+def test_verification_has_no_hardware_opt_out() -> None:
+    for verify in (ux.verify_receipt, ux.verify_payload_ssh):
+        assert "require_hardware_key" not in inspect.signature(verify).parameters
 
 
 def test_presence_flag() -> None:
@@ -425,5 +471,7 @@ def test_verify_uses_private_snapshot(tmp_path: Path, monkeypatch: pytest.Monkey
         return b""
 
     monkeypatch.setattr(ux, "_ssh", inspect)
-    ux.verify_payload_ssh(b"data", b"sig", allowed_signers=source, principal="tester", require_hardware_key=False)
+    monkeypatch.setattr(ux, "_hardware_signers", lambda _: None)
+    monkeypatch.setattr(ux, "_hardware_signature", lambda _: None)
+    ux.verify_payload_ssh(b"data", b"sig", allowed_signers=source, principal="tester")
     assert len(copies) == 1 and not copies[0].exists()

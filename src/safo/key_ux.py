@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -47,6 +47,7 @@ class KeyCapability:
     backend: str
     label: str
     explanation: str
+    source: str = "default"
 
 
 _FIDO = KeyCapability(SSH, "FIDO2 via ssh-keygen", "Use a FIDO2 Ed25519 security key with OpenSSH.")
@@ -67,9 +68,10 @@ def select_backend(
         if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", firmware):
             raise KeyUxError("expected firmware major.minor.patch")
         recent = tuple(map(int, firmware.split("."))) >= (5, 8, 0)
-    if prefer_ctap23 and (recent or "FIDO_2_3" in ctap_versions or "previewSign" in extensions):
-        return _CTAP
-    return _FIDO
+    if firmware is None and not ctap_versions and not extensions:
+        return _FIDO
+    preview = recent or "FIDO_2_3" in ctap_versions or "previewSign" in extensions
+    return replace(_CTAP if prefer_ctap23 and preview else _FIDO, source="caller-asserted (unverified)")
 
 
 def detect_tier(
@@ -115,9 +117,11 @@ class ApprovalRequest:
 
 def format_prompt(request: ApprovalRequest, capability: KeyCapability = _FIDO) -> str:
     timeout = min(_timeout(), request.ttl_seconds)
+    source = "" if capability.source == "default" else f", {capability.source}"
     return (
         f"APPROVE {request.action} on {request.target} [scope={request.scope}, digest={request.target_digest[:12]}]\n"
-        f"Touch security key within {timeout}s ({capability.label}; single-use, expires in {request.ttl_seconds}s)"
+        f"Touch security key within {timeout}s ({capability.label}{source}; "
+        f"single-use, expires in {request.ttl_seconds}s)"
     )
 
 
@@ -323,13 +327,10 @@ def _signers(path: Path) -> bytes:
         os.close(fd)
 
 
-def verify_payload_ssh(
-    payload: bytes, signature: bytes, *, allowed_signers: Path, principal: str, require_hardware_key: bool = True
-) -> None:
+def verify_payload_ssh(payload: bytes, signature: bytes, *, allowed_signers: Path, principal: str) -> None:
     signers = _signers(allowed_signers)
-    if require_hardware_key:
-        _hardware_signers(signers)
-        _hardware_signature(signature)
+    _hardware_signers(signers)
+    _hardware_signature(signature)
     with tempfile.TemporaryDirectory() as folder:
         sig_path = Path(folder) / "receipt.sig"
         signer_path = Path(folder) / "signers"
@@ -440,7 +441,6 @@ def verify_receipt(
     allowed_signers: Path,
     principal: str,
     replay_dir: Path | str | None = None,
-    require_hardware_key: bool = True,
     now: int | None = None,
 ) -> ApprovalReceipt:
     if replay_dir is None:
@@ -475,7 +475,6 @@ def verify_receipt(
         sig_bytes,
         allowed_signers=allowed_signers,
         principal=principal,
-        require_hardware_key=require_hardware_key,
     )
     ReplayStore(Path(replay_dir)).claim(nonce, expires, now)
     return receipt
@@ -515,7 +514,6 @@ def _parser() -> _Parser:
             for arg in ("receipt", "sig", "allowed-signers"):
                 sub.add_argument("--" + arg, type=Path, required=True)
             sub.add_argument("--replay-dir", help="trusted shared replay directory (overrides SAFO_KEY_UX_REPLAY_DIR)")
-            sub.add_argument("--allow-software-key", action="store_true", help="only for tests or non-FIDO workflows")
             sub.add_argument("--principal", required=True)
     return parser
 
@@ -542,7 +540,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 allowed_signers=args.allowed_signers,
                 principal=args.principal,
                 replay_dir=args.replay_dir,
-                require_hardware_key=not args.allow_software_key,
             )
             output.write(sys.stdout, '{"valid":true}' if args.json else "Approval verified and consumed")
             return 0
@@ -552,9 +549,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             extensions=args.extension,
         )
         if args.command == "detect":
-            output.write(sys.stdout, json.dumps(asdict(tier)) if args.json else f"{tier.backend}: {tier.explanation}")
+            output.write(
+                sys.stdout,
+                json.dumps(asdict(tier)) if args.json else f"{tier.backend} [{tier.source}]: {tier.explanation}",
+            )
             return 0
         request = ApprovalRequest(args.action, args.target, args.digest, args.scope, args.ttl)
+        if args.command == "sign" and not (sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty()):
+            raise KeyUxError("signing requires an interactive terminal on stdin and stdout")
         for line in format_prompt(request, tier if args.command == "prompt" else _FIDO).splitlines():
             output.write(sys.stdout, line)
         if args.command == "sign":
