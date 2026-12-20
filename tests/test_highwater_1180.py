@@ -291,8 +291,18 @@ def test_ineligible_samples_and_readonly(tmp_path: Path) -> None:
     history = tmp_path / HISTORY
     before = history.stat()
     for stamp in (None, NOW + 449, NOW + 450, NOW + 901):
-        assert highwater.clamp(tmp_path, "claude-code", "weekly", 3, RESET, NOW + 900, captured_at=stamp) == 23.2
-    assert highwater.clamp(tmp_path, "claude-code", "weekly", 3, RESET, NOW + 3000, captured_at=NOW + 900) == 23.2
+        assert (
+            highwater.clamp(
+                tmp_path, "claude-code", "weekly", 3, RESET, NOW + 900, captured_at=stamp, mono_now=MONO + 900
+            )
+            == 23.2
+        )
+    assert (
+        highwater.clamp(
+            tmp_path, "claude-code", "weekly", 3, RESET, NOW + 3000, captured_at=NOW + 900, mono_now=MONO + 3000
+        )
+        == 23.2
+    )
     assert sample(tmp_path, 900, 3, persist=False) == 23.2
     assert sample(tmp_path, 900, 40, persist=False) == 40
     assert history.stat().st_ino == before.st_ino
