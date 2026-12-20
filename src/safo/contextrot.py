@@ -129,7 +129,7 @@ def observe_session(
         except ValueError:
             degraded = incomplete = True
             continue
-        if ident not in usage or output >= usage[ident][0]:
+        if ident not in usage or output > usage[ident][0]:
             usage.pop(ident, None)
             usage[ident] = output, tokens
     latest = next(reversed(usage.values()))[1] if usage else None
