@@ -391,7 +391,7 @@ def failsafe_deny(
         floor, _ = dispatch_hooks.approval_policy()
         count = dispatch_hooks.enrolled_key_count()
         # Token approvals are advisory in warn mode. Key enforcement is independent of mode.
-        token_required = oversized and read_mode(env) == "block"
+        token_required = (oversized or parse_failure) and read_mode(env) == "block"
         if not token_required and floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
             return None
     except Exception:
@@ -2109,7 +2109,7 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
                     verdict,
                     False,
                     "degraded",
-                    code if code == "input-oversize" else "",
+                    code if code in ("input-oversize", "input-parse") else "",
                 )
                 emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
             except Exception:

@@ -707,6 +707,25 @@ def test_worktree_add_requires_new_unlinked_destination(tmp_path: Path) -> None:
     assert denied()
 
 
+def test_worktree_outside_zone_checks_operands_and_symlinks(tmp_path: Path) -> None:
+    dev = tmp_path / ".local/share/test-dev"
+    victim = dev / "agents/victim"
+    victim.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    link = repo / "wt-link"
+    link.symlink_to(victim)
+    home = str(tmp_path)
+    cwd = str(repo)
+
+    assert rmguard.check(f"git worktree remove {victim}", home, cwd) is not None
+    assert rmguard.check(f"git worktree move {victim} {repo}/moved", home, cwd) is not None
+    assert rmguard.check(f"git worktree remove {link}", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link", home, cwd) is not None
+    assert rmguard.check(f"git -C {repo} worktree remove {link}", home, "/work") is not None
+    assert rmguard.check(f"git worktree add {repo}/outside-wt", home, cwd) is None
+
+
 # Git operations scoped to one agent worktree can run at its root.
 AGENT_ROOT_GIT_ALLOWED = [
     "git merge origin/main",

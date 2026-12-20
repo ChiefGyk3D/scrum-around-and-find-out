@@ -249,7 +249,9 @@ runs a program; and inline programs that name a zone outside an agent folder or 
 Known gaps, accepted for now:
 
 - The list of git settings that run a program is a name pattern, not complete. Settings such as a proxy or driver
-  command, a hooks path, protocol allowance and `ext::` URLs can still run a program.
+  command, a hooks path, protocol allowance, `ext::` URLs, and repository-configured clean, smudge, or process
+  filters (only command-line `-c filter.<name>.(clean|smudge|process)` settings are checked outside agent-root
+  repository checks) can still run a program.
 - The agent-folder and scratchpad exemption is judged one token at a time, after normalizing the path. A program that
   joins path pieces itself or changes its working directory before acting can still reach a zone path.
 - An interpreter run with `-m` is treated as not reading its program from standard input, though some modules do read

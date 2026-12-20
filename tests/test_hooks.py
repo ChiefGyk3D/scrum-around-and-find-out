@@ -1165,12 +1165,34 @@ def test_the_log_is_what_agents_status_reads(_private_home: Path, agents: Path) 
     ],
     ids=["empty", "not-json", "list", "null", "no-input", "string-input", "deep"],
 )
-def test_malformed_input_without_a_key_gate_degrades_in_block_mode(
+def test_malformed_input_without_a_key_gate_denies_in_block_mode(
     _private_home: Path, agents: Path, payload: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
     monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
     set_mode(_private_home, "block")
+    set_probe(_private_home)
+    code, out, err = guard(_private_home, agents, payload)
+    assert code == 0 and err == ""
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert read_log(_private_home)[-1]["diagnostic"] == "input-parse"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "",
+        "not json",
+        '{"tool_name": "Agent"}',
+    ],
+    ids=["empty", "not-json", "no-input"],
+)
+def test_malformed_input_without_a_key_gate_degrades_in_warn_mode(
+    _private_home: Path, agents: Path, payload: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+    set_mode(_private_home, "warn")
     set_probe(_private_home)
     code, out, err = guard(_private_home, agents, payload)
     assert code == 0 and "deny" not in out and err == ""
@@ -1893,10 +1915,7 @@ def test_hostile_events_in_block_mode_have_clean_output(
     set_probe(_private_home)
     code, out, err = guard(_private_home, agents, payload)
     assert code == 0 and err == ""
-    if len(payload) > MAX_BYTES:
-        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
-    else:
-        assert "deny" not in out and "SAFO routing guard degraded" in out
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert read_log(_private_home)[-1]["diagnostic"] == (
         "input-oversize" if len(payload) > MAX_BYTES else "input-parse"
     )

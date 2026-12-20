@@ -295,6 +295,7 @@ _CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
 # Text that makes a shared zone worth a look even when no delete word shows: a dev folder, the scratchpad parent, or a
 # zone parent (`.local/share`, `.local`).
 _ZONE_TEXT = re.compile(r"-dev(?![A-Za-z0-9_.])|/tmp/claude|\.local(?![A-Za-z0-9_.-])")
+_GIT_WORKTREE = re.compile(r"(?<![A-Za-z0-9_-])worktree(?![A-Za-z0-9_-])")
 # Characters that can build a word the plain text does not show: `r?`, `r[m]`, `/bin/r*`, `r{m,}`, `$RM`, `$'..'`,
 # a backtick substitution.
 _SUSPECT = re.compile(r"[$`?*\[{]")
@@ -449,6 +450,7 @@ def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) 
         or bool(_SUSPECT.search(text))
         or zone_text(text)
         or "--config-env" in _QUOTES.sub("", text)
+        or bool(_GIT_WORKTREE.search(_QUOTES.sub("", text)))
     )
 
 
@@ -1572,7 +1574,11 @@ class Checker:
             if (
                 sub == "worktree"
                 and not (rest and rest[0].text == "list")
-                and (self.near_zone() or (saved and self.zones.roots(saved)))
+                and (
+                    self.near_zone()
+                    or (saved and self.zones.roots(saved))
+                    or self.worktree_operand_in_zone(rest, saved)
+                )
             ):
                 if self.new_agent_worktree(args[:i], rest):
                     return None
@@ -1588,6 +1594,37 @@ class Checker:
         finally:
             self.cwd = saved
 
+    def worktree_operand_in_zone(self, rest: list[Word], saved: str | None) -> bool:
+        """True when any worktree operand resolves (lexically or through symlinks) into or above a shared zone."""
+        after_dd = False
+        bases = tuple(dict.fromkeys(b for b in (self.cwd, saved) if b))
+        for w in rest[1:]:
+            t = w.text
+            if not after_dd and not w.quoted and t == "--":
+                after_dd = True
+                continue
+            if not after_dd and t.startswith("-"):
+                if t.startswith("--") and "=" in t:
+                    cand = w._replace(text=t.split("=", 1)[1], glob=None)
+                else:
+                    continue
+            else:
+                cand = w
+            for base in bases:
+                resolved = resolve(cand, base)
+                if resolved is None:
+                    continue
+                path = resolved[0]
+                if self.zones.roots(path) is not None or self.zones.is_parent(path):
+                    return True
+                try:
+                    real = os.path.realpath(path)
+                except OSError:
+                    return True
+                if self.zones.roots(real) is not None or self.zones.is_parent(real):
+                    return True
+        return False
+
     def new_agent_worktree(self, options: list[Word], args: list[Word]) -> bool:
         """Accept only [-C repo] worktree add [-b branch] new-agent-root [commit].
 
@@ -1597,7 +1634,7 @@ class Checker:
             return False
         if not args or args[0].text != "add" or self.unknown_write:
             return False
-        if any(w.expands or w.glob is not None or "\0" in w.text for w in args):
+        if any(w.expands or w.glob is not None or "\0" in w.text for w in (*options, *args)):
             return False
         operands = args[1:]
         if operands and operands[0].text == "-b":
