@@ -60,7 +60,7 @@ under `--strict` is not). Known non-runner heads stay unflagged: `pip`, `pip3`, 
 - `jest` (like `vitest`); `tox`, `nox`; `make test`, `make check`.
 - `python -m unittest` with no module (or `discover`); `go test` with no package or `./...` and no `-run`;
   `cargo test` with no filter and no `--test`; `mvn test` without `-Dtest`; `gradle`/`gradlew test` without `--tests`.
-- A command already wrapped in `ra-remote` or `safo-suite` (without `--local` or `--config`) is accepted.
+- A command already wrapped in `ra-remote` or `safo-suite` (without `--local`, `--config`, or `SAFO_HEAVY_CONFIG`, and when the active `heavy.yaml` routes to a remote target) is accepted.
 
 ### What it prints
 

@@ -414,7 +414,7 @@ def _tool_class(base: str, rest: list[str]) -> str | None:
     return None
 
 
-def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None:
+def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool = True) -> tuple[str, bool] | None:
     ws = _command_words(words)
     if not ws:
         return None
@@ -424,25 +424,28 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
         # Keep ordinary nested command detection as well as the dynamic head check.
         first = ws[0].removeprefix("$(").removeprefix("`")
         inner = [first, *ws[1:]] if first else ws[1:]
-        return _fail_closed(ws) or _classify_words(inner, depth + 1)
+        return _fail_closed(ws) or _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote)
     base, rest = Path(ws[0]).name, ws[1:]
     if base == "ra-remote":
         inner = rest[rest.index("--") + 1 :] if "--" in rest else []
-        found = _classify_words(inner, depth + 1) if inner else None
+        found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
         return (found[0], True) if found else None
     if base == "safo-suite":
         if "--" not in rest:
             return None
         sep = rest.index("--")
         opts, inner = rest[:sep], rest[sep + 1 :]
-        found = _classify_words(inner, depth + 1) if inner else None
-        if "--local" in opts or any(opt == "--config" or opt.startswith("--config=") for opt in opts):
+        found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
+        has_config_override = any(opt == "--config" or opt.startswith("--config=") for opt in opts) or any(
+            w.startswith("SAFO_HEAVY_CONFIG=") for w in words
+        )
+        if not safo_suite_remote or "--local" in opts or has_config_override:
             return found
         return (found[0], True) if found else None
     if base in SHELLS:
         for k, word in enumerate(rest[:-1]):
             if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
-                hits = classify(rest[k + 1], depth + 1)
+                hits = classify(rest[k + 1], depth + 1, safo_suite_remote=safo_suite_remote)
                 return (hits[0].klass, hits[0].wrapped) if hits else None
         return None
     if base in {"pytest", "py.test"}:
@@ -453,7 +456,7 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
     return None if base in KNOWN_HEADS else _fail_closed(ws)
 
 
-def classify(command: str, depth: int = 0) -> list[Finding]:
+def classify(command: str, depth: int = 0, *, safo_suite_remote: bool = True) -> list[Finding]:
     try:
         segs, unsafe = _split(command)
     except _TooDeep:
@@ -465,7 +468,7 @@ def classify(command: str, depth: int = 0) -> list[Finding]:
     for seg in segs:
         words = _tokens(seg)
         try:
-            hit = _classify_words(words, depth)
+            hit = _classify_words(words, depth, safo_suite_remote=safo_suite_remote)
         except _TooDeep:
             if depth:
                 raise  # the outermost call reports it, once
@@ -1463,6 +1466,34 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
         )
 
 
+def _safo_suite_routes_remote(env: Mapping[str, str]) -> bool:
+    """True when default safo-suite config routes to a remote target (enabled and target != local)."""
+    from safo import heavy
+    from safo.errors import ConfigError
+    from safo.schema import _safe_load
+    from safo.trust import read_trusted_regular_file
+
+    named = env.get("SAFO_HEAVY_CONFIG", "")
+    if named:
+        target = Path(named)
+        required = True
+    else:
+        home = env.get("HOME", "")
+        if not home:
+            return True
+        target = Path(home) / ".config" / "safo" / "heavy.yaml"
+        required = False
+    if not required and not target.exists() and not target.is_symlink():
+        return True
+    try:
+        raw = read_trusted_regular_file(target, heavy.MAX_CONFIG_BYTES)
+        text = raw.decode("utf-8")
+        cfg = heavy.parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
+    except (ConfigError, UnicodeDecodeError, OSError):
+        return False
+    return bool(cfg.enabled and cfg.target != heavy.TARGET_LOCAL)
+
+
 def _runner_configured(env: Mapping[str, str]) -> bool:
     """True when an owner-only backends/order file has a valid backend or all RA_RUNNER_* vars exist."""
     if all(env.get(name, "").strip() for name in ("RA_RUNNER_HOST", "RA_RUNNER_KEY", "RA_RUNNER_USER")):
@@ -1521,42 +1552,162 @@ def _resolve_dir_arg(raw: str, current: Path, env: Mapping[str, str]) -> Path | 
 
 
 def _dir_flag_targets(words: Sequence[str], current: Path, env: Mapping[str, str]) -> list[Path]:
-    """Extract directory targets from -C, --chdir, --directory, or --rootdir flags in a command segment."""
-    found: list[Path] = []
-    i = 0
-    while i < len(words):
-        tok = words[i]
-        raw: str | None = None
-        if tok in ("-C", "--chdir", "--directory", "--rootdir") and i + 1 < len(words):
-            raw = words[i + 1]
-            i += 2
-        elif tok.startswith(("--chdir=", "--directory=", "--rootdir=")):
-            raw = tok.split("=", 1)[1]
+    """Extract real chdir targets from `env -C/--chdir` wrappers or `make/gmake -C/--directory`."""
+    effective = current
+    changed = False
+    ws = list(words)
+    # Walk leading env assignments and `env` wrappers to extract `-C` / `--chdir`.
+    for _ in range(WRAPPER_LIMIT + 1):
+        while ws and ASSIGN.match(ws[0]):
+            ws.pop(0)
+        if not ws:
+            return [effective] if changed else []
+        head = Path(ws[0]).name
+        if head != "env":
+            break
+        rest = ws[1:]
+        i = 0
+        while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+            tok = rest[i]
+            raw: str | None = None
+            if tok in ("-C", "--chdir") and i + 1 < len(rest):
+                raw = rest[i + 1]
+                i += 2
+            elif tok.startswith("--chdir="):
+                raw = tok.split("=", 1)[1]
+                i += 1
+            elif tok.startswith("-C") and len(tok) > 2:
+                raw = tok[2:]
+                i += 1
+            elif tok in ("-u", "-S", "--unset", "--split-string"):
+                i += 2
+            else:
+                i += 1
+            if raw is not None:
+                resolved = _resolve_dir_arg(raw, effective, env)
+                if resolved is not None:
+                    effective = resolved
+                    changed = True
+        ws = rest[i + 1 :] if i < len(rest) and rest[i] == "--" else rest[i:]
+    if ws and Path(ws[0]).name in ("make", "gmake"):
+        rest = ws[1:]
+        i = 0
+        while i < len(rest) and rest[i] != "--":
+            tok = rest[i]
+            raw = None
+            if tok in ("-C", "--directory") and i + 1 < len(rest):
+                raw = rest[i + 1]
+                i += 2
+            elif tok.startswith("--directory="):
+                raw = tok.split("=", 1)[1]
+                i += 1
+            elif tok.startswith("-C") and len(tok) > 2:
+                raw = tok[2:]
+                i += 1
+            else:
+                i += 1
+            if raw is not None:
+                resolved = _resolve_dir_arg(raw, effective, env)
+                if resolved is not None:
+                    effective = resolved
+                    changed = True
+    return [effective] if changed else []
+
+
+def _split_scoped(command: str) -> list[tuple[str, str]]:
+    """Split a shell command into (kind, text) events preserving subshell parens and list operators."""
+    events: list[tuple[str, str]] = []
+    cur: list[str] = []
+    quote = ""
+    in_backtick = False
+    i, n = 0, len(command)
+
+    def flush() -> None:
+        text = "".join(cur).strip()
+        cur.clear()
+        if text:
+            events.append(("seg", text))
+
+    while i < n:
+        c = command[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        if quote == "'":
+            cur.append(c)
+            quote = "" if c == "'" else quote
             i += 1
-        elif tok.startswith("-C") and len(tok) > 2:
-            raw = tok[2:]
+        elif quote == '"':
+            if c == "\\" and nxt:
+                cur.append(c + nxt)
+                i += 2
+                continue
+            cur.append(c)
+            quote = "" if c == '"' else quote
+            i += 1
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+            i += 1
+        elif c == "\\" and nxt:
+            cur.append(c + nxt)
+            i += 2
+        elif c == "$" and nxt == "(":
+            flush()
+            events.append(("paren", "("))
+            i += 2
+        elif c == "`":
+            flush()
+            in_backtick = not in_backtick
+            events.append(("paren", "(" if in_backtick else ")"))
+            i += 1
+        elif c in "()":
+            flush()
+            events.append(("paren", c))
+            i += 1
+        elif (c == "&" and nxt == "&") or (c == "|" and nxt == "|"):
+            flush()
+            events.append(("op", c + nxt))
+            i += 2
+        elif c in "&;|\n":
+            flush()
+            events.append(("op", c))
             i += 1
         else:
+            cur.append(c)
             i += 1
-        if raw is not None:
-            resolved = _resolve_dir_arg(raw, current, env)
-            if resolved is not None:
-                found.append(resolved)
-    return found
+    flush()
+    return events
 
 
-def _hook_target_dirs(command: str, base: Path, env: Mapping[str, str], depth: int = 0) -> list[Path]:
+def _hook_target_dirs(
+    command: str, base: Path, env: Mapping[str, str], depth: int = 0, *, safo_suite_remote: bool = True
+) -> list[Path]:
     """Return candidate directories where unwrapped findings in `command` execute."""
     if depth > SHELL_DEPTH_LIMIT:
         return [base]
-    try:
-        segs, _ = _split(command)
-    except _TooDeep:
-        return [base]
+    events = _split_scoped(command)
     current = base
+    stack: list[Path] = []
+    pending_cd: Path | None = None
     targets: list[Path] = []
-    for seg in segs:
-        words = _tokens(seg)
+    for kind, text in events:
+        if kind == "paren":
+            if text == "(":
+                if pending_cd is not None:
+                    current = pending_cd
+                    pending_cd = None
+                stack.append(current)
+            else:
+                pending_cd = None
+                if stack:
+                    current = stack.pop()
+            continue
+        if kind == "op":
+            if pending_cd is not None:
+                if text in ("&&", ";", "\n"):
+                    current = pending_cd
+                pending_cd = None
+            continue
+        words = _tokens(text)
         if not words:
             continue
         ws = _command_words(words)
@@ -1581,18 +1732,20 @@ def _hook_target_dirs(command: str, base: Path, env: Mapping[str, str], depth: i
                 arg = "~"
             resolved = _resolve_dir_arg(arg, current, env)
             if resolved is not None:
-                current = resolved
+                pending_cd = resolved
             continue
         if head in SHELLS:
             shell_dirs = _dir_flag_targets(words, current, env)
             shell_base = shell_dirs[-1] if shell_dirs else current
             for k, word in enumerate(rest[:-1]):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
-                    targets.extend(_hook_target_dirs(rest[k + 1], shell_base, env, depth + 1))
+                    targets.extend(
+                        _hook_target_dirs(rest[k + 1], shell_base, env, depth + 1, safo_suite_remote=safo_suite_remote)
+                    )
                     break
             continue
         try:
-            hit = _classify_words(words, depth)
+            hit = _classify_words(words, depth, safo_suite_remote=safo_suite_remote)
         except _TooDeep:
             targets.append(current)
             continue
@@ -1662,7 +1815,8 @@ def _run_hook(
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command.strip():
         return invalid_input()
-    findings = [f for f in classify(command) if not f.wrapped]
+    suite_remote = _safo_suite_routes_remote(env)
+    findings = [f for f in classify(command, safo_suite_remote=suite_remote) if not f.wrapped]
     if not findings:
         return 0
     if not _runner_configured(env):
@@ -1674,7 +1828,7 @@ def _run_hook(
         base_dir = Path(cwd_raw)
     else:
         base_dir = Path(".")
-    candidates = _hook_target_dirs(command, base_dir, env)
+    candidates = _hook_target_dirs(command, base_dir, env, safo_suite_remote=suite_remote)
     seen_worktrees: set[Path] = set()
     for candidate in candidates:
         top = _git(candidate, env, "rev-parse", "--show-toplevel")
@@ -1750,7 +1904,8 @@ def main(
     }[rclass]
     out.write(label + "\n")
 
-    findings = [f for c in commands for f in classify(c)]
+    suite_remote = _safo_suite_routes_remote(env)
+    findings = [f for c in commands for f in classify(c, safo_suite_remote=suite_remote)]
     in_dev = worktree_allowed(worktree, env)
     rows: list[tuple[str, str, str]] = []
     violation = False
