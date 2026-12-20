@@ -48,6 +48,7 @@ MAX_STDERR_BYTES = 65_536
 DEFAULT_TIMEOUT = 10.0
 MAX_TIMEOUT = 120.0
 GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
 MIN_GUARD_TIMEOUT_ENV = 1
 MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
@@ -601,6 +602,10 @@ def _active_run(run_id: str, role: str) -> bool:
         return False
 
 
+def needs_host_client(payload: dict[str, Any]) -> bool:
+    return antigravity.action(payload).kind in ("dispatch", "model_switch")
+
+
 def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
@@ -614,7 +619,7 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         raise PayloadError("unexpected hookEventName")
 
     envelope = antigravity.build(payload, env)
-    act = antigravity.action(payload)
+    act = antigravity.action(payload, envelope.model)
 
     translated: dict[str, Any] = {"hook_event_name": expected_name}
     if envelope.session_id is not None:
@@ -629,6 +634,13 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         if envelope.role in ("worker", "reviewer") and run_id and _active_run(run_id, envelope.role):
             translated["agent_id"] = run_id
             translated["agent_type"] = envelope.role
+        else:
+            # Native child: same host-supplied check as SessionStart and Stop. A lead (equal ids) or any
+            # absent or invalid id stays without agent_id.
+            root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+            if root_id is not None and conv_id is not None and root_id != conv_id:
+                translated["agent_id"] = conv_id
+                translated["agent_type"] = envelope.agent_type or "subagent"
     elif envelope.role in ("worker", "reviewer"):
         translated["agent_id"] = envelope.run_id or conv_id or envelope.role
         translated["agent_type"] = envelope.agent_type or envelope.role
@@ -663,6 +675,8 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
     if act.kind == "read_only":
         return None
     if act.kind == "unknown":
+        if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
+            raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
     if act.kind == "shell":
         if act.command is None:
@@ -679,8 +693,14 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "model": act.dispatch_model,
             "subagent_type": act.dispatch_agent_type,
         }
+        if act.extra_models:
+            translated["tool_input"]["extra_models"] = list(act.extra_models)
         if role := string(args.get("Role")):
             translated["tool_input"]["description"] = role
+    elif act.kind == "model_switch":
+        # The guard checks the target against agents.yaml without requiring a brief.
+        translated["tool_name"] = "SwarmModel"
+        translated["tool_input"] = {"model": act.dispatch_model}
     elif act.kind == "file_write":
         unique_paths = set(act.paths)
         if len(unique_paths) != 1 or not act.paths[0]:
@@ -1165,10 +1185,15 @@ def main(
             guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
-            guard_env: Mapping[str, str] = proc_env
+            guard_env: dict[str, str] = dict(proc_env)
+            # The client identity travels only as an explicit flag on the verified safo-guard command line, never in the
+            # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
+            guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
+                if needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard":
+                    guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
-                guard_env = {**proc_env, GUARD_TIMEOUT_ENV: str(clamped_timeout)}
+                guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
             result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
 
             if event == "pre-tool":
