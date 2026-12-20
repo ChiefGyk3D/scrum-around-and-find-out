@@ -20,7 +20,7 @@ from safo.context import LocalContext
 from safo.guardlog import state_dir
 from safo.stophook import MAX_LINE_BYTES, Snapshot, is_real_prompt
 
-BUDGET = 0.100
+BUDGET = 2.0
 STATE_LIMIT = 4096
 DEGRADED = "SAFO context monitor degraded. Session evidence is incomplete."
 HANDOFF = ("issue", "completed", "remaining", "decisions", "verification", "next_action")
@@ -37,6 +37,7 @@ class Thresholds:
     percent: int = 70
     window: int | None = None
     turns: int = 120
+    transcript_bytes: int = 10_485_760
     compactions: int = 2
     minutes: int = 240
     debounce: int = 20
@@ -63,6 +64,7 @@ class Observation:
     degraded: bool = False
     # Durable evidence loss (lost prefix, skipped oversized/malformed/mismatched row). Never cleared by a clean Stop.
     incomplete: bool = field(default=False, compare=False)
+    transcript_bytes: int = 0
 
 
 def _counter(value: Any) -> int:
@@ -105,6 +107,10 @@ def observe_session(
         if session_id and row.get("sessionId", session_id) != session_id:
             degraded = incomplete = True
             continue
+        if row.get("type") == "USER_INPUT":
+            if offset >= since:
+                turns += 1
+            continue
         msg = row.get("message")
         if (
             not isinstance(msg, dict)
@@ -135,7 +141,8 @@ def observe_session(
         elif output == usage[ident][0]:
             usage[ident] = output, max(usage[ident][1], tokens)
     latest = next(reversed(usage.values()))[1] if usage else None
-    return Observation(turns, latest, degraded, incomplete)
+    transcript_bytes = max(0, snapshot.size - compact_offset)
+    return Observation(turns, latest, degraded, incomplete, transcript_bytes)
 
 
 def evaluate_pressure(
@@ -161,6 +168,9 @@ def evaluate_pressure(
         ):
             reasons.append(f"{tokens * 100 // context_window}% of context used")
             score = 3
+    if observation.transcript_bytes >= limits.transcript_bytes:
+        reasons.append(f"{observation.transcript_bytes:,} transcript bytes")
+        score = max(score, 3)
     if observation.turns >= limits.turns:
         reasons.append(f"{observation.turns} turns since session start or compaction")
         score += 2
@@ -178,6 +188,7 @@ def evaluate_pressure(
         "compactions": compactions,
         "elapsed_minutes": elapsed_minutes,
         "context_tokens": tokens,
+        "transcript_bytes": observation.transcript_bytes,
         "handoff_fields": list(HANDOFF),
     }
 
@@ -334,7 +345,7 @@ def stop_message(ctx: LocalContext, payload: Mapping[str, Any], read: Callable[[
         state.degraded = state.degraded or seen.incomplete
         limits = Thresholds.from_env(ctx.env)
         recommendation = evaluate_pressure(
-            Observation(state.turns, seen.context_tokens),
+            Observation(state.turns, seen.context_tokens, transcript_bytes=seen.transcript_bytes),
             state.compactions,
             (now - state.start_ts) // 60,
             context_window=limits.window,

@@ -59,6 +59,7 @@ def test_thresholds_and_handoff() -> None:
         "compactions": 0,
         "elapsed_minutes": 0,
         "context_tokens": 120000,
+        "transcript_bytes": 0,
         "handoff_fields": ["issue", "completed", "remaining", "decisions", "verification", "next_action"],
     }
     text = rot.format_handoff(result)
@@ -66,8 +67,12 @@ def test_thresholds_and_handoff() -> None:
     assert rot.evaluate_pressure(rot.Observation(1, 69999), 0, 0, context_window=100000) is None
     ratio = rot.evaluate_pressure(rot.Observation(1, 70000), 0, 0, context_window=100000)
     assert ratio and "70%" in rot.format_handoff(ratio)
-    limits = rot.Thresholds.from_env({"SAFO_CONTEXT_TOKENS": "300"})
+    assert rot.evaluate_pressure(rot.Observation(0, None, transcript_bytes=10_485_759), 0, 0) is None
+    sized = rot.evaluate_pressure(rot.Observation(0, None, transcript_bytes=10_485_760), 0, 0)
+    assert sized and "10,485,760 transcript bytes" in rot.format_handoff(sized)
+    limits = rot.Thresholds.from_env({"SAFO_CONTEXT_TOKENS": "300", "SAFO_CONTEXT_TRANSCRIPT_BYTES": "4096"})
     assert rot.evaluate_pressure(rot.Observation(0, 300), 0, 0, limits=limits)
+    assert rot.evaluate_pressure(rot.Observation(0, None, transcript_bytes=4096), 0, 0, limits=limits)
 
 
 def test_stop_uses_configured_window_below_absolute_threshold(tmp_path: Path) -> None:
@@ -107,14 +112,18 @@ def test_filtered_turns_and_latest_streamed_usage(tmp_path: Path) -> None:
         {**usage(2, "meta"), "isMeta": True},
         {"type": "token_count", "total_token_usage": 4000000},
     )
-    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(1, 120000)
+    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(
+        1, 120000, transcript_bytes=path.stat().st_size
+    )
 
 
 @pytest.mark.parametrize("bad", [True, -1, None, 0.5, "100", 2**65])
 def test_invalid_usage_cannot_replace_valid_measurement(tmp_path: Path, bad: Any) -> None:
     path = tmp_path / "log"
     append(path, usage(3), usage(bad, "bad"))
-    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(0, 3, True)
+    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(
+        0, 3, True, transcript_bytes=path.stat().st_size
+    )
 
 
 def test_private_state_duplicate_stop_and_debounce(tmp_path: Path) -> None:
@@ -321,16 +330,70 @@ def test_distinct_compact_events_without_a_transcript(tmp_path: Path) -> None:
 def test_interleaved_streamed_usage_selects_latest_advancing_id(tmp_path: Path) -> None:
     path = tmp_path / "log"
     append(path, usage(120000, "a", 1), usage(1, "b", 1), usage(120000, "a", 2))
-    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(0, 120000)
+    assert rot.observe_session(read_snapshot(str(path))) == rot.Observation(
+        0, 120000, transcript_bytes=path.stat().st_size
+    )
     stale = tmp_path / "stale"
     append(stale, usage(120000, "a", 5), usage(1000, "b", 1), usage(120000, "a", 2))
-    assert rot.observe_session(read_snapshot(str(stale))) == rot.Observation(0, 1000)
+    assert rot.observe_session(read_snapshot(str(stale))) == rot.Observation(
+        0, 1000, transcript_bytes=stale.stat().st_size
+    )
     dup = tmp_path / "dup"
     append(dup, usage(1, "a", 1), usage(120000, "b", 1), usage(1, "a", 1))
-    assert rot.observe_session(read_snapshot(str(dup))) == rot.Observation(0, 120000)
+    assert rot.observe_session(read_snapshot(str(dup))) == rot.Observation(
+        0, 120000, transcript_bytes=dup.stat().st_size
+    )
     corrected = tmp_path / "corrected"
     append(corrected, usage(1, "a", 1), usage(120000, "a", 1), usage(50, "a", 1))
-    assert rot.observe_session(read_snapshot(str(corrected))) == rot.Observation(0, 120000)
+    assert rot.observe_session(read_snapshot(str(corrected))) == rot.Observation(
+        0, 120000, transcript_bytes=corrected.stat().st_size
+    )
+
+
+def test_antigravity_user_input_turns_and_transcript_bytes_trigger_handoff(tmp_path: Path) -> None:
+    path = tmp_path / "agy.jsonl"
+    rot.record_start(context(tmp_path), START)
+    append(
+        path,
+        {"type": "USER_INPUT", "content": "private question"},
+        {"type": "PLANNER_RESPONSE", "content": "private answer"},
+        {"type": "TOOL_CALL", "name": "read_file"},
+        {"type": "USER_INPUT", "isMeta": True},
+        {"type": "USER_INPUT", "isSynthetic": True},
+        {"type": "USER_INPUT", "content": "private follow-up"},
+        {"type": "PLANNER_RESPONSE", "content": "private reply"},
+    )
+    seen = rot.observe_session(read_snapshot(str(path)))
+    assert seen == rot.Observation(2, None, False, transcript_bytes=path.stat().st_size)
+    ctx_turn = LocalContext(
+        io.StringIO(),
+        {"HOME": str(tmp_path), "SAFO_CONTEXT_TURNS": "2", "SAFO_CONTEXT_MINUTES": "1"},
+        NOW + dt.timedelta(minutes=1),
+    )
+    notice = rot.stop_message(ctx_turn, STOP, lambda: read_snapshot(str(path)))
+    assert "2 turns since session start or compaction" in notice and "fresh session" in notice
+    assert "private" not in notice
+    # Debounced on repeat Stop without enough new turns.
+    assert rot.stop_message(ctx_turn, STOP, lambda: read_snapshot(str(path))) == ""
+
+
+def test_transcript_bytes_threshold_triggers_debounces_and_resets_after_compaction(tmp_path: Path) -> None:
+    path = tmp_path / "sized.jsonl"
+    rot.record_start(context(tmp_path), START)
+    append(path, {"type": "USER_INPUT", "content": "x" * 200}, {"type": "PLANNER_RESPONSE", "content": "y" * 200})
+    env = {"HOME": str(tmp_path), "SAFO_CONTEXT_TRANSCRIPT_BYTES": "400", "SAFO_CONTEXT_DEBOUNCE": "2"}
+    ctx = LocalContext(io.StringIO(), env, NOW)
+    notice = rot.stop_message(ctx, STOP, lambda: read_snapshot(str(path)))
+    assert "transcript bytes" in notice and "fresh session" in notice
+    # Debounced until 2 more turns elapse.
+    append(path, {"type": "USER_INPUT", "content": "z"})
+    assert rot.stop_message(ctx, STOP, lambda: read_snapshot(str(path))) == ""
+    append(path, {"type": "USER_INPUT", "content": "z"})
+    assert "transcript bytes" in rot.stop_message(ctx, STOP, lambda: read_snapshot(str(path)))
+    # Compaction resets transcript_bytes relative to compact_offset.
+    rot.record_start(ctx, {**START, "source": "compact", "transcript_path": str(path)})
+    append(path, {"type": "USER_INPUT", "content": "ok"}, {"type": "USER_INPUT", "content": "ok"})
+    assert rot.stop_message(ctx, STOP, lambda: read_snapshot(str(path))) == ""
 
 
 def test_corrupt_complete_row_latches_degraded_across_clean_stops(tmp_path: Path) -> None:

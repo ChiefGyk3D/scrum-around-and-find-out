@@ -169,7 +169,7 @@ def _snapshot(path: str) -> Snapshot:
 def read_snapshot(path: str) -> Snapshot:
     from safo import idlecheck
 
-    ok, result = idlecheck.bounded(lambda _: _snapshot(path), 0.100)
+    ok, result = idlecheck.bounded(lambda _: _snapshot(path), 1.0)
     if not ok or not isinstance(result, Snapshot):
         raise TimeoutError
     return result
