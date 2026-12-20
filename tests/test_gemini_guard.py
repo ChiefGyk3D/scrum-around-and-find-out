@@ -331,10 +331,13 @@ def test_safo_and_gemini_far_apart_are_not_one_command() -> None:
     assert GEMINI_PAID in rules("safo status" + " word" * 30 + " gemini ask --paid\n", accepts()), "no distance cap"
 
 
-def test_a_brief_with_no_gemini_marker_is_untouched_by_a_past_deadline() -> None:
+def test_a_past_deadline_blocks_even_before_the_marker_check() -> None:
     import time
 
-    assert findings("issue: TEST-1\nrename a variable\n", accepts(), (), time.monotonic() - 1) == []
+    brief = "issue: TEST-1\nrename a variable\n"
+    assert findings(brief, accepts()) == []
+    found = findings(brief, accepts(), (), time.monotonic() - 1)
+    assert {rule for rule, _ in found} == {GEMINI_PAID, GEMINI_MATERIAL}
 
 
 # -- second review round -------------------------------------------------------------------------------------------
