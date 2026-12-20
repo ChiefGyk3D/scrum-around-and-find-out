@@ -684,7 +684,7 @@ _GEMINI_V4_FAMILY = r"(?:neon|carbon|helium|hydrogen)"
 _GEMINI_V4_EFFORT = r"(?:low|medium|high|xhigh)"
 _GEMINI_ID = re.compile(
     r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?"
-    rf"|gemini-4-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
+    rf"|gemini-[4]-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
 )
 _GEMINI_NAME = re.compile(
     r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?"
