@@ -1097,3 +1097,9 @@ def test_a_normal_fetch_pull_and_push_are_unaffected_by_the_submodule_rules(tmp_
         ("push", "-u", "origin", "feat/x"),
     ):
         safegit.prepare(repo, *args, base=os.environ, expect_repo="o/r")
+
+
+@pytest.mark.parametrize("command", [[], ["git", "status"], ["./git", "status"]])
+def test_exec_git_refuses_empty_or_relative_executable(command: list[str]) -> None:
+    with pytest.raises(safegit.GitUnavailable, match="absolute path"):
+        safegit._exec_git(command, {}, timeout=5.0, text=True, input=None, label="status")

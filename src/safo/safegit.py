@@ -636,6 +636,36 @@ def recheck(
     )
 
 
+def _exec_git(
+    command: list[str],
+    environment: Mapping[str, str],
+    *,
+    timeout: float,
+    text: bool,
+    input: bytes | str | None,
+    label: str,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """Run one prepared git argv in `/` with bounded time and closed stdin unless input is supplied."""
+    if not command or not os.path.isabs(command[0]):
+        raise GitUnavailable("git executable must be an absolute path")
+    try:
+        return subprocess.run(  # noqa: S603 - pinned absolute git, fixed overrides, no shell, bounded time
+            command,
+            cwd="/",
+            env=dict(environment),
+            stdin=subprocess.DEVNULL if input is None else None,
+            input=input,
+            capture_output=True,
+            text=text,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise GitUnavailable(f"git {label} timed out after {timeout:g}s", timed_out=True) from None
+    except OSError as error:
+        raise GitUnavailable(f"git could not be started ({type(error).__name__})") from None
+
+
 def run(
     folder: str | os.PathLike[str],
     *args: str,
@@ -674,22 +704,14 @@ def run(
         github_host=github_host,
         allow_unchecked_remote=allow_unchecked_remote,
     )  # the narrowest window before the exec
-    try:
-        return subprocess.run(  # noqa: S603 - pinned absolute git, fixed overrides, no shell, bounded time
-            command,
-            cwd="/",
-            env=environment,
-            stdin=subprocess.DEVNULL if input is None else None,
-            input=input,
-            capture_output=True,
-            text=text,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise GitUnavailable(f"git {args[0] if args else ''} timed out after {timeout:g}s", timed_out=True) from None
-    except OSError as error:
-        raise GitUnavailable(f"git could not be started ({type(error).__name__})") from None
+    return _exec_git(
+        command,
+        environment,
+        timeout=timeout,
+        text=text,
+        input=input,
+        label=args[0] if args else "",
+    )
 
 
 def ensure_inert_config(
