@@ -60,7 +60,7 @@ under `--strict` is not). Known non-runner heads stay unflagged: `pip`, `pip3`, 
 - `jest` (like `vitest`); `tox`, `nox`; `make test`, `make check`.
 - `python -m unittest` with no module (or `discover`); `go test` with no package or `./...` and no `-run`;
   `cargo test` with no filter and no `--test`; `mvn test` without `-Dtest`; `gradle`/`gradlew test` without `--tests`.
-- A command already wrapped in `ra-remote` or `safo-suite` (without `--local`) is accepted.
+- A command already wrapped in `ra-remote` or `safo-suite` (without `--local` or `--config`) is accepted.
 
 ### What it prints
 
@@ -242,7 +242,7 @@ entries, including paths and wildcards. Worktrees outside the allowed folders st
 
 ### PreToolUse hook mode (`--hook`)
 
-`safo-runner-check --hook` reads a Claude/Antigravity `PreToolUse` JSON payload on stdin (compatible with `safo-agy-hook`). When a `Bash` command invokes an unwrapped full suite or mutation sweep inside an eligible public worktree under an allowed dev folder and a Bladerunner backend is configured, it emits an advisory `additionalContext` message pointing to `safo-suite` / `ra-remote` (or denies with `--enforce`). It never runs network calls during `PreToolUse`.
+`safo-runner-check --hook` reads a Claude/Antigravity `PreToolUse` JSON payload on stdin (compatible with `safo-agy-hook`, bounded in size and read time). When a `Bash` command invokes an unwrapped full suite or mutation sweep inside a clean, eligible public worktree under an allowed dev folder and a Bladerunner backend is configured, it emits an advisory `additionalContext` message pointing to `safo-suite` / `ra-remote` (exit 0), or denies with `--enforce` (exit 2 with a deny decision). It runs local content-gate checks (untracked, modified, nested git, escaping symlinks, risky filenames) and never runs network calls during `PreToolUse`.
 
 If the hook cannot read or validate the input, it reports the problem on stderr without echoing the payload.
 Advisory mode returns 0 with a warning. Enforcement returns 2 with a deny decision.

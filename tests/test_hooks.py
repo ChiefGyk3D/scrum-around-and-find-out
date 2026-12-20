@@ -3011,3 +3011,15 @@ def test_antigravity_nested_model_denials(models: object) -> None:
     verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
     assert safo_hooks.decide(verdict, "warn") == "deny"
     assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_probe_exit_rejects_oversize_stdout() -> None:
+    import sys
+
+    code, out = safo_hooks._probe_exit(
+        [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {safo_hooks.RUNNER_PROBE_MAX_BYTES + 1024})"],
+        os.environ,
+        capture_out=True,
+    )
+    assert code is None
+    assert out == b""

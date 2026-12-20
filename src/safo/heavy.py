@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import output
+from safo import idea_gate_io, output
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -61,6 +61,7 @@ MAX_LOG_BYTES = 256 * 1024 * 1024
 GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
 PROBE_WALL_SECONDS = 60.0
+PROBE_MAX_BYTES = 65_536
 WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
 TARGET_RA_REMOTE = "runner-ra-remote"
 TARGET_LOCAL = "local"
@@ -375,6 +376,9 @@ class RaRemoteAdapter(Adapter):
         pairs = {"RA_RUNNER_HOST": s.host, "RA_RUNNER_KEY": os.path.expanduser(s.key), "RA_RUNNER_USER": s.user}
         return {name: value for name, value in pairs.items() if value}
 
+    def wall_seconds(self, job: Job) -> float:
+        return float(job.limits.timeout + job.limits.wait_seconds) + WALL_SLACK_SECONDS
+
     def unavailable(self, returncode: int, *, planning: bool) -> str | None:
         # ra-remote: 255 ssh failure (runner unreachable), 75 runner busy or disk low, 2 refused locally
         if returncode == 255:
@@ -386,31 +390,83 @@ class RaRemoteAdapter(Adapter):
         return None
 
 
+def _trusted_exec_path(path: Path) -> str | None:
+    """Verify an absolute executable path by walking every component with O_NOFOLLOW from root."""
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+        return None
+    try:
+        cwd = Path(os.path.realpath(os.getcwd()))
+        real = Path(os.path.realpath(path))
+    except OSError:
+        return None
+    if real == cwd or real.is_relative_to(cwd):
+        return None
+    uid = os.geteuid()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    parts = path.parts
+    parents = parts[1:-1]
+    leaf = parts[-1]
+    dir_fd = -1
+    try:
+        dir_fd = os.open(parts[0], dir_flags)
+        root_st = os.fstat(dir_fd)
+        if (
+            not stat.S_ISDIR(root_st.st_mode)
+            or root_st.st_uid not in (0, uid)
+            or root_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            return None
+        for idx, part in enumerate(parents):
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                return None
+            is_last_parent = idx == len(parents) - 1
+            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (is_last_parent or not sticky_root):
+                return None
+        file_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+        try:
+            fst = os.fstat(file_fd)
+        finally:
+            os.close(file_fd)
+    except OSError:
+        return None
+    finally:
+        if dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid not in (0, uid)
+        or fst.st_mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_ISUID | stat.S_ISGID)
+        or not (fst.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+        or not os.access(path, os.X_OK)
+    ):
+        return None
+    return str(path)
+
+
 def _trusted_ai_run() -> str | None:
     """Return a trusted `ai-run` executable when a user systemd session bus is reachable, else None."""
     if os.environ.get("SAFO_LOCAL_NO_AI_RUN"):
         return None
     if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or Path(f"/run/user/{os.geteuid()}/bus").exists()):
         return None
-    candidate = shutil.which("ai-run")
-    if candidate is None:
-        fallback = Path.home() / ".local" / "bin" / "ai-run"
-        candidate = str(fallback) if fallback.exists() else None
-    if not candidate:
-        return None
-    path = Path(candidate)
-    try:
-        info = path.lstat()
-    except OSError:
-        return None
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or not os.access(path, os.X_OK)
-        or info.st_uid not in (0, os.geteuid())
-        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    ):
-        return None
-    return str(path)
+    dirs: list[Path] = [Path(e) for e in os.environ.get("PATH", "").split(os.pathsep) if e and os.path.isabs(e)]
+    dirs.append(Path.home() / ".local" / "bin")
+    seen: set[Path] = set()
+    for folder in dirs:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        found = _trusted_exec_path(folder / "ai-run")
+        if found is not None:
+            return found
+    return None
 
 
 class LocalAdapter(Adapter):
@@ -836,7 +892,15 @@ def run_preflight(
     probe = replace(
         job,
         command=probe_command(),
-        limits=Limits(timeout=120, cpus=1, memory="1g", python=job.limits.python, no_deps=True),
+        limits=Limits(
+            timeout=120,
+            cpus=1,
+            memory="1g",
+            python=job.limits.python,
+            no_deps=True,
+            profile=job.limits.profile,
+            wait_seconds=job.limits.wait_seconds,
+        ),
         fetch=(),
     )
     seen: list[str] = []
@@ -891,27 +955,28 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     env = _child_env(adapter.environment(Job(checkout=Path("."), command=("true",), limits=Limits())))
     argv = adapter.probe_argv(backend)
     try:
-        done = subprocess.run(  # noqa: S603 - argument vector built by RaRemoteAdapter, no shell
+        ran = idea_gate_io.run_bounded(
             argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=PROBE_WALL_SECONDS,
-            check=False,
             env=env,
+            out_cap=PROBE_MAX_BYTES,
+            err_cap=PROBE_MAX_BYTES,
+            timeout=PROBE_WALL_SECONDS,
         )
-    except subprocess.TimeoutExpired:
+    except SafoError as err:
+        refuse(f"probe could not start ({err})")
+    if ran.timed_out:
         warn("probe: timed out waiting for runner backend status")
         return EXIT_TIMEOUT
-    except OSError as err:
-        refuse(f"probe could not start ({err.strerror or type(err).__name__})")
-    for ln in done.stdout.splitlines():
+    if ran.out_capped or ran.err_capped:
+        warn("probe: runner backend status output exceeded size limit")
+        return EXIT_REFUSED
+    for ln in ran.out.decode("utf-8", errors="replace").splitlines():
         if ln.strip():
             output.write(sys.stdout, ln)
-    for ln in done.stderr.splitlines():
+    for ln in ran.err.decode("utf-8", errors="replace").splitlines():
         if ln.strip():
             output.write(sys.stderr, ln)
-    return done.returncode
+    return ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
 
 
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:

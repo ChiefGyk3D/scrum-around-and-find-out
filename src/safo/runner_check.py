@@ -47,6 +47,9 @@ from urllib.parse import urlsplit
 
 FULL = "full-suite"
 MUTATION = "mutation"
+HOOK_STDIN_TIMEOUT = 5.0
+BACKEND_ORDER_MAX_BYTES = 4096
+BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 INLINE = re.compile(r"`([^`\n]+)`")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -433,7 +436,7 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
         sep = rest.index("--")
         opts, inner = rest[:sep], rest[sep + 1 :]
         found = _classify_words(inner, depth + 1) if inner else None
-        if "--local" in opts:
+        if "--local" in opts or any(opt == "--config" or opt.startswith("--config=") for opt in opts):
             return found
         return (found[0], True) if found else None
     if base in SHELLS:
@@ -1351,13 +1354,17 @@ def _verify_content(
 
 
 def content_gate(
-    worktree: Path, env: Mapping[str, str], ls_remote: Callable[[str], list[str]] | None = None
+    worktree: Path,
+    env: Mapping[str, str],
+    ls_remote: Callable[[str], list[str]] | None = None,
+    *,
+    check_published: bool = True,
 ) -> ContentGate:
     """Inspect what ra-remote would copy (tracked plus untracked and not ignored; it skips ignored files)."""
     copied = _git_z(worktree, env, "ls-files", "-c", "-o", "--exclude-standard")
     untracked = _git_z(worktree, env, "ls-files", "-o", "--exclude-standard")
     modified = _modified(worktree, env)
-    unpublished = _published(worktree, env, ls_remote)
+    unpublished = _published(worktree, env, ls_remote) if check_published else ""
     if copied is None or untracked is None or modified is None:
         return ContentGate(incomplete=True, modified=modified or 0, unpublished=unpublished)
     verdict = _verify_content(worktree, env, copied, untracked)
@@ -1457,8 +1464,8 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
 
 
 def _runner_configured(env: Mapping[str, str]) -> bool:
-    """True when either an owner-only ra-remote backends/order file or runner env setting is present."""
-    if env.get("RA_RUNNER_HOST", "").strip() or env.get("SAFO_RUNNER_STATUS", "").strip():
+    """True when an owner-only backends/order file has a valid backend or all RA_RUNNER_* vars exist."""
+    if all(env.get(name, "").strip() for name in ("RA_RUNNER_HOST", "RA_RUNNER_KEY", "RA_RUNNER_USER")):
         return True
     home = env.get("HOME", "")
     if not home:
@@ -1469,9 +1476,139 @@ def _runner_configured(env: Mapping[str, str]) -> bool:
         return False
     try:
         info = os.lstat(order)
+        if not _owner_only(info, directory=False) or (stat.S_IMODE(info.st_mode) & 0o177):
+            return False
+        fd = os.open(order, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (info.st_dev, info.st_ino) or fst.st_size > BACKEND_ORDER_MAX_BYTES:
+                return False
+            raw = os.read(fd, BACKEND_ORDER_MAX_BYTES)
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    return _owner_only(info, directory=False) and not (stat.S_IMODE(info.st_mode) & 0o177)
+    for line in raw.decode("utf-8", "replace").splitlines():
+        name = line.split("#", 1)[0].strip()
+        if name and BACKEND_NAME.fullmatch(name):
+            return True
+    return False
+
+
+def _resolve_dir_arg(raw: str, current: Path, env: Mapping[str, str]) -> Path | None:
+    """Resolve a literal directory path argument relative to `current`, returning None if dynamic or absent."""
+    if not raw or any(ch in raw for ch in ("$", "`", "*", "?", "\x00")):
+        return None
+    if raw == "~":
+        home = env.get("HOME", "")
+        target = Path(home) if home and os.path.isabs(home) else None
+    elif raw.startswith("~/"):
+        home = env.get("HOME", "")
+        target = (Path(home) / raw[2:]) if home and os.path.isabs(home) else None
+    else:
+        p = Path(raw)
+        target = p if p.is_absolute() else (current / p)
+    if target is None:
+        return None
+    try:
+        if target.is_dir():
+            return Path(os.path.realpath(target))
+        if target.exists() and target.parent.is_dir():
+            return Path(os.path.realpath(target.parent))
+    except OSError:
+        return None
+    return None
+
+
+def _dir_flag_targets(words: Sequence[str], current: Path, env: Mapping[str, str]) -> list[Path]:
+    """Extract directory targets from -C, --chdir, --directory, or --rootdir flags in a command segment."""
+    found: list[Path] = []
+    i = 0
+    while i < len(words):
+        tok = words[i]
+        raw: str | None = None
+        if tok in ("-C", "--chdir", "--directory", "--rootdir") and i + 1 < len(words):
+            raw = words[i + 1]
+            i += 2
+        elif tok.startswith(("--chdir=", "--directory=", "--rootdir=")):
+            raw = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("-C") and len(tok) > 2:
+            raw = tok[2:]
+            i += 1
+        else:
+            i += 1
+        if raw is not None:
+            resolved = _resolve_dir_arg(raw, current, env)
+            if resolved is not None:
+                found.append(resolved)
+    return found
+
+
+def _hook_target_dirs(command: str, base: Path, env: Mapping[str, str], depth: int = 0) -> list[Path]:
+    """Return candidate directories where unwrapped findings in `command` execute."""
+    if depth > SHELL_DEPTH_LIMIT:
+        return [base]
+    try:
+        segs, _ = _split(command)
+    except _TooDeep:
+        return [base]
+    current = base
+    targets: list[Path] = []
+    for seg in segs:
+        words = _tokens(seg)
+        if not words:
+            continue
+        ws = _command_words(words)
+        if not ws:
+            continue
+        head = Path(ws[0]).name
+        rest = ws[1:]
+        if head in ("cd", "pushd"):
+            arg: str | None = None
+            idx = 0
+            while idx < len(rest):
+                if rest[idx] == "--":
+                    if idx + 1 < len(rest):
+                        arg = rest[idx + 1]
+                    break
+                if rest[idx].startswith("-") and rest[idx] != "-":
+                    idx += 1
+                    continue
+                arg = rest[idx]
+                break
+            if arg is None:
+                arg = "~"
+            resolved = _resolve_dir_arg(arg, current, env)
+            if resolved is not None:
+                current = resolved
+            continue
+        if head in SHELLS:
+            shell_dirs = _dir_flag_targets(words, current, env)
+            shell_base = shell_dirs[-1] if shell_dirs else current
+            for k, word in enumerate(rest[:-1]):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
+                    targets.extend(_hook_target_dirs(rest[k + 1], shell_base, env, depth + 1))
+                    break
+            continue
+        try:
+            hit = _classify_words(words, depth)
+        except _TooDeep:
+            targets.append(current)
+            continue
+        if hit is not None and not hit[1]:
+            flag_dirs = _dir_flag_targets(words, current, env)
+            if flag_dirs:
+                targets.extend(flag_dirs)
+            else:
+                targets.append(current)
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for path in targets or [base]:
+        if path not in seen:
+            seen.add(path)
+            deduped.append(path)
+    return deduped
 
 
 def _hook_response(out: TextIO, enforce: bool, msg: str) -> None:
@@ -1492,10 +1629,11 @@ def _run_hook(
     err: TextIO,
     stdin: TextIO | None,
     enforce: bool,
-    default_repo: str,
+    default_repo: str | None,
+    ls_remote: Callable[[str], list[str]] | None = None,
 ) -> int:
     """Claude/Antigravity PreToolUse hook mode: warn (or deny with --enforce) on unwrapped local full suites."""
-    from safo import bounded
+    from safo import agyhook, bounded
     from safo import output as safo_output
 
     def invalid_input() -> int:
@@ -1505,8 +1643,12 @@ def _run_hook(
         return 2 if enforce else 0
 
     try:
-        raw = (stdin or sys.stdin).read(bounded.MAX_BYTES + 1)
-        event = bounded.loads(raw.encode("utf-8"))
+        raw = agyhook.read_bounded_stdin(
+            stdin or sys.stdin,
+            limit=bounded.MAX_BYTES,
+            deadline=time.monotonic() + HOOK_STDIN_TIMEOUT,
+        )
+        event = bounded.loads(raw)
     except (OSError, ValueError):
         return invalid_input()
     if not isinstance(event, dict):
@@ -1526,21 +1668,35 @@ def _run_hook(
     if not _runner_configured(env):
         return 0
     cwd_raw = event.get("cwd")
-    repo = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw and Path(cwd_raw).is_dir() else Path(default_repo)
-    top = _git(repo, env, "rev-parse", "--show-toplevel")
-    if not top:
-        return 0
-    worktree = Path(os.path.realpath(top))
-    rclass, _ = repo_class(repo, env)
-    if rclass != "public" or not worktree_allowed(worktree, env):
-        return 0
-    klass = findings[0].klass
-    msg = (
-        f"Bladerunner offload: detected local {klass} on a public repo in an allowed dev folder. "
-        "Run it via safo-suite (or ra-remote) to keep load off the workstation; "
-        "use safo-suite --local (or ai-run) only when approved."
-    )
-    _hook_response(out, enforce, msg)
+    if default_repo is not None:
+        base_dir = Path(default_repo)
+    elif isinstance(cwd_raw, str) and os.path.isabs(cwd_raw) and Path(cwd_raw).is_dir():
+        base_dir = Path(cwd_raw)
+    else:
+        base_dir = Path(".")
+    candidates = _hook_target_dirs(command, base_dir, env)
+    seen_worktrees: set[Path] = set()
+    for candidate in candidates:
+        top = _git(candidate, env, "rev-parse", "--show-toplevel")
+        if not top:
+            continue
+        worktree = Path(os.path.realpath(top))
+        if worktree in seen_worktrees:
+            continue
+        seen_worktrees.add(worktree)
+        rclass, _ = repo_class(worktree, env)
+        if rclass != "public" or not worktree_allowed(worktree, env):
+            continue
+        if content_gate(worktree, env, ls_remote, check_published=False).refusal():
+            continue
+        klass = findings[0].klass
+        msg = (
+            f"Bladerunner offload: detected local {klass} on a public repo in an allowed dev folder. "
+            "Run it via safo-suite (or ra-remote) to keep load off the workstation; "
+            "use safo-suite --local (or ai-run) only when approved."
+        )
+        _hook_response(out, enforce, msg)
+        return 2 if enforce else 0
     return 0
 
 
@@ -1558,7 +1714,7 @@ def main(
         "--strict", action="store_true", help="exit 1 when a public repo runs a full suite or sweep locally"
     )
     parser.add_argument("--enforce", action="store_true", help="with --hook, deny instead of warning")
-    parser.add_argument("--repo", default=".", help="repository directory (default: current)")
+    parser.add_argument("--repo", default=None, help="repository directory (default: current)")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--command", help="one command line to check")
     source.add_argument("--brief", help="brief text file to scan, or - for stdin")
@@ -1566,7 +1722,15 @@ def main(
     args = parser.parse_args(list(argv))
 
     if args.hook:
-        return _run_hook(env=env, out=out, err=err, stdin=stdin, enforce=args.enforce, default_repo=args.repo)
+        return _run_hook(
+            env=env,
+            out=out,
+            err=err,
+            stdin=stdin,
+            enforce=args.enforce,
+            default_repo=args.repo,
+            ls_remote=ls_remote,
+        )
 
     if args.command is not None:
         commands = [args.command]
@@ -1575,7 +1739,7 @@ def main(
     else:
         commands = commands_from_brief(Path(args.brief).read_text(encoding="utf-8"))
 
-    repo = Path(args.repo)
+    repo = Path(args.repo or ".")
     top = _git(repo, env, "rev-parse", "--show-toplevel")
     worktree = Path(os.path.realpath(top or repo))  # the one place the worktree path is resolved
     rclass, rule = repo_class(repo, env)

@@ -839,3 +839,103 @@ def test_local_probe_refuses_an_explicit_backend(home: Path, fake: Path, capsys:
 def test_bad_profile_wait_or_backend_config_is_refused(home: Path, body: str) -> None:
     with pytest.raises(ConfigError):
         heavy.load_config(write_config(home, body))
+
+
+def test_ra_remote_wall_seconds_includes_wait_seconds() -> None:
+    adapter = heavy.RaRemoteAdapter(heavy.RaRemoteSettings())
+    job = heavy.Job(checkout=Path("."), command=("pytest",), limits=heavy.Limits(timeout=3600, wait_seconds=3600))
+    assert adapter.wall_seconds(job) == float(3600 + 3600) + heavy.WALL_SLACK_SECONDS
+
+
+def test_preflight_preserves_profile_and_wait_seconds(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, _ = suite(
+        capsys,
+        "--profile",
+        "node",
+        "--wait",
+        "30",
+        str(repo),
+        "--",
+        "npm",
+        "test",
+        config=cfg,
+    )
+    assert code == 0
+    probe_calls = [c["argv"] for c in all_calls(fake) if "safo-probe" in c["argv"] and "--plan" not in c["argv"]]
+    assert probe_calls
+    argv = probe_calls[0]
+    assert "--profile" in argv and argv[argv.index("--profile") + 1] == "node"
+    assert "--wait" in argv and argv[argv.index("--wait") + 1] == "30"
+    assert "--py" not in argv
+
+
+def test_probe_caps_oversize_output(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    noisy = tmp_path / "noisy-ra-remote"
+    noisy.write_text(
+        f"#!/bin/sh\npython3 -c 'import sys; sys.stdout.write(\"a\" * {heavy.PROBE_MAX_BYTES + 4096})'\n",
+        encoding="utf-8",
+    )
+    noisy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {noisy}\n",
+    )
+    code, _, err = suite(capsys, "--probe", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "exceeded size limit" in err
+
+
+def test_probe_timeout_kills_process_group(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    hung = tmp_path / "hung-ra-remote"
+    hung.write_text(
+        f"#!/bin/sh\nsleep 30 &\necho $! > {pid_file}\nwait\n",
+        encoding="utf-8",
+    )
+    hung.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {hung}\n",
+    )
+    monkeypatch.setattr(heavy, "PROBE_WALL_SECONDS", 0.3)
+    code, _, err = suite(capsys, "--probe", config=cfg)
+    assert code == heavy.EXIT_TIMEOUT
+    assert "timed out" in err
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+def test_trusted_ai_run_rejects_writable_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    bad_bin = tmp_path / "writable-bin"
+    bad_bin.mkdir()
+    bad_bin.chmod(0o777)
+    bad_ai = bad_bin / "ai-run"
+    bad_ai.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bad_ai.chmod(0o755)
+
+    good_bin = tmp_path / "safe-bin"
+    good_bin.mkdir(mode=0o700)
+    good_ai = good_bin / "ai-run"
+    good_ai.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    good_ai.chmod(0o755)
+
+    monkeypatch.delenv("SAFO_LOCAL_NO_AI_RUN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+    monkeypatch.setenv("PATH", str(bad_bin))
+    assert heavy._trusted_ai_run() is None
+
+    monkeypatch.setenv("PATH", f"{bad_bin}{os.pathsep}{good_bin}")
+    assert heavy._trusted_ai_run() == str(good_ai)

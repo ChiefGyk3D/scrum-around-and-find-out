@@ -2300,6 +2300,9 @@ def test_safo_suite_remote_is_wrapped_and_local_is_not() -> None:
     assert len(remote_hits) == 1 and remote_hits[0].wrapped is True
     local_hits = rc.classify("safo-suite --local . -- pytest")
     assert len(local_hits) == 1 and local_hits[0].klass == rc.FULL and not local_hits[0].wrapped
+    for cfg_cmd in ("safo-suite --config local.yaml . -- pytest", "safo-suite --config=local.yaml -- pytest"):
+        cfg_hits = rc.classify(cfg_cmd)
+        assert len(cfg_hits) == 1 and cfg_hits[0].klass == rc.FULL and not cfg_hits[0].wrapped, cfg_cmd
     assert rc.classify("safo-suite --local -- pytest tests/test_one.py") == []
     assert rc.classify("echo $(echo pytest)") == []
     assert [hit.klass for hit in rc.classify("$(printf mutmut)")] == [rc.MUTATION]
@@ -2377,11 +2380,18 @@ def test_hook_mode_warns_and_enforces_on_public_dev_worktree(tmp_path: Path) -> 
     assert "Bladerunner offload" in warn_data["hookSpecificOutput"]["additionalContext"]
     assert "permissionDecision" not in warn_data["hookSpecificOutput"]
 
-    for command in ("pytest", "safo-suite --local -- pytest", "$(echo pytest)", "`echo pytest`", '"$(echo vitest)"'):
+    for command in (
+        "pytest",
+        "safo-suite --local -- pytest",
+        "safo-suite --config local.yaml . -- pytest",
+        "$(echo pytest)",
+        "`echo pytest`",
+        '"$(echo vitest)"',
+    ):
         event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": command}})
         out_deny, err_deny = io.StringIO(), io.StringIO()
         code_d = rc.main(["--hook", "--enforce"], env=env, out=out_deny, err=err_deny, stdin=io.StringIO(event))
-        assert code_d == 0 and out_deny.getvalue(), command
+        assert code_d == 2 and out_deny.getvalue(), command
         deny_data = json.loads(out_deny.getvalue())
         assert deny_data["hookSpecificOutput"]["permissionDecision"] == "deny", command
 
@@ -2391,3 +2401,107 @@ def test_hook_mode_warns_and_enforces_on_public_dev_worktree(tmp_path: Path) -> 
         buf = io.StringIO()
         assert rc.main(["--hook", "--enforce"], env=env, out=buf, err=io.StringIO(), stdin=io.StringIO(ok_ev)) == 0
         assert buf.getvalue() == ""
+
+
+def test_hook_stdin_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"tool_name": "Ba')
+    monkeypatch.setattr(rc, "HOOK_STDIN_TIMEOUT", 0.05)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with os.fdopen(r_fd, "r", encoding="utf-8") as reader:
+            code = rc.main(["--hook", "--enforce"], env={}, out=out, err=err, stdin=reader)
+    finally:
+        os.close(w_fd)
+    assert code == 2
+    assert "hook input" in err.getvalue()
+    assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_hook_requires_complete_runner_configuration(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("# comment only\n\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    assert not rc._runner_configured({"HOME": str(home)})
+    assert not rc._runner_configured({"HOME": str(home), "RA_RUNNER_HOST": "runner"})
+    assert not rc._runner_configured({"HOME": str(home), "SAFO_RUNNER_STATUS": "true"})
+    assert rc._runner_configured(
+        {"HOME": str(home), "RA_RUNNER_HOST": "runner", "RA_RUNNER_KEY": "/k", "RA_RUNNER_USER": "u"}
+    )
+    order.write_text("# comment\nlaptop\n", encoding="utf-8")
+    assert rc._runner_configured({"HOME": str(home)})
+
+
+def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_content_gate(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    private_wt = tmp_path / "private-repo"
+    private_wt.mkdir()
+    _git(private_wt, "init", "-q")
+    _git(private_wt, "remote", "add", "origin", "https://github.com/other-org/secret.git")
+
+    pub_wt = home / ".local" / "share" / "sample-dev" / "wt-pub"
+    pub_wt.mkdir(parents=True)
+    _git(pub_wt, "init", "-q")
+    _git(pub_wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+
+    for cmd in (
+        f"cd {pub_wt} && pytest",
+        f"(cd {pub_wt} && pytest)",
+        f"env -C {pub_wt} pytest",
+        f"bash -c 'cd {pub_wt} && pytest'",
+    ):
+        ev = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": cmd}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
+        assert code == 2, cmd
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # Explicit --repo overrides untrusted event cwd.
+    ev_spoof = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": "pytest"}})
+    out_spoof = io.StringIO()
+    code_spoof = rc.main(
+        ["--hook", "--enforce", "--repo", str(pub_wt)],
+        env=env,
+        out=out_spoof,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_spoof),
+    )
+    assert code_spoof == 2
+    assert json.loads(out_spoof.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Untracked/private file trips content_gate, keeping the worktree local even with --enforce.
+    (pub_wt / "draft.txt").write_text("private draft\n", encoding="utf-8")
+    ev_dirty = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": "pytest"}})
+    out_dirty = io.StringIO()
+    code_dirty = rc.main(
+        ["--hook", "--enforce"],
+        env=env,
+        out=out_dirty,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_dirty),
+    )
+    assert code_dirty == 0
+    assert out_dirty.getvalue() == ""

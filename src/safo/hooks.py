@@ -20,11 +20,11 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import signal
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -224,35 +224,82 @@ def _wait_group_gone(pgid: int) -> None:
 
 def _probe_exit(argv: list[str], env: Mapping[str, str], *, capture_out: bool = False) -> tuple[int | None, bytes]:
     """Run the status command in its own session and return (exit_code, bounded_stdout). None exit code means no clean
-    answer: it timed out, or it left processes running in its group after it exited. Nothing it started survives."""
-    with contextlib.ExitStack() as stack:
-        tmp_out = stack.enter_context(tempfile.TemporaryFile()) if capture_out else None
-        stdout_target: int = tmp_out.fileno() if tmp_out is not None else subprocess.DEVNULL
-        proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout_target,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=dict(env),
-        )
-        code: int | None = None
-        try:
-            code = proc.wait(timeout=RUNNER_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
+    answer: it timed out, exceeded RUNNER_PROBE_MAX_BYTES, or left processes running in its group after it exited.
+    Nothing it started survives."""
+    proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture_out else subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=dict(env),
+    )
+    code: int | None = None
+    oversize = False
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + RUNNER_TIMEOUT_SECONDS
+    try:
+        if capture_out and proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            selector = selectors.PollSelector()
+            try:
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not selector.select(timeout=remaining):
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
+                    try:
+                        chunk = os.read(fd, min(4096, RUNNER_PROBE_MAX_BYTES + 1 - total))
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > RUNNER_PROBE_MAX_BYTES:
+                        oversize = True
+                        break
+            finally:
+                with contextlib.suppress(Exception):
+                    selector.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+        if oversize:
             _signal_group(proc.pid, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=RUNNER_GRACE_SECONDS)
-        finally:
-            left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
-            _signal_group(proc.pid, signal.SIGKILL)
-            proc.wait()  # reap the leader
-            _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
-        captured = b""
-        if tmp_out is not None:
-            tmp_out.seek(0)
-            captured = tmp_out.read(RUNNER_PROBE_MAX_BYTES)
-        return (None if code is None or left_running else code), captured
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    code = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    _signal_group(proc.pid, signal.SIGTERM)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=RUNNER_GRACE_SECONDS)
+            else:
+                _signal_group(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=RUNNER_GRACE_SECONDS)
+    finally:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
+        _signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()  # reap the leader
+        _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
+    if code is None or left_running or oversize:
+        return None, b""
+    return code, b"".join(chunks)
 
 
 def configured_runner_backends(env: Mapping[str, str]) -> list[str]:
