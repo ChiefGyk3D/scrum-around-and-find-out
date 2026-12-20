@@ -149,8 +149,14 @@ def agents(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    from safo import exemptions, geminibrief, leadwait
+
     fake = Clock()
-    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=fake.monotonic, sleep=time.sleep))
+    fake_time = types.SimpleNamespace(monotonic=fake.monotonic, sleep=time.sleep)
+    # Keep every deadline-checking module invoked by mod.guard() on the same injected clock so
+    # tests never compare a fake deadline (1000 + budget) against real host kernel uptime.
+    for target in (mod, geminibrief, exemptions, leadwait):
+        monkeypatch.setattr(target, "time", fake_time)
     return fake
 
 
@@ -650,7 +656,9 @@ def test_the_marker_is_found_by_directory_descriptor_so_a_swapped_folder_name_is
 # -- I3: notices, order, and when the marker is consumed -------------------------------------------------------
 
 
-def degrade_everything(home: Path, agents: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+def degrade_everything(
+    home: Path, agents: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, *, load_seconds: float = 7.1
+) -> None:
     mode_file = home / ".config" / "safo" / "mode"
     mode_file.parent.mkdir(parents=True, exist_ok=True)
     mode_file.parent.chmod(0o700)
@@ -659,10 +667,10 @@ def degrade_everything(home: Path, agents: Path, clock: Clock, monkeypatch: pyte
     real = load_agents_for
 
     def late(*a: Any, **k: Any) -> Any:
-        clock.now += 7.5  # past the lookup deadline (7 s), before decide_by (8 s)
+        clock.now += load_seconds  # default 7.1 s: past lookup deadline (7 s), leaving 0.9 s before decide_by (8 s)
         return real(*a, **k)
 
-    monkeypatch.setattr(mod, "load_agents_for", late)  # budget exhausted; no saved probe, so the probe notice too
+    monkeypatch.setattr(mod, "load_agents_for", late)  # slow load; no saved probe, so the probe notice too
 
 
 def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker_is_consumed(
@@ -679,20 +687,34 @@ def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker
     shown = json.loads(text[text.index("{") :])["diagnostic"]
     assert shown.startswith(f"mode; {mod.LOG_FAILED_NOTICE}")
     assert shown.endswith(f"; {mod.BUDGET_NOTICE}; reprobe-skipped")
+    assert not marker(_private_home).exists()
 
 
 def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
     _private_home: Path, agents: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state_folder(_private_home).mkdir(parents=True, exist_ok=True)
-    degrade_everything(_private_home, agents, clock, monkeypatch)
+    # 4.5 s leaves too little time for a reprobe (reprobe-skipped) while staying before check_dispatch's 6 s
+    # deadline so the Gemini check runs within budget and does not turn this warn-mode dispatch into a fail-closed deny.
+    degrade_everything(_private_home, agents, clock, monkeypatch, load_seconds=4.5)
     out = Stream(flush_fails=True)
-    # a brief that names nothing Gemini-related: with the budget gone the Gemini rules deny any brief they cannot check
-    # (by design), and a denial that cannot be delivered exits 2, which is not what this test is about
     # explicit model: a model-less fork is potentially gated, and whether its approval check finishes in the
     # remaining budget would make this test depend on machine speed
     event = dispatch(model="sonnet", prompt="Summarise it.")
     assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_NOT_DELIVERED
+    assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
+
+
+def test_the_marker_survives_an_undelivered_fail_closed_denial_when_budget_expired(
+    _private_home: Path, agents: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_folder(_private_home).mkdir(parents=True, exist_ok=True)
+    # 7.1 s is past check_dispatch's 6 s deadline, so geminibrief fails closed (ALWAYS_BLOCK) even on a plain prompt.
+    # An undelivered denial must exit EXIT_BLOCK (2) and still keep the undelivered log-failed marker.
+    degrade_everything(_private_home, agents, clock, monkeypatch)
+    out = Stream(flush_fails=True)
+    event = dispatch(model="sonnet", prompt="Summarise it.")
+    assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_BLOCK
     assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
 
 
