@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from safo import gemini, multipool, pace, trust
+from safo import bounded, gemini, multipool, pace, trust
 from safo import overflow as oq
 from safo.cyber_tier import CYBER_CLASSES
 
@@ -318,6 +318,27 @@ def test_legacy_ledger_preserves_spend_and_pending(tmp_path: Path) -> None:
     state = json.loads(path.read_text())
     assert state["spent"] == 14 and not state["pending"]
     assert (state["completed_requests"], state["prompt_tokens"], state["completion_tokens"]) == (1, 10, 2)
+
+
+def test_large_legacy_ledger_drains_on_settle_and_refuses_new_reserve(tmp_path: Path) -> None:
+    path = tmp_path / "budget"
+    ledger = oq.BudgetLedger(path, 5_000_000)
+    # Construct a legacy ledger whose compact size fits bounded.MAX_BYTES,
+    # while expanded pending_meta exceeds bounded.MAX_BYTES.
+    pending = {f"{i:032x}": 1 for i in range(10_000)}
+    compact = json.dumps({"cap": ledger.cap, "spent": 0, "pending": pending, "frozen": False})
+    assert len(compact) < bounded.MAX_BYTES
+    path.write_text(compact)
+    reopened = oq.BudgetLedger(path, ledger.cap)
+    assert reopened.used() == 10_000
+    with pytest.raises(oq.OverflowDenied, match="budget ledger full"):
+        reopened.reserve(1)
+    first_id = f"{0:032x}"
+    reopened.settle(first_id, 1, usage=(5, 2))
+    assert reopened.used() == 10_000
+    state = json.loads(path.read_text())
+    assert first_id not in state["pending"] and len(state["pending"]) == 9_999
+    assert state["spent"] == 1 and state["completed_requests"] == 1
 
 
 def test_counter_overflow_preserves_ledger(tmp_path: Path) -> None:

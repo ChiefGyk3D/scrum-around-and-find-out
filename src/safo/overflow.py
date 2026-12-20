@@ -110,7 +110,7 @@ class BudgetLedger:
             pass
 
     @contextmanager
-    def _locked(self, *, initialize: bool = False) -> Iterator[_Balance]:
+    def _locked(self, *, initialize: bool = False) -> Iterator[tuple[_Balance, bool]]:
         marker = self.path.with_name(self.path.name + ".initialized")
         try:
             with file_lock(self.path.with_name(self.path.name + ".lock")):
@@ -130,19 +130,22 @@ class BudgetLedger:
         except (OSError, ValueError):
             raise OverflowDenied("budget ledger unavailable or malformed") from None
 
-    def _read(self) -> _Balance:
+    def _read(self) -> tuple[_Balance, bool]:
         info = self.path.lstat()
         if info.st_uid != os.geteuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
             raise OverflowDenied("unsafe budget ledger")
         data = bounded.loads(bounded_read(self.path))
+        is_legacy = False
         # Older ledgers lack usage counters or reconciliation records. Reject partial upgrades.
         if isinstance(data, dict) and data.keys() == {"cap", "spent", "pending", "frozen"}:
             data.update(dict.fromkeys(_COUNTERS, 0))
             data["pending_meta"] = self._legacy_pending_meta(data.get("pending"))
             data["history"] = []
+            is_legacy = True
         elif isinstance(data, dict) and data.keys() == {"cap", "spent", "pending", "frozen", *_COUNTERS}:
             data["pending_meta"] = self._legacy_pending_meta(data.get("pending"))
             data["history"] = []
+            is_legacy = True
         if (
             not isinstance(data, dict)
             or data.keys() != {"cap", "spent", "pending", "frozen", *_COUNTERS, "pending_meta", "history"}
@@ -163,7 +166,7 @@ class BudgetLedger:
         balance = _Balance(**data)
         if not balance.frozen and balance.used > self.cap:
             raise OverflowDenied("inconsistent budget ledger")
-        return balance
+        return balance, is_legacy
 
     @staticmethod
     def _legacy_pending_meta(pending: object) -> dict[str, dict[str, Any]]:
@@ -222,14 +225,34 @@ class BudgetLedger:
                 return False
         return True
 
-    def _save(self, balance: _Balance) -> None:
+    def _save(self, balance: _Balance, *, allow_legacy_compact: bool = False) -> None:
         text = json.dumps(asdict(balance))
+        if len(text) > bounded.MAX_BYTES and allow_legacy_compact:
+            # Allow oversized legacy ledgers to drain via settlement until full metadata fits.
+            compact_v2 = {
+                "cap": balance.cap,
+                "spent": balance.spent,
+                "pending": balance.pending,
+                "frozen": balance.frozen,
+                "completed_requests": balance.completed_requests,
+                "prompt_tokens": balance.prompt_tokens,
+                "completion_tokens": balance.completion_tokens,
+            }
+            text = json.dumps(compact_v2)
+            if len(text) > bounded.MAX_BYTES:
+                compact_v1 = {
+                    "cap": balance.cap,
+                    "spent": balance.spent,
+                    "pending": balance.pending,
+                    "frozen": balance.frozen,
+                }
+                text = json.dumps(compact_v1)
         if len(text) > bounded.MAX_BYTES:
             raise OverflowDenied("budget ledger full")
         write_text(self.path, text)
 
     def used(self) -> int:
-        with self._locked() as balance:
+        with self._locked() as (balance, _):
             return balance.used
 
     def reserve(self, amount: int, *, model: str = "", request_sha256: str = "") -> str:
@@ -237,7 +260,7 @@ class BudgetLedger:
             raise OverflowDenied("reservation must be positive integer microdollars")
         if not _valid_model_field(model) or not _valid_digest_field(request_sha256):
             raise OverflowDenied("invalid reservation metadata")
-        with self._locked() as balance:
+        with self._locked() as (balance, _):
             before = balance.used
             if balance.frozen or before + amount > self.cap:
                 raise OverflowDenied("overflow budget frozen or exhausted")
@@ -270,7 +293,7 @@ class BudgetLedger:
             or not 0 <= completion <= _MAX_COUNT
         ):
             raise OverflowDenied("invalid settlement usage")
-        with self._locked() as balance:
+        with self._locked() as (balance, is_legacy):
             if reservation not in balance.pending:
                 raise OverflowDenied("unknown or already settled reservation")
             reserved = balance.pending.pop(reservation)
@@ -305,7 +328,7 @@ class BudgetLedger:
             )
             if len(balance.history) > _MAX_HISTORY:
                 del balance.history[: len(balance.history) - _MAX_HISTORY]
-            self._save(balance)
+            self._save(balance, allow_legacy_compact=is_legacy)
             if actual > reserved:
                 raise OverflowDenied("actual cost exceeded reservation, budget frozen")
 
