@@ -1552,43 +1552,67 @@ def _resolve_dir_arg(raw: str, current: Path, env: Mapping[str, str]) -> Path | 
 
 
 def _dir_flag_targets(words: Sequence[str], current: Path, env: Mapping[str, str]) -> list[Path]:
-    """Extract real chdir targets from `env -C/--chdir` wrappers or `make/gmake -C/--directory`."""
+    """Extract real chdir targets from `env -C/--chdir` wrappers (even under nice/timeout/etc.) or `make -C`."""
     effective = current
     changed = False
     ws = list(words)
-    # Walk leading env assignments and `env` wrappers to extract `-C` / `--chdir`.
     for _ in range(WRAPPER_LIMIT + 1):
         while ws and ASSIGN.match(ws[0]):
             ws.pop(0)
         if not ws:
             return [effective] if changed else []
-        head = Path(ws[0]).name
-        if head != "env":
+        head, rest = Path(ws[0]).name, ws[1:]
+        if head == "env":
+            i = 0
+            while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+                tok = rest[i]
+                raw: str | None = None
+                if tok in ("-C", "--chdir") and i + 1 < len(rest):
+                    raw = rest[i + 1]
+                    i += 2
+                elif tok.startswith("--chdir="):
+                    raw = tok.split("=", 1)[1]
+                    i += 1
+                elif tok.startswith("-C") and len(tok) > 2:
+                    raw = tok[2:]
+                    i += 1
+                elif tok in ("-u", "-S", "--unset", "--split-string"):
+                    i += 2
+                else:
+                    i += 1
+                if raw is not None:
+                    resolved = _resolve_dir_arg(raw, effective, env)
+                    if resolved is not None:
+                        effective = resolved
+                        changed = True
+            ws = rest[i + 1 :] if i < len(rest) and rest[i] == "--" else rest[i:]
+        elif head in {"nohup", "command", "builtin", "setsid", "unbuffer"}:
+            ws = _drop_options(rest, frozenset())
+        elif head == "time":
+            ws = _drop_options(rest, frozenset({"-f", "-o", "--format", "--output"}))
+        elif head == "exec":
+            ws = _drop_options(rest, frozenset({"-a"}))
+        elif head == "nice":
+            ws = _drop_options(rest, frozenset({"-n", "--adjustment"}))
+        elif head == "ionice":
+            ws = _drop_options(rest, frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}))
+        elif head == "stdbuf":
+            ws = _drop_options(rest, frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}))
+        elif head == "timeout":
+            rest = _drop_options(rest, frozenset({"-s", "-k", "--signal", "--kill-after"}))
+            ws = _drop_options(rest[1:], frozenset())
+        elif head in {"taskset", "chrt", "flock"}:
+            opts = {
+                "taskset": frozenset(),
+                "chrt": frozenset({"-T", "-P", "-D"}),
+                "flock": frozenset({"-w", "-E", "--timeout", "--conflict-exit-code"}),
+            }[head]
+            rest = _drop_options(rest, opts)
+            ws = _drop_options(rest[1:], frozenset())
+        elif head == "xvfb-run":
+            ws = _drop_options(rest, frozenset({"-e", "-f", "-n", "-s", "-w", "--error-file", "--auth-file"}))
+        else:
             break
-        rest = ws[1:]
-        i = 0
-        while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
-            tok = rest[i]
-            raw: str | None = None
-            if tok in ("-C", "--chdir") and i + 1 < len(rest):
-                raw = rest[i + 1]
-                i += 2
-            elif tok.startswith("--chdir="):
-                raw = tok.split("=", 1)[1]
-                i += 1
-            elif tok.startswith("-C") and len(tok) > 2:
-                raw = tok[2:]
-                i += 1
-            elif tok in ("-u", "-S", "--unset", "--split-string"):
-                i += 2
-            else:
-                i += 1
-            if raw is not None:
-                resolved = _resolve_dir_arg(raw, effective, env)
-                if resolved is not None:
-                    effective = resolved
-                    changed = True
-        ws = rest[i + 1 :] if i < len(rest) and rest[i] == "--" else rest[i:]
     if ws and Path(ws[0]).name in ("make", "gmake"):
         rest = ws[1:]
         i = 0
@@ -1678,6 +1702,18 @@ def _split_scoped(command: str) -> list[tuple[str, str]]:
     return events
 
 
+def _dedupe_paths(paths: Sequence[Path], limit: int = 16) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def _hook_target_dirs(
     command: str, base: Path, env: Mapping[str, str], depth: int = 0, *, safo_suite_remote: bool = True
 ) -> list[Path]:
@@ -1685,26 +1721,28 @@ def _hook_target_dirs(
     if depth > SHELL_DEPTH_LIMIT:
         return [base]
     events = _split_scoped(command)
-    current = base
-    stack: list[Path] = []
-    pending_cd: Path | None = None
+    active: list[Path] = [base]
+    stack: list[list[Path]] = []
+    pending_cd: list[Path] | None = None
     targets: list[Path] = []
     for kind, text in events:
         if kind == "paren":
             if text == "(":
                 if pending_cd is not None:
-                    current = pending_cd
+                    active = pending_cd
                     pending_cd = None
-                stack.append(current)
+                stack.append(list(active))
             else:
                 pending_cd = None
                 if stack:
-                    current = stack.pop()
+                    active = stack.pop()
             continue
         if kind == "op":
             if pending_cd is not None:
                 if text in ("&&", ";", "\n"):
-                    current = pending_cd
+                    active = pending_cd
+                elif text == "||":
+                    active = _dedupe_paths([*active, *pending_cd])
                 pending_cd = None
             continue
         words = _tokens(text)
@@ -1730,38 +1768,36 @@ def _hook_target_dirs(
                 break
             if arg is None:
                 arg = "~"
-            resolved = _resolve_dir_arg(arg, current, env)
-            if resolved is not None:
-                pending_cd = resolved
+            resolved_list = [r for cur in active if (r := _resolve_dir_arg(arg, cur, env)) is not None]
+            if resolved_list:
+                pending_cd = _dedupe_paths(resolved_list)
             continue
         if head in SHELLS:
-            shell_dirs = _dir_flag_targets(words, current, env)
-            shell_base = shell_dirs[-1] if shell_dirs else current
+            shell_bases: list[Path] = []
+            for cur in active:
+                shell_dirs = _dir_flag_targets(words, cur, env)
+                shell_bases.append(shell_dirs[-1] if shell_dirs else cur)
             for k, word in enumerate(rest[:-1]):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
-                    targets.extend(
-                        _hook_target_dirs(rest[k + 1], shell_base, env, depth + 1, safo_suite_remote=safo_suite_remote)
-                    )
+                    for sbase in _dedupe_paths(shell_bases):
+                        targets.extend(
+                            _hook_target_dirs(rest[k + 1], sbase, env, depth + 1, safo_suite_remote=safo_suite_remote)
+                        )
                     break
             continue
         try:
             hit = _classify_words(words, depth, safo_suite_remote=safo_suite_remote)
         except _TooDeep:
-            targets.append(current)
+            targets.extend(active)
             continue
         if hit is not None and not hit[1]:
-            flag_dirs = _dir_flag_targets(words, current, env)
-            if flag_dirs:
-                targets.extend(flag_dirs)
-            else:
-                targets.append(current)
-    deduped: list[Path] = []
-    seen: set[Path] = set()
-    for path in targets or [base]:
-        if path not in seen:
-            seen.add(path)
-            deduped.append(path)
-    return deduped
+            for cur in active:
+                flag_dirs = _dir_flag_targets(words, cur, env)
+                if flag_dirs:
+                    targets.extend(flag_dirs)
+                else:
+                    targets.append(cur)
+    return _dedupe_paths(targets or [base])
 
 
 def _hook_response(out: TextIO, enforce: bool, msg: str) -> None:

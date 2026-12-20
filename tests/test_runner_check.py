@@ -2471,6 +2471,8 @@ def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_conte
         f"cd {pub_wt} && pytest",
         f"(cd {pub_wt} && pytest)",
         f"env -C {pub_wt} pytest",
+        f"nice env -C {pub_wt} pytest",
+        f"cd {pub_wt} || true; pytest",
         f"bash -c 'cd {pub_wt} && pytest'",
     ):
         ev = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": cmd}})
