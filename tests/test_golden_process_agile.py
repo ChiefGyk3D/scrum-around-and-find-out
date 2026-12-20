@@ -9,9 +9,6 @@ The clock and the random stop-commands token are frozen: `today` is passed to `s
 explicit `--since`, and the Codex and Copilot sections of agents-status are switched off because they read the wall
 clock and the machine's agents. A test runs everything again with a different date and requires identical bytes.
 
-The agents-status goldens hold a literal `\\x0a` where a blank line would be: modes/agents_status.py passes
-"\\nBoard: ..." to ctx.say, and safo.output escapes the newline today. That is current behavior, pinned as it is.
-
 What the run date reaches: only code that reads ctx.today (the Done date of a closed card with no close time,
 which only audit prints, and the look-back window). The shared fixture has no such card, so the date-independence
 test alone would pass even if a mode read the real clock;

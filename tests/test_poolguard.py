@@ -8,8 +8,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -312,6 +314,62 @@ def test_missing_snapshot_never_fabricates_zero(env: Env) -> None:
     assert env.run(agent("inherit"))[0] == 2
 
 
+def test_snapshot_usage_tracks_provider_resets(env: Env) -> None:
+    cfg = poolguard.Config()
+    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 18000, 2)):
+        doc = snapshot(claude=pct, codex5=pct, gemini=pct)
+        quota = doc["quota"]
+        quota["claude"]["weekly"]["resets_at"] = NOW + 3600 + shift
+        quota["codex"]["5h"] = {**window(pct), "resets_at": NOW + 3600 + shift}
+        quota["antigravity"]["gemini_weekly"]["reset_time"] = datetime.fromtimestamp(
+            NOW + 3600 + shift, UTC
+        ).isoformat()
+        env.write_snapshot(doc)
+        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+        assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
+        assert usage[poolguard.POOL_CODEX]["five_hour"] == expected
+        assert usage[poolguard.POOL_GEMINI]["weekly"] == expected
+
+
+def test_cache_usage_tracks_resets(env: Env) -> None:
+    cache = env.home / ".cache" / "safo"
+    cache.mkdir(parents=True)
+    cfg = poolguard.Config()
+    for pct, shift, expected in ((38, 0, 38), (6, 0, 38), (6, -60, 38), (6, 60, 38), (2, 86400, 2)):
+        reset = NOW + 3600 + shift
+        row = {"label": "weekly", "used_percent": pct, "resets_at": reset, "captured_at": NOW}
+        bucket = {
+            "id": "3p-weekly",
+            "remaining_fraction": 1 - pct / 100,
+            "reset_time": datetime.fromtimestamp(reset, UTC).isoformat(),
+        }
+        (cache / "claude-usage.json").write_text(json.dumps({"windows": [row]}))
+        (cache / "agy-usage.json").write_text(json.dumps({"command": {"data": {"groups": [{"buckets": [bucket]}]}}}))
+        for path in cache.iterdir():
+            path.chmod(0o600)
+            os.utime(path, (NOW, NOW))
+        usage = poolguard.read_pool_usage(cfg, NOW, str(env.home))
+        assert usage[poolguard.POOL_CLAUDE]["weekly"] == expected
+        assert usage[poolguard.POOL_SONNET]["weekly"] == expected
+
+
+def test_only_selected_fresh_readings_update_peak(env: Env) -> None:
+    cfg = poolguard.Config()
+    cache = env.home / ".cache" / "safo" / "claude-usage.json"
+    cache.parent.mkdir(parents=True)
+    reset = NOW + 3600
+    cache.write_text(json.dumps({"weekly": {**window(96), "resets_at": reset}}))
+    cache.chmod(0o600)
+    for pct in (38, 6):
+        # Missing five_hour forces a cache read, but weekly comes from the snapshot.
+        doc = snapshot(claude=pct, claude5=None)
+        doc["quota"]["claude"]["weekly"]["resets_at"] = reset
+        env.write_snapshot(doc)
+        assert poolguard.read_pool_usage(cfg, NOW, str(env.home))[poolguard.POOL_CLAUDE]["weekly"] == 38
+    env.write_snapshot(snapshot(claude=6, claude5=None))
+    assert poolguard.read_pool_usage(cfg, NOW, str(env.home))[poolguard.POOL_CLAUDE]["weekly"] == 6
+
+
 def test_cache_fallbacks_fill_missing_pools(env: Env) -> None:
     cache = env.home / ".cache" / "safo"
     cache.mkdir(parents=True)
@@ -350,6 +408,16 @@ def test_cache_fallbacks_fill_missing_pools(env: Env) -> None:
     agy_cache.chmod(0o644)
     os.utime(agy_cache, (NOW - 30, NOW - 30))
     assert "n/a" in env.run(b"", "--status")[1].splitlines()[1]
+
+
+@pytest.mark.parametrize("args", [("--json",), ("--status", "--json")])
+def test_json_status(env: Env, args: tuple[str, ...]) -> None:
+    env.write_snapshot(snapshot())
+    code, out, err = env.run(b"", *args)
+    assert code == 0 and err == ""
+    status = bounded.loads(out)
+    assert status["usage"][poolguard.POOL_GEMINI]["weekly"] == 17
+    assert status["recommended_worker_pool"] == poolguard.POOL_SONNET
 
 
 def test_status_table(env: Env) -> None:
@@ -538,6 +606,59 @@ def test_pyproject_registers_entrypoint() -> None:
     assert meta["project"]["scripts"]["safo-pool-guard"] == "safo.poolguard:run"
 
 
+def _open_pipe_cli(env: Env, *args: str, partial: bytes = b"") -> subprocess.CompletedProcess[str]:
+    env.write_config()
+    command = ["-m", "safo.poolguard"]
+    if partial:
+        command = ["-c", "from safo import poolguard; poolguard.STDIN_TIMEOUT_S = 0.1; poolguard.run()"]
+    reader, writer = os.pipe()
+    # Keep the writer open until the child exits so it never receives EOF.
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as sink:
+        sink.write(partial)
+        return subprocess.run(  # noqa: S603 - fixed Python entry points, no shell
+            [sys.executable, *command, "--config", str(env.cfg_path), *args],
+            stdin=source,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+            timeout=2,
+        )
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_returns_without_waiting_for_stdin(env: Env, flag: str) -> None:
+    done = _open_pipe_cli(env, flag)
+    assert done.returncode == 0 and done.stderr == ""
+    assert "usage: safo-pool-guard" in done.stdout.lower()
+    assert "--status" in done.stdout and "--config" in done.stdout
+
+
+@pytest.mark.parametrize("arg", ["--bogus", "positional"])
+def test_unknown_argument_returns_without_waiting_for_stdin(env: Env, arg: str) -> None:
+    done = _open_pipe_cli(env, arg)
+    assert done.returncode == 2 and done.stdout == ""
+    assert len(done.stderr.splitlines()) == 1 and done.stderr.startswith("safo-pool-guard:")
+    assert "timed out" not in done.stderr
+
+
+def test_duplicate_config_returns_without_waiting_for_stdin(env: Env) -> None:
+    done = _open_pipe_cli(env, "--config", str(env.cfg_path))
+    assert done.returncode == 2 and done.stdout == ""
+    assert "duplicate --config" in done.stderr
+    assert "timed out" not in done.stderr
+
+
+def test_stalled_partial_hook_input_denies_with_reason(env: Env) -> None:
+    done = _open_pipe_cli(env, partial=b'{"tool_name":')
+    reason = "safo-pool-guard: timed out reading hook input; failing closed"
+    assert done.returncode == 2 and done.stderr == reason + "\n"
+    assert bounded.loads(done.stdout)["hookSpecificOutput"] == {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }
+
+
 def test_module_imports_no_process_or_network_machinery() -> None:
     code = (
         "import sys, safo.poolguard; "
@@ -554,62 +675,67 @@ def test_module_imports_no_process_or_network_machinery() -> None:
     assert done.stdout.strip() == "[]"
 
 
-def test_end_to_end_through_safo_agy_hook(env: Env) -> None:
-    env.write_snapshot(snapshot(now=time.time()))
-    env.write_config(snapshot_path=str(env.snap))
-    payload: dict[str, Any] = {
-        "conversationId": "11111111-1111-4111-8111-111111111111",
-        "rootConversationId": "11111111-1111-4111-8111-111111111111",
-        "cwd": "/workspace/demo",
-        "hookEventName": "PreToolUse",
-        "toolCall": {
-            "id": "call_1",
-            "name": "invoke_subagent",
-            "args": {"Prompt": "do work", "Model": "inherit", "TypeName": "self"},
-        },
-    }
-    shim_env = {k: v for k, v in os.environ.items() if not k.startswith("SAFO_")}
-    shim_env["PYTHONPATH"] = str(ROOT / "src")
-    shim_env["HOME"] = str(env.home)
-    argv = [
-        sys.executable,
-        "-m",
-        "safo.agyhook",
-        "--event",
-        "pre-tool",
-        "--timeout",
-        "10",
-        "--silent-allow",
-        "--",
-        sys.executable,
-        "-m",
-        "safo.poolguard",
-        "--config",
-        str(env.cfg_path),
-    ]
-    done = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert done.returncode == 0
-    reply = bounded.loads(done.stdout)
-    assert reply["decision"] == "deny"
-    assert "safo-agy-run --class implementer-sonnet" in reply["reason"]
+def test_end_to_end_through_safo_agy_hook(env: Env, tmp_path: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=ROOT) as private_dir:
+        guard_root = Path(private_dir) if any(p.stat().st_mode & 0o022 for p in tmp_path.parents) else tmp_path
+        guard = guard_root / "safo-pool-guard"
+        guard.write_text(
+            f"#!{sys.executable}\nfrom safo.poolguard import main\n"
+            f"raise SystemExit(main(['--config', {str(env.cfg_path)!r}]))\n",
+            encoding="utf-8",
+        )
+        guard.chmod(0o700)
+        env.write_snapshot(snapshot(now=time.time()))
+        env.write_config(snapshot_path=str(env.snap))
+        payload: dict[str, Any] = {
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "rootConversationId": "11111111-1111-4111-8111-111111111111",
+            "cwd": "/workspace/demo",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "call_1",
+                "name": "invoke_subagent",
+                "args": {"Prompt": "do work", "Model": "inherit", "TypeName": "self"},
+            },
+        }
+        shim_env = {k: v for k, v in os.environ.items() if not k.startswith("SAFO_")}
+        shim_env["PYTHONPATH"] = str(ROOT / "src")
+        shim_env["HOME"] = str(env.home)
+        argv = [
+            sys.executable,
+            "-m",
+            "safo.agyhook",
+            "--event",
+            "pre-tool",
+            "--timeout",
+            "10",
+            "--silent-allow",
+            "--",
+            str(guard),
+        ]
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert done.returncode == 0
+        reply = bounded.loads(done.stdout)
+        assert reply["decision"] == "deny"
+        assert "safo-agy-run --class implementer-sonnet" in reply["reason"]
 
-    payload["toolCall"]["args"]["TypeName"] = "research"
-    allowed = subprocess.run(  # noqa: S603
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert bounded.loads(allowed.stdout) == {"decision": "allow"}
+        payload["toolCall"]["args"]["TypeName"] = "research"
+        allowed = subprocess.run(  # noqa: S603
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert bounded.loads(allowed.stdout) == {"decision": "allow"}
 
-    payload["toolCall"] = {
-        "id": "c2",
-        "name": "run_command",
-        "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000},
-    }
-    plain = subprocess.run(  # noqa: S603
-        argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
-    )
-    assert bounded.loads(plain.stdout) == {"decision": "allow"}
+        payload["toolCall"] = {
+            "id": "c2",
+            "name": "run_command",
+            "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000},
+        }
+        plain = subprocess.run(  # noqa: S603
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        assert bounded.loads(plain.stdout) == {"decision": "allow"}
 
 
 def test_generate_config_wires_pool_guard() -> None:

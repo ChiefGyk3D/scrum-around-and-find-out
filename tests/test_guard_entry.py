@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The guard's own entry point (`python -m safo.guard`, console script `safo-guard`, SAFO #189) and the installer form.
 
-The entry reads only `--agents` and `--agents-local`; everything else on its command line is noise. The real-process
+The entry reads only `--agents`, `--agents-local`, and `--host-client`. The real-process
 tests run it exactly as a host does: standard input a pipe with the event, standard error a FULL pipe nobody reads."""
 
 from __future__ import annotations
@@ -416,9 +416,17 @@ def test_the_import_probe_bites() -> None:  # the negative case: the same probe 
     assert "safo.cli" in _modules_after_import("import safo.cli")
 
 
-def test_scan_reads_only_the_two_attributes_the_guard_uses() -> None:
+def test_scan_reads_only_the_attributes_the_guard_uses() -> None:
     ns = entry_module.scan(["--agents", "a.yaml", "--agents-local=b.yaml"])
-    assert vars(ns) == {"agents": "a.yaml", "agents_local": "b.yaml"}
+    assert vars(ns) == {"agents": "a.yaml", "agents_local": "b.yaml", "host_client": ""}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("antigravity-cli", "antigravity-cli"), ("Antigravity-CLI", ""), ("antigravity-cli-extra", ""), ("other", "")],
+)
+def test_scan_accepts_only_the_exact_trusted_host_client(value: str, expected: str) -> None:
+    assert entry_module.scan(["--host-client", value]).host_client == expected
 
 
 @pytest.fixture(autouse=True)
