@@ -84,3 +84,19 @@ def test_rule_is_valid_in_log() -> None:
     from safo.guardlog import RULE_IDS
 
     assert paceroute.PACE_ROUTE in RULE_IDS
+
+
+def test_outage_requires_confirmed_probe() -> None:
+    doc = parse_agents(agents_dict())
+    line = "class: text-local\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"
+    unknown = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": line}, False)
+    assert "no-local-step" not in unknown.rules and not unknown.outage_exception
+    unknown_empty = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": "class: text-local"}, False)
+    assert "no-local-step" not in unknown_empty.rules and not unknown_empty.outage_exception
+    missing = hooks.check_dispatch(
+        doc, {"model": "sonnet", "prompt": "class: text-local"}, False, confirmed_outage=True
+    )
+    assert "no-local-step" in missing.rules
+    accepted = hooks.check_dispatch(doc, {"model": "sonnet", "prompt": line}, False, confirmed_outage=True)
+    assert "no-local-step" not in accepted.rules
+    assert hooks.log_record("2026-12-06T12:00:00Z", "allow", "block", accepted, False)["outage_exception"] is True

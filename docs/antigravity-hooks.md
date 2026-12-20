@@ -1,0 +1,197 @@
+# safo-agy-hook: fail-closed Antigravity CLI hook shim
+
+`safo-agy-hook` translates between Antigravity CLI lifecycle hooks and Claude-protocol guards. The SAFO-only template checks tool use, dispatch pace, shell commands, and pool capacity. It runs `safo hooks probe` at session start and `safo hooks stop` before `safo-idle-check` at stop.
+
+It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types (part of issue #1103; see [safo hooks](hooks.md) for the guard rules).
+
+## Why a shim is required (Antigravity CLI 1.5.31)
+
+Live verification against Antigravity CLI 1.5.31 (2026-12-15) confirmed two protocol differences from Claude Code:
+
+1. **User and workspace hooks fail open on errors.** A non-zero exit code (including exit 2), a timeout, a crash, or unrecognized JSON keys on stdout cause Antigravity to log the error and run the tool anyway.
+2. **Strict camelCase protojson on stdin and stdout.** Antigravity sends camelCase payloads (`hookEventName`, `rootConversationId`, `conversationId`, `toolCall` fields `name` and `args`, `continuationActive`) and expects strict protojson responses:
+   - `PreToolUse` deny: exit `0` with `{"decision": "deny", "reason": "..."}`.
+   - `PreToolUse` allow: exit `0` with `{"decision": "allow"}` (and optional `"reason"` for warnings).
+   - `SessionStart`: exit `0` with `{}` or `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}`.
+   - `Stop`: exit `0` with `{}` (allow stop) or `{"decision": "continue", "reason": "..."}` (block stop).
+
+Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
+
+- On `pre-tool`, any inner guard crash, non-zero exit code, signal, timeout (including a stalled stdin pipe), missing binary, oversize stream, invalid or duplicate-key JSON, empty stdout without `--silent-allow`, malformed stdin event, ambiguous multi-path write, unmapped tool, or invalid hook CLI flags produces `{"decision": "deny", "reason": "safo-agy-hook fail-closed: ..."}` with exit `0`. When an inner guard exits `2`, only structured JSON denial text (`permissionDecisionReason` inside `hookSpecificOutput`, or `reason`) is forwarded; arbitrary stderr is never forwarded and falls back to `"safo-agy-hook: denied by guard"`.
+- On `stop`, when the inner guard crashes, times out, exits non-zero (other than 2), emits invalid JSON, or exceeds output bounds, `safo-agy-hook` returns `{"decision": "continue", "reason": "safo-agy-hook fail-closed: stop guard failed (<category>)"}` (exit `0`) when `continuationActive` is not `true`, and `{}` (exit `0`) when `continuationActive` is `true` so a broken stop guard cannot trap the agent in an infinite continuation loop.
+
+## Identity and role rules
+
+`src/safo/envelope_adapters/antigravity.py` builds the normalized envelope:
+
+- `client` is fixed to `"antigravity-cli"` (never read from environment variables).
+- `provider` is read only from `SAFO_PROVIDER` (`anthropic`, `openai`, `google`, `local`); it is never inferred from the client name.
+- `session_id` is the validated `rootConversationId` (falling back to `conversationId` only when `rootConversationId` is absent).
+- `role` checks `SAFO_ENVELOPE_VERSION` (default `"1"`; any other value yields `"unknown"`). When `SAFO_ROLE` is `"worker"`, `"reviewer"`, or `"publisher"`, the adapter accepts it with source `"launcher"`. `SAFO_ROLE=lead`, any invalid value, or an absent `SAFO_ROLE` yields `("unknown", "none")` so controls take their strict path; payload conversation IDs never grant `worker`.
+- The adapter classifies `run_command` as `shell`, the five write tools as `file_write`, and `invoke_subagent` and valid `run_workflow` calls as `dispatch`. The `swarm` action determines its classification. Allowlisted coordination tools and `manage_task` actions `list`, `status`, and `kill` are `read_only`. Unmapped calls such as `manage_task` with `Action="send_input"` return `kind="unknown"`.
+
+The shim supplies Claude-compatible identity fields to guards such as `lead-role-guard`. These fields leave the envelope role unchanged.
+
+- For a launcher worker or reviewer, `agent_id` uses the validated run ID, then the validated conversation ID, then the role. `agent_type` uses `SAFO_AGENT_TYPE` or defaults to the role.
+- For other roles, two valid, distinct `rootConversationId` and `conversationId` values identify a native Antigravity subagent. The shim sets `agent_id` to the conversation ID and `agent_type` to `SAFO_AGENT_TYPE` or `subagent`.
+- If either ID is absent or invalid, or both IDs match, the shim omits both fields for these other roles. This keeps lead restrictions active.
+
+## Payload translation
+
+- `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
+- `PreToolUse` + `unknown` (unmapped) tools -> denied fail-closed immediately (`{"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}`, exit `0`).
+- `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer in `0..500`, rejecting negative numbers and booleans).
+- `PreToolUse` + `invoke_subagent` -> `Agent` with `tool_input.prompt`, `tool_input.model`, `tool_input.subagent_type`, and `tool_input.description` from `Role` when present.
+- File writes require a single unambiguous non-empty path across `Path`, `TargetFile`, `path`, and `file_path`. All translated writes carry `tool_input.file_path`.
+  - `write_file` requires `Content` and `write_to_file` requires `CodeContent`. The shim forwards the exact string as `Write` content and denies missing, non-string, or conflicting fields.
+  - `edit_file` and `replace_file_content` become `Edit` with `old_string` and `new_string` from the target and replacement fields.
+  - `edit_file` with `Edits` and `multi_replace_file_content` with `ReplacementChunks` become `MultiEdit` with a nonempty `edits` list. Each edit requires a string target and replacement. Mixing list and single-edit fields or including a malformed entry denies the whole request.
+- `PreToolUse` also forwards `transcriptPath` as `transcript_path` when available.
+- `SessionStart` -> `SessionStart` with `session_id` and `cwd`.
+- `Stop` -> `Stop` with `session_id`, `cwd`, `transcript_path`, and `stop_hook_active` (`true` only when `continuationActive` is boolean `true`).
+
+### Swarm actions
+
+The shim allows `post_message`, `read_board`, and `swarm_wait` as `read_only`. For `swarm`, use the lowercase `action` field. Unknown actions are denied.
+
+| Action | Guard behavior |
+| --- | --- |
+| `status`, `models` | Read-only. |
+| `title`, `kill` | Treated as read-only for dispatch checks. Setting a title requires a nonblank `title`. Stopping a worker requires a nonblank `name`. |
+| `add` | Dispatches as `Agent`. Requires nonblank `name` and `brief`. The shim appends each task to the brief on a separate line. |
+| `model` | Translates to `SwarmModel` (`model_switch`). Supply a `model` and optionally a nonblank worker `name`. Omitting the name targets the lead. The guard checks the model without requiring a brief. |
+
+The only optional fields for `add` are `model`, `tasks` (1 to 32 nonblank strings), `n` (integer from 1 to 16), `fork` (nonblank string), and `workspace` (`inherit`, `share`, or `branch`). Omitting `model` or specifying `inherit` uses the lead model from `SAFO_MODEL` or, as a fallback, `modelName`. If the host model is missing, blank, or still `inherit`, the guard denies inherited dispatches even in warn mode with an empty approval policy. This also applies to `invoke_subagent` with `Model="inherit"` and to the lead model for `run_workflow`. An unrecognized Gemini name remains subject to the unknown-model check.
+
+Model switches and explicit model choices inside workflows require a concrete, allowlisted Gemini model. The guard denies `inherit`, cyber-tier models, models requiring approval under the policy or `agents.yaml`, and requests it cannot evaluate because the approval policy is invalid.
+
+### Workflow dispatch
+
+`run_workflow` requires exactly one of `Script` or `ScriptPath`. A null value counts as a supplied key and is invalid. The only other supported fields are `Description`, `Cwd`, `Args`, and `WaitMsBeforeAsync`.
+
+- Supply nonblank UTF-8 Python source of at most 262,144 bytes. A `ScriptPath` must be a normalized absolute path to a regular file with one hard link. Root must own the file and every parent directory. Symlinks and group or other write permissions are forbidden throughout the path.
+- The adapter accepts expression statements, plain assignments, `if`, `for`, and `pass`. It rejects imports and lambdas. The only permitted calls are direct calls to `agent`, `parallel`, `pipeline`, `invoke_subagent`, `swarm`, `print`, and `dict`. Assignment and loop targets must be plain names or flat tuples or lists of names. Scripts cannot rebind the primitives, mutate job fields, unpack arguments, or compute dictionary keys. The adapter rejects assignment expressions, comprehensions, generator expressions, and the `|` operator. Calls to `dict` accept only keyword arguments. Values for `model` and `Model` must be string literals.
+- The shim sends the optional description and the source text to the dispatch guard as the `Agent` prompt. It checks the lead model for the dispatch and passes explicit inner models in `extra_models`. The adapter rejects references to Opus, Fable, GPT-6-Sol, or cyber-tier models in either the description or the source.
+
+## CLI usage
+
+Hook mode:
+
+```text
+safo-agy-hook --event pre-tool|session-start|stop [--timeout SECONDS] [--silent-allow] -- <guard argv...>
+```
+
+- `--event`: required; must match the incoming `hookEventName` (`PreToolUse`, `SessionStart`, or `Stop`).
+- `--timeout SECONDS`: total hook budget in seconds covering both stdin reading and inner guard execution (default `10`, maximum `120`). Set this strictly lower than the outer `timeout` in `.agents/hooks.json` so the shim can abort a stalled stdin pipe or kill the guard's process group (`SIGKILL`) and return a fail-closed deny before Antigravity times out and fails open. For `--event pre-tool`, the shim also sets `SAFO_GUARD_TIMEOUT` in the child guard environment to `int(--timeout)` clamped to `1..60` (overwriting any ambient value), so `safo-guard` matches the hook timeout budget instead of cutting 15 s YubiKey touch prompts short at its legacy 10 s default.
+- `--silent-allow`: treat exit `0` with empty stdout as `{"decision": "allow"}` (required for silent-on-allow guards such as `safo-guard`, `safo-rmguard`, `safo-detachguard`, and `safo-merge-hint`). Without `--silent-allow`, empty stdout fails closed on `pre-tool`.
+- `-- <guard argv...>`: executed directly with no shell, bounded stdin/stdout/stderr, and its own session (`start_new_session=True`).
+
+Each event accepts only its listed guard commands and arguments. Bare SAFO names resolve only beside the resolved Python interpreter. The shim ignores `PATH` for guard lookup. Every directory from the guard to the filesystem root, including the resolved target’s parents, must belong to root or the effective user and forbid group and other writes. This excludes guards under `/tmp`. External tools require absolute paths. The executable and resolved target must belong to the current user or root. The target must be a regular executable file with no group or other write permission.
+
+## Generate a template
+
+The generator prints JSON to stdout. The following options apply only to `--generate-config`.
+
+- `--command-dir` sets the absolute directory containing the shim and SAFO executables. All generated commands use absolute paths. The default is the directory containing the resolved Python interpreter. If a virtual environment links to a system interpreter, specify the virtual environment’s bin directory explicitly.
+- `--tools-dir` selects an absolute directory containing all seven parity tools. By default the generator checks `~/dotfiles/claude/tools`. The directory and each regular executable must belong to root or the effective user and forbid group and other writes. Symlinks are rejected. Missing or unsafe tools cause exit 2 with no JSON. The shim runs `llm-route-probe` before the session probe, `agent-dispatch-guard` before `safo-pace-guard` on dispatch, and both `no-weakening-guard` (5 seconds) and `lead-role-guard` (10 seconds) on all five file write tools and `run_command`. It runs `commit-check` and `lead-text-guard` before the shell-only SAFO guards and `stop-idle-guard` after `safo-idle-check`.
+- `--without-tools-dir` explicitly generates a SAFO-only configuration and skips all seven parity tools. It conflicts with `--tools-dir`.
+- `--include-review-gate` adds `safo-review-gate` only for `run_command`. Enable this separately when the executable is available in the selected SAFO bin directory.
+
+The generator does not check installation. Check that the selected executables are available before using the template.
+
+```bash
+safo-agy-hook --generate-config
+safo-agy-hook --generate-config --without-tools-dir --command-dir /opt/safo/bin
+safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
+```
+
+## Example `.agents/hooks.json`
+
+`safo-agy-hook --generate-config --without-tools-dir --command-dir /opt/safo/bin` prints a complete `.agents/hooks.json` template matching Antigravity's schema (flat handler lists for `SessionStart` and `Stop`, `matcher: ".*"` on `safo-guard` so unmapped tools reach the shim, `"run_command"` on shell-only guards, and inner timeouts shorter than outer timeouts):
+
+```json
+{
+  "safo": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/opt/safo/bin/safo-agy-hook --event session-start --timeout 10 -- /opt/safo/bin/safo hooks probe",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 20 --silent-allow -- /opt/safo/bin/safo-guard",
+            "timeout": 25
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-pool-guard",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-pace-guard",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-rmguard",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-detachguard",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "/opt/safo/bin/safo-agy-hook --event pre-tool --timeout 10 --silent-allow -- /opt/safo/bin/safo-merge-hint",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/opt/safo/bin/safo-agy-hook --event stop --timeout 10 -- /opt/safo/bin/safo hooks stop",
+        "timeout": 15
+      },
+      {
+        "type": "command",
+        "command": "/opt/safo/bin/safo-agy-hook --event stop --timeout 10 -- /opt/safo/bin/safo-idle-check",
+        "timeout": 15
+      }
+    ]
+  }
+}
+```
+
+## Portable edition (SHIT)
+
+The Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`) and fail-closed `safo-agy-hook` shim contain no hardcoded maintainer paths, hostnames, accounts, or boards (`--command-dir` and `--tools-dir` make executable paths configurable). They are candidates to port to the portable edition (SHIT, Strategic-Herding-of-IT-Tasks) as configurable multi-client hook tooling when SHIT adopts hook adapters.
+
+## Limits
+
+- If Antigravity itself cannot find or launch `safo-agy-hook`, or if the outer `.agents/hooks.json` timeout expires before `--timeout`, Antigravity user and workspace hooks still fail open. Keep `--timeout` well below the outer `timeout` and verify that the generated absolute paths point to installed executables.
+- `SAFO_ROLE` and `SAFO_RUN_ID` set on `agy -p` propagate to hook processes (verified on Antigravity 1.5.31), but environment variables are launcher attestations, not cryptographic proof against a same-user process.

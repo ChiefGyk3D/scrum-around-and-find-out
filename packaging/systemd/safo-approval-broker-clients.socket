@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# Installed by root by later child 6; this code never installs these files.
+[Unit]
+Description=SAFO approval broker client socket
+
+[Socket]
+ListenStream=/run/safo-approval-broker.sock
+FileDescriptorName=clients
+SocketUser=root
+SocketGroup=safo-approval-clients
+SocketMode=0660
+Accept=no
+Backlog=16
+Service=safo-approval-broker.service
+
+[Install]
+WantedBy=sockets.target

@@ -1,5 +1,7 @@
 # board.yaml reference
 
+SAFO resolves the board in order from `--board`, `$SAFO_BOARD`, `$SAFO_PROJECT_URL`, then `./board.yaml`. If `./board.yaml` is missing or cannot be read, the error shows this lookup order and suggests passing `$HOME/.config/safo/board.yaml` with `--board` if that file exists. A readable but invalid `board.yaml` keeps its own validation error.
+
 `board.yaml` describes one GitHub Project (v2) and the repositories whose issues and pull requests belong on it.
 `safo` validates it before it makes any request, and every error names the offending key, for example
 `board.yaml: fields[0].options[2].color: 'TEAL' is not one of GRAY, BLUE, GREEN, YELLOW, ORANGE, RED, PINK, PURPLE`.
@@ -90,6 +92,18 @@ filter is set in a second call. An existing view with another layout is refused;
 | `gate_require_admin_enforced` | `false` | `true` also reports a classic protection rule that does not apply to administrators (`enforce_admins` off). Off by default because the shipped baseline (`scripts/apply-baseline.sh`) sets `enforce_admins` to false; a repository that is gated only for non-administrators then gets a `NOTE` |
 | `gate_admin_exempt_repos` | none | With `gate_require_admin_enforced` on: `owner/name` list, each entry listed in `repositories`, where administrators may bypass, accepted |
 | `gate_check_app_id` | `15368` | The app (GitHub App id, an integer from 1 to 2147483647, GraphQL's `Int`) the gate check must be pinned to; `15368` is GitHub Actions. A required check with no source restriction, or tied to another app, can be satisfied by an app other than your CI and is reported by the [branch gate](no-hidden-work.md#the-branch-gate). Set it to your CI app's id if it is not GitHub Actions. A pin proves the app, not the workflow (every workflow can post as the Actions app), so a pinned check passes with a `NOTE` every time |
+
+The tracking keys `effort_exempt_closed` (default `false`) and `effort_exempt_kinds` (default empty list, at most 20 non-empty option names) skip only the Effort check. Closed issues and closed or merged pull requests qualify when the first key is true; When `effort_exempt_kinds` is non-empty, `kind_field` must name a declared single-select field and each entry must exactly match one of its options. Drafts and cards without content do not qualify as closed.
+
+The tracking key `effort_points` (default `XS=1 S=2 M=3 L=5 XL=8`) maps size letters to story points for a number Effort field: 1 to 20 labels of letters or digits, each worth 1 to 1000 points; `safo card add` uses it (see [no-hidden-work](no-hidden-work.md)).
+
+```yaml
+rules:
+  tracking:
+    effort_field: Size
+    effort_exempt_closed: true
+    effort_exempt_kinds: [Epic]
+```
 
 Every status name must be an option of the status field; `safo` checks that against `fields` when it loads the file and
 against the live project before it changes anything.

@@ -315,7 +315,7 @@ def test_the_install_matcher_covers_bash_and_an_older_install_is_migrated(_priva
     settings.write_text(json.dumps(old))
     assert hooks("install", "--settings", str(settings), home=_private_home)[0] == 0
     groups = json.loads(settings.read_text())["hooks"]["PreToolUse"]
-    assert [g["matcher"] for g in groups] == ["Agent|Task|Bash"]
+    assert [g["matcher"] for g in groups] == ["Agent|Task|Bash", "Bash"]
     assert len(groups[0]["hooks"]) == 1
 
 
@@ -1619,6 +1619,22 @@ def test_r4_real_reason_ticks_over_the_whole_reason() -> None:
 # Round 4, test gaps: content-freeness for EVERY verdict kind, and a cache that never changes a verdict.
 
 SENTINEL = "sentinel-arg-xyz"
+
+
+def test_long_sleep_message_explains_short_wait_comment_and_sleep() -> None:
+    message = leadwait.message((leadwait.LONG_SLEEP,))
+    assert "run_in_background" in message
+    assert "timeout 120 bash -c 'until <condition>; do sleep 5; done'" in message
+    assert "replace <condition> with the check" in message
+    assert "`# lead-wait: ok - <reason>`" in message
+    assert "# lead-wait: ok - waiting for DNS cache to expire" in message
+    assert leadwait.marker_reason("sleep 20 # lead-wait: ok - waiting for DNS cache to expire")
+    assert "Dropping the sleep changes what the check proves" in message
+    assert SENTINEL not in message
+    # A denial with no sleep in it must not talk about dropping a sleep.
+    assert "Dropping the sleep" not in leadwait.message((leadwait.GH_RUN_WATCH,))
+
+
 KIND_COMMANDS = {
     "gh-run-watch": f"gh run watch 1 {SENTINEL}",
     "gh-pr-checks-watch": f"gh pr checks 1 -w {SENTINEL}",
@@ -1750,3 +1766,10 @@ def test_the_orchestrator_page_carries_the_rules_the_incident_and_the_monitor_br
         "issue: <owner/repo#N>",
     ):
         assert needle in page, needle
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

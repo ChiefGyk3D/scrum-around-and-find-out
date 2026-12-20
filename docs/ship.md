@@ -54,7 +54,8 @@ from a pull request branch. A pull request that changes any file with the config
 it does not touch a root-level path.
 
 A report may use a head of 7 to 40 hexadecimal characters. A short head must uniquely identify the pinned head among
-the pull request commits. Fetches fail closed if output exceeds 8,000,000 bytes or 5,000 comment lines or commit SHAs.
+the pull request commits. Fetches use bounded cursor pagination (at most 10 comment pages and 3 commit pages, with
+strict JSON parsing and an 8,000,000-byte total cap) and fail closed when any bound is exceeded.
 Any edited or minimized trusted comment makes the gate return `NEEDS-HUMAN`, regardless of its content. An edited trusted
 comment needs an owner override outside this gate or a clean thread; a deleted comment cannot be detected. A report must be posted at or after the first pull request workflow run for the pinned commit on this pull request,
 after any force-push or head restoration. The gate allows 60 seconds of timing difference between an event and a run,

@@ -83,12 +83,30 @@ A single-select value is an option name from the map or an 8-hex-digit option id
 `--option Status:Done=<id>`. `Field=` clears the field. An unknown outcome (timeout after the send) is reported and
 never repeated. Unverified: the live shape of the REST items listing and the Epic field's kind (`text` in the map).
 
+When a board is configured, `safo card` refuses an edit if its project differs from the card map's project.
+
 Stale option ids (#500): when GitHub answers 400 "Value is not a valid option for this column", or an option name is
 not in the map, `safo-card` reads that field's live options once (`GET users/<owner>/projectsV2/<n>/fields`, never the
 items), updates `boardmap.json`, retries the edit once and prints one line saying so. A name still missing after the
 refresh fails closed and lists the live names; a second refusal is an error, with no third attempt. A value given as a
 raw option id is never refreshed. `--dry-run` never refreshes: it reports that a real run would. Unverified: the live
 shape of the fields listing (option `name` as a string or `{"raw": ...}`); a different shape is one error, no write.
+
+## Adding a card (`safo card add`, #925)
+
+    safo card add owner/repo#N [--kind K] [--epic #N|owner/repo#N] [--effort S] [--status S] [--dry-run]
+
+Puts an existing issue on the project board and sets its fields. A flag wins; Kind, Epic and Effort not given are read
+from the issue's header lines (`Kind: X`, `Epic: #N`, `Effort: Y`, the first paragraph of the body only). Epic is stored
+as `owner/repo#N`. A number Effort field (story points) takes a positive whole number or a size letter through the board file's `effort_points` scale (under `tracking`) (default XS=1 S=2 M=3 L=5 XL=8; see no-hidden-work.md); it is sent as a JSON number. Status has no header line and is set only with `--status`. Calls: issue read (only when a header
+value is needed), one field-list read the first time a project is used, one POST to add, one PATCH. The board is never
+listed and nothing is replayed. A value the board has no option for is refused before the add is sent. If the PATCH
+fails the card stays on the board and in the map; edit it with `safo card owner/repo#N Field=Value`.
+
+Each project has its own card map: project 3 keeps `boardmap.json`; another is `boardmap-users-<owner>-projectsV2-<n>.json`
+(for `safo --board FILE card add`, the project the board file names). Plain `safo card` edits use that map too once it
+exists. `--dry-run` sends nothing, not even the reads, and writes no map. Unverified live: the POST body (`type`,
+`owner`, `repo`, `number`), the `id` in its answer, and the shape of the REST field list (`data_type`, `options`).
 
 ## Not done here
 

@@ -3,6 +3,14 @@
 checked: '2026-11-29'
 base: 047cee0
 rows:
+- piece: 'Approval broker skeleton (see [`docs/approval-broker-skeleton.md`](docs/approval-broker-skeleton.md))'
+  state: 'Built for #996; unreleased; not installed'
+- piece: 'key doctor and recovery guide'
+  state: 'Built for #942; unreleased'
+- piece: 'Key management: list, add, revoke and remove hardware keys, with a last-key lockout guard (see [`docs/key-approval.md`](docs/key-approval.md))'
+  state: 'Built for #941; unreleased'
+- piece: '`safo-askpass` dialog helper and signing prompt flags `--gui` / `--no-gui` (see [`docs/key-approval.md`](docs/key-approval.md))'
+  state: 'Built for #940; unreleased'
 - piece: Python scaffold, CI on git-your-ship-together, repository files, `scripts/apply-baseline.sh`
   state: Built, merged on `main`
 - piece: '`scripts/impacted-tests.py`: which tests a set of changed files needs for a targeted run, or ALL; CI stays the judge ([`docs/impacted-tests.md`](docs/impacted-tests.md))'
@@ -17,6 +25,10 @@ rows:
   state: Built, merged on `main` and released in v0.1.0. Read the trust boundary below before you call it
 - piece: '`agents-status` (the board, Codex, Copilot and the routing-guard counts in one read-only view)'
   state: Built, merged on `main` and released in v0.1.0
+- piece: '`idlealarm` (an optional out-of-session idle alert with durable state claims, obstruction recovery, and log rotation; see [`docs/idle-policy.md`](docs/idle-policy.md))'
+  state: 'Built for #900; unreleased (after v0.2.0)'
+- piece: '`exempt` (owner-signed exemptions for known dispatch guard false positives, one rule and scope each, 30 days at most; see [`docs/exemptions.md`](docs/exemptions.md))'
+  state: 'Built for #1084; unreleased (after v0.2.0)'
 - piece: '`ready` (the deterministic, machine-readable ready-work list; see [`docs/idle-policy.md`](docs/idle-policy.md))'
   state: 'Built for #674 (#675); merged on `main` and unreleased (after v0.2.0)'
 - piece: '`safo-digest` (run `git` or `gh` only, save the full output to a private file and print a small capped digest in a fixed untrusted-data frame; see [`docs/digest.md`](docs/digest.md))'
@@ -35,8 +47,12 @@ rows:
   state: Built, merged on `main` and released in v0.1.0
 - piece: '`handoff check` (is the latest review report on a pull request about its current head; read-only, shows and never blocks; the merge step that passes the reviewed head to `safo-wait-ci` is not built, see [`docs/handoff.md`](docs/handoff.md))'
   state: 'Built for issue #106 (first unit), merged on `main` and released in v0.2.0'
-- piece: '`hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, any hook error fails open with a visible warning; the approval token is a speed bump, not proof of the maintainer''s approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md))'
+- piece: '`hooks` (a Claude Code SessionStart probe and a PreToolUse guard on the Agent and Bash tools that enforce `agents.yaml` and the rule that the lead never waits (see [`docs/orchestrator.md`](docs/orchestrator.md)): warn by default, block when asked, hook errors visibly degrade except that potentially gated dispatches deny when approval checks are unavailable; the approval token is a speed bump, not proof of the maintainer''s approval, because a prompt-injected model can write it; see [`docs/hooks.md`](docs/hooks.md))'
   state: Built, merged on `main`. The guard and probe were released in v0.1.0; the lead-waits rule (#77) was released in v0.2.0. The Agent-tool guard has run on real dispatches in warn mode (53 since 2026-10-09; see [Measurements](docs/measurements.md)), but the lead-waits rule has no measured hit rate yet and the disposable real-session smoke test that [`docs/hooks.md`](docs/hooks.md) asks for before `block` is not recorded as done
+- piece: 'Owner approval for gated model tiers by a security key (touch and PIN) or the token, one method at a time, with an optional root-owned policy floor; see [`docs/key-approval.md`](docs/key-approval.md)'
+  state: 'Built for #913; read-only key gate probe added for #953; unreleased (after v0.2.0)'
+- piece: '`dispatch-check` (the Agent-tool dispatch rules as a command for a worker not started through the Agent tool: `--client CLIENT --brief-file FILE --model M` for codex, agy or claude, exit 0 allow, exit 2 deny with the reason on stderr, any error denies; `safo-codex-run` calls it before codex starts)'
+  state: 'Built for #1102 (epic #1100), unreleased. Step 1 only: the agy and `claude -p` wrappers and the raw-launch detection in the lead shell are not built yet. Tested against a fake codex only'
 - piece: '`gemini` (a Gemini client that cannot spend money on its own: free-tier calls for public material only, the maintainer''s own rate limits from a local append-only ledger, a 429 that stops the job and never falls through to a billed call, billed calls only through the separate broker (single-use approval signed by an enrolled hardware security key, a touch; see [`docs/gemini-broker.md`](docs/gemini-broker.md)), a hash-chained ledger that shows tampering, the free key read by name from the secret store; plus two guard rules that deny in every mode; see [`docs/gemini.md`](docs/gemini.md))'
   state: 'Built for #200 (issues #195 and #196), released in v0.2.0. Tested against a fake server only: no real API call, key or spend has been made, and the maintainer''s real free-tier limits are not yet in a config'
 - piece: 'No hidden work (the guard needs an open `issue:` in every brief; `audit` finds pull requests with no linked issue and cards missing Kind, Epic, Effort or Area; `reconcile` and `sync` list what needs a human; see [`docs/no-hidden-work.md`](docs/no-hidden-work.md)). The pull request check that fails a pull request with no `Refs #n` is a reusable workflow in git-your-ship-together and is not built here'
@@ -91,3 +107,8 @@ rows:
   state: 'Built for #774; in review, not yet merged on `main`'
 - piece: '`routing-selftest` (offline check of the routing rules; runs in the CI gate and in `safo doctor`; see [`docs/pace-route.md`](docs/pace-route.md))'
   state: 'Built for #774; in review, not yet merged on `main`'
+
+- piece: '`write-surface` (which client write tools SAFO can read as one path, old, new shape and which are reported unsupported; see [`docs/write-surface.md`](docs/write-surface.md))'
+  state: 'Built for #1104; in review, not yet merged on `main`'
+- piece: 'Approval broker design for complete-brief gated model approval'
+  state: 'Proposed for #993; not implemented'

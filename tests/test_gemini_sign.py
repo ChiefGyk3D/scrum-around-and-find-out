@@ -589,11 +589,21 @@ def test_ssh_keygen_gets_sealed_descriptors_and_the_message_on_stdin(rig: Rig, m
 def test_signing_feeds_the_message_on_stdin_and_reads_the_signature_from_stdout(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen = run_hook(rig, monkeypatch, lambda argv, kwargs: None)
+    seen: dict[str, Any] = {}
+
+    class RecordingProcess(subprocess.Popen[bytes]):
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            seen["argv"] = argv
+            super().__init__(argv, **kwargs)
+
+        def communicate(self, input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            seen["input"] = input
+            return super().communicate(input=input, timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingProcess)
     armor = rig.sign()
-    argv, kwargs = seen[0]
-    assert argv[1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
-    assert kwargs["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
+    assert seen["argv"][1:] == ["-Y", "sign", "-f", str(rig.a), "-n", NAMESPACE], "no message path is handed over"
+    assert seen["input"] == PAYLOAD and armor.startswith("-----BEGIN SSH SIGNATURE-----")
 
 
 @pytest.mark.needs_ssh_keygen
@@ -677,3 +687,138 @@ def test_the_label_ssh_keygen_names_must_be_the_one_that_was_checked(rig: Rig, m
     monkeypatch.setattr(subprocess, "run", lying)
     with refused("does not match the one"):
         geminisign.verify(rig.trust(), PAYLOAD, armor)
+
+
+def test_purpose_bound_rosters(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    model = "safo-model-approval-v1"
+    broker_line = signers_line("yubikey-a", rig.a.with_suffix(".pub"))
+    model_line = broker_line.replace(NAMESPACE, model)
+    rig.set_signers("# safo: yubikey-a require-pin", model_line)
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust())
+    assert len(geminisign.load_roster(rig.trust(), enroll_namespace=model).keys) == 1
+    rig.set_signers(broker_line)
+    assert len(geminisign.load_roster(rig.trust()).keys) == 1
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust(), enroll_namespace=model)
+    with refused("namespace"):
+        geminisign.load_roster(rig.trust(), enroll_namespace="unknown")
+    for wide in ("*", f"{model},{NAMESPACE}"):
+        rig.set_signers(broker_line.replace(NAMESPACE, wide))
+        with refused("namespace"):
+            geminisign.load_roster(rig.trust(), enroll_namespace=model)
+
+
+@pytest.mark.needs_ssh_keygen
+def test_model_signature_uses_model_roster_and_unknown_purpose_refused(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(geminisign, "read_trust_file", lambda path, uid, what: path.read_bytes())
+    model = "safo-model-approval-v1"
+    rig.set_signers(
+        "# safo: yubikey-a require-pin", signers_line("yubikey-a", rig.a.with_suffix(".pub")).replace(NAMESPACE, model)
+    )
+    assert geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace=model), namespace=model).label == "yubikey-a"
+    with refused("namespace"):
+        geminisign.verify(rig.trust(), PAYLOAD, rig.sign(namespace="unknown"), namespace="unknown")
+
+
+def test_model_roster_requires_pin_directive() -> None:
+    _, b64 = fake_sk_key()
+    line = f'owner namespaces="{geminisign.MODEL_APPROVAL_NAMESPACE}" sk-ssh-ed25519@openssh.com {b64}'
+    with refused("require-pin"):
+        geminisign.parse_signers(line, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE)
+    keys = geminisign.parse_signers(
+        "# safo: owner require-pin\n" + line, enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE
+    )
+    assert keys[0].require_pin
+
+
+def test_verifier_expired_deadline_never_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("expired verifier spawned")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    with pytest.raises(RefusedError):
+        geminisign._ssh_keygen_verify(
+            "/unused",
+            "line",
+            b"payload",
+            "armor",
+            "namespace",
+            "label",
+            dt.datetime.now(dt.UTC),
+            deadline=time.monotonic() - 1,
+        )
+
+
+def test_verifier_timeout_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    timeouts: list[float] = []
+
+    def stalled(*args: object, **kwargs: Any) -> None:
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired("verifier", kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", stalled)
+    started = time.monotonic()
+    with pytest.raises(RefusedError):
+        geminisign._ssh_keygen_verify(
+            "/unused",
+            "line",
+            b"payload",
+            "armor",
+            "namespace",
+            "label",
+            dt.datetime.now(dt.UTC),
+            deadline=started + 0.5,
+        )
+    assert time.monotonic() - started < 1.5
+    assert len(timeouts) == 1
+    assert 0.2 <= timeouts[0] <= 0.5
+
+
+def test_sign_reads_stderr_from_pipe_descriptor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    read = os.read
+    chunks: list[bytes] = []
+
+    def record_read(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", record_read)
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+    assert b"unrelated failure\n" in chunks
+
+
+def test_wrong_physical_token_sign_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "Confirm user presence for key ED25519-SK SHA256:abc" '
+        '"ssh_sk_sign: fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS" '
+        '"sshsk_sign: sk_sign failed with code -1" "Couldn\047t sign message: invalid format" >&2\nexit 255\n'
+    )
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="attached YubiKey may not be the one"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})
+
+
+def test_unrelated_sign_failure_keeps_generic_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "ssh-keygen"
+    fake.write_text('#!/bin/sh\nprintf "unrelated failure\\n" >&2\nexit 255\n')
+    fake.chmod(0o700)
+    monkeypatch.setattr(geminisign, "ssh_keygen", lambda: str(fake))
+    with pytest.raises(RefusedError, match="ssh-keygen did not sign; no approval was written; ssh-keygen did not sign"):
+        geminisign.sign("/key", b"payload", NAMESPACE, {})

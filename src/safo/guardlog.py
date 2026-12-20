@@ -123,9 +123,12 @@ def warning_for(code: str, event: str = "PreToolUse") -> str:
 
 MODEL_IDS = ("sonnet", "haiku", "opus", "unknown")
 RULE_IDS = (
+    "detached-launch",
     "no-model",
     "unknown-model",
     "approval",
+    "approval-unavailable",
+    "approval-required",
     "no-local-step",
     "no-issue",
     "issue-unusable",
@@ -139,6 +142,9 @@ RULE_IDS = (
     "gemini-material",
 )
 DIAGNOSTICS = (
+    "detached-parse",
+    "detached-parse-conservative",
+    "detached-config",
     "mode",
     "config",
     "input",  # before #615 the one code for three failures; still valid in old rows, no longer written
@@ -155,6 +161,9 @@ DIAGNOSTICS = (
     "repo-unbound",
     "pace_route_error",  # the pace routing check raised
     "gemini-deny",  # a model-service rule hit (#364): a denial, not a failure
+    "exempted",  # an owner-signed exemption allowed the rules it names (#1084); the row's rules are what was left
+    "exemption-ignored",  # an exemptions file or entry was invalid, unsigned or expired and applied nothing (#1084)
+    "exemption-write",  # a tool call that would change the exemptions file was denied (#1084)
 )
 CHECK_MS_CAP = 600_000  # a recorded check duration above this is not a measurement
 HEALTH = ("healthy", "degraded", "stale", "unknown")
@@ -284,8 +293,36 @@ def finite_time(value: Any) -> bool:
 
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
-    optional = {"check_ms", "class", "pace_mode", "route", "override", "override_digest", "override_len"}
+    optional = {
+        "notice_diagnostic",
+        "check_ms",
+        "class",
+        "pace_mode",
+        "route",
+        "override",
+        "override_digest",
+        "override_len",
+        "method",
+        "signer",
+        "downgrade_blocked",
+        "weaker_than_enrolled",
+        "replay_refused",
+        "outage_exception",
+    }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "notice_diagnostic" in row and (
+        row["diagnostic"] != "exempted"
+        or row["notice_diagnostic"] not in ("mode", "timeout", "log-write", "probe", "exemption-ignored")
+    ):
+        return False
+    if "signer" in row and (
+        type(row["signer"]) is not str
+        or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", row["signer"]) is None
+        or row.get("method") != "key"
+    ):
+        return False
+    if "method" in row and row["method"] not in ("key", "token"):
         return False
     if "class" in row and (
         not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))
@@ -294,6 +331,11 @@ def valid_record(row: Any) -> bool:
     if "pace_mode" in row and row["pace_mode"] not in pace.MODES:
         return False
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
+        return False
+    if any(
+        key in row and type(row[key]) is not bool
+        for key in ("downgrade_blocked", "weaker_than_enrolled", "replay_refused", "outage_exception")
+    ):
         return False
     if "override" in row and type(row["override"]) is not bool:
         return False

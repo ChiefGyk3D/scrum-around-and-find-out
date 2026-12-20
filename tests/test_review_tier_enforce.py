@@ -1,11 +1,13 @@
 """Review-tier policy decisions and configuration."""
 
 from datetime import UTC
+from pathlib import Path
+from typing import Any, Never
 
 import pytest
 
-from safo.review_tiers import decide, load_config
-from safo.schema import ConfigError
+from safo.errors import ConfigError
+from safo.review_tiers import ReviewTierError, decide, load_config
 
 PIN = "a" * 40
 CONFIG = {
@@ -15,7 +17,7 @@ CONFIG = {
 }
 
 
-def test_decision_refuses_bad_reports():
+def test_decision_refuses_bad_reports() -> None:
     for head, tier in [(PIN, "direct-read"), (PIN, None), (PIN, "unknown"), ("b" * 40, "sealed-scan")]:
         assert not decide(
             [("reviewer", head, "SHIP", tier)],
@@ -48,7 +50,7 @@ def test_decision_refuses_bad_reports():
 
 
 @pytest.mark.parametrize("verdict", ["DO NOT SHIP", "FINDINGS", "SHIP WITH CHANGES", "NOT ATTACKED", None])
-def test_decision_refuses_nonpassing_verdict(verdict):
+def test_decision_refuses_nonpassing_verdict(verdict: str | None) -> None:
     assert not decide(
         [("reviewer", PIN, verdict, "sealed-scan")],
         PIN,
@@ -62,7 +64,7 @@ def test_decision_refuses_nonpassing_verdict(verdict):
 
 
 @pytest.mark.parametrize("verdict", ["SHIP", "APPROVE"])
-def test_decision_accepts_passing_verdict(verdict):
+def test_decision_accepts_passing_verdict(verdict: str | None) -> None:
     assert decide(
         [("reviewer", PIN, verdict, "sealed-scan")],
         PIN,
@@ -75,7 +77,7 @@ def test_decision_accepts_passing_verdict(verdict):
     )[0]
 
 
-def test_decision_refuses_unknown_role():
+def test_decision_refuses_unknown_role() -> None:
     assert not decide(
         [(None, PIN, "SHIP", "sealed-scan")],
         PIN,
@@ -88,7 +90,7 @@ def test_decision_refuses_unknown_role():
     )[0]
 
 
-def test_overrides_are_bound_to_owner_pr_and_full_head():
+def test_overrides_are_bound_to_owner_pr_and_full_head() -> None:
     line = f'OVERRIDE review-tier acme/widgets#1 head={PIN} "accepted" at=2026-12-02T12:00:00Z'
     bad = [
         ("owner", line.replace("#1", "#2")),
@@ -101,14 +103,14 @@ def test_overrides_are_bound_to_owner_pr_and_full_head():
     assert decide([], PIN, CONFIG, [("owner", line)], "acme/widgets", 1)[0]
 
 
-def test_config_rejects_duplicate_key(tmp_path):
+def test_config_rejects_duplicate_key(tmp_path: Path) -> None:
     path = tmp_path / "review-tiers.yaml"
     path.write_text("tiers: {}\ntiers: {}\n")
     with pytest.raises(ConfigError):
         load_config(path)
 
 
-def node(tier="sealed-scan", head=PIN, body="", login="owner"):
+def node(tier: str = "sealed-scan", head: str = PIN, body: str = "", login: str = "owner") -> dict[str, Any]:
     return {
         "author": {"login": login},
         "authorAssociation": "OWNER",
@@ -120,23 +122,70 @@ def node(tier="sealed-scan", head=PIN, body="", login="owner"):
     }
 
 
-def test_fetch_inputs_reads_nodes_and_requests_pagination():
+def comments_page(nodes: list[dict[str, Any]], *, has_next: bool = False, end_cursor: str | None = None) -> str:
     import json
 
+    return json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                            "nodes": nodes,
+                        }
+                    }
+                }
+            }
+        }
+    )
+
+
+def commits_page(oids: list[str], *, has_next: bool = False, end_cursor: str | None = None) -> str:
+    import json
+
+    return json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {
+                            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                            "nodes": [{"commit": {"oid": oid}} for oid in oids],
+                        }
+                    }
+                }
+            }
+        }
+    )
+
+
+def test_fetch_inputs_reads_nodes_and_bounds_pagination() -> None:
     from safo.review_tiers import fetch_inputs
 
-    calls = []
-    item = node()
-    entries, comments, _ = fetch_inputs(lambda argv: calls.append(argv) or (0, json.dumps(item), ""), "o/r", 5)
+    calls: list[list[str]] = []
+    first = node(tier="direct-read")
+    first["createdAt"] = "2026-12-02T11:00:00Z"
+    second = node(tier="sealed-scan")
+    pages = [
+        comments_page([first], has_next=True, end_cursor="cursor-1"),
+        comments_page([second], has_next=False, end_cursor=None),
+    ]
+
+    def gh(argv: list[str]) -> tuple[int, str, str]:
+        calls.append(argv)
+        return 0, pages[len(calls) - 1], ""
+
+    entries, comments, _ = fetch_inputs(gh, "o/r", 5)
     assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
-    assert comments[0][0] == "owner"
-    assert "--paginate" in calls[0] and "number=5" in calls[0]
+    assert len(comments) == 2 and comments[0][0] == "owner"
+    assert len(calls) == 2
+    assert "--paginate" not in calls[0] and "number=5" in calls[0]
+    assert "endCursor=cursor-1" in calls[1]
 
 
 @pytest.mark.parametrize("kind", ["visible", "edited", "minimized", "html_comment", "fenced"])
-def test_fetch_inputs_override_visibility(kind):
-    import json
-
+def test_fetch_inputs_override_visibility(kind: str) -> None:
     from safo.review_tiers import fetch_inputs
 
     line = f'OVERRIDE review-tier acme/widgets#1 head={PIN} "accepted" at=2026-12-02T12:00:00Z'
@@ -150,31 +199,41 @@ def test_fetch_inputs_override_visibility(kind):
         item["bodyHTML"] = f"<!-- {line} -->"
     elif kind == "fenced":
         item["bodyHTML"] = f"<pre><code>{line}</code></pre>"
+    payload = comments_page([item])
     if kind in {"edited", "minimized"}:
-        from safo.review_tiers import ReviewTierError
-
         with pytest.raises(ReviewTierError):
-            fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
+            fetch_inputs(lambda _: (0, payload, ""), "acme/widgets", 1)
         return
-    _, comments, _ = fetch_inputs(lambda _: (0, json.dumps(item), ""), "acme/widgets", 1)
+    _, comments, _ = fetch_inputs(lambda _: (0, payload, ""), "acme/widgets", 1)
     assert decide([], PIN, CONFIG, comments, "acme/widgets", 1)[0] == (kind == "visible")
 
 
-@pytest.mark.parametrize("answer", [(1, "", "secret"), (0, "not json", ""), (0, "[]", ""), (0, "{}", "")])
-def test_fetch_inputs_rejects_bad_answers(answer):
-    from safo.review_tiers import ReviewTierError, fetch_inputs
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (1, "", "secret"),
+        (0, "not json", ""),
+        (0, "[]", ""),
+        (0, "{}", ""),
+        (0, '{"errors": [{"message": "boom"}]}', ""),
+        (0, '{"data": 1, "data": 2}', ""),
+    ],
+)
+def test_fetch_inputs_rejects_bad_answers(answer: tuple[int, str, str]) -> None:
+    from safo.review_tiers import fetch_inputs
 
     with pytest.raises(ReviewTierError, match=r"^cannot read review reports$"):
         fetch_inputs(lambda _: answer, "o/r", 5)
 
 
-from test_ship import GREEN, HEAD, REPO, Rig, merges, rig, view  # noqa: E402, F401
+from test_ship import GREEN, HEAD, REPO, Rig, enable_guard_gate, merges, rig, view  # noqa: E402, F401
 
 
 @pytest.mark.parametrize(
     ("kind", "expected"),
     [
         ("direct", 10),
+        ("direct_with_guard_gate", 10),
         ("sealed", 0),
         ("none", 10),
         ("other_head", 10),
@@ -191,11 +250,17 @@ from test_ship import GREEN, HEAD, REPO, Rig, merges, rig, view  # noqa: E402, F
         ("bad_json", 10),
     ],
 )
-def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch):  # noqa: F811
+def test_review_tier_merge_gate(
+    kind: str,
+    expected: int,
+    rig: Rig,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import json
 
     from safo import ship
-    from safo.review_tiers import COMMENTS_QUERY, HEAD_TIME_QUERY
+    from safo.review_tiers import COMMENTS_QUERY, COMMITS_QUERY, HEAD_TIME_QUERY
 
     config = {**CONFIG, "root_level": {"repos": [REPO], "paths": []}}
     if kind == "non_root":
@@ -226,17 +291,21 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
         item["bodyHTML"] = f"<!-- {line} -->"
     if kind == "fenced_override":
         item["bodyHTML"] = f"<pre><code>{line}</code></pre>"
-    response = (0, "" if kind == "none" else json.dumps(item), "")
+    response = (0, comments_page([] if kind == "none" else [item]), "")
     if kind == "api_error":
         response = (1, "", "private error")
     if kind == "bad_json":
         response = (0, "invalid", "")
     original = ship.Gh.gh_call
-    reads = []
+    reads: list[tuple[str, ...]] = []
 
-    def call(self, *args):
-        if args[:2] == ("api", f"repos/{REPO}/pulls/5/commits"):
-            return (0, HEAD, "")
+    def call(self: ship.Gh, *args: str) -> tuple[int, str, str]:
+        if (
+            args[:2] == ("api", "graphql")
+            and f"query={COMMITS_QUERY}" in args
+            and any(isinstance(arg, str) and arg.startswith("number=") for arg in args)
+        ):
+            return (0, commits_page([HEAD]), "")
         if len(args) > 1 and args[0] == "api" and args[1].startswith(f"repos/{REPO}/actions/runs?"):
             return (0, "1\n2026-12-02T12:00:00Z", "")
         if (
@@ -267,21 +336,27 @@ def test_review_tier_merge_gate(kind, expected, rig: Rig, tmp_path, monkeypatch)
         return original(self, *args)
 
     monkeypatch.setattr(ship.Gh, "gh_call", call)
-    rig.state["views"] = [view(GREEN), view(GREEN), view(GREEN, state="MERGED")]
+    if kind == "direct_with_guard_gate":
+        enable_guard_gate(rig)
+    else:
+        rig.state["views"] = [view(GREEN), view(GREEN), view(GREEN, state="MERGED")]
     code, out, calls = rig.go("5", "--repo", REPO, "--interval", "1", "--review-tiers", str(path))
     assert code == expected, out
     assert bool(reads) == (kind != "non_root")
     assert bool(merges(calls)) == (expected == 0)
+    if kind == "direct_with_guard_gate":
+        assert any(f"repos/{REPO}/actions/runs/888" in call for call in calls)
+        assert "review-tier is not accepted" in out
     if expected:
         assert "review-tier" in out
     else:
         assert out.strip().splitlines() == [f"MERGED {REPO}#5 head={HEAD[:12]}"]
 
 
-def test_no_flag_preserves_output_and_skips_review_inputs(rig: Rig, monkeypatch):  # noqa: F811
+def test_no_flag_preserves_output_and_skips_review_inputs(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     from safo import ship
 
-    def unexpected_fetch(*args):
+    def unexpected_fetch(*args: object) -> Never:
         pytest.fail("fetch_inputs called without --review-tiers")
 
     monkeypatch.setattr(ship, "fetch_inputs", unexpected_fetch)
@@ -291,13 +366,13 @@ def test_no_flag_preserves_output_and_skips_review_inputs(rig: Rig, monkeypatch)
     assert out == f"MERGED {REPO}#5 head={HEAD[:12]}\n"
 
 
-def test_short_head_resolution_through_watcher(monkeypatch):
+def test_short_head_resolution_through_watcher(monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import ship
 
     watcher = ship.Watcher.__new__(ship.Watcher)
     watcher.review_tiers = CONFIG
     watcher.review_tiers_name = "tiers.yaml"
-    watcher.gh = object()
+    watcher.gh = ship.Gh.__new__(ship.Gh)
     monkeypatch.setattr(
         ship, "fetch_inputs", lambda *args: ([("reviewer", PIN[:7], "SHIP", "sealed-scan")], [], "2026-12-02T12:00:00Z")
     )
@@ -307,14 +382,15 @@ def test_short_head_resolution_through_watcher(monkeypatch):
     monkeypatch.setattr(ship, "fetch_commit_oids", lambda *args: [PIN, PIN[:7] + "b" * 33])
     assert watcher._review_tier_stop("acme/widgets", 1, PIN, []) is not None
 
-    def fail(*args):
-        raise ship.ReviewTierError("failure")
+    def fail(*args: object) -> Never:
+        raise ReviewTierError("failure")
 
     monkeypatch.setattr(ship, "fetch_commit_oids", fail)
-    assert watcher._review_tier_stop("acme/widgets", 1, PIN, []).word == "NEEDS-HUMAN"
+    result = watcher._review_tier_stop("acme/widgets", 1, PIN, [])
+    assert result is not None and result.word == "NEEDS-HUMAN"
 
 
-def test_config_name_blocks_even_non_root():
+def test_config_name_blocks_even_non_root() -> None:
     from safo import ship
 
     watcher = ship.Watcher.__new__(ship.Watcher)
@@ -325,38 +401,52 @@ def test_config_name_blocks_even_non_root():
 
 
 @pytest.mark.parametrize("kind", ["comments", "commits"])
-def test_fetch_line_caps(kind):
-    import json
+def test_fetch_page_caps(kind: str) -> None:
+    from safo.modes.handoff import MAX_COMMENT_PAGES, MAX_COMMIT_PAGES
+    from safo.review_tiers import fetch_commit_oids, fetch_inputs
 
-    from safo.review_tiers import ReviewTierError, fetch_commit_oids, fetch_inputs
+    calls = 0
 
-    line = json.dumps(node()) if kind == "comments" else PIN
+    def gh(_: list[str]) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        if kind == "comments":
+            return 0, comments_page([node()], has_next=True, end_cursor=f"c{calls}"), ""
+        return 0, commits_page([PIN], has_next=True, end_cursor=f"c{calls}"), ""
+
     with pytest.raises(ReviewTierError):
-        (fetch_inputs if kind == "comments" else fetch_commit_oids)(lambda _: (0, (line + "\n") * 5001, ""), "o/r", 1)
+        (fetch_inputs if kind == "comments" else fetch_commit_oids)(gh, "o/r", 1)
+    assert calls == (MAX_COMMENT_PAGES if kind == "comments" else MAX_COMMIT_PAGES)
 
 
-def test_fetch_comments_byte_cap():
-    import json
-
-    from safo.review_tiers import ReviewTierError, fetch_inputs
+def test_fetch_comments_byte_cap() -> None:
+    from safo.review_tiers import fetch_inputs
 
     item = node()
     item["bodyHTML"] += "x" * 8_000_001
     with pytest.raises(ReviewTierError):
-        fetch_inputs(lambda _: (0, json.dumps(item), ""), "o/r", 1)
+        fetch_inputs(lambda _: (0, comments_page([item]), ""), "o/r", 1)
 
 
-def test_commit_fetch_validates_lines():
-    from safo.review_tiers import ReviewTierError, fetch_commit_oids
+def test_commit_fetch_validates_oids_and_rejects_duplicate_keys() -> None:
+    from safo.review_tiers import fetch_commit_oids
 
-    calls = []
-    assert fetch_commit_oids(lambda args: calls.append(args) or (0, PIN + "\n", ""), "o/r", 1) == [PIN]
-    assert calls[0] == ["api", "repos/o/r/pulls/1/commits", "--paginate", "--jq", ".[].sha"]
+    calls: list[list[str]] = []
+
+    def gh(args: list[str]) -> tuple[int, str, str]:
+        calls.append(args)
+        return 0, commits_page([PIN]), ""
+
+    assert fetch_commit_oids(gh, "o/r", 1) == [PIN]
+    assert "--paginate" not in calls[0] and calls[0][:2] == ["api", "graphql"]
     with pytest.raises(ReviewTierError):
-        fetch_commit_oids(lambda _: (0, "invalid", ""), "o/r", 1)
+        fetch_commit_oids(lambda _: (0, commits_page(["invalid"]), ""), "o/r", 1)
+    dup = commits_page([PIN]).replace('"oid":', '"oid": "b", "oid":', 1)
+    with pytest.raises(ReviewTierError):
+        fetch_commit_oids(lambda _: (0, dup, ""), "o/r", 1)
 
 
-def test_override_future_limit():
+def test_override_future_limit() -> None:
     from datetime import datetime
 
     now = datetime(2026, 12, 2, tzinfo=UTC)
@@ -365,7 +455,7 @@ def test_override_future_limit():
     assert decide([], PIN, CONFIG, [("owner", line + "2026-12-01T00:00:00Z")], "acme/widgets", 1, now=now)[0]
 
 
-def test_bounded_lines_enforces_bytes_and_count():
+def test_bounded_lines_enforces_bytes_and_count() -> None:
     from safo.review_tiers import bounded_lines
 
     with pytest.raises(ValueError):
@@ -374,18 +464,16 @@ def test_bounded_lines_enforces_bytes_and_count():
         bounded_lines("x\n" * 5001)
 
 
-def test_commit_fetch_error():
-    from safo.review_tiers import ReviewTierError, fetch_commit_oids
+def test_commit_fetch_error() -> None:
+    from safo.review_tiers import fetch_commit_oids
 
     with pytest.raises(ReviewTierError):
         fetch_commit_oids(lambda _: (1, "", "failure"), "o/r", 1)
 
 
 @pytest.mark.parametrize("kind", ["edited", "minimized"])
-def test_tainted_newer_report_refused(kind):
-    import json
-
-    from safo.review_tiers import ReviewTierError, fetch_inputs
+def test_tainted_newer_report_refused(kind: str) -> None:
+    from safo.review_tiers import fetch_inputs
 
     newer = node()
     newer["createdAt"] = "2026-12-02T13:00:00Z"
@@ -395,19 +483,23 @@ def test_tainted_newer_report_refused(kind):
     else:
         newer["isMinimized"] = True
     with pytest.raises(ReviewTierError):
-        fetch_inputs(lambda _: (0, "\n".join(map(json.dumps, [node(), newer])), ""), "o/r", 1)
+        fetch_inputs(lambda _: (0, comments_page([node(), newer]), ""), "o/r", 1)
     for association in ("OWNER", "NONE"):
         comment = node()
         comment["lastEditedAt"] = "2026-12-02T13:00:00Z"
         comment["authorAssociation"] = association
         if association == "OWNER":
             comment["bodyHTML"] = "<p>ordinary comment</p>"
-        payload = "\n".join(map(json.dumps, [node(), comment]))
+        payload = comments_page([node(), comment])
+
+        def gh(_: list[str], data: str = payload) -> tuple[int, str, str]:
+            return 0, data, ""
+
         if association == "OWNER":
             with pytest.raises(ReviewTierError):
-                fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
+                fetch_inputs(gh, "o/r", 1)
         else:
-            entries, _, _ = fetch_inputs(lambda _, data=payload: (0, data, ""), "o/r", 1)
+            entries, _, _ = fetch_inputs(gh, "o/r", 1)
             assert entries == [("reviewer", PIN, "SHIP", "sealed-scan")]
 
 
@@ -421,7 +513,7 @@ def test_tainted_newer_report_refused(kind):
         (None, False),
     ],
 )
-def test_report_must_not_predate_head(report_time, allowed):
+def test_report_must_not_predate_head(report_time: str | None, allowed: bool) -> None:
     result = decide(
         [("reviewer", PIN, "SHIP", "sealed-scan")],
         PIN,
@@ -438,7 +530,7 @@ def test_report_must_not_predate_head(report_time, allowed):
 
 
 @pytest.mark.parametrize("value", ["/", ".", "./critical", "critical/../safe", "a//b", "/critical", "a\\b"])
-def test_invalid_root_paths(tmp_path, value):
+def test_invalid_root_paths(tmp_path: Path, value: str) -> None:
     import json
 
     path = tmp_path / "config.json"
@@ -448,7 +540,7 @@ def test_invalid_root_paths(tmp_path, value):
 
 
 @pytest.mark.parametrize("value", ["a", "/a", "a/b/c", "a b/c"])
-def test_invalid_root_repos(tmp_path, value):
+def test_invalid_root_repos(tmp_path: Path, value: str) -> None:
     import json
 
     path = tmp_path / "config.json"
@@ -457,13 +549,18 @@ def test_invalid_root_repos(tmp_path, value):
         load_config(path)
 
 
-def test_head_time_fetch_and_fail_closed():
+def test_head_time_fetch_and_fail_closed() -> None:
     import json
 
-    from safo.review_tiers import ReviewTierError, fetch_head_time
+    from safo.review_tiers import fetch_head_time
 
-    def fetch(runs, events=(), previous=False, total=None):
-        def gh(args):
+    def fetch(
+        runs: list[str],
+        events: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        previous: bool = False,
+        total: int | str | None = None,
+    ) -> str:
+        def gh(args: list[str]) -> tuple[int, str, str]:
             if args[1] == "graphql":
                 timeline = {"nodes": list(events), "pageInfo": {"hasPreviousPage": previous}}
                 return 0, json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": timeline}}}}), ""
@@ -508,28 +605,30 @@ def test_head_time_fetch_and_fail_closed():
     ):
         with pytest.raises(ReviewTierError):
             fetch(runs, previous=previous, total=total)
+    with pytest.raises(ReviewTierError):
+        fetch_head_time(lambda _: (0, '{"data": 1, "data": 2}', ""), "o/r", 1, PIN)
 
 
-def test_finish_rechecks_review_before_merge(monkeypatch):
+def test_finish_rechecks_review_before_merge(monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import ship
 
     watcher = ship.Watcher.__new__(ship.Watcher)
     watcher.last_base = "main"
     watcher.race_accepted = False
-    calls = []
+    calls: list[list[str]] = []
     monkeypatch.setattr(watcher, "await_review", lambda *args: None)
     monkeypatch.setattr(watcher, "base_moved", lambda *args: None)
 
-    def workflow(*args):
+    def workflow(*args: object) -> None:
         watcher.changed_files = ["critical/file"]
-        return watcher._review_tier_stop("o/r", 1, PIN, watcher.changed_files)
 
     monkeypatch.setattr(watcher, "workflow_stop", workflow)
     monkeypatch.setattr(watcher, "threads", lambda *args: [])
     monkeypatch.setattr(watcher, "require_protection", lambda *args: None)
     monkeypatch.setattr(watcher, "regate", lambda *args: None)
 
-    def check(*args):
+    def check(*args: object) -> ship.Result | None:
+        assert isinstance(args[-1], list)
         calls.append(args[-1])
         return None if len(calls) == 1 else ship.Result(ship.EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", "edited")
 
@@ -539,7 +638,7 @@ def test_finish_rechecks_review_before_merge(monkeypatch):
     assert calls == [["critical/file"], ["critical/file"]]
 
 
-def test_review_tiers_symlink_is_usage_error(tmp_path, capsys):
+def test_review_tiers_symlink_is_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from safo import ship
 
     target = tmp_path / "actual.json"
@@ -552,7 +651,7 @@ def test_review_tiers_symlink_is_usage_error(tmp_path, capsys):
     assert "--review-tiers must not be a symlink" in capsys.readouterr().err
 
 
-def test_review_tiers_parent_symlink_resolves_name(tmp_path, monkeypatch):
+def test_review_tiers_parent_symlink_resolves_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
 
     from safo import ship
@@ -562,11 +661,11 @@ def test_review_tiers_parent_symlink_resolves_name(tmp_path, monkeypatch):
     (real / "tiers.json").write_text(json.dumps(CONFIG))
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
-    seen = {}
+    seen: dict[str, Any] = {}
     watcher_class = ship.Watcher
-    original_resolve = ship.Path.resolve
+    original_resolve = Path.resolve
     monkeypatch.setattr(
-        ship.Path,
+        Path,
         "resolve",
         lambda self: self.with_name("resolved.json") if self == link / "tiers.json" else original_resolve(self),
     )
@@ -574,7 +673,7 @@ def test_review_tiers_parent_symlink_resolves_name(tmp_path, monkeypatch):
     class Captured(Exception):
         pass
 
-    def capture(*args, **kwargs):
+    def capture(*args: object, **kwargs: Any) -> Never:
         seen.update(kwargs)
         raise Captured
 
@@ -587,20 +686,22 @@ def test_review_tiers_parent_symlink_resolves_name(tmp_path, monkeypatch):
     watcher = watcher_class.__new__(watcher_class)
     watcher.review_tiers = CONFIG
     watcher.review_tiers_name = seen["review_tiers_name"]
-    assert watcher._review_tier_stop("other/repo", 1, PIN, ["sub/resolved.json"]).word == "NEEDS-HUMAN"
+    result = watcher._review_tier_stop("other/repo", 1, PIN, ["sub/resolved.json"])
+    assert result is not None and result.word == "NEEDS-HUMAN"
 
 
 @pytest.mark.parametrize("response", [(0, "", ""), (1, "", "error")])
-def test_head_time_failure_stops_watcher(monkeypatch, response):
+def test_head_time_failure_stops_watcher(monkeypatch: pytest.MonkeyPatch, response: tuple[int, str, str]) -> None:
     from safo import ship
 
     watcher = ship.Watcher.__new__(ship.Watcher)
     watcher.review_tiers = CONFIG
     watcher.review_tiers_name = "tiers.yaml"
-    watcher.gh = type("Gh", (), {"gh_call": lambda self, *args: response})()
+    watcher.gh = ship.Gh.__new__(ship.Gh)
+    monkeypatch.setattr(ship.Gh, "gh_call", lambda self, *args: response)
     monkeypatch.setattr(
         ship, "fetch_inputs", lambda *args: ([("reviewer", PIN, "SHIP", "sealed-scan")], [], "2026-12-02T12:00:00Z")
     )
     result = watcher._review_tier_stop("acme/widgets", 1, PIN, [])
-    assert result.word == "NEEDS-HUMAN"
+    assert result is not None and result.word == "NEEDS-HUMAN"
     assert result.detail == "review-tier: cannot read the review reports"

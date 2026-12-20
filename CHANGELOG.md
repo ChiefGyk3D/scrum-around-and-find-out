@@ -1,6 +1,228 @@
 # Changelog
+- Keep approval broker package discovery safe and register its units and wiki page in repository checks (#996).
+- Bound pending challenge retention, name a uniquely matched key in signing diagnostics, and correct recovery guidance (#975).
+- Keep signing diagnostics streaming while satisfying the type checker (#975).
+- Explain a possible wrong physical key after an invalid-format signing error and list enrolled labels in doctor (#975).
+- Show expired challenge diagnostics and pending time, and allow selecting the newest pending challenge (#976).
+- Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
+
+- Show signing failure diagnostics and challenge retry time while preserving the touch prompt.
+- Document the method cleanup trust boundary and the root-owned policy floor, added by a later change (#943).
+- Refuse unsafe ACLs and changed partial revocation lists during bootstrap retry (#943).
+- Preserve both trust files when bootstrap rollback detects a replacement or extra link (#943).
+- Preserve replaced roster files during bootstrap rollback and reject method options in setup (#943).
+- Close method backup descriptors after writes, including guided setup (#943).
+- Require a usable local signing handle when setup and doctor count approval keys (#943).
+- Refuse unguarded method replacements when identity or digest is missing (#943).
+- Preserve concurrent edits when directory syncing fails after a method update, and report uncertain durability (#943).
+
+- Bind method edits to the open temporary file and verify its identity after exchange (#943).
+- Preserve other writers’ changes during bounded method edit reconciliation (#943).
+- Clarify verified method backups and the warned override when atomic exchange is unavailable (#943).
+- Clarify isolated approval setup rehearsals and validate complete documented commands (#943).
+- Sync configuration and backup directories during method updates where supported (#943).
+- Lock the configuration directory during method edits and refuse directory replacement (#943).
+- Protect new method overlays from concurrent creation and fail closed when atomic exchange is unavailable, with an explicit warned override (#943).
+- Refuse approval method changes when the configuration changes during editing (#943).
+- Refuse method edits when configuration identity changes or the backup directory is unsafe (#943).
+
+
+- Method edits now serialize and preserve concurrent changes if verification fails (#943).
+- Enroll and verify a usable approval key before recording the key method in guided setup (#943).
+
+- Fix (#943): refuse ambiguous environment overrides when selecting an approval method and allow an explicit file.
+
+- Explain the root policy boundary and warn when enrolled keys lack a policy floor.
+- Add an interactive approval setup wizard with spare-key guidance (#943).
+- Doctor identifies the method source and checks locally present handles; recovery covers overlay precedence (#942).
+
+- Add initial key enrollment with a guarded bootstrap transaction.
+- Verify bootstrap rollback and clarify recovery for an absent roster.
+- Approval method selection uses the local override file in the home config directory.
+
+- Add method reporting and guarded configuration changes (#943).
+- Surface the key recovery guide in doctor and usage documentation (#942).
+- Document owner-operated key approval recovery and isolated rehearsal (#942).
+- Correct the key approval setup rehearsal to use an isolated home and an explicit method target (#943).
+- Fix (#948): report sanitized log write failure causes, abbreviate configured home paths, and retain the warning until a later append succeeds.
+
+- Add read-only key readiness diagnostics with `safo approve doctor`.
+
+- Preserve and verify trust file mode and owner during key changes and rollback (#941).
+- Key management refuses explicitly empty labels before generating a key.
+- Fix (#947): accept agent-backed public signing keys and use the shared challenge lifetime for signed approvals.
+- Fix (#947): validate the approval key before asking for confirmation or a reason.
+- Fix (#919): honor configured ready statuses, include pull request cards, and count distinct running agents.
+- Fix (#919): bound ready listing pages to 25, filter active agents on the board, and report incomplete page reason classes.
+
+
+
+- Guard the ready board reader against GraphQL and non-read requests.
+- Fix (#913): normalize policy model names, record approval methods only for gated dispatches, and enforce configured key mode on malformed events. Document root-owned policy setup.
+
+- Fix (#913): classify unrecognized model names as potentially gated instead of trusting family prefixes.
+
+- Model approvals select either token or key and record the key signer label.
 
 ## Unreleased
+
+- Require a usable local key handle before guided setup selects key approval (#943).
+
+- Clarify the method confirmation rail, policy floor and configuration edit recovery.
+- Make guided approval setup safe to rerun and document terminal fallback (#943).
+
+- Print enrollment scripts only for existing handles and remove scattered PIN directives with revoked keys (#941).
+
+- Document the stricter key-management trust path and digest-checked backup (#941).
+
+- Serialize key trust changes with a digest precondition, digest-checked backups and atomic replacement (#941).
+
+- Protect roster comment privacy in the model approval key list and show a validated enrollment date (#941).
+
+- Document `safo approve keys list` for reading the key roster (#941).
+- Document `safo approve keys add` for enrolling replacement and spare keys (#941).
+- Document `safo approve keys revoke` for disabling lost keys (#941).
+- Document `safo approve keys remove` for removing revoked entries (#941).
+
+- Review key changes in the terminal and pass scripts directly to sudo without creating a swappable script file (#941).
+- Refuse key changes when sudo needs no password unless explicitly confirmed; document the trust boundary (#941).
+
+- List enrolled model approval keys and their revocation state without changing the roster (#941).
+
+- Correct the key approval platform status and verification checklist.
+
+- Document hardware-key prompt support and platform verification.
+
+- Document the standalone prompt helper and its current approval integration boundary.
+
+- Force terminal signing prompts when a controlling terminal is available; force the dialog otherwise.
+
+- Key approval selects terminal or dialog signing prompts according to the GUI flags.
+
+- Add a standalone hidden-input askpass dialog helper for future key approval integration.
+
+- Show the signing prompt options in approval help and reject conflicting options with a fixed message.
+
+- Add graphical signing prompts for model approval, document `--gui` and `--no-gui` failures, and provide a harmless askpass self-test.
+
+- Add the standalone askpass console entry point and a checked interpreter-adjacent resolver.
+- Add a read-only key gate probe for marker compatibility that checks the effective key method and has an explicit success output contract (#953).
+
+- Harden descriptor leak tests against unrelated descriptor activity and delayed cleanup.
+
+- Fix (#919): read ready work through filtered REST listings with a 12-call cap and a six-second deadline, without GraphQL budget.
+
+- Fix (#919): report incomplete ready read classes and return failure for alarm check errors.
+
+- Fix (#919): reject incomplete ready results instead of printing a clean-looking response.
+
+- Fix (#914): restrict local usage audit group write access to private primary groups.
+
+- Fix (#914): validate log directories and timestamps, handle outcome rows, and use the audit date.
+
+- Harden idle alarm claims, incomplete reads, traversal, state isolation and timestamp validation.
+
+- Fix (#900): recover corrupt alarm state and record notification attempts before delivery.
+- Fix (#900): isolate the idle alarm unit verification executable from the test home.
+- Fix (#900): retain three timestamped idle alarm quarantine entries and preserve unrelated files.
+- Fix (#900): pin the idle alarm service command and environment; configure the alarm through a drop-in.
+- Fix (#900): share the hourly diagnostic limit, keep the startup deadline silent, and exclude global help and version requests.
+- Fix (#900): recover invalid idle alarm state when its quarantine target is obstructed.
+- Fix (#900): make idle alarm state publication, quarantine, and log rotation durable across crashes.
+- Fix (#900): validate versioned idle alarm state and recover invalid records.
+
+- Fix (#900): rate-limit idle alarm check failure diagnostics using persistent state.
+- Fix (#900): quarantine idle alarm state with an invalid status and recover with empty state.
+
+
+- Add an optional out-of-session idle alarm and user timer; its installation examples pass the public-file privacy scan.
+- Fix (#911): give the optional Bash outage reminder up to 1.5 seconds under load while preserving the decision deadline.
+- Fix (#914): skip local-first findings for days with calls lacking caller attribution, and report the number skipped.
+
+- Fix (#911): move the bounded Bash outage reminder after the decision checks; denied calls carry no reminder.
+
+- Fix (#911): retain valid outage exception rows in the guard log and reject non-boolean exception values.
+
+- Fix (#911): apply outage brief requirements only to fresh confirmed outages; unknown probe state stands down the local-step rule.
+
+- Fix (#911): repeat the local outage owner notice on guarded calls until recovery; optional Bash reminder read failures stay silent.
+
+- Fix (#911): report no data for the local-first usage audit until telemetry can identify lead writes and calls.
+
+- Fix (#911): keep the local brief rule active during outages and record timestamped text-work exceptions.
+
+- Fix (#900): preserve alarm claims during lock contention and reject relative state homes.
+
+- Fix (#900): keep non-regular entries from obstructing idle alarm quarantine pruning.
+
+- Fix (#900): preserve quarantine evidence on failed moves and silence malformed idle alarm commands.
+
+- Fix (#900): correct idle alarm unit command and bound oneshot startup.
+
+- Fix (#900): strengthen idle alarm service sandbox settings and check the unit policy.
+
+- Fix (#900): bound idle alarm startup and notifier processes, with systemd service limits.
+- Fix (#900): bound transcript scans and handle invalid timestamps and backward clock steps.
+- Fix (#900): protect idle alarm state, bound log growth, and keep status and dry runs read-only.
+
+- Fix (#900): retry failed idle notifications with a bounded schedule and retain a counts-only fallback log.
+
+- Fix (#900): quarantine duplicate keys in idle alarm state and recover silently.
+
+- Fix (#900): keep idle alarm unit templates separate from the broker installer’s guarded unit collection.
+
+- Fix (#900): list `idlealarm` in the README and guard command registry so documentation and command checks stay in sync.
+
+- Record conservative parse denials as detached-launch denials while retaining their diagnostic (#900).
+
+- Detect path-qualified `nohup` and `setsid` launchers by basename (#900).
+
+- Detect quoted and escaped detached-launch words after shell quote removal, while preserving quoted `coproc` as a plain word (#900).
+
+- Allow the conservative detached-parse diagnostic in guard logs while rejecting unknown identifiers (#900).
+
+- Record conservative detached-launch diagnostics after emitting the denial, even when logging fails (#900).
+
+- Add the fail-open detached-launch Bash guard and daily denial measure (#900). Handle here-strings and balanced arithmetic expansions atomically, accept heredoc terminators at EOF without a newline, distinguish scanner errors after a background operator, and judge detached launches by whole-command co-occurrence with bounded scanning. Count simple literal assignments on their own segment toward co-occurrence and document the variable and alias expansion gap. Emit a computed denial even when logging fails. Document the supported scanner grammar, limits and co-occurrence trade-off; cover paired command orders. Treat `#` after empty quotes as part of a word. Bound configuration reads and reject symlinks, non-regular files, and files owned by another user. Match configured sequences of up to eight words and enforce the command limit in UTF-8 bytes. Handle heredoc bodies inside substitutions and conservatively deny raw detach markers with long-job entries when scanning fails. Scan executable substitutions inside arithmetic expansions while ignoring arithmetic operators. Charge arithmetic and substitution helper passes to the shared scanning budget.
+- Use default detached-job settings when `HOME` is missing or empty, without reading configuration from the working directory (#900).
+
+- Fix (#913): avoid blocking when the watchdog loses the decision emission race.
+
+- Fix (#913): block potentially gated dispatches when a guard decision cannot be delivered; document the process signal limit.
+
+- Fix (#913): deny all Agent and Task dispatches when policy or filesystem reads stall past the watchdog deadline.
+
+- Fix (#913): bound key approval verification within the guard decision budget using the verifier timeout.
+
+- Fix (#913): honor configured model approval settings while retaining the root policy floor.
+
+- Fix (#913): enforce approval for ambiguous model names and deny malformed events when key enforcement applies.
+
+- Fix (#913): preserve the degraded diagnostic when the agents configuration is unreadable and neither enrollment nor policy requires key approval.
+
+- Fix (#913): deny unreadable dispatch events when key approval may be required.
+
+- Fix (#913): deny oversized dispatch events when key approval may be required.
+
+- Fix (#913): bound approval store lock waits so contention cannot stall the guard indefinitely.
+
+- Fix (#913): consistently deny potentially gated dispatches when the approval policy is invalid.
+
+- Fix (#913): deny unknown models in key mode even when the guard is set to warn.
+
+- Model approval (#913): require PIN-verified hardware keys and limit challenge list disclosure. Reject damaged nonce logs, rotate before overflow, preserve colliding challenges, require terminal output, and enforce expiry during signing.
+- Model approval (#913): deny potentially gated dispatches without a key approval even in warn mode.
+
+- Model approval (#913): choose key approval by default when an unrevoked hardware key is enrolled.
+
+- Fix (#913): keep the guard's command list in sync and restore the approval policy roadmap.
+
+- Docs (#913): recommend key-only approval after enrollment and testing, and state the remaining trust and replay risks.
+
+- Fix (#913): key-only approval no longer accepts a token to bypass the unknown-model rule.
+
+- Model approval (#913): document hardware-key enrollment, single-use signed approvals, the token fallback and its limits;
+  list the approval mode and check the approval tests with whole-repository typing.
 
 - Tests (#720, epic #654): the OpenSSH client is optional for the suite. Keys a test merely needs are made in process
   (`tests/sshkeys.py`); the 335 tests that run `ssh-keygen` or verify with it carry the new `needs_ssh_keygen` marker
@@ -597,3 +819,5 @@ Entries now live as fragments in changelog.d/ (see changelog.d/README.md); the r
   `safo hooks status` reports the installed form (new, legacy, mixed, absent) and takes `--settings`.
 - Lines `safo hooks guard ...` already installed keep the frozen legacy routing. Re-installing the live hook is a
   separate, explicit step after the release.
+
+- Ready board reads use bounded filtered REST listings for queued and running work.

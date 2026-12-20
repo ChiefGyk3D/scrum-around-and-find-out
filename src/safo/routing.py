@@ -12,7 +12,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
-from safo.cyber_tier import check_agent_for_shape, check_shape_request, is_cyber_model, may_use_cyber_tier
+from safo.cyber_tier import (
+    check_agent_for_shape,
+    check_shape_request,
+    may_use_cyber_tier,
+)
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -97,10 +101,9 @@ def resolve_endpoint(
         if not chosen:
             skipped.append(f"{e.id}: this shape needs a model named (an embedding model)")
             continue
-        if may_use_cyber_tier(shape.name) and not is_cyber_model(
-            chosen
-        ):  # #721: the model that will run, not the declared one
-            skipped.append(f"{e.id}: {chosen} is not the cyber-tier model, and this shape is security work")
+        if may_use_cyber_tier(shape.name):
+            # Local endpoints cannot apply the Codex wrapper flags.
+            skipped.append(f"{e.id}: endpoints cannot run on the cyber tier")
             continue
         if chosen not in e.models:
             why = (
@@ -196,18 +199,17 @@ def recommend(
         shape.note,
         CARD_LABELS[chosen.kind],
         chain,
-        tuple(
-            ReviewGate(
-                candidate,
-                candidate != chosen.id and not tripped(doc, candidate, headroom),
-                "independent reviewer"
-                if candidate != chosen.id and not tripped(doc, candidate, headroom)
-                else "required gate unavailable: ask for a fresh identity or wait",
-            )
-            for candidate in shape.reviewer
-        ),
+        tuple(_review_gate(doc, candidate, chosen, headroom) for candidate in shape.reviewer),
         shape.local_role,
     )
+
+
+def _review_gate(doc: AgentsFile, candidate: str, author: Agent, headroom: Mapping[str, float | None]) -> ReviewGate:
+    if candidate == author.id:
+        return ReviewGate(candidate, False, "same as the author")
+    if tripped(doc, candidate, headroom):
+        return ReviewGate(candidate, False, "short of headroom: wait for a reset")
+    return ReviewGate(candidate, True, "independent reviewer")
 
 
 def _reviewer(
@@ -222,6 +224,8 @@ def _reviewer(
         return candidate, "a fresh reviewer: not the author, with headroom"
     if not shape.reviewer:
         return None, "no review is defined for this shape"
+    if all(candidate == author.id for candidate in shape.reviewer):
+        return None, "every configured reviewer is the author"
     return None, "no other reviewer has headroom: ask the maintainer or wait for a reset"
 
 

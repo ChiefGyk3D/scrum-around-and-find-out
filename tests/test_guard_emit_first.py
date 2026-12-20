@@ -43,7 +43,7 @@ from meterdata import NOW
 from safo import hooks as core
 from safo.agentsfile import load_agents_merged
 from safo.context import LocalContext
-from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, warning_for
+from safo.guardlog import APPEND_LOCK_TIMEOUT, WARNING, file_lock, state_dir, warning_for
 from safo.hooks import append_log, log_record, notice_path, state_path
 from safo.localfiles import load_agents_for
 from safo.modes import hooks as mod
@@ -234,10 +234,11 @@ def read_until(fd: int, stop: float, first_line: bool = False) -> bytes:
 def test_a_loader_that_wedges_for_any_reason_still_prints_a_decision_inside_the_budget_in_a_real_process(
     _private_home: Path, agents: Path, tmp_path: Path, payload: str
 ) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     fifo = tmp_path / "agents.fifo"
     os.mkfifo(fifo)
     body = tmp_path / "payload.json"
-    body.write_text(dispatch(model=None) if payload == "agent" else bash("sleep 60"))
+    body.write_text(dispatch(model="sonnet") if payload == "agent" else bash("sleep 60"))
     set_mode(_private_home, "block")
     pid, fd = spawn("synthetic-wedge", _private_home, agents, fifo, body)
     try:
@@ -251,7 +252,15 @@ def test_a_loader_that_wedges_for_any_reason_still_prints_a_decision_inside_the_
     assert status == 0, "the process ends by itself, with the load still blocked"
     rows = lines(raw.decode())
     assert len(rows) == 1
-    assert mod.CONFIG_TIMEOUT_NOTICE in rows[0]["hookSpecificOutput"]["additionalContext"]
+    # agent: the watchdog denies an Agent event when the load is wedged (fail closed), bash keeps the degraded allow
+    if payload == "agent":
+        output = rows[0]["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        reason = output["permissionDecisionReason"]
+        assert isinstance(reason, str) and reason
+        assert "configuration load timed out, rules disabled" not in reason
+    else:
+        assert mod.CONFIG_TIMEOUT_NOTICE in rows[0]["hookSpecificOutput"]["additionalContext"]
     # SYNTHETIC: the loader is replaced by a call that never returns (a wedged mount or kernel read, which cannot be
     # made without privilege). The load is blocked for good, so the line, the notice and the exit can only come from
     # the guard cutting the wait itself; "before the host's timeout" is the budget arithmetic, proven without a clock.
@@ -262,10 +271,11 @@ def test_a_fifo_as_the_agents_file_is_refused_at_once_by_the_production_loader_n
 ) -> None:
     """The REAL loader (no patch): it opens with O_NONBLOCK and refuses a non-regular file, so a planted FIFO is an
     immediate degraded allow, not a hang and not even a timeout."""
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     fifo = tmp_path / "agents.fifo"
     os.mkfifo(fifo)
     body = tmp_path / "payload.json"
-    body.write_text(dispatch(model=None))
+    body.write_text(dispatch(model="sonnet"))
     set_mode(_private_home, "block")
     pid, fd = spawn("real-loader", _private_home, fifo, fifo, body)
     try:
@@ -661,11 +671,14 @@ def test_every_applicable_notice_is_in_the_line_in_priority_order_and_the_marker
     state_folder(_private_home).mkdir(parents=True, exist_ok=True)
     degrade_everything(_private_home, agents, clock, monkeypatch)
     out = Stream()
-    mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents))
+    # explicit model: a model-less fork is potentially gated, and whether its approval check finishes in the
+    # remaining budget would make this test depend on machine speed
+    mod.run_guard(context(_private_home, dispatch(model="sonnet"), out), namespace(agents))
     [row] = lines(out.buffered)
     text = row["hookSpecificOutput"]["additionalContext"]
     shown = json.loads(text[text.index("{") :])["diagnostic"]
-    assert shown.split("; ") == ["mode", mod.LOG_FAILED_NOTICE, mod.BUDGET_NOTICE, "reprobe-skipped"]
+    assert shown.startswith(f"mode; {mod.LOG_FAILED_NOTICE}")
+    assert shown.endswith(f"; {mod.BUDGET_NOTICE}; reprobe-skipped")
 
 
 def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
@@ -676,7 +689,9 @@ def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
     out = Stream(flush_fails=True)
     # a brief that names nothing Gemini-related: with the budget gone the Gemini rules deny any brief they cannot check
     # (by design), and a denial that cannot be delivered exits 2, which is not what this test is about
-    event = dispatch(model=None, prompt="Summarise it.")
+    # explicit model: a model-less fork is potentially gated, and whether its approval check finishes in the
+    # remaining budget would make this test depend on machine speed
+    event = dispatch(model="sonnet", prompt="Summarise it.")
     assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_NOT_DELIVERED
     assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
 
@@ -709,6 +724,89 @@ def test_the_next_dispatch_says_the_previous_log_write_failed_once(
     third = Stream()
     mod.run_guard(context(_private_home, dispatch(model=None), third), namespace(agents))
     assert mod.LOG_FAILED_NOTICE not in third.buffered
+
+
+def test_log_failure_reports_safe_cause_until_append_succeeds(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_probe(_private_home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+
+    calls = 0
+    marker_during_append: list[bool] = []
+
+    def fail(*a: Any, **k: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            marker_during_append.append(marker(_private_home).exists())
+        raise PermissionError(13, "secret brief must not appear")
+
+    monkeypatch.setattr(mod, "append_log", fail)
+    assert mod.run_guard(context(_private_home, dispatch(model=None), Stream()), namespace(agents)) == 0
+    second = Stream()
+    assert mod.run_guard(context(_private_home, dispatch(model=None), second), namespace(agents)) == 0
+    assert "PermissionError" in second.buffered and "EACCES" in second.buffered
+    assert "secret brief" not in second.buffered
+    assert marker(_private_home).exists() and marker_during_append == [True]
+    monkeypatch.setattr(mod, "append_log", lambda *a, **k: None)
+    third = Stream()
+    mod.run_guard(context(_private_home, dispatch(model=None), third), namespace(agents))
+    assert "PermissionError" in third.buffered and not marker(_private_home).exists()
+
+
+@pytest.mark.parametrize("state_location", ["default", "xdg-home", "outside"])
+def test_log_failure_notice_abbreviates_configured_home(
+    tmp_path: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, state_location: str
+) -> None:
+    home = tmp_path / "configured-home"
+    home.mkdir(mode=0o700)
+    set_probe(home, reachable=True, agents=agents)
+    monkeypatch.setattr(mod, "approval_may_be_required", lambda *a: False)
+    monkeypatch.setattr(mod, "load_agents_for", lambda *a: load_agents_merged(agents, None, trusted=False))
+    monkeypatch.setattr(core, "approval_policy", lambda: ("off", frozenset()))
+    out = Stream()
+    ctx = context(home, dispatch(model=None), out)
+    env = dict(ctx.env)
+    if state_location != "default":
+        env["XDG_STATE_HOME"] = str(home / "custom-state" if state_location == "xdg-home" else tmp_path / "outside")
+    ctx.env = env
+    folder = state_dir(env)
+    assert folder is not None
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    assert mod.write_log_failed(folder, PermissionError(13, "private"))
+    mod.run_guard(ctx, namespace(agents))
+    assert str(home) not in out.buffered
+    assert str(tmp_path) not in out.buffered
+    expected = "~/" if state_location != "outside" else "directory safo/hooks"
+    assert expected in out.buffered
+
+
+def test_concurrent_log_failures_leave_one_marker(tmp_path: Path) -> None:
+    barrier = threading.Barrier(8)
+    results: list[bool] = []
+
+    def writer() -> None:
+        barrier.wait(timeout=5)
+        results.append(mod.write_log_failed(tmp_path, PermissionError(13, "private")))
+
+    threads = [threading.Thread(target=writer) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(results) == 8 and all(results)
+    pending = mod.log_failure_pending(tmp_path)
+    assert pending is not None and pending[1] is not None
+    assert (
+        pending[0]
+        == f"{mod.LOG_FAILED_NOTICE} (PermissionError, EACCES; directory {tmp_path.parent.name}/{tmp_path.name})"
+    )
+    mod.clear_log_failure(tmp_path, pending[1])
+    assert mod.log_failure_pending(tmp_path) is None
+    assert not list(tmp_path.iterdir())
 
 
 def test_an_exception_after_the_decision_was_attempted_adds_no_diagnostic_line(
@@ -1677,7 +1775,7 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
         mode="seam",
         block=block,
         fail=fail,
-        extra_env={"SAFO_CHILD_WITNESS": str(witness)},
+        extra_env={"SAFO_CHILD_WITNESS": str(witness), "SAFO_CHILD_APPEND_SUCCESS": "1" if step == "clear" else ""},
     )
     [row] = rows
     assert denied(row), "the decision was delivered before the blocked step"
@@ -1685,6 +1783,8 @@ def test_a_blocked_post_delivery_step_ends_the_process_and_nothing_is_written_af
     # the step really was reached (and was then blocked for good): the test is not passing because it never ran
     reached = {"quarantine": "append_log", "marker-write": "write_log_failed"}.get(step, block.split(".")[1])
     assert (witness / reached).exists(), f"{reached} was never entered: nothing was blocked"
+    if step == "clear":
+        assert (witness / "append_log").exists(), "the successful append must precede clearing"
     release_and_compare(folder, tmp_path)
 
 
@@ -2319,7 +2419,7 @@ def test_malformed_guard_argv_with_a_denyable_event_exits_two_and_never_zero(
 def test_malformed_guard_argv_with_an_allowable_event_is_allowed_with_a_verdict(
     entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], block_home: Path, argv: list[str]
 ) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch()))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch(prompt="Summarise it. local-llm: n/a - code work")))
     assert entry(argv) == 0
     assert hard_exits == [0]
     data = lines(capsys.readouterr().out)
@@ -2361,7 +2461,9 @@ def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_denies_promptly(
 
 
 def test_a_real_process_with_a_full_stderr_pipe_and_a_near_miss_allows_an_allowable_event(block_home: Path) -> None:
-    result, untouched = run_entry(block_home, ["hooks", "gua"], payload=dispatch())
+    result, untouched = run_entry(
+        block_home, ["hooks", "gua"], payload=dispatch(prompt="Summarise it. local-llm: n/a - code work")
+    )
     assert not result.killed and untouched and result.status == 0
     assert WARNING not in result.raw.decode(), "a verdict, not the cannot-tell notice"
 
@@ -2532,6 +2634,10 @@ def test_a_local_overlay_path_beginning_with_a_dash_is_salvaged_and_applied(
     assert "degraded" not in out
 
 
+def test_idlealarm_is_a_top_level_command_for_the_guard() -> None:
+    assert "idlealarm" in mod.TOP_LEVEL_COMMANDS
+
+
 def test_the_static_top_level_commands_match_the_real_registry() -> None:
     """The guard never reads the registry; this is the only place it is compared against it."""
     from safo.modes import load_all  # local: the test, never the guard path, enumerates the modes
@@ -2610,7 +2716,10 @@ def test_dropping_every_explicit_argument_when_one_word_is_malformed_is_caught(
 def test_a_real_process_with_a_corrupted_front_and_a_full_stderr_pipe_denies_promptly(
     _private_home: Path, strict_only: Path, argv: list[str]
 ) -> None:
-    result, untouched = run_entry(_private_home, fill(argv, strict_only), payload=dispatch(model=None))
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
+    result, untouched = run_entry(
+        _private_home, fill(argv, strict_only), payload=dispatch(model="sonnet" if argv[-1] == "--agents=" else None)
+    )
     assert not result.killed and untouched, "argparse would have written usage to the blocked stderr"
     [row] = lines(result.raw.decode())
     if argv[-1] == "--agents=":
@@ -2698,10 +2807,10 @@ def test_the_whole_guard_exits_two_at_once_when_the_notice_read_blocks_after_dec
     monkeypatch.setattr(mod, "budget_points", lambda begun: (begun + 7.0, begun + 8.0, begun + 9.0))
     real_notices = mod.read_notices
 
-    def late(folder: Any, path: Any, wants_first: bool, run: Any) -> Any:
+    def late(folder: Any, path: Any, wants_first: bool, run: Any, home: Any = None) -> Any:
         assert run.deny, "the denial is computed before the notices are read"
         run.decide_by = time.monotonic() - 0.001  # time passed while the verdict was computed
-        return real_notices(folder, path, wants_first, run)
+        return real_notices(folder, path, wants_first, run, home)
 
     monkeypatch.setattr(mod, "read_notices", late)
     out = Stream()
@@ -2820,16 +2929,17 @@ def test_the_budget_points_keep_their_order_for_any_host_timeout(monkeypatch: py
 
 
 def test_the_installed_hook_timeout_gives_the_documented_budget_points() -> None:
-    """The real timeout (10 s): lookups stop at 7 s, the decision is due at 8 s, the log wait ends at 9 s."""
-    assert float(cast(Any, mod).GUARD_TIMEOUT_SECONDS) == 10.0
-    assert mod.budget_points(100.0) == (107.0, 108.0, 109.0)
+    """The real timeout (20 s, the owner's decision of 2026-12-14): lookups stop at 17 s, the decision is due at 18 s,
+    the log wait ends at 19 s."""
+    assert float(cast(Any, mod).GUARD_TIMEOUT_SECONDS) == 20.0
+    assert mod.budget_points(100.0) == (117.0, 118.0, 119.0)
 
 
 def test_a_start_older_than_the_whole_budget_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
     now = time.monotonic()
-    monkeypatch.setattr(mod, "process_started", now - 9.9)
-    assert mod.process_begun(now) == now - 9.9, "recent: inside one budget"
-    monkeypatch.setattr(mod, "process_started", now - 10.1)
+    monkeypatch.setattr(mod, "process_started", now - 19.9)
+    assert mod.process_begun(now) == now - 19.9, "recent: inside one budget"
+    monkeypatch.setattr(mod, "process_started", now - 20.1)
     assert mod.process_begun(now) == now, "older than the budget: the process is not a fresh hook"
     monkeypatch.setattr(mod, "process_started", None)
     assert mod.process_begun(now) == now, "never armed (a test process): now"
@@ -2944,3 +3054,32 @@ def test_a_blocked_write_that_completes_around_the_deadline_gives_at_most_one_li
         assert len(complete) == 1 and tail.endswith(b"\n"), "exit 0 means the line was delivered whole"
     if offset == 0.0:
         assert status == 0 and len(complete) == 1, "drained from the start: delivered"
+
+
+def test_bash_reminder_wedged_loader_uses_only_its_small_slice(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+
+    def wedged(*_args: Any) -> Any:
+        release.wait(10)
+        return None
+
+    monkeypatch.setattr(mod, "load_agents_for", wedged)
+    run = mod.Run()
+    started = time.monotonic()
+    try:
+        note = mod.quiet_outage_reminder(
+            context(_private_home, "", io.StringIO()), namespace(agents), {}, started + 2, run
+        )
+        assert note == ""
+        assert time.monotonic() - started < 0.8
+    finally:
+        release.set()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

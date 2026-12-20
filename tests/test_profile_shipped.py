@@ -11,6 +11,7 @@ import pytest
 from agentsdata import agents_dict
 from profiledata import prof
 from safo.agentsfile import MIGRATION_COHORT, AgentsFile, load_agents, parse_agents
+from safo.errors import ConfigError
 from safo.profile import Evidence, slugify
 from safo.routing import recommend
 
@@ -215,18 +216,15 @@ def test_the_lead_review_guard_bites() -> None:
     assert "ops-runbook" not in lead_reviews(shipped())
 
 
-# Known gap, outside #33 item 1: when Haiku is short, Sonnet authors a small-mechanical-pr and is its only reviewer.
-KNOWN_SELF_REVIEW = {("small-mechanical-pr", "claude-sonnet")}
-
-
 def test_every_author_in_every_shape_chain_has_a_different_reviewer() -> None:
-    assert unreviewable_authors(shipped()) == KNOWN_SELF_REVIEW
+    assert unreviewable_authors(shipped()) == set()
 
 
 def test_the_unreviewable_author_guard_bites() -> None:
     d = agents_dict()
     d["shapes"]["ops-runbook"]["reviewer"] = ["claude-sonnet"]
-    assert ("ops-runbook", "claude-sonnet") in unreviewable_authors(parse_agents(d))
+    with pytest.raises(ConfigError, match=r"shapes\.ops-runbook\.reviewer: claude-sonnet has no distinct reviewer"):
+        parse_agents(d)
 
 
 def test_the_runbook_docs_and_adversarial_shapes_are_reviewed_by_someone_else() -> None:

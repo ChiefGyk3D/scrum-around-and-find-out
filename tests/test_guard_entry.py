@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The guard's own entry point (`python -m safo.guard`, console script `safo-guard`, SAFO #189) and the installer form.
 
-The entry reads only `--agents` and `--agents-local`; everything else on its command line is noise. The real-process
+The entry reads only `--agents`, `--agents-local`, and `--host-client`. The real-process
 tests run it exactly as a host does: standard input a pipe with the event, standard error a FULL pipe nobody reads."""
 
 from __future__ import annotations
@@ -66,7 +66,9 @@ def test_without_a_default_configuration_a_denyable_event_is_the_visible_degrade
 ) -> None:
     assert not (_private_home / ".config" / "safo" / "agents.yaml").exists(), "no default configuration"
     set_mode(_private_home, "block")
-    result, untouched = go(_private_home, [], dispatch(model=None))
+    # model-less forks are potentially gated and are denied when the configuration cannot load; this test uses an event
+    # that is denyable by the tracking rule instead
+    result, untouched = go(_private_home, [], dispatch(model="sonnet", tracked=False))
     assert not result.killed and untouched and result.status == 0
     [row] = lines(result.raw.decode())
     assert not denied(row) and WARNING in row["systemMessage"]
@@ -207,7 +209,7 @@ def cli_main(argv: list[str]) -> tuple[int, str]:
 def test_install_writes_the_direct_guard_line(_private_home: Path) -> None:
     code, _ = cli_main(["hooks", "install"])
     assert code == 0
-    assert guard_commands(settings_of(_private_home)) == ["safo-guard"]
+    assert guard_commands(settings_of(_private_home)) == ["safo-guard", "safo-merge-hint"]
     assert settings_of(_private_home)["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "safo hooks probe"
 
 
@@ -216,7 +218,10 @@ def test_install_with_agents_python_launcher_and_idempotence(_private_home: Path
     args = ["hooks", "install", "--agents", str(agents), "--command", "python3 -m safo"]
     assert cli_main(args)[0] == 0
     first = (_private_home / ".claude" / "settings.json").read_bytes()
-    assert guard_commands(settings_of(_private_home)) == [f"python3 -m safo.guard --agents {agents.resolve()}"]
+    assert guard_commands(settings_of(_private_home)) == [
+        f"python3 -m safo.guard --agents {agents.resolve()}",
+        "python3 -m safo.merge_hint",
+    ]
     code, out = cli_main(args)
     assert code == 0 and "nothing changed" in out
     assert (_private_home / ".claude" / "settings.json").read_bytes() == first
@@ -225,11 +230,11 @@ def test_install_with_agents_python_launcher_and_idempotence(_private_home: Path
 def test_install_with_an_absolute_launcher_uses_the_script_beside_it(_private_home: Path, tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("safo", "safo-guard"):
+    for name in ("safo", "safo-guard", "safo-merge-hint"):
         (bindir / name).write_text("#!/bin/sh\n")
         (bindir / name).chmod(0o755)
     assert cli_main(["hooks", "install", "--command", str(bindir / "safo")])[0] == 0
-    assert guard_commands(settings_of(_private_home)) == [str(bindir / "safo-guard")]
+    assert guard_commands(settings_of(_private_home)) == [str(bindir / "safo-guard"), str(bindir / "safo-merge-hint")]
     (bindir / "safo-guard").unlink()
     (_private_home / ".claude" / "settings.json").unlink()
     assert cli_main(["hooks", "install", "--command", str(bindir / "safo")])[0] != 0
@@ -258,7 +263,7 @@ def test_install_migrates_a_legacy_line_with_an_agents_path(_private_home: Path,
     agents = agents_file(tmp_path / "a.yaml")
     legacy_settings(_private_home, f"safo hooks guard --agents {agents.resolve()}", others=False)
     assert cli_main(["hooks", "install", "--agents", str(agents)])[0] == 0
-    assert guard_commands(settings_of(_private_home)) == [f"safo-guard --agents {agents.resolve()}"]
+    assert guard_commands(settings_of(_private_home)) == [f"safo-guard --agents {agents.resolve()}", "safo-merge-hint"]
 
 
 def test_install_refuses_to_swap_a_different_launcher_silently(_private_home: Path) -> None:
@@ -411,6 +416,21 @@ def test_the_import_probe_bites() -> None:  # the negative case: the same probe 
     assert "safo.cli" in _modules_after_import("import safo.cli")
 
 
-def test_scan_reads_only_the_two_attributes_the_guard_uses() -> None:
+def test_scan_reads_only_the_attributes_the_guard_uses() -> None:
     ns = entry_module.scan(["--agents", "a.yaml", "--agents-local=b.yaml"])
-    assert vars(ns) == {"agents": "a.yaml", "agents_local": "b.yaml"}
+    assert vars(ns) == {"agents": "a.yaml", "agents_local": "b.yaml", "host_client": ""}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("antigravity-cli", "antigravity-cli"), ("Antigravity-CLI", ""), ("antigravity-cli-extra", ""), ("other", "")],
+)
+def test_scan_accepts_only_the_exact_trusted_host_client(value: str, expected: str) -> None:
+    assert entry_module.scan(["--host-client", value]).host_client == expected
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

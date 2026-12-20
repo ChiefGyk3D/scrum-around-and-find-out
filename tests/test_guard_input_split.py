@@ -123,3 +123,10 @@ def test_an_oversized_probe_event_is_input_oversize(_private_home: Path) -> None
     out = hooks("probe", home=_private_home, stdin='"' + "x" * (MAX_BYTES + 10) + '"')[1]
     assert read_log(_private_home)[-1]["diagnostic"] == "input-oversize"
     assert "too large" in out and "Nothing was denied" in out
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

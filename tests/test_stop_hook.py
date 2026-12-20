@@ -315,3 +315,10 @@ def test_a_missing_or_non_string_final_message_is_an_input_failure(
 def test_an_empty_final_message_is_clean(_private_home: Path, agents: Path) -> None:
     assert stop(_private_home, agents, "", None)[1:] == ("", "")
     assert read_log(_private_home) == []
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

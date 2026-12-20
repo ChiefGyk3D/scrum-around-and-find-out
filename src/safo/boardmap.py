@@ -6,8 +6,8 @@ The user-owned board answers REST on the `core` bucket: `PATCH users/<owner>/pro
 `{"fields": [{"id": <numeric field id>, "value": <option id | text | null>}]}` (verified 2026-11-07, read back
 before and after; see the project-board-rest-api memory note).
 Nothing here lists the board: an unmapped card is a `MapMiss`, and the one way to learn an item id is
-`resolve_item`, which asks the REST item finder (`items?q=<title>`) once and caches the answer only when exactly one
-item matches the issue's number and repository.
+`resolve_item`, which asks the REST item finder (`items?q=<title>`) across pages and caches the answer only when
+exactly one item matches the issue's number and repository.
 
 UNVERIFIED: the shape of the REST items listing (`id`, `content.number`, `content.repository_url`) is read
 defensively as documented and has not been exercised against the live board by this code; a listing that does not
@@ -37,6 +37,8 @@ from safo.errors import ApiError, ConfigError, MalformedDataError, RateLimitedEr
 DEFAULT_PROJECT = "users/ChiefGyk3D/projectsV2/3"
 MAX_MAP_BYTES = 524_288
 MAX_ITEMS = 5000
+RESOLVE_PAGE_SIZE = 50
+RESOLVE_MAX_PAGES = 100
 MAP_NAME = "boardmap.json"
 MAP_LOCK = "boardmap.lock"
 
@@ -44,7 +46,7 @@ _PROJECT = re.compile(r"(users|orgs)/[A-Za-z0-9][A-Za-z0-9-]{0,38}/projectsV2/[0
 _KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,8})")
 _FIELD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}")
 OPTION_ID = re.compile(r"[0-9a-f]{8}")
-_KINDS = ("single_select", "text")
+_KINDS = ("single_select", "text", "number")
 
 
 class MapMiss(ConfigError):
@@ -157,8 +159,18 @@ def to_json(board: BoardMap) -> dict[str, Any]:
     }
 
 
-def load(path: Path) -> BoardMap:
+def _absent(project: str | None) -> BoardMap:
+    """No map file: project 3's seeded map, or an empty one for another project (its field ids are read once)."""
+    if project is None or project == DEFAULT_PROJECT:
+        return default_map()
+    return BoardMap(project, {}, {})
+
+
+def load(path: Path, project: str | None = None) -> BoardMap:
     """The map at `path`, or the default when there is no directory or no file. Anything unsafe is a ConfigError.
+
+    `project` is the project the caller means (#925): a missing file then gives an empty map for it, and a file for
+    another project is refused.
 
     Read the way `save` writes: the directory is opened without following a symlink and must be ours (repaired to
     0700), and the file is opened relative to it, without following a link, must be a regular file of ours with one
@@ -168,13 +180,13 @@ def load(path: Path) -> BoardMap:
     try:
         dfd = ratebudget.open_private_dir(path.parent, create=False)
     except FileNotFoundError:
-        return default_map()
+        return _absent(project)
     except OSError as problem:  # a symlinked or foreign directory
         raise ConfigError(f"the board map directory is not safe to read ({type(problem).__name__})") from problem
     try:
         raw = ratebudget.read_private(dfd, name, MAX_MAP_BYTES)
     except FileNotFoundError:
-        return default_map()
+        return _absent(project)
     except OSError as problem:  # a symlink, a special file, another user's file, a hard link
         raise ConfigError(f"the board map {name} is not safe to read ({type(problem).__name__})") from problem
     finally:
@@ -182,9 +194,12 @@ def load(path: Path) -> BoardMap:
     if len(raw) > MAX_MAP_BYTES:
         raise ConfigError(f"the board map {name} is larger than {MAX_MAP_BYTES} bytes")
     try:
-        return from_json(bounded.loads(raw))
+        board = from_json(bounded.loads(raw))
     except (ValueError, RecursionError) as problem:  # JSON errors, duplicate keys, nesting, encoding
         raise ConfigError(f"the board map {name} is not valid JSON ({type(problem).__name__})") from problem
+    if project is not None and board.project != project:
+        raise ConfigError(f"the board map {name} is for {board.project}, not {project}")
+    return board
 
 
 def save(board: BoardMap, path: Path) -> None:
@@ -235,18 +250,34 @@ def merge_save(path: Path, before: Mapping[str, Any], board: BoardMap) -> None:
         save(current, path)
 
 
-def map_path(env: Mapping[str, str]) -> Path:
-    return ratebudget.state_dir(env) / MAP_NAME
+def map_path(env: Mapping[str, str], project: str = DEFAULT_PROJECT) -> Path:
+    """One map per project: project 3 keeps `boardmap.json`; another gets `boardmap-<project path>.json`."""
+    if not _PROJECT.fullmatch(project):
+        raise ConfigError("the board map: project must look like users/<login>/projectsV2/<number>")
+    name = MAP_NAME if project == DEFAULT_PROJECT else f"boardmap-{project.replace('/', '-')}.json"
+    return ratebudget.state_dir(env) / name
+
+
+def replace_fields(path: Path, project: str, fields: dict[str, Field]) -> None:
+    """Store freshly read field ids, kinds and options, keeping the items already in the map (under the lock)."""
+    with _map_lock(path.parent):
+        current = load(path, project)
+        current.fields = fields
+        save(current, path)
 
 
 # requests
 
 
-def _value(spec: Field, name: str, value: str | None) -> str | None:
+def _value(spec: Field, name: str, value: str | None) -> str | int | None:
     if value is None:
         return None  # clears the field
     if spec.kind == "text":
         return value
+    if spec.kind == "number":  # sent as a JSON number, never a string
+        if value.isascii() and value.isdigit() and 0 < int(value) < 10**6:
+            return int(value)
+        raise ConfigError(f"{name}: {value!r} is not a positive whole number")
     if value in spec.options:
         return spec.options[value]
     if OPTION_ID.fullmatch(value):
@@ -266,7 +297,7 @@ def build_request(board: BoardMap, key: str, edits: Mapping[str, str | None]) ->
     if item_id is None:
         raise MapMiss(
             f"{key} is not in the board map; add it with --item-id N, or look it up once with --resolve "
-            "(two REST reads, then it is remembered); a board listing is never made"
+            "(then it is remembered)"
         )
     body = []
     for name, value in edits.items():
@@ -382,6 +413,67 @@ def edit_card(board: BoardMap, transport: Transport, key: str, edits: Mapping[st
     return refreshed
 
 
+# a project's field ids, and adding an issue (#925)
+
+TRACKED_FIELDS = ("Status", "Kind", "Effort", "Epic")
+
+
+def live_fields(project: str, transport: Transport) -> dict[str, Field]:
+    """Status, Kind, Effort and Epic with their ids and options: one REST read of the field list, never the items.
+
+    A tracked field the project lacks is simply absent (editing it then says the map does not know it).
+    """
+    listing = _json_list(transport("GET", f"{project}/fields?per_page=100", None), "the field list")
+    found: dict[str, Field] = {}
+    for entry in listing:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if name not in TRACKED_FIELDS:
+            continue
+        field_id = entry.get("id")
+        if isinstance(field_id, bool) or not isinstance(field_id, int) or not 0 < field_id < 10**15:
+            raise MalformedDataError(f"the field list: {name} has no usable id")
+        data_type = entry.get("data_type")
+        spec = Field(field_id, data_type if data_type in ("text", "number") else "single_select")
+        for option in entry.get("options") or []:
+            label = _option_name(option.get("name")) if isinstance(option, dict) else None
+            option_id = option.get("id") if isinstance(option, dict) else None
+            if label is not None and isinstance(option_id, str) and OPTION_ID.fullmatch(option_id):
+                spec.options[label] = option_id
+        found[name] = spec
+    if not found:
+        raise MalformedDataError("the field list has none of Status, Kind, Effort or Epic")
+    return found
+
+
+def add_request(board: BoardMap, key: str) -> Request:
+    owner, repo, number = parse_key(key)
+    body = {"type": "Issue", "owner": owner, "repo": repo, "number": number}
+    return Request("POST", f"{board.project}/items", json.dumps(body, separators=(",", ":")))
+
+
+def add_item(board: BoardMap, transport: Transport, key: str) -> int:
+    """Add the issue to the project: one POST, then the new item's id is remembered in `board`. Never replayed.
+
+    The body (`type`, `owner`, `repo`, `number`) is the documented form for adding an item to a user-owned
+    project (docs.github.com/en/rest/projects/items, read 2026-12-11) and was sent to the real board once.
+    """
+    request = add_request(board, key)
+    reply = _send(request, transport, key)
+    if not reply.ok:
+        raise ApiError(f"{key}: GitHub refused adding the card ({reply.error or 'no detail'})")
+    try:
+        data = bounded.loads(reply.body)
+    except (ValueError, RecursionError) as problem:
+        raise MalformedDataError(
+            f"{key}: the add answer is not valid JSON; check the board before retrying"
+        ) from problem
+    item_id = data.get("id") if isinstance(data, dict) else None
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or not 0 < item_id < 10**15:
+        raise MalformedDataError(f"{key}: the add answer has no usable item id; check the board before retrying")
+    board.items[key] = item_id
+    return item_id
+
+
 # finding an item id, once
 
 
@@ -409,7 +501,7 @@ def _repo_matches(content: Mapping[str, Any], owner: str, repo: str) -> bool | N
 
 
 def resolve_item(board: BoardMap, transport: Transport, key: str) -> int:
-    """The item id for `key`: the map's, else two REST reads (the issue, then the item finder), cached if unique."""
+    """The item id for `key`: the map's, else REST reads (the issue, then every item page), cached if unique."""
     owner, repo, number = parse_key(key)
     if key in board.items:
         return board.items[key]
@@ -423,20 +515,49 @@ def resolve_item(board: BoardMap, transport: Transport, key: str) -> int:
     title = issue.get("title") if isinstance(issue, dict) else None
     if not isinstance(title, str) or not title:
         raise MalformedDataError(f"{key}: the issue has no title")
-    listing = _json_list(transport("GET", f"{board.project}/items?q={quote(title, safe='')}&per_page=50", None), key)
     found: set[int] = set()
-    for entry in listing:
-        content = entry.get("content") if isinstance(entry, dict) else None
-        if not isinstance(content, dict) or content.get("number") != number or isinstance(content.get("number"), bool):
-            continue
-        item_id = entry.get("id")
-        if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
-            raise MalformedDataError(f"{key}: an item has no usable id")
-        if _repo_matches(content, owner, repo) is not True:  # no repository identity is no match
-            continue
-        found.add(item_id)
+    from safo.cards import _next_cursor
+
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(RESOLVE_MAX_PAGES):
+        suffix = "" if cursor is None else f"&after={quote(cursor, safe='')}"
+        path = f"{board.project}/items?q={quote(title, safe='')}&per_page={RESOLVE_PAGE_SIZE}{suffix}"
+        reply = transport("GET", path, None)
+        listing = _json_list(reply, key)
+        for entry in listing:
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if (
+                not isinstance(content, dict)
+                or content.get("number") != number
+                or isinstance(content.get("number"), bool)
+            ):
+                continue
+            item_id = entry.get("id")
+            if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
+                raise MalformedDataError(f"{key}: an item has no usable id")
+            if _repo_matches(content, owner, repo) is True:
+                found.add(item_id)
+        cursor = _next_cursor(reply.headers.get("link", ""), f"{key}: card resolution failed;")
+        if cursor is None:
+            if len(listing) >= RESOLVE_PAGE_SIZE:
+                raise MalformedDataError(f"{key}: pagination header unavailable after a full page; lookup incomplete")
+            break
+        if cursor in seen:
+            raise MalformedDataError(f"{key}: card resolution failed; repeated pagination cursor; lookup incomplete")
+        seen.add(cursor)
+    else:
+        raise MalformedDataError(f"{key}: board item pagination cap reached; lookup incomplete")
     if len(found) != 1:
-        raise MalformedDataError(f"{key}: {len(found)} board items match; map it with --item-id")
+        raise MalformedDataError(
+            f"{key}: {len(found)} board items match; map it with --item-id using the databaseId "
+            "of the issue or pull request projectItems node; replace OWNER, REPO and 123 "
+            "in the GitHub GraphQL API query "
+            '{ repository(owner: "OWNER", name: "REPO") { issueOrPullRequest(number: 123) { '
+            "... on Issue { projectItems(first: 20) { nodes { databaseId project { number } } } } "
+            "... on PullRequest { projectItems(first: 20) { nodes { databaseId project { number } } } } "
+            "} } }"
+        )
     (item_id,) = found
     board.items[key] = item_id
     return item_id

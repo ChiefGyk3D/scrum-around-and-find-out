@@ -238,6 +238,7 @@ rules:
     kind_field: Kind        # default Kind; empty turns the check off
     epic_field: Epic        # default Epic
     effort_field: Effort    # default Effort
+    effort_points: {XS: 1, S: 2, M: 3, L: 5, XL: 8}  # default scale: size letter -> points, see below
     exempt_repos: []        # owner/name: pull requests there need no linked issue
     exempt_authors: []      # bot-account logins (e.g. dependabot): their pull requests need no linked issue
 ```
@@ -253,6 +254,13 @@ author, such as one from a deleted account, and a person whose login matches an 
 one `NOTE` naming the active entries. A `board.yaml` with this key is refused as an unknown key by a SAFO build older
 than this change.
 
+**Effort as a number.** When the board's Effort field is a number (story points), `safo card add` sends a positive
+whole number as it is (`--effort 5`, or `Effort: 5` in the issue header) and turns a size letter (`Effort: M`) into points
+through the `effort_points` key of `tracking` in the board file. The default scale is XS=1, S=2, M=3, L=5, XL=8; set the key to use your own
+(1 to 20 labels of letters or digits, each 1 to 1000 points; a label left out is refused). A value that is neither a
+number nor in the scale is refused before the card is added. The number goes to GitHub as a JSON number. A single-select
+Effort field keeps taking option names. The audit still reads only whether the field holds a value.
+
 Exit codes are unchanged: 0 clean, 1 drift, 2 cannot tell.
 
 ## Jira
@@ -266,7 +274,7 @@ Jira is not in use today and there is no Jira instance. The model is tracker-neu
 | Status | Status (workflow state) |
 | Kind | Issue type |
 | Epic | Epic link |
-| Effort | Story points or original estimate |
+| Effort | Story points or original estimate (`safo card add` default scale: XS=1, S=2, M=3, L=5, XL=8) |
 | Area | Component |
 | Done on | Resolution date |
 | `Refs #n` / `Closes #n` | The key in the commit or pull request title |
@@ -274,3 +282,5 @@ Jira is not in use today and there is no Jira instance. The model is tracker-neu
 The tracking module (`src/safo/tracking.py`) is the seam. A tracker is a pattern for its references and a resolver that answers `open`, `closed`,
 `missing` or `error`. The guard already accepts a Jira key by shape; a Jira resolver would replace the shape check with a
 lookup. Nothing here calls Jira.
+
+When reconcile adds an issue card, it can fill a blank Kind from an exact `Kind: <option>` line and a blank Epic from `Epic: #N` or `Epic: owner/repo#N` in the issue body. The Kind must exist on the board and the Epic must name an open issue. Each field is checked independently: an unreadable or closed Epic leaves an Epic gap without preventing a valid Kind from being set. Ambiguous, invalid, or unreadable hints leave the usual human gaps; existing values are not overwritten.

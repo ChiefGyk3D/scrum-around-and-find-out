@@ -123,6 +123,10 @@ class StatusRules:
     draft_pr: str | None = None  # defaults to `opened`
 
 
+DEFAULT_EFFORT_POINTS: tuple[tuple[str, int], ...] = (("XS", 1), ("S", 2), ("M", 3), ("L", 5), ("XL", 8))
+_EFFORT_LABEL = re.compile(r"[A-Za-z0-9]{1,10}")
+
+
 @dataclass(frozen=True)
 class Tracking:
     """The no-hidden-work rule: which fields every card must hold, and the repositories that opt out of it.
@@ -137,6 +141,10 @@ class Tracking:
     exempt_authors: tuple[
         str, ...
     ] = ()  # logins of bot accounts (`dependabot`): their pull requests need no linked issue
+
+    effort_exempt_closed: bool = False
+    effort_exempt_kinds: tuple[str, ...] = ()
+    effort_points: tuple[tuple[str, int], ...] = DEFAULT_EFFORT_POINTS  # size letter -> points, for a number Effort
 
 
 @dataclass(frozen=True)
@@ -698,7 +706,20 @@ def _parse_gate_exempt(r: Reader, raw: object, key: str) -> tuple[str, ...]:
 
 
 def _parse_tracking(r: Reader, raw: object) -> Tracking:
-    m = r.mapping(raw, "rules.tracking", {"kind_field", "epic_field", "effort_field", "exempt_repos", "exempt_authors"})
+    m = r.mapping(
+        raw,
+        "rules.tracking",
+        {
+            "kind_field",
+            "epic_field",
+            "effort_field",
+            "exempt_repos",
+            "exempt_authors",
+            "effort_exempt_closed",
+            "effort_exempt_kinds",
+            "effort_points",
+        },
+    )
     d = Tracking()
     exempt: list[str] = []
     for i, name in enumerate(_capped(r, m.get("exempt_repos", []), "rules.tracking.exempt_repos", MAX_EXEMPT)):
@@ -713,13 +734,39 @@ def _parse_tracking(r: Reader, raw: object) -> Tracking:
         if not LOGIN.fullmatch(text.lower().removesuffix("[bot]")):
             raise r.fail(f"rules.tracking.exempt_authors[{i}]", "expected a GitHub login")
         authors.append(text)
+    closed = m.get("effort_exempt_closed", False)
+    if not isinstance(closed, bool):
+        raise r.fail("rules.tracking.effort_exempt_closed", "expected a boolean")
+    kinds = tuple(
+        r.string(name, f"rules.tracking.effort_exempt_kinds[{i}]")
+        for i, name in enumerate(_capped(r, m.get("effort_exempt_kinds", []), "rules.tracking.effort_exempt_kinds", 20))
+    )
+    points = _parse_effort_points(r, m.get("effort_points")) if "effort_points" in m else d.effort_points
     return Tracking(
         r.string(m.get("kind_field", d.kind_field), "rules.tracking.kind_field", empty=True),
         r.string(m.get("epic_field", d.epic_field), "rules.tracking.epic_field", empty=True),
         r.string(m.get("effort_field", d.effort_field), "rules.tracking.effort_field", empty=True),
         tuple(exempt),
         tuple(authors),
+        closed,
+        kinds,
+        points,
     )
+
+
+def _parse_effort_points(r: Reader, raw: object) -> tuple[tuple[str, int], ...]:
+    """The size-letter scale `safo card add` uses when the Effort field is a number: label -> points, 1 to 1000."""
+    path = "rules.tracking.effort_points"
+    if not isinstance(raw, Mapping) or not raw or len(raw) > 20:
+        raise r.fail(path, "expected a mapping of 1 to 20 size labels to points")
+    scale: list[tuple[str, int]] = []
+    for label, points in raw.items():
+        if not isinstance(label, str) or not _EFFORT_LABEL.fullmatch(label):
+            raise r.fail(path, "a size label is 1 to 10 letters or digits")
+        if isinstance(points, bool) or not isinstance(points, int) or not 1 <= points <= 1000:
+            raise r.fail(f"{path}.{label}", "expected a whole number of points from 1 to 1000")
+        scale.append((label, points))
+    return tuple(scale)
 
 
 def _parse_threat_model(r: Reader, raw: object) -> ThreatModel:
@@ -862,6 +909,20 @@ def _cross_check(r: Reader, board: Board, agents_present: bool = False) -> None:
         if option not in {o.name for o in f.options}:
             listed = legacy_options_text([o.name for o in f.options])
             raise r.fail(path, f"{rep(option)} is not an option of {rep(field_name)} (options: {listed})")
+
+    tracking = rules.tracking
+    if tracking.effort_exempt_kinds:
+        path = "rules.tracking.effort_exempt_kinds"
+        kind = board.field_named(tracking.kind_field)
+        if kind is None or kind.type != "single_select":
+            raise r.fail(path, f"field {show(tracking.kind_field)} must be a single_select field in fields")
+        names = [option.name for option in kind.options]
+        for i, name in enumerate(tracking.effort_exempt_kinds):
+            if name not in names:
+                raise r.fail(
+                    f"{path}[{i}]",
+                    f"{show(name)} is not an option of {show(kind.name)} (options: {options_text(names)})",
+                )
 
     s = rules.status
     for key in ("opened", "reopened", "closed", "merged", "opened_pr", "draft_pr"):

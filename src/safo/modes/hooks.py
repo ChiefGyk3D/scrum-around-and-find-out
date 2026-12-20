@@ -11,6 +11,8 @@
 
 `probe` and `guard` fail open on hook errors. A fixed warning and bounded diagnostic visibly report degradation.
 The guard writes its decision first and persists afterwards (best effort, bounded), so a logging failure cannot lose it.
+Limits: a same-user process that signals the guard (SIGSTOP or SIGKILL) produces no decision; the host then proceeds;
+this is not closed by the guard.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import datetime as dt
+import errno
 import io
 import json
 import math
@@ -30,8 +33,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from time import time as wall_clock  # immune to the monotonic-clock stand-in some tests install
 from types import SimpleNamespace
@@ -39,6 +43,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
 from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
+from safo import hooks as dispatch_hooks
 from safo.agentsfile import AgentsFile
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
@@ -75,8 +80,11 @@ from safo.hooks import (
     decide,
     guard_forms,
     guard_output,
+    guard_timeout_report,
+    installed_guard_timeout,
     is_safo_path,
     log_record,
+    merge_hint_signature,
     merge_settings,
     notice_unclaimed,
     probe_all,
@@ -105,6 +113,7 @@ if TYPE_CHECKING:  # imported only where needed: the guard's entry never loads a
 
 LOOKUP_RESERVE_SECONDS = 2.0  # a re-probe leaves at least this much of the hook's budget for the issue lookup
 MIN_REPROBE_TIMEOUT_SECONDS = 0.5  # below this per request a re-probe is skipped, not attempted
+FAILSAFE_CONFIG_SECONDS = 2.0  # bounded configuration read on the degraded path
 LOG_MARGIN_SECONDS = 1.0  # the log wait ends this long before the host's timeout
 MIN_LOG_WAIT_SECONDS = 0.05  # with less than this left before that, the append is skipped, never stretched past it
 LOG_FAILED_NAME = "log-failed"  # presence marker: the last best-effort log write failed; the next guard run reports it
@@ -114,11 +123,14 @@ CONFIG_TIMEOUT_NOTICE = "budget exceeded: configuration load timed out, rules di
 NOTICES_SKIPPED = "notices skipped: state folder slow"  # fixed text: learning it needs no filesystem call
 MODE_SLOW_NOTICE = "state folder slow: mode file skipped"  # the mode read did not finish: fail closed (block)
 STATE_SLOW_NOTICE = "state folder slow: probe state skipped"  # a pre-decision state operation did not finish
+OUTAGE_REMINDER_BUDGET_SECONDS = 1.5
 NOTICE_IO_CAP_SECONDS = 1.0  # first-notice flag and marker inspection together get at most this long before the emit
 MAX_SIDE_OBJECTS = 8  # `.log-failed.junk.*` entries kept in the state folder; at the cap nothing more is moved aside
 SIDE_PREFIX = ".log-failed.junk."
 SIDE_NAME = re.compile(re.escape(SIDE_PREFIX) + r"[0-9]+-[0-9a-f]{12}")  # exactly what remove_junk names a side object
 SIDE_PRUNE_AGE_SECONDS = 300.0  # an object younger than this (by ctime, which a rename updates) is never pruned
+EXEMPT_JOIN_GRACE_SECONDS = 0.25  # the guard waits this long past the touch deadline for the exemptions worker
+TOUCH_TAIL_SECONDS = 1.0  # a key touch ends this long before decide_by: time to check it and write the decision
 LIMIT_MARGIN_SECONDS = 0.25  # no wait ends later than this before the host's timeout, measured from process start
 POST_GRACE_SECONDS = 0.5  # after the hard limit the post-delivery work gets this long, still inside the host timeout
 NOTICE_IO_MIN_SECONDS = 0.25  # and at least this long, even when the clock is already past its limit
@@ -135,7 +147,7 @@ STDIN_TIMEOUT_SECONDS = 5.0  # a host writes the event at once; a silent standar
 HARD_LIMIT_BYTES = 8 * 1024 * 1024  # the most of an oversized event that is read and checked for Gemini markers
 ISOLATED_CHECK_SECONDS = 1.5  # the separate Gemini check run when another rule raised
 SHELL_CHECK_FLOOR_SECONDS = 3.0  # the shell check's budget on an idle machine (was a fixed 1.5 s before #615)
-SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: half the 10 s hook timeout, so a decision is still written
+SHELL_CHECK_CAP_SECONDS = 5.0  # the most it is ever given: a quarter of the 20 s hook timeout, so a decision is written
 DRAIN_SECONDS = 4.0  # the most time reading and checking the rest of an oversized event may take
 _COMMAND_EXPANSION = re.compile(
     r"(?m)(?:^|[;&|(`]|\b(?:env|exec|eval|do|then|else|command|nohup|sudo)\s)\s*[\"']?\$[\w{(@*#?!\\\\-]"
@@ -175,6 +187,7 @@ class EventTimeout(TimeoutError):
         self.partial = partial
 
 
+EXEMPTION_DENIAL = "exemption-write"  # a call that would change the owner's exemptions file (#1084), same shape
 SERVICE_DENIAL = "gemini-deny"  # the diagnostic and decision code of a denial by the model-service rules (#364)
 
 
@@ -189,7 +202,11 @@ class GeminiEventDeny(Exception):
 
 
 class OversizeEvent(ValueError):
-    """The hook event is over the size cap and was read to the end without a marker: logged as `input-oversize`."""
+    """The event exceeds the cap; retain only its bounded prefix."""
+
+    def __init__(self, prefix: bytes = b"") -> None:
+        super().__init__("oversized event")
+        self.prefix = prefix[:4096]
 
 
 def _json_unescape(m: re.Match[str]) -> str:
@@ -295,7 +312,7 @@ class EventScan:
         )
 
 
-def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, bool]:
+def read_event(source: EventStream, until: float | None = None, run: Run | None = None) -> tuple[bytes, bool]:
     """(the event as read, whether it is over the cap). At most MAX_BYTES + 1 bytes are kept; EventTimeout when the
     event stalls for STDIN_TIMEOUT_SECONDS, or sooner at the monotonic time `until` (the guard's shared clock)."""
     deadline = time.monotonic() + STDIN_TIMEOUT_SECONDS if source.fd is not None else 0.0
@@ -311,8 +328,111 @@ def read_event(source: EventStream, until: float | None = None) -> tuple[bytes, 
         if not chunk:
             break
         chunks.append(chunk)
+        if run is not None:
+            run.raw_prefix = (run.raw_prefix + chunk)[:4096]
         total += len(chunk)
     return b"".join(chunks), total > MAX_BYTES
+
+
+def failsafe_configured_key(env: Mapping[str, str]) -> bool:
+    """Read only a small configuration under a separate short wall-clock budget.
+
+    A timeout fails closed.
+    """
+
+    try:
+        import yaml
+
+        from safo.agentsfile import merge
+        from safo.localfiles import agents_path, local_path
+        from safo.schema import _safe_load
+
+        def read() -> bool:
+            ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
+            args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
+
+            def parse(path: Path) -> Any:
+                text = bounded_read(path, 65_536).decode("utf-8")
+                for event in yaml.parse(text):
+                    if isinstance(event, yaml.events.AliasEvent) or (
+                        isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
+                    ):
+                        raise ValueError("unsupported YAML")
+                return _safe_load(text, "agents file")
+
+            data = parse(agents_path(ctx, args))
+            local = local_path(ctx, args)
+            if os.path.lexists(local):
+                data = merge(data, parse(local))
+            return (
+                isinstance(data, dict)
+                and isinstance(data.get("hooks"), dict)
+                and data["hooks"].get("approval_method") == "key"
+            )
+
+        done, result = run_bounded(read, FAILSAFE_CONFIG_SECONDS)
+        return not done or result is True
+    except Exception:
+        return False
+
+
+def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False) -> str | None:
+    """Conservatively classify an unreadable event using only its bounded prefix."""
+    prefix = prefix[:4096]
+    depth = 0
+    index = 0
+    tool: str | None = None
+    while index < len(prefix):
+        byte = prefix[index]
+        if byte in (123, 91):
+            depth += 1
+        elif byte in (125, 93):
+            depth -= 1
+        elif byte == 34:
+            start = index
+            index += 1
+            while index < len(prefix):
+                if prefix[index] == 92:
+                    index += 2
+                    continue
+                if prefix[index] == 34:
+                    break
+                index += 1
+            if index >= len(prefix):
+                break
+            if depth == 1 and prefix[start : index + 1] == b'"tool_name"':
+                pos = index + 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                if pos >= len(prefix) or prefix[pos] != 58:
+                    break
+                pos += 1
+                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
+                    pos += 1
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(prefix[pos:].decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    break
+                if not isinstance(value, str) or tool is not None:
+                    tool = None
+                    break
+                tool = value
+        index += 1
+    if not parse_failure and tool is not None and tool not in AGENT_TOOLS and tool != "SwarmModel":
+        return None
+    try:
+        floor, _ = dispatch_hooks.approval_policy()
+        count = dispatch_hooks.enrolled_key_count()
+        if floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
+            return None
+    except Exception:
+        return "the event cannot be checked against the approval gate"
+    return "the event cannot be checked against the approval gate"
+
+
+def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
+    """Compatibility predicate for the bounded event check."""
+    return failsafe_deny(prefix, env) is not None
 
 
 def scan_event(source: EventStream | None, prefix: bytes) -> str:
@@ -350,7 +470,7 @@ def event_input(ctx: LocalContext) -> dict[str, Any]:
     """
     raw, oversize = read_event(EventStream(ctx))
     if oversize:
-        raise OversizeEvent("oversized event")
+        raise OversizeEvent(raw[:4096])
     payload = loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("invalid event")
@@ -374,13 +494,20 @@ class Run:
     failed: bool = False  # the decision could not be delivered (write or flush failed)
     deny: bool = False  # the decision that was attempted was a denial
     decide_by: float | None = None  # the decision must be written by here (monotonic)
+    wake_at: float = 0.0  # the watchdog does not fire before this: a key touch for an exemption may need the time
     limit: float | None = None  # no wait may end after here: the host timeout less LIMIT_MARGIN_SECONDS
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
+    raw_prefix: bytes = b""
     capture_text: str = ""  # Bash command only; never copied from the environment
     capture_tool: str = ""
     capture_verdict: str = "allow"
     capture_rule: str = ""
+    outage_note: str = ""
+    decision_lock: Any = field(default_factory=threading.Lock)
+    decided: threading.Event = field(default_factory=threading.Event)
+    watchdog_done: threading.Event | None = None  # set up only when the watchdog claims the line
+    watchdog_code: int = EXIT_BLOCK
 
 
 hard_exit: Callable[[int], None] = os._exit
@@ -396,7 +523,9 @@ def exit_code(run: Run) -> int:
         return EXIT_BLOCK if run.deny else EXIT_OK
     if not run.failed:
         return EXIT_OK
-    return EXIT_BLOCK if run.deny else EXIT_NOT_DELIVERED
+    if run.deny:
+        return EXIT_BLOCK
+    return EXIT_NOT_DELIVERED if watchdog_potential(run.raw_prefix) else EXIT_OK
 
 
 def write_all(stream: Any, text: str) -> bool:
@@ -412,7 +541,18 @@ def write_all(stream: Any, text: str) -> bool:
     return True
 
 
-def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
+class EmitResult(Enum):
+    DELIVERED = auto()
+    LOST_RACE = auto()
+    FAILED = auto()
+
+    def __bool__(self) -> bool:
+        return self is EmitResult.DELIVERED
+
+
+def emit(
+    ctx: LocalContext, run: Run, data: dict[str, Any], *, watchdog_done: threading.Event | None = None
+) -> EmitResult:
     """Write the whole line and flush it, in a worker thread that the main thread waits for until `decide_by` (and never
     past run.limit). A reader that never drains a full pipe cannot hold the decision past the host's timeout: at the
     deadline the line counts as undelivered, and the entry ends the process with the exit code of an undelivered
@@ -420,10 +560,24 @@ def emit(ctx: LocalContext, run: Run, data: dict[str, Any]) -> bool:
     no time to try: nothing is waited for or written (`run.expired`), and the exit code is 2 for a denial and 0
     otherwise (the allow is silent). A failed or short write is the same undelivered decision. After the first attempt
     nothing else is ever written, so a truncated line is never followed by a second object. The guard writes nothing to
-    standard error and never changes flags on a shared file description."""
+    standard error on delivery failure only and never changes flags on a shared file description."""
+    if run.outage_note and data.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
+        hook = data.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
+        context = hook.get("additionalContext", "")
+        hook["additionalContext"] = f"{context} {run.outage_note}" if context else run.outage_note
     text = output.line(json.dumps(data)) + "\n"
-    run.attempted = True
-    run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+    with run.decision_lock:
+        if run.attempted or run.decided.is_set():
+            return EmitResult.LOST_RACE
+        run.watchdog_done = watchdog_done
+        run.attempted = True
+        run.deny = data.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+        run.decided.set()
+    return EmitResult.DELIVERED if write_decision(ctx, run, text) else EmitResult.FAILED
+
+
+def write_decision(ctx: LocalContext, run: Run, text: str) -> bool:
+    """Write an already claimed decision with the existing deadline."""
     left = (run.decide_by - time.monotonic()) if run.decide_by is not None else APPEND_LOCK_TIMEOUT + 1.0
     if left <= 0:
         run.expired = True
@@ -460,7 +614,10 @@ def diagnostic(
     run = run or Run()
     folder = state_dir(ctx.env)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
-    if code == SERVICE_DENIAL:  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
+    if code in (
+        SERVICE_DENIAL,
+        EXEMPTION_DENIAL,
+    ):  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
         record = log_record(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
         denial: dict[str, Any] = {
             "hookEventName": event,
@@ -502,7 +659,8 @@ def emit_then_persist(
     - if a pre-decision worker overran and was left running (`run.overran`), the process ENDS at once through hard_exit:
       nothing more is started, so the left-behind worker cannot resume and write anything;
     - otherwise the audit and decision writes (refresh the binding's age, clear the marker whose notice was in the
-      line, claim the probe notice, append the log, record a failed append) run in ONE worker that the main thread waits
+      line after a successful append, claim the probe notice, append the log, record a failed append) run in ONE worker
+      that the main thread waits
       for only until just past the hard limit; if it is not done by then the process ENDS through hard_exit. A call
       that is blocked then can never resume, and none is started after the exit. The append waits no longer than the
       setting and never past `run.hard`. A failed or skipped append leaves a marker that the next guard run reports; it
@@ -517,9 +675,6 @@ def emit_then_persist(
         if refresh is not None:  # keep the binding out of the prune: a hint
             with contextlib.suppress(Exception):
                 refresh_bound_repo(refresh)
-        if delivered and clear_marker is not None:  # its notice was in the delivered line
-            with contextlib.suppress(Exception):
-                clear_log_failure(folder, clear_marker)
         if delivered and claim is not None:  # the probe notice was in the delivered line
             with contextlib.suppress(Exception):
                 claim_notice(claim)
@@ -530,9 +685,12 @@ def emit_then_persist(
             if wait < MIN_LOG_WAIT_SECONDS:
                 raise TimeoutError("out of time")
             append_log(folder / guardlog.LOG_NAME, record, lock_timeout=wait)
-        except Exception:
+            if delivered and clear_marker is not None:
+                with contextlib.suppress(Exception):
+                    clear_log_failure(folder, clear_marker)
+        except Exception as exc:
             with contextlib.suppress(Exception):
-                write_log_failed(folder)
+                write_log_failed(folder, exc)
         if after_emit is not None:  # last and optional: the audit writes come first; this never changes the line
             with contextlib.suppress(Exception):
                 after_emit()
@@ -653,7 +811,7 @@ def marker_present(dfd: int) -> bool:
         return False
 
 
-def write_log_failed(folder: Path | None) -> bool:
+def write_log_failed(folder: Path | None, error: Exception | None = None) -> bool:
     """Record a failure. The first install is an atomic rename of a fresh file (new token, new inode) over the marker,
     so every failure has its own identity and an older run's clear cannot erase it. The marker name itself is never
     opened for writing. If the rename fails because something (a directory) is in the way, only that observed blocker is
@@ -669,7 +827,11 @@ def write_log_failed(folder: Path | None) -> bool:
             temp = f".{LOG_FAILED_NAME}.{os.urandom(6).hex()}"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
             try:
-                os.write(fd, f"{os.getpid()} {os.urandom(8).hex()}\n".encode())
+                kind = type(error).__name__ if type(error).__module__ == "builtins" else "Exception"
+                number = error.errno if isinstance(error, OSError) else None
+                code = errno.errorcode.get(number, "unknown") if type(number) is int else "unknown"
+                detail = f" {kind} {code}" if error is not None else ""
+                os.write(fd, f"{os.getpid()} {os.urandom(8).hex()}{detail}\n".encode())
             finally:
                 os.close(fd)
             if attempt:  # the retry never overwrites: a newer marker wins; no hard links: not recorded
@@ -691,7 +853,7 @@ def write_log_failed(folder: Path | None) -> bool:
         os.close(dfd)
 
 
-def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
+def log_failure_pending(folder: Path | None, home: Path | None = None) -> tuple[str, Ident | None] | None:
     """READ-ONLY observation of the marker: (notice, identity) or None. A usable marker gives LOG_FAILED_NOTICE; junk at
     its name (directory, FIFO, link, foreign or loose-mode file) gives LOG_MARKER_UNUSABLE. The identity is what was
     observed (from the descriptor, for an opened file). Nothing is changed here, so a worker that is left running cannot
@@ -712,12 +874,24 @@ def log_failure_pending(folder: Path | None) -> tuple[str, Ident | None] | None:
             fd = -1  # a link, or something that cannot be opened: judged by lstat below
         try:
             info = os.fstat(fd) if fd >= 0 else os.lstat(LOG_FAILED_NAME, dir_fd=dfd)
+            content = os.read(fd, 256).decode("ascii", errors="replace") if fd >= 0 and sane_marker(info) else ""
         except OSError:
             return None
         finally:
             if fd >= 0:
                 os.close(fd)
-        return (LOG_FAILED_NOTICE if sane_marker(info) else LOG_MARKER_UNUSABLE, marker_ident(info))
+        notice = LOG_FAILED_NOTICE if sane_marker(info) else LOG_MARKER_UNUSABLE
+        match = re.fullmatch(r"[0-9]+ [0-9a-f]{16} ([A-Za-z]{1,40}) ([A-Z0-9]{1,20}|unknown)\n", content)
+        if match and folder is not None:
+            normalized = Path(os.path.normpath(folder))
+            configured = Path(os.path.normpath(home)) if home is not None else None
+            if configured is not None and configured.is_absolute() and normalized.is_relative_to(configured):
+                relative = normalized.relative_to(configured)
+                location = "~" if relative == Path(".") else f"~/{relative}"
+            else:
+                location = "/".join(normalized.parts[-2:]).lstrip("/")
+            notice += f" ({match.group(1)}, {match.group(2)}; directory {location})"
+        return notice, marker_ident(info)
     finally:
         os.close(dfd)
 
@@ -780,14 +954,32 @@ class Seen:
 
 
 def decision_margin(total: float) -> float:
-    """How long before the host's timeout the decision must be out: a fifth of it, never under 2 s for a real timeout
-    (the 10 s the installed settings give is 8 s), and never more than 40% of a very small scaled one."""
-    return min(max(2.0, 0.2 * total), 0.4 * total)
+    """How long before the host's timeout the decision must be out: a tenth of it, never under 2 s for a real timeout
+    (the 20 s the installed settings give is 18 s; the former 10 s was 8 s), and never more than 40% of a very small
+    scaled one."""
+    return min(max(2.0, 0.1 * total), 0.4 * total)
+
+
+_installed_timeout: int | None = None  # what the installed entry declares, set for the life of one guard run
+
+
+def budget_total() -> float:
+    """The hook's whole budget in seconds: GUARD_TIMEOUT_SECONDS, or less when the installed entry declares less (an
+    old 10 s entry). Every deadline of a guard run is measured from this, never from the constant alone."""
+    total = float(GUARD_TIMEOUT_SECONDS)
+    return total if _installed_timeout is None else min(float(_installed_timeout), total)
 
 
 def limit_point(begun: float) -> float:
     """No wait of the guard ends after this: the host's timeout less LIMIT_MARGIN_SECONDS, from the process start."""
-    return begun + float(GUARD_TIMEOUT_SECONDS) - LIMIT_MARGIN_SECONDS
+    return begun + budget_total() - LIMIT_MARGIN_SECONDS
+
+
+def touch_point(begun: float) -> float:
+    """The latest a key touch for a one-shot exemption may end: TOUCH_TAIL_SECONDS before decide_by (20 s host timeout:
+    17 s from the process start). The decision is written by decide_by or not at all (a denial then becomes an exit
+    2 with nothing written), so a touch must end before it; the signature check after it takes a few milliseconds."""
+    return budget_points(begun)[1] - TOUCH_TAIL_SECONDS
 
 
 def budget_points(begun: float) -> tuple[float, float, float]:
@@ -798,7 +990,7 @@ def budget_points(begun: float) -> tuple[float, float, float]:
       (a tenth of a small budget) is left to compute and write the line (10 s: 7 s);
     - hard: the post-delivery work (log, markers) is waited for until here: total - 1 s (10 s: 9 s), plus
       POST_GRACE_SECONDS, which is still before the host's timeout."""
-    total = float(GUARD_TIMEOUT_SECONDS)
+    total = budget_total()
     decide_by = begun + total - decision_margin(total)
     return decide_by - min(1.0, 0.1 * total), decide_by, begun + total - LOG_MARGIN_SECONDS
 
@@ -844,7 +1036,7 @@ def bounded_reprobe(
     return (fresh if done else None), not done
 
 
-def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run) -> Seen:
+def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run: Run, home: Path | None = None) -> Seen:
     """The two state-folder operations that sit between a computed decision and its emit, under a bound: the
     first-notice flag (only when the probe is not healthy) and the marker inspection. Neither may hold a deny back
     past NOTICE_IO_CAP_SECONDS (and not past the hard limit; nothing at all once decide_by has passed). If they do
@@ -854,7 +1046,7 @@ def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run:
 
     def work() -> Seen:
         first = bool(wants_first and (path is None or notice_unclaimed(path)))
-        return Seen(first, log_failure_pending(folder))
+        return Seen(first, log_failure_pending(folder, home))
 
     done, result = run_bounded(work, budget, run)
     return result if done and result is not None else Seen(skipped=True)
@@ -874,8 +1066,42 @@ def load_config(ctx: LocalContext, args: argparse.Namespace, deadline: float, ru
     return doc
 
 
+class ApprovalUnavailable(Exception):
+    """An approval check could not be completed."""
+
+
+HOST_CLIENT_FLAG = "--host-client"
+
+
+def payload_client(payload: Mapping[str, Any], host_client: str | None = None) -> str:
+    """The antigravity-cli client only when the trusted shim passed `--host-client antigravity-cli` on the guard's own
+    command line (`host_client` is that parsed flag value).
+
+    Neither the environment nor the JSON payload can select it: a `safo_client` key on stdin and an environment variable
+    are both attacker-reachable, so a Claude Code payload can never turn on the Gemini aliases. Anything else is
+    Claude Code."""
+    del payload
+    return dispatch_hooks.ANTIGRAVITY_CLIENT if host_client == dispatch_hooks.ANTIGRAVITY_CLIENT else "claude-code"
+
+
+def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        # A missing configuration or timed-out check cannot clear inner model approvals.
+        return True
+    try:
+        policy = dispatch_hooks.approval_policy()
+    except Exception:
+        policy = ("invalid", frozenset())
+    return dispatch_hooks.potentially_gated(tool_input, doc, policy, client)
+
+
 def load_or_degrade(
-    ctx: LocalContext, args: argparse.Namespace, deadline: float, run: Run, tool_input: dict[str, Any] | None = None
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    deadline: float,
+    run: Run,
+    tool_input: dict[str, Any] | None = None,
+    client: str = "claude-code",
 ) -> AgentsFile | None:
     """The configuration, or None after the visible degraded allow: every rule else is off without a configuration.
     The Gemini rules need nothing from agents.yaml, so a brief that violates them is still denied."""
@@ -883,8 +1109,15 @@ def load_or_degrade(
         return load_config(ctx, args, deadline, run)
     except TimeoutError:
         timed_out = True
+        # On a legacy 10 s budget the loader and watchdog both wake at 7 s. A wedged
+        # Agent load must get the same denial even if the loader's join returns first.
+        if tool_input is not None and run.overran:
+            emit(ctx, run, watchdog_denial())
+            return None
     except Exception:
         timed_out = False
+    if tool_input is not None and approval_may_be_required(tool_input, None, client):
+        raise ApprovalUnavailable from None
     reasons = (
         gemini_reasons(ctx, tool_input, time.monotonic() + ISOLATED_CHECK_SECONDS if timed_out else deadline)
         if tool_input is not None
@@ -922,11 +1155,19 @@ def finish(
         data["hookSpecificOutput"]["additionalContext"] = (
             WARNING + " " + json.dumps({"health": "degraded", "diagnostic": shown})
         )
-    elif note:
+    if note:
         context = data["hookSpecificOutput"].get("additionalContext")
         data["hookSpecificOutput"]["additionalContext"] = f"{context} {note}" if context else note
     emit_then_persist(
-        ctx, run, data if out_text or notices or note else None, folder, record, clear, claim, refresh, after_emit
+        ctx,
+        run,
+        data if out_text or notices or note or run.outage_note else None,
+        folder,
+        record,
+        clear,
+        claim,
+        refresh,
+        after_emit,
     )
 
 
@@ -936,13 +1177,17 @@ GLOBAL_VALUE_OPTIONS = ("--board", "--gh-user")  # the top-level options that ta
 # compares this tuple with load_all().
 TOP_LEVEL_COMMANDS = (
     "agents-status",
+    "approve",
     "audit",
     "bootstrap",
     "card",
+    "dispatch-check",
     "doctor",
+    "exempt",
     "gemini",
     "handoff",
     "hooks",
+    "idlealarm",
     "kind",
     "lead-curve",
     "local",
@@ -961,8 +1206,10 @@ TOP_LEVEL_COMMANDS = (
     "sync",
     "usage",
     "validate",
+    "write-surface",
 )
 HOOKS_SUBCOMMANDS = (
+    "key-gate-active",
     "install",
     "probe",
     "stop",
@@ -1179,7 +1426,7 @@ GEMINI_CHECK_FAILED = "rule gemini-paid: the Gemini check failed, so the brief i
 
 SHELL_DENIAL = (
     "rule gemini-material: this shell command names {}, so it is denied; call Gemini only through the wrapper; "
-    "see docs/gemini.md"
+    "for issue or PR text, use --body-file or a single-quoted body; see docs/gemini.md"
 )
 
 
@@ -1190,7 +1437,11 @@ def gemini_reasons(ctx: LocalContext, tool_input: dict[str, Any], deadline: floa
         from safo.geminibrief import findings  # deferred: it loads the Gemini mode, which the entry must not at import
 
         found = findings(
-            prompt if isinstance(prompt, str) else "", approval_checker(ctx), private_terms_provider, deadline
+            prompt if isinstance(prompt, str) else "",
+            approval_checker(ctx),
+            private_terms_provider,
+            deadline,
+            prose=True,  # #1059: an Agent prompt is text, never run; only a Bash command is executed
         )
     except Exception:
         return GEMINI_CHECK_FAILED
@@ -1243,6 +1494,146 @@ def shell_vendor_check(payload: dict[str, Any], limit: float | None = None) -> N
         raise GeminiEventDeny(SERVICE_DENIAL, SHELL_DENIAL.format(found))
 
 
+def outage_reminder(state: dict[str, Any] | None, max_age: int, now: float) -> str:
+    """Remind on each call only while a fresh probe confirms an outage."""
+    if state is None or state_health(state, max_age, now) != "healthy" or state["reachable"]:
+        return ""
+    age = int(now - state["ts"])
+    return (
+        f"Local LLM: NOT SEEN (state {age} seconds old). Tell the owner before troubleshooting or a workaround; "
+        'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
+    )
+
+
+def quiet_outage_reminder(
+    ctx: LocalContext, args: argparse.Namespace, payload: dict[str, Any], deadline: float, run: Run
+) -> str:
+    """Return a reminder only when the optional reads confirm a fresh outage."""
+
+    def lookup() -> str:
+        folder = state_dir(ctx.env)
+        if folder is None:
+            return ""
+        doc = load_agents_for(ctx, args)
+        if doc is None:
+            return ""
+        path = state_path(folder, session_id(payload), doc)
+        state = read_state(path)
+        return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
+
+    remaining = deadline - time.monotonic()
+    budget = min(OUTAGE_REMINDER_BUDGET_SECONDS, max(0.0, remaining) / 3)
+    if budget <= 0 or remaining - budget < 0.1:
+        return ""
+    try:
+        done, note = run_bounded(lookup, budget, run)
+        return note if done and note is not None else ""
+    except Exception:
+        return ""
+
+
+def refuse_exemption_write(ctx: LocalContext, payload: dict[str, Any]) -> None:
+    """Deny a tool call that would change the owner's exemptions file (#1084). Defense in depth only: an exemption
+    counts only when an enrolled key signed it (a touch the owner makes), so a failure of this check allows the call."""
+    if payload.get("tool_name") not in (BASH_TOOL, "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return
+    try:
+        from safo import exemptions  # deferred: nothing is loaded for a call this does not concern
+
+        refused = exemptions.writes_exemptions(payload, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, exemptions.FILE_WRITE_DENIAL)
+
+
+def refuse_oversized_exemption_write(ctx: LocalContext, raw: bytes) -> None:
+    """An event over the size cap that is a Bash call naming the owner's exemptions files is denied, not let through on
+    the degraded path. Same defense in depth as `refuse_exemption_write`: its own failure allows the call."""
+    if len(raw) <= MAX_BYTES:
+        return
+    try:
+        from safo import exemptions
+
+        refused = exemptions.oversized_event_refusal(raw, ctx.env)
+    except Exception:
+        return
+    if refused:
+        raise GeminiEventDeny(EXEMPTION_DENIAL, refused)
+
+
+def apply_exemptions(
+    ctx: LocalContext,
+    tool_input: dict[str, Any],
+    verdict: Any,
+    decide_by: float,
+    touch_by: float | None = None,
+    run: Run | None = None,
+) -> tuple[Any, tuple[str, ...], list[tuple[str, str]]]:
+    """The verdict less the rules an owner-signed exemption covers, the rules it covered, and the notices (text, code).
+    Any failure leaves the verdict as it was and says so: an exemption can only remove a finding, never add one."""
+    try:
+        from safo import exempt_touch, exemptions
+
+        prompt = tool_input.get("prompt")
+        today = ctx.now.astimezone(dt.UTC).date()
+        model, kind = tool_input.get("model"), tool_input.get("subagent_type")
+        until = touch_by if touch_by is not None else decide_by
+        found: list[Any] = []
+
+        def ask(payload: str, label: str, timeout: float) -> str | None:
+            needed = dispatch_hooks.GUARD_TIMEOUT_SECONDS
+            if _installed_timeout is not None and _installed_timeout < needed:  # never start a prompt that cannot end
+                raise exemptions.TouchRefused(
+                    f"the installed guard hook allows {_installed_timeout} s, not the {needed} s a key touch needs; "
+                    f'set "timeout": {needed} on the guard hook and "env": {{"SAFO_GUARD_TIMEOUT": "{needed}"}} in '
+                    "settings.json (safo hooks status shows it)"
+                )
+            return exempt_touch.sign(ctx, payload, label, timeout)
+
+        if run is not None:  # the watchdog waits for the touch, but never past the point the decision is due
+            run.wake_at = max(run.wake_at, min(until + EXEMPT_JOIN_GRACE_SECONDS + 0.25, decide_by - 0.25))
+
+        def work() -> None:
+            try:
+                found.append(
+                    exemptions.apply(
+                        verdict,
+                        prompt if isinstance(prompt, str) else "",
+                        ctx.env,
+                        today,
+                        deadline=decide_by - 1.0,
+                        model=model if isinstance(model, str) else "",
+                        subagent_type=kind if isinstance(kind, str) else "",
+                        now=ctx.now,
+                        touch=ask,
+                        touch_deadline=until,
+                    )
+                )
+            except Exception:
+                found.append(None)
+
+        # The whole exemption path runs in a worker the guard waits for only until the touch deadline plus a short
+        # grace: whatever blocks in it (a key scan, a signer, a lock), the guard still writes its denial in time.
+        worker = threading.Thread(target=work, name="safo-exemptions", daemon=True)
+        worker.start()
+        worker.join(max(0.0, until - time.monotonic()) + EXEMPT_JOIN_GRACE_SECONDS)
+        if worker.is_alive():
+            if run is not None:
+                run.overran = True  # emit the original decision and exit without persistence
+            raise TimeoutError("the exemptions worker overran")
+        if not found or found[0] is None:
+            raise TimeoutError("the exemptions check did not finish")
+        result = found[0]
+        return result.verdict, result.exempted, list(result.notices)
+    except Exception:
+        return (
+            verdict,
+            (),
+            [("SAFO exemptions: the exemptions check failed, so no exemption applies", "exemption-ignored")],
+        )
+
+
 def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = None, run: Run | None = None) -> None:
     # The hook's whole budget is GUARD_TIMEOUT_SECONDS from the start of the process; lookups get what is left of it
     # less a margin, so the decision is always written before the host gives up on the hook.
@@ -1262,9 +1653,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     source = EventStream(ctx)
     raw = b""
     try:
-        raw, oversize = read_event(source, deadline)
+        raw, oversize = read_event(source, deadline, run)
         if oversize:
-            raise OversizeEvent("oversized event")
+            raise OversizeEvent(raw[:4096])
         payload = loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("invalid event")
@@ -1282,9 +1673,11 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             raise GeminiEventDeny("input-oversize", _TOO_LARGE) from None
         if found == "slow":
             raise GeminiEventDeny("input-oversize", _UNVERIFIABLE) from None
+        refuse_oversized_exemption_write(ctx, raw)
         raise
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
+    refuse_exemption_write(ctx, payload)
     if payload.get("tool_name") == BASH_TOOL:
         tool_input = payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -1298,16 +1691,42 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             run.capture_rule = err.code
             raise
         lead_wait(ctx, args, payload, deadline, run)
+        if not run.attempted:
+            run.outage_note = quiet_outage_reminder(ctx, args, payload, deadline, run)
+            if run.outage_note:
+                emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+        return
+    client = payload_client(payload, getattr(args, "host_client", None))
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
+        tool_input = payload.get("tool_input")
+        if payload.get("hook_event_name") != "PreToolUse" or not isinstance(tool_input, dict):
+            raise ApprovalUnavailable
+        try:
+            switch_doc = load_config(ctx, args, deadline, run)
+            denial = dispatch_hooks.antigravity_model_denial(
+                switch_doc, [tool_input.get("model")], dispatch_hooks.approval_policy()
+            )
+        except Exception:
+            raise ApprovalUnavailable from None
+        if denial is not None:
+            emit(ctx, run, json.loads(guard_output("deny", denial)))
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
     if payload.get("hook_event_name") != "PreToolUse" or not isinstance(payload.get("tool_input"), dict):
         raise ValueError("invalid dispatch")
-    session = session_id(payload)
+    try:
+        session = session_id(payload)
+    except ValueError:
+        if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in payload["tool_input"]:
+            raise ApprovalUnavailable from None
+        raise
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    doc = load_or_degrade(ctx, args, deadline, run, payload["tool_input"])  # None after the visible degraded allow
+    doc = load_or_degrade(
+        ctx, args, deadline, run, payload["tool_input"], client
+    )  # None after the visible degraded allow
     if doc is None:
         return
     # A load that finished but used the budget leaves no time for the optional lookups: they are skipped (the re-probe
@@ -1356,7 +1775,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             first_probe = False
     if slow:
         state, health, first_probe = None, "unknown", False
-    # A stale (not refreshed) or unknown state disables ONLY the local-step rule, keeping model/approval checks.
+    # Unknown health stands down the local-step rule; model checks remain active.
     reachable = health == "healthy" and state is not None and state["reachable"] is True
 
     def remaining() -> float:
@@ -1378,28 +1797,60 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         return bound
 
     try:
-        verdict = check_dispatch(
-            doc,
-            payload["tool_input"],
-            reachable,
-            resolve,
-            repo,
-            approval_check=approval_checker(ctx),
-            terms=private_terms_provider,
-            deadline=deadline,
-        )
+
+        def check() -> Verdict:
+            return check_dispatch(
+                doc,
+                payload["tool_input"],
+                reachable,
+                resolve,
+                repo,
+                approval_check=approval_checker(ctx),
+                terms=private_terms_provider,
+                deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
+                confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
+                client=client,
+            )
+
+        if approval_may_be_required(payload["tool_input"], doc, client):
+            done, result = run_bounded(
+                check,
+                max(0.0, min(decide_by - 1.5, begun + 0.6 * budget_total()) - time.monotonic()),
+                run,
+            )
+            if not done or result is None:
+                raise ApprovalUnavailable
+            verdict = result
+        else:
+            verdict = check()
     except Exception:
+        if approval_may_be_required(payload["tool_input"], doc, client):
+            raise ApprovalUnavailable from None
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a
         # failure elsewhere can never cancel a denial: a violation is denied, a clean brief is the degraded allow.
         reasons = gemini_reasons(ctx, payload["tool_input"], time.monotonic() + ISOLATED_CHECK_SECONDS)
         if reasons:
             raise GeminiEventDeny("unexpected", reasons) from None
         raise
+    exempt_notices: list[tuple[str, str]] = []
+    exempted: tuple[str, ...] = ()
+    if verdict.rules:  # nothing is read, imported or verified for a clean brief
+        verdict, exempted, exempt_notices = apply_exemptions(
+            ctx, payload["tool_input"], verdict, decide_by, touch_point(begun), run
+        )
     decision = decide(verdict, mode)
+    if decision == "allow":
+        run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
     run.deny = decision == "deny"  # known from here on: an unexpected failure before the emit must still block
     # One visible notice per session for a probe that cannot be trusted; every dispatch is still logged with its health.
     # No state I/O at all after a slow state folder.
-    seen = Seen() if slow else read_notices(folder, path, health != "healthy", run)
+    seen = (
+        Seen()
+        if slow or run.overran
+        else read_notices(
+            folder, path, health != "healthy", run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None
+        )
+    )
     marker = seen.marker
     # Every applicable notice goes in the line, highest priority first; the marker is cleared only once its notice is
     # in a delivered line, so a higher-priority notice never consumes it.
@@ -1420,6 +1871,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         notices.append((probe_code, "probe"))  # the log's enum has one probe code; the notice is specific
     output = guard_output(decision, verdict)
     note = ""
+    # An exemption that applied is information, not a fault: it goes in the context line; a file or entry that was
+    # ignored is a fault of the owner's file and is shown as a notice (lowest priority).
+    notices.extend(item for item in exempt_notices if item[1] != "exempted")
+    exempt_note = "; ".join(text for text, code in exempt_notices if code == "exempted")
     if first_probe and not notices:
         note = (
             "SAFO: no saved probe for this configuration (agents.yaml was edited mid-session, or this session has no "
@@ -1427,10 +1882,17 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             "configuration: until the next session start no repository is exempt, and a brief without an open issue "
             "line is flagged."
         )
+    if exempt_note:
+        note = f"{note} {exempt_note}".strip()
     code = notices[0][1] if notices else ""
     record = log_record(
         when, decision, mode, verdict, reachable, "degraded" if mode_state != "healthy" else health, code
     )
+    if exempted:  # the row names the rules that were exempted too, so the owner can see each one fire
+        record["rules"] = [*record["rules"], *exempted]
+        if code:
+            record["notice_diagnostic"] = code
+        record["diagnostic"] = "exempted"
     finish(
         ctx,
         run,
@@ -1499,7 +1961,11 @@ def lead_wait(
     run.capture_verdict = decision
     run.capture_rule = LEAD_WAITS
     run.deny = decision == "deny"
-    seen = Seen() if slow else read_notices(folder, path, False, run)  # bounded; none after a slow state folder
+    seen = (
+        Seen()
+        if slow
+        else read_notices(folder, path, False, run, Path(ctx.env["HOME"]) if ctx.env.get("HOME") else None)
+    )  # bounded; none after a slow state folder
     marker = seen.marker
     notices: list[tuple[str, str]] = []
     if mode_state == "slow":
@@ -1557,7 +2023,73 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
         guardcapture.FAILURES.add()
 
 
+def watchdog_potential(prefix: bytes) -> bool:
+    """Classify only a complete, strictly decoded bounded event; ambiguity is gated."""
+    try:
+        payload = loads(prefix[:4096])
+        if not isinstance(payload, dict):
+            return True
+        tool = payload.get("tool_name")
+        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS or tool == "SwarmModel"
+    except (ValueError, UnicodeError):
+        return True
+
+
+WATCHDOG_ENABLED = True
+
+
+def watchdog_denial() -> dict[str, Any]:
+    verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+    return cast("dict[str, Any]", json.loads(guard_output("deny", verdict)))
+
+
+def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
+    """Enforce the whole-run deadline without consulting policy or storage."""
+    if not WATCHDOG_ENABLED:
+        return
+    decide_by = run.decide_by if run.decide_by is not None else begun
+    wake = min(decide_by - 1.0, begun + 0.7 * budget_total())
+
+    def watch() -> None:
+        while True:
+            target = max(wake, run.wake_at)  # an exemption's key touch may move it later, never past decide_by
+            if run.decided.wait(max(0.0, target - time.monotonic())):
+                return
+            if time.monotonic() >= max(wake, run.wake_at):
+                break
+        if not watchdog_potential(run.raw_prefix):
+            return
+        done = threading.Event()
+        result = emit(ctx, run, watchdog_denial(), watchdog_done=done)
+        if result is EmitResult.LOST_RACE:
+            return
+        run.watchdog_code = 0 if result is EmitResult.DELIVERED else EXIT_BLOCK
+        done.set()
+        if result is EmitResult.FAILED:
+            delivery_warning(ctx)
+        hard_exit(run.watchdog_code)
+
+    threading.Thread(target=watch, daemon=True, name="safo-guard-watchdog").start()
+
+
+def delivery_warning(ctx: LocalContext) -> None:
+    """Best-effort fixed message; a broken error stream cannot prevent blocking."""
+    with contextlib.suppress(Exception):
+        if ctx.err is not None:
+            ctx.err.write("safo guard: decision could not be written, blocked\n")
+            ctx.err.flush()
+
+
 def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
+    global _installed_timeout
+    _installed_timeout = installed_guard_timeout(ctx.env)
+    try:
+        return _run_guard(ctx, args, begun, run)
+    finally:
+        _installed_timeout = None
+
+
+def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None = None, run: Run | None = None) -> int:
     begun = time.monotonic() if begun is None else begun
     run = run or Run()
     _, run.decide_by, run.hard = budget_points(begun)
@@ -1565,8 +2097,18 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
     code = ""
     deny = ""
     check_ms: int | None = None
+    start_watchdog(ctx, run, begun)
     try:
         guard(ctx, args, begun, run)
+    except ApprovalUnavailable:
+        if not run.attempted:
+            try:
+                when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
+                verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+                record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "degraded")
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
     except GeminiEventDeny as err:
         code, deny, check_ms = err.code, err.reason, err.check_ms
     except TimeoutError:
@@ -1575,8 +2117,24 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
         code = "input-oversize"
     except (ValueError, UnicodeError):
         code = "input-parse"
-    except Exception:
+    except (Exception, KeyboardInterrupt, SystemExit):
         code = "unexpected"
+    if code and not deny and not run.attempted:
+        env = dict(ctx.env)
+        if getattr(args, "agents", ""):
+            env["SAFO_AGENTS"] = args.agents
+        if getattr(args, "agents_local", ""):
+            env["SAFO_AGENTS_LOCAL"] = args.agents_local
+        reason = failsafe_deny(run.raw_prefix, env, parse_failure=code == "input-parse")
+        if reason:
+            try:
+                verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)
+                record = log_record(
+                    ctx.now.strftime("%Y-%m-%dT%H:%M:%S"), "deny", read_mode(ctx.env), verdict, False, "degraded"
+                )
+                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+            except Exception:
+                run.failed = True
     if code and not run.attempted:  # once any byte of a decision was attempted, nothing else is ever written
         if run.deny:
             run.failed = True  # a denial was computed but cannot be delivered: block on the exit code, say nothing else
@@ -1586,7 +2144,19 @@ def run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None =
             except Exception:
                 run.failed = True
     capture_after_verdict(ctx, args, run)
-    return exit_code(run)
+    # Close the race with a watchdog still classifying the event. If it claimed the
+    # line, guard_process must not terminate its writer before the flush completes.
+    with run.decision_lock:
+        run.decided.set()
+        done = run.watchdog_done
+    if done is not None:
+        if not done.wait(max(0.0, min(run.decide_by, run.limit) - time.monotonic())):
+            return EXIT_BLOCK
+        return run.watchdog_code
+    result = exit_code(run)
+    if result == EXIT_BLOCK and (run.failed or run.expired):
+        delivery_warning(ctx)
+    return result
 
 
 process_started: float | None = None
@@ -1604,7 +2174,7 @@ def process_begun(now: float) -> float:
     """Where the guard's budget starts: the process start when the real entry armed the clock and that start is recent
     (under one whole budget old), otherwise now (a test calling main() in a long-lived process)."""
     started = process_started
-    if started is not None and 0.0 <= now - started <= float(GUARD_TIMEOUT_SECONDS):
+    if started is not None and 0.0 <= now - started <= budget_total():
         return started
     return now
 
@@ -1802,14 +2372,16 @@ def hook_command(args: argparse.Namespace, subcommand: str) -> str:
             command = "python3 -m safo.guard"
         else:
             command = str(Path(launcher[0]).with_name("safo-guard"))
-            try:
-                regular = stat.S_ISREG(os.stat(command).st_mode)
-            except OSError:
-                regular = False
-            if not regular or not os.access(command, os.X_OK):
-                raise ConfigError(
-                    "--command: no safo-guard executable beside that safo; reinstall safo so the console script exists"
-                )
+            for sibling in (command, str(Path(launcher[0]).with_name("safo-merge-hint"))):
+                try:
+                    regular = stat.S_ISREG(os.stat(sibling).st_mode)
+                except OSError:
+                    regular = False
+                if not regular or not os.access(sibling, os.X_OK):
+                    name = Path(sibling).name
+                    raise ConfigError(
+                        f"--command: no {name} executable beside that safo; reinstall safo so the console script exists"
+                    )
     else:
         command = f"{args.command} hooks {subcommand}"
     for flag, value in (("--agents", args.agents), ("--agents-local", args.agents_local)):
@@ -1882,10 +2454,74 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
     return "mixed (both forms; run `safo hooks install` to migrate)" if found else "absent (run `safo hooks install`)"
 
 
+def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
+    """Report whether the installed key gate is active without reading approvals."""
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        floor, _models = dispatch_hooks.approval_policy()
+        if floor == "key" and method == "token":
+            method = "key"
+        if floor == "invalid":
+            reason = "approval policy is invalid"
+        elif method != "key":
+            reason = "key method is not configured"
+        elif not installed_form(ctx, args).startswith(("new ", "legacy ", "mixed ")):
+            reason = "dispatch guard is not installed"
+        elif count is None or count <= 0:
+            reason = "key roster is unreadable or empty"
+        else:
+            output.write(sys.stdout, "key-gate-active: yes")
+            return 0
+    except Exception:
+        reason = "key gate could not be checked"
+    output.write(sys.stderr, f"key gate inactive: {reason}")
+    return 1
+
+
 def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        floor, _ = dispatch_hooks.approval_policy()
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        downgrade = floor == "key" and method == "token"
+        if downgrade:
+            method = "key"
+        ctx.say(
+            f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
+            f"downgrade={'yes' if downgrade else 'no'}"
+        )
+    except (OSError, ValueError, ConfigError):
+        ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
+    given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
+    try:
+        _matches, text = guard_timeout_report(read_settings(given.resolve()), ctx.env)
+        ctx.say(f"  guard timeout: {text}")
+    except (ConfigError, OSError, AttributeError, TypeError):
+        ctx.say("  guard timeout: unknown (settings unreadable)")
+    try:
+        settings = read_settings(given.resolve())
+        groups = settings.get("hooks", {}).get("PreToolUse", [])
+        installed = any(
+            group.get("matcher") == "Bash"
+            and any(
+                entry.get("type") == "command"
+                and isinstance(entry.get("command"), str)
+                and merge_hint_signature(entry["command"]) is not None
+                for entry in group.get("hooks", [])
+                if isinstance(entry, dict)
+            )
+            for group in groups
+            if isinstance(group, dict)
+        )
+        ctx.say(f"  merge hint: {'installed' if installed else 'absent'}")
+    except (ConfigError, OSError, AttributeError, TypeError):
+        ctx.say("  merge hint: unknown (settings unreadable)")
     # No session supplied: report unknown; never pick another session's cached state.
     if not args.session:
         ctx.say("  local LLM probe: unknown (supply --session and matching --agents)")
@@ -1934,6 +2570,7 @@ ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "stop": run_stop,
     "mode": run_mode,
     "status": run_status,
+    "key-gate-active": run_key_gate_active,
     "capture-status": run_capture_status,
     "capture-wipe": run_capture_wipe,
 }
@@ -1969,6 +2606,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add_agents_arguments(status)
     status.add_argument("--settings", default="", help="the settings file to inspect (default ~/.claude/settings.json)")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
+    key_gate = sub.add_parser("key-gate-active", help="check whether the key dispatch gate is active")
+    add_agents_arguments(key_gate)
+    key_gate.add_argument("--settings", default="", help="the settings file to inspect")
     capture_status = sub.add_parser("capture-status", help="print capture file, record and byte counts only")
     add_agents_arguments(capture_status)
     capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")

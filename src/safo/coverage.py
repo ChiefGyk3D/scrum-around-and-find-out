@@ -73,9 +73,15 @@ def not_configured(board: Board) -> list[str]:
     return notes
 
 
-def tracked_query(count: int) -> str:
+def tracked_query(count: int, kind_index: int | None = None) -> str:
     declarations = "".join(f", $t{i}: String!" for i in range(count))
     selections = "".join(f"\n      t{i}: fieldValueByName(name: $t{i}) {{ __typename }}" for i in range(count))
+    if kind_index is not None:
+        selections = selections.replace(
+            f"t{kind_index}: fieldValueByName(name: $t{kind_index}) {{ __typename }}",
+            f"t{kind_index}: fieldValueByName(name: $t{kind_index}) "
+            "{ __typename ... on ProjectV2ItemFieldSingleSelectValue { name } }",
+        )
     return f"""query TrackedItems($id: ID!, $endCursor: String{declarations}) {{
   node(id: $id) {{ ... on ProjectV2 {{ items(first: 100, after: $endCursor) {{
     pageInfo {{ hasNextPage endCursor }}
@@ -86,14 +92,25 @@ def tracked_query(count: int) -> str:
 }}"""
 
 
+class TrackedValues(dict[str, set[str]]):
+    """Presence mapping with optional single-select Kind names."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kinds: dict[str, str] = {}
+
+
 def read_tracked(client: Client, board: Board, live: LiveBoard) -> dict[str, set[str]]:
     """Card id -> the labels (Kind, Epic, Effort) that hold a value. Empty when the board configures none."""
     names = tracked_names(board)
     if not names:
         return {}
     variables: JSON = {"id": live.id, **{f"t{i}": name for i, (_, name) in enumerate(names)}}
-    held: dict[str, set[str]] = {}
-    for node in client.nodes(tracked_query(len(names)), variables, ("node", "items"), ("id",)):
+    held = TrackedValues()
+    kind_index = next((i for i, (label, _) in enumerate(names) if label == "Kind"), None)
+    if not board.rules.tracking.effort_exempt_kinds:
+        kind_index = None
+    for node in client.nodes(tracked_query(len(names), kind_index), variables, ("node", "items"), ("id",)):
         item_id = node.get("id")
         if not isinstance(item_id, str) or not item_id:
             raise MalformedDataError("TrackedItems: a card has no id")
@@ -106,6 +123,8 @@ def read_tracked(client: Client, board: Board, live: LiveBoard) -> dict[str, set
                 if not isinstance(node[key], dict):
                     raise MalformedDataError(f"TrackedItems: the {label} value is not an object")
                 present.add(label)
+                if i == kind_index and isinstance(node[key].get("name"), str):
+                    held.kinds[item_id] = node[key]["name"]
         held[item_id] = present
     return held
 
@@ -226,7 +245,21 @@ def card_findings(
             continue  # work of a repository board.yaml does not list is none of our business
         label = f"{c.repo}#{c.number}" if c else f"card {item.id}"
         have = held.get(item.id, set())
-        out += [f"MISSING {field_name} on {label}" for kind, field_name in names if kind not in have]
+        tracking = board.rules.tracking
+        closed_exempt = (
+            tracking.effort_exempt_closed
+            and c is not None
+            and not c.draft
+            and ((c.kind == "issue" and c.state == "closed") or (c.kind == "pr" and c.state in ("closed", "merged")))
+        )
+        kinds = getattr(held, "kinds", {})
+        kind_exempt = kinds.get(item.id) in tracking.effort_exempt_kinds
+        exempt = closed_exempt or kind_exempt
+        out += [
+            f"MISSING {field_name} on {label}"
+            for kind, field_name in names
+            if kind not in have and not (kind == "Effort" and exempt)
+        ]
         # A draft has no title rule or repository to ask; the plan already fills Area where a rule applies.
         if c is not None and area_configured and item.area is None and area_for(repos[c.repo.lower()], c) is None:
             out.append(f"MISSING Area on {label}: no area rule or default applies, set it by hand")

@@ -5,13 +5,14 @@ reasons."""
 from __future__ import annotations
 
 import io
+import os
 import re
 import time
 from pathlib import Path
 
 import pytest
 
-from safo import idea_gate
+from safo import idea_gate, idea_gate_io
 from safo import idea_gate_routes as routes
 from safo.errors import SafoError
 from test_idea_gate import Fakes
@@ -60,7 +61,7 @@ def test_the_lookup_comes_immediately_before_the_create_and_again_right_after_fo
     assert flips.events == ["lookup", "lookup", "create", "lookup"]
 
 
-def test_plain_product_work_is_looked_up_before_the_create_only(tmp_path: Path) -> None:
+def test_plain_product_work_is_looked_up_twice_before_the_create(tmp_path: Path) -> None:
     f = Fakes(tmp_path)
     flips = Flips(f, False)
     assert file_with(f, flips)[0] == 0
@@ -87,9 +88,10 @@ def test_a_repo_that_goes_public_during_the_create_is_reported_loudly_and_record
 
 def test_work_that_is_not_private_workflow_is_not_flagged_when_the_repo_goes_public(tmp_path: Path) -> None:
     f = Fakes(tmp_path)
-    flips = Flips(f, False)
-    assert file_with(f, flips, "--class", "product")[0] == 0
-    assert flips.events.count("lookup") == 2  # no look after the create: nothing private could have been exposed
+    flips = Flips(f, False, False, True)  # public after the second lookup
+    code, _, err = file_with(f, flips, "--class", "product")
+    assert code == 0 and "EXPOSED" not in err
+    assert flips.events == ["lookup", "lookup", "create"]
 
 
 def test_a_failed_lookup_after_the_create_names_the_url_and_exits_2(tmp_path: Path) -> None:
@@ -241,3 +243,32 @@ def test_the_first_valid_reason_line_is_enough(tmp_path: Path) -> None:
     f = Fakes(tmp_path)
     body = "public-ok: TODO\npublic-ok: generic security tracking only"
     assert file_in(f, lambda r: True, "--allow-public", "--class", "homelab", body=body)[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("answers", "title", "code", "expected"),
+    [
+        ((False, False), "hello", 0, [("pending", None), ("committed", None)]),
+        ((False, True), "hello", 0, [("pending", None), ("routed", "public-product"), ("committed", None)]),
+        ((False, True), "proxmox", 1, [("pending", None), ("routed", "refused")]),
+        ((True, True), "hello", 0, [("routed", "public-product"), ("pending", None), ("committed", None)]),
+        ((False, SafoError("lookup failed")), "hello", 2, [("pending", None)]),
+    ],
+)
+def test_visibility_sequence_records_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answers: tuple[bool | Exception, ...],
+    title: str,
+    code: int,
+    expected: list[tuple[str, str | None]],
+) -> None:
+    monkeypatch.setattr(
+        idea_gate_io, "open_ledger", lambda path: os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    )
+    f = Fakes(tmp_path)
+    flips = Flips(f, *answers)
+    assert file_with(f, flips, title=title)[0] == code
+    assert len(f.created) == (1 if code == 0 else 0)
+    assert flips.events.count("lookup") == 2
+    assert [(r["state"], r.get("outcome")) for r in ledger_records(f)] == expected

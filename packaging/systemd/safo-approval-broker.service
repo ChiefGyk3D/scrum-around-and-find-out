@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Installed by root by later child 6; this code never installs these files.
+# The installer pins the interpreter.
+[Unit]
+Description=SAFO approval broker
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Sockets=safo-approval-broker-clients.socket safo-approval-broker-approver.socket
+User=safo-approval-broker
+Group=safo-approval-broker
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+TimeoutStopSec=10
+Restart=on-failure
+ExecStart=/usr/bin/python3 -m safo.approvalbroker

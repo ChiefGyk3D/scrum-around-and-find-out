@@ -97,7 +97,12 @@ paths = ["infra", "ops/runner"]                      # path segments
 [classes."radio"]                                       # a new class: repo is required
 repo = "ChiefGyk3D/radio-notes"
 keywords = ["sdr", "meshtastic"]
+
+[repos."ChiefGyk3D/example-product"]
+product_terms = ["runner", "prompt"]
 ```
+
+A listed product term stops counting as a private keyword only when filing into that same working repo. Path hints still count. The refusal names the remaining matched keywords and paths, up to 20 terms. At most 32 repos may have product terms.
 
 Every class except `product` is always private, and the file cannot say otherwise: a `private` key (any value), an unknown key such as `visibility`, or a class that is not a table is refused with exit 2, so the file cannot turn the public-repo refusal off. `product` takes no `repo`. At most 32 classes and 200 terms per list.
 
@@ -130,8 +135,9 @@ without a variation selector pass. A private target is not affected. A public ta
 
 The target can still turn public between a lookup and the create. The window is made as small as it can be, not closed:
 after the decision and the `pending` record, `safo-file` looks the repo up once more immediately before `gh issue create`
-(a repo that is public by then needs the same decision, else exit 1), and for private-workflow work looks once more
-immediately after it. If the repo is public then, the output has a loud `EXPOSED` line naming the issue URL, the ledger
+(a repo that is public by then needs the same decision, else exit 1), and for private-workflow work in a target still private at that point looks once more
+immediately after it. A target that becomes public before creation gets the same recorded public decision before filing.
+If the repo is public at the post-create lookup and the decision for that work would refuse a public target, the output has a loud `EXPOSED` line naming the issue URL, the ledger
 gets a `routed` record with `outcome` `exposed`, and the exit is 2, so the owner can close or edit the issue. If that last
 lookup fails, the URL is printed with a note that visibility could not be checked (exit 2). A flip inside the create call
 itself is caught only by the last lookup, after the fact.

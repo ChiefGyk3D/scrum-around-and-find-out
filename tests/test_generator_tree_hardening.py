@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import safo.harness_tree as ht
+from fd_assertions import descriptor_targets, descriptors_settle
 from gendata import scratch, snapshot
 from renderdata import verified
 from safo.profile_render import render_harness
@@ -391,7 +392,7 @@ def test_a_directory_that_cannot_be_created_is_an_error(tmp_path: Path, monkeypa
 def test_no_descriptor_leaks_when_the_path_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")
-    before = len(os.listdir("/proc/self/fd"))
+    before = descriptor_targets()
     with pytest.raises(ht.TreeError):
         ht.open_out(tmp_path, "link/out", False)
     with pytest.raises(ht.TreeError):
@@ -405,7 +406,7 @@ def test_no_descriptor_leaks_when_the_path_is_refused(tmp_path: Path, monkeypatc
     monkeypatch.setattr(ht, "_seam", swap)
     with pytest.raises(ht.TreeError, match="changed while"):
         ht.open_out(tmp_path, "real/sub", False)
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert descriptors_settle(before, tmp_path)
 
 
 def test_an_output_directory_replaced_by_another_directory_at_the_same_path_is_caught(

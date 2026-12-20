@@ -29,8 +29,12 @@ KEY_HEADER = "x-goog-" + "api-key"
 #   safo/broker/            the paid path
 #   safo/gemini.py          the free-tier call (it reads the free key only; `ask` refuses a paid request)
 #   safo/geminibrief.py     the dispatch guard's DENY patterns that recognize the host in a brief
+# The only CLI wrapper allowed to name Antigravity CLI Gemini model strings (passed to `agy --model` with a
+# scrubbed environment and zero API/network access; vendor host and key header remain forbidden there):
+#   safo/agyrun.py
 ALLOWED_DIRS = ("broker",)
 ALLOWED_FILES = ("gemini.py", "geminibrief.py")
+ALLOWED_CLI_MODEL_FILES = ("agyrun.py",)
 
 
 def strings(path: Path) -> list[str]:
@@ -47,7 +51,8 @@ def offenders(root: Path) -> tuple[int, list[str]]:
             continue
         seen += 1
         text = "\n".join(strings(path)).lower()
-        if HOST_PART in text or MODEL_SHAPE.search(text) or KEY_HEADER in text:
+        check_model = str(rel) not in ALLOWED_CLI_MODEL_FILES
+        if HOST_PART in text or KEY_HEADER in text or (check_model and MODEL_SHAPE.search(text)):
             found.append(str(rel))
     return seen, found
 
@@ -58,6 +63,20 @@ def test_no_module_outside_the_broker_can_name_the_vendor_a_paid_model_or_the_ke
     assert found == []
 
 
+def test_agyrun_never_imports_network_or_broker_modules() -> None:
+    tree = ast.parse((SRC / "agyrun.py").read_text(encoding="utf-8"))
+    forbidden = {"urllib", "http", "socket", "requests", "httpx", "safo.broker", "broker"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+            imported.add(node.module)
+    assert imported.isdisjoint(forbidden), sorted(imported & forbidden)
+
+
 def test_the_guard_bites(tmp_path: Path) -> None:
     (tmp_path / "broker").mkdir()
     (tmp_path / "broker" / "ok.py").write_text(f'HOST = "{HOST_PART}.example"\n')  # allowed place
@@ -65,8 +84,9 @@ def test_the_guard_bites(tmp_path: Path) -> None:
     (tmp_path / "leaky.py").write_text(f'URL = "https://{HOST_PART}.example/v1"\n')
     (tmp_path / "model.py").write_text('M = "gemini-9-pro"\n')
     (tmp_path / "header.py").write_text(f'H = "{KEY_HEADER}"\n')
+    (tmp_path / "agyrun.py").write_text(f'M = "gemini-4-neon-high"\nH = "{KEY_HEADER}"\n')
     seen, found = offenders(tmp_path)
-    assert seen == 4 and found == ["header.py", "leaky.py", "model.py"]
+    assert seen == 5 and found == ["agyrun.py", "header.py", "leaky.py", "model.py"]
 
 
 REMOVED = {

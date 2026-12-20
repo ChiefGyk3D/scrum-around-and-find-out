@@ -1,17 +1,22 @@
 """Strict configuration and pure review-tier policy decisions."""
 
-import json
 import re
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from safo.modes.handoff import TRUSTED, Entry, newest_report, report_lines
-from safo.schema import ConfigError, _safe_load
+from safo import bounded
+from safo.errors import ConfigError
+from safo.modes.handoff import MAX_COMMENT_PAGES, MAX_COMMIT_PAGES, TRUSTED, Entry, newest_report, report_lines
+from safo.schema import _safe_load
 
 ACCEPTED_VERDICTS = frozenset({"SHIP", "APPROVE"})
+MAX_FETCH_BYTES = 8_000_000
+RunGh = Callable[[list[str]], tuple[int, str, str]]
 
 
-def load_config(path):
+def load_config(path: str | Path) -> dict[str, Any]:
     path = Path(path)
     try:
         data = _safe_load(path.read_text(encoding="utf-8"), str(path))
@@ -26,20 +31,20 @@ def load_config(path):
     ):
         if not isinstance(data.get(section), dict) or set(data[section]) != keys:
             raise ConfigError(f"invalid review-tier {section}")
-    for section, keys in (
+    for section, list_keys in (
         ("tiers", ("order", "accepted_for_root")),
         ("root_level", ("repos", "paths")),
         ("override", ("owner_logins",)),
     ):
-        for key in keys:
+        for key in list_keys:
             value = data[section][key]
             if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
                 raise ConfigError(f"invalid review-tier {section}.{key}")
     for repo in data["root_level"]["repos"]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ConfigError("invalid review-tier root_level.repos")
-    for path in data["root_level"]["paths"]:
-        parts = path.removesuffix("/").split("/")
+    for root_path in data["root_level"]["paths"]:
+        parts = root_path.removesuffix("/").split("/")
         if any(part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", part) for part in parts):
             raise ConfigError("invalid review-tier root_level.paths")
     if not isinstance(data["override"]["prefix"], str) or not re.fullmatch(
@@ -57,19 +62,19 @@ def load_config(path):
 
 
 def decide(
-    entries,
-    pin,
-    config,
-    comments,
-    repo,
-    number,
+    entries: Sequence[Entry],
+    pin: str,
+    config: Mapping[str, Any],
+    comments: Sequence[tuple[str, str]],
+    repo: str,
+    number: int,
     *,
-    models=(),
-    commit_oids=(),
-    now=None,
-    report_time=None,
-    head_time=None,
-):
+    models: Sequence[str] = (),
+    commit_oids: Sequence[str] = (),
+    now: datetime | None = None,
+    report_time: str | None = None,
+    head_time: str | None = None,
+) -> tuple[bool, str]:
     """Return an allow decision and a fixed, safe reason; comments contain login and visible text."""
     now = now if now is not None else datetime.now(UTC)
     prefix = re.escape(config["override"]["prefix"])
@@ -93,11 +98,7 @@ def decide(
                 timestamp = datetime.fromisoformat(match.group(5).replace("Z", "+00:00"))
             except ValueError:
                 continue
-            if (
-                timestamp.utcoffset() is not None
-                and timestamp.utcoffset().total_seconds() == 0
-                and timestamp <= now + timedelta(minutes=5)
-            ):
+            if timestamp.utcoffset() == timedelta(0) and timestamp <= now + timedelta(minutes=5):
                 return True, "review-tier owner override"
     if not entries or len(set(entries)) != 1:
         return False, "review-tier report missing or ambiguous"
@@ -132,11 +133,23 @@ COMMENTS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $endCu
 }"""
 
 
+COMMITS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { commit { oid } }
+      }
+    }
+  }
+}"""
+
+
 class ReviewTierError(Exception):
     """The review inputs could not be read safely."""
 
 
-def parse_utc(value):
+def parse_utc(value: object) -> datetime:
     if not isinstance(value, str):
         raise ValueError("invalid timestamp")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -145,31 +158,73 @@ def parse_utc(value):
     return parsed.astimezone(UTC)
 
 
-def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tuple[str, str]], str | None]:
-    try:
-        owner, name = repo.split("/", 1)
-        code, stdout, _ = run_gh(
-            [
-                "api",
-                "graphql",
-                "--paginate",
-                "-f",
-                f"query={COMMENTS_QUERY}",
-                "-F",
-                f"owner={owner}",
-                "-F",
-                f"name={name}",
-                "-F",
-                f"number={number}",
-                "--jq",
-                ".data.repository.pullRequest.comments.nodes[]",
-            ]
-        )
+def _fetch_graphql_pages(
+    run_gh: RunGh,
+    query: str,
+    owner: str,
+    name: str,
+    number: int,
+    field: str,
+    max_pages: int,
+) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    cursor: str | None = None
+    total_bytes = 0
+    for page in range(1, max_pages + 1):
+        argv = [
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        ]
+        if cursor is not None:
+            argv.extend(["-f", f"endCursor={cursor}"])
+        code, stdout, _ = run_gh(argv)
         if code:
             raise ValueError("gh failed")
-        nodes = [json.loads(line) for line in bounded_lines(stdout)]
-        if any(not isinstance(node, dict) for node in nodes):
+        total_bytes += len(stdout.encode("utf-8"))
+        if total_bytes > MAX_FETCH_BYTES:
+            raise ValueError("output too large")
+        payload = bounded.loads(stdout, MAX_FETCH_BYTES)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError("graphql error")
+        connection = payload["data"]["repository"]["pullRequest"][field]
+        if not isinstance(connection, dict):
+            raise ValueError("invalid connection")
+        page_nodes = connection["nodes"]
+        page_info = connection["pageInfo"]
+        if (
+            not isinstance(page_nodes, list)
+            or not isinstance(page_info, dict)
+            or not isinstance(page_info.get("hasNextPage"), bool)
+        ):
+            raise ValueError("invalid page")
+        if any(not isinstance(node, dict) for node in page_nodes):
             raise ValueError("invalid node")
+        nodes.extend(page_nodes)
+        if len(nodes) > max_pages * 100:
+            raise ValueError("too many nodes")
+        if not page_info["hasNextPage"]:
+            return nodes
+        if page >= max_pages:
+            raise ValueError("too many pages")
+        end_cursor = page_info.get("endCursor")
+        if not isinstance(end_cursor, str) or not end_cursor:
+            raise ValueError("missing cursor")
+        cursor = end_cursor
+    raise ValueError("too many pages")
+
+
+def fetch_inputs(run_gh: RunGh, repo: str, number: int) -> tuple[list[Entry], list[tuple[str, str]], str | None]:
+    try:
+        owner, name = repo.split("/", 1)
+        nodes = _fetch_graphql_pages(run_gh, COMMENTS_QUERY, owner, name, number, "comments", MAX_COMMENT_PAGES)
         if any(
             node["authorAssociation"] in TRUSTED and (node["lastEditedAt"] is not None or node["isMinimized"])
             for node in nodes
@@ -192,7 +247,7 @@ def fetch_inputs(run_gh, repo: str, number: int) -> tuple[list[Entry], list[tupl
 
 
 def bounded_lines(stdout: str) -> list[str]:
-    if len(stdout.encode("utf-8")) > 8_000_000:
+    if len(stdout.encode("utf-8")) > MAX_FETCH_BYTES:
         raise ValueError("output too large")
     lines = stdout.splitlines()
     if len(lines) > 5_000:
@@ -200,15 +255,18 @@ def bounded_lines(stdout: str) -> list[str]:
     return lines
 
 
-def fetch_commit_oids(run_gh, repo: str, number: int) -> list[str]:
+def fetch_commit_oids(run_gh: RunGh, repo: str, number: int) -> list[str]:
     try:
-        code, stdout, _ = run_gh(["api", f"repos/{repo}/pulls/{number}/commits", "--paginate", "--jq", ".[].sha"])
-        if code:
-            raise ValueError("gh failed")
-        lines = bounded_lines(stdout)
-        if any(not re.fullmatch(r"[0-9a-f]{40}", line) for line in lines):
-            raise ValueError("invalid commit sha")
-        return lines
+        owner, name = repo.split("/", 1)
+        nodes = _fetch_graphql_pages(run_gh, COMMITS_QUERY, owner, name, number, "commits", MAX_COMMIT_PAGES)
+        oids: list[str] = []
+        for node in nodes:
+            commit = node.get("commit")
+            oid = commit.get("oid") if isinstance(commit, dict) else None
+            if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+                raise ValueError("invalid commit sha")
+            oids.append(oid)
+        return oids
     except Exception as error:
         raise ReviewTierError("cannot read pull request commits") from error
 
@@ -225,7 +283,7 @@ HEAD_TIME_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
 }"""
 
 
-def fetch_head_time(run_gh, repo: str, number: int, pin: str) -> str:
+def fetch_head_time(run_gh: RunGh, repo: str, number: int, pin: str) -> str:
     try:
         owner, name = repo.split("/", 1)
         code, stdout, _ = run_gh(
@@ -245,7 +303,10 @@ def fetch_head_time(run_gh, repo: str, number: int, pin: str) -> str:
         if code:
             raise ValueError("gh failed")
         bounded_lines(stdout)
-        repository = json.loads(stdout)["data"]["repository"]
+        payload = bounded.loads(stdout, MAX_FETCH_BYTES)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError("graphql error")
+        repository = payload["data"]["repository"]
         timeline = repository["pullRequest"]["timelineItems"]
         events = timeline["nodes"]
         if timeline["pageInfo"]["hasPreviousPage"] is not False:

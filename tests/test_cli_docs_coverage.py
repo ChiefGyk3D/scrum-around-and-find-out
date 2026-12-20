@@ -30,7 +30,7 @@ def missing_commands(names: set[str], text: str) -> set[str]:
 
 def test_every_console_script_is_documented() -> None:
     scripts = entry_points()
-    assert {"safo", "safo-pace", "safo-wait-ci", "safo-codex-run", "safo-eval-canary"} <= scripts
+    assert {"safo-askpass", "safo", "safo-pace", "safo-wait-ci", "safo-codex-run", "safo-eval-canary"} <= scripts
     assert missing_commands(scripts, corpus()) == set()
 
 
@@ -49,3 +49,8 @@ def test_the_check_bites() -> None:
 def test_wait_ci_is_never_called_a_subcommand() -> None:
     assert "wait-ci" not in set(load_all())
     assert "safo wait-ci" not in corpus()
+
+
+def test_model_key_list_is_documented() -> None:
+    assert "safo approve doctor" in corpus()
+    assert "safo approve keys list" in corpus()

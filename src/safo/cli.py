@@ -7,9 +7,11 @@ import argparse
 import contextlib
 import datetime as dt
 import os
+import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, TextIO
+from pathlib import Path
+from typing import Any, Never, TextIO
 
 from safo import __version__, compat, credentials, guardlog, output, wrapper
 from safo.context import Context, LocalContext
@@ -44,7 +46,22 @@ def resolve_board(path: str | None, env: Mapping[str, str]) -> Board:
         return load_board(chosen)
     if env.get("SAFO_PROJECT_URL"):
         return compat.board_from_env(env)
-    return load_board("board.yaml")
+    try:
+        return load_board("board.yaml")
+    except ConfigError as exc:
+        try:
+            Path("board.yaml").read_bytes()
+        except OSError:
+            pass
+        else:
+            raise
+        message = f"{exc}; looked for --board, then $SAFO_BOARD, then $SAFO_PROJECT_URL, then ./board.yaml"
+        home = env.get("HOME")
+        if home:
+            config_board = Path(home) / ".config" / "safo" / "board.yaml"
+            if config_board.is_file():
+                message += f"; to use it: --board {config_board}"
+        raise ConfigError(message) from exc
 
 
 class HookSafeParser(argparse.ArgumentParser):
@@ -55,6 +72,17 @@ class HookSafeParser(argparse.ArgumentParser):
 
     armed = False  # set by run(), the real entry, when no person is at a terminal
     quiet = False
+    idle_errors = False
+
+    def error(self, message: str) -> Never:
+        if HookSafeParser.idle_errors:
+            raise SystemExit(0)
+        if message in (
+            "argument --no-gui: not allowed with argument --gui",
+            "argument --gui: not allowed with argument --no-gui",
+        ):
+            message = "Choose --gui or --no-gui; run in a terminal with --no-gui."
+        super().error(message)
 
     def _print_message(self, message: str, file: Any = None) -> None:
         if not (HookSafeParser.armed and HookSafeParser.quiet):
@@ -114,6 +142,8 @@ def _run(
     parser, _ = build_parser()
     clock = now or dt.datetime.now(dt.UTC)
     HookSafeParser.quiet = hooks.hook_event(sys.argv[1:] if argv is None else argv) is not None
+    words = list(sys.argv[1:] if argv is None else argv)
+    HookSafeParser.idle_errors = command_name(words) == "idlealarm"
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
@@ -179,7 +209,30 @@ def person_at_a_terminal() -> bool:
         return False
 
 
+def command_name(words: Sequence[str]) -> str | None:
+    startup_words = iter(words)
+    command = None
+    for word in startup_words:
+        if word in ("--version", "--help", "-h"):
+            break
+        if word in ("--board", "--gh-user"):
+            next(startup_words, None)
+        elif word.startswith("-"):
+            continue
+        else:
+            command = word
+            break
+    return command
+
+
 def run() -> None:
+    if command_name(sys.argv[1:]) == "idlealarm":
+
+        def expired(signum: int, frame: Any) -> None:
+            os._exit(0)
+
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, 25)
     early = wrapper.early_refusal(sys.argv[1:], os.environ)  # first of all: a startup variable beside `gemini` (#267)
     if early is not None:
         raise SystemExit(early)

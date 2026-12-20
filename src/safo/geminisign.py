@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -27,8 +28,12 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
+import sys
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -37,6 +42,11 @@ from safo.errors import ConfigError
 from safo.gemini import RefusedError
 
 NAMESPACE = "safo-gemini-approval"
+MODEL_APPROVAL_NAMESPACE = "safo-model-approval-v1"
+# A key touch that lets ONE dispatch past a one-shot guard rule (#1084). A signature made here is refused by every
+# other verifier (model approval, manifest, gemini approval) and the reverse. The keys are the model-approval keys.
+EXEMPT_USE_NAMESPACE = "safo-exemption-use-v1"
+ENROLL_NAMESPACES = (NAMESPACE, MODEL_APPROVAL_NAMESPACE)
 DRYRUN_NAMESPACE = "safo-gemini-approval-dryrun"
 HARDWARE_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
 SOFTWARE_TYPES = ("ssh-ed25519",)
@@ -59,6 +69,11 @@ _SIGNING_ENV = (
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "TERM",
+    "SAFO_ASKPASS_CONTEXT",
+    "SAFO_ASKPASS_TITLE",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
 )
 _SSH_KEYGEN = ("/usr/bin/ssh-keygen", "/bin/ssh-keygen", "/usr/local/bin/ssh-keygen")
 
@@ -86,6 +101,7 @@ class Enrolled:
     options: str = ""
     valid_after: dt.datetime | None = None  # inclusive, UTC
     valid_before: dt.datetime | None = None  # inclusive, UTC
+    comment: str = ""
 
     @property
     def hardware(self) -> bool:
@@ -214,7 +230,10 @@ def _window_time(value: str, name: str, number: int) -> dt.datetime:
         raise RefusedError(f"allowed-signers line {number}: {name} is not a real time") from None
 
 
-def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.datetime | None]:
+def _check_options(
+    options: str, number: int, *, enroll_namespace: str = NAMESPACE
+) -> tuple[dt.datetime | None, dt.datetime | None]:
+    _check_enroll_namespace(enroll_namespace)
     namespaces_ok = False
     after: dt.datetime | None = None
     before: dt.datetime | None = None
@@ -227,8 +246,8 @@ def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.da
                 "touch; it is refused"
             )
         if name == "namespaces":
-            if value.strip('"') != NAMESPACE:
-                raise RefusedError(f'allowed-signers line {number}: namespaces must be exactly "{NAMESPACE}"')
+            if value.strip('"') != enroll_namespace:
+                raise RefusedError(f'allowed-signers line {number}: namespaces must be exactly "{enroll_namespace}"')
             namespaces_ok = True
         elif name == "valid-after":
             after = _window_time(value.strip('"'), name, number)
@@ -239,7 +258,7 @@ def _check_options(options: str, number: int) -> tuple[dt.datetime | None, dt.da
     if after is not None and before is not None and before <= after:
         raise RefusedError(f"allowed-signers line {number}: valid-before must be later than valid-after")
     if not namespaces_ok:
-        raise RefusedError(f'allowed-signers line {number}: the key must be bound with namespaces="{NAMESPACE}"')
+        raise RefusedError(f'allowed-signers line {number}: the key must be bound with namespaces="{enroll_namespace}"')
     return after, before
 
 
@@ -269,10 +288,16 @@ def _valid_blob(blob: bytes, key_type: str) -> bool:
         return False
 
 
-def parse_signers(text: str) -> list[Enrolled]:
+def _check_enroll_namespace(enroll_namespace: str) -> None:
+    if enroll_namespace not in ENROLL_NAMESPACES:
+        raise RefusedError("unknown enrollment namespace")
+
+
+def parse_signers(text: str, *, enroll_namespace: str = NAMESPACE) -> list[Enrolled]:
     """Strict: one principal label per key, only the namespace and validity options, only ed25519 and sk key types, no
     `no-touch-required`, no certificate authority, no duplicate label or key. A `# safo: <label> <flag>` comment line
     is the written opt-in for a software key (`allow-software`) or a PIN requirement (`require-pin`)."""
+    _check_enroll_namespace(enroll_namespace)
     keys: list[Enrolled] = []
     flags: dict[str, set[str]] = {}
     for number, raw in enumerate(text.splitlines(), 1):
@@ -299,7 +324,7 @@ def parse_signers(text: str) -> list[Enrolled]:
         if len(rest) < 2:
             raise RefusedError(f"allowed-signers line {number}: expected key type and key")
         key_type, b64 = rest[0], rest[1]
-        after, before = _check_options(options, number)
+        after, before = _check_options(options, number, enroll_namespace=enroll_namespace)
         if key_type not in KEY_TYPES:
             raise RefusedError(f"allowed-signers line {number}: key type {key_type[:40]!r} is not accepted")
         try:
@@ -322,12 +347,15 @@ def parse_signers(text: str) -> list[Enrolled]:
                 options=options,
                 valid_after=after,
                 valid_before=before,
+                comment=" ".join(rest[2:]),
             )
         )
     known = {k.label for k in keys}
     for label in flags:
         if label not in known:
             raise RefusedError("a safo directive names a label that is not enrolled")
+    if enroll_namespace == MODEL_APPROVAL_NAMESPACE and any("require-pin" not in flags.get(k.label, ()) for k in keys):
+        raise RefusedError("model approval keys require a require-pin directive")
     return [
         dataclasses.replace(
             k,
@@ -372,8 +400,12 @@ class Roster:
         return key.fingerprint in self.revoked_prints
 
 
-def load_roster(trust: Trust) -> Roster:
-    keys = parse_signers(read_trust_file(trust.signers, trust.uid, "allowed-signers file").decode("utf-8", "replace"))
+def load_roster(trust: Trust, *, enroll_namespace: str = NAMESPACE) -> Roster:
+    _check_enroll_namespace(enroll_namespace)
+    keys = parse_signers(
+        read_trust_file(trust.signers, trust.uid, "allowed-signers file").decode("utf-8", "replace"),
+        enroll_namespace=enroll_namespace,
+    )
     present = os.path.lexists(trust.revoked)
     prints: frozenset[str] = frozenset()
     if present or trust.revocation_required:  # required: a missing list is read, and refused, not treated as empty
@@ -497,12 +529,23 @@ def _sealed(data: bytes) -> int:
 
 
 def _ssh_keygen_verify(
-    exe: str, line: str, payload: bytes, armor: str, namespace: str, label: str, now: dt.datetime
+    exe: str,
+    line: str,
+    payload: bytes,
+    armor: str,
+    namespace: str,
+    label: str,
+    now: dt.datetime,
+    *,
+    deadline: float | None = None,
 ) -> str | None:
     """The cryptographic check, by OpenSSH itself, against ONE allowed-signers line built here from the key that was
     already looked up. The line and the signature are sealed in memory before ssh-keygen starts and reach it as
     /dev/fd paths; the message is on its standard input. Returns the key fingerprint OpenSSH says it verified (for the
     caller to compare with the key it looked up), or None when the signature does not verify."""
+    remaining = 20.0 if deadline is None else deadline - time.monotonic()
+    if remaining < 0.2:
+        raise RefusedError("ssh-keygen could not verify the signature")
     fds = [_sealed((line + "\n").encode()), _sealed(armor.encode())]
     try:
         done = subprocess.run(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
@@ -523,7 +566,7 @@ def _ssh_keygen_verify(
             input=payload,
             capture_output=True,
             check=False,
-            timeout=20,
+            timeout=min(20, remaining),
             env={"PATH": "/usr/bin:/bin"},
             pass_fds=tuple(fds),
         )
@@ -541,15 +584,26 @@ def _ssh_keygen_verify(
 
 
 def verify(
-    trust: Trust, payload: bytes, armor: str, *, namespace: str = NAMESPACE, now: dt.datetime | None = None
+    trust: Trust,
+    payload: bytes,
+    armor: str,
+    *,
+    namespace: str = NAMESPACE,
+    now: dt.datetime | None = None,
+    deadline: float | None = None,
 ) -> Verified:
     """Who signed `payload`, or why nobody who counts did. Every refusal is a RefusedError."""
+    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE, EXEMPT_USE_NAMESPACE):
+        raise RefusedError("unknown verification namespace")
     info = parse_signature(armor)
     if info.namespace != namespace:
         raise RefusedError("the signature was made for another purpose (wrong namespace)")
     if info.hashalg not in ("sha256", "sha512"):
         raise RefusedError("the signature uses a hash that is not accepted")
-    roster = load_roster(trust)
+    enrolled_for = {DRYRUN_NAMESPACE: NAMESPACE, EXEMPT_USE_NAMESPACE: MODEL_APPROVAL_NAMESPACE}.get(
+        namespace, namespace
+    )
+    roster = load_roster(trust, enroll_namespace=enrolled_for)
     key = next((k for k in roster.keys if k.blob == info.blob), None)
     if key is None:
         raise RefusedError("the approval was not signed by an enrolled key")
@@ -571,7 +625,11 @@ def verify(
         if when is not None:  # OpenSSH enforces the window too, against the time it is told (below)
             options += f',{name}="{when:%Y%m%d%H%M%S}Z"'
     line = f"{key.label} {options} {key.key_type} {key.b64}"
-    named = _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now)
+    named = (
+        _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now, deadline=deadline)
+        if deadline is not None
+        else _ssh_keygen_verify(ssh_keygen(), line, payload, armor, namespace, key.label, now)
+    )
     if named is None:
         raise RefusedError("the approval's signature does not verify")
     if named != key.fingerprint:
@@ -579,7 +637,86 @@ def verify(
     return Verified(key.label, key.fingerprint, key.key_type, key.hardware, present, verified)
 
 
-def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
+class WrongSecurityKey(RefusedError):
+    """The touched token may not hold the requested key."""
+
+    @classmethod
+    def for_label(cls, label: str | None) -> WrongSecurityKey:
+        key = label if label is not None else "this key file"
+        return cls(
+            f"ssh-keygen did not sign; no approval was written; the attached YubiKey may not be the one "
+            f"that holds {key}; unplug other keys, attach the one that created this key, and try again; "
+            "run safo approve doctor for the enrolled keys"
+        )
+
+
+def _process_identity(pid: int) -> tuple[int, int]:
+    """Parent and start time (fields 4 and 22). The command can contain closing parentheses."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        fields = handle.read().rsplit(b")", 1)[1].split()
+    return int(fields[1]), int(fields[19])
+
+
+def _descendants(root: int, stack: contextlib.ExitStack) -> list[int]:
+    """Pin descendants before signaling anything. The caller owns the descriptors through stack."""
+    parents: dict[int, list[tuple[int, int]]] = {}
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return []
+    for name in names[:65536]:
+        try:
+            pid = int(name)
+            parent, started = _process_identity(pid)
+            parents.setdefault(parent, []).append((pid, started))
+        except (OSError, IndexError, ValueError):
+            continue
+    found: list[int] = []
+    todo = [root]
+    while todo and len(found) < 4096:
+        parent = todo.pop()
+        for child, started in parents.get(parent, []):
+            try:
+                fd = os.pidfd_open(child)
+                stack.callback(os.close, fd)
+                # Reject a changed process between the /proc scan and pidfd_open.
+                if _process_identity(child) != (parent, started):
+                    continue
+            except (OSError, IndexError, ValueError):
+                continue
+            found.append(fd)
+            todo.append(child)
+            if len(found) == 4096:
+                break
+    return found
+
+
+def _kill_signer(proc: subprocess.Popen[bytes], group: bool) -> None:
+    """Stop the private dialog group and pinned processes, then bound the wait for their pipes."""
+    with contextlib.ExitStack() as stack:
+        targets: list[int] = []
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            if not group:  # the terminal signer shares our foreground group
+                with contextlib.suppress(OSError):
+                    fd = os.pidfd_open(proc.pid)
+                    stack.callback(os.close, fd)
+                    targets.append(fd)
+            targets.extend(_descendants(proc.pid, stack))
+        if group:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        for fd in targets:  # also covers a helper that left the dialog group
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+    # The signer itself is our unreaped child, so its PID cannot be reused yet: a direct kill is safe and covers a
+    # system without pidfd support in terminal mode.
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.communicate(timeout=2)
+
+
+def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], timeout: float = 300) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
     was decided and the text that is signed. For a hardware key this is where the key blinks and waits for a touch."""
@@ -587,21 +724,74 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         raise ConfigError("signing.key must be an absolute path to a key file (or a public key held by an agent)")
     child = {k: v for k, v in env.items() if k in _SIGNING_ENV}
     child["PATH"] = "/usr/bin:/bin"
+    tail = bytearray()
     try:
-        done = subprocess.run(  # noqa: S603 - absolute system ssh-keygen, fixed argument list, no shell
+        # With a dialog (askpass forced) nothing reads the terminal, so the signer gets its own process group and a
+        # timeout kills the whole group. With a terminal prompt it must stay in the terminal's foreground group (a
+        # background group is stopped when it reads the PIN), and a timeout kills the signer's descendants instead.
+        group = child.get("SSH_ASKPASS_REQUIRE") == "force"
+        proc = subprocess.Popen(  # noqa: S603 - absolute system tool, fixed arguments
             [ssh_keygen(), "-Y", "sign", "-f", key_path, "-n", namespace],
-            input=payload,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            check=False,
-            timeout=300,
+            stderr=subprocess.PIPE,
             env=child,
+            process_group=0 if group else None,
         )
+        stderr = proc.stderr
+        if stderr is None:
+            proc.kill()
+            proc.wait()
+            raise OSError("stderr unavailable")
+        proc.stderr = None
+
+        def copy_stderr() -> None:
+            while chunk := os.read(stderr.fileno(), 4096):
+                tail.extend(chunk)
+                del tail[:-2048]
+                stream = sys.stderr
+                if hasattr(stream, "buffer"):
+                    stream.buffer.write(chunk)
+                else:
+                    stream.write(chunk.decode("utf-8", errors="replace"))
+                stream.flush()
+
+        reader = threading.Thread(target=copy_stderr, daemon=True)
+        reader.start()
+        try:
+            stdout, _ = proc.communicate(input=payload, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_signer(proc, group)
+            raise
+        finally:
+            reader.join(timeout=2)
     except (OSError, subprocess.TimeoutExpired):
         raise RefusedError("ssh-keygen could not sign (is the key attached, and was it touched in time?)") from None
-    if done.returncode != 0:
-        raise RefusedError("ssh-keygen did not sign; no approval was written")
+    if proc.returncode != 0:
+        text = b"\n".join(
+            line for line in bytes(tail).lower().splitlines() if not line.startswith(b"confirm user presence for key")
+        )
+        if b"invalid format" in text and b"confirm user presence for key" in bytes(tail).lower():
+            raise WrongSecurityKey.for_label(None)
+        if b"invalid format" in text:
+            message = (
+                "ssh-keygen reported an invalid-format error while signing; this is not a SAFO failure "
+                "and not an expired challenge by itself; retry once, try the key in another USB port, "
+                "and keep only one security key plugged in"
+            )
+        elif b"device not found" in text:
+            message = "no matching security key was found: plug it in"
+        elif b"blocked" in text:
+            message = "the key reports its PIN is blocked: see docs/key-approval-recovery.md"
+        elif b"incorrect pin" in text or (b"pin" in text and b"invalid" in text):
+            message = "the PIN was not accepted"
+        elif b"user presence" in text or b"timed out" in text:
+            message = "the key was not touched in time"
+        else:
+            message = "ssh-keygen did not sign"
+        raise RefusedError(f"ssh-keygen did not sign; no approval was written; {message}")
     try:
-        armor = done.stdout.decode("ascii")
+        armor = stdout.decode("ascii")
     except UnicodeError:
         armor = ""
     if len(armor) > SIGNATURE_BYTES or not armor.startswith("-----BEGIN SSH SIGNATURE-----"):

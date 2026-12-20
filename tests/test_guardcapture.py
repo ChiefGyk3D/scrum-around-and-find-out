@@ -419,3 +419,10 @@ def test_private_key_block_omits_the_whole_text_including_body(tmp_path: Path) -
 def test_text_without_a_private_key_header_is_still_recorded(tmp_path: Path) -> None:
     gc.record(enabled(tmp_path / "capture"), "echo harmless", "Bash", "allow", "", NOW)
     assert rows(tmp_path / "capture")[0]["text"] == "echo harmless"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)

@@ -40,7 +40,7 @@ from hooksdata import (
 )
 from meterdata import NOW
 from safo import hooks as safo_hooks
-from safo.agentsfile import Endpoint
+from safo.agentsfile import Endpoint, parse_agents
 from safo.cli import main
 from safo.errors import ConfigError
 from safo.guardlog import file_lock, summarise
@@ -58,6 +58,14 @@ def _normal_pace(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def agents(tmp_path: Path) -> Path:
     return agents_file(tmp_path / "agents.yaml")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_approval_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Default to an unenrolled test host regardless of the machine's approval configuration."""
+    monkeypatch.setattr(safo_hooks, "MODEL_SIGNERS", tmp_path / "signers")
+    monkeypatch.setattr(safo_hooks, "MODEL_REVOKED", tmp_path / "revoked")
+    monkeypatch.setattr(safo_hooks, "APPROVAL_POLICY_PATH", tmp_path / "policy")
 
 
 def guard(home: Path, agents: Path, payload: str, **kwargs: Any) -> tuple[int, str, str]:
@@ -95,7 +103,8 @@ def test_install_adds_the_session_probe_and_the_agent_guard_to_a_new_settings_fi
         }
     ]
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 10}]}
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo-guard", "timeout": 20}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
     assert "Start with warn" in out and not (_private_home / ".config" / "safo" / "mode").exists()
 
@@ -131,7 +140,8 @@ def test_install_keeps_every_existing_hook_and_setting(_private_home: Path) -> N
         "safo hooks probe",
     ]
     assert data["hooks"]["PreToolUse"][2]["hooks"][0]["command"] == "safo-guard"
-    assert len(data["hooks"]["PreToolUse"]) == 3
+    assert data["hooks"]["PreToolUse"][3]["hooks"][0]["command"] == "safo-merge-hint"
+    assert len(data["hooks"]["PreToolUse"]) == 4
 
 
 def test_install_twice_changes_nothing_the_second_time(_private_home: Path) -> None:
@@ -141,7 +151,7 @@ def test_install_twice_changes_nothing_the_second_time(_private_home: Path) -> N
     code, out, _ = hooks("install", "--settings", str(settings), home=_private_home)
     assert code == 0 and "already installed" in out and settings.read_bytes() == first
     data = json.loads(first)
-    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
 
 
 def test_install_with_another_agents_path_rewrites_its_own_command_and_adds_no_second_copy(
@@ -151,7 +161,7 @@ def test_install_with_another_agents_path_rewrites_its_own_command_and_adds_no_s
     hooks("install", "--settings", str(settings), home=_private_home)
     assert hooks("install", "--settings", str(settings), "--agents", str(agents), home=_private_home)[0] == 0
     data = json.loads(settings.read_text())
-    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
     assert data["hooks"]["SessionStart"][0]["hooks"][0]["command"] == f"safo hooks probe --agents {agents.resolve()}"
     assert data["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == f"safo-guard --agents {agents.resolve()}"
 
@@ -174,6 +184,8 @@ def _safo_executable(tmp_path: Path) -> Path:
     exe.chmod(0o755)
     exe.with_name("safo-guard").write_text("#!/bin/sh\n")
     exe.with_name("safo-guard").chmod(0o755)
+    exe.with_name("safo-merge-hint").write_text("#!/bin/sh\n")
+    exe.with_name("safo-merge-hint").chmod(0o755)
     return exe
 
 
@@ -196,6 +208,7 @@ def test_install_accepts_the_absolute_path_of_a_safo_executable(_private_home: P
     pipx.parent.mkdir()
     pipx.symlink_to(exe)
     pipx.with_name("safo-guard").symlink_to(exe.with_name("safo-guard"))
+    pipx.with_name("safo-merge-hint").symlink_to(exe.with_name("safo-merge-hint"))
     other = _private_home / "pipx.json"
     assert hooks("install", "--settings", str(other), "--command", str(pipx), home=_private_home)[0] == 0
 
@@ -456,7 +469,7 @@ def test_a_later_unreachable_probe_overwrites_an_earlier_reachable_one(_private_
 
 
 def test_a_dispatch_with_no_model_is_flagged_in_warn_mode_but_allowed(_private_home: Path, agents: Path) -> None:
-    code, out, _ = guard(_private_home, agents, dispatch(model=None))
+    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt="local-llm: n/a - code work"))
     assert code == 0
     data = json.loads(out)
     assert "no explicit `model`" in data["systemMessage"] and "(warn mode: allowed)" in data["systemMessage"]
@@ -524,7 +537,7 @@ def test_opus_without_the_approval_token_is_denied_in_block_mode_without_printin
     _private_home: Path, agents: Path, model: str
 ) -> None:
     set_mode(_private_home, "block")
-    code, out, _ = guard(_private_home, agents, dispatch(model=model))
+    code, out, _ = guard(_private_home, agents, dispatch(model=model, prompt="local-llm: n/a - code work"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "OPUS-APPROVED" not in out, "the reason names the setting, not the token"
     assert "hooks.approval_token" in reason(out) and read_log(_private_home)[0]["rules"] == ["approval"]
@@ -633,13 +646,49 @@ def test_the_not_applicable_marker_without_a_reason_does_not_count(_private_home
         assert "no-local-step" in read_after(_private_home, agents, dispatch(prompt=brief))["rules"], brief
 
 
+@pytest.mark.parametrize("task_class", ["text-local", "public-copy", "web-read", "design-judgment"])
+def test_outage_text_briefs_require_timestamped_outage_and_log_it(task_class: str) -> None:
+    from safo.agentsfile import parse_agents
+
+    doc = parse_agents(agents_dict())
+    for line in ("", "local-llm: n/a - code work", "local-llm: n/a - outage", "llm-local"):
+        verdict = safo_hooks.check_dispatch(
+            doc, {"model": "sonnet", "prompt": f"class: {task_class}\n{line}"}, False, confirmed_outage=True
+        )
+        assert "no-local-step" in verdict.rules
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": f"class: {task_class}\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"},
+        False,
+        confirmed_outage=True,
+    )
+    assert "no-local-step" not in verdict.rules
+    assert safo_hooks.log_record("2026-12-06T12:00:00Z", "allow", "block", verdict, False)["outage_exception"] is True
+
+
+def test_outage_code_briefs_still_require_a_reason() -> None:
+    from safo.agentsfile import parse_agents
+
+    doc = parse_agents(agents_dict())
+    for line in ("", "local-llm: n/a -"):
+        verdict = safo_hooks.check_dispatch(
+            doc, {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"}, False, confirmed_outage=True
+        )
+        assert "no-local-step" in verdict.rules
+    verdict = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": "class: implementer-specified\nlocal-llm: n/a - code work"},
+        False,
+        confirmed_outage=True,
+    )
+    assert "no-local-step" not in verdict.rules
+
+
 @pytest.mark.parametrize(
     "case",
     ["unreachable", "stale", "future", "no-state"],
 )
-def test_the_local_rule_stands_down_unless_the_local_llm_was_reachable_a_moment_ago(
-    _private_home: Path, agents: Path, case: str
-) -> None:
+def test_the_local_rule_depends_on_confirmed_outage(_private_home: Path, agents: Path, case: str) -> None:
     if case == "unreachable":
         set_probe(_private_home, reachable=False)
     elif case == "stale":
@@ -649,6 +698,7 @@ def test_the_local_rule_stands_down_unless_the_local_llm_was_reachable_a_moment_
         set_probe(_private_home, age=-5)
     code, out, _ = guard(_private_home, agents, dispatch(prompt=NO_STEP))
     assert code == 0 and read_log(_private_home)[0]["local_reachable"] is False
+    assert ("no-local-step" in read_log(_private_home)[0]["rules"]) is (case == "unreachable")
     assert ("SAFO routing guard degraded" in out) is (case != "unreachable")
 
 
@@ -696,12 +746,12 @@ def test_reprobe_is_rate_limited_and_a_failed_one_is_unknown_with_one_notice(
 
     monkeypatch.setattr("safo.hooks.probe_all", down)
     set_probe(_private_home, age=900)
-    brief = dispatch(model=None, prompt=NO_STEP)
+    brief = dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work")
     first = guard(_private_home, agents, brief)[1]
     second = guard(_private_home, agents, brief)[1]
     assert len(calls) == 1, "the second dispatch inside the interval does not probe again"
     rows = read_log(_private_home)
-    assert [r["rules"] for r in rows] == [["no-model"]] * 2, "model rules stand; only the local-step rule is off"
+    assert [r["rules"] for r in rows] == [["no-model"]] * 2, "the explicit local exemption leaves the model rule"
     assert [r["health"] for r in rows] == ["stale", "stale"] and not any(r["local_reachable"] for r in rows)
     assert "SAFO routing guard degraded" in first and "SAFO routing guard degraded" not in second
     later = NOW + dt.timedelta(seconds=61)
@@ -767,7 +817,7 @@ def test_an_unreachable_endpoint_after_a_config_edit_is_still_reported_degraded(
     path = agents_file(tmp_path / "agents.yaml")  # both endpoints on a closed port
     set_probe(_private_home, agents=path)
     edit_agents_file(path)
-    code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP))
+    code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     row = read_log(_private_home)[-1]
     assert code == 0 and "SAFO routing guard degraded" in out
     context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
@@ -908,7 +958,7 @@ def test_a_slow_endpoint_and_a_held_log_lock_still_leave_a_decision_inside_the_h
         folder.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         with file_lock(folder / "log.jsonl.lock"):
-            code, out, _ = guard(_private_home, path, dispatch(model=None))
+            code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     assert code == 0 and slow.requests, "the slow endpoint was really asked"
     assert elapsed < 10 - 2, f"{elapsed:.1f} s: the decision must be written by decide_by, 2 s before the host timeout"
@@ -976,7 +1026,7 @@ def test_a_claimed_attempt_for_the_new_key_means_no_re_probe_and_an_unknown_heal
         edit_agents_file(path)
         state_folder(_private_home).mkdir(parents=True, exist_ok=True)
         block_reprobe(_private_home, path, age=1.0)  # an attempt a second ago under the new key, from any source
-        code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP))
+        code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
         assert code == 0 and a.requests == [] and b.requests == []
     row = read_log(_private_home)[-1]
     assert row["health"] == "unknown" and row["local_reachable"] is False and row["rules"] == []
@@ -1055,7 +1105,7 @@ def test_a_probe_state_that_makes_no_sense_counts_as_the_local_llm_not_being_the
 ) -> None:
     set_probe(_private_home)
     probe_file(_private_home).write_text(text)
-    entry = read_after(_private_home, agents, dispatch(model=None, prompt=NO_STEP))
+    entry = read_after(_private_home, agents, dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     assert entry["rules"] == ["no-model"] and entry["local_reachable"] is False
 
 
@@ -1129,21 +1179,23 @@ def test_a_hook_that_meets_garbage_fails_open_even_in_block_mode(
 
 
 def test_wrong_types_in_the_input_are_treated_as_a_missing_model_and_brief(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home, reachable=False, agents=agents)
     payload = json.loads(dispatch())
     payload["tool_input"] = {"prompt": 7, "model": 7}
     payload = json.dumps(payload)
-    assert read_after(_private_home, agents, payload)["rules"] == ["no-model", "no-issue"]
+    assert read_after(_private_home, agents, payload)["rules"] == ["no-model", "no-local-step", "no-issue"]
 
 
 @pytest.mark.parametrize("broken", ["missing", "garbage"])
 def test_a_broken_agents_file_fails_open_in_block_mode_and_is_logged_as_an_error(
     _private_home: Path, tmp_path: Path, broken: str
 ) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     set_mode(_private_home, "block")
     path = tmp_path / "agents.yaml"
     if broken == "garbage":
         path.write_text("a: [unclosed\n")
-    code, out, err = guard(_private_home, path, dispatch(model=None))
+    code, out, err = guard(_private_home, path, dispatch(model="sonnet"))
     assert code == 0 and "SAFO routing guard degraded" in out and err == ""
     assert read_log(_private_home)[0]["decision"] == "error"
 
@@ -1237,7 +1289,7 @@ def test_false_hook_ownership_is_preserved(command: str) -> None:
     existing = {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
     data, _ = merge_settings({"hooks": {"PreToolUse": [existing]}}, "safo hooks probe", "safo hooks guard")
     assert existing in data["hooks"]["PreToolUse"]
-    assert data["hooks"]["PreToolUse"][-1]["matcher"] == "Agent|Task|Bash"
+    assert [g["matcher"] for g in data["hooks"]["PreToolUse"][-2:]] == ["Agent|Task|Bash", "Bash"]
 
 
 @pytest.mark.parametrize("matcher,kind", [("Bash", "command"), ("Agent|Task", "prompt"), ("Agent", "command")])
@@ -1260,7 +1312,8 @@ def test_owned_duplicates_are_collapsed_and_all_required_fields_normalized() -> 
     }
     data, _ = merge_settings({"hooks": {"PreToolUse": [group, group]}}, "safo hooks probe", "safo hooks guard")
     assert data["hooks"]["PreToolUse"] == [
-        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 10}]}
+        {"matcher": "Agent|Task|Bash", "hooks": [{"type": "command", "command": "safo hooks guard", "timeout": 20}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
     ]
 
 
@@ -1490,7 +1543,7 @@ def test_hostile_timestamps_do_not_disable_model_checks_or_crash_status(
     set_mode(_private_home, "block")
     set_probe(_private_home)
     probe_file(_private_home).write_text('{"reachable":true,"ts":' + stamp + "}")
-    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt=NO_STEP))
+    code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert read_log(_private_home)[-1]["rules"] == ["no-model"]
     code, text, _ = hooks("status", "--session", "session-a", "--agents", str(agents), home=_private_home)
@@ -1570,7 +1623,7 @@ def test_model_label_is_normalized_in_every_output(_private_home: Path, agents: 
 
 
 def test_probe_does_not_emit_endpoint_or_loaded_model_labels() -> None:
-    from safo.agentsfile import Endpoint, parse_agents
+    from safo.agentsfile import Endpoint
     from safo.hooks import probe_state, session_message
     from safo.ollama import Probe
 
@@ -1657,7 +1710,7 @@ def test_cooperating_installers_are_serialized(tmp_path: Path) -> None:
         worker.join(10)
         assert worker.exitcode == 0
     data = json.loads(path.read_text())
-    assert len(data["hooks"]["SessionStart"]) == len(data["hooks"]["PreToolUse"]) == 1
+    assert len(data["hooks"]["SessionStart"]) == 1 and len(data["hooks"]["PreToolUse"]) == 2
     assert len(list(tmp_path.glob(".settings.json.backup-*"))) == 1
 
 
@@ -1990,7 +2043,7 @@ def test_a_slow_endpoint_costs_the_guard_one_bounded_wait_and_never_a_decision(
         set_probe(_private_home, age=900, agents=path)
         set_mode(_private_home, "block")
         started = time.monotonic()
-        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt=NO_STEP))
+        code, out, _ = guard(_private_home, path, dispatch(model=None, prompt="local-llm: n/a - code work"))
         elapsed = time.monotonic() - started
     # the bound sits far under the 120 s stall and far over the two 1.5 s re-probes: a loaded runner cannot trip it
     assert code == 0 and elapsed < 40, "the re-probe gives up after its own short timeout, not the stall"
@@ -2057,10 +2110,11 @@ def test_the_guard_does_not_open_any_file_in_the_working_directory(
 
 
 def test_the_guard_refuses_an_agents_file_inside_the_workspace_under_actions(_private_home: Path, agents: Path) -> None:
+    # model is explicit because a model-less fork is potentially gated and is denied when the configuration cannot load
     code, out, _ = guard(
         _private_home,
         agents,
-        dispatch(model=None),
+        dispatch(model="sonnet"),
         env={"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(agents.parent)},
     )
     assert code == 0 and "degraded" in out and read_log(_private_home)[-1]["diagnostic"] == "config"
@@ -2194,15 +2248,18 @@ def test_approval_does_not_depend_on_the_order_of_agents_sharing_a_model(model: 
     doc = AgentsFile(agents, (), (), (), hooks=Hooks())
     if model in ("safe", "gated"):
         # an id names exactly one agent: only that agent's own flag counts
-        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
         assert (verdict.rules == ("approval",)) == (model == "gated")
         return
-    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary"}, False)
+    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
     assert verdict.rules == ("approval",) and decide(verdict, "block") == "deny"
     # the logged model stays the enum: an alias is logged as itself, a full id never is (it logs as unknown)
     assert verdict.model == ("unknown" if model.startswith("claude-") else "sonnet")
     token = doc.hooks.approval_token
-    assert check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}"}, False).rules == ()
+    assert (
+        check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}\nlocal-llm: n/a - code work"}, False).rules
+        == ()
+    )
 
 
 GUARDED_GUARD = "command -v safo-guard >/dev/null 2>&1 && exec safo-guard || exit 0"
@@ -2237,7 +2294,10 @@ def test_install_leaves_the_guarded_wrapper_form_alone() -> None:
     settings = _guarded_settings()
     before = copy.deepcopy(settings)
     merged, changed = merge_settings(settings, "safo hooks probe", "safo-guard")
-    assert changed is False
+    assert changed is True
+    before["hooks"]["PreToolUse"].append(
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]}
+    )
     assert merged == before
 
 
@@ -2292,7 +2352,10 @@ def test_guarded_duplicates_keep_the_first_entry_deterministically() -> None:
     merged, changed = merge_settings(settings, "safo hooks probe", "safo-guard")
 
     assert changed is True
-    assert merged["hooks"]["PreToolUse"] == [{"hooks": [{**first, "marker": "first"}], "matcher": "Agent|Task|Bash"}]
+    assert merged["hooks"]["PreToolUse"] == [
+        {"hooks": [{**first, "marker": "first"}], "matcher": "Agent|Task|Bash"},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "safo-merge-hint", "timeout": 10}]},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2329,3 +2392,578 @@ def test_a_wrapper_of_any_other_shape_is_not_taken_for_the_guard(command: str) -
     settings = _guarded_settings()
     settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = command
     assert guard_forms(settings) == (set(), [])
+
+
+@pytest.mark.parametrize("tool", ["Agent", "Task", "Bash"])
+def test_not_seen_reminder_repeats_and_stops_on_recovery(
+    _private_home: Path, agents: Path, tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 30.0)
+    event = json.loads(dispatch(prompt="local-llm: n/a - code work"))
+    event["tool_name"] = tool
+    if tool == "Bash":
+        event["tool_input"] = {"command": "true"}
+    payload = json.dumps(event)
+    set_probe(_private_home, reachable=False, age=60)
+    expected = (
+        "Local LLM: NOT SEEN (state 60 seconds old). Tell the owner before troubleshooting or a workaround; "
+        'ask "Yes, No, Try again, Troubleshoot" and wait for the answer.'
+    )
+    for _ in range(3):
+        output = json.loads(guard(_private_home, agents, payload)[1])
+        assert expected in output["hookSpecificOutput"]["additionalContext"]
+    set_probe(_private_home, reachable=True)
+    output = guard(_private_home, agents, payload)[1]
+    assert "NOT SEEN" not in output
+
+
+def test_bash_zero_reminder_budget_allows_silently(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.modes import hooks as mode
+
+    calls: list[str] = []
+    original = mode.run_bounded
+
+    def tracked(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn.__name__ == "lookup":
+            calls.append("lookup")
+        return original(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mode, "OUTAGE_REMINDER_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(mode, "run_bounded", tracked)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "true"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    code, output, _ = guard(_private_home, agents, json.dumps(event))
+    assert code == 0 and output == ""
+    assert calls == []
+
+
+def test_denied_bash_vendor_call_has_no_outage_reminder(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo import trust
+
+    monkeypatch.setattr(trust, "_check_directory", lambda *_args, **_kwargs: None)
+    event = json.loads(dispatch())
+    event["tool_name"] = "Bash"
+    event["tool_input"] = {"command": "doppler secrets get GEMINI_API_KEY"}
+    set_probe(_private_home, reachable=False, agents=agents)
+    output = json.loads(guard(_private_home, agents, json.dumps(event))[1])["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "NOT SEEN" not in output.get("additionalContext", "")
+    assert read_log(_private_home)[-1]["decision"] == "deny"
+
+
+def test_clean_dispatch_with_outage_reminder_emits_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo.modes import hooks as mode
+
+    captured: list[dict[str, Any] | None] = []
+
+    def capture(ctx: Any, run: Any, data: dict[str, Any] | None, *args: Any, **kwargs: Any) -> None:
+        captured.append(data)
+
+    monkeypatch.setattr(mode, "emit_then_persist", capture)
+    mode.finish(None, mode.Run(outage_note="NOT SEEN"), None, "", [], {})  # type: ignore[arg-type]
+    assert captured == [{"hookSpecificOutput": {"hookEventName": "PreToolUse"}}]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    from safo.modes import hooks as guard_mode
+
+    monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+AGY_ALLOWED_MODELS = (
+    "flash",
+    "flash_lite",
+    "pro",
+    "PRO",
+    "gemini-3-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-pro-preview",
+    "Gemini 3 Pro",
+    "Gemini 2.5 Flash Lite",
+    "Gemini 3 Pro (High)",
+    "gemini-4-neon-high",
+    "gemini-4-hydrogen-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-helium-xhigh",
+    "gemini-4-neon",
+    "Gemini Neon (High)",
+    "Gemini 4 Hydrogen (Low)",
+    "Gemini Carbon (Medium)",
+    "Gemini 4 Helium (XHigh)",
+    "Gemini Hydrogen",
+    "Gemini 4 Carbon",
+)
+AGY_REFUSED_MODELS = (
+    "opus",
+    "claude-opus-4-1",
+    "fable",
+    "sonnet-pro",
+    "gemini-3-opus",
+    "gemini-3-pro-opus",
+    "Gemini 3 Ultra",
+    "mystery-model",
+    "gemini-3-neon",
+    "Gemini 3 Hydrogen (Low)",
+    "gemini-4-neon-preview",
+    "gemini-4-carbon-ultra",
+    "Gemini Helium (Max)",
+    "gemini-4-hydrog\u0435n-low",
+    "gpt-6-sol",
+    "daybreak",
+    "flash; opus",
+    "",
+    "arbitrary-model",
+    "\uff50\uff52\uff4f",
+)
+
+
+@pytest.mark.parametrize("model", AGY_ALLOWED_MODELS)
+def test_antigravity_client_accepts_gemini_aliases(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    agy = safo_hooks.check_dispatch(doc, tool_input, False, client="antigravity-cli")
+    assert safo_hooks.antigravity_model(model)
+    assert safo_hooks.UNKNOWN_MODEL not in agy.rules
+    assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset()), "antigravity-cli") is False
+    assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "antigravity-cli") is False
+
+
+@pytest.mark.parametrize("model", AGY_ALLOWED_MODELS)
+def test_claude_code_client_still_rejects_gemini_aliases(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    for client in (None, "claude-code", "unknown", "Antigravity-CLI"):
+        extra = {} if client is None else {"client": client}
+        verdict = (
+            safo_hooks.check_dispatch(doc, tool_input, False)
+            if client is None
+            else safo_hooks.check_dispatch(doc, tool_input, False, client=client)
+        )
+        assert safo_hooks.UNKNOWN_MODEL in verdict.rules, extra
+    assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset())) is True
+    assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "claude-code") is True
+
+
+@pytest.mark.parametrize("model", AGY_REFUSED_MODELS)
+def test_antigravity_client_still_refuses_unapproved_models(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "issue: o/r#1\nlocal-llm: n/a - code work", "model": model}
+    verdict = safo_hooks.check_dispatch(doc, tool_input, False, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "deny"
+    assert safo_hooks.antigravity_model(model) is False
+    if model:
+        assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+        assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset()), "antigravity-cli") is True
+        assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), "antigravity-cli") is True
+
+
+@pytest.mark.parametrize("model", ["Gemini 3 Ultra", "gpt-6-sol", "opus"])
+def test_antigravity_token_cannot_register_an_unlisted_model(model: str) -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": f"local-llm: n/a - code work {doc.hooks.approval_token}", "model": model}
+    verdict = safo_hooks.check_dispatch(doc, tool_input, False, client="antigravity-cli")
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_antigravity_alias_never_overrides_the_approval_policy() -> None:
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": "x", "model": "pro"}
+    assert safo_hooks.potentially_gated(tool_input, doc, ("key", frozenset({"pro"})), "antigravity-cli") is True
+
+
+@pytest.mark.parametrize("value", [None, 5, ["pro"], {"model": "pro"}, b"pro"])
+def test_antigravity_model_rejects_non_strings(value: object) -> None:
+    assert safo_hooks.antigravity_model(value) is False
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": "x", "model": value}, False, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+@pytest.mark.parametrize(
+    ("payload", "host_client", "expected"),
+    [
+        ({}, "antigravity-cli", "antigravity-cli"),
+        ({}, None, "claude-code"),
+        ({}, "", "claude-code"),
+        ({}, "Antigravity-CLI", "claude-code"),
+        ({}, "claude-code", "claude-code"),
+        # Untrusted JSON can never select the client, whatever it carries.
+        ({"safo_client": "antigravity-cli"}, None, "claude-code"),
+        ({"tool_input": {"safo_client": "antigravity-cli"}}, "", "claude-code"),
+    ],
+)
+def test_only_the_explicit_guard_flag_selects_antigravity(
+    payload: dict[str, Any], host_client: str | None, expected: str
+) -> None:
+    from safo.modes.hooks import payload_client
+
+    assert payload_client(payload, host_client) == expected
+
+
+def test_guard_flag_is_the_only_source_of_the_host_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import guard
+    from safo.modes.hooks import payload_client
+
+    monkeypatch.setenv("SAFO_HOST_CLIENT", "antigravity-cli")
+    plain = guard.scan(["--agents", "/a.yaml"])
+    assert plain.host_client == ""
+    assert payload_client({}, plain.host_client) == "claude-code"
+    for words in (["--host-client", "antigravity-cli"], ["--host-client=antigravity-cli"]):
+        flagged = guard.scan(words)
+        assert flagged.host_client == "antigravity-cli", words
+        assert payload_client({}, flagged.host_client) == "antigravity-cli"
+    for words in (
+        ["--host-client", "claude-code"],
+        ["--host-client=Antigravity-CLI"],
+        ["--host-client"],
+        ["--host-client="],
+    ):
+        assert guard.scan(words).host_client == "", words
+    both = guard.scan(["--agents", "/a.yaml", "--host-client", "antigravity-cli"])
+    assert (both.agents, both.host_client) == ("/a.yaml", "antigravity-cli")
+    # Legacy `safo hooks guard` parsing never accepts the flag, so it stays Claude Code.
+    from safo.modes.hooks import guard_argv, salvage_argv
+
+    assert guard_argv(["--host-client", "antigravity-cli"]) is None
+    assert getattr(salvage_argv(["--host-client", "antigravity-cli"]), "host_client", None) is None
+
+
+def test_environment_host_client_cannot_turn_on_gemini_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    from safo import guard
+    from safo.modes.hooks import payload_client
+
+    monkeypatch.setenv("SAFO_HOST_CLIENT", "antigravity-cli")
+    client = payload_client({}, guard.scan([]).host_client)
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": AGY_BRIEF, "model": "flash"}, False, client=client)
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "block") == "deny"
+    flagged = payload_client({}, guard.scan(["--host-client", "antigravity-cli"]).host_client)
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": AGY_BRIEF, "model": "flash"}, False, client=flagged)
+    assert safo_hooks.UNKNOWN_MODEL not in verdict.rules
+
+
+def _agy_dispatch_input(tool: str, args: dict[str, Any], host_model: str | None = None) -> dict[str, Any]:
+    from safo.envelope_adapters import antigravity
+
+    payload = {"hookEventName": "PreToolUse", "cwd": "/w", "toolCall": {"name": tool, "args": args}}
+    act = antigravity.action(payload, host_model)
+    assert act.kind == "dispatch"
+    return {"prompt": act.dispatch_prompt, "model": act.dispatch_model, "subagent_type": act.dispatch_agent_type}
+
+
+AGY_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code work"
+
+
+@pytest.mark.parametrize("model", ["inherit", "opus", "Gemini 3 Ultra", "fable", "mystery-model"])
+def test_unapproved_antigravity_model_denied_in_warn_mode_with_token(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from safo import agyhook
+
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+    doc = parse_agents(agents_dict())
+    assert safo_hooks.effective_method(doc.hooks, 0) == "token"
+    prompt = f"{AGY_BRIEF}\n{doc.hooks.approval_token}"
+    payload = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"Model": model, "Prompt": prompt}},
+    }
+    host = "claude-opus-4-6" if model == "inherit" else "flash"
+    event = agyhook.translate_payload("pre-tool", payload, {"SAFO_MODEL": host})
+    assert event is not None
+    inputs = event["tool_input"]
+    assert inputs["model"] == ("opus" if model == "inherit" else model)
+    assert doc.hooks.approval_token in inputs["prompt"]
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "warn") == "deny"
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert "approval-required" in verdict.rules
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "allowed"),
+    [
+        ("swarm", {"action": "add", "name": "w", "brief": AGY_BRIEF}, True),
+        ("swarm", {"action": "add", "name": "w", "brief": AGY_BRIEF, "model": "pro"}, True),
+        ("swarm", {"action": "add", "name": "w", "brief": AGY_BRIEF, "model": "opus"}, False),
+        ("swarm", {"action": "add", "name": "w", "brief": "no discipline"}, False),
+        ("run_workflow", {"Description": AGY_BRIEF, "Script": "print(1)"}, True),
+        (
+            "run_workflow",
+            {"Description": AGY_BRIEF, "Script": "print(1)", "Cwd": "/w", "Args": [], "WaitMsBeforeAsync": 500},
+            True,
+        ),
+        ("run_workflow", {"Description": AGY_BRIEF, "Script": "agent('x', model='flash')"}, True),
+        ("run_workflow", {"Description": "no discipline", "Script": "print(1)"}, False),
+    ],
+)
+def test_swarm_and_workflow_dispatch_end_to_end(tool: str, args: dict[str, Any], allowed: bool) -> None:
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(
+        doc, _agy_dispatch_input(tool, args, "gemini-4-hydrogen-low"), True, client="antigravity-cli"
+    )
+    assert (safo_hooks.decide(verdict, "block") != "deny") is allowed, verdict.rules
+    if allowed:
+        assert safo_hooks.NO_MODEL not in verdict.rules
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"Script": "import os"},
+        {"Script": "from math import sqrt"},
+        {"Script": "helper()"},
+        {"Script": "helper.run()"},
+        {"Script": "print(1)", "Unexpected": True},
+        {"ScriptPath": "/workflow.py", "Unexpected": True},
+        {"Script": "print(1)", "ScriptPath": None},
+        {"Script": None, "ScriptPath": "/workflow.py"},
+        {"Script": None},
+        {"ScriptPath": None},
+    ],
+)
+def test_workflow_rejects_invalid_fields_and_unsupported_code(
+    fields: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safo.envelope_adapters import antigravity
+
+    def unexpected_read(path: object) -> str:
+        pytest.fail(f"invalid workflow attempted to read {path!r}")
+
+    monkeypatch.setattr(antigravity, "_read_script_path", unexpected_read)
+    call = {"name": "run_workflow", "args": {"Description": AGY_BRIEF, **fields}}
+    assert antigravity.action({"hookEventName": "PreToolUse", "toolCall": call}).kind == "unknown"
+
+
+def test_workflow_script_path_dispatch_end_to_end(tmp_path: Path) -> None:
+    good = tmp_path / "good.py"
+    good.write_text("agent('x', model='flash')\n")
+    good.chmod(0o600)
+    bad = tmp_path / "bad.py"
+    bad.write_text("agent('x', model='opus')\n")
+    bad.chmod(0o600)
+    from safo.envelope_adapters import antigravity
+
+    for path in (good.resolve(), bad.resolve(), tmp_path / "missing.py"):
+        payload = {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_workflow", "args": {"Description": AGY_BRIEF, "ScriptPath": str(path)}},
+        }
+        assert antigravity.action(payload).kind == "unknown", path
+
+
+def test_inherit_resolves_to_the_host_model_before_the_checks() -> None:
+    doc = parse_agents(agents_dict())
+    swarm = {"action": "add", "name": "w", "brief": AGY_BRIEF}
+    opus = _agy_dispatch_input("swarm", swarm, "claude-opus-5-5")
+    assert opus["model"] == "opus"
+    verdict = safo_hooks.check_dispatch(doc, opus, True, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "deny"
+    flow = _agy_dispatch_input("run_workflow", {"Description": AGY_BRIEF, "Script": "x = 1"}, "Claude Opus 5")
+    assert safo_hooks.decide(safo_hooks.check_dispatch(doc, flow, True, client="antigravity-cli"), "block") == "deny"
+    sonnet = _agy_dispatch_input("swarm", swarm, "Claude Sonnet 5.5 (Medium)")
+    assert sonnet["model"] == "sonnet"
+    assert safo_hooks._claude_dispatch(doc, sonnet["model"], sonnet, "antigravity-cli") is True
+    # A Gemini host is not Claude pace-routed.
+    gemini = _agy_dispatch_input("swarm", swarm, "Gemini 3.1 Pro (High)")
+    assert safo_hooks._claude_dispatch(doc, gemini["model"], gemini, "antigravity-cli") is False
+    assert safo_hooks.potentially_gated(opus, doc, ("none", frozenset()), "antigravity-cli") is True
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("swarm", {"action": "add", "name": "w", "brief": AGY_BRIEF}),
+        ("run_workflow", {"Description": AGY_BRIEF, "Script": "print(1)"}),
+    ],
+)
+def test_unknown_gemini_host_is_denied_on_inherit(tool: str, args: dict[str, Any]) -> None:
+    dispatch = _agy_dispatch_input(tool, args, "Gemini 3 Ultra")
+    assert dispatch["model"] == "Gemini 3 Ultra"
+    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), dispatch, True, client="antigravity-cli")
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+@pytest.mark.parametrize("host", [None, "", "   "])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("invoke_subagent", {"Model": "inherit", "Prompt": AGY_BRIEF}),
+        ("invoke_subagent", {"Prompt": AGY_BRIEF}),
+        ("swarm", {"action": "add", "name": "w", "brief": AGY_BRIEF}),
+        ("run_workflow", {"Description": AGY_BRIEF, "Script": "print(1)"}),
+    ],
+)
+def test_unresolved_inherit_denied_even_in_warn_mode(
+    monkeypatch: pytest.MonkeyPatch, host: str | None, tool: str, args: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    inputs = _agy_dispatch_input(tool, args, host)
+    assert inputs["model"] == "inherit"
+    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), inputs, True, client="antigravity-cli")
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "warn") == "deny"
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+@pytest.mark.parametrize("model", ["", "   "])
+def test_blank_invoke_model_denied_even_in_warn_mode(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    inputs = _agy_dispatch_input("invoke_subagent", {"Prompt": AGY_BRIEF, "Model": model})
+    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), inputs, True, client="antigravity-cli")
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "warn") == "deny"
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_omitted_invoke_model_allows_approved_host() -> None:
+    from safo import agyhook
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"Prompt": AGY_BRIEF}},
+        "modelName": "gemini-4-hydrogen-low",
+    }
+    event = agyhook.translate_payload("pre-tool", payload, {})
+    assert event is not None
+    inputs = event["tool_input"]
+    assert inputs["model"] == payload["modelName"]
+    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), inputs, True, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "block") == "allow"
+
+
+def test_symbolic_inherit_is_always_potentially_gated() -> None:
+    assert not safo_hooks.antigravity_model("inherit")
+    doc = parse_agents(agents_dict())
+    tool_input = {"prompt": AGY_BRIEF, "model": "inherit"}
+    agy = "antigravity-cli"
+    assert safo_hooks.potentially_gated(tool_input, doc, ("none", frozenset()), agy) is True
+    assert safo_hooks.potentially_gated(tool_input, None, ("none", frozenset()), agy) is True
+    assert safo_hooks.potentially_gated(tool_input, doc, ("key", frozenset({"opus"})), agy) is True
+    assert safo_hooks.potentially_gated(tool_input, None, ("key", frozenset({"opus"})), agy) is True
+    assert safo_hooks.potentially_gated(tool_input, doc, ("invalid", frozenset()), agy) is True
+    assert safo_hooks.potentially_gated({"model": "flash"}, doc, ("key", frozenset({"opus"})), agy) is False
+
+
+def test_spoofed_json_client_marker_is_ignored_and_gemini_alias_denied() -> None:
+    from safo.modes.hooks import payload_client
+
+    payload = {"tool_name": "Agent", "safo_client": "antigravity-cli", "tool_input": {"model": "pro"}}
+    client = payload_client(payload, None)
+    assert client == "claude-code"
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, {"prompt": AGY_BRIEF, "model": "pro"}, False, client=client)
+    assert safo_hooks.UNKNOWN_MODEL in verdict.rules
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_gemini_alias_is_not_claude_pace_routed_for_antigravity_only() -> None:
+    doc = parse_agents(agents_dict())
+    assert safo_hooks._claude_dispatch(doc, "pro", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "Gemini Neon (High)", {}, "antigravity-cli") is False
+    assert safo_hooks._claude_dispatch(doc, "pro", {}) is True
+    assert safo_hooks._claude_dispatch(doc, "opus", {}, "antigravity-cli") is True
+
+
+@pytest.mark.parametrize("gate", ["agents", "policy", "invalid", "missing", "none"])
+@pytest.mark.parametrize("tool", ["swarm", "run_workflow"])
+def test_antigravity_swarm_and_workflow_model_guard(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, gate: str, tool: str
+) -> None:
+    from safo import agyhook
+    from safo.context import LocalContext
+    from safo.guard import scan
+    from safo.modes.hooks import run_guard
+
+    data = agents_dict()
+    data["agents"]["claude-opus"].update(model="pro", approval_required=gate == "agents")
+    agents.write_text(yaml.safe_dump(data))
+    args = (
+        {"action": "model", "model": "pro"}
+        if tool == "swarm"
+        else {
+            "Description": "issue: TEST-1\nlocal-llm: n/a - code",
+            "Script": "agent('a', model='flash')\nagent('b', model='pro')",
+        }
+    )
+    payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "session-a",
+        "toolCall": {"name": tool, "args": args},
+        "modelName": "flash",
+    }
+    event = agyhook.translate_payload("pre-tool", payload, {})
+    assert event is not None
+    if gate == "policy":
+        monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
+    if gate == "invalid":
+        monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("invalid", frozenset()))
+    config = agents if gate != "missing" else agents.with_name("missing.yaml")
+    flags = scan(["--host-client", "antigravity-cli", "--agents", str(config)])
+    output = io.StringIO()
+    ctx = LocalContext(output, {"HOME": str(_private_home), "PATH": ""}, NOW, stdin=io.StringIO(json.dumps(event)))
+    assert run_guard(ctx, flags) == 0
+    result = output.getvalue()
+    if gate == "none":
+        assert not result or "permissionDecision" not in json.loads(result).get("hookSpecificOutput", {})
+    else:
+        assert json.loads(result)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        if gate in ("agents", "policy"):
+            assert "Approval is required for this Antigravity model" in reason(result)
+        else:
+            assert "approval" in reason(result).lower()
+
+
+@pytest.mark.parametrize(
+    ("host", "allowed", "claude"),
+    [
+        ("Claude Opus 5", False, True),
+        ("Claude Sonnet 5", True, True),
+        ("flash", True, False),
+        ("Gemini Neon (High)", True, False),
+        ("sonnet", True, True),
+    ],
+)
+def test_antigravity_inherit_invoke_routing(host: str, allowed: bool, claude: bool) -> None:
+    from safo import agyhook
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"Model": "inherit", "Prompt": AGY_BRIEF}},
+        "modelName": host,
+    }
+    event = agyhook.translate_payload("pre-tool", payload, {})
+    assert event is not None
+    inputs = event["tool_input"]
+    doc = parse_agents(agents_dict())
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    assert (safo_hooks.decide(verdict, "block") != "deny") is allowed
+    assert safo_hooks._claude_dispatch(doc, inputs["model"], inputs, "antigravity-cli") is claude
+
+
+@pytest.mark.parametrize("models", [["flash", "pro"], ["pro"], ["inherit"], ["opus"], ["daybreak"], [None], [], "pro"])
+def test_antigravity_nested_model_denials(models: object) -> None:
+    data = agents_dict()
+    data["agents"]["claude-opus"].update(model="pro", approval_required=True)
+    doc = parse_agents(data)
+    policy: tuple[str, frozenset[str]] = ("none", frozenset())
+    assert safo_hooks.antigravity_model_denial(doc, ["flash"], policy) is None
+    assert safo_hooks.antigravity_model_denial(doc, models, policy) is not None
+    inputs = {"model": "flash", "prompt": AGY_BRIEF, "extra_models": models}
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    assert safo_hooks.decide(verdict, "warn") == "deny"
+    assert safo_hooks.decide(verdict, "block") == "deny"
