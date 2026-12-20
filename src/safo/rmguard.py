@@ -1610,6 +1610,20 @@ class Checker:
                     continue
             else:
                 cand = w
+            raw = cand.text
+            if "\0" in raw:
+                return True
+            if raw == "~" or raw.startswith("~/"):
+                raw = self.home + raw[1:]
+            # Resolve raw operands through symlinks before any lexical `..` collapse.
+            raw_candidates = (raw,) if raw.startswith("/") else tuple(posixpath.join(base, raw) for base in bases)
+            for joined in raw_candidates:
+                try:
+                    real_raw = os.path.realpath(joined)
+                except OSError:
+                    return True
+                if self.zones.roots(real_raw) is not None or self.zones.is_parent(real_raw):
+                    return True
             for base in bases:
                 resolved = resolve(cand, base)
                 if resolved is None:

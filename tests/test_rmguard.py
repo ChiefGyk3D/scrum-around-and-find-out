@@ -722,7 +722,11 @@ def test_worktree_outside_zone_checks_operands_and_symlinks(tmp_path: Path) -> N
     assert rmguard.check(f"git worktree move {victim} {repo}/moved", home, cwd) is not None
     assert rmguard.check(f"git worktree remove {link}", home, cwd) is not None
     assert rmguard.check("git worktree remove wt-link", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link/../victim", home, cwd) is not None
+    assert rmguard.check("git worktree remove wt-link/../other", home, cwd) is not None
+    assert rmguard.check(f"git worktree remove {link}/../victim", home, cwd) is not None
     assert rmguard.check(f"git -C {repo} worktree remove {link}", home, "/work") is not None
+    assert rmguard.check(f"git -C {repo} worktree remove wt-link/../victim", home, "/work") is not None
     assert rmguard.check(f"git worktree add {repo}/outside-wt", home, cwd) is None
 
 
