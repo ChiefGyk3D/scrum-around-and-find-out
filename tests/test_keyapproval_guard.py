@@ -323,7 +323,7 @@ def test_policy_model_and_guard_evaluation_error(tmp_path: object, monkeypatch: 
     ],
 )
 def test_clearly_ungated(model: object, expected: bool) -> None:
-    assert hooks.is_clearly_ungated(model) is expected  # type: ignore[arg-type]
+    assert hooks.is_clearly_ungated(model) is expected
 
 
 @pytest.mark.parametrize("mode", ["warn", "block"])

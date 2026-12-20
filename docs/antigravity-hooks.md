@@ -28,7 +28,7 @@ Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
 - `provider` is read only from `SAFO_PROVIDER` (`anthropic`, `openai`, `google`, `local`); it is never inferred from the client name.
 - `session_id` is the validated `rootConversationId` (falling back to `conversationId` only when `rootConversationId` is absent).
 - `role` checks `SAFO_ENVELOPE_VERSION` (default `"1"`; any other value yields `"unknown"`). When `SAFO_ROLE` is `"worker"`, `"reviewer"`, or `"publisher"`, the adapter accepts it with source `"launcher"`. `SAFO_ROLE=lead`, any invalid value, or an absent `SAFO_ROLE` yields `("unknown", "none")` so controls take their strict path; payload conversation IDs never grant `worker`.
-- Tool classification maps `run_command` to `shell`, `write_file` / `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content` to `file_write`, `invoke_subagent` to `dispatch`, and an explicit allowlist of 17 read-only and non-mutating UI/coordination tools (plus `manage_task` only when `Action` is `"list"`, `"status"`, or `"kill"`) to `read_only`. Unmapped tools (such as `run_workflow`, `swarm`, and `manage_task` with `Action="send_input"` or any other value) return `kind="unknown"`.
+- The adapter classifies `run_command` as `shell`, the five write tools as `file_write`, and `invoke_subagent` and valid `run_workflow` calls as `dispatch`. The `swarm` action determines its classification. Allowlisted coordination tools and `manage_task` actions `list`, `status`, and `kill` are `read_only`. Unmapped calls such as `manage_task` with `Action="send_input"` return `kind="unknown"`.
 
 The shim supplies Claude-compatible identity fields to guards such as `lead-role-guard`. These fields leave the envelope role unchanged.
 
@@ -49,6 +49,29 @@ The shim supplies Claude-compatible identity fields to guards such as `lead-role
 - `PreToolUse` also forwards `transcriptPath` as `transcript_path` when available.
 - `SessionStart` -> `SessionStart` with `session_id` and `cwd`.
 - `Stop` -> `Stop` with `session_id`, `cwd`, `transcript_path`, and `stop_hook_active` (`true` only when `continuationActive` is boolean `true`).
+
+### Swarm actions
+
+The shim allows `post_message`, `read_board`, and `swarm_wait` as `read_only`. For `swarm`, use the lowercase `action` field. Unknown actions are denied.
+
+| Action | Guard behavior |
+| --- | --- |
+| `status`, `models` | Read-only. |
+| `title`, `kill` | Treated as read-only for dispatch checks. Setting a title requires a nonblank `title`. Stopping a worker requires a nonblank `name`. |
+| `add` | Dispatches as `Agent`. Requires nonblank `name` and `brief`. The shim appends each task to the brief on a separate line. |
+| `model` | Translates to `SwarmModel` (`model_switch`). Supply a `model` and optionally a nonblank worker `name`. Omitting the name targets the lead. The guard checks the model without requiring a brief. |
+
+The only optional fields for `add` are `model`, `tasks` (1 to 32 nonblank strings), `n` (integer from 1 to 16), `fork` (nonblank string), and `workspace` (`inherit`, `share`, or `branch`). Omitting `model` or specifying `inherit` uses the lead model from `SAFO_MODEL` or, as a fallback, `modelName`. If the host model is missing, blank, or still `inherit`, the guard denies inherited dispatches even in warn mode with an empty approval policy. This also applies to `invoke_subagent` with `Model="inherit"` and to the lead model for `run_workflow`. An unrecognized Gemini name remains subject to the unknown-model check.
+
+Model switches and explicit model choices inside workflows require a concrete, allowlisted Gemini model. The guard denies `inherit`, cyber-tier models, models requiring approval under the policy or `agents.yaml`, and requests it cannot evaluate because the approval policy is invalid.
+
+### Workflow dispatch
+
+`run_workflow` requires exactly one of `Script` or `ScriptPath`. A null value counts as a supplied key and is invalid. The only other supported fields are `Description`, `Cwd`, `Args`, and `WaitMsBeforeAsync`.
+
+- Supply nonblank UTF-8 Python source of at most 262,144 bytes. A `ScriptPath` must be a normalized absolute path to a regular file with one hard link. Root must own the file and every parent directory. Symlinks and group or other write permissions are forbidden throughout the path.
+- The adapter accepts expression statements, plain assignments, `if`, `for`, and `pass`. It rejects imports and lambdas. The only permitted calls are direct calls to `agent`, `parallel`, `pipeline`, `invoke_subagent`, `swarm`, `print`, and `dict`. Assignment and loop targets must be plain names or flat tuples or lists of names. Scripts cannot rebind the primitives, mutate job fields, unpack arguments, or compute dictionary keys. The adapter rejects assignment expressions, comprehensions, generator expressions, and the `|` operator. Calls to `dict` accept only keyword arguments. Values for `model` and `Model` must be string literals.
+- The shim sends the optional description and the source text to the dispatch guard as the `Agent` prompt. It checks the lead model for the dispatch and passes explicit inner models in `extra_models`. The adapter rejects references to Opus, Fable, GPT-6-Sol, or cyber-tier models in either the description or the source.
 
 ## CLI usage
 
