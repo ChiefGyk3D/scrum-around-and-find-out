@@ -735,6 +735,15 @@ def test_ambiguous_and_settled_reconciliation_metadata(host: Host) -> None:
     with pytest.raises(oq.OverflowDenied, match="invalid budget ledger"):
         oq.BudgetLedger(host.path, CFG.prepaid_cap_microdollars)
 
+    # Unhashable history outcome values fail closed as OverflowDenied, not TypeError.
+    bad_outcomes: tuple[object, ...] = ([], {"status": "settled"})
+    for bad_outcome in bad_outcomes:
+        bad_history = json.loads(json.dumps(settled))
+        bad_history["history"][0]["outcome"] = bad_outcome
+        host.path.write_text(json.dumps(bad_history))
+        with pytest.raises(oq.OverflowDenied, match="invalid budget ledger"):
+            oq.BudgetLedger(host.path, CFG.prepaid_cap_microdollars)
+
 
 def test_stuck_connect_threads_are_bounded() -> None:
     release = threading.Event()

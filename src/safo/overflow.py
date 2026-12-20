@@ -214,6 +214,7 @@ class BudgetLedger:
                 or not _money(entry["reserved_microdollars"], 1)
                 or entry["reserved_microdollars"] > self.cap
                 or not _money(entry["actual_microdollars"])
+                or type(entry["outcome"]) is not str
                 or entry["outcome"] not in _OUTCOMES
                 or type(entry["prompt_tokens"]) is not int
                 or not 0 <= entry["prompt_tokens"] <= _MAX_COUNT

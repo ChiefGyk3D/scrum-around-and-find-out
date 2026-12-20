@@ -15,7 +15,7 @@ override. A trusted host must enable `SubQConfig`, explicitly opt in to
 object's identity and original fields in memory. Copies and reconstructed
 decisions are ineligible. The host's `verify_sources` callback must
 independently verify every source of the exact prompt and return a mapping from
-each identifier in `SubQRequest.sources` to `"public"`. The manifest must
+each identifier in the `sources` field of `SubQRequest` to `"public"`. The manifest must
 contain unique, nonblank identifiers. It stays local. Missing, mixed, internal
 or private evidence fails closed. SAFO checks the prompt and outgoing JSON for
 secrets and requires a nonempty `~/.config/safo/privacy-terms.txt`.
@@ -26,7 +26,7 @@ microdollars. Decline if pricing or the ceiling is unknown. The chat completions
 route accepts only `subq-savant-1.4`. SAFO rejects the Decisions API model
 `subq-snap-1.3` before reserving funds or sending a request. After reservation,
 SAFO resolves `doppler` only from verified root-owned system directories via
-`safo.trust.trusted_executable` (ignoring ambient `PATH`) with a fixed system
+`trusted_executable` in the `trust` module (ignoring ambient `PATH`) with a fixed system
 `PATH`, bounded stdout (1,024 bytes) and discarded stderr, reading
 `SUBQ_API_KEY` from project `ai-keys`, config `dev` only. There is no
 environment fallback. One nonstreaming HTTPS request goes to
