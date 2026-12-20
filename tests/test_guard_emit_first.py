@@ -64,7 +64,9 @@ WAIT = 90.0
 
 class Clock:
     def __init__(self) -> None:
-        self.now = 1000.0
+        # Anchor to real monotonic time so deadlines passed to helpers that read real time.monotonic()
+        # (such as geminibrief) do not appear expired on hosts with uptime > 1006 s.
+        self.now = time.monotonic()
 
     def monotonic(self) -> float:
         return self.now
