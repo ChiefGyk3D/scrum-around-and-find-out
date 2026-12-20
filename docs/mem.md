@@ -8,8 +8,9 @@ permission or change an agent's instructions.
 ## Save and find a note
 
 Put global options `--base-dir DIR`, `--zone ZONE` and `--json` before the
-command. A successful operation returns 0. A refusal returns 2. Use `zones` to
-list the trust zones in the selected directory.
+command. A successful operation returns 0. A refusal returns 2. Exit 3 means
+the operation committed but output or durability is uncertain. **Do not retry**
+on exit 3. Use `zones` to list the trust zones in the selected directory.
 This example starts with a new zone.
 
 ```sh
@@ -51,6 +52,14 @@ and ASCII escapes. Each operation on an existing zone checks the SQLite
 image, every link, the stored head and the search index before using the
 notes. The `zones` command lists file names without opening other zones.
 
+On Linux, the CLI pins the existing zone with `O_PATH | O_NOFOLLOW` and
+uses `/proc/self/fd` to check that SQLite opened the same device and inode.
+It refuses ambiguous descriptor changes and requires SQLite's `DELETE`
+journal mode inside each transaction. An append checks the zone name
+against the open file before and after commit. A replacement detected
+after commit can leave the note in the original file.
+
+These checks cannot isolate processes running under the same user ID.
 Someone who can replace the database can also replace that head or
 roll back the entire file. Keep
 a signed checkpoint outside the store to check against an independent record.
@@ -74,15 +83,36 @@ signers file at mode 0600 in private 0700 directories. Use a fresh
 checkpoint filename for each export. To check the signed checkpoint, supply the
 checkpoint path, a trusted allowed signers file and the expected signer
 identity. Add `--require-hardware-key` to fail closed unless every signer
-entry uses a FIDO2 hardware key type (`sk-ssh-ed25519` or `sk-ecdsa-sha2-nistp256`). The signature covers the history through the recorded sequence.
+entry uses a FIDO2 hardware key type (`sk-ssh-ed25519@openssh.com` or
+`sk-ecdsa-sha2-nistp256@openssh.com`). This mode rejects every
+`cert-authority` entry because even a hardware-backed certificate
+authority can issue certificates for software keys.
+
+The signature covers the history
+through the recorded sequence.
 Later entries can coexist with that checkpoint and need a newer signature
 for the same assurance.
 
 ## Availability
 
-The store reads a full image into memory and limits each zone to 64 MiB.
-Keep enough free space for a second copy during writes or backups. A busy
-store fails immediately. Retry when the other command exits.
+Each zone is limited to 64 MiB. SQLite appends notes in place. Keep free
+space for its transaction journal and for a full copy during backups.
+If a command fails because the store is busy, retry after the other
+command exits.
+
+`safo-mem` refuses to open a zone if SQLite's `-journal`, `-wal` or
+`-shm` files already exist. Leave them in place. SQLite may need them
+for recovery.
+
+If you see `operation succeeded, durability uncertain`, **do not retry**.
+The change succeeded, but the directory sync failed. A crash could lose
+the change, and repeating an append could duplicate the note. This warning
+alone leaves the exit status at 0.
+
+If the warning or result cannot be delivered after a change commits,
+`safo-mem` returns 3 even when stderr is unavailable. Check the zone with
+`verify` and inspect the last note with `get`, or check the backup destination
+before taking further action.
 
 A checkpoint cannot restore lost notes. Keep a separate backup of each zone.
 Choose one destination per run.
