@@ -471,8 +471,16 @@ def _execute(args: argparse.Namespace, publication: _Publication) -> object:
         return head
 
 
+class _Formatter(argparse.HelpFormatter):
+    def __init__(self, prog: str, *args: Any, **kwargs: Any) -> None:
+        if sys.version_info >= (3, 14):
+            kwargs["color"] = False
+        super().__init__(prog, *args, **kwargs)
+
+
 class _Parser(argparse.ArgumentParser):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("formatter_class", _Formatter)
         if sys.version_info >= (3, 14):
             kwargs.setdefault("color", False)
         super().__init__(*args, **kwargs)
