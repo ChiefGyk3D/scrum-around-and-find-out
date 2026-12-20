@@ -46,6 +46,7 @@
 
 - [safo hooks](hooks.md)
 - [safo-agy-hook](antigravity-hooks.md)
+- [safo-review-gate](review-gate.md)
 - [safo-rmguard](rmguard.md)
 - [safo-pool-guard](pool-guard.md)
 - [safo-idle-check](idle-check.md)
@@ -80,6 +81,7 @@
 
 - [Handoff](handoff.md)
 - [The review loop](review-loop.md)
+- [Multi-framework review](multi-framework-review.md)
 - [safo-ship](ship.md)
 - [safo merge](merge.md)
 - [safo-threads](threads.md)
@@ -99,8 +101,9 @@
 - [Untrusted model paths](untrusted-model-paths.md)
 - [Model output validation](model-output-validation.md)
 - [Untrusted-data canaries](untrusted-data-canaries.md)
-- [Agent sandbox policy](agent-sandbox-policy.md)
 - [MCP confinement](mcp-confinement.md)
+- [Agent sandbox policy](agent-sandbox-policy.md)
+- [Audit chain](audit-chain.md)
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)

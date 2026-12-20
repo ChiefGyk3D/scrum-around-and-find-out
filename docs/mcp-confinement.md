@@ -8,11 +8,14 @@ Only trusted ancestors and private user groups may have write access. The server
 Keep credentials, unrelated files and host sockets out of it.
 
 The data directory cannot equal, contain or sit inside a system executable
-directory or the resolved backend directory. The wrapper checks open directory
-descriptors, then closes them and passes a pathname to the backend. A process
-that can rename or replace path components between validation and the mount
-can change what gets mounted. Keep the path and its ancestors under trusted
-control throughout launch, including processes running as your user.
+directory or the resolved backend directory. The wrapper keeps the verified directory open until the backend exits.
+Bubblewrap must support `--bind-fd`. Podman receives a path to the wrapper's
+open directory under `/proc/<pid>/fd/<fd>`. The wrapper checks that the device
+and inode match before launch. The local runtime needs access to that procfs
+entry. If it resolves the entry to a pathname and later reopens that name,
+the wrapper cannot guarantee the final mount identity. Keep the directory
+and its ancestors under trusted control. Neither backend gets a retry with
+the original host path. Dry runs show the directory name for readability.
 
 ```text
 safo-mcp-wrap --backend bwrap|podman --data-dir DIR [--image IMAGE] [--env KEY=VAL] [--dry-run] -- CMD ARGS

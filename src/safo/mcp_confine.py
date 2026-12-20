@@ -14,7 +14,8 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,7 +44,8 @@ class McpConfineConfig:
     pids_limit: int | None = None
 
 
-def _data_directory(value: Path | str, binary: str) -> str:
+@contextmanager
+def _data_directory(value: Path | str, binary: str) -> Iterator[tuple[str, int]]:
     path = Path(value)
     if path == Path("/") or path.anchor != "/" or ".." in path.parts or any(c in str(path) for c in ',"\x00\r\n'):
         raise ValueError("expected an absolute directory safe for a bind mount")
@@ -91,12 +93,12 @@ def _data_directory(value: Path | str, binary: str) -> str:
             info.st_mode & trust.GROUP_OR_OTHER_WRITE and not trust._private_group_dir(info, True)
         ):
             raise ValueError("data directory must be owned by this user and private to this user for writes")
+        yield str(path), fd
     finally:
         os.close(fd)
-    return str(path)
 
 
-def _validate(config: McpConfineConfig, backend: str, binary: str) -> str:
+def _validate(config: McpConfineConfig, backend: str) -> None:
     if config.backend != backend:
         raise ValueError("unexpected confinement backend")
     if (
@@ -119,23 +121,36 @@ def _validate(config: McpConfineConfig, backend: str, binary: str) -> str:
     for key, value in config.env.items():
         if not _KEY.fullmatch(key) or _CREDENTIAL.fullmatch(key) or "\x00" in value:
             raise ValueError("invalid or credential-bearing environment setting")
-    return _data_directory(config.data_dir, binary)
 
 
 def build_bwrap_command(config: McpConfineConfig, *, binary: str = "bwrap") -> list[str]:
-    data = _validate(config, "bwrap", binary)
+    """Preview the mount by name. Live launches require the open descriptor."""
+    _validate(config, "bwrap")
+    with _data_directory(config.data_dir, binary) as (data, _):
+        return _bwrap_command(config, binary, data, None)
+
+
+def _bwrap_command(config: McpConfineConfig, binary: str, data: str, fd: int | None) -> list[str]:
     argv = [binary, "--die-with-parent", "--unshare-all", "--new-session", "--clearenv"]
     for directory in ("/usr", "/bin", "/lib", "/lib64"):
         if directory != "/lib64" or Path(directory).exists():
             argv.extend(("--ro-bind", directory, directory))
-    argv.extend(("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", data, data, "--chdir", data))  # noqa: S108
+    argv.extend(("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"))  # noqa: S108
+    argv.extend(("--bind", data) if fd is None else ("--bind-fd", str(fd)))
+    argv.extend((data, "--chdir", data))
     for key, value in config.env.items():
         argv.extend(("--setenv", key, value))
     return [*argv, "--", *config.command]
 
 
 def build_podman_command(config: McpConfineConfig, *, binary: str = "podman") -> list[str]:
-    data = _validate(config, "podman", binary)
+    """Preview the mount by name without retaining a descriptor."""
+    _validate(config, "podman")
+    with _data_directory(config.data_dir, binary) as (data, _):
+        return _podman_command(config, binary, data)
+
+
+def _podman_command(config: McpConfineConfig, binary: str, data: str) -> list[str]:
     if not config.image or not _IMAGE.fullmatch(config.image) or config.image.lower().endswith(":latest"):
         raise ValueError("expected an image with an explicit non-latest tag or SHA-256 digest")
     argv = [
@@ -226,10 +241,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             args.memory_mb,
             args.pids_limit,
         )
-        build = build_bwrap_command if args.backend == "bwrap" else build_podman_command
-        binary = args.backend if args.dry_run else _backend_binary(args.backend)
-        command = build(config, binary=binary)
         if args.dry_run:
+            build = build_bwrap_command if args.backend == "bwrap" else build_podman_command
+            command = build(config)
             # Keep output.line's workflow-command escaping from breaking JSON.
             output.write(sys.stdout, json.dumps(command).replace("::", r"\u003a\u003a"))
             return 0
@@ -242,14 +256,35 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if key in os.environ:
                     runtime[key] = os.environ[key]
         preexec = (lambda: _bwrap_rlimits(config.memory_mb)) if args.backend == "bwrap" else None
-        return subprocess.run(  # noqa: S603
-            command,
-            env=runtime,
-            timeout=config.timeout_s,
-            preexec_fn=preexec,
-            check=False,
-        ).returncode
-    except (ConfigError, ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
+        binary = _backend_binary(args.backend)
+        _validate(config, args.backend)
+        with _data_directory(config.data_dir, binary) as (data, fd):
+            if args.backend == "bwrap":
+                command = _bwrap_command(config, binary, data, fd)
+                pass_fds: tuple[int, ...] = (fd,)
+            else:
+                # Podman accepts a path. Its runtime may close inherited fds,
+                # so keep the source anchored in this process until run returns.
+                source = f"/proc/{os.getpid()}/fd/{fd}"
+                if not os.path.samestat(os.fstat(fd), os.stat(source)):
+                    raise ValueError("mount source identity changed")
+                command = _podman_command(config, binary, source)
+                pass_fds = ()
+            return subprocess.run(  # noqa: S603
+                command,
+                env=runtime,
+                timeout=config.timeout_s,
+                preexec_fn=preexec,
+                pass_fds=pass_fds,
+                check=False,
+            ).returncode
+    except subprocess.TimeoutExpired:
+        output.write(sys.stderr, "safo-mcp-wrap: launch timed out")
+        return 2
+    except (OSError, subprocess.SubprocessError):
+        output.write(sys.stderr, "safo-mcp-wrap: launch failed")
+        return 2
+    except (ConfigError, ValueError, KeyError) as exc:
         output.write(sys.stderr, f"safo-mcp-wrap: {exc}")
         return 2
 

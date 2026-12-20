@@ -202,6 +202,91 @@ def test_warn_mode_never_blocks(env: Env) -> None:
     assert out is not None and "decision" not in out
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "/bin/safo-agy-run task",
+        "safo-claude-run task",
+        "safo-codex-run task",
+        "/bin/python3.13 /bin/safo-agy-run task",
+        "python -m safo.agyrun",
+        "python3 -m safo.clauderun",
+        "python -m safo.codexrun",
+        "/bin/agy --model test -p prompt",
+        "agy --output-format text",
+        "agy --output-format=json",
+        "claude -p --model test",
+        "/bin/claude --model test -p idlecheck",
+        "node /bin/codex.js exec task",
+        "codex exec task",
+        "/bin/daybreak-run task",
+        "timeout 60 safo-claude-run task",
+        "systemd-run --scope -- /usr/bin/env -u XDG_RUNTIME_DIR bwrap -- /bin/codex exec task",
+        "bash /bin/daybreak-run task",
+    ],
+)
+def test_detached_worker(env: Env, cmd: str) -> None:
+    make_proc(env.proc, 100, 1, cmd)
+    assert idlecheck.count_processes(env.proc) == [cmd]
+
+
+def test_shell_dash_c_wrappers_are_unwrapped_safely(env: Env) -> None:
+    (env.proc / "101").mkdir()
+    (env.proc / "101" / "stat").write_text("101 (bash) S 1 0 0")
+    (env.proc / "101" / "cmdline").write_bytes(b"bash\0-c\0/bin/daybreak-run /x/prompt\0")
+    (env.proc / "102").mkdir()
+    (env.proc / "102" / "stat").write_text("102 (sh) S 1 0 0")
+    (env.proc / "102" / "cmdline").write_bytes(b"sh\0-lc\0safo-agy-run --class implementer-sonnet\0")
+    (env.proc / "103").mkdir()
+    (env.proc / "103" / "stat").write_text("103 (bash) S 1 0 0")
+    (env.proc / "103" / "cmdline").write_bytes(b"bash\0-c\0grep safo-agy-run /tmp/log\0")
+    found = idlecheck.count_processes(env.proc)
+    assert len(found) == 2
+    assert any("daybreak-run" in c for c in found)
+    assert any("safo-agy-run" in c for c in found)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "agy",
+        "agy --model test --print-timeout 30s",
+        "agy -- -p",
+        "claude",
+        "claude --permission-mode default",
+        "claude --output-format text",
+        "grep safo-agy-run",
+        "grep /bin/daybreak-run",
+        "vim safo-agy-run.py",
+        "cat agyrun.py",
+        "echo codex exec",
+        "bwrap --bind /bin/safo-agy-run /bin/tool",
+        "timeout 60 grep safo-claude-run",
+        "python -m safo.idlecheck",
+        "python script.py -m safo.agyrun",
+        "safo-codex-runner",
+        "codex exec-other",
+    ],
+)
+def test_non_worker(env: Env, cmd: str) -> None:
+    make_proc(env.proc, 100, 1, cmd)
+    assert not idlecheck.count_processes(env.proc)
+
+
+def test_interactive_prompt_is_one_argument(env: Env) -> None:
+    make_proc(env.proc, 100, 1, "agy")
+    (env.proc / "100" / "cmdline").write_bytes(b"agy\0explain claude -p and codex exec\0")
+    assert not idlecheck.count_processes(env.proc)
+
+
+def test_multi_pool_launchers_count_once(env: Env) -> None:
+    for pid, pool, child in [(10, "agy", "agy -p task"), (20, "claude", "claude -p"), (30, "codex", "codex exec")]:
+        make_proc(env.proc, pid, 1, f"safo-{pool}-run task")
+        make_proc(env.proc, pid + 1, pid, child)
+    env.run()
+    assert env.rows()[-1]["running"] == 3
+
+
 def test_processes_count_once_per_chain(env: Env) -> None:
     env.queue.write_text(TABLE)
     make_proc(env.proc, 10, 1, "bash -c run daybreak-run /x/prompt")
@@ -716,6 +801,36 @@ def transcript(tmp_path: Path, *rows: Any) -> dict[str, Any]:
 
 USER = {"type": "user", "message": {"content": "hi"}}
 ASSISTANT = {"type": "assistant", "message": {"content": []}}
+
+
+@pytest.mark.parametrize("owner", ["user", "USER_INPUT"])
+@pytest.mark.parametrize("reply", ["assistant", "PLANNER_RESPONSE"])
+def test_latest_turn_across_schemas(tmp_path: Path, owner: str, reply: str) -> None:
+    user = USER if owner == "user" else {"type": owner}
+    answer, tool = {"type": reply}, {"type": "TOOL_CALL"}
+    assert idlecheck.owner_message_answered(transcript(tmp_path, user, answer, tool))
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, answer, user, tool))
+
+
+@pytest.mark.parametrize(("owner", "reply"), [("USER_INPUT", "PLANNER_RESPONSE"), ("user", "assistant")])
+def test_reply_requires_preceding_owner(tmp_path: Path, owner: str, reply: str) -> None:
+    answer = {"type": reply}
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, answer))
+    user = USER if owner == "user" else {"type": owner}
+    assert idlecheck.owner_message_answered(transcript(tmp_path, user, answer))
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+        {**USER, "isMeta": True},
+        {"type": "user"},
+    ],
+)
+def test_non_owner_rows_do_not_start_a_turn(tmp_path: Path, row: dict[str, Any]) -> None:
+    assert not idlecheck.owner_message_answered(transcript(tmp_path, row, ASSISTANT))
+    assert idlecheck.owner_message_answered(transcript(tmp_path, USER, ASSISTANT, row))
 
 
 def test_owner_answered_truth(tmp_path: Path) -> None:

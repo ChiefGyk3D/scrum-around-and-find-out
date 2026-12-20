@@ -2,6 +2,7 @@
 """Check launcher policy, stdio command construction, and real Bubblewrap isolation."""
 
 import os
+import pwd
 import shutil
 import subprocess
 from dataclasses import replace
@@ -146,7 +147,7 @@ def test_symlinked_home(
     if source == "HOME":
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: link))
     else:
-        monkeypatch.setattr(mcp_confine.pwd, "getpwuid", lambda uid: Mock(pw_dir=str(link)))
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: Mock(pw_dir=str(link)))
 
     for path in (home, home.parent, secret):
         assert run_cli(["--backend", "bwrap", "--data-dir", str(path), "--dry-run", "--", "server"]) == 2
@@ -223,6 +224,72 @@ def test_launch_inherits_stdio_only(data: Path, monkeypatch: pytest.MonkeyPatch)
     assert launch.call_args.kwargs["timeout"] == 3600.0
     assert launch.call_args.kwargs["check"] is False
     assert callable(launch.call_args.kwargs["preexec_fn"])
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError])
+def test_launch_errors_are_private(
+    data: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    no_fd_leak: None,
+    failure: type[Exception],
+) -> None:
+    def fail(command: list[str], **kwargs: object) -> None:
+        assert "env-sentinel-1151" in command and "arg-sentinel-1151" in command
+        if failure is subprocess.TimeoutExpired:
+            raise subprocess.TimeoutExpired(command, 1)
+        raise failure(1, command)
+
+    monkeypatch.setattr(mcp_confine, "_backend_binary", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(subprocess, "run", fail)
+    args = ["--backend", "bwrap", "--data-dir", str(data), "--env", "MODE=env-sentinel-1151"]
+    assert run_cli([*args, "--", "server", "arg-sentinel-1151"]) == 2
+    result = capsys.readouterr()
+    assert "sentinel-1151" not in result.out + result.err
+    assert not result.out
+    assert result.err.strip() == (
+        "safo-mcp-wrap: launch timed out" if failure is subprocess.TimeoutExpired else "safo-mcp-wrap: launch failed"
+    )
+
+
+@pytest.mark.parametrize("name", ["bwrap", "podman"])
+def test_mount_survives_symlink_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_fd_leak: None, name: str
+) -> None:
+    if name == "podman" and os.geteuid() == 0:
+        pytest.skip("Podman requires a non-root user")
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    original = data.stat()
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setattr(trust, "_check_directory", Mock())
+    monkeypatch.setattr(mcp_confine, "_backend_binary", lambda backend: f"/usr/bin/{backend}")
+    real_run = subprocess.run
+
+    def launch(
+        command: list[str], *, pass_fds: tuple[int, ...], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        data.rename(tmp_path / "moved")
+        data.symlink_to(other)
+        if name == "bwrap":
+            fd = command[command.index("--bind-fd") + 1]
+            assert pass_fds == (int(fd),)
+            source = f"/proc/self/fd/{fd}"
+        else:
+            assert not pass_fds
+            mount = next(arg for arg in command if arg.startswith("--mount="))
+            source = mount.split("src=")[1].split(",")[0]
+            assert source.startswith(f"/proc/{os.getpid()}/fd/")
+        # Resolve in a separate process after exec, as the launcher would.
+        result = real_run(
+            ["/usr/bin/stat", "-Lc", "%d:%i", source], pass_fds=pass_fds, capture_output=True, check=True, timeout=5
+        )
+        assert result.stdout.strip() == f"{original.st_dev}:{original.st_ino}".encode()
+        return result
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    assert run_cli(["--backend", name, "--data-dir", str(data), "--image", "server:1", "--", "server"]) == 0
 
 
 def test_process_limit(data: Path, capsys: pytest.CaptureFixture[str]) -> None:

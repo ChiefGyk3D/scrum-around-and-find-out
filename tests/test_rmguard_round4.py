@@ -57,6 +57,10 @@ def test_split_zone_names_are_denied_from_the_parent_folder(command: str) -> Non
 # -- 2, 3: git -----------------------------------------------------------------------------------------------------
 
 GIT_BLOCKED = [
+    (f"GIT_AUTHOR_NAME=x git -C {AGENT}/work commit -qm y", "/"),
+    ("git clean -fdx", f"{AGENT}/work"),
+    ("git checkout -f", f"{AGENT}/work"),
+    ("git reset --hard", f"{AGENT}/work"),
     (f"git -C {DEV}/repo wipe -fdx", "/"),
     (f"git -c alias.wipe=clean -C {DEV}/repo wipe -fdx", "/"),
     (f"git -C {DEV}/repo checkout -f", "/"),
@@ -87,9 +91,6 @@ GIT_ALLOWED = [
     ("git push -q origin main", DEV),
     ("git fetch -q", DEV),
     ("git branch -a", DEV),
-    ("git reset --hard", f"{AGENT}/work"),
-    ("git checkout -f", f"{AGENT}/work"),
-    ("git clean -fdx", f"{AGENT}/work"),
     ("git clean -n", DEV),
     ("git clean -nd", DEV),
     ("git clean -fdn", DEV),
@@ -97,7 +98,6 @@ GIT_ALLOWED = [
     ("git clean -n -e x", DEV),
     ("git clean -ne x", DEV),
     ("git reset --hard", "/work/repo"),
-    (f"GIT_AUTHOR_NAME=x git -C {AGENT}/work commit -qm y", "/"),
 ]
 
 
@@ -390,7 +390,7 @@ def test_the_attached_short_forms_of_git_dash_c_and_tar_dash_c_are_followed() ->
     assert deny(f"git -C{DEV}/repo clean -fdx", "/work")
     assert deny(f"git -C{DEV}/repo checkout -f", "/work")
     assert deny(f"tar --remove-files -cf /work/x.tar -C{DEV} sub", "/work")
-    assert not deny(f"git -C{AGENT}/work clean -fdx", "/work")
+    assert deny(f"git -C{AGENT}/work clean -fdx", "/work")
     assert not deny(f"tar --remove-files -cf /work/x.tar -C{AGENT}/work sub", "/work")
     assert not deny("git -C/work/repo clean -fdx", "/work")
 

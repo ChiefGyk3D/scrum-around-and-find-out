@@ -12,6 +12,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Agent profiles](profiles.md): how to brief each agent, with every claim tied to a pointer at a measurement (the loader, the evidence check and the rendering into `examples/harness/` are built).
 - [Usage, routing and outcomes](usage.md): measure what each agent has left, get a recommendation, and keep a log of how it went.
 - [Spend report](spend-report.md): `safo spend`, the weekly weighted token-spend report and stored baseline every token-savings change is measured by.
+- [Audit chain](audit-chain.md) shows how to record events, verify a checkpoint and export verified records.
 - [Port ledger](port-ledger.md): one row per SAFO item with its port decision for the portable edition: ported, port as configurable, deferred (with its blocking issue), proposed, or not ported and why.
 - [safo-pace](pace.md): `safo-pace`, the weekly pace routing mode, its thresholds and what each mode does to routing.
 - [Multi-pool pace](multipool-pace.md): provider-qualified usage readers (Claude, Codex, Antigravity), unified class markers, and 5h/weekly multi-pool balancing.
@@ -43,6 +44,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
+- [safo-review-gate](review-gate.md) checks local Daybreak receipts before a pull request opens.
 - [safo-rmguard](rmguard.md): the Bash hook that blocks wildcard and parent deletes in shared dev directories.
 - [safo-pool-guard](pool-guard.md): the PreToolUse hook that denies a worker launch aimed at a pool clearly hotter than a cooler worker pool.
 - [safo-idle-check](idle-check.md): the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists.
@@ -70,6 +72,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Where unfixed security findings live](security-findings.md): a safe summary in public, the detail in a local ignored path or a draft advisory.
 - [Handoff](handoff.md): how work moves from a card to a merged pull request without losing the thread.
 - [The review loop](review-loop.md): the implement, review, fix and adversarial cycle, with what the build showed.
+- [Multi-framework review](multi-framework-review.md)
 - [Claude Code plugins](plugins.md): set up the Codex and Ollama plugins, and where each one fits.
 - [Prerequisites](prerequisites.md): the tools, plugins, packs and accounts SAFO leans on, with verified minimum versions, and `safo doctor` to check them.
 - [Local LLM](local-llm.md): what a local model is good and bad at, and the guard that keeps it from evicting a resident model.
