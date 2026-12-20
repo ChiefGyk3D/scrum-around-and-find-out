@@ -33,6 +33,7 @@ mode = open(base + "/mode").read().strip()
 record = {{"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(), "listing": sorted(os.listdir("."))}}
 with open(base + "/calls.jsonl", "a") as handle:
     handle.write(json.dumps(record) + "\\n")
+print("diagnostic\\nline\\x1b", file=sys.stderr, flush=True)
 if mode == "ok":
     print("{output} done")
 elif mode == "empty":
@@ -53,6 +54,12 @@ elif mode == "write-cwd":
     with open("stray.txt", "w") as h:
         h.write("x")
     print("{output} done")
+elif mode == "exit-with-child":
+    import subprocess
+    child = subprocess.Popen(["sleep", "60"])
+    with open(base + "/child.pid", "w") as h:
+        h.write(str(child.pid))
+    sys.exit(0)
 elif mode == "grandchild":
     import subprocess
     child = subprocess.Popen(
@@ -314,6 +321,34 @@ def test_empty_and_did_not_start_results_are_exit_60(world: World) -> None:
         assert go(world, "review-gemini") == 60
 
 
+@pytest.mark.parametrize(("name", "code"), [("fail", 30), ("empty", 60), ("sleep", 124), ("ok", 0)])
+def test_failure_stderr(world: World, capsys: pytest.CaptureFixture[str], name: str, code: int) -> None:
+    mode(world, name)
+    assert go(world, "review-gemini", "--timeout", "1") == code
+    err = capsys.readouterr().err
+    assert ("safo-agy-run: stderr: diagnostic line" in err) == bool(code)
+    assert "\x1b" not in err
+
+
+def test_stderr_limits_and_secrets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "stderr"
+    path.write_text("first\n" + "x" * 5000 + "hidden")
+    path.chmod(0o600)
+    agyrun._report_stderr(str(path))
+    err = capsys.readouterr().err
+    assert "first" in err and "hidden" not in err and len(err) < 550
+    path.write_text("hidden\n" + "ghp_" + "a" * 35)
+    agyrun._report_stderr(str(path))
+    assert capsys.readouterr().err.strip() == "safo-agy-run: stderr suppressed (possible secret)"
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    for unsafe in (fifo, link, tmp_path):
+        agyrun._report_stderr(str(unsafe))
+    assert not capsys.readouterr().err
+
+
 def test_agy_failure_is_exit_30(world: World) -> None:
     mode(world, "fail")
     assert go(world, "review-gemini") == 30
@@ -477,7 +512,8 @@ def test_sigterm_kills_grandchild_writes_finished_row_and_cleans_scratch(world: 
         grandchild_pid = int(pid_file.read_text().strip())
         os.kill(grandchild_pid, 0)  # confirm grandchild is alive before SIGTERM
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=10)
+        _, stderr = proc.communicate(timeout=10)
+        assert b"diagnostic line" in stderr
         assert proc.returncode == 143
         # Grandchild must be dead (SIGKILLed with the process group)
         dead_deadline = time.monotonic() + 3.0
@@ -680,15 +716,26 @@ def test_world_readable_ledger_mode_is_refused(world: World, monkeypatch: pytest
     assert calls(world) == []
 
 
-def test_normal_exit_does_not_call_post_reap_killpg(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    killed: list[tuple[int, int]] = []
-
-    def spy_killpg(pgid: int, sig: int) -> None:
-        killed.append((pgid, sig))
-
-    monkeypatch.setattr(os, "killpg", spy_killpg)
-    assert go(world, "review-gemini") == 0
-    assert killed == []
+def test_normal_exit_kills_background_child(world: World, tmp_path: Path) -> None:
+    mode(world, "exit-with-child")
+    with (tmp_path / "stdout").open("wb") as output:
+        result = agyrun.run_agy(
+            [str(world.bin / "agy")], world.env, str(world.worktree), output.fileno(), str(tmp_path / "stderr"), 5
+        )
+    pid = int((tmp_path / "agystate" / "child.pid").read_text())
+    try:
+        assert result == (0, False, False)
+        # Allow the system to reap the orphan after SIGKILL.
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.01)
+        pytest.fail("background sleep survived normal agy exit")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_group_writable_config_parent_dir_is_refused(world: World) -> None:
