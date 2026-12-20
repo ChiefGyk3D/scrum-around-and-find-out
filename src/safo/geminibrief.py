@@ -1048,7 +1048,7 @@ def _risk_line(norm: str, low: str) -> bool:
 _SIMPLE_EXPANSION = r"\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])"
 _BRACE_BODY = r"\{([^{}\s]*)\}"
 _WORD_RUN = r"[\w./-]+"
-_EXPANSION_CLOSE = {"(": ")", "{": "}", "'": "'"}
+_EXPANSION_CLOSE = {"(": ")", "{": "}", "[": "]", "'": "'"}
 _ADJACENT_SEPARATORS = r"[\s|;&()<>`'\"]"
 _ADJACENT_BODY = (
     r"(?:--(?:paid|approval|max-usd)(?![\w-])|--(?:cap|job)(?![\w-])"
@@ -1079,20 +1079,69 @@ def _built_spans(text: str) -> list[tuple[int, int, int]]:
     so they cannot change adjacency or whether the splice is outside an option.
     """
     spans: list[tuple[int, int, int]] = []
-    # Scan backward so nested or unclosed expansions share the next closing delimiter.
-    closes: dict[str, int] = {}
+    # Keep every short opener even when quoting or truncation prevents a full match.
     simple = re.compile(_SIMPLE_EXPANSION)
-    for delimiter in re.finditer(r"[$(){}']", text[::-1]):
-        i = len(text) - delimiter.end()
-        char = text[i]
-        if i and text[i - 1] == "$" and (closer := _EXPANSION_CLOSE.get(char)):
-            spans.append((i - 1, i + 1, 1))
-            if closer in closes:
-                spans.append((i - 1, closes[closer], 0))
-        if char == "$" and (match := simple.match(text, i)):
+    for dollar in re.finditer(r"\$", text):
+        i = dollar.start()
+        if text[i + 1 : i + 2] in _EXPANSION_CLOSE:
+            spans.append((i, i + 2, 1))
+        elif match := simple.match(text, i):
             spans.append((i, match.end(), 0))
-        if char in "})'":
-            closes[char] = i + 1
+
+    # Save the surrounding quote on entry to a nested expansion. Plain groups
+    # consume a closer too, but have no dollar offset to emit.
+    stack: list[tuple[str, int | None, str]] = []
+    # A bare case pattern can close $(...) early. Keep the precise matches
+    # and cover through the last extra ')' once per line, even across $(date).
+    outer: int | None = None
+    extra_end = 0
+    outer_quote = ""
+    quote = ""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\n" and outer is not None:
+            if extra_end:
+                spans.append((outer, extra_end, 0))
+            outer = None
+            extra_end = 0
+            outer_quote = ""
+        if char == "\\" and quote != "'":
+            i += 1 if text[i + 1 : i + 2] == "\n" or (not stack and outer_quote == "'") else 2
+            continue
+        if quote and char == quote:
+            quote = ""
+        elif not quote and stack and char == stack[-1][0]:
+            _, start, quote = stack.pop()
+            if start is not None:
+                spans.append((start, i + 1, 0))
+                if char == ")" and not stack and outer is None:
+                    outer = start
+        elif stack and stack[-1][0] == "'":
+            # ANSI-C strings honor escapes but never start nested expansions.
+            i += 1
+            continue
+        elif char == "$" and quote != "'" and (closer := _EXPANSION_CLOSE.get(text[i + 1 : i + 2])):
+            if not quote or closer != "'":
+                stack.append((closer, i, quote))
+                quote = ""
+                i += 1
+        elif not quote and stack:
+            expected = stack[-1][0]
+            if char in "'\"":
+                quote = char
+            elif _EXPANSION_CLOSE.get(char) == expected:
+                stack.append((expected, None, ""))
+        elif not stack and outer is not None:
+            if char == outer_quote:
+                outer_quote = ""
+            elif not outer_quote and char in "'\"":
+                outer_quote = char
+            elif not outer_quote and char == ")":
+                extra_end = i + 1
+        i += 1
+    if outer is not None and extra_end:
+        spans.append((outer, extra_end, 0))
 
     for match in re.finditer(_BRACE_BODY, text):
         if "," in match[1] or ".." in match[1]:
@@ -1123,7 +1172,7 @@ def _dequoted(text: str) -> str:
 
 
 # an expansion that can sit inside a word; `$'..'` and `$".."` are handled first, as their literal text
-_GLUED_WORDS = r"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_]\w*|\$[0-9@*#?!$-]|`[^`]*`|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}"
+_GLUED_WORDS = rf"\$[{{(]|{_SIMPLE_EXPANSION}|`[^`]*`|{_BRACE_BODY}"
 _WILD = "\0"  # stands for whatever a glued expansion may expand to (including nothing)
 
 
@@ -1135,22 +1184,45 @@ def _collapsed(text: str) -> str:
 
     size = len(text)
 
-    def glue(m: re.Match[str]) -> str:
+    def glue(start: int, end: int) -> str:
         # quotes around the expansion are skipped: `"$BIN" x` stands alone, `a"$X"sk` is glued to its word
         # #1177: walk by offset, never copying the prefix or suffix of the line for each match.
-        left = m.start() - 1
+        left = start - 1
         while left >= 0 and text[left] in "'\"\\":
             left -= 1
-        right = m.end()
+        right = end
         while right < size and text[right] in "'\"\\":
             right += 1
         before = text[left] if left >= 0 else ""
         after = text[right] if right < size else ""
         if any(c and (c.isalnum() or c in "_-") for c in (before, after)):
             return _WILD
-        return m.group(0)
+        return text[start:end]
 
-    return _dequoted(re.sub(_GLUED_WORDS, glue, text))
+    # Preserve the first-closer behavior. Successful searches consume their
+    # entire match, and beyond the last closer we never search the suffix.
+    last = {c: text.rfind(c) for c in ")}"}
+    words = re.compile(_GLUED_WORDS)
+    parts: list[str] = []
+    pos = 0
+    while match := words.search(text, pos):
+        start, end = match.span()
+        parts.append(text[pos:start])
+        if text.startswith(("$(", "${"), start):
+            closer = _EXPANSION_CLOSE[text[start + 1]]
+            if last[closer] < end:
+                parts.append(text[start:end])
+                pos = end
+                continue
+            end = text.index(closer, end) + 1
+        elif text[start] == "{" and "," not in match[1] and ".." not in match[1]:
+            parts.append("{")
+            pos = start + 1  # still inspect expansions inside a non-list
+            continue
+        parts.append(glue(start, end))
+        pos = end
+    parts.append(text[pos:])
+    return _dequoted("".join(parts))
 
 
 _ACTION_WORDS = ("ask", "approve", "paid", "paid-dryrun")
@@ -1216,15 +1288,17 @@ def _adjacent_length(norm: str) -> int:
         return adjacent
 
     adjacent = adjacent_at(norm)
-    judged: set[tuple[int, bool]] = set()
+    # In start order, a previously searched outer span covers every nested
+    # search of the same kind. Still check adjacency at each distinct end.
+    searched_until = {False: 0, True: 0}
     for start, end, kind in spans:
         if adjacent(end):
             return max(1, end - start)
-        if kind == -1 or norm.startswith(("$(", "${", "$'", "{"), start):
-            key = (end, kind == -1)
-            if key in judged:
+        if kind == -1 or norm.startswith(("$(", "${", "$[", "$'", "{"), start):
+            options_only = kind == -1
+            if end <= searched_until[options_only]:
                 continue
-            judged.add(key)
+            searched_until[options_only] = end
             inner = norm[start:end]
             if option(inner) or (kind != -1 and action.search(inner)):
                 return max(1, end - start)
