@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
+from agentsdata import agents_dict
 from safo import agyhook, bounded
 
 ROOT = Path(__file__).parent.parent
@@ -83,14 +85,44 @@ def stop_payload(*, continuation_active: bool = False) -> dict[str, Any]:
     }
 
 
+def _clean_ancestors(path: Path) -> bool:
+    owners = (0, os.geteuid())
+    try:
+        for entry in (path, *path.parents):
+            info = entry.stat()
+            if info.st_uid not in owners or info.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 @pytest.fixture
 def tmp_path(tmp_path: Path) -> Iterator[Path]:
     """Keep executable fixtures out of shared writable pytest temp roots."""
-    if any(parent.stat().st_mode & 0o022 for parent in tmp_path.parents):
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
-            yield Path(directory)
-    else:
+    if _clean_ancestors(tmp_path):
         yield tmp_path
+        return
+
+    candidates = [ROOT]
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime and Path(xdg_runtime).is_absolute():
+        candidates.append(Path(xdg_runtime))
+    candidates.append(ROOT.parent)
+
+    for candidate in candidates:
+        try:
+            if not candidate.is_dir() or not _clean_ancestors(candidate):
+                continue
+            temporary = tempfile.TemporaryDirectory(dir=candidate)
+        except OSError:
+            continue
+        with temporary as directory:
+            yield Path(directory)
+        return
+
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        yield Path(directory)
 
 
 def write_fake_guard(tmp_path: Path, name: str, body: str, binary: str = "safo-guard") -> Path:
@@ -168,6 +200,72 @@ def test_pre_tool_explicit_allow_and_warning_context(tmp_path: Path) -> None:
     )
     proc3 = run_shim(["--event", "pre-tool", "--", str(guard_ctx)], json.dumps(pre_tool_payload()))
     assert parse_out(proc3) == {"decision": "allow", "reason": "merge via safo-ship"}
+
+
+def test_client_identity_travels_only_as_an_explicit_guard_flag(tmp_path: Path) -> None:
+    echo = write_fake_guard(
+        tmp_path,
+        "echo.py",
+        "import json, os, sys\n"
+        "seen = json.loads(sys.stdin.read())\n"
+        'note = os.environ.get("SAFO_HOST_CLIENT", "none") + "/" + str("safo_client" in seen) + "/" '
+        '+ ",".join(sys.argv[1:])\n'
+        'emit(json.dumps({"systemMessage": note}))',
+    )
+    dispatch = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"})
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(dispatch)))
+    assert out["reason"] == "none/False/--host-client,antigravity-cli"
+    # A non-dispatch tool never claims the client, and a caller-supplied variable is scrubbed.
+    plain = json.dumps(pre_tool_payload())
+    spoof = {"SAFO_HOST_CLIENT": "antigravity-cli"}
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], plain, extra_env=spoof))
+    assert out["reason"] == "none/False/"
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(dispatch), extra_env=spoof))
+    assert out["reason"] == "none/False/--host-client,antigravity-cli"
+
+
+def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(tmp_path: Path) -> None:
+    echo = write_fake_guard(
+        tmp_path,
+        "seen.py",
+        "import json, sys\n"
+        "seen = json.loads(sys.stdin.read())\n"
+        'emit(json.dumps({"systemMessage": seen["tool_name"] + "/" + seen["tool_input"]["model"]}))',
+    )
+    payload = pre_tool_payload("swarm", {"action": "model", "model": "flash"})
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(payload)))
+    assert out["reason"] == "SwarmModel/flash"
+    bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "flash"})
+    assert parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(bad)))["decision"] == "deny"
+
+
+def test_swarm_model_switch_needs_host_client() -> None:
+    assert agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    assert not agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "status"}))
+
+
+def test_swarm_model_switch_enforces_agents_yaml_only(tmp_path: Path, _private_home: Path) -> None:
+    guard = write_fake_guard(
+        tmp_path,
+        "bin",
+        'from safo.guard import run\nassert sys.argv[1:] == ["--host-client", "antigravity-cli"]\nrun()',
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(guard)]
+    config = _private_home / ".config" / "safo" / "agents.yaml"
+    config.parent.parent.mkdir(mode=0o700)
+    config.parent.mkdir(mode=0o700)
+    config.touch(mode=0o600)
+    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    data = agents_dict()
+    for required in (False, True):
+        data["agents"]["claude-opus"].update(model="pro", approval_required=required)
+        config.write_text(yaml.safe_dump(data), encoding="utf-8")
+        result = parse_out(run_shim(argv, payload))
+        if required:
+            assert result["decision"] == "deny"
+            assert "Approval is required for this Antigravity model" in result["reason"]
+        else:
+            assert result["decision"] == "allow", result
 
 
 def test_pre_tool_silent_allow_flag_vs_default_fail_closed(tmp_path: Path) -> None:
@@ -630,9 +728,130 @@ def test_forged_pre_tool_identity_never_reaches_lead_role_guard(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("env", [{}, {"SAFO_ROLE": "lead", "SAFO_AGENT_TYPE": "research"}])
-def test_child_conversation_does_not_grant_pre_tool_identity(env: dict[str, str]) -> None:
+def test_native_child_conversation_grants_pre_tool_identity(env: dict[str, str]) -> None:
     event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    assert event is not None
+    assert event["agent_id"] == CHILD_ID
+    assert event["agent_type"] == env.get("SAFO_AGENT_TYPE", "subagent")
+
+
+@pytest.mark.parametrize(
+    ("conversation_id", "root_id"),
+    [
+        (ROOT_ID, ROOT_ID),
+        (ROOT_ID, None),
+        (None, ROOT_ID),
+        (None, None),
+        ("", ROOT_ID),
+        (CHILD_ID, ""),
+        (CHILD_ID, "bad\nid"),
+        ("bad\nid", ROOT_ID),
+        (CHILD_ID, 7),
+        (7, ROOT_ID),
+        (CHILD_ID, [ROOT_ID]),
+        (CHILD_ID, "x" * 257),
+    ],
+)
+def test_lead_or_invalid_ids_never_get_pre_tool_identity(conversation_id: object, root_id: object) -> None:
+    payload = pre_tool_payload()
+    for key, value in (("conversationId", conversation_id), ("rootConversationId", root_id)):
+        if value is None:
+            del payload[key]
+        else:
+            payload[key] = value
+    for env in ({}, {"SAFO_ROLE": "lead"}):
+        event = agyhook.translate_payload("pre-tool", payload, env)
+        assert event is not None
+        assert "agent_id" not in event and "agent_type" not in event
+
+
+def test_active_ledger_takes_precedence_over_native_child_identity(run_ledger: Path) -> None:
+    run = "c" * 32
+    env = {"SAFO_RUN_ID": run, "SAFO_ROLE": "reviewer", "SAFO_AGENT_TYPE": "other"}
+    run_ledger.write_text(json.dumps({"run": run, "role": "reviewer", "status": "started"}) + "\n")
+    run_ledger.chmod(0o600)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    assert event and (event["agent_id"], event["agent_type"]) == (run, "reviewer")
+
+
+def test_forged_payload_identity_fields_do_not_grant_native_identity() -> None:
+    payload = dict(pre_tool_payload(), agent_id="forged", agent_type="worker")
+    event = agyhook.translate_payload("pre-tool", payload, {})
     assert event and "agent_id" not in event and "agent_type" not in event
+
+
+def test_native_orchestration_tool_translation() -> None:
+    for name, args in (
+        ("read_board", {}),
+        ("swarm_wait", {}),
+        ("post_message", {"Message": "x"}),
+        ("swarm", {"action": "status"}),
+        ("swarm", {"action": "models"}),
+    ):
+        assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, name
+    for bad_name, bad_args in (
+        ("swarm", {}),
+        ("swarm", {"action": "nope"}),
+        ("swarm", {"action": 3}),
+        ("run_workflow", {}),
+    ):
+        with pytest.raises(agyhook.PayloadError):
+            agyhook.translate_payload("pre-tool", pre_tool_payload(bad_name, bad_args), {})
+    malformed = pre_tool_payload("read_board", {})
+    malformed["toolCall"]["args"] = "bad"
+    with pytest.raises(agyhook.PayloadError):
+        agyhook.translate_payload("pre-tool", malformed, {})
+    event = agyhook.translate_payload(
+        "pre-tool", pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"}), {}
+    )
+    assert event is not None
+    assert event["tool_name"] == "Agent"
+    assert "safo_client" not in event
+    assert event["tool_input"]["prompt"] == "b" and event["tool_input"]["model"] == "flash"
+    add = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b"})
+    # Use the allowlisted Gemini v4 host model when present. A missing host keeps `inherit`.
+    event = agyhook.translate_payload("pre-tool", add, {})
+    assert event is not None and event["tool_input"]["model"] == "gemini-4-hydrogen-low"
+    no_host = add.copy()
+    del no_host["modelName"]
+    event = agyhook.translate_payload("pre-tool", no_host, {})
+    assert event is not None and event["tool_input"]["model"] == "inherit"
+    # A concrete host model replaces `inherit` before the guard sees the call.
+    event = agyhook.translate_payload("pre-tool", add, {"SAFO_MODEL": "claude-opus-5-5"})
+    assert event is not None and event["tool_input"]["model"] == "opus"
+    event = agyhook.translate_payload("pre-tool", dict(add, modelName="Claude Sonnet 5.5 (Medium)"), {})
+    assert event is not None and event["tool_input"]["model"] == "sonnet"
+    flow = pre_tool_payload("run_workflow", {"Script": "x = 1"})
+    event = agyhook.translate_payload("pre-tool", flow, {})
+    assert event is not None
+    assert event["tool_input"]["model"] == "gemini-4-hydrogen-low"
+    assert event["tool_input"]["prompt"] == "x = 1"
+    no_host = flow.copy()
+    del no_host["modelName"]
+    event = agyhook.translate_payload("pre-tool", no_host, {})
+    assert event is not None
+    assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "x = 1"
+    event = agyhook.translate_payload("pre-tool", flow, {"SAFO_MODEL": "opus"})
+    assert event is not None and event["tool_input"]["model"] == "opus"
+    for name, args in (
+        ("swarm", {"action": "kill", "name": "w"}),
+        ("swarm", {"action": "title", "title": "t"}),
+    ):
+        assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
+    # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
+    for switch in (
+        {"action": "model", "name": "w", "model": "pro"},
+        {"action": "model", "model": "flash"},
+    ):
+        event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", switch), {})
+        assert event is not None and event["tool_name"] == "SwarmModel", switch
+    for bad_switch in (
+        {"action": "model", "name": "w", "model": "opus"},
+        {"action": "model", "name": "w", "model": "inherit"},
+        {"action": "model", "name": "", "model": "flash"},
+    ):
+        with pytest.raises(agyhook.PayloadError):
+            agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", bad_switch), {})
 
 
 def test_external_worker_without_conversation_or_run_id() -> None:
@@ -717,7 +936,7 @@ def test_unverified_run_has_no_identity(run_ledger: Path, case: str) -> None:
             run_ledger.symlink_to(target)
         elif case == "hardlink":
             run_ledger.with_suffix(".alias").hardlink_to(target)
-    event = agyhook.translate_payload("pre-tool", pre_tool_payload(conversation_id=CHILD_ID), env)
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload(), env)
     assert event and "agent_id" not in event and "agent_type" not in event
 
 
@@ -1329,3 +1548,22 @@ def test_stop_exit_zero_block_suppressed_when_continuation_active() -> None:
         "reason": "backlog remains",
     }
     assert agyhook.translate_stop_result(result, continuation_active=True) == {}
+
+
+@pytest.mark.parametrize(("host", "target"), [("Claude Opus 5", "opus"), ("Claude Sonnet 5", "sonnet"), ("pro", "pro")])
+def test_invoke_subagent_inherits_host(host: str, target: str) -> None:
+    payload = pre_tool_payload("invoke_subagent", {"Prompt": "work", "Model": " InHerit "})
+    for env in ({"SAFO_MODEL": host}, {}):
+        payload["modelName"] = "flash" if env else host
+        event = agyhook.translate_payload("pre-tool", payload, env)
+        assert event is not None and event["tool_input"]["model"] == target
+
+
+def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.py"
+    path.write_text("agent('x', model='pro')")
+    with pytest.raises(agyhook.PayloadError, match="inline Script"):
+        agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"ScriptPath": str(path)}), {})
+    script = "agent('x', model='flash')\nagent('y', Model='pro')"
+    event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": script}), {})
+    assert event is not None and event["tool_input"]["extra_models"] == ["flash", "pro"]

@@ -420,7 +420,7 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool 
                     break
                 tool = value
         index += 1
-    if not parse_failure and tool is not None and tool not in AGENT_TOOLS:
+    if not parse_failure and tool is not None and tool not in AGENT_TOOLS and tool != "SwarmModel":
         return None
     try:
         floor, _ = dispatch_hooks.approval_policy()
@@ -1072,16 +1072,38 @@ class ApprovalUnavailable(Exception):
     """An approval check could not be completed."""
 
 
-def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None) -> bool:
+HOST_CLIENT_FLAG = "--host-client"
+
+
+def payload_client(payload: Mapping[str, Any], host_client: str | None = None) -> str:
+    """The antigravity-cli client only when the trusted shim passed `--host-client antigravity-cli` on the guard's own
+    command line (`host_client` is that parsed flag value).
+
+    Neither the environment nor the JSON payload can select it: a `safo_client` key on stdin and an environment variable
+    are both attacker-reachable, so a Claude Code payload can never turn on the Gemini aliases. Anything else is
+    Claude Code."""
+    del payload
+    return dispatch_hooks.ANTIGRAVITY_CLIENT if host_client == dispatch_hooks.ANTIGRAVITY_CLIENT else "claude-code"
+
+
+def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        # A missing configuration or timed-out check cannot clear inner model approvals.
+        return True
     try:
         policy = dispatch_hooks.approval_policy()
     except Exception:
         policy = ("invalid", frozenset())
-    return dispatch_hooks.potentially_gated(tool_input, doc, policy)
+    return dispatch_hooks.potentially_gated(tool_input, doc, policy, client)
 
 
 def load_or_degrade(
-    ctx: LocalContext, args: argparse.Namespace, deadline: float, run: Run, tool_input: dict[str, Any] | None = None
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    deadline: float,
+    run: Run,
+    tool_input: dict[str, Any] | None = None,
+    client: str = "claude-code",
 ) -> AgentsFile | None:
     """The configuration, or None after the visible degraded allow: every rule else is off without a configuration.
     The Gemini rules need nothing from agents.yaml, so a brief that violates them is still denied."""
@@ -1096,7 +1118,7 @@ def load_or_degrade(
             return None
     except Exception:
         timed_out = False
-    if tool_input is not None and approval_may_be_required(tool_input, None):
+    if tool_input is not None and approval_may_be_required(tool_input, None, client):
         raise ApprovalUnavailable from None
     reasons = (
         gemini_reasons(ctx, tool_input, time.monotonic() + ISOLATED_CHECK_SECONDS if timed_out else deadline)
@@ -1677,15 +1699,37 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
             if run.outage_note:
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
         return
+    client = payload_client(payload, getattr(args, "host_client", None))
+    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
+        tool_input = payload.get("tool_input")
+        if payload.get("hook_event_name") != "PreToolUse" or not isinstance(tool_input, dict):
+            raise ApprovalUnavailable
+        try:
+            switch_doc = load_config(ctx, args, deadline, run)
+            denial = dispatch_hooks.antigravity_model_denial(
+                switch_doc, [tool_input.get("model")], dispatch_hooks.approval_policy()
+            )
+        except Exception:
+            raise ApprovalUnavailable from None
+        if denial is not None:
+            emit(ctx, run, json.loads(guard_output("deny", denial)))
+        return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
     if payload.get("hook_event_name") != "PreToolUse" or not isinstance(payload.get("tool_input"), dict):
         raise ValueError("invalid dispatch")
-    session = session_id(payload)
+    try:
+        session = session_id(payload)
+    except ValueError:
+        if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in payload["tool_input"]:
+            raise ApprovalUnavailable from None
+        raise
     mode, mode_state = read_mode_bounded(ctx, run)
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     folder = state_dir(ctx.env)
-    doc = load_or_degrade(ctx, args, deadline, run, payload["tool_input"])  # None after the visible degraded allow
+    doc = load_or_degrade(
+        ctx, args, deadline, run, payload["tool_input"], client
+    )  # None after the visible degraded allow
     if doc is None:
         return
     # A load that finished but used the budget leaves no time for the optional lookups: they are skipped (the re-probe
@@ -1768,9 +1812,10 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 terms=private_terms_provider,
                 deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
                 confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
+                client=client,
             )
 
-        if approval_may_be_required(payload["tool_input"], doc):
+        if approval_may_be_required(payload["tool_input"], doc, client):
             done, result = run_bounded(
                 check,
                 max(0.0, min(decide_by - 1.5, begun + 0.6 * budget_total()) - time.monotonic()),
@@ -1782,7 +1827,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         else:
             verdict = check()
     except Exception:
-        if approval_may_be_required(payload["tool_input"], doc):
+        if approval_may_be_required(payload["tool_input"], doc, client):
             raise ApprovalUnavailable from None
         # Another rule failed (tracking, the lookup, anything). The Gemini rules get their own fresh, short check, so a
         # failure elsewhere can never cancel a denial: a violation is denied, a clean brief is the degraded allow.
@@ -1988,7 +2033,7 @@ def watchdog_potential(prefix: bytes) -> bool:
         if not isinstance(payload, dict):
             return True
         tool = payload.get("tool_name")
-        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS
+        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS or tool == "SwarmModel"
     except (ValueError, UnicodeError):
         return True
 
