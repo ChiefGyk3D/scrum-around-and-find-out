@@ -108,6 +108,7 @@ GIT_SAFE = _names(
 # Per-worktree git subcommands that may run at an agent folder root: they change files inside that one work tree and
 # never remove the folder itself. Each one still has its arguments vetted (see `agent_git_args`).
 GIT_AGENT_ROOT_OK = _names("merge rebase switch checkout restore stash pull reset")
+GIT_REBASE_RESUME = ("continue", "skip", "edit-todo", "quit")
 GIT_STASH_OK = _names("push save pop apply list show create store branch")
 # Long options (matched by any abbreviation) that run a program, move the work tree or the repository, read paths
 # from a file or write to a named file: never allowed on the root fast path.
@@ -147,6 +148,10 @@ GIT_CONFIG_BAD_KEYS = _names(
 # Section `diff` and `merge` carry a subsection (the driver name) that is not part of the pair.
 GIT_CONFIG_BAD_PAIRS = frozenset(
     {
+        ("interactive", "difffilter"),
+        ("extensions", "partialclone"),
+        ("remote", "promisor"),
+        ("remote", "partialclonefilter"),
         ("diff", "textconv"),
         ("diff", "command"),
         ("diff", "external"),
@@ -282,12 +287,6 @@ _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CON
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
     r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=))(?![A-Za-z0-9_])"
-)
-# Names that, when inherited from the guard's own environment, defeat the agent root fast path. PAGER, EDITOR, VISUAL
-# and SSH_ASKPASS are left out here (a desktop sets them for the owner) but are still caught in the command text.
-_GIT_INHERITED_BAD = re.compile(
-    r"GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND|EXEC_PATH|TEMPLATE_DIR"
-    r"|WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*|ALTERNATE\w*|OBJECT_DIRECTORY)\Z"
 )
 _CONFIG_SECTION = re.compile(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(.*)\Z')
 _CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
@@ -473,6 +472,7 @@ class Scanner:
         self.no_bind = bool(_NO_BIND.search(text))  # eval, source or a function: nothing is bound
         self.depth = 0  # open parentheses: an assignment inside a subshell does not reach the caller
         self.i = 0
+        self.has_expansion = False
         self.nested: list[str] = []
         self.commands: list[Cmd] = []
         self.cur: list[Word] = []
@@ -562,6 +562,12 @@ class Scanner:
             i += 1
         raise Unparseable
 
+    def after_continuations(self, i: int) -> int:
+        """Look past line joins only where the scanner expects an unescaped token."""
+        while self.s.startswith("\\\n", i):
+            i += 2
+        return i
+
     def dq_end(self, i: int) -> int:
         s = self.s
         while i < len(s):
@@ -570,16 +576,18 @@ class Scanner:
                 continue
             if s[i] == '"':
                 return i
-            if s.startswith("$(", i):
-                i = self.matching(i + 2, "(", ")") + 1
+            if s[i] == "$" and s.startswith("(", opener := self.after_continuations(i + 1)):
+                i = self.matching(opener + 1, "(", ")") + 1
                 continue
             i += 1
         return -1
 
     def dollar(self, buf: list[str], st: dict[str, Any], in_dq: bool = False) -> None:
         """At a `$` (index self.i): ANSI-C or locale quoting, variable, `${...}`, `$(...)` or anything else."""
+        self.has_expansion = True
         s = self.s
         i = self.i
+        opener = self.after_continuations(i + 1)
         if not in_dq and s.startswith("$'", i):
             text, j = _ansi_c(s, i + 2)
             if j < i + 3 or s[j - 1] != "'":
@@ -592,21 +600,13 @@ class Scanner:
         elif not in_dq and s.startswith('$"', i):
             self.i = i + 1
             self.double(buf, st)
-        elif s.startswith("$((", i):  # arithmetic: no commands, but a substitution inside it runs
-            end = self.matching(i + 2, "(", ")")
-            self.arithmetic_substitutions(i + 3, end)
+        elif s.startswith("(", opener):
+            self.i = self.substitution_end(i, opener) + 1
             st["expands"] = True
             buf.append("\0")
-            self.i = end + 1
-        elif s.startswith("$(", i):
-            end = self.matching(i + 2, "(", ")")
-            self.nested.append(s[i + 2 : end])
-            st["expands"] = True
-            buf.append("\0")
-            self.i = end + 1
-        elif s.startswith("${", i):
-            end = self.matching(i + 2, "{", "}")
-            name = s[i + 2 : end]
+        elif s.startswith("{", opener):
+            end = self.parameter_end(opener + 1, in_dq)
+            name = s[opener + 1 : end]
             if name == "HOME":
                 buf.append(self.home_text(st))
             else:
@@ -629,13 +629,75 @@ class Scanner:
                     buf.append("\0")
                 self.i = i + 1
 
+    def substitution_end(self, i: int, opener: int) -> int:
+        """Queue commands from a command, process, or arithmetic substitution and return its closing parenthesis."""
+        start = opener + 1
+        close = self.matching(start, "(", ")")
+        if self.s[i] == "$" and self.s.startswith("(", start):
+            self.arithmetic_substitutions(start + 1, close)
+        else:
+            self.nested.append(self.s[start:close])
+        return close
+
+    def parameter_end(self, i: int, in_dq: bool) -> int:
+        """Queue commands in a parameter expansion and return its closing brace."""
+        s = self.s
+        # Each expansion can introduce its own quotes inside an enclosing double quote.
+        # Walk once with an explicit stack bounded by the input length.
+        parents: list[tuple[bool, bool]] = []
+        quoted = False
+        while i < len(s):
+            c = s[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'" and not (in_dq or quoted):
+                close = s.find("'", i + 1)
+                if close < 0:
+                    raise Unparseable
+                i = close + 1
+                continue
+            if c == '"':
+                quoted = not quoted
+            elif c == "$" or (c in "<>" and not (in_dq or quoted)):
+                opener = self.after_continuations(i + 1)
+                if s.startswith("(", opener):
+                    i = self.substitution_end(i, opener) + 1
+                    continue
+                if c == "$" and s.startswith("{", opener):
+                    parents.append((in_dq, quoted))
+                    in_dq, quoted = in_dq or quoted, False
+                    i = opener + 1
+                    continue
+            elif c == "`":
+                close = i + 1
+                while close < len(s) and s[close] != "`":
+                    close += 2 if s[close] == "\\" else 1
+                if close >= len(s):
+                    raise Unparseable
+                self.nested.append(s[i + 1 : close])
+                i = close + 1
+                continue
+            elif c == "{" and not quoted:
+                parents.append((in_dq, quoted))
+                in_dq, quoted = in_dq or quoted, False
+                i += 1
+                continue
+            elif c == "}" and not quoted:
+                if not parents:
+                    return i
+                in_dq, quoted = parents.pop()
+            i += 1
+        raise Unparseable
+
     def arithmetic_substitutions(self, j: int, end: int) -> None:
         """Queue every `$(...)`, backtick and `<(...)` inside an arithmetic body: they are commands."""
         s = self.s
         while j < end:
-            if (s.startswith("$(", j) and not s.startswith("$((", j)) or s.startswith("<(", j) or s.startswith(">(", j):
-                close = self.matching(j + 2, "(", ")")
-                self.nested.append(s[j + 2 : close])
+            opener = self.after_continuations(j + 1) if s[j] in "$<>" else j + 1
+            if s[j] in "$<>" and s.startswith("(", opener) and not (s[j] == "$" and s.startswith("((", opener)):
+                close = self.matching(opener + 1, "(", ")")
+                self.nested.append(s[opener + 1 : close])
                 j = close + 1
             elif s[j] == "`":
                 close = s.find("`", j + 1)
@@ -670,6 +732,8 @@ class Scanner:
                     self.bodies.setdefault(index, []).append(body)
                     if index < len(self.commands):  # the command was closed by the newline that starts the body
                         self.commands[index] = self.commands[index]._replace(stdin=tuple(self.bodies[index]))
+                    if not quoted and ("$" in body or "`" in body):
+                        self.has_expansion = True
                     if not quoted and ("$(" in body or "`" in body):
                         self.nested.append(body)
                     self.i = nl + 1 if nl >= 0 else len(s)
@@ -741,7 +805,7 @@ class Scanner:
         if not m:
             raise Unparseable
         op = m.group()
-        end = m.end()
+        end = self.after_continuations(m.end()) if op in ("<", ">") else m.end()
         if op in ("<", ">") and s.startswith("(", end):  # process substitution: code, and a word of its own
             close = self.matching(end + 1, "(", ")")
             self.nested.append(s[end + 1 : close])
@@ -974,6 +1038,7 @@ class Checker:
         self.here: tuple[Word, ...] = ()  # here-string words fed to it
         self.fd_in = False  # its standard input is a descriptor (`<&3`)
         self.upstream: tuple[Cmd, ...] | None = None  # the earlier stages of the pipeline it reads from (None: none)
+        self.standalone = False
         self.depth = 0  # nesting depth of the command being checked (handlers that scan text need it)
 
     def near_zone(self) -> bool:
@@ -1142,9 +1207,9 @@ class Checker:
     def note_written(self, word: Word) -> None:
         """An earlier command of this line writes `word`: from now on that target exists (or may, if unplaced)."""
         resolved = resolve(word, self.cwd)
-        if resolved is None:
+        if resolved is None or resolved[1]:
             self.unknown_write = True
-        elif not resolved[1]:
+        else:
             self.created.add(resolved[0])
 
     def literal_agent_prefix(self, word: Word) -> bool:
@@ -1465,6 +1530,9 @@ class Checker:
                 if found:
                     return found
         rest = args[i + 1 :]
+        folder = self.agent_folder(base)
+        if folder and (lost or moved_git or c_parent or real_base != base or not self.agent_git_context_ok(folder)):
+            return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
         if not unknown and sub in GIT_SAFE:
             return self.git_safe(sub, rest, base, lost)
         if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
@@ -1505,18 +1573,17 @@ class Checker:
             return None
         return os.path.realpath(posixpath.join(real, text))
 
-    def agent_folder(self) -> str | None:
-        """The `agents/<name>` folder the working directory is in (or is), when it has no symlink in its path."""
-        if self.cwd is None:
+    def agent_folder(self, path: str | None) -> str | None:
+        """Return the enclosing lexical agent folder. Callers check symlinks separately."""
+        if path is None:
             return None
-        root = self.zones.roots(self.cwd)
+        root = self.zones.roots(path)
         if root is None or posixpath.dirname(root) == TMP:
             return None
-        parts = self.cwd[len(root) :].strip("/").split("/")
+        parts = path[len(root) :].strip("/").split("/")
         if len(parts) < 2 or parts[0] != "agents" or not parts[1]:
             return None
-        folder = posixpath.join(root, "agents", parts[1])
-        return folder if os.path.realpath(folder) == folder else None
+        return posixpath.join(root, "agents", parts[1])
 
     def escapes_agent_folder(self, moved: bool, hard: bool, real_base: str | None) -> bool:
         """A redirected git (`-C`, `--work-tree`, `--git-dir`, `--namespace`, `--super-prefix`) run from inside a shared
@@ -1530,37 +1597,48 @@ class Checker:
             return False
         if hard or real_base is None:
             return True
-        folder = self.agent_folder()
-        return folder is None or not (real_base == folder or real_base.startswith(folder + "/"))
+        folder = self.agent_folder(self.cwd)
+        if folder is None or os.path.realpath(folder) != folder:
+            return True
+        return not (real_base == folder or real_base.startswith(folder + "/"))
 
     def agent_git_ok(
         self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
     ) -> bool:
         """A per-worktree git command run exactly at an agent folder root, with nothing that could aim it elsewhere or
         make it run a program. Anything doubtful returns False, and the caller then judges it as before."""
-        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd or self.git_env or self.exec_env:
+        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd:
             return False
         if c_parent or real_base != os.path.realpath(base) or os.path.realpath(base) != base:
             return False  # a `..` in `-C`, or a symlink between the lexical and the real directory
         root = self.zones.roots(base)
         if root is None or not self.zones.is_agent_root(base, root):
             return False
+        skip = self.git_strategy_skip(sub, rest)
+        if skip is None or not self.agent_git_args(sub, rest):
+            return False
+        if sub == "rebase":
+            if (self.assigns or not self.standalone) and any(
+                self.long_is(a.text, action, 1) for a in rest for action in GIT_REBASE_RESUME
+            ):
+                return False
+            return self.git_rebase_ok(base)
+        return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
+
+    def agent_git_context_ok(self, base: str) -> bool:
+        """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
+        if self.git_env or self.exec_env:
+            return False
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
             if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
                 return False
-        if any(_GIT_INHERITED_BAD.match(name) for name in os.environ):
+        if any(
+            name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name)
+            for name in os.environ
+        ):
             return False
-        if not _safe_path_env(base) or not self.git_home_ok():
-            return False
-        skip = self.git_strategy_skip(sub, rest)
-        if skip is None or not self.agent_git_args(sub, rest):
-            return False
-        if not self.git_repo_ok(base):
-            return False
-        if sub == "rebase":
-            return self.git_rebase_ok(base)
-        return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
+        return _safe_path_env(base) and self.git_home_ok() and self.git_repo_ok(base)
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -1616,18 +1694,18 @@ class Checker:
         return True
 
     @staticmethod
-    def git_rebase_file(folder: int, name: str) -> str:
-        """Read a bounded regular file relative to the open rebase directory."""
+    def git_state_file(name: str, folder: int | None = None) -> str:
+        """Read a bounded regular file optionally relative to an open directory."""
         limit = 256 * 1024
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                raise ValueError("invalid rebase state file")
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                raise ValueError("invalid git state file")
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 data = stream.read(limit + 1)
             if len(data) != info.st_size or b"\x00" in data:
-                raise ValueError("invalid rebase state contents")
+                raise ValueError("invalid git state contents")
             return data.decode("utf-8")
         finally:
             os.close(fd)
@@ -1638,6 +1716,13 @@ class Checker:
         if dirs is None:
             return False
         gitdir = dirs[1]
+        # The shell has not run yet. Its writes can create or replace rebase state.
+        if self.unknown_write:
+            return False
+        for path in self.created:
+            for target in (path, os.path.realpath(path)):
+                if target == gitdir or target.startswith(gitdir + "/"):
+                    return False
         try:
             try:
                 os.lstat(posixpath.join(gitdir, "rebase-apply"))
@@ -1652,11 +1737,18 @@ class Checker:
             except FileNotFoundError:
                 return True
             try:
-                if not re.fullmatch(r"[0-9]+\n?", self.git_rebase_file(folder, "end")):
+                if not re.fullmatch(r"[0-9]+\n?", self.git_state_file("end", folder)):
                     return False
+                try:
+                    strategy = self.git_state_file("strategy", folder).removesuffix("\n")
+                except FileNotFoundError:
+                    pass  # Git uses the default strategy.
+                else:
+                    if strategy not in GIT_SAFE_STRATEGIES:
+                        return False
                 for name in ("git-rebase-todo", "done"):
                     try:
-                        contents = self.git_rebase_file(folder, name)
+                        contents = self.git_state_file(name, folder)
                     except FileNotFoundError:
                         if name == "done":
                             continue
@@ -1806,41 +1898,49 @@ class Checker:
             entries.append((section, sub_section, key.group(1).lower(), (key.group(2) or "").strip()))
         return entries
 
+    def git_pointer(self, path: str, prefix: str = "") -> str:
+        """Resolve one Git metadata line without silently trimming or following symlinks."""
+        line = self.git_state_file(path).removesuffix("\n").removesuffix("\r")
+        target = line.removeprefix(prefix)
+        if not line.startswith(prefix) or not target or "\n" in target or "\r" in target:
+            raise ValueError("invalid git pointer")
+        raw = posixpath.join(posixpath.dirname(path), target)
+        resolved = norm(raw)
+        if os.path.realpath(raw, strict=True) != resolved:
+            raise ValueError("indirect git pointer")
+        return resolved
+
     def git_dirs(self, base: str) -> tuple[str, str] | None:
-        """The (common git dir, git dir) of the work tree at `base`, or None when the layout is not a plain `.git`
-        directory or a `.git` file naming a real, symlink-free git dir."""
+        """Accept a standalone .git or a linked worktree registered back to this exact marker."""
         dot = posixpath.join(base, ".git")
         try:
+            if dot in self.created:
+                return None
             mode = os.lstat(dot).st_mode
-        except OSError:
-            return None
-        gitdir = dot
-        if stat.S_ISLNK(mode):
-            return None
-        if stat.S_ISREG(mode):
-            try:
-                with open(dot, encoding="utf-8") as fh:
-                    first = fh.readline(4096).strip()
-            except (OSError, UnicodeDecodeError):
+            if stat.S_ISDIR(mode):
+                try:
+                    os.lstat(posixpath.join(dot, "commondir"))
+                except FileNotFoundError:
+                    return dot, dot
                 return None
-            if not first.startswith("gitdir:"):
+            if not stat.S_ISREG(mode):
                 return None
-            gitdir = norm(posixpath.join(base, first[len("gitdir:") :].strip()))
-        elif not stat.S_ISDIR(mode):
+            gitdir = self.git_pointer(dot, "gitdir: ")
+            parent = posixpath.dirname(gitdir)
+            common = posixpath.dirname(parent)
+            if (
+                posixpath.basename(parent) != "worktrees"
+                or posixpath.basename(common) != ".git"
+                or not common.startswith(self.home + "/")
+                or common.startswith(posixpath.dirname(base) + "/")
+                or os.stat(gitdir).st_uid != os.getuid()
+                or self.git_pointer(posixpath.join(gitdir, "commondir")) != common
+                or self.git_pointer(posixpath.join(gitdir, "gitdir")) != dot
+            ):
+                return None
+            return common, gitdir
+        except (OSError, ValueError):
             return None
-        if os.path.realpath(gitdir) != gitdir:
-            return None
-        common = gitdir
-        pointer = posixpath.join(gitdir, "commondir")
-        if os.path.lexists(pointer):
-            try:
-                with open(pointer, encoding="utf-8") as fh:
-                    common = norm(posixpath.join(gitdir, fh.readline(4096).strip()))
-            except (OSError, UnicodeDecodeError):
-                return None
-            if os.path.realpath(common) != common:
-                return None
-        return common, gitdir
 
     def git_dir_config_paths(self, base: str) -> list[str] | None:
         """The configuration files of the work tree at `base`: the common git dir's `config` and the worktree one."""
@@ -2250,7 +2350,17 @@ class Checker:
         if not inplace:
             return None
         operands, _ = self.operands(args, frozenset({"-e", "--expression", "-f", "--file", "-l", "--line-length"}))
-        return self.judge_existing_all(operands)
+        found = self.judge_existing_all(operands)
+        # Without an explicit script option, the first operand is the script itself.
+        explicit = any(
+            self.long_is(a.text, "expression", 1)
+            or self.long_is(a.text, "file", 1)
+            or re.match(r"^-[a-zA-Z]*[ef]", a.text)
+            for a in args
+        )
+        for target in operands if explicit else operands[1:]:
+            self.note_written(target)
+        return found
 
     def perl(self, args: list[Word]) -> Finding | None:
         found = self.interpreter(args)
@@ -2630,6 +2740,8 @@ class Checker:
     def scan(self, text: str, depth: int = 0) -> Finding | None:
         sc = Scanner(text, self.scan_home)
         commands = sc.run()
+        # Substitutions can change saved rebase state before Git runs, even though we scan them last.
+        self.standalone = depth == 0 and len(commands) == 1 and not sc.nested and not sc.has_expansion
         for cmd in commands:
             for w in cmd.words:
                 resolved = resolve(w, self.cwd)

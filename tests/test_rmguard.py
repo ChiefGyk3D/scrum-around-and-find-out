@@ -25,6 +25,19 @@ DAMAGE = f"cd {DEV} && rm -rf build *.py *.log"
 DAMAGE_TILDE = "rm -rf ~/.local/share/reach-around-dev/*.py ~/.local/share/reach-around-dev/*.log"
 
 BLOCKED = [
+    pytest.param(': "${SAFO_UNSET:-$(rm -rf /tmp/claude-example)}"', "/", id="parameter-substitution"),
+    pytest.param(": ${A:-${B:-`rm -rf /tmp/claude-example`}}", "/", id="parameter-nested-backticks"),
+    pytest.param(": ${A:-<\\\n(rm -rf /tmp/claude-example)}", "/", id="continued-process-in"),
+    pytest.param(": ${A:->\\\n(rm -rf /tmp/claude-example)}", "/", id="continued-process-out"),
+    pytest.param(": ${A:-$\\\n(rm -rf /tmp/claude-example)}", "/", id="continued-parameter-command"),
+    pytest.param("$\\\n(rm -rf /tmp/claude-example)", "/", id="continued-command"),
+    pytest.param(": \"$\\\n(rm -rf /tmp/claude-example)\"", "/", id="continued-double-quoted"),
+    pytest.param(": $\\\n{A:-<(rm -rf /tmp/claude-example)}", "/", id="continued-brace"),
+    pytest.param("r\\\nm -rf /tmp/claude-example", "/", id="continued-word"),
+    pytest.param(": ${A:-<(rm -rf /tmp/claude-example)}", "/", id="parameter-process-in"),
+    pytest.param(": ${A:->(rm -rf /tmp/claude-example)}", "/", id="parameter-process-out"),
+    pytest.param(': ${A:-"}$(rm -rf /tmp/claude-example)"}', "/", id="parameter-quoted-brace"),
+    pytest.param("git clean -fdx", f"{AGENT}/work", id="d1-git-clean-unverified-agent-folder"),
     pytest.param(DAMAGE, "/home/u", id="damage-cd-glob"),
     pytest.param("rm -rf *.py *.log", DEV, id="damage-cwd-glob"),
     pytest.param(DAMAGE_TILDE, "/home/u", id="damage-tilde-glob"),
@@ -212,6 +225,13 @@ BLOCKED = [
 ]
 
 ALLOWED = [
+    pytest.param('echo "${VAR:-default}"', "/", id="parameter-default"),
+    pytest.param(": '<\\\n(rm -rf /tmp/claude-example)'", "/", id="continued-literal"),
+    pytest.param(": ${A:-'<(rm -rf /tmp/claude-example)'}", "/", id="parameter-process-single-quoted"),
+    pytest.param(': ${A:-">(rm -rf /tmp/claude-example)"}', "/", id="parameter-process-double-quoted"),
+    pytest.param(': "${A:-<(rm -rf /tmp/claude-example)}"', "/", id="parameter-process-outer-quoted"),
+    pytest.param(": ${A:-'$(rm -rf /tmp/claude-example)'}", "/", id="parameter-literal"),
+    pytest.param(r': "${A:-\$(rm -rf /tmp/claude-example)}"', "/", id="parameter-escaped"),
     pytest.param(f"rm -rf {AGENT}/venv", "/", id="own-subfolder-exact"),
     pytest.param(f"rm {AGENT}/old.log {AGENT}/old.py", "/", id="own-files-exact"),
     pytest.param("rm -rf venv", AGENT, id="relative-exact-in-own-folder"),
@@ -241,7 +261,6 @@ ALLOWED = [
     # round 4: what stays allowed
     pytest.param(f"rm -rf {AGENT}/sub/dir", "/", id="d3-recursive-subdir-below-agent-root"),
     pytest.param(f"rm {AGENT}/f.log", "/", id="d3-file-below-agent-root"),
-    pytest.param("git clean -fdx", f"{AGENT}/work", id="d1-git-clean-in-agent-folder"),
     pytest.param("git clean -n", DEV, id="d1-git-clean-dry-run"),
     pytest.param("git clean -fdx", "/work/repo", id="d1-git-clean-outside"),
     pytest.param("git status", DEV, id="d1-evaluated-and-harmless"),
@@ -289,6 +308,27 @@ def test_blocked(command: str, cwd: str) -> None:
 @pytest.mark.parametrize(("command", "cwd"), ALLOWED)
 def test_allowed(command: str, cwd: str) -> None:
     assert rmguard.check(command, HOME, cwd) is None, command
+
+
+@pytest.mark.parametrize("prefix", ["$", "<", ">", ": $((1 + $"])
+def test_continued_opener_queues_command(prefix: str) -> None:
+    suffix = "))" if prefix.startswith(":") else ""
+    scanner = rmguard.Scanner(prefix + "\\\n\\\n(echo inner)" + suffix, HOME)
+    scanner.run()
+    assert scanner.nested == ["echo inner"]
+
+
+def test_continuation_literals_keep_their_contents() -> None:
+    scanner = rmguard.Scanner("echo '<\\\n(literal)' \"a\\\\\nb\"", HOME)
+    assert [word.text for word in scanner.run()[0].words] == ["echo", "<\\\n(literal)", "a\\\nb"]
+    assert scanner.nested == []
+
+
+def test_parameter_queues_commands_in_order_without_recursing() -> None:
+    body = r'\}$(echo first)${B:-`echo second`}$((1 + $(echo 2)))'
+    scanner = rmguard.Scanner(': "' + "${A:-" * 1500 + body + "}" * 1500 + '"', HOME)
+    scanner.run()
+    assert scanner.nested == ["echo first", "echo second", "echo 2"]
 
 
 def test_the_tables_are_not_empty() -> None:
@@ -591,6 +631,10 @@ AGENT_ROOT_GIT_BLOCKED = [
 
 
 GIT_ENV_NAMES = (
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "SSH_ASKPASS",
     "GIT_PAGER",
     "GIT_EXTERNAL_DIFF",
     "GIT_SSH",
@@ -757,10 +801,10 @@ def test_agent_root_git_escapes_and_removals_stay_blocked(command: str) -> None:
 
 
 def test_agent_root_git_allowance_is_only_at_the_exact_root() -> None:
-    # at the shared dev folder or its parents the same commands still block; below the root they never did
+    # An agent path alone cannot establish that the repository is safe.
     for cwd in (DEV, f"{DEV}/agents", f"{HOME}/.local/share"):
         assert rmguard.check("git merge origin/main", HOME, cwd) is not None, cwd
-    assert rmguard.check("git merge origin/main", HOME, f"{AGENT}/work") is None
+    assert rmguard.check("git merge origin/main", HOME, f"{AGENT}/work") is not None
     assert rmguard.check("git merge origin/main", HOME, "/work/repo") is None
 
 
@@ -1012,6 +1056,7 @@ def paused(tree: Tree) -> Path:
 
 
 def test_daybreak_r3_safe_todo(tree: Tree, paused: Path) -> None:
+    (paused / "strategy").write_text("ort\n")
     assert tree.check("git rebase --continue") is None
 
 
@@ -1043,3 +1088,196 @@ def test_daybreak_r3_untrusted_state_directory(tree: Tree, paused: Path) -> None
     paused.unlink()
     (paused.parent / "rebase-apply").mkdir()
     assert tree.check("git rebase --continue") is not None
+
+
+@pytest.mark.parametrize(
+    ("config", "command"),
+    [
+        ("[interactive]\n diffFilter = helper", "git checkout -p"),
+        ("[interactive]\n diffFilter = helper", "git add -p"),
+        ("[interactive]\n diffFilter = helper", "git add --interactive"),
+        ('[remote "origin"]\n promisor = true', "git cat-file -p HEAD"),
+        ('[remote "origin"]\n promisor = true', "git diff"),
+        ("[extensions]\n partialClone = origin", "git reset --hard"),
+        ('[remote "origin"]\n promisor = true', "git checkout main"),
+        ('[remote "origin"]\n partialCloneFilter = blob:none', "git reset --hard"),
+    ],
+)
+def test_agent_rejects_interactive_filter_and_lazy_fetch(tree: Tree, config: str, command: str) -> None:
+    assert tree.check(command) is None
+    tree.config.write_text(config + "\n")
+    assert tree.check(command) is not None
+
+
+@pytest.mark.parametrize("command", ["git clean -fdx", "git reset --hard", "git checkout -f", "git merge origin/main"])
+def test_verified_agent_subdirectory_allows_git(tree: Tree, command: str) -> None:
+    assert rmguard.check(command, tree.home, str(tree.root / "sub")) is None
+
+
+def test_verified_agent_subdirectory_via_git_c(tree: Tree) -> None:
+    sub = tree.root / "sub"
+    (sub / "mine.log").write_text("mine")
+    for cwd in ("/", f"{tree.home}/src"):
+        assert rmguard.check(f"git -C {sub} log --output=mine.log", tree.home, cwd) is None
+    assert rmguard.check(f"git -C{sub} clean -fdx", tree.home, "/work") is None
+    assert rmguard.check(f"GIT_AUTHOR_NAME=x git -C {sub} commit -qm y", tree.home, "/") is None
+    tree.config.write_text('[remote "origin"]\n promisor = true\n')
+    assert tree.check("git -C sub diff") is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "config"),
+    [
+        ("git add -p", "[interactive]\n diffFilter = helper"),
+        ("git cat-file -p HEAD", '[remote "origin"]\n promisor = true'),
+        ("git diff", '[remote "origin"]\n promisor = true'),
+        ("git checkout main", "[interactive]\n diffFilter = helper"),
+    ],
+)
+def test_agent_subdirectory_checks_root_config(tree: Tree, command: str, config: str) -> None:
+    sub = str(tree.root / "sub")
+    assert rmguard.check(command, tree.home, sub) is None
+    tree.config.write_text(config + "\n")
+    assert rmguard.check(command, tree.home, sub) is not None
+
+
+@pytest.mark.parametrize(("command", "name"), [("git status", "GIT_PAGER"), ("git diff", "GIT_EXTERNAL_DIFF")])
+def test_agent_subdirectory_checks_environment(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch, command: str, name: str
+) -> None:
+    sub = str(tree.root / "sub")
+    assert rmguard.check(command, tree.home, sub) is None
+    monkeypatch.setenv(name, "helper")
+    assert rmguard.check(command, tree.home, sub) is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("GIT_EXTERNAL_DIFF", "git diff"),
+        ("GIT_SSH_COMMAND", "git cat-file -p HEAD"),
+        ("GIT_PAGER", "git log"),
+        ("GIT_EDITOR", "git add -p"),
+        ("GIT_SEQUENCE_EDITOR", "git status"),
+        ("GIT_CONFIG_PARAMETERS", "git add file"),
+        ("EDITOR", "git merge main"),
+        ("VISUAL", "git merge main"),
+        ("PAGER", "git stash list"),
+        ("SSH_ASKPASS", "git pull"),
+    ],
+)
+def test_agent_inherited_command(tree: Tree, monkeypatch: pytest.MonkeyPatch, name: str, command: str) -> None:
+    assert tree.check(command) is None
+    monkeypatch.setenv(name, "helper")
+    assert tree.check(command) is not None
+
+
+@pytest.mark.parametrize("name", ["git-rebase-todo", "done", "strategy", "end"])
+def test_rebase_after_state_write(tree: Tree, paused: Path, name: str) -> None:
+    write = f"echo 'exec helper' > .git/rebase-merge/{name}"
+    assert tree.check(write) is None
+    assert tree.check(f"{write} && git rebase --continue") is not None
+
+
+@pytest.mark.parametrize("action", ["--continue", "--skip", "--edit-todo", "--quit", "--cont"])
+def test_rebase_resume_requires_standalone_command(tree: Tree, paused: Path, action: str) -> None:
+    command = f"git rebase {action}"
+    assert tree.check(command) is None
+    assert tree.check(f"PROBE=literal {command}") is not None
+    assert tree.check(f"env PROBE=literal {command}") is not None
+    assert tree.check(f'{command} < "`echo input`"') is not None
+    assert tree.check(f'{command} < "$PROBE/input"') is not None
+    assert tree.check(f"{command} < $PROBE/input") is not None
+    assert tree.check(f"{command} < '$PROBE/input'") is None
+    assert tree.check(f"echo ok > log && {command}") is not None
+    assert tree.check(f"{command}; true") is not None
+    assert tree.check(f"echo $({command})") is not None
+    assert tree.check(f"{command} < <(echo ok)") is not None
+
+
+def test_rebase_resume_with_todo_edit(tree: Tree, paused: Path) -> None:
+    edit = "sed -i '1i exec helper' .git/rebase-merge/git-rebase-todo"
+    assert tree.check(edit) is None
+    assert tree.check(f"{edit}; git rebase --continue") is not None
+    assert tree.check(f'X="$({edit})" git rebase --continue') is not None
+    assert tree.check(f"PROBE=${{UNSET:-$({edit})}} git rebase --continue") is not None
+
+
+@pytest.mark.parametrize("flag", ["-i", "--in-place", "-i -e", "--in-place --expression"])
+def test_sed_records_each_write(tree: Tree, flag: str) -> None:
+    checker = rmguard.Checker(tree.home, str(tree.root), tree.home)
+    assert checker.scan(f"sed {flag} 's/a/b/' first second") is None
+    assert checker.created == {str(tree.root / name) for name in ("first", "second")}
+
+
+@pytest.mark.parametrize("strategy", ["helper", "ort\nhelper", "", " ort", "ort "])
+def test_rebase_saved_strategy(tree: Tree, paused: Path, strategy: str) -> None:
+    path = paused / "strategy"
+    path.write_text("ort\n")
+    assert tree.check("git rebase --continue") is None
+    path.write_text(strategy + "\n")
+    assert tree.check("git rebase --continue") is not None
+
+
+@pytest.fixture
+def linked(tree: Tree) -> Path:
+    common = Path(tree.home) / "src" / "project" / ".git"
+    common.parent.mkdir(parents=True)
+    marker = tree.root / ".git"
+    marker.rename(common)
+    admin = common / "worktrees" / tree.root.name
+    admin.mkdir(parents=True)
+    (admin / "commondir").write_text("../..\n")
+    (admin / "gitdir").write_text(f"{marker}\n")
+    marker.write_text(f"gitdir: {admin}\n")
+    return admin
+
+
+@pytest.mark.parametrize("command", AGENT_ROOT_GIT_ALLOWED)
+def test_registered_worktree(tree: Tree, linked: Path, command: str) -> None:
+    assert tree.check(command) is None
+
+
+@pytest.mark.parametrize("pointer", [".git", "commondir", "gitdir"])
+def test_unrelated_worktree_pointer(tree: Tree, linked: Path, pointer: str) -> None:
+    other = Path(tree.home) / "other" / ".git"
+    other.mkdir(parents=True)
+    if pointer == ".git":
+        (tree.root / pointer).write_text(f"gitdir: {other}\n")
+    else:
+        (linked / pointer).write_text(f"{other}\n")
+    assert tree.check("git reset --hard") is not None
+
+
+def test_standalone_repo_cannot_redirect_common_dir(tree: Tree) -> None:
+    (tree.root / ".git" / "commondir").write_text(f"{tree.home}/outside\n")
+    assert tree.check("git merge main") is not None
+
+
+def test_rebase_after_write_through_alias(tree: Tree, paused: Path) -> None:
+    alias = tree.root / "todo"
+    alias.symlink_to(paused / "git-rebase-todo")
+    assert tree.check("echo 'exec helper' >> todo && git rebase --continue") is not None
+
+
+def test_linked_worktree_rebase_write(tree: Tree, linked: Path) -> None:
+    state = linked / "rebase-merge"
+    state.mkdir()
+    (state / "end").write_text("1\n")
+    todo = state / "git-rebase-todo"
+    todo.write_text("pick abc1234 msg\n")
+    assert tree.check("git rebase --continue") is None
+    assert tree.check(f"echo 'exec helper' > {todo} && git rebase --continue") is not None
+
+
+@pytest.mark.parametrize("name", ["gitdir", "commondir"])
+def test_linked_worktree_requires_regular_pointers(tree: Tree, linked: Path, name: str) -> None:
+    pointer = linked / name
+    saved = pointer.rename(linked / "saved")
+    assert tree.check("git merge main") is not None
+    pointer.symlink_to(saved)
+    assert tree.check("git merge main") is not None
+
+
+def test_pending_gitfile_replacement(tree: Tree, linked: Path) -> None:
+    assert tree.check("echo 'gitdir: ../other' > .git && git reset --hard") is not None
