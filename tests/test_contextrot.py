@@ -328,6 +328,9 @@ def test_interleaved_streamed_usage_selects_latest_advancing_id(tmp_path: Path) 
     dup = tmp_path / "dup"
     append(dup, usage(1, "a", 1), usage(120000, "b", 1), usage(1, "a", 1))
     assert rot.observe_session(read_snapshot(str(dup))) == rot.Observation(0, 120000)
+    corrected = tmp_path / "corrected"
+    append(corrected, usage(1, "a", 1), usage(120000, "a", 1), usage(50, "a", 1))
+    assert rot.observe_session(read_snapshot(str(corrected))) == rot.Observation(0, 120000)
 
 
 def test_corrupt_complete_row_latches_degraded_across_clean_stops(tmp_path: Path) -> None:

@@ -132,6 +132,8 @@ def observe_session(
         if ident not in usage or output > usage[ident][0]:
             usage.pop(ident, None)
             usage[ident] = output, tokens
+        elif output == usage[ident][0]:
+            usage[ident] = output, max(usage[ident][1], tokens)
     latest = next(reversed(usage.values()))[1] if usage else None
     return Observation(turns, latest, degraded, incomplete)
 
