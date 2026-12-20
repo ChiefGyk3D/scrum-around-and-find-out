@@ -102,7 +102,7 @@ def assert_allow_output(out: str) -> None:
 
 def dispatch(
     model: str | None = "sonnet",
-    prompt: str = "Summarise it. safo local run --shape ci-log-summary",
+    prompt: str = "Summarize it.\nlocal-llm: safo local run --shape ci-log-summary",
     *,
     tracked: bool = True,
     **extra: Any,

@@ -106,6 +106,76 @@ def test_a_brief_with_a_comment_end_regex_is_allowed(home: Path) -> None:
     assert run(home, BRIEF_OK + r"Check `-->\s*$` against the output of $(date)") == (0, "")
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "security review of rmguard",
+        "code and implementation work",
+        "quality: security architecture spec",
+        "mechanical: one-line typo fix",
+    ],
+)
+def test_local_llm_specific_reason_is_allowed(home: Path, reason: str) -> None:
+    assert run(home, BRIEF_OK.replace("code implementation", reason)) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "security",
+        "security none",
+        "code todo",
+        "code",
+        "quality",
+        "faster",
+        ".",
+        "securityish",
+        "\u017fecurity",
+        "quality: .",
+        "mechanical: convenient",
+    ],
+)
+def test_local_llm_invalid_reason_is_denied(home: Path, reason: str) -> None:
+    code, error = run(home, BRIEF_OK.replace("code implementation", reason))
+    assert code == 2 and "local step" in error
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["llm-local do not use", "never run llm-local", "skip safo local run", "llm-local disabled", "llm-local bypassed"],
+)
+def test_local_llm_negated_step_is_denied(home: Path, step: str) -> None:
+    code, error = run(home, BRIEF_OK.replace("n/a - code implementation", step))
+    assert code == 2 and "local step" in error
+
+
+def test_local_llm_requires_an_affirmative_header(home: Path) -> None:
+    template = BRIEF_OK.replace("local-llm: n/a - code implementation", "{}")
+    assert run(home, template.format("Do not use llm-local"))[0] == 2
+    assert run(home, template.format("local-llm: llm-local summarize")) == (0, "")
+    assert run(home, template.format("local-llm: llm-local --task triage for issue draft")) == (0, "")
+
+
+def test_unknown_model_with_token_is_denied(home: Path) -> None:
+    code, error = run(home, BRIEF_OK + "OPUS-APPROVED", model="arbitrary-model")
+    assert code == 2 and "unknown-model" in error
+
+
+@pytest.mark.parametrize("reason", ["quality: user-facing copy", "mechanical: one-line correction"])
+def test_direct_cloud_still_checks_data_issue_and_model(home: Path, reason: str) -> None:
+    brief = BRIEF_OK.replace("code implementation", reason)
+    assert run(home, brief) == (0, "")
+    assert run(home, "data-class: private\n" + brief)[0] == 2
+    assert run(home, brief, lookup=closed_issue)[0] == 2
+    assert run(home, brief, model="unknown")[0] == 2
+
+
+@pytest.mark.parametrize("reason", ["", "  ", "quality: ", "mechanical:", "outage 2026-12-06T12:00:00Z"])
+def test_next_field_cannot_supply_a_reason_or_confirm_an_outage(home: Path, reason: str) -> None:
+    code, err = run(home, BRIEF_OK.replace("code implementation", reason))
+    assert code == 2 and "local step" in err
+
+
 def test_a_brief_without_an_issue_line_is_denied_with_the_reason(home: Path) -> None:
     code, err = run(home, BRIEF_NO_ISSUE)
     assert code == 2

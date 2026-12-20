@@ -27,7 +27,9 @@ reviewers**, and tell you not to submit sensitive, confidential or personal info
 Gemini: no repository-private data, no secrets, no personal data, no callsign or grid square, no employer details, no
 unfixed vulnerability detail. The work is OSINT-style gathering of **public sources**, authorized and defensive only, about
 organizations, public infrastructure, CVEs, vendors and public documents; never about a private individual. Adversarial and
-exploit work stays on the cyber-program tiers. Text work the local LLM can do stays local-first. Every claim Gemini cites is
+exploit work stays on the cyber-program tiers. Keep private or sensitive material on `llm-local` even during outages.
+Prefer local for digests, triage, bulk summaries and repetitive drafts. For public inputs, a specific quality
+or mechanical reason can justify direct cloud use. Gemini's public-data and approval rules still apply. Every claim Gemini cites is
 checked at its source URL before anyone relies on it.
 
 ## The gates, all in code

@@ -98,7 +98,7 @@ def test_invalid_policy_dispatch_matrix(
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
-    event = {"prompt": "local-llm: n/a - code" + (" OPUS-APPROVED" if token else "")}
+    event = {"prompt": "local-llm: n/a - code implementation" + (" OPUS-APPROVED" if token else "")}
     if model == "fork":
         event["subagent_type"] = "fork"
     elif model != "none":

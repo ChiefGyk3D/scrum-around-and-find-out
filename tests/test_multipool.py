@@ -672,8 +672,25 @@ def test_text_local_prefers_llm_local_when_available() -> None:
         "llm-local": multipool.PoolReading("llm-local", "local", "local", "normal", "ok", available=True),
         "codex-general": make_reading("codex-general", weekly_used=5, five_used=5),
     }
-    decision = multipool.select_pool("text-local", readings)
+    decision = multipool.select_pool("text-local", readings, data_class="public")
     assert (decision.pool, decision.family, decision.reason) == ("llm-local", "local", "local-preferred")
+
+
+@pytest.mark.parametrize("task", ["public-copy", "design-judgment", "mechanical", "text-local"])
+@pytest.mark.parametrize("classification", ["private", "sensitive"])
+def test_sensitive_data_precedes_cloud_preferences(task: str, classification: str) -> None:
+    readings = {"codex-general": make_reading("codex-general", weekly_used=5, five_used=5)}
+    decision = multipool.select_pool(task, readings, data_class=classification, local_available=True)
+    assert decision.pool == "llm-local" and decision.candidates == ("llm-local",)
+    unavailable = multipool.select_pool(task, readings, data_class=classification)
+    assert unavailable.pool is None and not unavailable.candidates
+
+
+def test_private_default_cannot_fall_through_to_a_network_or_review_pool() -> None:
+    readings = {"claude-code": make_reading("claude-code", weekly_used=5, five_used=5)}
+    for task in ("web-read", "second-review", "security-review", "implementer-specified"):
+        decision = multipool.select_pool(task, readings, author_family="openai", local_available=True)
+        assert decision.pool is None and decision.reason == "local-only-unsupported"
 
 
 def test_implementer_network_never_routes_to_no_network_pool() -> None:
@@ -711,19 +728,19 @@ def test_balancer_checks_5h_headroom_first_then_lowest_weekly_pace() -> None:
         "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=40, five_used=10),
         "claude-code": make_reading("claude-code", weekly_used=60, five_used=20),
     }
-    decision = multipool.select_pool("implementer-specified", readings)
+    decision = multipool.select_pool("implementer-specified", readings, data_class="public")
     assert (decision.pool, decision.family, decision.reason) == ("agy-gemini", "google", "balanced")
     assert dict(decision.skipped)["codex-general"] == "five-hour-hot"
 
     # When codex-general 5h is cool, its lower weekly pace wins cleanly.
     readings["codex-general"] = make_reading("codex-general", weekly_used=10, five_used=20)
-    decision_cool = multipool.select_pool("implementer-specified", readings)
+    decision_cool = multipool.select_pool("implementer-specified", readings, data_class="public")
     assert (decision_cool.pool, decision_cool.family) == ("codex-general", "openai")
 
     # When agy-gemini is in 5h lockdown, agy-sonnet-3p handles Antigravity spillover independently.
     readings["codex-general"] = make_reading("codex-general", weekly_used=80, five_used=95)
     readings["agy-gemini"] = make_reading("agy-gemini", weekly_used=15, five_used=100)
-    decision_spill = multipool.select_pool("implementer-specified", readings)
+    decision_spill = multipool.select_pool("implementer-specified", readings, data_class="public")
     assert decision_spill.pool == "agy-sonnet-3p"
     assert dict(decision_spill.skipped)["agy-gemini"] == "lockdown"
 
@@ -748,6 +765,7 @@ def test_confirmed_cool_5h_beats_unknown_5h_which_beats_hot_5h() -> None:
     d_cool = multipool.select_pool(
         "implementer-specified",
         {"codex-general": unknown_5h, "agy-gemini": confirmed_cool, "claude-code": hot_5h},
+        data_class="public",
     )
     assert d_cool.pool == "agy-gemini"
     assert dict(d_cool.skipped)["codex-general"] == "five-hour-unknown"
@@ -757,6 +775,7 @@ def test_confirmed_cool_5h_beats_unknown_5h_which_beats_hot_5h() -> None:
     d_unknown = multipool.select_pool(
         "implementer-specified",
         {"codex-general": unknown_5h, "claude-code": hot_5h},
+        data_class="public",
     )
     assert d_unknown.pool == "codex-general"
     assert dict(d_unknown.skipped)["claude-code"] == "five-hour-hot"
@@ -771,11 +790,11 @@ def test_security_review_pinned_to_codex_cyber_except_openai_author() -> None:
         "claude-code": make_reading("claude-code", weekly_used=50, five_used=10),
     }
     for author in ("anthropic", "google", "local", "moonshot"):
-        decision = multipool.select_pool("security-review", readings, author_family=author)
+        decision = multipool.select_pool("security-review", readings, author_family=author, data_class="public")
         assert (decision.pool, decision.family, decision.reason) == ("codex-cyber", "openai", "cyber-tier-pinned")
 
     # OpenAI author triggers cross-family adversarial independence: refuse codex-cyber & codex-general!
-    cross = multipool.select_pool("security-review", readings, author_family="openai")
+    cross = multipool.select_pool("security-review", readings, author_family="openai", data_class="public")
     assert (cross.pool, cross.family, cross.reason) == ("agy-sonnet-3p", "anthropic", "cross-family-security-review")
     skipped = dict(cross.skipped)
     assert skipped["codex-cyber"] == "same-author-family"
@@ -803,7 +822,7 @@ def test_security_review_fails_closed_when_codex_cyber_missing_stale_or_lockdown
     }
 
     # Missing codex-cyber fails closed; never downgrades non-OpenAI security-review to another pool.
-    missing = multipool.select_pool("security-review", other_pools, author_family="anthropic")
+    missing = multipool.select_pool("security-review", other_pools, author_family="anthropic", data_class="public")
     assert (missing.pool, missing.mode, missing.reason) == (None, "unknown", "cyber-pool-unavailable")
 
     # Stale-lower-bound codex-cyber fails closed.
@@ -817,14 +836,14 @@ def test_security_review_fails_closed_when_codex_cyber_missing_stale_or_lockdown
     )
     assert (stale_cyber.mode, stale_cyber.reason, stale_cyber.available) == ("hard", "stale-lower-bound", False)
     stale_res = multipool.select_pool(
-        "security-review", {**other_pools, "codex-cyber": stale_cyber}, author_family="google"
+        "security-review", {**other_pools, "codex-cyber": stale_cyber}, author_family="google", data_class="public"
     )
     assert (stale_res.pool, stale_res.mode, stale_res.reason) == (None, "unknown", "cyber-pool-unavailable")
 
     # Locked-down codex-cyber fails closed with cyber-pool-lockdown.
     locked_cyber = make_reading("codex-cyber", weekly_used=10, five_used=100)
     locked_res = multipool.select_pool(
-        "security-review", {**other_pools, "codex-cyber": locked_cyber}, author_family="anthropic"
+        "security-review", {**other_pools, "codex-cyber": locked_cyber}, author_family="anthropic", data_class="public"
     )
     assert (locked_res.pool, locked_res.mode, locked_res.reason) == (None, "unknown", "cyber-pool-lockdown")
 
@@ -858,12 +877,12 @@ def test_stale_lower_bound_pool_is_skipped_by_select_pool() -> None:
         "codex-general": stale_codex,
         "agy-gemini": make_reading("agy-gemini", weekly_used=60, five_used=20),
     }
-    decision = multipool.select_pool("implementer-specified", readings)
+    decision = multipool.select_pool("implementer-specified", readings, data_class="public")
     assert decision.pool == "agy-gemini"
     assert dict(decision.skipped)["codex-general"] == "stale-lower-bound"
 
     # When ONLY a stale-lower-bound pool exists, fail closed.
-    only_stale = multipool.select_pool("implementer-specified", {"codex-general": stale_codex})
+    only_stale = multipool.select_pool("implementer-specified", {"codex-general": stale_codex}, data_class="public")
     assert (only_stale.pool, only_stale.mode, only_stale.reason) == (None, "unknown", "no-eligible-pool")
 
 
@@ -874,12 +893,12 @@ def test_second_review_enforces_cross_family_independence() -> None:
         "agy-gemini": make_reading("agy-gemini", weekly_used=40, five_used=10),
         "codex-general": make_reading("codex-general", weekly_used=30, five_used=10),
     }
-    for_anthropic = multipool.select_pool("second-review", readings, author_family="anthropic")
+    for_anthropic = multipool.select_pool("second-review", readings, author_family="anthropic", data_class="public")
     assert for_anthropic.pool == "codex-general"
     assert dict(for_anthropic.skipped)["claude-code"] == "same-author-family"
     assert dict(for_anthropic.skipped)["agy-sonnet-3p"] == "same-author-family"
 
-    for_openai = multipool.select_pool("second-review", readings, author_family="openai")
+    for_openai = multipool.select_pool("second-review", readings, author_family="openai", data_class="public")
     assert for_openai.pool == "claude-code"
     assert dict(for_openai.skipped)["codex-general"] == "same-author-family"
 
@@ -894,11 +913,10 @@ def test_kimi_refused_unless_public_and_explicitly_enabled() -> None:
     assert d1.pool == "claude-code"
     assert dict(d1.skipped)["kimi"] == "disabled"
 
-    # Enabled, but private/internal data MUST refuse kimi
-    for non_public in ("private", "internal"):
-        d2 = multipool.select_pool("implementer-specified", readings, data_class=non_public, allow_kimi=True)
-        assert d2.pool == "claude-code"
-        assert dict(d2.skipped)["kimi"] == "public-data-only"
+    # Non-sensitive internal work can use approved cloud pools, excluding Kimi.
+    d2 = multipool.select_pool("implementer-specified", readings, data_class="internal", allow_kimi=True)
+    assert d2.pool == "claude-code"
+    assert dict(d2.skipped)["kimi"] == "public-data-only"
 
     # Enabled + public -> kimi wins with lowest pace
     d3 = multipool.select_pool("public-copy", readings, data_class="public", allow_kimi=True)
@@ -970,7 +988,16 @@ def test_cli_balance_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[st
     agy_cache.write_bytes(agy_payload_bytes(gemini_wk_rem=0.7, third_wk_rem=0.4, now=now, captured_at=now))
     agy_cache.chmod(0o600)
 
-    common = ["--cache", str(claude_cache), "--codex-home", str(codex_home), "--agy-cache", str(agy_cache)]
+    common = [
+        "--data-class",
+        "public",
+        "--cache",
+        str(claude_cache),
+        "--codex-home",
+        str(codex_home),
+        "--agy-cache",
+        str(agy_cache),
+    ]
 
     # Specified implementer picks codex-general (lowest weekly pace: 0.3x).
     assert pace.run(["--balance", "--task-class", "implementer-specified", *common, "--json"], now=now) == 0
@@ -1020,7 +1047,7 @@ def test_text_local_fails_closed_when_local_unavailable() -> None:
         "codex-general": make_reading("codex-general", weekly_used=5, five_used=5),
         "agy-gemini": make_reading("agy-gemini", weekly_used=5, five_used=5),
     }
-    decision = multipool.select_pool("text-local", readings)
+    decision = multipool.select_pool("text-local", readings, data_class="public")
     assert (decision.pool, decision.mode, decision.reason) == (None, "unknown", "local-pool-unavailable")
 
 
@@ -1039,6 +1066,7 @@ def test_five_hour_without_resets_at_is_tier1_unknown_but_still_locks_down_at_10
     decision = multipool.select_pool(
         "implementer-specified",
         {"codex-general": no_reset_cool, "agy-gemini": confirmed},
+        data_class="public",
     )
     assert decision.pool == "agy-gemini"
     assert dict(decision.skipped)["codex-general"] == "five-hour-unknown"
@@ -1166,7 +1194,7 @@ def test_mechanical_prefers_non_hard_cool_cloud_pool_before_spilling_to_local() 
     }
     assert readings["codex-general"].mode == "hard"
     assert readings["agy-gemini"].mode == "lean"
-    d_cloud = multipool.select_pool("mechanical", readings)
+    d_cloud = multipool.select_pool("mechanical", readings, data_class="public")
     assert (d_cloud.pool, d_cloud.reason) == ("agy-gemini", "balanced")
     assert dict(d_cloud.skipped)["codex-general"] == "hard-mode"
 
@@ -1176,7 +1204,7 @@ def test_mechanical_prefers_non_hard_cool_cloud_pool_before_spilling_to_local() 
         "agy-gemini": make_reading("agy-gemini", weekly_used=20, five_used=90, elapsed_pct=50),
         "llm-local": multipool.PoolReading("llm-local", "local", "local", "normal", "ok", available=True),
     }
-    d_local = multipool.select_pool("mechanical", all_stressed)
+    d_local = multipool.select_pool("mechanical", all_stressed, data_class="public")
     assert (d_local.pool, d_local.reason) == ("llm-local", "local-spillover")
 
 
@@ -1264,5 +1292,4 @@ def test_cli_balance_kimi_cache_end_to_end(tmp_path: Path, capsys: pytest.Captur
         == 0
     )
     out_priv = json.loads(capsys.readouterr().out)
-    assert out_priv["pool"] == "claude-code"
-    assert out_priv["skipped"]["kimi"] == "public-data-only"
+    assert out_priv["pool"] is None and out_priv["reason"] == "local-pool-unavailable"

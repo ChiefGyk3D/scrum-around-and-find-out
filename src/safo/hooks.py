@@ -91,6 +91,7 @@ CONFIG_REPROBE_TIMEOUT_SECONDS = 3.0  # per request, once per new configuration:
 NO_MODEL = "no-model"
 APPROVAL = "approval"
 NO_LOCAL_STEP = "no-local-step"
+LOCAL_ONLY = "local-only"
 UNKNOWN_MODEL = "unknown-model"
 NO_ISSUE = "no-issue"  # the brief names no tracking item (or an unusable one)
 ISSUE_UNUSABLE = "issue-unusable"  # the item does not exist or is closed
@@ -103,6 +104,7 @@ RULES = (
     UNKNOWN_MODEL,
     APPROVAL,
     NO_LOCAL_STEP,
+    LOCAL_ONLY,
     NO_ISSUE,
     ISSUE_UNUSABLE,
     ISSUE_UNVERIFIED,
@@ -113,9 +115,8 @@ RULES = (
     GEMINI_MATERIAL,
     paceroute.PACE_ROUTE,
 )
-# These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
-# is blocked and not noted (#200, #195).
-ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
+# Privacy and approval rules deny in every guard mode, including warn.
+ALWAYS_BLOCK = (LOCAL_ONLY, GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
 # These never deny, block mode included: they warn until a week of measurements says otherwise (#353).
 WARN_ONLY = (RESEARCH_ROUTE, RESEARCH_LADDER)
 NO_SEARCH_TYPES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber")  # named in the message only
@@ -289,7 +290,9 @@ def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str =
         )
     else:
         local = (
-            "Local LLM: REACHABLE. Text work goes local first; grouping and counting are done in code. "
+            "Local LLM: REACHABLE. Keep private or sensitive material local only. Prefer llm-local for CI/log "
+            "digests, triage, bulk summaries and repeated drafts. Use cloud directly for non-sensitive work "
+            "when quality matters or the task is mechanical. Group and count in code. "
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
@@ -759,6 +762,73 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     return None
 
 
+_LOCAL_REASON = re.compile(
+    r"(?:code|implementation|security|architecture|spec(?:ification)?|copy|state-change|credentials|"
+    r"exact-owner-text|tiny|mechanical|(?:a[ \t]+)?(?:one-line[ \t]+)?(?:rename|tiny edit)|"
+    r"independent[ \t]+code[ \t]+review|unit test|test scripts|read-only local inspection)\b",
+    re.ASCII,
+)
+_LOCAL_EXCUSE = re.compile(
+    r"\b(?:(?:fast(?:er)?|quick(?:er)?|easy|easier)(?=[ \t]*(?:[.!?,;]*$|than[ \t]+(?:llm-local|local\b)))|"
+    r"convenien\w*|cheap(?:er)?|skip\w*|bypass\w*|lazy|lazier|"
+    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|unknown|stuff|"
+    r"don'?t[ \t]+want|do[ \t]+not[ \t]+want|ok(?:ay)?)\b",
+    re.ASCII,
+)
+_LOCAL_NEGATION = re.compile(
+    r"[ \t,:;()-]*(?:(?:is|was|has been|will be)[ \t]+)?"
+    r"\b(?:not|no|never|skip|avoid|without|don'?t|do\s+not|cannot|can'?t|won'?t|"
+    r"disabled|disable|off|offline|unavailable|down|unused|omitted|omit|bypassed|bypass|"
+    r"ignored|ignore|declined|refused|failed|blocked|skipped)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_LOCAL_FILLER = re.compile(
+    r"an|the|and|or|but|for|of|to|in|on|is|it|this|that|just|only|because|with|as|"
+    r"some|so|no|not|yes|please|really|very|blah|foo|bar|things|etc|needed|required|necessary|"
+    r"none|nothing|null|nil|empty|blank|tbd|todo|placeholder|misc|general|other|n/a|na"
+)
+
+
+def _local_reason(note: str) -> tuple[bool, bool]:
+    """Return whether the reason qualifies and whether it explicitly requests direct cloud routing."""
+    if _LOCAL_EXCUSE.search(note):
+        return False, False
+    category, separator, detail = note.partition(":")
+    category = category.strip()
+    # Only an explicit category and detail justify direct routing during a text outage.
+    direct = bool(separator and (category == "quality" or _LOCAL_REASON.fullmatch(category)))
+    if not direct and not _LOCAL_REASON.match(note):
+        return False, False
+    if re.match(r"\s*(?:no|not|without)\b", detail):
+        return False, False
+    content = detail if direct else note
+    words = re.findall(r"\b[a-z]{2,}(?:-[a-z]+)*\b", content, re.ASCII)
+    meaningful = {word for word in words if not _LOCAL_FILLER.fullmatch(word)}
+    if direct:
+        meaningful.difference_update(category.split())
+    # "test" alone is filler, but "unit test" and "test scripts" are supported reasons.
+    if meaningful == {"test"}:
+        return False, False
+    minimum = 2 if not direct or category == "quality" else 1
+    if len(meaningful) < minimum:
+        return False, False
+    if category == "quality" and not re.search(
+        r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
+        r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff)\b",
+        detail,
+        re.ASCII,
+    ):
+        return False, False
+    # A specific edit can stand alone, unlike a generic verb such as "update".
+    if (
+        category in {"mechanical", "tiny"}
+        and len(meaningful) == 1
+        and meaningful.isdisjoint({"typo", "rename", "formatting", "whitespace", "indentation", "spelling"})
+    ):
+        return False, False
+    return True, direct
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -816,24 +886,31 @@ def check_dispatch(
         method = "key"
     weaker_than_enrolled = method == "token" and count is not None and count > 0
     lowered = prompt.lower()
-    local_step = any(marker in lowered for marker in hooks.local_step_markers)
-    # The marker's own words may be separated by any whitespace; a reason (a non-blank character) must follow it.
-    na = re.search(r"\s+".join(re.escape(word) for word in hooks.na_marker.split()) + r"\s*\S", lowered) is not None
+    # Match the original prompt with ASCII case folding. Unicode lowercasing can hide lookalikes.
+    flags = re.ASCII | re.IGNORECASE | re.MULTILINE
+    commands = "|".join(re.escape(command) for command in hooks.local_step_markers)
+    steps = re.finditer(rf"^[ \t]*local-llm:[ \t]*(?:{commands})(?=[ \t]|\r?$)([^\r\n]*)", prompt, flags)
+    local_step = any(not _LOCAL_NEGATION.match(step[1]) for step in steps)
+    marker = r"[ \t]+".join(re.escape(word) for word in hooks.na_marker.split())
+    notes = re.findall(r"^[ \t]*" + marker + r"([^\r\n]*)", prompt, flags)
+    note = notes[0].strip(" \t") if len(notes) == 1 else ""
+    na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
+    local_only = re.search(
+        r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
+        prompt,
+    )
     rules: list[str] = []
     reasons: list[str] = []
-    # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
+    # A hand-typed token can approve a resolved agent, but it cannot establish model identity.
+    token = bool(agents) and method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
-        reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
-    if unknown and not token:
+        reasons.append("no explicit `model` (name a known agent or model from agents.yaml)")
+    if unknown:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
-            "unknown-model: the model is not a known agent. A model-less fork runs on the lead's model, which the "
-            "guard cannot see; a placeholder or an unrecognised model name is refused the same way. Set model to "
-            "sonnet or haiku in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not "
-            "proof of approval: "
-            f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
+            "unknown-model: name a known agent explicitly. A token cannot authorize an unknown model or a fork "
+            f"with no model. {APPROVAL_NOTE}"
         )
     if method == "token" and any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)
@@ -849,25 +926,33 @@ def check_dispatch(
     task_class = paceroute.parse_class(prompt)
     text_class = task_class in {"text-local", "public-copy", "web-read", "design-judgment"}
     outage_exception = False
-    if confirmed_outage and not reachable and text_class:
+    if local_only:
+        # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
+        rules.append(LOCAL_ONLY)
+        reasons.append("private or sensitive material must stay local. Run llm-local directly.")
+    elif confirmed_outage and not reachable and text_class and not direct:
         match = re.search(
-            r"(?im)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
+            r"(?aim)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
             r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))[ \t]*$",
             prompt,
         )
-        if match:
+        if match and len(notes) == 1:
             with contextlib.suppress(ValueError):
-                outage_exception = dt.datetime.fromisoformat(match.group(1)).tzinfo is not None
-    missing_local = (
-        (not local_step and not na)
-        if reachable
-        else ((not outage_exception if text_class else not na) if confirmed_outage else False)
-    )
+                outage_exception = dt.datetime.fromisoformat(match.group(1).upper()).tzinfo is not None
+    if outage_exception:
+        na = True
+    if reachable:
+        missing_local = not na and (bool(notes) or not local_step)
+    elif confirmed_outage:
+        missing_local = not (direct or outage_exception) if text_class else not na
+    else:
+        missing_local = bool(notes) and not na
     if missing_local:
         rules.append(NO_LOCAL_STEP)
         reasons.append(
-            "the brief names no local step and gives no reason for none; "
-            "outage text work needs a timestamped outage line"
+            "the brief names no local step or lacks a valid reason for skipping it. "
+            "Give one specific reason, such as quality: user-facing copy or mechanical: one-line correction. "
+            "An outage exception requires a confirmed outage and timestamp."
         )
     if resolve is not None and not tracking.exempt(
         repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos

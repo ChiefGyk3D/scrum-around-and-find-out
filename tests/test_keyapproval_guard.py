@@ -402,7 +402,7 @@ def test_near_prefix_guard_event(
 @pytest.mark.parametrize(
     "event,expected_rules,expected_reason",
     [
-        ({}, (hooks.NO_MODEL,), "no explicit `model` (set one: sonnet by default, haiku for mechanical work)"),
+        ({}, (hooks.NO_MODEL,), "no explicit `model` (name a known agent or model from agents.yaml)"),
         ({"model": "invented"}, (hooks.UNKNOWN_MODEL,), "unknown-model:"),
         ({"model": "opus"}, (hooks.APPROVAL,), "with his reason, only once he has said yes"),
     ],
