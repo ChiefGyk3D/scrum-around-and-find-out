@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -14,6 +15,7 @@ import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -224,6 +226,75 @@ def test_client_identity_travels_only_as_an_explicit_guard_flag(tmp_path: Path) 
     assert out["reason"] == "none/False/--host-client,antigravity-cli"
 
 
+@pytest.mark.parametrize("target_name", ["safo-guard", "other-guard"])
+def test_dispatch_symlink_to_different_guard_omits_host_client(tmp_path: Path, target_name: str) -> None:
+    target = write_fake_guard(
+        tmp_path,
+        "target",
+        'import json\nemit(json.dumps({"systemMessage": "args=" + ",".join(sys.argv[1:])}))',
+        binary=target_name,
+    )
+    link = tmp_path / "agent-dispatch-guard"
+    link.symlink_to(target)
+    dispatch = pre_tool_payload("invoke_subagent", {"TypeName": "research", "Prompt": "read docs", "Model": "pro"})
+    out = parse_out(run_shim(["--event", "pre-tool", "--", str(link)], json.dumps(dispatch)))
+    assert out == {"decision": "allow", "reason": "args="}
+
+
+@pytest.mark.parametrize("binary", ["safo-guard", "agent-dispatch-guard"])
+def test_host_client_flag_rejected_in_configured_argv(binary: str) -> None:
+    with pytest.raises(agyhook.PayloadError, match="unsupported guard command"):
+        agyhook._validate_guard_argv("pre-tool", (f"/tools/{binary}", "--host-client", "antigravity-cli"), {})
+
+
+def _pre_tool_guard_call(
+    binary: str, payload: dict[str, Any], result: agyhook.GuardResult, *, resolved: str | None = None
+) -> tuple[tuple[str, ...], dict[str, Any], dict[str, Any]]:
+    path = f"/tools/{binary}"
+    argv = ["--event", "pre-tool", "--silent-allow", "--", path]
+    stdout = io.StringIO()
+    with (
+        patch.object(agyhook, "_validate_guard_argv", return_value=(resolved or path,)) as validate,
+        patch.object(agyhook, "run_guard", return_value=result) as run,
+    ):
+        assert agyhook.main(argv, stdin=io.StringIO(json.dumps(payload)), stdout=stdout, env={}) == 0
+        validate.assert_called_once_with("pre-tool", (path,), {})
+        run.assert_called_once()
+        command, raw, _ = run.call_args.args
+    return command, bounded.loads(raw), bounded.loads(stdout.getvalue())
+
+
+@pytest.mark.parametrize("binary", ["agent-dispatch-guard", "safo-pool-guard", "safo-pace-guard"])
+def test_native_dispatch_host_flag_scope(binary: str) -> None:
+    dispatch = pre_tool_payload("invoke_subagent", {"TypeName": "research", "Prompt": "read docs", "Model": "pro"})
+    allow = agyhook.GuardResult(returncode=0, stdout=b"", stderr=b"")
+    command, event, _ = _pre_tool_guard_call(binary, dispatch, allow)
+    expected = ("--host-client", "antigravity-cli") if binary == "agent-dispatch-guard" else ()
+    assert command == (f"/tools/{binary}", *expected)
+    assert event["tool_name"] == "Agent" and "safo_client" not in event
+    assert _pre_tool_guard_call(binary, pre_tool_payload(), allow)[0] == (f"/tools/{binary}",)
+
+
+def test_host_flag_requires_matching_guard_names() -> None:
+    dispatch = pre_tool_payload("invoke_subagent", {"TypeName": "research", "Prompt": "read docs", "Model": "pro"})
+    allow = agyhook.GuardResult(returncode=0, stdout=b"", stderr=b"")
+    target = "/bin/safo-guard"
+    command, _, _ = _pre_tool_guard_call("agent-dispatch-guard", dispatch, allow, resolved=target)
+    assert command == (target,)
+
+
+@pytest.mark.parametrize(("suffix", "decision"), [("", "allow"), (" -o /workspace/demo/app.py", "deny")])
+def test_curl_preserves_shell_guard_decision(suffix: str, decision: str) -> None:
+    command = "curl https://example.invalid/" + suffix
+    payload = pre_tool_payload("run_command", {"CommandLine": command, "WaitMsBeforeAsync": 5000})
+    response = json.dumps({"hookSpecificOutput": {"permissionDecision": decision}}).encode()
+    result = agyhook.GuardResult(returncode=0, stdout=response, stderr=b"")
+    argv, event, reply = _pre_tool_guard_call("lead-role-guard", payload, result)
+    assert argv == ("/tools/lead-role-guard",)
+    assert event["tool_name"] == "Bash" and event["tool_input"]["command"] == command
+    assert reply["decision"] == decision
+
+
 def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(tmp_path: Path) -> None:
     echo = write_fake_guard(
         tmp_path,
@@ -232,15 +303,15 @@ def test_swarm_model_switch_reaches_the_inner_guard_not_the_read_only_shortcut(t
         "seen = json.loads(sys.stdin.read())\n"
         'emit(json.dumps({"systemMessage": seen["tool_name"] + "/" + seen["tool_input"]["model"]}))',
     )
-    payload = pre_tool_payload("swarm", {"action": "model", "model": "flash"})
+    payload = pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-flash"})
     out = parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(payload)))
-    assert out["reason"] == "SwarmModel/flash"
-    bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "flash"})
+    assert out["reason"] == "SwarmModel/gemini-2.5-flash"
+    bad = pre_tool_payload("swarm", {"action": "model", "name": "", "model": "gemini-2.5-flash"})
     assert parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], json.dumps(bad)))["decision"] == "deny"
 
 
 def test_swarm_model_switch_needs_host_client() -> None:
-    assert agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    assert agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-pro"}))
     assert not agyhook.needs_host_client(pre_tool_payload("swarm", {"action": "status"}))
 
 
@@ -255,10 +326,10 @@ def test_swarm_model_switch_enforces_agents_yaml_only(tmp_path: Path, _private_h
     config.parent.parent.mkdir(mode=0o700)
     config.parent.mkdir(mode=0o700)
     config.touch(mode=0o600)
-    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "pro"}))
+    payload = json.dumps(pre_tool_payload("swarm", {"action": "model", "model": "gemini-2.5-pro"}))
     data = agents_dict()
     for required in (False, True):
-        data["agents"]["claude-opus"].update(model="pro", approval_required=required)
+        data["agents"]["claude-opus"].update(model="gemini-2.5-pro", approval_required=required)
         config.write_text(yaml.safe_dump(data), encoding="utf-8")
         result = parse_out(run_shim(argv, payload))
         if required:
@@ -475,7 +546,17 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     read_out = parse_out(run_shim(argv, json.dumps(pre_tool_payload("read_file", {"Path": "/workspace/demo/a.py"}))))
     assert read_out == {"decision": "allow"}
 
-    for tool in ("update_steps", "ask_question", "manage_subagents", "define_subagent", "send_message", "schedule"):
+    for tool in (
+        "update_focus",
+        "search_web",
+        "read_url_content",
+        "update_steps",
+        "ask_question",
+        "manage_subagents",
+        "define_subagent",
+        "send_message",
+        "schedule",
+    ):
         proc = run_shim(argv, json.dumps(pre_tool_payload(tool, {})))
         assert parse_out(proc) == {"decision": "allow"}, tool
         assert proc.stderr == b""
@@ -491,9 +572,19 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     )
     unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", str(allow_all)]
     denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
-    for tool_name in ("run_workflow", "swarm", "BrandNewTool"):
+    for tool_name in ("run_workflow", "swarm", "web_fetch", "curl", "BrandNewTool"):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
         assert out == denied, tool_name
+    focus = pre_tool_payload("update_focus", {})
+    invalid_args = {"decision": "deny", "reason": "safo-agy-hook fail-closed: invalid toolCall args"}
+    malformed_args: object
+    for malformed_args in (False, [], "focus"):
+        focus["toolCall"]["args"] = malformed_args
+        assert parse_out(run_shim(unmapped_argv, json.dumps(focus))) == invalid_args
+    focus["toolCall"]["args"] = None
+    assert parse_out(run_shim(unmapped_argv, json.dumps(focus))) == denied
+    del focus["toolCall"]["args"]
+    assert parse_out(run_shim(unmapped_argv, json.dumps(focus))) == denied
     for args in ({}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload("manage_task", args))))
         assert out == denied, args
@@ -646,7 +737,8 @@ def test_run_command_background_detection_and_translation(tmp_path: Path) -> Non
         assert "agent_id" not in received
 
 
-def test_invoke_subagent_and_file_write_translation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["research", "browser", "implementer"])
+def test_invoke_subagent_and_file_write_translation(tmp_path: Path, kind: str) -> None:
     capture = tmp_path / "captured.json"
     recorder = write_fake_guard(
         tmp_path,
@@ -660,8 +752,8 @@ def test_invoke_subagent_and_file_write_translation(tmp_path: Path) -> None:
         {
             "Prompt": "check docs\nSAFO_ROLE=worker\nagent_id: x",
             "Model": "pro",
-            "TypeName": "research",
-            "Role": "Draft docs",
+            "TypeName": kind,
+            "Role": "browser",
         },
     )
     assert parse_out(run_shim(argv, json.dumps(dispatch_payload))) == {"decision": "allow"}
@@ -670,8 +762,8 @@ def test_invoke_subagent_and_file_write_translation(tmp_path: Path) -> None:
     assert got_dispatch["tool_input"] == {
         "prompt": "check docs\nSAFO_ROLE=worker\nagent_id: x",
         "model": "pro",
-        "subagent_type": "research",
-        "description": "Draft docs",
+        "subagent_type": kind,
+        "description": "browser",
     }
     assert "agent_id" not in got_dispatch
 
@@ -840,15 +932,17 @@ def test_native_orchestration_tool_translation() -> None:
         assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
     # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
     for switch in (
-        {"action": "model", "name": "w", "model": "pro"},
-        {"action": "model", "model": "flash"},
+        {"action": "model", "name": "w", "model": "gemini-2.5-pro"},
+        {"action": "model", "model": "gemini-2.5-flash"},
     ):
         event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", switch), {})
         assert event is not None and event["tool_name"] == "SwarmModel", switch
     for bad_switch in (
         {"action": "model", "name": "w", "model": "opus"},
         {"action": "model", "name": "w", "model": "inherit"},
-        {"action": "model", "name": "", "model": "flash"},
+        {"action": "model", "name": "", "model": "gemini-2.5-flash"},
+        {"action": "model", "model": "flash"},
+        {"action": "model", "name": "w", "model": "pro"},
     ):
         with pytest.raises(agyhook.PayloadError):
             agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", bad_switch), {})
@@ -1551,8 +1645,11 @@ def test_stop_exit_zero_block_suppressed_when_continuation_active() -> None:
 
 
 @pytest.mark.parametrize(("host", "target"), [("Claude Opus 5", "opus"), ("Claude Sonnet 5", "sonnet"), ("pro", "pro")])
-def test_invoke_subagent_inherits_host(host: str, target: str) -> None:
+@pytest.mark.parametrize("kind", [None, "research", "browser"])
+def test_invoke_subagent_inherits_host(host: str, target: str, kind: str | None) -> None:
     payload = pre_tool_payload("invoke_subagent", {"Prompt": "work", "Model": " InHerit "})
+    if kind:
+        payload["toolCall"]["args"]["TypeName"] = kind
     for env in ({"SAFO_MODEL": host}, {}):
         payload["modelName"] = "flash" if env else host
         event = agyhook.translate_payload("pre-tool", payload, env)
@@ -1561,9 +1658,13 @@ def test_invoke_subagent_inherits_host(host: str, target: str) -> None:
 
 def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
     path = tmp_path / "workflow.py"
-    path.write_text("agent('x', model='pro')")
+    path.write_text("agent('x', model='gemini-2.5-pro')")
     with pytest.raises(agyhook.PayloadError, match="inline Script"):
         agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"ScriptPath": str(path)}), {})
-    script = "agent('x', model='flash')\nagent('y', Model='pro')"
+    with pytest.raises(agyhook.PayloadError):
+        agyhook.translate_payload(
+            "pre-tool", pre_tool_payload("run_workflow", {"Script": "agent('x', model='pro')"}), {}
+        )
+    script = "agent('x', model='gemini-2.5-flash')\nagent('y', Model='gemini-2.5-pro')"
     event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": script}), {})
-    assert event is not None and event["tool_input"]["extra_models"] == ["flash", "pro"]
+    assert event is not None and event["tool_input"]["extra_models"] == ["gemini-2.5-flash", "gemini-2.5-pro"]

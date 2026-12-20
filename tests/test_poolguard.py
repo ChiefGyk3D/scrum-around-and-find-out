@@ -118,9 +118,10 @@ def bash(command: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("model", ["inherit", None, "pro", "flash", "flash_lite", "gemini-4-neon-high"])
-def test_gemini_hot_subagent_is_denied_with_the_replacement_command(env: Env, model: str | None) -> None:
+@pytest.mark.parametrize("kind", ["self", "browser"])
+def test_gemini_hot_subagent_is_denied_with_the_replacement_command(env: Env, model: str | None, kind: str) -> None:
     env.write_snapshot(snapshot())  # Gemini 17, 3P Sonnet 2, Claude Code 6
-    code, out, err = env.run(agent(model))
+    code, out, err = env.run(agent(model, kind))
     assert code == 2
     assert bounded.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] == err.strip()
     assert err.count("\n") == 1
@@ -727,6 +728,14 @@ def test_end_to_end_through_safo_agy_hook(env: Env, tmp_path: Path) -> None:
         )
         assert bounded.loads(allowed.stdout) == {"decision": "allow"}
 
+        env.write_snapshot(snapshot(now=time.time(), gemini=96.0))
+        blocked = subprocess.run(  # noqa: S603
+            argv, input=json.dumps(payload).encode(), capture_output=True, env=shim_env, timeout=30
+        )
+        reply = bounded.loads(blocked.stdout)
+        assert blocked.returncode == 0 and reply["decision"] == "deny"
+        assert "lockdown" in reply["reason"]
+
         payload["toolCall"] = {
             "id": "c2",
             "name": "run_command",
@@ -820,12 +829,13 @@ def test_repeated_class_flag_is_denied(env: Env, command: str) -> None:
     assert code == 2 and "repeated --class" in err, command
 
 
-def test_exempt_subagent_with_a_claude_model_is_judged_against_claude(env: Env) -> None:
+@pytest.mark.parametrize("kind", ["research", "browser"])
+def test_subagent_with_a_claude_model_is_judged_against_claude(env: Env, kind: str) -> None:
     env.write_snapshot(snapshot(claude=40.0))
-    code, _, err = env.run(agent("sonnet", "research"))
+    code, _, err = env.run(agent("sonnet", kind))
     assert code == 2 and "claude-code" in err
     env.write_snapshot(snapshot(claude=2.0, sonnet=30.0, codex=30.0))
-    assert env.run(agent("sonnet", "research")) == (0, "", "")
+    assert env.run(agent("sonnet", kind)) == (0, "", "")
 
 
 def test_hot_five_hour_target_without_weekly_reading_is_denied(env: Env) -> None:
