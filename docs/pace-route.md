@@ -4,6 +4,8 @@ A Claude agent brief declares its task on a line of its own, for example `class:
 
 An exception requires a prompt marker on its own line, `route-override: <reason>`, plus the approval token from `agents.yaml` (`hooks.approval_token`) anywhere in the brief. The token is a speed bump against accidents and replay, not proof of owner approval; stronger operator-controlled approval is a follow-up. The reason must contain at least 12 characters, including at least eight letters or digits. Markers inside triple-backtick fences do not count. The dispatch guard carries a valid override reason in its verdict when it suppresses a non-Claude route; the log never records its reason or token.
 
+Use `class: live-host` only for work that needs network access, a live host, or a real install. Keep ordinary code work in its usual class. `live-host` routes to Claude (C) in every pace mode and never reaches the cyber tier.
+
 | Class | normal | shift | lean | hard | lockdown | unknown |
 | --- | --- | --- | --- | --- | --- | --- |
 | public-copy | X | X | X | X | X | X |
@@ -12,6 +14,7 @@ An exception requires a prompt marker on its own line, `route-override: <reason>
 | second-review | C | X | X | X | X | X |
 | mechanical | C | C | C | L | X | C |
 | design-judgment | C | C | C | C | C | C |
+| live-host | C | C | C | C | C | C |
 | web-read | C | C | C | C | C | C |
 | merge-ci-wait | S | S | S | S | S | S |
 | security classes | D | D | D | D | D | D |
@@ -48,14 +51,15 @@ The guard checks the declared class against the normalized subagent type in ever
 
 | Subagent type | Allowed classes |
 | --- | --- |
-| implementer, transcriber | implementer-specified, mechanical |
-| generalist | implementer-specified, mechanical, text-local, public-copy |
+| implementer | implementer-specified, mechanical, live-host |
+| transcriber | implementer-specified, mechanical |
+| generalist | implementer-specified, mechanical, text-local, public-copy, live-host |
 | reviewer | second-review |
 | adversarial-reviewer | second-review and all security classes |
 | analyst, assessor, planner, Explore, Plan | design-judgment, text-local |
 | researcher, web-fetch, claude-code-guide | design-judgment, text-local, web-read |
-| cloud-engineer, devops-engineer | implementer-specified, design-judgment, mechanical |
-| general-purpose, statusline-setup | all non-security classes except web-read |
+| cloud-engineer, devops-engineer | implementer-specified, design-judgment, mechanical, live-host |
+| general-purpose, statusline-setup, claude | all non-security classes except web-read and live-host |
 | fork | the same non-security classes as general-purpose; forks inherit the lead’s capabilities |
 
 The class cross-check applies to forks with explicit known models too; the separate model rule covers forks whose model is missing or unknown. A dishonest class that fits the type cannot be detected mechanically. The routing log provides the audit trail.

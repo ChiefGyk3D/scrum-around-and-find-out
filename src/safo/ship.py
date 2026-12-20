@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 from urllib.parse import quote, urlsplit
@@ -81,6 +81,9 @@ MAX_DEPTH = 3  # local workflows followed
 COMPARE_CAP = 300  # the compare API lists at most 300 files: that many or more cannot prove "no workflow changed"
 
 GATE = "CI green"
+GUARD_GATE_WORKFLOW = ".github/workflows/guard-gate.yml"
+GUARD_GATE_CONTEXT = "guard-gate"
+GUARD_GATE_PATHS = ("tools/guard_fix_gate.py", "tools/guard_fix_gate.json")
 CANARY = "EX-0001"
 CANCEL_RERUNS = 1  # per run
 CANARY_RERUNS = 2  # per run
@@ -293,7 +296,7 @@ class Verdict:
     failing: list[Check] = field(default_factory=list)
 
 
-def judge(checks: list[Check], required: Sequence[str]) -> Verdict:
+def judge(checks: list[Check], required: Sequence[str], *, strict_contexts: Collection[str] = (GATE,)) -> Verdict:
     """Pending unless the rollup is non-empty, complete, and carries every required check."""
     if not checks:
         return Verdict("pending", "no checks registered on this commit yet")
@@ -306,7 +309,7 @@ def judge(checks: list[Check], required: Sequence[str]) -> Verdict:
     bad = [c for c in checks if c.outcome in FAILING or c.outcome == "CANCELLED"]
     for ctx in required:
         for c in (x for x in checks if matches(x, ctx)):
-            ok = c.outcome == "SUCCESS" if ctx == GATE else c.outcome in OK_REQUIRED
+            ok = c.outcome == "SUCCESS" if ctx in strict_contexts else c.outcome in OK_REQUIRED
             if not ok and c not in bad:
                 bad.append(c)
     if bad:
@@ -575,7 +578,7 @@ class Watcher:
         self.trees: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
         self.tip0 = ""  # the base tip every check of this attempt was read against
         self.pin = ""
-        self.chain: tuple[list[str], dict[str, int], str, PrCtx] | None = None
+        self.chain: tuple[list[str], dict[str, int], str, PrCtx, bool] | None = None
         self.gate_app, self.total_deadline = gate_app, total_deadline
         self.gate_workflow = gate_workflow
         self.last_base = ""
@@ -642,6 +645,10 @@ class Watcher:
         if len(found) != 1:
             raise ShipError(EXIT_ERROR, "cannot tell which workflow file is the gate: pass --gate-workflow PATH")
         return found[0]
+
+    def has_guard_gate(self, repo: str, base: str) -> bool:
+        """True when the companion guard-gate workflow exists as a file at `base`; fails closed on non-404 errors."""
+        return self.local_state(repo, GUARD_GATE_WORKFLOW, base) is not None
 
     def gate_run(
         self,
@@ -732,8 +739,8 @@ class Watcher:
         """The gate again, right before the merge: a rerun or a new failed run after it was verified is a stop."""
         if self.chain is None:
             raise ShipError(EXIT_ERROR, "no gate was verified for this pull request")
-        required, apps, gate_path, ctx = self.chain
-        why = self.verify_sources(repo, pin, required, apps, gate_path, ctx)
+        required, apps, gate_path, ctx, guard_gate = self.chain
+        why = self.verify_sources(repo, pin, required, apps, gate_path, ctx, guard_gate=guard_gate)
         if why:
             return Result(EXIT_CI_FAILED, "CI-FAILED", f"the gate changed after it was verified: {why}")
         return None
@@ -743,6 +750,10 @@ class Watcher:
         the list is too long to prove it does not), or when the gate file differs between `base` and `pin`: a change
         to the gate or to what it runs can make its own CI green, so it is never merged automatically."""
         gate = self.gate_path(repo, base)
+        try:
+            guard_gate = gate != GUARD_GATE_WORKFLOW and self.has_guard_gate(repo, base)
+        except LinkFoundError as why:
+            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", str(why))
         code, out, err = self.gh.gh_call(
             "api",
             f"repos/{repo}/compare/{ref_part(base)}...{ref_part(pin)}?per_page=100",
@@ -754,6 +765,8 @@ class Watcher:
             raise ShipError(EXIT_ERROR, f"cannot list the changed files: {err.strip()[:200]}")
         files = [line for line in out.splitlines() if line.strip()]
         protect = [p.rstrip("/") for p in self.protect_paths]
+        if guard_gate:
+            protect.extend(GUARD_GATE_PATHS)
         hit = next(
             (
                 f
@@ -774,7 +787,12 @@ class Watcher:
                 "NEEDS-HUMAN",
                 f"{COMPARE_CAP} or more changed files: cannot prove no workflow changed",
             )
-        return self.gate_refs(repo, gate, base, pin)
+        stop = self.gate_refs(repo, gate, base, pin)
+        if stop is not None:
+            return stop
+        if guard_gate:
+            return self.guard_gate_refs(repo, base, pin)
+        return None
 
     def status_of(self, out: str) -> tuple[int, str]:
         """(the HTTP status of a `gh api -i` answer, its body); 0 when there is no status line."""
@@ -982,6 +1000,72 @@ class Watcher:
                     )
         return None
 
+    def guard_gate_refs(self, repo: str, base: str, pin: str) -> Result | None:
+        """Verify the companion guard-gate workflow and its pinned tool/config files between `base` and `pin`."""
+        try:
+            return self._guard_gate_refs(repo, base, pin)
+        except LinkFoundError as why:
+            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", str(why))
+
+    def _guard_gate_refs(self, repo: str, base: str, pin: str) -> Result | None:
+        for path in (GUARD_GATE_WORKFLOW, *GUARD_GATE_PATHS):
+            for where_ref in (base, pin):
+                self.link_check(repo, where_ref, path)
+            before, after = self.local_state(repo, path, base), self.local_state(repo, path, pin)
+            if before is None or after is None:
+                return Result(
+                    EXIT_NEEDS_HUMAN,
+                    "NEEDS-HUMAN",
+                    f"{path} is absent at {clean(base, 80)[0] if before is None else 'the pin'}",
+                )
+            if before != after:
+                return Result(
+                    EXIT_NEEDS_HUMAN,
+                    "NEEDS-HUMAN",
+                    f"{path} differs between {base} and the pinned head",
+                )
+        text = self.read_text(repo, GUARD_GATE_WORKFLOW, pin)
+        if text is None:
+            raise ShipError(EXIT_ERROR, f"cannot read {GUARD_GATE_WORKFLOW}: not found at the pinned head")
+        refs, runs, problem = workflow_refs(text)
+        if problem:
+            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", f"{GUARD_GATE_WORKFLOW}: {problem}")
+        if not runs:
+            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", f"{GUARD_GATE_WORKFLOW}: has no run step to verify")
+        for ref in refs:
+            if is_local_ref(ref, repo):
+                return Result(
+                    EXIT_NEEDS_HUMAN,
+                    "NEEDS-HUMAN",
+                    f"{GUARD_GATE_WORKFLOW}: a local action or workflow ({clean(ref, 200)[0]}) "
+                    "is always merged by a human",
+                )
+            if ref.startswith("docker://"):
+                if not DOCKER_DIGEST.search(ref):
+                    return Result(
+                        EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", f"unpinned reference {clean(ref, 200)[0]} (needs a digest)"
+                    )
+            elif not PINNED_REF.fullmatch(ref):
+                return Result(
+                    EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", f"unpinned reference {clean(ref, 200)[0]} (needs a 40-hex sha)"
+                )
+        for run_text in runs:
+            facts = shipscan.analyze(run_text, commands=self.gate_commands, setup_lines=self.gate_setup_lines)
+            if facts.problem:
+                return Result(
+                    EXIT_NEEDS_HUMAN,
+                    "NEEDS-HUMAN",
+                    f"{GUARD_GATE_WORKFLOW}: not in the allowed grammar: {clean(facts.problem, 200)[0]}",
+                )
+            for file, _from_dir in facts.runs:
+                if file not in GUARD_GATE_PATHS:
+                    return Result(
+                        EXIT_NEEDS_HUMAN,
+                        "NEEDS-HUMAN",
+                        f"{GUARD_GATE_WORKFLOW}: runs {clean(file, 200)[0]}, outside the protected guard-gate files",
+                    )
+        return None
+
     def check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
         """Every check run of `sha` (all pages) with the id of the GitHub App that made it."""
         code, out, err = self.gh.gh_call(
@@ -1007,26 +1091,41 @@ class Watcher:
         return runs
 
     def verify_sources(
-        self, repo: str, pin: str, required: Sequence[str], apps: Mapping[str, int], gate_path: str, ctx: PrCtx
+        self,
+        repo: str,
+        pin: str,
+        required: Sequence[str],
+        apps: Mapping[str, int],
+        gate_path: str,
+        ctx: PrCtx,
+        *,
+        guard_gate: bool = False,
     ) -> str:
-        """ "" when every app-pinned required check (the gate always) is a successful check run of the pinned app on
-        `pin`, else why not. A commit status, or a check run of another app, never counts for such a check. For the
-        gate the run must also be a trusted run of `gate_path` (see trusted_run); impostor jobs are ignored."""
+        """ "" when every app-pinned required check (the gate always, plus the companion guard-gate when present) is a
+        successful check run of the pinned app on `pin`, else why not. A commit status, or a check run of another app,
+        never counts for such a check. For the gate and companion guard-gate the run must also be a trusted run of the
+        expected workflow file (see gate_run); impostor jobs are ignored."""
         need = {c: apps[c] for c in required if c in apps}
         if GATE in required and GATE not in need:
             need[GATE] = self.gate_app
+        if guard_gate and GUARD_GATE_CONTEXT in required:
+            need[GUARD_GATE_CONTEXT] = self.gate_app
         if not need:
             return ""
         runs = self.check_runs(repo, pin)
-        cache: dict[str, tuple[bool, bool]] = {}
+        workflow_for: dict[str, str] = {GATE: gate_path}
+        if guard_gate:
+            workflow_for[GUARD_GATE_CONTEXT] = GUARD_GATE_WORKFLOW
         for context, app in need.items():
             mine = [r for r in runs if r.get("app_id") == app and name_ok(context, str(r.get("name") or ""))]
             runs_ok = True
-            if context == GATE:
-                judged = [(r, self.gate_run(repo, pin, r, gate_path, ctx, cache)) for r in mine]
+            if context in workflow_for:
+                cache: dict[str, tuple[bool, bool]] = {}
+                wf = workflow_for[context]
+                judged = [(r, self.gate_run(repo, pin, r, wf, ctx, cache)) for r in mine]
                 mine = [r for r, (identity, _success) in judged if identity]
                 runs_ok = all(success for _r, (identity, success) in judged if identity)  # a failed gate run counts
-            good = OK_REQUIRED if context != GATE else {"SUCCESS"}
+            good = {"SUCCESS"} if context in workflow_for else OK_REQUIRED
             if (
                 not mine
                 or not runs_ok
@@ -1165,6 +1264,7 @@ class Watcher:
         required: list[str] = []
         apps: dict[str, int] = {}
         gate_path = ""
+        guard_gate = False
         ctx = PrCtx(number, "", "")
         cancels: dict[str, int] = {}
         canaries: dict[str, int] = {}
@@ -1184,14 +1284,23 @@ class Watcher:
                 self.last_base = base
                 required, apps = self.required(repo, base)  # per call: nothing carries over from another PR
                 gate_path = self.gate_path(repo, base)
+                try:
+                    guard_gate = gate_path != GUARD_GATE_WORKFLOW and self.has_guard_gate(repo, base)
+                except LinkFoundError as link_error:
+                    return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", str(link_error))
+                if guard_gate:
+                    if GUARD_GATE_CONTEXT not in required:
+                        required.append(GUARD_GATE_CONTEXT)
+                    apps[GUARD_GATE_CONTEXT] = self.gate_app
                 ctx = PrCtx(number, base, str(data.get("headRefName") or ""))
-                self.chain = (required, apps, gate_path, ctx)
+                self.chain = (required, apps, gate_path, ctx, guard_gate)
                 if not self.tip0:  # the base tip is pinned before any check is judged
                     self.tip0 = self.base_tip(repo, base)
             checks = parse_checks(data.get("statusCheckRollup"))
-            verdict = judge(checks, required)
+            strict = (GATE, GUARD_GATE_CONTEXT) if guard_gate else (GATE,)
+            verdict = judge(checks, required, strict_contexts=strict)
             if verdict.state == "green":
-                why = self.verify_sources(repo, pin, required, apps, gate_path, ctx)
+                why = self.verify_sources(repo, pin, required, apps, gate_path, ctx, guard_gate=guard_gate)
                 if not why:
                     return None
                 last = why

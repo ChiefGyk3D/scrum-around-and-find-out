@@ -16,7 +16,7 @@ Find the shape of the task, then take the first agent that has headroom. The rev
 | `plan-writing` | Turn a spec into a plan another agent can build from. | Codex, Claude Sonnet | Claude lead | Claude Sonnet, Codex |
 | `integration-code` | Code that touches several files of an existing codebase. Manual lead policy, not read by `safo route`. At weekly Claude pace 0.9x or higher, specified implementer work goes to Codex first; below 0.9x, Sonnet remains first. The temporary Codex-for-all override ended on 2026-11-28. | Claude Sonnet | Codex | Codex, Claude Sonnet |
 | `well-specified-code` | Code from a complete plan with the files, the change and the test all named. Haiku transcribes the plan's code exactly, its bugs included, so the review reads the plan's code as well. | Claude Haiku | Claude Sonnet | Claude Sonnet, Codex |
-| `small-mechanical-pr` | A small pull request with an exact change. | Claude Haiku | Claude Sonnet | Claude Sonnet |
+| `small-mechanical-pr` | A small pull request with an exact change. | Claude Haiku | Claude Sonnet | Claude Sonnet, Codex |
 | `security-sensitive-design` | A design whose mistakes expose a secret or widen access. Opus only with the maintainer's OK and the reason stated. | Claude lead | none | Codex |
 | `threat-model` | A threat model for an AI-facing change: assets, actors, trust boundaries, ranked risks, a mitigation and a verification for each, and the Threat Dragon file. The draft is evidence for the maintainer to read, not a verdict. Opus only with the maintainer's OK and the reason stated. Codex reviews, so it never drafts. The file's shape is checked by git-your-ship-together's threat-model workflow; whether it is true of the system is a person's call. | Claude Sonnet | none | Codex |
 | `security-sensitive-code` | Code whose mistakes expose a secret, widen access or replay a mutation, including security code transcribed from a plan. Both reviews are required before merge, a Sonnet review of the diff and a Codex adversarial review on gpt-6-sol with --cyber-access-program daybreak_blue and -c daybreak=true. | Claude Sonnet | none | Codex, Claude Sonnet |
@@ -336,6 +336,8 @@ Only Codex wrapper agents may declare `cyber_argv`; the declaration must contain
 - Settled judgment-model rule: Opus and Fable each require the maintainer's OK per use; Fable is about twice Opus per token and Opus about twice Sonnet per token in the 2026-11-25 price report, while what either adds over Sonnet is not measured.
 
 ## Routing table
+
+Use `class: live-host` only for work that needs network access, a live host, or a real install. Keep ordinary code work in its usual class. `live-host` routes to Claude (C) in every pace mode and never reaches the cyber tier.
 
 Screening evidence below is from five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
 

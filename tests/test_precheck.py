@@ -7,15 +7,19 @@ and prints a canned answer and exit code."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import json
 import os
 import pickle
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +28,7 @@ from typing import Any, cast
 import pytest
 
 from safo import precheck as pc
+from safo import trust
 from safo.errors import ConfigError
 
 NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
@@ -57,7 +62,7 @@ def doc(**over: Any) -> dict[str, Any]:
         "outcome": "pass",
         "verdict": "pass",
         "reason_codes": [],
-        "scanner_version": "1.1.1",
+        "scanner_version": "1.1.2",
         "sandbox_only": False,
         "counts": {"critical": 0, "high": 0, "medium": 0, "low": 1, "info": 0, "unknown": 0},
         "target": DISPLAY,
@@ -96,6 +101,22 @@ class Fake:
         return (self.folder / "calls.json").exists()
 
 
+@pytest.fixture(name="tmp_path")
+def trusted_tmp_path() -> Iterator[Path]:
+    """Keep test executables outside /tmp even when pytest uses it for TMPDIR."""
+    root = Path(__file__).resolve().parents[1]
+    assert not root.is_relative_to("/tmp")
+    for directory in (*reversed(root.parents), root):
+        info = directory.lstat()
+        assert info.st_uid in {0, os.geteuid()}, directory
+        assert not info.st_mode & trust.GROUP_OR_OTHER_WRITE, directory
+    with tempfile.TemporaryDirectory(dir=root, prefix=".tmp-test-precheck-") as name:
+        folder = Path(name)
+        info = folder.lstat()
+        assert info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700
+        yield folder
+
+
 @pytest.fixture
 def fake(tmp_path: Path) -> Fake:
     folder = tmp_path / "fakebin"
@@ -132,7 +153,7 @@ def refused(reason: str, fake: Fake, **kw: Any) -> None:
 def test_a_clean_pass_makes_a_sealed_envelope_with_ids_only(fake: Fake) -> None:
     env = run(fake)
     assert (env.source_url, env.requested_ref, env.commit, env.tree) == (URL, "main", COMMIT, TREE)
-    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.1", "1")
+    assert (env.verdict, env.scanner_version, env.policy_version) == ("pass", "1.1.2", "1")
     assert env.allowed_operations == ("clone",)
     assert (env.created_at, env.expires_at) == ("2026-11-29T12:00:00Z", "2026-11-29T13:00:00Z")
     assert env.finding_ids == ("LOW-THING",)
@@ -151,7 +172,7 @@ def test_the_scanner_is_called_with_an_argument_list_and_a_scrubbed_environment(
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1")
     run(fake)
     call = fake.calls()
-    assert call["argv"] == ["scan", URL, "--ref", "main", "--json"]
+    assert call["argv"] == ["scan", URL, "--ref", "main", "--runtime", "podman", "--json"]
     assert set(call["env"]) == {"PATH", "HOME", "LC_ALL"}
 
 
@@ -670,7 +691,7 @@ def test_settings_are_validated_and_configurable() -> None:
             "allowed_operations": ["clone"],
             "policy_version": "p7",
             "ttl_seconds": 60,
-            "bouncer_command": ["podman-wrapper", "bouncer"],
+            "bouncer_command": ["/usr/local/bin/podman-wrapper", "bouncer"],
         }
     )
     assert config.allowed_hosts == ("git.example.org",) and config.ttl_seconds == 60
@@ -678,6 +699,7 @@ def test_settings_are_validated_and_configurable() -> None:
     bad_settings: list[dict[str, Any]] = [
         {"unknown": 1},
         {"enabled": "yes"},
+        {"snyk": "yes"},
         {"ttl_seconds": 0},
         {"ttl_seconds": pc.MAX_TTL_SECONDS + 1},
         {"scan_timeout_seconds": True},
@@ -1237,25 +1259,91 @@ def test_one_id_may_name_many_findings(fake: Fake, seam: Origin, tmp_path: Path)
     assert run(fake).finding_ids == ("F-1", "F-2")
 
 
-def test_the_scanner_identity_is_only_the_version_it_reports_a_documented_limit(fake: Fake, tmp_path: Path) -> None:
-    """Known limit, tracked with the signature work (#738): no executable digest or image id is recorded or checked,
-    so a different executable that prints the same version gives the same attestation. This pins that behavior."""
+def test_without_a_digest_pin_the_envelope_records_only_the_scanner_version(fake: Fake, tmp_path: Path) -> None:
+    """By default, different executables can report the same scanner version."""
     first = run(fake)
     assert not {"scanner_sha256", "scanner_path", "scanner_digest", "image_id"} & set(pc.Envelope.__dataclass_fields__)
     other = tmp_path / "other"
     other.mkdir()
     twin = Fake(other)
+    twin.script.write_bytes(twin.script.read_bytes() + b"# different executable\n")
     assert run(twin, config=cfg(twin)).scanner_version == first.scanner_version
     assert "scanner_version" in pc.Envelope.__dataclass_fields__
 
 
+def test_matching_scanner_sha256_allows_execution(fake: Fake) -> None:
+    digest = hashlib.sha256(fake.script.read_bytes()).hexdigest()
+    assert run(fake, config=cfg(fake, scanner_sha256=digest)).verdict == "pass"
+    assert fake.was_run()
+
+
+@pytest.mark.parametrize("case", ["match", "oversize", "timeout", "modified"])
+def test_scanner_digest_limits(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"x" * 65537
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryFile() as scanner:
+        scanner.write(data)
+        scanner.seek(0)
+        fd = scanner.fileno()
+        opened = os.fstat(fd)
+        if case == "match":
+            monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data))
+            pc._verify_scanner_digest(fd, opened, digest)
+            return
+        if case == "oversize":
+            monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data) - 1)
+        elif case == "timeout":
+            ticks = iter([0.0, 0.1, pc.SCANNER_HASH_TIMEOUT_SECONDS + 1])
+            monkeypatch.setattr("safo.precheck.time.monotonic", lambda: next(ticks))
+        else:
+            os.utime(fd, ns=(opened.st_atime_ns, opened.st_mtime_ns - 1_000_000_000))
+        with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+            pc._verify_scanner_digest(fd, opened, digest)
+        assert err.value.reason == pc.R_START
+        if case == "oversize":
+            assert scanner.tell() == 0
+
+
+def test_oversized_pinned_scanner_is_refused(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = fake.script.read_bytes()
+    monkeypatch.setattr(pc, "MAX_SCANNER_BINARY_BYTES", len(data) - 1)
+    with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+        run(fake, config=cfg(fake, scanner_sha256=hashlib.sha256(data).hexdigest()))
+    assert err.value.reason == pc.R_START
+    assert not fake.was_run()
+
+
+def test_changed_scanner_is_refused_before_execution(fake: Fake) -> None:
+    config = cfg(fake, scanner_sha256=hashlib.sha256(fake.script.read_bytes()).hexdigest())
+    fake.script.write_bytes(fake.script.read_bytes() + b"# changed\n")
+    with pytest.raises(pc.PrecheckRefusal, match="digest") as err:
+        run(fake, config=config)
+    assert err.value.reason == pc.R_START
+    assert not fake.was_run()
+
+
+@pytest.mark.parametrize("value", ["g" * 64, "A" * 64, "a" * 63, "a" * 65, 42])
+def test_scanner_sha256_requires_64_lowercase_hex_digits(value: Any) -> None:
+    with pytest.raises(ConfigError, match=r"precheck\.scanner_sha256"):
+        pc.PrecheckConfig.from_mapping({"scanner_sha256": value})
+
+
 def test_v111_clean_pass_and_unverified_builds(fake: Fake) -> None:
-    clean = doc(sandbox_only=False, scanner_version="1.1.1")
+    clean = doc(sandbox_only=False, scanner_version="1.1.2")
     fake.say(clean, 0)
-    assert run(fake).scanner_version == "1.1.1"
+    assert run(fake).scanner_version == "1.1.2"
     for reason in ("BUILD-UNVERIFIED-CARGO", "BUILD-UNVERIFIED-ANT", "SCAN-INCOMPLETE", "SANDBOX-ERROR"):
         fake.say({**clean, "reason_codes": [reason]}, 0)
         refused(pc.R_UNVERIFIED_BUILD, fake)
+
+
+def test_runtime_config_defaults_to_podman_and_validates(fake: Fake) -> None:
+    assert pc.PrecheckConfig().runtime == "podman"
+    fake.say(doc(), 0)
+    run(fake, config=cfg(fake, runtime="auto"))
+    assert fake.calls()["argv"] == ["scan", URL, "--ref", "main", "--json"]
+    with pytest.raises(ConfigError, match=r"precheck\.runtime"):
+        pc.PrecheckConfig.from_mapping({"runtime": "kvm"})
 
 
 @pytest.mark.parametrize("value", [True, None, 0, "false"])
@@ -1331,3 +1419,95 @@ def test_precheck_changelog_fragments_preserve_entries() -> None:
         "Parse early scanner exits consistently and recognize all unverified build reasons (#736). "
         "Precheck accepts the approved scanner envelope and refuses unverified builds and version drift.\n"
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_snyk_opt_in(fake: Fake, enabled: bool) -> None:
+    config = cfg(fake, checker_env_passthrough=("SNYK_TOKEN",))
+    if enabled:
+        config = replace(config, snyk=True)
+    run(fake, config=config, environ={"SNYK_TOKEN": "fixture"})
+    call = fake.calls()
+    assert call["argv"].count("--snyk") == int(enabled)
+    assert call["env"].get("SNYK_TOKEN") == ("fixture" if enabled else None)
+    assert pc.scanner_env(pc.PrecheckConfig(snyk=enabled), "/", {"SNYK_TOKEN": "fixture"}).get("SNYK_TOKEN") == (
+        "fixture" if enabled else None
+    )
+
+
+def test_default_scanner_ignores_caller_path(fake: Fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(fake.folder))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    folder = Path.home() / ".local/bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(Path.home() / ".local", 0o700)
+    os.chmod(folder, 0o700)
+    trusted = Fake(folder)
+    run(fake, config=cfg(fake, bouncer_command=("bouncer",), checker_env_passthrough=("PATH",)))
+    assert not fake.was_run()
+    assert trusted.calls()["env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+
+
+def test_scanner_under_tmp_is_refused() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        scanner = Fake(Path(name))
+        refused(pc.R_START, scanner)
+        assert not scanner.was_run()
+
+
+@pytest.mark.parametrize("bit", [stat.S_ISUID, stat.S_ISGID], ids=["setuid", "setgid"])
+def test_privileged_executable_is_refused(fake: Fake, monkeypatch: pytest.MonkeyPatch, bit: int) -> None:
+    original = Path.lstat
+
+    def privileged(path: Path) -> os.stat_result:
+        info = original(path)
+        if path != fake.script:
+            return info
+        fields = list(info)
+        fields[stat.ST_MODE] = info.st_mode | bit
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", privileged)
+    refused(pc.R_START, fake)
+    assert not fake.was_run()
+    with pytest.raises(pc.PrecheckRefusal) as err:
+        pc.check_git(str(fake.script))
+    assert err.value.reason == pc.R_GIT
+
+
+def test_binary_trust(fake: Fake) -> None:
+    link = fake.folder / "link"
+    link.symlink_to(fake.script)
+    for path in (str(link), "./bouncer"):
+        refused(pc.R_START, fake, config=cfg(fake, bouncer_command=(path,)))
+        with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
+            pc.check_git(path)
+    for item in (fake.script, fake.folder):
+        item.chmod(0o720)
+        refused(pc.R_START, fake)
+        with pytest.raises(pc.PrecheckRefusal, match=pc.R_GIT):
+            pc.check_git(str(fake.script))
+        item.chmod(0o700)
+    assert not fake.was_run()
+
+
+@pytest.mark.parametrize(
+    ("mode", "private", "allowed"), [(0o775, True, True), (0o775, False, False), (0o777, True, False)]
+)
+def test_destination_ancestor_permissions(
+    fake: Fake, seam: Origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, private: bool, allowed: bool
+) -> None:
+    authority = verified_for(fake, seam)
+    ancestor = tmp_path / "ancestor"
+    parent = ancestor / "parent"
+    parent.mkdir(parents=True, mode=0o700)
+    ancestor.chmod(mode)
+    monkeypatch.setattr(trust, "private_group", lambda gid: private)
+    dest = parent / "checkout"
+    if allowed:
+        assert get(fake, authority, dest).path == dest
+    else:
+        with pytest.raises(pc.PrecheckRefusal) as err:
+            get(fake, authority, dest)
+        assert err.value.reason == pc.R_ACQUIRE
+        assert not dest.exists()

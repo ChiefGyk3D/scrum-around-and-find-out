@@ -20,6 +20,8 @@ The probe also runs the runner's read-only status command when `SAFO_RUNNER_STAT
 
 A fresh unreachable probe also emits the NOT SEEN reminder for each Agent, Task, and Bash call, including a clean dispatch.
 
+The text of an Agent brief is read with the same rules as a Bash command, except for one: the rule that needs no provider word on the page (a risk option or action on a line whose command is built by an expansion) becomes an adjacency rule, so `$HOME`, backticks or a regex in a sentence are not a command (#1059). In a brief, a line is blocked when a word built at run time (an expansion, a brace list, a command substitution, a backtick span, a spliced quote) is directly followed by a risk option or action; when a built word and a risk option (`--paid`, `--approval`, `--max-usd`, `--cap`, `--job`) are anywhere on the same line, in either order (`set -- --paid; "$BIN" "$@"`), or a `--` word is itself built or spliced beside one; or when a risk option or action sits inside the built word (`$(approve)`). Risk options are matched both as written and after every quote and backslash is removed, so `--pa"i"d` counts as `--paid`; a built word is still found on the line as written, and the adjacency check for a bare action also runs on the dequoted line, so `$BIN as"k"` counts as `$BIN ask`. Expansions glued inside an action word are collapsed too: `$'..'` and `$".."` become their text and any other glued expansion (`${E}`, `$(..)`, `$X`, a backtick span, a brace list) may stand for any letters, so `$BIN a$'s'k`, `$BIN a${E}sk` and `$BIN as$X` count as `$BIN ask`; a sentence such as "use $BIN as$HOME today" is blocked, an accepted fail-closed cost. Not read, and stated residuals: a variable that holds the whole option (`$BIN $FLAG`), and single-dash forms assembled at run time (`-$X`, `$(echo -- paid)`). A bare action word after the built word counts only when adjacent, so "use $VAR then ask the team" passes and `use $VAR ask` does not. A sentence that holds both an expansion and a risk option, such as "Keep $HOME in the docs for --job scheduling.", is blocked: an accepted fail-closed cost, with no context logic to rescue it. Nothing in a denial repeats brief text: it names the line and the length of the matched word. More residuals that are not read: arithmetic `$((..))` and process-substitution `<(..)` forms, a risk word on another physical line than the built word, and a risk word spelled with a shell glob (`[p]aid` where a file named `paid` exists), which the Bash path does not read either. Everything that names the provider (the wrapper, the broker client, the vendor host, an SDK, the paid config) is still caught by the other rules.
+
 Each guarded Agent, Task and Bash call repeats the owner notice while a fresh probe confirms the local LLM is unreachable; it stops when the probe reports recovery (#911). For Bash calls, the reminder follows the decision checks only on an allow; a denial carries no reminder. The lookup is best effort, uses at most 1.5 seconds and at most a third of the remaining deadline, skips when less than 0.1 seconds would remain, and read failures stay silent.
 
 Session limit of the runner probe (#462): the probe runs the status command in its own process group. On timeout it kills that group and waits, for a short bounded grace, for the group to empty. A descendant that starts a new session (for example with `setsid()`) leaves the group, so the probe cannot see or kill it, and it may outlive the probe; a leader that exits 0 still reads as reachable. The status command is trusted operator configuration, set in the owner's own session environment with the same trust as the shell, and "reachable" means its exit code. A status command should not start detached background processes.
@@ -595,10 +597,10 @@ A hook sits inside someone's session, so every error lets the work through, visi
   a difference of two boot-time values, so a suspend does not distort it. The real entry
   (the module form and the console script, through the `run` function of the cli module) arms the guard with it; a test calling `main()` in a
   long-lived process does not, so its budget starts when the guard does. Interpreter start-up, package imports, the
-  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (10 s in the installed
-  settings, scaled in tests) the points are all measured from the process start:
-  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.2 T)`, clamped to 40% of T for a
-    very small scaled budget: 8 s for T = 10, 3 s for T = 5;
+  parser and argument parsing are therefore INSIDE the budget. With the host timeout T (20 s in the installed
+  settings since #1084, which the guard learns from `SAFO_GUARD_TIMEOUT` and assumes to be 10 s when it is not set; scaled in tests) the points are all measured from the process start:
+  - the decision is written by `decide_by = T - m`, where the margin `m = max(2 s, 0.1 T)`, clamped to 40% of T for a
+    very small scaled budget: 8 s for T = 10, 18 s for T = 20, 3 s for T = 5;
   - lookups, the re-probe and every other pre-decision wait stop one reserve earlier, at `decide_by - min(1 s, 0.1 T)`
     (7 s for T = 10), so there is time to compute and write the line;
   - the post-delivery work (the log and the markers) is waited for until `T - 1 s`, plus 0.5 s, still before T (9.5 s).
@@ -769,7 +771,7 @@ A hook sits inside someone's session, so every error lets the work through, visi
   against accidents.
 - A denial that was computed survives a log failure.
 - stdout is exactly one JSON line or nothing. `probe` and `guard` never exit 2 (a host reads that as a denial), even for a bad flag. The one exception: a guard denial whose line could not be delivered exits 2 so the host blocks (see Failing safe).
-- The host's own timeout (15 s for the probe, 10 s for the guard in the installed settings) is the last backstop. How a
+- The host's own timeout (15 s for the probe, 20 s for the guard in the installed settings; the guard assumes 10 s until `SAFO_GUARD_TIMEOUT` says otherwise) is the last backstop. How a
   given Claude Code version treats a timed-out or crashed hook is not verified here.
 
 ## What is stored
@@ -841,7 +843,7 @@ the maximum of `5` is clamped to 5. A bad value never stops `safo` from starting
 The value is read with Python's `float` syntax, so `1_0`, non-ASCII digits and tiny values such as `1e-5` count as
 numbers; anything above 5 (including the underscore forms) is clamped.
 
-Budget: the host gives the guard 10 s, and the guard runs on one clock from the start of the process (see Failing safe
+Budget: the host gives the guard 20 s (10 s for an entry installed before #1084, see docs/exemptions.md), and the guard runs on one clock from the start of the process (see Failing safe
 for the arithmetic: the decision is out by 8 s). The decision is written and flushed first. The append then waits for the lock for the setting or for what is left until 9 s,
 whichever is less. If less than 0.05 s is left, or the clock is already past 9 s, the append is skipped: it is never
 started late and never stretched past 9 s. A longer setting therefore does not extend the hook. A skipped or failed

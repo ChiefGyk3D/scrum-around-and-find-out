@@ -21,6 +21,7 @@
 - [The Action](action.md)
 - [Approval issues](approvals.md)
 - [API budget](ratebudget.md)
+- [Write surface](write-surface.md)
 
 ## Routing and agents
 
@@ -30,9 +31,12 @@
 - [Agent profiles](profiles.md)
 - [Spend report](spend-report.md)
 - [safo-pace](pace.md)
+- [Multi-pool pace](multipool-pace.md)
 - [Pace guard](pace-guard.md)
 - [Pace routing guard](pace-route.md)
+- [safo-claude-run](claude-run.md)
 - [safo-codex-run](codex-run.md)
+- [safo-agy-run](agy-run.md)
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
@@ -41,15 +45,20 @@
 ## Hooks and guard
 
 - [safo hooks](hooks.md)
+- [safo-agy-hook](antigravity-hooks.md)
+- [safo-review-gate](review-gate.md)
 - [safo-rmguard](rmguard.md)
+- [safo-pool-guard](pool-guard.md)
 - [safo-idle-check](idle-check.md)
 - [Idle policy](idle-policy.md)
+- [Guard exemptions](exemptions.md)
 - [Key approval](key-approval.md)
 - [Key approval rollout](key-approval-apply.md)
 - [Key management](wiki-key-management.md)
 - [Key approval recovery](key-approval-recovery.md)
 - [Changelog](CHANGELOG.md)
 - [Guard command capture](guard-capture.md)
+- [Guard-fix gate](guard-fix-gate.md)
 - [Decode guard flow design](decode-guard-flow.md)
 - [Limits](limits.md)
 
@@ -58,6 +67,7 @@
 - [Local LLM](local-llm.md)
 - [Local drafts](local-draft.md)
 - [Local evaluation](local-eval.md)
+- [Coding model benchmark design](model-benchmark.md)
 - [Testing model clients](testing-model-clients.md)
 - [Heavy-work offload](heavy-offload.md)
 - [Gemini](gemini.md)
@@ -71,6 +81,7 @@
 
 - [Handoff](handoff.md)
 - [The review loop](review-loop.md)
+- [Multi-framework review](multi-framework-review.md)
 - [safo-ship](ship.md)
 - [safo merge](merge.md)
 - [safo-threads](threads.md)
@@ -91,9 +102,11 @@
 - [Model output validation](model-output-validation.md)
 - [Untrusted-data canaries](untrusted-data-canaries.md)
 - [Agent sandbox policy](agent-sandbox-policy.md)
+- [Audit chain](audit-chain.md)
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)
+- [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
 - [Git on an untrusted checkout](git-hardening.md)
 

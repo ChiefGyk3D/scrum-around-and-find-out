@@ -48,9 +48,16 @@ sys.exit(idlecheck.main_with(io.StringIO(event), sys.stdout, env, deadline=time.
     assert "DEGRADED" in output["systemMessage"]
 
 
-def test_transcript_huge_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("owner_row", "answered"),
+    [(b'{"type":"user","message":{"content":"hi"}}\n', True), (b"", False)],
+    ids=["owner-then-assistant", "assistant-only"],
+)
+def test_transcript_huge_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_row: bytes, answered: bool
+) -> None:
     path = tmp_path / "transcript"
-    path.write_bytes(b"x" * (idlecheck.INPUT_CAP * 2) + b'\n{"type":"assistant"}\n')
+    path.write_bytes(b"x" * (idlecheck.INPUT_CAP * 2) + b"\n" + owner_row + b'{"type":"assistant"}\n')
     original = os.fdopen
     sizes: list[int] = []
 
@@ -75,7 +82,7 @@ def test_transcript_huge_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             return self.file.read(size)
 
     monkeypatch.setattr(os, "fdopen", Reader)
-    assert idlecheck.owner_message_answered({"transcript_path": str(path)})
+    assert idlecheck.owner_message_answered({"transcript_path": str(path)}) is answered
     assert sizes == [idlecheck.INPUT_CAP + 1]
 
 

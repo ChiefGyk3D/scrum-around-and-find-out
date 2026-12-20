@@ -1,0 +1,1229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fail-closed Antigravity CLI hook shim for Claude-protocol SAFO guards.
+
+Antigravity user and workspace hooks fail OPEN on non-zero exit codes (including exit 2), timeouts, crashes,
+and unrecognized protojson keys. This shim always exits 0 in hook mode and translates inner guard outcomes into
+valid Antigravity 1.5.31 protojson (`{"decision": "deny", "reason": "..."}` on any pre-tool failure).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import io
+import json
+import math
+import os
+import pwd
+import selectors
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TextIO
+
+from safo import bounded, output, trust
+from safo.envelope import SESSION_ID, string, validated
+from safo.envelope_adapters import antigravity
+from safo.errors import ConfigError
+
+EventMode = Literal["pre-tool", "session-start", "stop"]
+
+VALID_EVENTS: tuple[EventMode, ...] = ("pre-tool", "session-start", "stop")
+EXPECTED_HOOK_EVENT: dict[EventMode, str] = {
+    "pre-tool": "PreToolUse",
+    "session-start": "SessionStart",
+    "stop": "Stop",
+}
+
+MAX_STDIN_BYTES = bounded.MAX_BYTES
+MAX_STDOUT_BYTES = 262_144
+MAX_STDERR_BYTES = 65_536
+DEFAULT_TIMEOUT = 10.0
+MAX_TIMEOUT = 120.0
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HOST_CLIENT_ENV = "SAFO_HOST_CLIENT"
+MIN_GUARD_TIMEOUT_ENV = 1
+MAX_GUARD_TIMEOUT_ENV = 60
+MAX_REASON_CHARS = 500
+MAX_INJECT_CHARS = 4_000
+BG_WAIT_MS_THRESHOLD = 500
+FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
+FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
+
+_LINE_BREAKS = frozenset({"\r", "\n", "\t", "\u2028", "\u2029"})
+_PRE_TOOL_TOP_KEYS = frozenset({"hookSpecificOutput", "systemMessage", "decision", "reason"})
+_PRE_TOOL_HSO_KEYS = frozenset(
+    {"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext", "updatedInput"}
+)
+_STOP_TOP_KEYS = frozenset({"decision", "reason", "systemMessage"})
+
+
+@dataclass(frozen=True)
+class CliOptions:
+    generate_config: bool
+    command_dir: str | None
+    event: EventMode | None
+    timeout: float
+    silent_allow: bool
+    guard_argv: tuple[str, ...]
+    tools_dir: str | None = None
+    include_review_gate: bool = False
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+    oversize: bool = False
+    exec_error: str | None = None
+
+
+class CliError(ValueError):
+    """Invalid CLI flags or arguments."""
+
+
+class PayloadError(ValueError):
+    """Malformed, timed-out, ambiguous, or unmapped Antigravity hook stdin payload."""
+
+
+def sanitize_reason(text: str, limit: int = MAX_REASON_CHARS) -> str:
+    """Single-line, control-character-free, bounded reason string."""
+    parts: list[str] = []
+    for ch in text:
+        if ch in _LINE_BREAKS:
+            parts.append(" ")
+        elif unicodedata.category(ch).startswith("C"):
+            continue
+        else:
+            parts.append(ch)
+    cleaned = " ".join("".join(parts).split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned
+
+
+def sanitize_multiline(text: str, limit: int = MAX_INJECT_CHARS) -> str:
+    """Bounded text for injected system messages with control characters stripped."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    parts: list[str] = []
+    for ch in normalized:
+        if ch in ("\n", "\t"):
+            parts.append(ch)
+        elif ch in ("\u2028", "\u2029"):
+            parts.append("\n")
+        elif unicodedata.category(ch).startswith("C"):
+            continue
+        else:
+            parts.append(ch)
+    cleaned = "".join(parts).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned
+
+
+def _serialize_json_safe(obj: dict[str, Any], *, pretty: bool = False) -> str:
+    """Serialize as ASCII JSON with any `::` inside string values escaped as `:\\u003a`.
+
+    Because `safo.output.line` rewrites `::` into `:\\x3a` (which is not valid JSON), escaping `::` with the
+    RFC 8259 Unicode escape `\\u003a` ensures `output.write` emits byte-for-byte valid JSON.
+    """
+    text = json.dumps(obj, ensure_ascii=True, indent=2 if pretty else None)
+    while "::" in text:
+        text = text.replace("::", ":\\u003a")
+    return text
+
+
+def emit_json(stream: TextIO, obj: dict[str, Any], *, pretty: bool = False) -> None:
+    text = _serialize_json_safe(obj, pretty=pretty)
+    for ln in text.splitlines():
+        output.write(stream, ln)
+
+
+def _fail_closed_pre_tool(reason: str) -> dict[str, Any]:
+    return {"decision": "deny", "reason": sanitize_reason(f"safo-agy-hook fail-closed: {reason}")}
+
+
+def _degraded_session_start(reason: str) -> dict[str, Any]:
+    msg = sanitize_reason(f"safo-agy-hook degraded: {reason}")
+    return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+
+
+def _fail_closed_stop(category: str, *, continuation_active: bool) -> dict[str, Any]:
+    if continuation_active:
+        return {}
+    reason = sanitize_reason(f"safo-agy-hook fail-closed: stop guard failed ({category})")
+    return {"decision": "continue", "reason": reason}
+
+
+def _parse_timeout(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as err:
+        raise CliError("invalid timeout") from err
+    if not math.isfinite(value) or value <= 0 or value > MAX_TIMEOUT:
+        raise CliError("timeout out of bounds")
+    return value
+
+
+def _is_config_generation_invocation(raw_argv: list[str]) -> bool:
+    """Config generation mode is ONLY active when --generate-config is set and neither --event nor -- is present."""
+    if "--" in raw_argv:
+        return False
+    has_event = any(tok == "--event" or tok.startswith("--event=") for tok in raw_argv)
+    return "--generate-config" in raw_argv and not has_event
+
+
+def parse_argv(argv: list[str]) -> CliOptions:
+    """Parse CLI arguments without argparse exit-2 side effects."""
+    has_sep = "--" in argv
+    if has_sep:
+        sep = argv.index("--")
+        opts = argv[:sep]
+        guard_argv = tuple(argv[sep + 1 :])
+    else:
+        opts = argv
+        guard_argv = ()
+
+    generate_config = False
+    without_tools_dir = False
+    directories: dict[str, str] = {}
+    include_review_gate = False
+    event: EventMode | None = None
+    timeout = DEFAULT_TIMEOUT
+    timeout_set = False
+    silent_allow = False
+
+    i = 0
+    while i < len(opts):
+        tok = opts[i]
+        if tok == "--generate-config":
+            generate_config = True
+            i += 1
+        elif tok == "--silent-allow":
+            silent_allow = True
+            i += 1
+        elif tok == "--event":
+            if event is not None:
+                raise CliError("duplicate --event")
+            if i + 1 >= len(opts):
+                raise CliError("missing --event value")
+            val = opts[i + 1]
+            if val not in VALID_EVENTS:
+                raise CliError("invalid --event")
+            event = val
+            i += 2
+        elif tok.startswith("--event="):
+            if event is not None:
+                raise CliError("duplicate --event")
+            val = tok.split("=", 1)[1]
+            if val not in VALID_EVENTS:
+                raise CliError("invalid --event")
+            event = val
+            i += 1
+        elif tok == "--timeout":
+            if i + 1 >= len(opts):
+                raise CliError("missing --timeout value")
+            timeout = _parse_timeout(opts[i + 1])
+            timeout_set = True
+            i += 2
+        elif tok.startswith("--timeout="):
+            timeout = _parse_timeout(tok.split("=", 1)[1])
+            timeout_set = True
+            i += 1
+        elif tok == "--without-tools-dir":
+            without_tools_dir = True
+            i += 1
+        elif tok == "--include-review-gate":
+            include_review_gate = True
+            i += 1
+        elif (flag := tok.partition("=")[0]) in ("--tools-dir", "--command-dir"):
+            if flag in directories:
+                raise CliError(f"duplicate {flag}")
+            if tok == flag:
+                i += 1
+                if i >= len(opts):
+                    raise CliError(f"missing {flag} value")
+                value = opts[i]
+            else:
+                value = tok.split("=", 1)[1]
+            if not Path(value).is_absolute() or any(unicodedata.category(ch).startswith("C") for ch in value):
+                raise CliError(f"invalid {flag}")
+            directories[flag] = value
+            i += 1
+        else:
+            raise CliError("unknown option")
+
+    if generate_config:
+        if has_sep or event is not None or silent_allow or timeout_set or guard_argv:
+            raise CliError("--generate-config cannot be combined with hook options")
+        tools_dir = directories.get("--tools-dir")
+        if without_tools_dir and tools_dir is not None:
+            raise CliError("--without-tools-dir conflicts with --tools-dir")
+        if not without_tools_dir:
+            tools_dir = _verified_tools_dir(tools_dir)
+        return CliOptions(
+            generate_config=True,
+            tools_dir=tools_dir,
+            include_review_gate=include_review_gate,
+            command_dir=directories.get("--command-dir"),
+            event=None,
+            timeout=timeout,
+            silent_allow=False,
+            guard_argv=(),
+        )
+
+    if directories or include_review_gate or without_tools_dir:
+        raise CliError("configuration options require --generate-config")
+    if event is None:
+        raise CliError("missing --event")
+    if not guard_argv or not guard_argv[0] or any("\x00" in arg for arg in guard_argv):
+        raise CliError("missing or invalid guard command")
+    return CliOptions(
+        generate_config=False,
+        command_dir=None,
+        event=event,
+        timeout=timeout,
+        silent_allow=silent_allow,
+        guard_argv=guard_argv,
+    )
+
+
+_PARITY_TOOLS = (
+    "lead-role-guard",
+    "llm-route-probe",
+    "agent-dispatch-guard",
+    "no-weakening-guard",
+    "commit-check",
+    "lead-text-guard",
+    "stop-idle-guard",
+)
+
+
+def _trusted(info: os.stat_result) -> bool:
+    if info.st_uid not in (0, os.geteuid()) or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP:
+        return info.st_uid == os.geteuid() and info.st_gid == os.getegid() and trust.private_group(info.st_gid)
+    return True
+
+
+def _trusted_dir(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and _trusted(info)
+
+
+def _trusted_executable(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and _trusted(info) and os.access(path, os.X_OK)
+
+
+def _trusted_ancestors(path: Path) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+        for parent in set(path.parents).union(resolved.parents):
+            if not _trusted_dir(parent.stat()):
+                return False
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
+def _verified_command_dir(directory: str | None) -> str:
+    cmd_dir = Path(directory) if directory is not None else _install_dir()
+    try:
+        info = cmd_dir.lstat()
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing command dir for safo-agy-hook") from err
+    if not cmd_dir.is_absolute() or not _trusted_dir(info) or not _trusted_ancestors(cmd_dir):
+        raise CliError("unsafe command dir for safo-agy-hook")
+    shim = cmd_dir / "safo-agy-hook"
+    try:
+        target = shim.resolve(strict=True)
+        if (
+            shim.lstat().st_uid not in (0, os.geteuid())
+            or not _trusted_ancestors(shim)
+            or not _trusted_executable(target)
+        ):
+            raise CliError("unsafe safo-agy-hook binary")
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing or inaccessible safo-agy-hook binary") from err
+    return str(cmd_dir.resolve(strict=True))
+
+
+def _verified_tools_dir(directory: str | None) -> str:
+    try:
+        tools = Path(directory) if directory is not None else Path.home() / "dotfiles/claude/tools"
+        info = tools.lstat()
+    except (OSError, RuntimeError) as err:
+        raise CliError("missing tools dir for parity hooks (pass --without-tools-dir for SAFO-only config)") from err
+    if not tools.is_absolute() or not _trusted_dir(info) or not _trusted_ancestors(tools):
+        raise CliError("unsafe tools dir for parity hooks")
+    for name in _PARITY_TOOLS:
+        try:
+            tool_path = tools / name
+            target = tool_path.resolve(strict=True)
+            if (
+                tool_path.lstat().st_uid not in (0, os.geteuid())
+                or not _trusted_ancestors(tool_path)
+                or not _trusted_executable(target)
+            ):
+                raise CliError(f"unsafe parity tool: {name}")
+        except (OSError, RuntimeError) as err:
+            raise CliError(f"missing or inaccessible parity tool: {name}") from err
+    return str(tools.resolve(strict=True))
+
+
+def _install_dir() -> Path:
+    return Path(sys.executable).parent.resolve()
+
+
+def _cmd_path(name: str, command_dir: str) -> str:
+    path = Path(command_dir) / name
+    if not path.is_absolute() or any(unicodedata.category(ch).startswith("C") for ch in str(path)):
+        raise CliError("invalid command path")
+    return shlex.quote(str(path))
+
+
+def generate_config(
+    command_dir: str | None = None,
+    tools_dir: str | None = None,
+    include_review_gate: bool = False,
+) -> dict[str, Any]:
+    """Build a `.agents/hooks.json` template matching Antigravity 1.5.31 schema."""
+    if command_dir is None:
+        command_dir = str(_install_dir())
+    shim = _cmd_path("safo-agy-hook", command_dir)
+    safo_bin = _cmd_path("safo", command_dir)
+
+    def handler(event: EventMode, command: str, timeout: int = 10) -> dict[str, Any]:
+        silent = " --silent-allow" if event == "pre-tool" else ""
+        return {
+            "type": "command",
+            "command": f"{shim} --event {event} --timeout {timeout}{silent} -- {command}",
+            "timeout": timeout + 5,
+        }
+
+    start = [handler("session-start", f"{safo_bin} hooks probe")]
+    stop = [handler("stop", f"{safo_bin} hooks stop"), handler("stop", _cmd_path("safo-idle-check", command_dir))]
+    dispatch = [handler("pre-tool", _cmd_path("safo-pace-guard", command_dir))]
+    shell: list[dict[str, Any]] = []
+    pre_tool = [
+        {"matcher": ".*", "hooks": [handler("pre-tool", _cmd_path("safo-guard", command_dir), 20)]},
+        {
+            "matcher": "invoke_subagent|run_command",
+            "hooks": [handler("pre-tool", _cmd_path("safo-pool-guard", command_dir))],
+        },
+        {"matcher": "invoke_subagent", "hooks": dispatch},
+    ]
+    if tools_dir is not None:
+        start.insert(0, handler("session-start", _cmd_path("llm-route-probe", tools_dir), 8))
+        dispatch.insert(0, handler("pre-tool", _cmd_path("agent-dispatch-guard", tools_dir), 5))
+        pre_tool.append(
+            {
+                "matcher": (
+                    "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command"
+                ),
+                "hooks": [
+                    handler("pre-tool", _cmd_path("no-weakening-guard", tools_dir), 5),
+                    handler("pre-tool", _cmd_path("lead-role-guard", tools_dir), 10),
+                ],
+            }
+        )
+        shell.extend(handler("pre-tool", _cmd_path(name, tools_dir), 5) for name in ("commit-check", "lead-text-guard"))
+        stop.append(handler("stop", _cmd_path("stop-idle-guard", tools_dir)))
+
+    shell.extend(
+        handler("pre-tool", _cmd_path(name, command_dir))
+        for name in ("safo-rmguard", "safo-detachguard", "safo-merge-hint")
+    )
+    if include_review_gate:
+        shell.append(handler("pre-tool", _cmd_path("safo-review-gate", command_dir)))
+    pre_tool.append({"matcher": "run_command", "hooks": shell})
+    return {"safo": {"SessionStart": start, "PreToolUse": pre_tool, "Stop": stop}}
+
+
+def read_bounded_stdin(
+    stream: TextIO,
+    limit: int = MAX_STDIN_BYTES,
+    deadline: float | None = None,
+) -> bytes:
+    """Read at most `limit` bytes from stdin with an optional monotonic deadline."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise PayloadError("stdin timed out")
+    buf = getattr(stream, "buffer", None)
+    fd: int | None = None
+    if buf is not None:
+        with contextlib.suppress(OSError, AttributeError, io.UnsupportedOperation):
+            fd = buf.fileno()
+
+    if fd is None or deadline is None:
+        raw: bytes = buf.read(limit + 1) if buf is not None else stream.read(limit + 1).encode("utf-8")
+        if len(raw) > limit:
+            raise PayloadError("stdin exceeds size limit")
+        return raw
+
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as err:
+        raise PayloadError("unreadable stdin") from err
+
+    if stat.S_ISREG(mode):
+        raw = buf.read(limit + 1) if buf is not None else os.read(fd, limit + 1)
+        if len(raw) > limit:
+            raise PayloadError("stdin exceeds size limit")
+        return raw
+
+    prev_blocking = os.get_blocking(fd)
+    chunks: list[bytes] = []
+    total = 0
+    selector = selectors.PollSelector()
+    try:
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PayloadError("stdin timed out")
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    raise PayloadError("stdin timed out")
+                continue
+            try:
+                chunk = os.read(fd, min(65_536, (limit + 1) - total))
+            except BlockingIOError:
+                continue
+            except OSError as err:
+                raise PayloadError("unreadable stdin") from err
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise PayloadError("stdin exceeds size limit")
+    finally:
+        with contextlib.suppress(Exception):
+            selector.close()
+        with contextlib.suppress(OSError):
+            os.set_blocking(fd, prev_blocking)
+
+    return b"".join(chunks)
+
+
+def _is_background_run_command(args: Mapping[str, Any]) -> bool:
+    if args.get("IsDaemon") is True:
+        return True
+    wait_ms = args.get("WaitMsBeforeAsync")
+    return type(wait_ms) is int and 0 <= wait_ms <= BG_WAIT_MS_THRESHOLD
+
+
+def _edit_fields(args: object, suffix: str, source: str) -> dict[str, str]:
+    if not isinstance(args, dict):
+        raise PayloadError(f"invalid {source} entry")
+    target = args.get("Target" + suffix)
+    replacement = args.get("Replacement" + suffix)
+    if not isinstance(target, str) or not isinstance(replacement, str):
+        raise PayloadError(f"invalid {source} fields")
+    return {"old_string": target, "new_string": replacement}
+
+
+def _translate_write(tool_name: str, args: dict[str, Any], path: str) -> tuple[str, dict[str, Any]]:
+    tool_input: dict[str, Any] = {"file_path": path}
+    if tool_name in ("write_file", "write_to_file"):
+        key, conflict = ("Content", "CodeContent") if tool_name == "write_file" else ("CodeContent", "Content")
+        content = args.get(key)
+        if conflict in args or not isinstance(content, str):
+            raise PayloadError(f"conflicting or missing {tool_name} content")
+        tool_input["content"] = content
+        return "Write", tool_input
+
+    if tool_name not in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        raise PayloadError("unmapped write tool")
+    suffix = "" if tool_name == "edit_file" else "Content"
+    if tool_name == "multi_replace_file_content" or (tool_name == "edit_file" and "Edits" in args):
+        key = "Edits" if tool_name == "edit_file" else "ReplacementChunks"
+        entries = args.get(key)
+        if "Target" + suffix in args or "Replacement" + suffix in args:
+            raise PayloadError(f"conflicting {key} fields")
+        if not isinstance(entries, list) or not entries:
+            raise PayloadError(f"invalid {key}")
+        tool_input["edits"] = [_edit_fields(entry, suffix, key) for entry in entries]
+        return "MultiEdit", tool_input
+
+    tool_input.update(_edit_fields(args, suffix, tool_name))
+    return "Edit", tool_input
+
+
+_LEDGER_TAIL = 262_144
+
+
+def _ledger_path() -> Path:
+    # A caller-supplied HOME must not select the identity ledger.
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/safo/agy-runs.jsonl"
+
+
+def _active_run(run_id: str, role: str) -> bool:
+    try:
+        fd, info = trust._open_checked(_ledger_path(), allow_private_group=True)
+        try:
+            if info.st_nlink != 1:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Include the preceding byte to recognize a row starting exactly at the boundary.
+            start = max(0, info.st_size - _LEDGER_TAIL - 1)
+            data = os.pread(fd, info.st_size - start, start)
+            if len(data) != info.st_size - start or trust._snapshot(info) != trust._snapshot(os.fstat(fd)):
+                return False
+        finally:
+            os.close(fd)
+        if info.st_size > _LEDGER_TAIL:
+            data = data.partition(b"\n")[2]
+        if not data.endswith(b"\n"):
+            return False
+        active = False
+        for line in data[:-1].split(b"\n"):
+            row = bounded.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("run"), str):
+                return False
+            if row["run"] == run_id:
+                if active or row.get("status") != "started" or row.get("role") != role:
+                    return False
+                active = True
+        return active
+    except (ConfigError, KeyError, OSError, ValueError):
+        return False
+
+
+def needs_host_client(payload: dict[str, Any]) -> bool:
+    return antigravity.action(payload).kind in ("dispatch", "model_switch")
+
+
+def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
+    """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
+
+    Returns None for allowlisted read-only PreToolUse tools (allowed immediately without invoking the inner guard).
+    Raises PayloadError for malformed events, ambiguous multi-path writes, or unmapped PreToolUse tools.
+    """
+    if not isinstance(payload, dict):
+        raise PayloadError("stdin is not a JSON object")
+    expected_name = EXPECTED_HOOK_EVENT[event]
+    if payload.get("hookEventName") != expected_name:
+        raise PayloadError("unexpected hookEventName")
+
+    envelope = antigravity.build(payload, env)
+    act = antigravity.action(payload, envelope.model)
+
+    translated: dict[str, Any] = {"hook_event_name": expected_name}
+    if envelope.session_id is not None:
+        translated["session_id"] = envelope.session_id
+    if act.cwd is not None:
+        translated["cwd"] = act.cwd
+    conv_id = validated(payload.get("conversationId"), SESSION_ID)
+    if event == "pre-tool":
+        # Match lead-role-guard's same-UID threat model. Antigravity's sandbox keeps
+        # ~/.local/state/safo outside workspace writes, so only the ledger can confirm identity.
+        run_id = envelope.run_id
+        if envelope.role in ("worker", "reviewer") and run_id and _active_run(run_id, envelope.role):
+            translated["agent_id"] = run_id
+            translated["agent_type"] = envelope.role
+        else:
+            # Native child: same host-supplied check as SessionStart and Stop. A lead (equal ids) or any
+            # absent or invalid id stays without agent_id.
+            root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+            if root_id is not None and conv_id is not None and root_id != conv_id:
+                translated["agent_id"] = conv_id
+                translated["agent_type"] = envelope.agent_type or "subagent"
+    elif envelope.role in ("worker", "reviewer"):
+        translated["agent_id"] = envelope.run_id or conv_id or envelope.role
+        translated["agent_type"] = envelope.agent_type or envelope.role
+    else:
+        root_id = validated(payload.get("rootConversationId"), SESSION_ID)
+        if root_id is not None and conv_id is not None and root_id != conv_id:
+            translated["agent_id"] = conv_id
+            translated["agent_type"] = envelope.agent_type or "subagent"
+
+    if event == "session-start":
+        return translated
+
+    if event == "stop":
+        if act.transcript_ref is not None:
+            translated["transcript_path"] = act.transcript_ref
+        translated["stop_hook_active"] = payload.get("continuationActive") is True
+        return translated
+
+    if transcript := string(payload.get("transcriptPath")):
+        translated["transcript_path"] = transcript
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        raise PayloadError("missing toolCall object")
+    tool_name = tool_call.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        raise PayloadError("missing toolCall name")
+    raw_args = tool_call.get("args")
+    if raw_args is not None and not isinstance(raw_args, dict):
+        raise PayloadError("invalid toolCall args")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+
+    if act.kind == "read_only":
+        return None
+    if act.kind == "unknown":
+        if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
+            raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
+        raise PayloadError("unmapped tool")
+    if act.kind == "shell":
+        if act.command is None:
+            raise PayloadError("missing CommandLine")
+        translated["tool_name"] = "Bash"
+        translated["tool_input"] = {
+            "command": act.command,
+            "run_in_background": _is_background_run_command(args),
+        }
+    elif act.kind == "dispatch":
+        translated["tool_name"] = "Agent"
+        translated["tool_input"] = {
+            "prompt": act.dispatch_prompt,
+            "model": act.dispatch_model,
+            "subagent_type": act.dispatch_agent_type,
+        }
+        if act.extra_models:
+            translated["tool_input"]["extra_models"] = list(act.extra_models)
+        if role := string(args.get("Role")):
+            translated["tool_input"]["description"] = role
+    elif act.kind == "model_switch":
+        # The guard checks the target against agents.yaml without requiring a brief.
+        translated["tool_name"] = "SwarmModel"
+        translated["tool_input"] = {"model": act.dispatch_model}
+    elif act.kind == "file_write":
+        unique_paths = set(act.paths)
+        if len(unique_paths) != 1 or not act.paths[0]:
+            raise PayloadError("ambiguous write target paths")
+        translated["tool_name"], translated["tool_input"] = _translate_write(tool_name, args, act.paths[0])
+    else:
+        raise PayloadError("unmapped tool")
+
+    return translated
+
+
+_GUARD_COMMANDS: dict[EventMode, set[tuple[str, ...]]] = {
+    "session-start": {("llm-route-probe",), ("safo", "hooks", "probe")},
+    "pre-tool": {
+        ("safo-guard",),
+        ("safo-pool-guard",),
+        ("safo-pace-guard",),
+        ("safo-rmguard",),
+        ("safo-detachguard",),
+        ("safo-merge-hint",),
+        ("safo-review-gate",),
+        ("agent-dispatch-guard",),
+        ("no-weakening-guard",),
+        ("lead-role-guard",),
+        ("commit-check",),
+        ("lead-text-guard",),
+    },
+    "stop": {("safo", "hooks", "stop"), ("safo-idle-check",), ("stop-idle-guard",)},
+}
+
+
+def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[str, str]) -> tuple[str, ...]:
+    """Accept only generated commands. Resolve bare SAFO names once before checking and launching."""
+    command, *args = argv
+    path = Path(command)
+    if (path.name, *args) not in _GUARD_COMMANDS[event]:
+        raise PayloadError("unsupported guard command")
+    if not path.is_absolute():
+        if command != path.name or not (command == "safo" or command.startswith("safo-")):
+            raise PayloadError("expected absolute guard path")
+        path = _install_dir() / command
+    try:
+        if path.lstat().st_uid not in (0, os.geteuid()):
+            raise PayloadError("untrusted guard owner")
+        target = path.resolve(strict=True)
+        for parent in set(path.parents).union(target.parents):
+            if not _trusted_dir(parent.stat()):
+                raise PayloadError("unsafe guard directory")
+        if not _trusted_executable(target):
+            raise PayloadError("unsafe guard binary")
+    except (OSError, RuntimeError) as err:
+        raise PayloadError("guard binary unavailable") from err
+    return (str(target), *args)
+
+
+def run_guard(
+    argv: tuple[str, ...],
+    stdin_bytes: bytes,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+) -> GuardResult:
+    """Run the inner guard with non-blocking selector I/O, bounded streams, and process-group SIGKILL cleanup."""
+    if timeout <= 0:
+        return GuardResult(returncode=None, stdout=b"", stderr=b"", timed_out=True)
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - explicit guard argv list, never a shell
+            list(argv),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+            env=dict(env) if env is not None else None,
+        )
+    except OSError:
+        return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="guard binary could not be executed")
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    oversize = False
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_len = 0
+    stderr_len = 0
+    stdin_view = memoryview(stdin_bytes)
+    stdin_offset = 0
+
+    selector = selectors.DefaultSelector()
+    try:
+        if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+            return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="guard pipes unavailable")
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(pipe.fileno(), False)
+
+        if stdin_bytes:
+            selector.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+        else:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+        selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            for key, _ in events:
+                tag = key.data
+                if tag == "stdin":
+                    try:
+                        written = os.write(key.fd, stdin_view[stdin_offset:])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stdin.close()
+                        continue
+                    stdin_offset += written
+                    if stdin_offset >= len(stdin_bytes):
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stdin.close()
+                elif tag == "stdout":
+                    try:
+                        chunk = os.read(key.fd, 65_536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stdout.close()
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stdout.close()
+                        continue
+                    stdout_len += len(chunk)
+                    if stdout_len > MAX_STDOUT_BYTES:
+                        oversize = True
+                        break
+                    stdout_chunks.append(chunk)
+                elif tag == "stderr":
+                    try:
+                        chunk = os.read(key.fd, 65_536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stderr.close()
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        with contextlib.suppress(OSError):
+                            proc.stderr.close()
+                        continue
+                    stderr_len += len(chunk)
+                    if stderr_len > MAX_STDERR_BYTES:
+                        oversize = True
+                        break
+                    stderr_chunks.append(chunk)
+            if oversize:
+                break
+
+        if not timed_out and not oversize:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        with contextlib.suppress(Exception):
+            selector.close()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        if timed_out or oversize or proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2.0)
+
+    return GuardResult(
+        returncode=None if (timed_out or oversize) else proc.returncode,
+        stdout=b"".join(stdout_chunks),
+        stderr=b"".join(stderr_chunks),
+        timed_out=timed_out,
+        oversize=oversize,
+    )
+
+
+def _extract_deny_reason(data: dict[str, Any], *, fallback: str = FIXED_DENY_REASON) -> str:
+    hso = data.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        reason = hso.get("permissionDecisionReason")
+        if isinstance(reason, str) and (cleaned := sanitize_reason(reason)):
+            return cleaned
+    val = data.get("reason")
+    if isinstance(val, str) and (cleaned := sanitize_reason(val)):
+        return cleaned
+    return fallback
+
+
+def _extract_context_texts(data: dict[str, Any]) -> list[str]:
+    texts: list[str] = []
+    sys_msg = data.get("systemMessage")
+    if isinstance(sys_msg, str) and sys_msg.strip():
+        texts.append(sys_msg)
+    hso = data.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        add_ctx = hso.get("additionalContext")
+        if isinstance(add_ctx, str) and add_ctx.strip():
+            texts.append(add_ctx)
+    return texts
+
+
+def translate_pre_tool_result(result: GuardResult, *, silent_allow: bool) -> dict[str, Any]:
+    if result.exec_error is not None:
+        return _fail_closed_pre_tool(result.exec_error)
+    if result.timed_out:
+        return _fail_closed_pre_tool("guard timed out")
+    if result.oversize:
+        return _fail_closed_pre_tool("guard output exceeded size limit")
+    if result.returncode is None:
+        return _fail_closed_pre_tool("guard did not exit cleanly")
+    if result.returncode < 0:
+        return _fail_closed_pre_tool("guard terminated by signal")
+
+    stripped = result.stdout.strip()
+    if result.returncode == 2:
+        if stripped:
+            try:
+                parsed = bounded.loads(stripped)
+            except (ValueError, UnicodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return {"decision": "deny", "reason": _extract_deny_reason(parsed, fallback=FIXED_DENY_REASON)}
+        return {"decision": "deny", "reason": FIXED_DENY_REASON}
+
+    if result.returncode != 0:
+        return _fail_closed_pre_tool("guard exited with error")
+
+    if not stripped:
+        if silent_allow:
+            return {"decision": "allow"}
+        return _fail_closed_pre_tool("empty guard output")
+
+    try:
+        parsed = bounded.loads(stripped)
+    except (ValueError, UnicodeError):
+        return _fail_closed_pre_tool("invalid guard JSON")
+    if not isinstance(parsed, dict):
+        return _fail_closed_pre_tool("invalid guard JSON")
+
+    top_keys = set(parsed.keys())
+    if not top_keys or not top_keys <= _PRE_TOOL_TOP_KEYS:
+        return _fail_closed_pre_tool("unrecognized guard JSON shape")
+    for str_key in ("systemMessage", "decision", "reason"):
+        if str_key in parsed and not isinstance(parsed[str_key], str):
+            return _fail_closed_pre_tool("invalid guard JSON")
+
+    hso_present = "hookSpecificOutput" in parsed
+    hso = parsed.get("hookSpecificOutput")
+    if hso_present:
+        if not isinstance(hso, dict) or not hso or not set(hso.keys()) <= _PRE_TOOL_HSO_KEYS:
+            return _fail_closed_pre_tool("unrecognized guard JSON shape")
+        has_perm = isinstance(hso.get("permissionDecision"), str)
+        has_ctx = isinstance(hso.get("additionalContext"), str) and bool(hso["additionalContext"].strip())
+        if not has_perm and not has_ctx:
+            return _fail_closed_pre_tool("unrecognized guard JSON shape")
+
+    perm_decision = hso.get("permissionDecision") if isinstance(hso, dict) else None
+    top_decision = parsed.get("decision")
+
+    if perm_decision == "deny" or top_decision == "block":
+        return {"decision": "deny", "reason": _extract_deny_reason(parsed)}
+
+    if perm_decision not in (None, "allow"):
+        return _fail_closed_pre_tool("unrecognized guard decision")
+    if top_decision not in (None, "allow", "approve"):
+        return _fail_closed_pre_tool("unrecognized guard decision")
+
+    has_signal = (
+        perm_decision == "allow"
+        or top_decision in ("allow", "approve")
+        or (
+            isinstance(hso, dict)
+            and isinstance(hso.get("additionalContext"), str)
+            and bool(hso["additionalContext"].strip())
+        )
+        or (isinstance(parsed.get("systemMessage"), str) and bool(parsed["systemMessage"].strip()))
+    )
+    if not has_signal:
+        return _fail_closed_pre_tool("unrecognized guard JSON shape")
+
+    warnings = _extract_context_texts(parsed)
+    if not warnings and isinstance(hso, dict):
+        allow_reason = hso.get("permissionDecisionReason")
+        if isinstance(allow_reason, str) and allow_reason.strip():
+            warnings.append(allow_reason)
+    if warnings:
+        joined = sanitize_reason(" ".join(warnings))
+        if joined:
+            return {"decision": "allow", "reason": joined}
+    return {"decision": "allow"}
+
+
+def translate_session_start_result(result: GuardResult) -> dict[str, Any]:
+    if result.exec_error is not None:
+        return _degraded_session_start(result.exec_error)
+    if result.timed_out:
+        return _degraded_session_start("guard timed out")
+    if result.oversize:
+        return _degraded_session_start("guard output exceeded size limit")
+    if result.returncode != 0:
+        return _degraded_session_start("guard exited with error")
+    stripped = result.stdout.strip()
+    if not stripped:
+        return {}
+    try:
+        parsed = bounded.loads(stripped)
+    except (ValueError, UnicodeError):
+        return _degraded_session_start("invalid guard JSON")
+    if not isinstance(parsed, dict):
+        return _degraded_session_start("invalid guard JSON")
+    hso = parsed.get("hookSpecificOutput")
+    if hso is not None and not isinstance(hso, dict):
+        return _degraded_session_start("invalid guard JSON")
+    texts = _extract_context_texts(parsed)
+    if not texts:
+        return {}
+    combined = sanitize_multiline("\n".join(texts))
+    if not combined:
+        return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": combined}}]}
+
+
+def translate_stop_result(result: GuardResult, *, continuation_active: bool = False) -> dict[str, Any]:
+    if result.exec_error is not None:
+        return _fail_closed_stop("execution failed", continuation_active=continuation_active)
+    if result.timed_out:
+        return _fail_closed_stop("timed out", continuation_active=continuation_active)
+    if result.oversize:
+        return _fail_closed_stop("output exceeded size limit", continuation_active=continuation_active)
+    if result.returncode is None:
+        return _fail_closed_stop("abnormal exit", continuation_active=continuation_active)
+    if result.returncode < 0:
+        return _fail_closed_stop("terminated by signal", continuation_active=continuation_active)
+
+    stripped = result.stdout.strip()
+    if result.returncode == 2:
+        if continuation_active:
+            return {}
+        if stripped:
+            try:
+                parsed = bounded.loads(stripped)
+            except (ValueError, UnicodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                return {
+                    "decision": "continue",
+                    "reason": _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON),
+                }
+        return {"decision": "continue", "reason": FIXED_STOP_BLOCK_REASON}
+
+    if result.returncode != 0:
+        return _fail_closed_stop("non-zero exit", continuation_active=continuation_active)
+
+    if not stripped:
+        return {}
+    try:
+        parsed = bounded.loads(stripped)
+    except (ValueError, UnicodeError):
+        return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
+    if not isinstance(parsed, dict):
+        return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
+    if not parsed:
+        return {}
+    if not set(parsed.keys()) <= _STOP_TOP_KEYS:
+        return _fail_closed_stop("unrecognized JSON", continuation_active=continuation_active)
+    for str_key in ("decision", "reason", "systemMessage"):
+        if str_key in parsed and not isinstance(parsed[str_key], str):
+            return _fail_closed_stop("invalid JSON", continuation_active=continuation_active)
+    decision = parsed.get("decision")
+    if decision == "block":
+        if continuation_active:
+            return {}
+        reason = _extract_deny_reason(parsed, fallback=FIXED_STOP_BLOCK_REASON)
+        return {"decision": "continue", "reason": reason}
+    if decision not in (None, "allow", "approve"):
+        return _fail_closed_stop("unrecognized decision", continuation_active=continuation_active)
+    return {}
+
+
+def _requested_event(opts: list[str]) -> EventMode | None:
+    """Return the sole unambiguous valid --event in opts, or None (fail-closed pre-tool bias) when ambiguous."""
+    seen: set[EventMode] = set()
+    for idx, tok in enumerate(opts):
+        val: str | None = None
+        if tok == "--event" and idx + 1 < len(opts):
+            val = opts[idx + 1]
+        elif tok.startswith("--event="):
+            val = tok.split("=", 1)[1]
+        if val == "pre-tool":
+            seen.add("pre-tool")
+        elif val == "session-start":
+            seen.add("session-start")
+        elif val == "stop":
+            seen.add("stop")
+    if len(seen) == 1:
+        return next(iter(seen))
+    return None
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+    proc_env = os.environ if env is None else env
+
+    try:
+        options = parse_argv(raw_argv)
+        if options.generate_config:
+            cmd_dir = _verified_command_dir(options.command_dir)
+            config = generate_config(cmd_dir, options.tools_dir, options.include_review_gate)
+            emit_json(out_stream, config, pretty=True)
+            return 0
+    except CliError as err:
+        if _is_config_generation_invocation(raw_argv):
+            output.write(err_stream, f"safo-agy-hook: {err}")
+            return 2
+        opts_only = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+        req_event = _requested_event(opts_only)
+        if req_event == "session-start":
+            emit_json(out_stream, _degraded_session_start("invalid hook arguments"))
+        elif req_event == "stop":
+            emit_json(out_stream, _fail_closed_stop("invalid hook arguments", continuation_active=False))
+        else:
+            emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
+        return 0
+
+    event = options.event
+    if event is None:
+        emit_json(out_stream, _fail_closed_pre_tool("invalid hook arguments"))
+        return 0
+
+    continuation_active = False
+    deadline = time.monotonic() + options.timeout
+    try:
+        raw_stdin = read_bounded_stdin(in_stream, deadline=deadline)
+        try:
+            payload = bounded.loads(raw_stdin)
+        except (ValueError, UnicodeError) as err:
+            raise PayloadError("malformed stdin JSON") from err
+        if isinstance(payload, dict):
+            continuation_active = payload.get("continuationActive") is True
+        translated = translate_payload(event, payload, proc_env)
+        if translated is None:
+            response: dict[str, Any] = {"decision": "allow"}
+        else:
+            guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
+            guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
+            remaining = deadline - time.monotonic()
+            guard_env: dict[str, str] = dict(proc_env)
+            # The client identity travels only as an explicit flag on the verified safo-guard command line, never in the
+            # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
+            guard_env.pop(HOST_CLIENT_ENV, None)
+            if event == "pre-tool":
+                if needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard":
+                    guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
+                clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
+                guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
+            result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
+
+            if event == "pre-tool":
+                response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
+            elif event == "session-start":
+                response = translate_session_start_result(result)
+            else:
+                response = translate_stop_result(result, continuation_active=continuation_active)
+    except PayloadError as err:
+        if event == "pre-tool":
+            response = _fail_closed_pre_tool(str(err))
+        elif event == "session-start":
+            response = _degraded_session_start(str(err))
+        else:
+            response = _fail_closed_stop(str(err), continuation_active=continuation_active)
+    except Exception:
+        if event == "pre-tool":
+            response = _fail_closed_pre_tool("internal error")
+        elif event == "session-start":
+            response = _degraded_session_start("internal error")
+        else:
+            response = _fail_closed_stop("internal error", continuation_active=continuation_active)
+
+    emit_json(out_stream, response)
+    return 0
+
+
+def run() -> None:
+    raise SystemExit(main())
+
+
+if __name__ == "__main__":
+    run()

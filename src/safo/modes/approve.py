@@ -196,7 +196,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--print-script", action="store_true")
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--accept-passwordless-sudo", action="store_true")
-    parser.add_argument("--key", default="")
+    parser.add_argument("--key", default=None)
     parser.add_argument("--i-understand-lockout", action="store_true")
     gui = parser.add_mutually_exclusive_group()
     gui.add_argument("--gui", action="store_true", help="force the dialog")
@@ -293,12 +293,173 @@ def _usable_signing_path(key: str) -> bool:
 
 def _signing_key(ctx: LocalContext, args: argparse.Namespace) -> str:
     message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
-    key = args.key or ctx.env.get("SAFO_APPROVAL_KEY", "")
-    if not key and agents_path(ctx, args).is_file():
-        key = load_agents_for(ctx, args).hooks.approval_key_file
+    # A source that is present counts, even when empty: an empty value fails below and never reaches the scan.
+    if args.key is not None:
+        key = args.key
+    elif "SAFO_APPROVAL_KEY" in ctx.env:
+        key = ctx.env["SAFO_APPROVAL_KEY"]
+    else:
+        key = ""
+        if agents_path(ctx, args).is_file():
+            key = load_agents_for(ctx, args).hooks.approval_key_file
     if not _usable_signing_path(key):
         raise ConfigError(message)
-    return key
+    return str(key)
+
+
+def _explicit_key(ctx: LocalContext, args: argparse.Namespace) -> bool:
+    """Whether --key, SAFO_APPROVAL_KEY or hooks.approval_key_file is present (even if empty or unusable).
+
+    An unset hooks.approval_key_file and an explicitly empty one read the same, so it counts only if nonempty."""
+    if args.key is not None or "SAFO_APPROVAL_KEY" in ctx.env:
+        return True
+    return bool(agents_path(ctx, args).is_file() and load_agents_for(ctx, args).hooks.approval_key_file)
+
+
+_PUB_MAX_BYTES = 4096
+# The guard's use-time scan of ~/.ssh (an agent can write there): at most this many handles, and this many directory
+# entries of any kind, and it stops at its deadline. Past any of them the scan is REFUSED, never cut short.
+GUARD_SCAN_MAX_HANDLES = 16
+GUARD_SCAN_MAX_ENTRIES = 2048
+
+
+def _read_pub_blob(dir_fd: int, name: str) -> bytes | str:
+    """Return the key blob of a public handle, read relative to the open ~/.ssh descriptor, or the reason it was
+    skipped. Never follows a symlink, never blocks on a FIFO, never reads more than _PUB_MAX_BYTES."""
+    try:
+        before = os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISREG(before.st_mode):
+            return "public handle is not a regular file"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+                return "public handle is not a regular file"
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return "public handle is not owned by you or is group/other-writable"
+            if info.st_size > _PUB_MAX_BYTES:
+                return "public handle is too large"
+            data = os.read(fd, _PUB_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > _PUB_MAX_BYTES:
+            return "public handle is too large"
+        parts = data.decode("ascii").split()
+        if len(parts) < 2:
+            return "public handle is malformed"
+        return base64.b64decode(parts[1], validate=True)
+    except (OSError, ValueError, UnicodeError):
+        return "public handle is unreadable or malformed"
+
+
+def _handle_path_problem(handle: str) -> str | None:
+    """Re-check a private handle right before use: it must still be a plain file whose real path is itself."""
+    if os.path.realpath(handle) != handle or not _usable_signing_path(handle):
+        return "handle unreadable or on an untrusted path"
+    return None
+
+
+def _scan_candidates(
+    ctx: LocalContext,
+    args: argparse.Namespace | None,
+    *,
+    deadline: float | None = None,
+    max_handles: int | None = None,
+) -> tuple[list[tuple[str, str, geminisign.Enrolled]], list[str]]:
+    """With no key named, list enrolled keys that have a local handle, in roster order.
+
+    Returns (candidates as (handle path, label, roster key), skipped as "label: reason"). A revoked, expired,
+    unreadable or untrusted-path key is only named in the skipped list and is never signed with. ~/.ssh is opened
+    once (no symlink) and every public handle is read relative to that descriptor."""
+    message = "Set a valid signing key with --key, SAFO_APPROVAL_KEY, or hooks.approval_key_file"
+
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    for path in (hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED):
+        if trust_path_problem(path, TRUST_OWNER_UID, TRUST_WALK_ROOT):
+            raise ConfigError(message)
+    if out_of_time():
+        raise ConfigError(message + "; ran out of time before the key scan")
+    try:
+        roster = geminisign.load_roster(
+            geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED),
+            enroll_namespace=geminisign.MODEL_APPROVAL_NAMESPACE,
+        )
+    except (OSError, ValueError, gemini.RefusedError):
+        raise ConfigError(message) from None
+    ssh = ctx.home / ".ssh"
+    skipped: list[str] = []
+    handles: dict[bytes, list[str]] = {}
+    try:
+        dir_fd = os.open(ssh, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise ConfigError(message + "; no usable ~/.ssh directory (missing or a symlink)") from None
+    try:
+        info = os.fstat(dir_fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ConfigError(message + "; ~/.ssh is not owned by you or is group/other-writable")
+        names: list[str] = []
+        seen = 0
+        try:
+            with os.scandir(dir_fd) as entries:
+                for entry in entries:
+                    seen += 1
+                    if max_handles is not None and seen > GUARD_SCAN_MAX_ENTRIES:
+                        raise ConfigError(message + "; too many entries in ~/.ssh to scan safely")
+                    if seen % 64 == 0 and out_of_time():
+                        raise ConfigError(message + "; ran out of time scanning ~/.ssh")
+                    if entry.name.startswith("safo-model-approval") and entry.name.endswith(".pub"):
+                        names.append(entry.name)
+                        if max_handles is not None and len(names) > max_handles:
+                            raise ConfigError(message + "; too many key handles in ~/.ssh to scan safely")
+        except OSError:
+            raise ConfigError(message) from None
+        names.sort()
+        blobs = []
+        for name in names:
+            if out_of_time():
+                raise ConfigError(message + "; ran out of time reading key handles")
+            blobs.append((name, _read_pub_blob(dir_fd, name)))
+        real_ssh = os.path.realpath(ssh)
+        try:
+            now_stat = os.stat(real_ssh)
+        except OSError:
+            now_stat = None
+        if now_stat is None or not os.path.samestat(now_stat, info):
+            raise ConfigError(message + "; ~/.ssh changed while it was being read")
+    finally:
+        os.close(dir_fd)
+    for name, blob in blobs:
+        if isinstance(blob, str):
+            skipped.append(f"{name}: {blob}")
+        else:
+            private = os.path.join(real_ssh, name[:-4])
+            # No private file beside the public one: the key is held by ssh-agent, so the public path is the handle
+            # (the same rule explicit --key follows).
+            handles.setdefault(blob, []).append(private if os.path.lexists(private) else os.path.join(real_ssh, name))
+    now = _clock()
+    candidates: list[tuple[str, str, geminisign.Enrolled]] = []
+    for key in roster.keys:
+        if out_of_time():
+            raise ConfigError(message + "; ran out of time checking key handles")
+        key_handles = handles.get(key.blob)
+        if key_handles is None:
+            continue
+        if roster.is_revoked(key):
+            skipped.append(f"{key.label}: revoked")
+        elif (window := geminisign._window_problem(key, now)) is not None:
+            skipped.append(f"{key.label}: {window}")
+        else:
+            for handle in key_handles:  # every matching handle, in name order, each with its own reason
+                if (problem := _handle_path_problem(handle)) is not None:
+                    skipped.append(f"{key.label} ({os.path.basename(handle)}): {problem}")
+                else:
+                    candidates.append((handle, key.label, key))
+    if not candidates:
+        raise ConfigError(message + ("; skipped: " + "; ".join(skipped) if skipped else ""))
+    return candidates, skipped
 
 
 _PASSWORDLESS = (
@@ -307,6 +468,60 @@ _PASSWORDLESS = (
     "so the key gate protects nothing. Require a password for sudo (see docs/key-approval.md) or pass "
     "--accept-passwordless-sudo and type: passwordless sudo accepted"
 )
+
+
+def _sign_first(
+    ctx: LocalContext,
+    candidates: list[tuple[str, str, geminisign.Enrolled]],
+    skipped: list[str],
+    payload: bytes,
+    sign_env: Mapping[str, str],
+    expiry: dt.datetime,
+) -> str:
+    """Try each candidate in order and return the first signature that verifies as that candidate's enrolled key.
+    The token asks for PIN and touch on every attempt; no PIN is read, kept or passed here. A sign failure, or a
+    signature that does not verify against the roster key it was selected for, moves on; if none signs, one error
+    names every key tried."""
+    tried = list(skipped)
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    for handle, label, enrolled in candidates:
+        if _clock() >= expiry:
+            tried.append(f"{label}: not tried, challenge expired")
+            continue
+        problem = _handle_path_problem(handle)
+        if problem is not None:
+            tried.append(f"{label}: {problem}")
+            continue
+        ctx.say(f"trying key {label}")
+        try:
+            signature = geminisign.sign(handle, payload, geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+        except gemini.RefusedError as failure:
+            reason = (
+                "the attached token does not hold it"
+                if isinstance(failure, geminisign.WrongSecurityKey)
+                else str(failure).split(";")[0]
+            )
+            tried.append(f"{label}: {reason}")
+            continue
+        # Never write an approval the verifier would reject: check the signature against the roster key it was for,
+        # at the current time (this also rechecks the signer's validity window after signing).
+        try:
+            verified = geminisign.verify(
+                trust, payload, signature, namespace=geminisign.MODEL_APPROVAL_NAMESPACE, now=_clock()
+            )
+        except gemini.RefusedError as failure:
+            window = geminisign._window_problem(enrolled, _clock())
+            tried.append(
+                f"{label}: signer expired while signing: {window}"
+                if window
+                else f"{label}: does not match its enrolled key ({str(failure).split(';')[0]})"
+            )
+            continue
+        if verified.fingerprint != enrolled.fingerprint:
+            tried.append(f"{label}: does not match its enrolled key")
+            continue
+        return signature
+    raise ConfigError("no enrolled key signed; no approval was written; tried: " + "; ".join(tried))
 
 
 def _sudo_preflight(ctx: LocalContext, args: argparse.Namespace) -> None:
@@ -2004,7 +2219,22 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ConfigError(f"challenge {challenge.id[:8]} expired{age}: ask for a new one")
         if created > now:
             raise ConfigError("no challenge matches that prefix; use --list")
-    key = _signing_key(ctx, args)
+    scan = not _explicit_key(ctx, args)
+    candidates: list[tuple[str, str, geminisign.Enrolled]] = []
+    skipped: list[str] = []
+    if scan:
+        try:
+            candidates, skipped = _scan_candidates(ctx, args)
+            key = candidates[0][0]
+        except ConfigError as scan_failure:
+            # Nothing to scan: fall back to the plain lookup, and keep the scan's message (it names skipped keys).
+            scan = False
+            try:
+                key = _signing_key(ctx, args)
+            except ConfigError:
+                raise scan_failure from None
+    else:
+        key = _signing_key(ctx, args)
     excerpt = challenge.excerpt.replace("\\\\n", "\\n").replace("\\n", "\n")
     lines = excerpt.split("\n")
     created = parse_stamp(challenge.created)
@@ -2055,7 +2285,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     )
     try:
         try:
-            signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
+            if scan:
+                signature = _sign_first(ctx, candidates, skipped, payload.encode("ascii"), sign_env, expiry)
+            else:
+                signature = geminisign.sign(key, payload.encode("ascii"), geminisign.MODEL_APPROVAL_NAMESPACE, sign_env)
         except gemini.RefusedError as failure:
             if isinstance(failure, geminisign.WrongSecurityKey):
                 try:

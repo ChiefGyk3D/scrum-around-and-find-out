@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
@@ -27,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -41,6 +43,9 @@ from safo.gemini import RefusedError
 
 NAMESPACE = "safo-gemini-approval"
 MODEL_APPROVAL_NAMESPACE = "safo-model-approval-v1"
+# A key touch that lets ONE dispatch past a one-shot guard rule (#1084). A signature made here is refused by every
+# other verifier (model approval, manifest, gemini approval) and the reverse. The keys are the model-approval keys.
+EXEMPT_USE_NAMESPACE = "safo-exemption-use-v1"
 ENROLL_NAMESPACES = (NAMESPACE, MODEL_APPROVAL_NAMESPACE)
 DRYRUN_NAMESPACE = "safo-gemini-approval-dryrun"
 HARDWARE_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
@@ -65,6 +70,7 @@ _SIGNING_ENV = (
     "WAYLAND_DISPLAY",
     "TERM",
     "SAFO_ASKPASS_CONTEXT",
+    "SAFO_ASKPASS_TITLE",
     "XAUTHORITY",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
@@ -587,14 +593,17 @@ def verify(
     deadline: float | None = None,
 ) -> Verified:
     """Who signed `payload`, or why nobody who counts did. Every refusal is a RefusedError."""
-    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE):
+    if namespace not in (*ENROLL_NAMESPACES, DRYRUN_NAMESPACE, EXEMPT_USE_NAMESPACE):
         raise RefusedError("unknown verification namespace")
     info = parse_signature(armor)
     if info.namespace != namespace:
         raise RefusedError("the signature was made for another purpose (wrong namespace)")
     if info.hashalg not in ("sha256", "sha512"):
         raise RefusedError("the signature uses a hash that is not accepted")
-    roster = load_roster(trust, enroll_namespace=NAMESPACE if namespace == DRYRUN_NAMESPACE else namespace)
+    enrolled_for = {DRYRUN_NAMESPACE: NAMESPACE, EXEMPT_USE_NAMESPACE: MODEL_APPROVAL_NAMESPACE}.get(
+        namespace, namespace
+    )
+    roster = load_roster(trust, enroll_namespace=enrolled_for)
     key = next((k for k in roster.keys if k.blob == info.blob), None)
     if key is None:
         raise RefusedError("the approval was not signed by an enrolled key")
@@ -641,7 +650,73 @@ class WrongSecurityKey(RefusedError):
         )
 
 
-def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) -> str:
+def _process_identity(pid: int) -> tuple[int, int]:
+    """Parent and start time (fields 4 and 22). The command can contain closing parentheses."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        fields = handle.read().rsplit(b")", 1)[1].split()
+    return int(fields[1]), int(fields[19])
+
+
+def _descendants(root: int, stack: contextlib.ExitStack) -> list[int]:
+    """Pin descendants before signaling anything. The caller owns the descriptors through stack."""
+    parents: dict[int, list[tuple[int, int]]] = {}
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return []
+    for name in names[:65536]:
+        try:
+            pid = int(name)
+            parent, started = _process_identity(pid)
+            parents.setdefault(parent, []).append((pid, started))
+        except (OSError, IndexError, ValueError):
+            continue
+    found: list[int] = []
+    todo = [root]
+    while todo and len(found) < 4096:
+        parent = todo.pop()
+        for child, started in parents.get(parent, []):
+            try:
+                fd = os.pidfd_open(child)
+                stack.callback(os.close, fd)
+                # Reject a changed process between the /proc scan and pidfd_open.
+                if _process_identity(child) != (parent, started):
+                    continue
+            except (OSError, IndexError, ValueError):
+                continue
+            found.append(fd)
+            todo.append(child)
+            if len(found) == 4096:
+                break
+    return found
+
+
+def _kill_signer(proc: subprocess.Popen[bytes], group: bool) -> None:
+    """Stop the private dialog group and pinned processes, then bound the wait for their pipes."""
+    with contextlib.ExitStack() as stack:
+        targets: list[int] = []
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            if not group:  # the terminal signer shares our foreground group
+                with contextlib.suppress(OSError):
+                    fd = os.pidfd_open(proc.pid)
+                    stack.callback(os.close, fd)
+                    targets.append(fd)
+            targets.extend(_descendants(proc.pid, stack))
+        if group:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        for fd in targets:  # also covers a helper that left the dialog group
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+    # The signer itself is our unreaped child, so its PID cannot be reused yet: a direct kill is safe and covers a
+    # system without pidfd support in terminal mode.
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.communicate(timeout=2)
+
+
+def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str], timeout: float = 300) -> str:
     """Ask ssh-keygen to sign. The private key (or sk key handle) is named by path and never opened here. The message
     goes in on standard input and the signature comes back on standard output, so no file stands between the text that
     was decided and the text that is signed. For a hardware key this is where the key blinks and waits for a touch."""
@@ -651,12 +726,17 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
     child["PATH"] = "/usr/bin:/bin"
     tail = bytearray()
     try:
+        # With a dialog (askpass forced) nothing reads the terminal, so the signer gets its own process group and a
+        # timeout kills the whole group. With a terminal prompt it must stay in the terminal's foreground group (a
+        # background group is stopped when it reads the PIN), and a timeout kills the signer's descendants instead.
+        group = child.get("SSH_ASKPASS_REQUIRE") == "force"
         proc = subprocess.Popen(  # noqa: S603 - absolute system tool, fixed arguments
             [ssh_keygen(), "-Y", "sign", "-f", key_path, "-n", namespace],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=child,
+            process_group=0 if group else None,
         )
         stderr = proc.stderr
         if stderr is None:
@@ -679,10 +759,9 @@ def sign(key_path: str, payload: bytes, namespace: str, env: Mapping[str, str]) 
         reader = threading.Thread(target=copy_stderr, daemon=True)
         reader.start()
         try:
-            stdout, _ = proc.communicate(input=payload, timeout=300)
+            stdout, _ = proc.communicate(input=payload, timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            _kill_signer(proc, group)
             raise
         finally:
             reader.join(timeout=2)

@@ -76,6 +76,7 @@ agents:
   codex:
     name: Codex
     kind: codex
+    model: gpt-6.3-astra
     role: Research, plans, specified implementation when weekly Claude pace is 0.9x or higher, and adversarial review of risky changes.
     limits: {weekly_window: "Pro weekly percent used, read from the session files; there is no five-hour quota gate"}
     strengths:
@@ -310,7 +311,7 @@ shapes:
     description: A small pull request with an exact change.
     prefer: [claude-haiku]
     fallback: [claude-sonnet]
-    reviewer: [claude-sonnet]
+    reviewer: [claude-sonnet, codex]
   security-sensitive-design:
     description: A design whose mistakes expose a secret or widen access.
     prefer: [claude-lead]

@@ -1,0 +1,1163 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Owner-signed exemptions for the dispatch guard (#1084): the narrow way to say "this one false positive is fine".
+
+The file is `~/.config/safo/exemptions.yaml` (`$SAFO_EXEMPTIONS` names another absolute path). Each entry
+exempts ONE guard rule for ONE scope (an exact brief digest, an issue reference, or a literal substring of the brief)
+until a date at most 30 days ahead. The file also holds a manifest: a generation number and the identifiers (full
+SHA-256 of every field) of the live entries, signed by an enrolled approval key. An entry counts only when its
+identifier is in a manifest whose signature verifies, so a file edited by anything else grants nothing, and an entry
+copied back after `remove`, or an older file put back, is not in (or is older than) the current manifest.
+
+State beside the file (`exemptions.state`, JSON, mode 0600) pins the highest generation the guard has seen and lists the
+one-shot entries already used. A manifest older than the pin makes the file fail closed.
+
+Fail closed, never silent: a file or state that cannot be read or does not parse exempts nothing and says so; an entry
+that is expired, outside the manifest, for an unknown rule or for a rule that can never be exempted is ignored and
+logged. No message made here carries a value from the file, only fixed words and positions.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from safo import hooks
+from safo.errors import ConfigError
+from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
+from safo.guardlog import RULE_IDS, config_dir
+
+PURPOSE = "safo-exemption-v1"
+MANIFEST_PURPOSE = "safo-exemption-manifest-v1"
+BRIEF_PURPOSE = "safo-exemption-brief-v1"
+USE_PURPOSE = "safo-exemption-use-v1"
+FILE_NAME = "exemptions.yaml"
+ENV_PATH = "SAFO_EXEMPTIONS"
+MAX_FILE_BYTES = 262_144
+MAX_STATE_BYTES = 262_144
+# The key prompt at use runs inside the guard hook, whose host timeout is 20 s (safo.hooks.GUARD_TIMEOUT_SECONDS):
+# lookups stop at 17 s, the decision is due at 18 s (written by then or not at all), and a key touch may run to 17 s
+# (safo.modes.hooks.touch_point), which leaves a second to check the signature and write the decision. The prompt
+# never runs longer than TOUCH_SECONDS, is not started with less than TOUCH_MIN_SECONDS left, and always stops
+# TOUCH_MARGIN_SECONDS before the touch deadline. The key scan and every other step before the prompt count against
+# the same window.
+TOUCH_SECONDS = 15.0
+TOUCH_MIN_SECONDS = 5.0
+TOUCH_MARGIN_SECONDS = 0.5
+MAX_ENTRIES = 64  # live (not yet expired) entries
+MAX_ROWS = 256  # every row, expired ones included, until the next add or remove prunes them
+MAX_SUBSTRING = 200
+MAX_REASON = 300
+MAX_DAYS = 30
+MAX_GENERATION = 10**9
+SIGNATURE_BYTES = 4096
+MATCH_KINDS = ("digest", "issue", "substring")
+TOP_KEYS = {"version", "exemptions", "manifest"}
+ENTRY_KEYS = {"rule", "match", "value", "reason", "expires", "created", "created_by", "nonce"}
+MANIFEST_KEYS = {"generation", "idents", "signature"}
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_NONCE = re.compile(r"[0-9a-f]{32}")
+_CREATOR = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+# The two paid-use rules can be exempted for ONE exact brief (a digest scope), and every use needs its own key touch
+# (a use token, see find_use_token). Every other rule that nothing may exempt is listed in NEVER_EXEMPT.
+DIGEST_ONLY = (GEMINI_PAID, GEMINI_MATERIAL)
+# Rules that no entry can ever exempt: the rest of the guard's always-block set (an unavailable or missing approval),
+# plus the rules that stand in for an approval check: the maintainer's recorded OK for a gated model, a model the
+# guard cannot name (which might be a gated one), and a missing model (which may be one too).
+NEVER_EXEMPT = (
+    *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
+    hooks.APPROVAL,
+    hooks.UNKNOWN_MODEL,
+    hooks.NO_MODEL,
+)
+EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
+
+EXPIRED = "expired"
+NOTICE_INVALID = (
+    "SAFO exemptions: the exemptions file is unreadable or invalid, so no exemption applies (run safo exempt list)"
+)
+NOTICE_STATE = (
+    "SAFO exemptions: the exemptions state file is unreadable or invalid, so no exemption applies "
+    "(run safo exempt list)"
+)
+NOTICE_ROLLED_BACK = (
+    "SAFO exemptions: the exemptions file is older than one the guard has already seen (rolled back or restored), "
+    "so no exemption applies (run safo exempt list)"
+)
+NOTICE_MANIFEST = "SAFO exemptions: the signed manifest of the exemptions file does not verify, so no exemption applies"
+NOTICE_NEEDS_TOUCH = (
+    "SAFO exemptions: rule {} has a one-shot exemption for this dispatch, which needs a fresh key touch at the "
+    "moment it is used; none was given (no prompt could be shown, it was cancelled, or it timed out), so it does not "
+    "apply"
+)
+NOTICE_IGNORED = "SAFO exemptions: {} entr{} in the exemptions file ignored (run safo exempt list)"
+NOTICE_EXEMPTED = "SAFO exemptions: rule {} allowed by an owner-signed exemption"
+NOTICE_TIME = "SAFO exemptions: ran out of time checking a signature, so none applies"
+NOTICE_SAVE = "SAFO exemptions: the exemptions state could not be saved, so no exemption applies"
+FILE_WRITE_DENIAL = (
+    "safo exemptions: this call would change the owner's guard exemptions files; only the owner changes them, at a "
+    "terminal, with safo exempt, so the call is denied"
+)
+DENIAL_CODE = "exemption-write"  # the guard diagnostic of that denial
+
+
+class ExemptionFileError(ValueError):
+    """The file as a whole cannot be trusted; the message is fixed text, never a value from the file."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Entry:
+    rule: str
+    match: str
+    value: str
+    reason: str
+    expires: dt.date
+    created: dt.date
+    created_by: str
+    nonce: str
+    position: int = 0
+
+    def payload(self) -> str:
+        from safo import geminisign
+
+        return geminisign.canonical(
+            {
+                "version": 1,
+                "purpose": PURPOSE,
+                "rule": self.rule,
+                "match": self.match,
+                "value": self.value,
+                "reason": self.reason,
+                "expires": self.expires.isoformat(),
+                "created": self.created.isoformat(),
+                "created_by": self.created_by,
+                "nonce": self.nonce,
+            }
+        )
+
+    @property
+    def ident(self) -> str:
+        """The full SHA-256 of every signed field: what a manifest lists."""
+        return hashlib.sha256(self.payload().encode("ascii")).hexdigest()
+
+    @property
+    def short(self) -> str:
+        return self.ident[:12]
+
+
+@dataclasses.dataclass(frozen=True)
+class Manifest:
+    generation: int
+    idents: tuple[str, ...]
+    signature: str = ""
+
+    def payload(self) -> str:
+        from safo import geminisign
+
+        return geminisign.canonical(
+            {
+                "version": 1,
+                "purpose": MANIFEST_PURPOSE,
+                "generation": self.generation,
+                "idents": sorted(self.idents),
+            }
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Loaded:
+    entries: tuple[Entry, ...] = ()  # the entries that may apply (the manifest signature is still unchecked)
+    everything: tuple[Entry, ...] = ()  # every entry that parsed, ignored ones too (for list and remove)
+    ignored: tuple[tuple[int, str], ...] = ()  # (position, fixed reason) of each entry left out of `entries`
+    file_problem: str = ""  # file-level: nothing applies
+    present: bool = False
+    manifest: Manifest | None = None
+
+    @property
+    def problems(self) -> tuple[str, ...]:
+        return tuple(f"entry {number}: {why}, ignored" for number, why in self.ignored)
+
+
+@dataclasses.dataclass(frozen=True)
+class State:
+    generation: int = 0
+    present: bool = dataclasses.field(default=False, compare=False)  # the state file existed when it was read
+
+
+def default_path(env: Mapping[str, str]) -> Path | None:
+    given = env.get(ENV_PATH, "")
+    if given:
+        path = Path(given)
+        return path if path.is_absolute() and "\x00" not in given else None
+    folder = config_dir(env)
+    return folder / FILE_NAME if folder else None
+
+
+def state_path(path: Path) -> Path:
+    """`exemptions.state` beside `exemptions.yaml`."""
+    return path.with_suffix(".state")
+
+
+def backup_dir(path: Path) -> Path:
+    """`exemptions.bak/` beside `exemptions.yaml`: a 0700 directory of 0600 files."""
+    return path.with_suffix(".bak")
+
+
+def _date(value: object) -> dt.date:
+    if type(value) is dt.date:
+        return value
+    if type(value) is not str or _DATE.fullmatch(value) is None:
+        raise ExemptionFileError("a date is not an ISO date (YYYY-MM-DD)")
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        raise ExemptionFileError("a date is not a real date") from None
+
+
+_DEFAULT_IGNORABLE = (
+    0x034F,
+    0x061C,
+    0x115F,
+    0x1160,
+    0x17B4,
+    0x17B5,
+    0x3164,
+    0xFFA0,
+    *range(0x180B, 0x1810),
+    *range(0xFE00, 0xFE10),
+    *range(0xE0100, 0xE01F0),
+)
+
+
+def _hidden(char: str) -> bool:
+    """A character that can hide or reorder text on screen: format controls (bidi marks, zero-width and joiners),
+    default-ignorable fillers and variation selectors, and the line and paragraph separators (U+0085, U+2028,
+    U+2029)."""
+    import unicodedata
+
+    return (
+        unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs")
+        or ord(char) in _DEFAULT_IGNORABLE
+        or ord(char) == 0x85
+    )
+
+
+def _text(value: object, name: str, limit: int, *, allow_empty: bool = False) -> str:
+    if type(value) is not str or len(value) > limit or (not value and not allow_empty):
+        raise ExemptionFileError(f"{name} is missing, not text, empty or too long")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ExemptionFileError(f"{name} holds a control character")
+    if any(_hidden(c) for c in value):
+        raise ExemptionFileError(f"{name} holds an invisible, direction-control or line-separator character")
+    return value
+
+
+def _parse_entry(raw: object, position: int) -> Entry:
+    if type(raw) is not dict:
+        raise ExemptionFileError(f"entry {position} is not a mapping")
+    if set(raw) - ENTRY_KEYS:
+        raise ExemptionFileError(f"entry {position} has an unknown key")
+    if ENTRY_KEYS - set(raw):
+        raise ExemptionFileError(f"entry {position} lacks a required key (expires is required)")
+    match = raw["match"]
+    if match not in MATCH_KINDS:
+        raise ExemptionFileError(f"entry {position}: match must be digest, issue or substring")
+    value = _text(raw["value"], f"entry {position}: value", MAX_SUBSTRING)
+    if match == "digest" and _HEX64.fullmatch(value) is None:
+        raise ExemptionFileError(f"entry {position}: a digest is 64 lowercase hex characters")
+    if match == "issue":
+        from safo import tracking
+
+        if tracking.GITHUB_REF.fullmatch(value) is None:
+            raise ExemptionFileError(f"entry {position}: an issue is OWNER/REPO#N")
+    if match == "substring" and not value.strip():
+        raise ExemptionFileError(f"entry {position}: a substring is not blank")
+    rule = _text(raw["rule"], f"entry {position}: rule", 64)
+    creator = _text(raw["created_by"], f"entry {position}: created_by", 64)
+    if _CREATOR.fullmatch(creator) is None:
+        raise ExemptionFileError(f"entry {position}: created_by is one plain lowercase name")
+    nonce = raw["nonce"]
+    if type(nonce) is not str or _NONCE.fullmatch(nonce) is None:
+        raise ExemptionFileError(f"entry {position}: nonce is 32 lowercase hex characters")
+    return Entry(
+        rule=rule,
+        match=match,
+        value=value,
+        reason=_text(raw["reason"], f"entry {position}: reason", MAX_REASON),
+        expires=_date(raw["expires"]),
+        created=_date(raw["created"]),
+        created_by=creator,
+        nonce=nonce,
+        position=position,
+    )
+
+
+def _parse_manifest(raw: object) -> Manifest:
+    if type(raw) is not dict or set(raw) != MANIFEST_KEYS:
+        raise ExemptionFileError("the manifest must hold exactly generation, idents and signature")
+    generation, idents, signature = raw["generation"], raw["idents"], raw["signature"]
+    if type(generation) is not int or not 1 <= generation <= MAX_GENERATION:
+        raise ExemptionFileError("the manifest generation is not a positive whole number")
+    if (
+        type(idents) is not list
+        or len(idents) > MAX_ROWS
+        or any(type(i) is not str or _HEX64.fullmatch(i) is None for i in idents)
+        or len(set(idents)) != len(idents)
+    ):
+        raise ExemptionFileError("the manifest idents are not a list of distinct 64-character hex identifiers")
+    if type(signature) is not str or not signature or len(signature) > SIGNATURE_BYTES:
+        raise ExemptionFileError("the manifest signature is missing, not text or too long")
+    return Manifest(generation, tuple(idents), signature)
+
+
+def parse(text: str, today: dt.date) -> Loaded:
+    """Entries from the file's text. A structural problem anywhere returns `file_problem`, and no entry applies. A
+    problem with one entry's meaning (expired, unknown or never-exempt rule, dated too far ahead, not in the manifest)
+    drops that entry and is listed in `problems`; the manifest signature is checked later, only when an entry could
+    apply."""
+    from safo.schema import _safe_load
+
+    try:
+        data = _safe_load(text, "exemptions file")
+    except (ConfigError, ValueError, UnicodeError):  # an impossible date (2026-13-45) is a ValueError from the loader
+        return Loaded(
+            file_problem="the file is not valid YAML, or repeats a key, or uses an alias or anchor, or has an "
+            "impossible date",
+            present=True,
+        )
+    if (
+        type(data) is not dict
+        or not {"version", "exemptions"} <= set(data)
+        or set(data) - TOP_KEYS
+        or type(data["version"]) is not int
+        or data["version"] != 1
+    ):
+        return Loaded(
+            file_problem="the top level must be version: 1, exemptions: [...] and the signed manifest", present=True
+        )
+    rows = data["exemptions"]
+    if type(rows) is not list or len(rows) > MAX_ROWS:
+        return Loaded(file_problem=f"exemptions must be a list of at most {MAX_ROWS} entries", present=True)
+    manifest: Manifest | None = None
+    try:
+        parsed = [_parse_entry(row, number) for number, row in enumerate(rows, 1)]
+        if "manifest" in data:
+            manifest = _parse_manifest(data["manifest"])
+    except ExemptionFileError as err:
+        return Loaded(file_problem=str(err), present=True)
+    if sum(1 for e in parsed if e.expires >= today) > MAX_ENTRIES:
+        return Loaded(file_problem=f"the file holds more than {MAX_ENTRIES} live entries", present=True)
+    if parsed and manifest is None:
+        return Loaded(file_problem="entries need a signed manifest, and there is none", present=True)
+    keys = [(e.rule, e.match, e.value) for e in parsed]
+    if len(set(keys)) != len(keys) or len({e.ident for e in parsed}) != len(parsed):
+        return Loaded(file_problem="two entries repeat the same rule, match and value", present=True)
+    entries: list[Entry] = []
+    ignored: list[tuple[int, str]] = []
+    for entry in parsed:
+        why = problem_with(entry, today, manifest)
+        if why:
+            ignored.append((entry.position, why))
+        else:
+            entries.append(entry)
+    return Loaded(tuple(entries), tuple(parsed), tuple(ignored), "", True, manifest)
+
+
+def problem_with(entry: Entry, today: dt.date, manifest: Manifest | None) -> str:
+    """Why an entry that parsed cannot apply today, in fixed words, or "" when nothing is wrong with it."""
+    if entry.rule not in RULE_IDS:
+        return "unknown rule"
+    if entry.rule in NEVER_EXEMPT:
+        return "this rule can never be exempted"
+    if entry.rule in DIGEST_ONLY and entry.match != "digest":
+        return "this rule is exempted for one exact brief only (a digest scope)"
+    if entry.created > today:
+        return "created in the future"
+    if entry.expires < entry.created:
+        return "expires before it was created"
+    if entry.expires < today:
+        return EXPIRED
+    if entry.expires > today + dt.timedelta(days=MAX_DAYS) or entry.expires > entry.created + dt.timedelta(
+        days=MAX_DAYS
+    ):
+        return f"expires more than {MAX_DAYS} days ahead"
+    if manifest is None or entry.ident not in manifest.idents:
+        return "not in the signed manifest"
+    return ""
+
+
+def _read_checked(path: Path, limit: int, what: str) -> bytes:
+    from safo.trust import TooLargeError, read_trusted_regular_file
+
+    try:
+        return read_trusted_regular_file(path, limit)
+    except TooLargeError:
+        raise ExemptionFileError(f"the {what} is larger than the size limit") from None
+    except (ConfigError, OSError):
+        raise ExemptionFileError(
+            f"the {what} cannot be read, or is not a regular file owned by you and closed to others"
+        ) from None
+
+
+def load(path: Path | None, today: dt.date) -> Loaded:
+    """The whole file's state. An absent file is `present=False` and silent; anything else wrong is a problem."""
+    if path is None:
+        return Loaded(file_problem="no exemptions path could be worked out", present=True)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return Loaded()
+    except OSError:
+        return Loaded(file_problem="the file cannot be read", present=True)
+    try:
+        text = _read_checked(path, MAX_FILE_BYTES, "file").decode("utf-8")
+    except ExemptionFileError as err:
+        return Loaded(file_problem=str(err), present=True)
+    except UnicodeError:
+        return Loaded(file_problem="the file is not UTF-8 text", present=True)
+    return parse(text, today)
+
+
+def load_state(path: Path) -> State:
+    """The pinned generation (the highest manifest generation seen). An absent state file is the empty state; a
+    damaged one raises."""
+    from safo.bounded import loads
+
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return State()
+    except OSError:
+        raise ExemptionFileError("the state file cannot be read") from None
+    raw = _read_checked(path, MAX_STATE_BYTES, "state file")
+    try:
+        data = loads(raw, MAX_STATE_BYTES)
+    except (ValueError, UnicodeError):
+        raise ExemptionFileError("the state file is not valid JSON") from None
+    if (
+        type(data) is not dict
+        or set(data) != {"version", "generation"}
+        or type(data["version"]) is not int
+        or data["version"] != 1
+        or type(data["generation"]) is not int
+        or not 0 <= data["generation"] <= MAX_GENERATION
+    ):
+        raise ExemptionFileError("the state file has the wrong shape")
+    return State(data["generation"], True)
+
+
+def save_state(path: Path, state: State, *, deadline: float | None = None) -> None:
+    from safo.guardlog import write_text
+
+    text = json.dumps({"version": 1, "generation": state.generation}, sort_keys=True)
+
+    def check_deadline() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("exemption state deadline expired")
+
+    check_deadline()  # the lock or the read under it may have blocked
+    write_text(path, text + "\n", 0o600, before_replace=check_deadline, check_dir=False)
+
+
+def needs_state(loaded: Loaded, path: Path | None = None) -> bool:
+    """Whether a missing state file must stop every exemption: the file has moved past its first generation, or a
+    backup directory exists beside it (an older signed file may be waiting there), so a deleted state file would
+    otherwise hide a newer generation or a rollback. (A one-shot entry no longer matters here: its use is proved by a
+    key touch and a token, not by anything in the state file.)"""
+    manifest = loaded.manifest
+    if manifest is None:
+        return False
+    if path is not None and os.path.lexists(backup_dir(path)):
+        return True
+    return manifest.generation > 1
+
+
+def pin(path: Path, generation: int, *, create: bool = False, deadline: float | None = None) -> None:
+    """Under a lock: raise the pinned generation to `generation` (never lower it). ExemptionFileError when the state
+    is damaged or the pin is already higher than `generation` (a rolled-back file). A missing state file is created
+    only when `create` is set (the owner's commands, or a first-generation file)."""
+    from safo.guardlog import file_lock
+
+    with file_lock(path.with_name(path.name + ".lock"), check_dir=False):
+        current = load_state(path)
+        if not current.present and not create:
+            raise ExemptionFileError("the state file is missing")
+        if generation < current.generation:
+            raise ExemptionFileError("the file is older than the pinned generation")
+        updated = State(max(current.generation, generation))
+        if updated != current or not current.present:
+            save_state(path, updated, deadline=deadline)
+
+
+# -- the key touch at use: one-shot exemptions (asked for by the guard; nothing is written to disk) -------------
+
+
+def use_payload(*, rule: str, value: str, entry: str, request: str, nonce: str, issued: int) -> str:
+    """What a use touch signs, for ONE dispatch: the rule, the scope value, the entry's identifier, the exact request
+    digest, a fresh nonce and the time. A different purpose string keeps it apart from an entry, a manifest and a
+    model approval."""
+    from safo import geminisign
+
+    return geminisign.canonical(
+        {
+            "version": 1,
+            "purpose": USE_PURPOSE,
+            "rule": rule,
+            "value": value,
+            "entry": entry,
+            "request": request,
+            "nonce": nonce,
+            "issued": issued,
+        }
+    )
+
+
+class TouchRefused(Exception):
+    """The key prompt was not shown, and why (another prompt is showing, no safe place for its lock): a denial."""
+
+
+def touched(
+    entry: Entry,
+    request: str,
+    now: dt.datetime,
+    touch: Callable[[str, str, float], str | None] | None,
+    verify: Callable[..., Any] | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """Ask the owner for a key touch that signs THIS dispatch, and check the answer at once, in this process. The
+    signature binds the rule, the scope value, the entry, the exact request, a fresh nonce and the time, so it cannot
+    be used for anything else, and it is never written anywhere. None when the touch was given and verified; otherwise
+    the reason (possibly empty): no way to ask, no time to ask, a refusal, a crash or a signature that does not verify.
+    The signature is in its own namespace, so no model approval or manifest signature can stand in for it."""
+    if touch is None:
+        return ""
+    left = TOUCH_SECONDS
+    deadline = kwargs.get("deadline")
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining < TOUCH_MIN_SECONDS:
+            return "there was too little time left to ask"
+        left = min(TOUCH_SECONDS, remaining - TOUCH_MARGIN_SECONDS)
+    payload = use_payload(
+        rule=entry.rule,
+        value=entry.value,
+        entry=entry.ident,
+        request=request,
+        nonce=secrets.token_hex(16),
+        issued=int(now.timestamp()),
+    )
+    label = f"{entry.rule} once digest: {entry.value[:60]} | entry {entry.short} | request {request[:12]}"
+    try:
+        armor = touch(payload, label, left)
+    except TouchRefused as why:
+        return str(why)
+    except Exception:
+        return ""
+    if type(armor) is not str or not armor:
+        return ""
+    from safo import geminisign
+
+    wanted = {k: v for k, v in kwargs.items() if k != "now"}
+    ok = signature_ok(
+        payload, armor, verify, now=dt.datetime.now(dt.UTC), namespace=geminisign.EXEMPT_USE_NAMESPACE, **wanted
+    )
+    return None if ok else ""
+
+
+def brief_digest(prompt: str, model: str = "", subagent_type: str = "") -> str:
+    """The digest an entry's `digest` scope names: SHA-256, as lowercase hex, of the prompt, the model and the subagent
+    type exactly as the dispatch carries them (an absent field is the empty string), so one digest is one exact
+    dispatch. The three are joined as length-prefixed UTF-8, so no text in one can pass for another."""
+    parts = (BRIEF_PURPOSE, prompt, model, subagent_type)
+    blob = b"".join(len(raw).to_bytes(8, "big") + raw for raw in (p.encode("utf-8", "surrogatepass") for p in parts))
+    return hashlib.sha256(blob).hexdigest()
+
+
+def applies(entry: Entry, prompt: str, model: str = "", subagent_type: str = "") -> bool:
+    """Whether the entry's scope covers this brief. A literal compare in every case; no pattern is ever compiled."""
+    if entry.match == "digest":
+        return brief_digest(prompt, model, subagent_type) == entry.value
+    if entry.match == "substring":
+        return entry.value in prompt
+    from safo import tracking
+
+    ref = tracking.parse(prompt)
+    return ref is not None and ref.tracker == "github" and ref.text == entry.value
+
+
+def signature_ok(
+    payload: str,
+    armor: str,
+    verify: Callable[..., Any] | None = None,
+    *,
+    deadline: float | None = None,
+    now: dt.datetime | None = None,
+    namespace: str | None = None,
+) -> bool:
+    """Require an enrolled hardware key and user presence for both manifests and per-dispatch signatures."""
+    from safo import gemini, geminisign
+
+    check = verify or geminisign.verify
+    trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
+    extra: dict[str, Any] = {}
+    if deadline is not None:
+        extra["deadline"] = deadline
+    if now is not None:
+        extra["now"] = now
+    try:
+        signer = check(
+            trust,
+            payload.encode("ascii"),
+            armor,
+            namespace=namespace or geminisign.MODEL_APPROVAL_NAMESPACE,
+            **extra,
+        )
+    except (gemini.RefusedError, OSError, ValueError, UnicodeError):
+        return False
+    # The shared approval roster also permits opted-in software keys. Exemptions never do.
+    return (
+        isinstance(signer, geminisign.Verified)
+        and signer.key_type in geminisign.HARDWARE_TYPES
+        and signer.hardware
+        and signer.user_present is True
+    )
+
+
+def manifest_ok(manifest: Manifest | None, verify: Callable[..., Any] | None = None, **kwargs: Any) -> bool:
+    return manifest is not None and signature_ok(manifest.payload(), manifest.signature, verify, **kwargs)
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    verdict: hooks.Verdict
+    exempted: tuple[str, ...] = ()
+    notices: tuple[tuple[str, str], ...] = ()  # (visible text, log diagnostic)
+
+
+def _fail(verdict: hooks.Verdict, notices: list[tuple[str, str]], text: str) -> Outcome:
+    notices.append((text, "exemption-ignored"))
+    return Outcome(verdict, (), tuple(notices))
+
+
+def apply(
+    verdict: hooks.Verdict,
+    prompt: str,
+    env: Mapping[str, str],
+    today: dt.date,
+    *,
+    deadline: float | None = None,
+    verify: Callable[..., Any] | None = None,
+    path: Path | None = None,
+    model: str = "",
+    subagent_type: str = "",
+    now: dt.datetime | None = None,
+    touch: Callable[[str, str, float], str | None] | None = None,
+    touch_deadline: float | None = None,
+) -> Outcome:
+    """Remove from `verdict` the rules an owner-signed entry exempts. Does nothing, and costs nothing, for a clean
+    verdict. A rule that can never be exempted, or an approval gate that would deny, leaves the whole verdict alone.
+    Every failure leaves it alone too."""
+    rules = verdict.rules
+    if not rules:
+        return Outcome(verdict)
+    if verdict.gate_block_deny or verdict.gate_warn_deny or verdict.key_approval_blocking or verdict.policy_invalid:
+        return Outcome(verdict)  # the approval gate would deny: nothing here may stand in for it
+    if any(rule in NEVER_EXEMPT for rule in rules):
+        return Outcome(verdict)
+    where = path if path is not None else default_path(env)
+    loaded = load(where, today)
+    notices: list[tuple[str, str]] = []
+    if loaded.file_problem:
+        return _fail(verdict, notices, NOTICE_INVALID)
+    shown = [
+        item for item in loaded.ignored if item[1] != EXPIRED
+    ]  # an expired entry is not news: count live ones only
+    if shown:
+        count = len(shown)
+        notices.append((NOTICE_IGNORED.format(count, "y" if count == 1 else "ies"), "exemption-ignored"))
+    matches: dict[str, Entry] = {}
+    for rule in rules:
+        found = next((e for e in loaded.entries if e.rule == rule and applies(e, prompt, model, subagent_type)), None)
+        if found is not None:
+            matches[rule] = found
+    if not matches or where is None or loaded.manifest is None:
+        return Outcome(verdict, (), tuple(notices))
+    if deadline is not None and time.monotonic() >= deadline:
+        return _fail(verdict, notices, NOTICE_TIME)
+    kwargs: dict[str, Any] = {"now": dt.datetime.now(dt.UTC)}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if not manifest_ok(loaded.manifest, verify, **kwargs):
+        return _fail(verdict, notices, NOTICE_MANIFEST)
+    saved = state_path(where)
+    try:
+        state = load_state(saved)
+    except ExemptionFileError:
+        return _fail(verdict, notices, NOTICE_STATE)
+    if not state.present and needs_state(loaded, where):
+        return _fail(verdict, notices, NOTICE_STATE)  # a deleted state file must not reset the pin or a used entry
+    if loaded.manifest.generation < state.generation:
+        return _fail(verdict, notices, NOTICE_ROLLED_BACK)
+    covered = set(matches)
+    uncovered = [rule for rule in rules if rule not in covered]
+    one_shot = [rule for rule in rules if rule in covered and rule in DIGEST_ONLY]
+    if one_shot and uncovered:
+        covered -= set(one_shot)  # a dispatch still denied for another rule must not use a token up
+        one_shot = []
+    if one_shot:
+        request = brief_digest(prompt, model, subagent_type)
+        at = now or dt.datetime.now(dt.UTC)
+        later: dict[str, Any] = {}
+        if touch_deadline is not None:
+            later["deadline"] = touch_deadline  # a long touch is checked against its own deadline, not the lookups'
+        elif "deadline" in kwargs:
+            later["deadline"] = kwargs["deadline"]
+        for rule in one_shot:  # all or nothing: the first refused touch leaves every one-shot rule denied
+            why = touched(matches[rule], request, at, touch, verify, **later)
+            if why is not None:
+                notices.append((NOTICE_NEEDS_TOUCH.format(rule) + (f" ({why})" if why else ""), "exemption-ignored"))
+                covered -= set(one_shot)
+                break
+    if not covered:
+        return Outcome(verdict, (), tuple(notices))
+    try:
+        pin(
+            saved,
+            loaded.manifest.generation,
+            create=not needs_state(loaded, where),
+            deadline=touch_deadline if touch_deadline is not None else deadline,
+        )
+    except (ExemptionFileError, OSError, TimeoutError):
+        return _fail(verdict, notices, NOTICE_SAVE)
+    remaining = [i for i, rule in enumerate(rules) if rule not in covered]
+    exempted = tuple(rule for rule in rules if rule in covered)
+    if not remaining:
+        kept = dataclasses.replace(verdict, rules=(), reasons=())
+    elif len(verdict.reasons) == len(rules):
+        kept = dataclasses.replace(
+            verdict,
+            rules=tuple(rules[i] for i in remaining),
+            reasons=tuple(verdict.reasons[i] for i in remaining),
+        )
+    else:
+        return Outcome(verdict, (), tuple(notices))  # reasons that do not line up with rules: no partial change
+    notices.append((NOTICE_EXEMPTED.format(", ".join(exempted)), "exempted"))
+    return Outcome(kept, exempted, tuple(notices))
+
+
+# -- refusing agent writes to the files ----------------------------------------------------------------------------
+
+WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+# One plain read of one literal path: no glob, variable, redirect or second command can ride along.
+_PLAIN_READ = re.compile(
+    r"(?:cat|head|tail|less|stat|wc|ls)(?: +-[A-Za-z0-9]+(?: +[0-9]+)?)* +(?:~/)?[^\s;&|<>`$()\\'\"*?\[\]{}~!]+"
+)
+# Spellings of the config directory or the files in it, found in the command text (quotes, backslashes and spaces
+# removed first): a glob or variable segment under .config, and a cd into .config, are refused on their own.
+_CONFIG_FILE = re.compile(r"/(?!exemptions)[A-Za-z0-9_][A-Za-z0-9._-]*")
+_USER_HOME = re.compile(r"~[^/]")
+_PROTECTED_NAMES = (
+    FILE_NAME,
+    "exemptions.state",
+    "exemptions.bak",
+)  # the lock files carry these as a prefix
+# The text checks below are linear in the command's length (token and substring scans, no nested quantifiers): the
+# same code runs on the first megabyte of an oversized event.
+_SEGMENT = re.compile(r"[;&|\n]")
+_TOKEN = re.compile(r"[^\s;&|]+")
+_GLOB_CHARS = "*?[{$"
+_CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd)\s")
+
+
+def _glob_under_config(command: str) -> bool:
+    """A path token with a glob or variable character after `.config`."""
+    for token in _TOKEN.findall(command):
+        at = token.find(".config")
+        if at >= 0 and any(ch in token[at:] for ch in _GLOB_CHARS):
+            return True
+    return False
+
+
+def _cd_into_config(command: str) -> bool:
+    """A statement that is a cd or pushd and names `.config`."""
+    return any(".config" in seg and _CD_WORD.search(seg) for seg in _SEGMENT.split(command))
+
+
+def _changes_exemptions(squeezed: str) -> bool:
+    """`safo`, then `exempt`, then `add` or `remove` anywhere after it, on text with quotes, backslashes, whitespace
+    and concatenation characters removed. No statement-separator exception and no adjacency (options may sit between
+    the words): a quoted separator or `safo exempt --rule x add` would fool a stricter match. Over-matching text that
+    merely contains these words is accepted; it fails closed."""
+    at = squeezed.find("exempt")
+    return at >= 0 and "safo" in squeezed and ("add" in squeezed[at:] or "remove" in squeezed[at:])
+
+
+def _exempt_glob(loose: str) -> bool:
+    """A path token that says exempt and holds a glob or variable character."""
+    return any(
+        "exempt" in token and any(ch in token for ch in _GLOB_CHARS) for token in re.findall(r"\S{1,4096}", loose)
+    )
+
+
+def _same(candidate: object, targets: list[Path], folder: Path | None) -> bool:
+    if type(candidate) is not str or not candidate or "\x00" in candidate:
+        return False
+    try:
+        real = os.path.realpath(os.path.expanduser(candidate))
+        if any(real == os.path.realpath(target) for target in targets):
+            return True
+        return folder is not None and (real + os.sep).startswith(os.path.realpath(folder) + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def protected_paths(env: Mapping[str, str]) -> tuple[list[Path], Path | None]:
+    """The exemptions file, its state file and lock files, and the backup directory (every path beneath it)."""
+    target = default_path(env)
+    if target is None:
+        return [], None
+    state = state_path(target)
+    files = [target, state, state.with_name(state.name + ".lock"), target.with_name(target.name + ".lock")]
+    return files, backup_dir(target)
+
+
+def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
+    """True when this tool call would change the exemptions file, its state file or its backup directory. Edit-style
+    tools are judged by the resolved path (a symlink to a file counts). A Bash command is judged by its text, with
+    quotes and backslashes removed. Protected names, XDG_CONFIG_HOME, SAFO_EXEMPTIONS and directory references
+    require one plain read of one literal path. A config token naming just one plain child outside the exemptions
+    prefix qualifies only in a single pipeline of allowlisted commands, each optionally wrapped in timeout.
+    The pipeline cannot contain expansions, globs, statement separators or redirects other than descriptor
+    duplication and output to /dev/null. Protected globs and destructive commands targeting normalized config
+    paths, their ancestors through ~/.config or relative .config components are checked independently.
+    This text check can miss spellings. The barrier for entries is the owner's reading of the key
+    prompt and touching the key; the manifest signature makes a hand-made entry worthless. The state file is
+    protected only by these refusals and the owner's permission rules."""
+    files, folder = protected_paths(env)
+    name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return False
+    if name in WRITE_TOOLS:
+        return any(_same(tool_input.get(key), files, folder) for key in ("file_path", "notebook_path", "path"))
+    if name != hooks.BASH_TOOL:
+        return False
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return False
+    return command_writes(command, files, folder, env.get("HOME", "~"))
+
+
+# A write verb or redirect in a command that also says "exempt" (any spelling of the file names, a glob that expands
+# to them, or a script that opens them) is refused: `rm ~/.config/s?fe/exemptions.st*` names no protected file.
+_WRITE_VERB = re.compile(
+    r"(?<![\w.-])(?:rm|mv|cp|ln|tee|truncate|touch|dd|install|shred|unlink|chmod|chown|rsync|mkdir|rmdir|rename|mmv)(?![\w-])"
+    r"|(?<![\w.-])sed\s+(?:-\w*i|--in-place)"
+    r"|(?<![\w.-])perl\s+-\w*i"
+)
+# An interpreter given code on its command line can build any file name at run time: with "exempt" anywhere in the
+# command it is refused whatever else the command says (a known nuisance for `python3 -c 'import safo.exemptions'`).
+_INTERPRETER_CODE = re.compile(
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh)\s+(?:-\w*[ce]\b|--eval|--command)"
+)
+_CONCAT = re.compile(r"[\s\"'\\+,(){}\[\]!^`]")
+_FD_REDIRECT = re.compile(r"(?<![0-9])[0-9]*>&[0-9-]+|(?<![0-9&])[0-9&]*>>?\s*/dev/null")
+_REDIRECT = re.compile(r">>?\s*([^\s;&|<>]*)")
+
+
+def _redirects_into_exempt(text: str) -> bool:
+    """A `>` or `>>` whose target names an exempt file, the config directory or a glob. A log file given by a plain
+    variable (`> "$LOG" 2>&1`) is allowed: refusing it would block every test run that is logged."""
+    for target in _REDIRECT.findall(_FD_REDIRECT.sub(" ", text)):
+        if "exempt" in target or ".config" in target or any(ch in target for ch in "*?[{"):
+            return True
+    return False
+
+
+def _directory_reference(loose: str, squeezed: str, directory: str) -> bool:
+    """Only a literal, single-component file suffix makes a config mention a file reference."""
+    # A mention visible only after concatenation cannot be verified as a literal file token.
+    compact = _CONCAT.sub("", directory)
+    if squeezed.count(compact) > loose.count(directory):
+        return True
+    if directory in loose and not _TOKEN.fullmatch(directory):
+        return True
+    for token in _TOKEN.findall(loose):
+        _, match, suffix = token.partition(directory)
+        if match and (
+            not _CONFIG_FILE.fullmatch(suffix)
+            or ".." in token
+            or _USER_HOME.search(token)
+            or any(ch in token for ch in _GLOB_CHARS)
+        ):
+            return True
+    return False
+
+
+_GLOB = re.compile(r"[*?\[\]{}]")
+_HOME_PREFIX = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+_CONFIG_COMMANDS = {
+    "safo",
+    "safo-cards",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "wc",
+    "ls",
+    "stat",
+    "diff",
+    "sha256sum",
+    "jq",
+}
+_TIMEOUT = re.compile(r"timeout[ \t]+(?:-k[ \t]+[0-9]+[ \t]+)?[0-9]+[ \t]+")
+_CONFIG_REDIRECT = re.compile(r"(?:>&(?:[0-9]+-?|-)|>>?[ \t]*/dev/null)(?=[ \t|]|$)")
+_ANCESTOR_VERB = re.compile(r"(?<![\w.-])(?:tar|unzip|git|sh|bash)(?![\w-])")
+_DELETE = re.compile(r"(?<![\w.-])-delete(?![\w-])")
+_FIND_CMD = re.compile(
+    r"^\s*(?:(?:[A-Za-z_]\w*=\S+|env|sudo|nice|command|nohup|time|ionice|stdbuf|setsid|builtin|"
+    r"timeout\s+\S+)\s+)*(?:/\S*/)?find(?:\s|$)"
+)
+_FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_ACTIONS = _FIND_EXEC | {"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+_SPONGE = re.compile(r"(?<![\w.-])sponge(?![\w-])")
+# Keep interpreters in the destructive path check even when no literal config directory appears.
+_INTERPRETER = re.compile(
+    r"(?<![\w.-])(?:python[0-9.]*|perl|ruby|node|php|bash|sh|zsh|dash|ksh|awk|gawk|mawk|lua|tclsh|osascript)(?![\w-])"
+)
+
+
+def _shell_spans(command: str, separators: str = "|") -> tuple[str, str, list[str]] | None:
+    """Split one command the way the shell reads quotes. Returns (text outside single quotes, text outside any quotes,
+    segments split on unquoted separators), or None for an unbalanced quote or a backslash (fail closed). Inside
+    double quotes `$` and backticks still expand, so they stay in the first text; pipes, globs and separators there do
+    not, so they leave the second (round 4 review, #1108)."""
+    if "\\" in command:
+        return None
+    outside_single: list[str] = []
+    outside_any: list[str] = []
+    segments: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for ch in command:
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"':
+                outside_single.append(ch)
+            # A placeholder keeps a quoted part joined to its word (`>/dev/null"x"` is one target), so redirect and
+            # separator checks see the word the shell builds instead of a shortened one.
+            outside_any.append("x")
+            current.append(ch)
+            continue
+        if ch in "'\"":
+            quote = ch
+            outside_any.append("x")
+            current.append(ch)
+            continue
+        outside_single.append(ch)
+        outside_any.append(ch)
+        if ch in separators:
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if quote:
+        return None
+    segments.append("".join(current))
+    return "".join(outside_single), "".join(outside_any), segments
+
+
+def _config_pipeline(command: str) -> bool:
+    """Require a known read-only command at the start of each segment of one simple pipeline. Interactive programs
+    with a shell escape (less) and in-place editors (yq -i) are not on the list (round 4 review, #1108)."""
+    spans = _shell_spans(command)
+    if spans is None:
+        return False
+    outside_single, outside_any, segments = spans
+    if any(ch in outside_single for ch in "$`") or _GLOB.search(outside_any):
+        return False
+    bare = _CONFIG_REDIRECT.sub(" ", outside_any)
+    if any(ch in bare for ch in ";\r\n&<>"):
+        return False
+    for segment in segments:
+        segment = segment.lstrip(" \t")
+        if wrapper := _TIMEOUT.match(segment):
+            segment = segment[wrapper.end() :]
+        words = re.split(r"[ \t]+", segment, maxsplit=2)
+        if words[0] not in _CONFIG_COMMANDS or words[:2] == ["safo", "exempt"]:
+            return False
+    return True
+
+
+def _glob_component_match(pattern: str, target: str) -> bool:
+    """A shell glob as the shell applies it: one component at a time, never across a slash. `**` may match any depth
+    (globstar), so a pattern holding it falls back to the whole-string match."""
+    parts = pattern.split("/")
+    if any("**" in part for part in parts):
+        return fnmatch.fnmatchcase(target, pattern)
+    names = target.split("/")
+    return len(parts) == len(names) and all(fnmatch.fnmatchcase(n, p) for n, p in zip(names, parts, strict=True))
+
+
+def _protected_token(loose: str, files: list[Path], folder: Path | None, home: str, destructive: bool) -> bool:
+    """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
+    # Even a read-only traversal of an explicit config root can enumerate protected files.
+    find = _FIND_CMD.match(loose)
+    if find:
+        args = loose[find.end() :]
+        words = set(re.split(r"[\s<>]+", args))
+        # The working directory is unknown, so deleting or executing commands on its descendants is unverifiable.
+        if "." in words and words & _FIND_ACTIONS:
+            return True
+        destructive = destructive or bool(words & _FIND_ACTIONS) or any(mark in args for mark in ("--", "$", "`"))
+    elif not destructive and not _GLOB.search(loose):
+        return False
+    base = Path(home) / ".config"
+    config = folder.parent if folder else base / "safo"
+    ancestors = {str(base)}
+    if base in config.parents:
+        for parent in config.parents:
+            ancestors.add(str(parent))
+            if parent == base:
+                break
+    elif config.parent.name and config.parent != Path(home):
+        # A custom config root takes the place of ~/.config.
+        ancestors.add(str(config.parent))
+    targets = ancestors | {str(config), *(str(path) for path in files)}
+    if folder:
+        targets.add(str(folder))
+    else:
+        targets.update(str(config / name) for name in _PROTECTED_NAMES)
+    for match in re.finditer(r"[^\s;&|<>]+", loose):
+        token = match.group()
+        relative = not token.startswith(("/", "~", "$"))
+        if token.startswith(("~", "$")):
+            token = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", token)
+        if destructive or find:
+            normalized = os.path.normpath(token)
+            if normalized in targets or normalized.startswith(str(config) + os.sep):
+                return True
+            # A parent traversal that climbs above the config folder (`rm -rf ~/.config/..`) names an ancestor the
+            # target set does not list, such as the home folder itself (PR 1109 review). Only traversals count, so
+            # `cp notes.txt ~` stays allowed.
+            parts = token.split("/")
+            # Any spelling that climbs out of a .config folder (`~name/.config/..`, a relative `.config/..`) is
+            # refused without resolving it (commit review, #1108).
+            if ".." in parts and ".config" in parts:
+                return True
+            if ".." in parts and (normalized == os.sep or str(config).startswith(normalized.rstrip(os.sep) + os.sep)):
+                return True
+            if relative and ".config" in normalized.split(os.sep):
+                return True
+        if _GLOB.search(token):
+            # A read-only glob is refused only when it can match a protected path itself; matching an ancestor such
+            # as ~/.config (`ls ~/.*`) is a read of nothing protected (round 3 review, #1108).
+            # A destructive command keeps the broad match (fnmatch lets * cross /, which only over-refuses).
+            if destructive:
+                hit = any(fnmatch.fnmatchcase(target, token) for target in targets)
+            else:
+                pool = targets - ancestors - {str(config)}
+                hit = any(_glob_component_match(token, target) for target in pool)
+            if token.startswith(("/", "*", "?", "[", "~/")) and hit:
+                return True
+    return False
+
+
+def _loose_command(command: str) -> str:
+    loose = re.sub(r"[\"'\\]", "", command)
+    # Collapse redundant separators and dot components without losing evidence of parent traversal.
+    return re.sub(r"/(?:\.?/)+", "/", loose)
+
+
+def command_writes(command: str, files: list[Path], folder: Path | None, home: str = "~") -> bool:
+    """The Bash text check on one command string (see writes_exemptions)."""
+    loose = _loose_command(command)
+    squeezed = _CONCAT.sub("", loose)
+    if _changes_exemptions(squeezed):
+        return True
+    if "exempt" in squeezed and _INTERPRETER_CODE.search(loose):
+        return True
+    words = {"XDG_CONFIG_HOME", ENV_PATH, *_PROTECTED_NAMES}
+    directories = {".config/safo"}
+    if folder is not None and folder.parent.name:
+        directories.add(str(folder.parent))
+    if files and folder is not None:
+        words |= {files[0].name, files[1].name, folder.name}
+        words |= {str(p) for p in (*files, folder)}
+    named = any(word in squeezed or _CONCAT.sub("", word) in squeezed or word in loose for word in words)
+    # Keep repository work such as `cp docs/exemptions.md /tmp` outside the protected-name rule.
+    config = any(d in loose or _CONCAT.sub("", d) in squeezed for d in directories)
+    scoped = named or config or _exempt_glob(loose)
+    write_verb = _WRITE_VERB.search(loose) is not None
+    if "exempt" in squeezed and scoped and (write_verb or _redirects_into_exempt(loose)):
+        return True
+    redirect = ">" in loose and ">" in _FD_REDIRECT.sub(" ", loose)
+    write = bool(write_verb or _SPONGE.search(loose) or redirect)
+    interpreter = _INTERPRETER.search(loose) is not None
+    destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
+    spans = _shell_spans(command, "|;&\n") if "find" in loose else None
+    segments = spans[2] if spans and len(spans[2]) <= 256 else [command]
+    if "find" in loose and any(len(seg) >= 4 and _FIND_CMD.match(_loose_command(seg)) for seg in segments):
+        # Keep actions local to their command. If quoting is uncertain or segments exceed 256, check whole command.
+        if spans is None or len(spans[2]) > 256:
+            destructive = True
+        if any(_protected_token(_loose_command(seg), files, folder, home, destructive) for seg in segments):
+            return True
+    elif _protected_token(loose, files, folder, home, destructive or bool(_DELETE.search(loose))):
+        return True
+    directory = config and (
+        not _config_pipeline(command) or any(_directory_reference(loose, squeezed, d) for d in directories)
+    )
+    if named or directory or _glob_under_config(loose) or _cd_into_config(loose):
+        # A parent traversal is not a literal config read, even when the verb is cat.
+        return _PLAIN_READ.fullmatch(command.strip()) is None or (directory and ".." in loose.split("/"))
+    return False
+
+
+_BASH_EVENT = re.compile(r'"tool_name"\s*:\s*"Bash"')
+_U_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+TOO_LARGE_DENIAL = (
+    "safo exemptions: this Bash command was too large to check against the owner's guard exemptions files, and those "
+    "files exist, so it is denied; send a smaller command"
+)
+
+
+def oversized_event_refusal(raw: bytes, env: Mapping[str, str]) -> str:
+    """The denial text for an event over the size cap, or "". A Bash event naming the protected files is denied as a
+    write. Any other oversized Bash event is denied outright while an exemptions file or its state file exists, because
+    only the first megabyte can be read and the rest may name them."""
+    if oversized_event_writes(raw, env):
+        return FILE_WRITE_DENIAL
+    text = raw.decode("utf-8", "replace")
+    if _BASH_EVENT.search(text) is None:
+        return ""
+    files, _ = protected_paths(env)
+    if any(os.path.lexists(path) for path in files[:2]):
+        return TOO_LARGE_DENIAL
+    return ""
+
+
+def oversized_event_writes(raw: bytes, env: Mapping[str, str]) -> bool:
+    """For an event over the size cap, whose JSON cannot be parsed whole: True when its bytes are a Bash event that
+    names the protected files, by the same text check as a parsed command (\\uXXXX escapes are undone first, and
+    quotes and backslashes are squeezed out as always). An oversized event is not read past its first bytes here."""
+    text = raw.decode("utf-8", "replace")
+    if _BASH_EVENT.search(text) is None:
+        return False
+    text = _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    files, folder = protected_paths(env)
+    return command_writes(text, files, folder, env.get("HOME", "~"))

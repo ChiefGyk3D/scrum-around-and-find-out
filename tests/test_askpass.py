@@ -181,3 +181,24 @@ def test_selftest_never_prints_dialog_answer(returncode: int, expected: str, sta
     out, err = io.StringIO(), io.StringIO()
     assert askpass.main(["askpass", "--selftest"], {}, "linux", lambda n: n, runner, out, err) == status
     assert out.getvalue() == expected and err.getvalue() == ""
+
+
+def test_a_title_from_the_caller_replaces_the_default_one() -> None:
+    seen: list[list[str]] = []
+
+    def runner(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "ok\n", "")
+
+    env = {"SAFO_ASKPASS_CONTEXT": "EXEMPTION USE", "SAFO_ASKPASS_TITLE": "SAFO exemption use"}
+    out = io.StringIO()
+    code = askpass.main(
+        ["askpass", "Confirm user presence"],
+        env,
+        "linux",
+        lambda n: n if n == "zenity" else None,
+        runner,
+        out,
+        io.StringIO(),
+    )
+    assert code == 0 and seen[0][seen[0].index("--title") + 1] == "SAFO exemption use"

@@ -128,6 +128,7 @@ RULE_IDS = (
     "unknown-model",
     "approval",
     "approval-unavailable",
+    "approval-required",
     "no-local-step",
     "no-issue",
     "issue-unusable",
@@ -160,6 +161,9 @@ DIAGNOSTICS = (
     "repo-unbound",
     "pace_route_error",  # the pace routing check raised
     "gemini-deny",  # a model-service rule hit (#364): a denial, not a failure
+    "exempted",  # an owner-signed exemption allowed the rules it names (#1084); the row's rules are what was left
+    "exemption-ignored",  # an exemptions file or entry was invalid, unsigned or expired and applied nothing (#1084)
+    "exemption-write",  # a tool call that would change the exemptions file was denied (#1084)
 )
 CHECK_MS_CAP = 600_000  # a recorded check duration above this is not a measurement
 HEALTH = ("healthy", "degraded", "stale", "unknown")
@@ -290,6 +294,7 @@ def finite_time(value: Any) -> bool:
 def valid_record(row: Any) -> bool:
     keys = {"ts", "decision", "mode", "model", "local_reachable", "local_step", "na", "rules", "health", "diagnostic"}
     optional = {
+        "notice_diagnostic",
         "check_ms",
         "class",
         "pace_mode",
@@ -305,6 +310,11 @@ def valid_record(row: Any) -> bool:
         "outage_exception",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
+        return False
+    if "notice_diagnostic" in row and (
+        row["diagnostic"] != "exempted"
+        or row["notice_diagnostic"] not in ("mode", "timeout", "log-write", "probe", "exemption-ignored")
+    ):
         return False
     if "signer" in row and (
         type(row["signer"]) is not str

@@ -34,7 +34,7 @@ from typing import Any
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
 from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
-from safo.cyber_tier import may_use_cyber_tier
+from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsSource, findings
 from safo.guardlog import (
@@ -61,7 +61,28 @@ FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to 
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
-GUARD_TIMEOUT_SECONDS = 10  # room for one lazy re-probe: two requests per endpoint at REPROBE_TIMEOUT_SECONDS
+# The host gives the guard hook this long (the installed settings.json hook `timeout` must be this value). Room for
+# one lazy re-probe (two requests per endpoint at REPROBE_TIMEOUT_SECONDS) and, for a one-shot exemption, a key
+# touch of up to 15 s (safo.exemptions.TOUCH_SECONDS): the owner's decision of 2026-12-14 raised it from 10 s.
+GUARD_TIMEOUT_SECONDS = 20
+# What the guard assumes the host gives it until it is told otherwise: the timeout the installers wrote before the
+# raise to 20. The installed entry (settings.json) says so with `env.SAFO_GUARD_TIMEOUT`, next to its `timeout`, so a
+# guard run under an old 10 s entry never plans a 15 s key touch it would be killed in the middle of.
+OLD_GUARD_TIMEOUT_SECONDS = 10
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+HINT_TIMEOUT_SECONDS = 10  # the merge hint is a quick check; it keeps the timeout it always had
+
+
+def installed_guard_timeout(env: Mapping[str, str]) -> int:
+    """The hook timeout the installed entry declares: SAFO_GUARD_TIMEOUT as a whole number from 1 to 60, else the old
+    10 s. Anything else (empty, signed, fractional, non-ASCII digits, out of range) is not believed."""
+    raw = env.get(GUARD_TIMEOUT_ENV, "")
+    if re.fullmatch(r"[0-9]{1,2}", raw.strip()) is None:
+        return OLD_GUARD_TIMEOUT_SECONDS
+    value = int(raw.strip())
+    return value if 1 <= value <= 60 else OLD_GUARD_TIMEOUT_SECONDS
+
+
 REPROBE_INTERVAL_SECONDS = 60  # a stale state is refreshed at most this often per session and configuration
 REPROBE_TIMEOUT_SECONDS = 1.5  # per request; the guard sits in front of every dispatch, so this stays short
 REPROBE_SLACK_SECONDS = 0.25  # a re-probe is cut off at twice its per-request timeout plus this
@@ -550,8 +571,11 @@ def _pace_mode() -> str:
     return decision.mode if decision is not None else "unknown"
 
 
-def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any]) -> bool:
+def _claude_dispatch(doc: AgentsFile, model: str, tool_input: Mapping[str, Any], client: str = "claude-code") -> bool:
     agents = known_agents(doc, model) if model else []
+    if not agents and client == ANTIGRAVITY_CLIENT and antigravity_model(model):
+        # A Gemini dispatch spends no Claude Code quota, so Claude pace-routing does not apply to it.
+        return False
     return not agents or any(a.kind == "claude" or a.id.lower().startswith("claude-") for a in agents)
 
 
@@ -643,7 +667,7 @@ def _consume_key_approval(model: str, brief_digest: str, *, deadline: float | No
         return (None, False)
 
 
-def is_clearly_ungated(model: str) -> bool:
+def is_clearly_ungated(model: object) -> bool:
     """Recognize only the supported ungated aliases and versioned model names."""
     if not isinstance(model, str) or not model.isascii():
         return False
@@ -654,20 +678,56 @@ def is_clearly_ungated(model: str) -> bool:
     )
 
 
+ANTIGRAVITY_CLIENT = "antigravity-cli"
+ANTIGRAVITY_ALIASES = frozenset({"flash", "flash_lite", "pro"})
+_GEMINI_V4_FAMILY = r"(?:neon|carbon|helium|hydrogen)"
+_GEMINI_V4_EFFORT = r"(?:low|medium|high|xhigh)"
+_GEMINI_ID = re.compile(
+    r"gemini-[0-9]+(\.[0-9]+)*-(pro|flash|flash-lite)(-preview)?(-[0-9]{2}-[0-9]{2}|-[0-9]{3})?"
+    rf"|gemini-[4]-{_GEMINI_V4_FAMILY}(?:-{_GEMINI_V4_EFFORT})?"
+)
+_GEMINI_NAME = re.compile(
+    r"gemini [0-9]+(\.[0-9]+)* (pro|flash|flash lite)( \((low|medium|high)\))?"
+    rf"|gemini (?:4 )?{_GEMINI_V4_FAMILY}(?: \({_GEMINI_V4_EFFORT}\))?"
+)
+
+
+def antigravity_model(model: object) -> bool:
+    """True for an Antigravity Gemini alias, approved Gemini model id or display name. Anything else (Opus, cyber-tier
+    names, arbitrary text, non-ASCII, non-strings) is False. Only the antigravity-cli client may call this."""
+    if not isinstance(model, str) or not model.isascii():
+        return False
+    lowered = " ".join(model.strip().lower().split())
+    return (
+        lowered in ANTIGRAVITY_ALIASES
+        or _GEMINI_ID.fullmatch(lowered) is not None
+        or _GEMINI_NAME.fullmatch(lowered) is not None
+    )
+
+
 def potentially_gated(
-    tool_input: Mapping[str, Any], doc: AgentsFile | None, policy: tuple[str, frozenset[str]]
+    tool_input: Mapping[str, Any],
+    doc: AgentsFile | None,
+    policy: tuple[str, frozenset[str]],
+    client: str = "claude-code",
 ) -> bool:
     """Conservatively classify dispatches whose effective model may require approval."""
     raw = tool_input.get("model")
     model = raw.strip().lower() if isinstance(raw, str) else ""
     if model in policy[1]:
         return True
+    if client == ANTIGRAVITY_CLIENT and model == "inherit":
+        # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
+        return True
+    alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
+    if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
+        return True
     if doc is None:
-        return not is_clearly_ungated(model)
+        return not (is_clearly_ungated(model) or alias)
     agents = known_agents(doc, model) if model else []
     if agents:
         return any(agent.approval_required for agent in agents)
-    return model not in ("sonnet", "haiku")
+    return model not in ("sonnet", "haiku") and not alias
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -683,6 +743,22 @@ def gate_outcome(potential: bool, method: str, policy_state: str, approval: str,
     return False, ""
 
 
+def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str, frozenset[str]]) -> Verdict | None:
+    """Switches and inner calls have no independent brief to authorize a gated model."""
+    if policy[0] == "invalid":
+        return Verdict(("approval-unavailable",), ("The approval policy is unavailable.",), "", False, False)
+    if not isinstance(models, list) or not models:
+        return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
+    for model in models:
+        if not antigravity_model(model) or names_cyber_tier(model):
+            return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
+        if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
+            return Verdict(
+                ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
+            )
+    return None
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -695,6 +771,7 @@ def check_dispatch(
     pace_mode_override: str | None = None,
     *,
     confirmed_outage: bool = False,
+    client: str = "claude-code",
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -707,14 +784,33 @@ def check_dispatch(
     # A model is explicit only when it names a known agent. `inherit`, garbage and a fork's missing model resolve to
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
-    unknown = (bool(raw) and not agents) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
+    known = bool(agents)
+    if client == ANTIGRAVITY_CLIENT:
+        # Only registered Sonnet and Haiku hosts can also use Claude routing.
+        known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+    if client == ANTIGRAVITY_CLIENT and not known:
+        return Verdict(
+            (UNKNOWN_MODEL, "approval-required"),
+            ("Supply a concrete, approved Antigravity dispatch model.",),
+            "unknown",
+            False,
+            False,
+            gate_warn_deny=True,
+            gate_block_deny=True,
+            gate_evaluated=True,
+        )
+    unknown = (bool(raw) and not known) or (not raw and tool_input.get("subagent_type") in FORK_TYPES)
     model = raw.lower() if raw.lower() in ("sonnet", "haiku", "opus") else ("unknown" if raw or unknown else "")
     hooks = doc.hooks
     count = enrolled_key_count()
     method = effective_method(hooks, count)
     floor, policy_models = approval_policy()
+    if client == ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+        denial = antigravity_model_denial(doc, tool_input["extra_models"], (floor, policy_models))
+        if denial is not None:
+            return denial
     policy_state = "invalid" if floor == "invalid" else ("absent" if floor == "none" else "valid")
-    potential = potentially_gated(tool_input, doc, (floor, policy_models))
+    potential = potentially_gated(tool_input, doc, (floor, policy_models), client)
     downgrade_blocked = floor == "key" and method == "token"
     if downgrade_blocked:
         method = "key"
@@ -791,7 +887,7 @@ def check_dispatch(
     pace_route_error = False
     try:
         pace_mode = _pace_mode() if pace_mode_override is None else pace_mode_override
-        claude = _claude_dispatch(doc, raw, tool_input)
+        claude = _claude_dispatch(doc, raw, tool_input, client)
         raw_type = tool_input.get("subagent_type")
         # A missing or non-text type is the Agent tool's default, general-purpose: the hook always cross-checks.
         subagent_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "general-purpose"
@@ -821,7 +917,8 @@ def check_dispatch(
         rules.append(paceroute.PACE_ROUTE)
         reasons.append("pace-route: the routing check failed, so the brief is blocked")
     try:
-        gemini_findings = findings(prompt, approval_check, terms, deadline)
+        # #1059: an Agent prompt is prose, never run; the surface-less shell-line rule is for commands only
+        gemini_findings = findings(prompt, approval_check, terms, deadline, prose=True)
     except Exception:  # a check that cannot finish blocks: it never allows
         gemini_findings = [
             (GEMINI_PAID, "the Gemini check failed, so the brief is blocked"),
@@ -1242,6 +1339,37 @@ def guard_form(command: str) -> str | None:
     return "legacy" if command_signature(plain, "guard") is not None else None
 
 
+def guard_timeout_report(settings: Any, env: Mapping[str, str]) -> tuple[bool, str]:
+    """(matches, text): whether the installed guard hook's `timeout` and SAFO_GUARD_TIMEOUT (from the settings `env`
+    block or this process) both equal GUARD_TIMEOUT_SECONDS, and what to tell the owner. Read only."""
+    timeouts: list[Any] = []
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    for group in groups if isinstance(groups, list) else []:
+        inner = group.get("hooks") if isinstance(group, dict) else None
+        for entry in inner if isinstance(inner, list) else []:
+            command = entry.get("command") if isinstance(entry, dict) else None
+            if isinstance(command, str) and guard_form(command):
+                timeouts.append(entry.get("timeout"))
+    block = settings.get("env") if isinstance(settings, dict) else None
+    from_env = env.get(GUARD_TIMEOUT_ENV)
+    declared: dict[str, str] = {GUARD_TIMEOUT_ENV: from_env} if from_env else {}
+    if isinstance(block, dict) and isinstance(block.get(GUARD_TIMEOUT_ENV), str):
+        declared = {GUARD_TIMEOUT_ENV: block[GUARD_TIMEOUT_ENV]}
+    seen_env = installed_guard_timeout(declared) if declared else None
+    hook_ok = bool(timeouts) and all(t == GUARD_TIMEOUT_SECONDS for t in timeouts)
+    env_ok = seen_env == GUARD_TIMEOUT_SECONDS
+    if hook_ok and env_ok:
+        return True, f"ok ({GUARD_TIMEOUT_SECONDS} s, hook timeout and {GUARD_TIMEOUT_ENV} agree)"
+    shown = ", ".join(str(t) for t in timeouts) if timeouts else "no guard entry"
+    return False, (
+        f"MISMATCH: hook timeout {shown}, {GUARD_TIMEOUT_ENV} {seen_env if seen_env is not None else 'unset'}; "
+        f"expected {GUARD_TIMEOUT_SECONDS} for both; until then the guard plans for {OLD_GUARD_TIMEOUT_SECONDS} s "
+        f'and refuses key-touch exemptions (set "timeout": {GUARD_TIMEOUT_SECONDS} on the guard hook and '
+        f'"env": {{"{GUARD_TIMEOUT_ENV}": "{GUARD_TIMEOUT_SECONDS}"}} in settings.json)'
+    )
+
+
 def entry_problems(group: dict[str, Any], entry: Any, matcher: str, legacy_matchers: tuple[str, ...]) -> list[str]:
     """Why an entry that is ours (its command is recognised) would not run as the hook install writes, else []. The ONE
     rule: install refuses on any problem (it will not guess), and `status` reports the same problems, so the two cannot
@@ -1369,7 +1497,7 @@ def merge_settings(settings: Any, probe_command: str, guard_command: str) -> tup
             hooks,
             "PreToolUse",
             "Bash",
-            hook_entry(hint_command, GUARD_TIMEOUT_SECONDS),
+            hook_entry(hint_command, HINT_TIMEOUT_SECONDS),
             "merge-hint",
             signature=merge_hint_signature,
         )

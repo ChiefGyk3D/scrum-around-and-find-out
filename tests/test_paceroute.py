@@ -51,10 +51,21 @@ def test_missing_and_unknown_class(mode: str) -> None:
     assert not paceroute.route_findings("nothing", False, mode)
 
 
-def test_first_class_wins_and_marker_style() -> None:
-    assert paceroute.parse_class("  Class: TEXT-LOCAL\nclass: mechanical") == "text-local"
+def test_unified_class_marker_style_and_conflict_rejection() -> None:
+    assert paceroute.parse_class("  Class: TEXT-LOCAL") == "text-local"
+    assert paceroute.parse_class("  Task-Class: TEXT-LOCAL") == "text-local"
+    assert paceroute.parse_class("  Class: TEXT-LOCAL\ntask-class: text-local") == "text-local"
+    assert paceroute.parse_class("  Class: TEXT-LOCAL\nclass: mechanical") is None
     assert paceroute.parse_class("class: invalid\nclass: text-local") is None
     assert paceroute.parse_override("  Route-Override: justified reason") == "justified reason"
+
+
+@pytest.mark.parametrize("mode", pace.MODES)
+def test_conflicting_class_and_task_class_rejected_in_every_mode(mode: str) -> None:
+    prompt = "class: implementer-specified\ntask-class: live-host\nwork"
+    assert paceroute.parse_class(prompt) is None
+    findings = paceroute.route_findings(prompt, True, mode)
+    assert findings == [(paceroute.PACE_ROUTE, paceroute.CONFLICTING_TEXT)]
 
 
 def test_findings_do_not_echo_brief_or_invalid_mode() -> None:
@@ -86,3 +97,14 @@ def test_missing_lists_every_accepted_class() -> None:
 )
 def test_codex_policy_for_each_x_route(name: str, expected: str) -> None:
     assert f"--class {expected} " in paceroute.route_findings(f"class: {name}", True, "lockdown")[0][1]
+
+
+@pytest.mark.parametrize("agent", ["implementer", "generalist", "cloud-engineer", "devops-engineer"])
+def test_live_host_allowed(agent: str) -> None:
+    assert not paceroute.route_findings("class: live-host", True, "lockdown", subagent_type=agent)
+
+
+@pytest.mark.parametrize("agent", ["reviewer", "researcher", "analyst", "adversarial-reviewer"])
+def test_live_host_denied(agent: str) -> None:
+    findings = paceroute.route_findings("class: live-host", True, "hard", subagent_type=agent)
+    assert "may not declare class live-host" in findings[0][1]

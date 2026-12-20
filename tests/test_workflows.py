@@ -89,6 +89,39 @@ def test_the_ci_gates_are_named_ci_green_through_python_ci_and_bash_ci() -> None
     jobs = load(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
     assert set(jobs) == {"ci", "shell"}
     assert "python-ci.yml@" in jobs["ci"]["uses"] and "bash-ci.yml@" in jobs["shell"]["uses"]
+    assert all("steps" not in job for job in jobs.values())
+
+
+def test_the_guard_gate_workflow_is_pinned_blocked_and_has_no_expression_in_run() -> None:
+    path = ROOT / ".github" / "workflows" / "guard-gate.yml"
+    assert path.exists(), "guard-gate.yml workflow is missing"
+    doc = load(path)
+    assert doc["permissions"] == {"contents": "read"}
+    triggers = doc.get("on") or doc.get(True) or {}
+    assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}
+    assert triggers["push"] == {"branches": ["main"]}
+    jobs = doc["jobs"]
+    assert set(jobs) == {"guard-gate"}
+    job = jobs["guard-gate"]
+    assert job["permissions"] == {"contents": "read"}
+    uses = uses_lines(path)
+    assert len(uses) >= 2, "guard-gate uses lines were not collected"
+    for line in uses:
+        target = line.removeprefix("uses:").strip()
+        assert re.search(r"@[0-9a-f]{40} # v\d+\.\d+\.\d+$", target), line
+    steps = job["steps"]
+    harden = [s for s in steps if str(s.get("uses", "")).startswith("step-security/harden-runner@")]
+    assert len(harden) == 1 and harden[0]["with"]["egress-policy"] == "block"
+    checkout = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkout) == 1 and checkout[0]["with"]["fetch-depth"] == 0
+    assert checkout[0]["with"]["persist-credentials"] is False
+    run_steps = [s for s in steps if "run" in s]
+    assert len(run_steps) == 1
+    assert "${{" not in run_steps[0]["run"], "no expression expands into a shell"
+    assert set(run_steps[0]["env"]) == {"EVENT_NAME", "BASE_REF"}
+    assert run_steps[0]["run"].strip() == (
+        "python3 -I tools/guard_fix_gate.py --config tools/guard_fix_gate.json --base-from-env"
+    )
 
 
 def test_the_live_audit_never_runs_on_a_pull_request() -> None:
