@@ -21,7 +21,7 @@ def data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Model a private filesystem root so tests can set ownership policy independently of the runner's ancestors."""
     real_open = os.open
 
-    def open_tree(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    def open_tree(path: str, flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
         return real_open(tmp_path if path == "/" else path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", open_tree)

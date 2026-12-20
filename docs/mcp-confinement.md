@@ -38,7 +38,7 @@ during a dry run. Linux counts threads across the real user ID for
 `RLIMIT_NPROC`, so it cannot provide a per-server limit.
 Bubblewrap has no built-in cgroup PID limit. For a strict fork-bomb cap,
 use Podman with PID limits enforced or run the wrapper in an external
-cgroup with `pids.max` set, such as a systemd unit with `TasksMax=`.
+cgroup process limit, such as a systemd unit with `TasksMax=`.
 
 For example, preview a server installed under `/usr/bin` using an existing
 data directory in the current workspace.
@@ -52,7 +52,7 @@ safo-mcp-wrap --backend bwrap --data-dir "$PWD/mcp-data" --dry-run \
 
 The wrapper runs rootless Podman with the global option
 `--default-mounts-file=/dev/null` before `run`. This selects an empty list
-instead of automatic host mounts from user or system `mounts.conf` files.
+instead of automatic host mounts from user or system default mounts configuration files.
 Changing `CONTAINERS_CONF` alone would leave that separate lookup in place.
 Podman versions that reject the option stop the launch. The wrapper never
 retries without it.
