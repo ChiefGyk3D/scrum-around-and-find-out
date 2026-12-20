@@ -64,6 +64,23 @@ def test_relative_commands_use_path(_private_home: Path, tmp_path: Path, monkeyp
     assert "guard hook: installed" in status(*args)
 
 
+def test_relative_commands_use_context_env_path(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = config(tmp_path)
+    hook = settings["safo"]["PreToolUse"][0]["hooks"][0]
+    words = shlex.split(hook["command"])
+    words[0], words[-1] = "safo-agy-hook", "safo-guard"
+    hook["command"] = shlex.join(words)
+    target = tmp_path / "hooks.json"
+    target.write_text(json.dumps(settings))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    out = io.StringIO()
+    env = {"HOME": str(_private_home), "PATH": str(tmp_path / "test bin")}
+    assert cli.main(["hooks", "status", "--client", "antigravity", "--settings", str(target)], env=env, out=out) == 0
+    assert "guard hook: installed" in out.getvalue()
+
+
 def test_auto_detect_workspace(_private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SAFO_GUARD_TIMEOUT", "1")

@@ -2482,7 +2482,7 @@ def _antigravity_status(ctx: LocalContext, path: Path) -> None:
         missing: set[str] = set()
         for cmd in (shim, inner):
             name = Path(cmd).name
-            found = shutil.which(cmd)
+            found = shutil.which(cmd, path=ctx.env.get("PATH", ""))
             if found is None:
                 missing.add(name)
                 continue
