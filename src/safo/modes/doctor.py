@@ -13,8 +13,9 @@ from pathlib import Path
 
 from safo import prereqs, routing_health, routing_selftest
 from safo.context import LocalContext
-from safo.errors import EXIT_DRIFT, EXIT_OK
-from safo.modes import LocalMode, register_local
+from safo.errors import EXIT_DRIFT, EXIT_OK, ConfigError
+from safo.localfiles import load_agents_for
+from safo.modes import LOCAL, LocalMode, register_local
 from safo.prereqs import Result
 
 
@@ -30,11 +31,36 @@ def describe(r: Result) -> str:
     return f"{r.status:<10} {r.name:<28} {detail}"
 
 
+def local_configured(ctx: LocalContext) -> bool:
+    """Check the same trusted files as local run without contacting any endpoint."""
+    if "local" not in LOCAL:
+        return False
+    try:
+        doc = load_agents_for(ctx, argparse.Namespace(agents="", agents_local=""))
+        return any(
+            doc.agent(agent).kind == "ollama"
+            for shape in doc.shapes
+            if shape.local_role != "embedding"
+            for agent in shape.chain
+        )
+    except (ConfigError, OSError, ValueError):
+        return False
+
+
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     home_value = ctx.env.get("HOME", "")
     home = Path(home_value) if home_value else None
     results = [prereqs.check_python()]
-    results += [prereqs.check_tool(t, ctx.env, ctx.run) for t in prereqs.TOOLS]
+    limited = prereqs.sandbox_hides_config(ctx.env)
+    if limited:
+        ctx.say("Hint: SAFO config unavailable in this sandbox. Verify Claude and Codex on the host.")
+    for tool in prereqs.TOOLS:
+        result = prereqs.check_tool(tool, ctx.env, ctx.run)
+        if tool.name == "llm-local" and result.status == "missing" and local_configured(ctx):
+            result = Result("safo local", "present", False, note="configured, endpoint not probed")
+        if limited and tool.name in ("claude", "codex") and result.status in ("missing", "too old"):
+            result = Result(tool.name, "unreadable", tool.required, result.version, tool.minimum, "host unverified")
+        results.append(result)
     results += prereqs.check_extras(home)
     for r in results:
         ctx.say(describe(r))
