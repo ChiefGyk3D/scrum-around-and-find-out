@@ -150,11 +150,29 @@ def test_a_missing_git_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None
         safegit.git_path.cache_clear()
 
 
-def test_a_timeout_is_bounded_and_reported(tmp_path: Path) -> None:
+def _slow_git(tmp_path: Path) -> Path:
+    """Git wrapper that delegates config checks to real git and sleeps on `status`, so timeout tests never race."""
+    real = safegit.git_path()
+    script = tmp_path / "slow-git"
+    script.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "status" ]; then exec sleep 5; fi\n'
+        "done\n"
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_a_timeout_is_bounded_and_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, _ = booby_repo(tmp_path)
     plain(repo, "config", "--unset", "core.fsmonitor")
-    with pytest.raises(safegit.GitUnavailable):
-        safegit.run(repo, "status", timeout=0.0001)
+    slow = _slow_git(tmp_path)
+    monkeypatch.setattr(safegit, "git_path", lambda: str(slow))
+    with pytest.raises(safegit.GitUnavailable, match="timed out") as info:
+        safegit.run(repo, "status", timeout=0.05)
+    assert info.value.timed_out is True
 
 
 # -- the call sites the measurement found open (#1024) ---------------------------------------------------------------
@@ -201,11 +219,13 @@ def test_heavy_git_refuses_a_config_key_nobody_listed_before_a_worktree_is_added
     assert not (tmp_path / "wt").exists()
 
 
-def test_remerge_git_reports_a_timeout_as_the_callers_expect(tmp_path: Path) -> None:
+def test_remerge_git_reports_a_timeout_as_the_callers_expect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, _ = booby_repo(tmp_path)
     plain(repo, "config", "--unset", "core.fsmonitor")
+    slow = _slow_git(tmp_path)
+    monkeypatch.setattr(safegit, "git_path", lambda: str(slow))
     with pytest.raises(subprocess.TimeoutExpired):
-        remerge.git(repo, "status", timeout=0.0001)
+        remerge.git(repo, "status", timeout=0.05)
 
 
 def test_action_trust_git_does_not_run_the_checkouts_fsmonitor(tmp_path: Path) -> None:
