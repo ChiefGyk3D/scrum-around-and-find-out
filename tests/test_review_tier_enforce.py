@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Review-tier policy decisions and configuration."""
 
 from datetime import UTC
@@ -108,6 +109,12 @@ def test_config_rejects_duplicate_key(tmp_path: Path) -> None:
     path.write_text("tiers: {}\ntiers: {}\n")
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+def test_shipped_review_tiers_example_loads() -> None:
+    example = Path(__file__).parent.parent / "examples" / "review-tiers.example.yaml"
+    data = load_config(example)
+    assert "sealed-scan" in data["tiers"]["accepted_for_root"]
 
 
 def node(tier: str = "sealed-scan", head: str = PIN, body: str = "", login: str = "owner") -> dict[str, Any]:

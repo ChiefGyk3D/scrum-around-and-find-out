@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Strict configuration and pure review-tier policy decisions."""
 
 import re

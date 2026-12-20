@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 tiers:
   order: [none, direct-read, sealed-scan] # Recognized tiers in order.
   accepted_for_root: [sealed-scan] # Tiers accepted for root-level changes.
