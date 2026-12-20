@@ -106,7 +106,7 @@ or `busy` (exit 75). Combining `--local` with an explicit `--backend` exits 2.
 
 ## When the target is unavailable
 
-When the local fallback (`--local`) runs on a Linux workstation with a trusted `ai-run` binary and a systemd user session bus, `LocalAdapter` launches the command through `ai-run` (inside `ai.slice` at nice 10) and falls back to `nice -n 10` elsewhere.
+When the local fallback (`--local`) runs on a Linux workstation with a trusted `ai-run` binary and a systemd user session bus, `LocalAdapter` launches the command through `ai-run` (inside its systemd user slice at nice 10) and falls back to `nice -n 10` elsewhere.
 
 If `ra-remote` cannot reach the runner (exit 255), the runner is busy or low on disk (75), or it refuses the request in the
 plan step (a privacy gate, a missing setting), `safo-suite` stops, says which, and prints that the runner or target is
