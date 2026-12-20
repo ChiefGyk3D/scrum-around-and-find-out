@@ -56,9 +56,10 @@ fallback to the user copy.
 returns its source and bytes without interpreting the contents.
 
 JSON policy consumers must use `read_policy_json()`. It reads through
-`read_policy_bytes()`, parses with `safo.bounded.loads(raw, MAX_POLICY_BYTES)`,
-and returns the source and a JSON object. It refuses malformed UTF-8 or JSON,
-duplicate keys, non-finite numbers, non-object roots and files over 65,536 bytes.
+`read_policy_bytes()`, parses with the bounded JSON loader (`src/safo/bounded.py`,
+`loads(raw, MAX_POLICY_BYTES)`), and returns the source and a JSON object. It
+refuses malformed UTF-8 or JSON, duplicate keys, non-finite numbers, non-object
+roots and files over 65,536 bytes.
 
 Before applying a policy, validate the object against a closed schema. Reject
 unknown fields, missing required fields and invalid types or values. Stop on
