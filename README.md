@@ -224,6 +224,7 @@ replaced are gone.
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
 - [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
+- [Design principles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Design-principles)
 - [Roles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roles)
 - [Routing](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing)
 - [Usage](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Usage)
@@ -284,6 +285,7 @@ replaced are gone.
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
+- [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
 - [Rmguard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Rmguard): `safo-rmguard`, the Bash hook that guards shared dev directories
 - [Pool guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pool-guard): `safo-pool-guard`, the PreToolUse hook that denies worker launches aimed at a hotter pool
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
