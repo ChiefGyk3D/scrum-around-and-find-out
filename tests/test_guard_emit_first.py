@@ -69,6 +69,9 @@ class Clock:
     def monotonic(self) -> float:
         return self.now
 
+    def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+
 
 class Pipe:
     """A real descriptor pipe with a block-buffered text writer: bytes arrive only when the writer flushes."""
@@ -149,13 +152,13 @@ def agents(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
-    from safo import exemptions, geminibrief, leadwait
+    from safo import exemptions, geminibrief, geminisign, keyapproval, leadwait
 
     fake = Clock()
-    fake_time = types.SimpleNamespace(monotonic=fake.monotonic, sleep=time.sleep)
+    fake_time = types.SimpleNamespace(monotonic=fake.monotonic, sleep=fake.sleep)
     # Keep every deadline-checking module invoked by mod.guard() on the same injected clock so
     # tests never compare a fake deadline (1000 + budget) against real host kernel uptime.
-    for target in (mod, geminibrief, exemptions, leadwait):
+    for target in (mod, core, geminibrief, geminisign, exemptions, keyapproval, leadwait):
         monkeypatch.setattr(target, "time", fake_time)
     return fake
 
@@ -702,6 +705,9 @@ def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
     # remaining budget would make this test depend on machine speed
     event = dispatch(model="sonnet", prompt="Summarise it.")
     assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_NOT_DELIVERED
+    [attempted] = lines(out.buffered)
+    assert not denied(attempted)
+    assert mod.LOG_FAILED_NOTICE in attempted["hookSpecificOutput"]["additionalContext"]
     assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
 
 
@@ -715,6 +721,12 @@ def test_the_marker_survives_an_undelivered_fail_closed_denial_when_budget_expir
     out = Stream(flush_fails=True)
     event = dispatch(model="sonnet", prompt="Summarise it.")
     assert mod.run_guard(context(_private_home, event, out), namespace(agents)) == mod.EXIT_BLOCK
+    [attempted] = lines(out.buffered)
+    assert denied(attempted)
+    reason = attempted["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "gemini-paid" in reason and "gemini-material" in reason
+    context_text = attempted["hookSpecificOutput"]["additionalContext"]
+    assert mod.LOG_FAILED_NOTICE in context_text and mod.BUDGET_NOTICE in context_text
     assert marker(_private_home).exists(), "its notice was never delivered, so it is still owed"
 
 
