@@ -274,9 +274,10 @@ def test_system_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     original = Path.lstat
 
     def metadata(path: Path) -> os.stat_result:
-        fields = list(original(path))
+        info = original(path)
+        fields = list(info)
         if path in tmp_path.parents:
-            fields[0] &= ~trust.GROUP_OR_OTHER_WRITE
+            fields[0] = info.st_mode & ~trust.GROUP_OR_OTHER_WRITE
         return os.stat_result(fields)
 
     monkeypatch.setattr(Path, "lstat", metadata)
