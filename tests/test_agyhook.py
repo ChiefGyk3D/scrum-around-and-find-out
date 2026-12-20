@@ -19,7 +19,8 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from safo import agyhook, bounded
+from safo import agyhook, bounded, stophook
+from safo.agentsfile import Research
 
 ROOT = Path(__file__).parent.parent
 ROOT_ID = "11111111-1111-4111-8111-111111111111"
@@ -967,6 +968,27 @@ def test_session_start_injection_and_degraded_fallback(tmp_path: Path) -> None:
         run_shim(["--event", "session-start", "--", str(probe_fail)], json.dumps(session_start_payload()))
     )
     assert "degraded" in out_err["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_stop_preserves_assistant_message() -> None:
+    event = {**stop_payload(), "lastAssistantMessage": "No statement found."}
+    translated = agyhook.translate_payload("stop", event, {})
+    assert translated is not None
+    assert translated["last_assistant_message"] == event["lastAssistantMessage"]
+
+
+def test_stop_without_assistant_message_skips_research() -> None:
+    translated = agyhook.translate_payload("stop", stop_payload(), {})
+    assert translated is not None
+    assert translated["last_assistant_message"] == ""
+    assert stophook.evaluate(translated, Research()) == []
+
+
+def test_stop_advisory_never_continues() -> None:
+    for message in ("Consider a fresh session.", "SAFO context monitor degraded."):
+        result = agyhook.GuardResult(0, json.dumps({"systemMessage": message}).encode(), b"")
+        for active in (False, True):
+            assert agyhook.translate_stop_result(result, continuation_active=active) == {}
 
 
 def test_stop_continue_and_allow_translation(tmp_path: Path) -> None:

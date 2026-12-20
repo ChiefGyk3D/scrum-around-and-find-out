@@ -23,7 +23,6 @@ import contextlib
 import json
 import os
 import re
-import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -40,8 +39,8 @@ if TYPE_CHECKING:
     from safo.context import LocalContext
 
 RESEARCH_LEAD = "research-lead"
-TAIL_BYTES = 1_048_576  # the most of the transcript's end that is ever read
-MAX_LINES = 2_000  # the most lines of that tail that are looked at
+TAIL_BYTES = 1_048_576
+MAX_LINES = 2_000
 MAX_LINE_BYTES = 262_144  # a longer line (a tool result, an API blob) is skipped unparsed
 MAX_MESSAGE_CHARS = 20_000  # the most of the final message that is examined
 MAX_TOOL_NAMES = 5_000
@@ -136,32 +135,67 @@ class TranscriptError(Exception):
     """The transcript could not be read or understood (the hook then fails open, visibly)."""
 
 
-def read_tail(path: str) -> list[bytes]:
-    """The last complete lines of the transcript: at most TAIL_BYTES read, MAX_LINES kept. Never the whole file."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as err:
-        raise TranscriptError("open") from err
+@dataclass(frozen=True)
+class Snapshot:
+    lines: list[bytes]
+    start: int
+    size: int
+    dev: int
+    ino: int
+
+
+def _snapshot(path: str) -> Snapshot:
+    from safo import idlecheck
+
+    fd = idlecheck.safe_open(path, os.O_RDONLY)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise TranscriptError("not a regular file")
-        start = max(0, info.st_size - TAIL_BYTES)
+        size = info.st_size
+        start = max(0, size - TAIL_BYTES)
         os.lseek(fd, start, os.SEEK_SET)
-        data = b""
-        while len(data) < TAIL_BYTES:
-            chunk = os.read(fd, TAIL_BYTES - len(data))
-            if not chunk:
-                break
-            data += chunk
-    except OSError as err:
-        raise TranscriptError("read") from err
+        data = os.read(fd, size - start)
+        if len(data) != size - start or os.fstat(fd).st_size < size:
+            raise ValueError("short transcript read")
     finally:
         os.close(fd)
-    lines = data.split(b"\n")
-    if start > 0:
-        lines = lines[1:]  # the first line is cut at the window edge
-    return lines[-MAX_LINES:]
+    if start:
+        # The window may begin mid-row. Never parse a suffix as a complete record.
+        _, _, data = data.partition(b"\n")
+    lines = data.rsplit(b"\n", MAX_LINES + 1)
+    lines = lines[-(MAX_LINES + int(data.endswith(b"\n"))) :]
+    return Snapshot(lines, size - len(b"\n".join(lines)), size, info.st_dev, info.st_ino)
+
+
+def read_snapshot(path: str) -> Snapshot:
+    from safo import idlecheck
+
+    ok, result = idlecheck.bounded(lambda _: _snapshot(path), 0.100)
+    if not ok or not isinstance(result, Snapshot):
+        raise TimeoutError
+    return result
+
+
+def transcript_reader(payload: dict[str, Any]) -> Callable[[], Snapshot]:
+    """Share one bounded read per Stop, including when the read failed."""
+    attempted = False
+    snapshot: Snapshot | None = None
+
+    def read() -> Snapshot:
+        nonlocal attempted, snapshot
+        if not attempted:
+            attempted = True
+            path = payload.get("transcript_path")
+            if not isinstance(path, str) or not path:
+                raise TranscriptError("no transcript_path")
+            try:
+                snapshot = read_snapshot(os.path.expanduser(path))
+            except Exception as err:
+                raise TranscriptError("read") from err
+        if snapshot is None:
+            raise TranscriptError("read")
+        return snapshot
+
+    return read
 
 
 def is_real_prompt(entry: dict[str, Any]) -> bool:
@@ -187,7 +221,7 @@ def turn_from_lines(lines: list[bytes]) -> tuple[str, tuple[str, ...]]:
             continue
         # A line over the cap is skipped on purpose and never parsed (told apart by length). Any other line that is not
         # a JSON object is a fault: it could hold the only search call. The one line a window edge may cut in half is
-        # dropped earlier, by read_tail.
+        # dropped earlier, by _snapshot.
         try:
             entry = loads(raw)
         except ValueError as err:
@@ -221,7 +255,7 @@ def final_message(payload: dict[str, Any]) -> str:
     return value[:MAX_MESSAGE_CHARS] if isinstance(value, str) else ""
 
 
-def evaluate(payload: dict[str, Any], cfg: Research) -> list[Finding]:
+def evaluate(payload: dict[str, Any], cfg: Research, *, read: Callable[[], Snapshot] | None = None) -> list[Finding]:
     """The findings for one Stop event. Raises TranscriptError when a flaggable message cannot be judged."""
     if payload.get("stop_hook_active") is True:
         return []
@@ -229,12 +263,9 @@ def evaluate(payload: dict[str, Any], cfg: Research) -> list[Finding]:
         raise TranscriptError("no last_assistant_message")  # an input failure: degraded notice, error row
     message = final_message(payload)
     if not cfg.lead_check or not matched_phrases(message, cfg.lead_phrases):
-        return []  # nothing worth a transcript read: the common, silent path
-    path = payload.get("transcript_path")
-    if not isinstance(path, str) or not path:
-        raise TranscriptError("no transcript_path")
-    path = os.path.expanduser(path)
-    text, tools = turn_from_lines(read_tail(path))
+        return []  # the research check needs no transcript for this message
+    snapshot = (read or transcript_reader(payload))()
+    text, tools = turn_from_lines(snapshot.lines[-MAX_LINES:])
     turn = Turn(message or text, tools)
     findings: list[Finding] = []
     for check in CHECKS:
@@ -263,16 +294,36 @@ def log_row(ctx: LocalContext, decision: str, rules: list[str], diagnostic: str)
         append_log(folder / "log.jsonl", record)
 
 
+def append_context_notice(
+    messages: list[str], ctx: LocalContext, payload: dict[str, Any], read: Callable[[], Snapshot]
+) -> None:
+    """An advisory failure must preserve every independent Stop finding."""
+    try:
+        from safo import contextrot
+
+        if notice := contextrot.stop_message(ctx, payload, read):
+            messages.append(notice)
+    except Exception:
+        messages.append("SAFO context tracking degraded: could not check the session.")
+
+
 def run_stop(ctx: LocalContext, args: argparse.Namespace) -> int:
     from safo.localfiles import load_agents_for
     from safo.modes.hooks import event_input
 
+    messages: list[str] = []
+    findings: list[Finding] = []
+    diag = ""
+    read = None
+    payload: dict[str, Any] = {}
     try:
         payload = event_input(ctx)
         if payload.get("stop_hook_active") is True:
             return EXIT_OK
+        read = transcript_reader(payload)
         cfg = load_agents_for(ctx, args).hooks.research
-        findings = evaluate(payload, cfg)
+        findings = evaluate(payload, cfg, read=read)
+        messages.extend(f.text for f in findings)
     except Exception as err:
         # Fail open and say so: a fixed notice and an enum-only record, never the error text or any message text.
         diag = (
@@ -282,14 +333,15 @@ def run_stop(ctx: LocalContext, args: argparse.Namespace) -> int:
             if isinstance(err, (ValueError, TranscriptError))
             else "unexpected"
         )
+        messages.append(WARNING)
+    if read is not None and "session_id" in payload:
+        append_context_notice(messages, ctx, payload, read)
+    if messages:
         try:
-            say(ctx, {"systemMessage": WARNING})
+            say(ctx, {"systemMessage": " ".join(messages)})
         finally:
-            log_row(ctx, "error", [], diag)
-        return EXIT_OK
-    if findings:
-        try:
-            say(ctx, {"systemMessage": " ".join(f.text for f in findings)})
-        finally:
-            log_row(ctx, "warn", sorted({f.rule for f in findings}), "")
+            if diag:
+                log_row(ctx, "error", [], diag)
+            elif findings:
+                log_row(ctx, "warn", sorted({f.rule for f in findings}), "")
     return EXIT_OK
