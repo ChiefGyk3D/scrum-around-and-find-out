@@ -976,6 +976,17 @@ def test_literal_head_checked_on_docs_only(repo: Path) -> None:
     assert decision(repo, "gh pr create --head other") == "deny"
 
 
+def test_literal_head_unicode_branch_and_homoglyph_denied(repo: Path) -> None:
+    recorded(repo)
+    # Cyrillic 'o' (U+043E) homoglyph and bidi/zero-width format chars must fail closed against ASCII 'topic'.
+    assert decision(repo, "gh pr create --head t\u043epic") == "deny"
+    assert decision(repo, "gh pr create --head topic\u202e") == "deny"
+    assert decision(repo, "gh pr create --head topic\u200b") == "deny"
+    git(repo, "checkout", "-q", "-b", "\u00fcn\u00ef")
+    assert decision(repo, "gh pr create --head \u00fcn\u00ef") == "allow"
+    assert decision(repo, "gh pr create --head topic") == "deny"
+
+
 @pytest.mark.parametrize(
     "origin_url",
     [

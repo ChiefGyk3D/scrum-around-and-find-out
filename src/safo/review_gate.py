@@ -252,7 +252,7 @@ def inspect_worktree(
         return paths, docs
 
     def check_head(expected: str) -> None:
-        if not re.fullmatch(r"[\w][\w./-]*", expected, re.ASCII) or ".." in expected or expected == "HEAD":
+        if not re.fullmatch(r"[\w][\w./-]*", expected) or ".." in expected or expected == "HEAD":
             raise Refusal("Invalid PR head branch.")
         raw_head_ref = git("symbolic-ref", "--quiet", "HEAD", optional=True).strip()
         if not raw_head_ref.startswith(b"refs/heads/"):
