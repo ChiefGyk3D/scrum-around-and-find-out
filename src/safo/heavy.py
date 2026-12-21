@@ -84,6 +84,11 @@ _UNSUPPORTED_PROBE_LINE = re.compile(
     r"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?--probe['\"]?$",
     re.IGNORECASE,
 )
+_UNSUPPORTED_PROBE_ARGPARSE_LINE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+:\s*)?error:\s+unrecognized arguments:\s+--probe$",
+    re.IGNORECASE,
+)
+_PROBE_USAGE_LINE = re.compile(r"^usage:\s+\S+", re.IGNORECASE)
 _PROBE_WARNING_LINE = re.compile(
     r"^ra-remote:\s*warning:\s+\S+\s+is absent;\s+using the per-user file\s+\S+$",
 )
@@ -545,7 +550,7 @@ class TunnelStatus:
     guidance: str
 
 
-def _resolve_trusted_tunnel_exec(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
+def _resolve_trusted_tunnel_binary(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
     """Verify an absolute tunnel-client executable with descriptor walks from root.
 
     Follows bounded root-or-self-owned symlinks (e.g. Debian alternatives chains) by re-verifying
@@ -558,6 +563,8 @@ def _resolve_trusted_tunnel_exec(path: Path, *, exclude_roots: Sequence[Path] = 
     current = path
     for _ in range(MAX_SYMLINK_HOPS + 1):
         if not current.is_absolute() or ".." in current.parts or len(current.parts) < 2 or current.parts[0] != "/":
+            return None
+        if _under_excluded(current, exclude_roots):
             return None
         parts = current.parts
         parents = parts[1:-1]
@@ -638,7 +645,7 @@ def _trusted_tunnel_binary(*, exclude_roots: Sequence[Path] = ()) -> str | None:
         if folder in seen or not folder.is_absolute():
             continue
         seen.add(folder)
-        found = _resolve_trusted_tunnel_exec(folder / "twingate", exclude_roots=exclude_roots)
+        found = _resolve_trusted_tunnel_binary(folder / "twingate", exclude_roots=exclude_roots)
         if found is not None:
             return found
     return None
@@ -750,16 +757,23 @@ def check_tunnel_status(*, exclude_roots: Sequence[Path] = ()) -> TunnelStatus:
 
 
 def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
-    """True only when stdout is empty and stderr consists strictly of up to two harmless per-user fallback warnings
-    followed by an exact unknown/unrecognized/invalid `--probe` option error."""
+    """True only when stdout is empty and stderr consists strictly of optional harmless per-user fallback warnings
+    (max 2) followed by either an exact unknown/unrecognized/invalid `--probe` option error or a standard argparse
+    `usage: ...` line plus `error: unrecognized arguments: --probe`."""
     if out_text.strip():
         return False
     lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
-    if not lines or len(lines) > 3:
+    if not lines:
         return False
-    return bool(_UNSUPPORTED_PROBE_LINE.fullmatch(lines[-1])) and all(
-        _PROBE_WARNING_LINE.fullmatch(ln) for ln in lines[:-1]
-    )
+    idx = 0
+    while idx < len(lines) and idx < 2 and _PROBE_WARNING_LINE.fullmatch(lines[idx]):
+        idx += 1
+    rest = lines[idx:]
+    if len(rest) == 1:
+        return bool(_UNSUPPORTED_PROBE_LINE.fullmatch(rest[0]))
+    if len(rest) == 2:
+        return bool(_PROBE_USAGE_LINE.match(rest[0]) and _UNSUPPORTED_PROBE_ARGPARSE_LINE.fullmatch(rest[1]))
+    return False
 
 
 class LocalAdapter(Adapter):

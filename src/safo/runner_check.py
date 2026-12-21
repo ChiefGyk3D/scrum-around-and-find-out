@@ -2132,12 +2132,18 @@ def main(
                 f"local {f.klass}: {f.command}\n  keep local: the worktree is outside the runner's allowed folders "
                 f"(move or clone it under ~/{DEV_FOLDERS[0]} first)\n"
             )
-        else:
+        elif decision == "keep-local-private" and not rule.startswith("denylist match:"):
             out.write(
                 f"local {f.klass}: {f.command}\n"
                 "  keep local: not on the public allowlist "
-                "(private repos may offload when explicitly permitted on the runner's allow list "
+                "(ordinary private repos may offload when explicitly permitted on the runner's allow list "
                 "and the runner is reachable)\n"
+            )
+        elif decision == "keep-local-private":
+            out.write(f"local {f.klass}: {f.command}\n  keep local: denylisted repository never runs on the runner\n")
+        else:
+            out.write(
+                f"local {f.klass}: {f.command}\n  keep local: repository status could not be proven; keep local\n"
             )
     if not findings:
         rows.append(("none", "ok-targeted", rclass))

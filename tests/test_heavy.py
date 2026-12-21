@@ -1082,8 +1082,17 @@ def test_fast_fail_probe_busy_stops_without_wait_and_continues_with_wait(
     assert [("--plan" in c["argv"]) for c in calls(fake)] == [True, False]
 
 
+@pytest.mark.parametrize(
+    "legacy_stderr",
+    [
+        "echo 'ra-remote: warning: /system/deny is absent; using the per-user file /user/deny' >&2\n"
+        "echo 'ra-remote: unknown option: --probe' >&2",
+        "echo 'usage: ra-remote [options] WORKTREE -- COMMAND' >&2\n"
+        "echo 'ra-remote: error: unrecognized arguments: --probe' >&2",
+    ],
+)
 def test_fast_fail_probe_falls_back_gracefully_for_older_ra_remote_without_probe(
-    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], legacy_stderr: str
 ) -> None:
     tmp_path.chmod(0o700)
     ran_marker = tmp_path / "older-ran"
@@ -1092,8 +1101,7 @@ def test_fast_fail_probe_falls_back_gracefully_for_older_ra_remote_without_probe
         f"""#!/bin/sh
 for a in "$@"; do
   if [ "$a" = "--probe" ]; then
-    echo "ra-remote: warning: /system/deny is absent; using the per-user file /user/deny" >&2
-    echo "ra-remote: unknown option: --probe" >&2
+    {legacy_stderr}
     exit 2
   fi
   if [ "$a" = "--plan" ]; then
@@ -1125,6 +1133,9 @@ exit 0
         "echo 'ra-remote: refused: private-host.internal /keys/secret_ed25519' >&2; exit 2",
         "echo 'ra-remote: refused: deny rule matched' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
         "echo 'ra-remote: warning: access denied' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
+        "echo 'ra-remote: refused: bad key' >&2; echo 'usage: ra-remote' >&2; "
+        "echo 'ra-remote: error: unrecognized arguments: --probe' >&2; exit 2",
+        "echo 'usage: ra-remote' >&2; echo 'ra-remote: error: unrecognized arguments: --probe --extra' >&2; exit 2",
         "echo 'ra-remote: unknown option: --probe'; exit 2",
         "echo 'ra-remote: refused: unknown option --probe in deny file' >&2; exit 2",
     ],
@@ -1348,6 +1359,14 @@ def test_tunnel_binary_trust_ignores_path_and_rejects_worktree_writable_and_loop
     monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (link_dir,))
     assert heavy._trusted_tunnel_binary() == str(real_bin)
     assert heavy.check_tunnel_status().state == "online"
+
+    # Symlink inside a git worktree pointing to an otherwise trusted external binary must be rejected (5008791131).
+    wt_symlink_dir = repo / "linkbin"
+    wt_symlink_dir.mkdir(mode=0o700)
+    (wt_symlink_dir / "twingate").symlink_to(real_bin)
+    monkeypatch.setattr(heavy, "TUNNEL_SEARCH_DIRS", (wt_symlink_dir,))
+    assert heavy._trusted_tunnel_binary(exclude_roots=(repo,)) is None
+    assert heavy._trusted_tunnel_binary() is None
 
     # Symlink into an untrusted world-writable directory must be rejected.
     sneaky_dir = tmp_path / "sneakybin"
