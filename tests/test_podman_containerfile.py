@@ -76,24 +76,47 @@ if [ -n "$suid" ]; then
   exit 1
 fi"""
 _SETUID_CHMOD_RE = re.compile(r"(?i)\bchmod\b[^;&|\n]*(?:[ugoa]*[+=][rwxXst]*s|\b0*[2467][0-7]{3}\b)")
-_EXPECTED_SETUID_STRIP_ARGV = [
-    "find",
-    "/",
-    "-xdev",
-    "-perm",
-    "/6000",
-    "-type",
-    "f",
-    "-exec",
-    "chmod",
-    "a-s",
-    "{}",
-    "+",
+_EXPECTED_FINAL_RUN_SEGMENTS = [
+    ["set", "-eu"],
+    ["DEBIAN_FRONTEND=noninteractive", "apt-get", "update"],
+    [
+        "DEBIAN_FRONTEND=noninteractive",
+        "apt-get",
+        "install",
+        "-y",
+        "--no-install-recommends",
+        "ca-certificates=20250419+deb13u1",
+        "git=1:2.47.3-0+deb13u1",
+        "ripgrep=14.1.1-1+b4",
+    ],
+    [
+        "rm",
+        "-rf",
+        "/var/lib/apt/lists/*",
+        "/var/cache/apt/archives/*.deb",
+        "/var/cache/apt/archives/partial/*",
+        "/var/cache/apt/*.bin",
+        "/usr/local/lib/python3.12/ensurepip",
+        "/usr/local/lib/python3.12/site-packages/pip",
+        "/usr/local/lib/python3.12/site-packages/pip-*.dist-info",
+        "/usr/local/bin/pip",
+        "/usr/local/bin/pip3",
+        "/usr/local/bin/pip3.12",
+        "/bin/su",
+        "/usr/bin/su",
+    ],
+    ["groupadd", "-g", "10001", "worker"],
+    ["useradd", "-u", "10001", "-g", "10001", "-d", "/home/worker", "-s", "/bin/sh", "-M", "worker"],
+    ["mkdir", "-p", "/work", "/workspace", "/run/safo", "/home/worker"],
+    ["chown", "10001:10001", "/work", "/workspace", "/run/safo", "/home/worker"],
+    ["chmod", "0755", "/work", "/workspace", "/run/safo"],
+    ["chmod", "0750", "/home/worker"],
+    ["find", "/", "-xdev", "-perm", "/6000", "-type", "f", "-exec", "chmod", "a-s", "{}", "+"],
 ]
 
 
-def _run_ends_with_setuid_strip(cmd: str) -> bool:
-    """Structurally verify a shell RUN command executes the setuid/setgid strip as its final && step."""
+def _run_matches_hardened_final_run(cmd: str) -> bool:
+    """Structurally verify the complete final RUN command matches the exact &&-chained hardening sequence."""
     lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
     lexer.whitespace_split = True
     lexer.commenters = "#"
@@ -113,11 +136,7 @@ def _run_ends_with_setuid_strip(cmd: str) -> bool:
             return False
         else:
             segments[-1].append(tok)
-    if not segments[-1] or segments[0] != ["set", "-eu"]:
-        return False
-    if any(seg[0] == "set" and any(arg.startswith("+") for arg in seg[1:]) for seg in segments[1:] if seg):
-        return False
-    return segments[-1] == _EXPECTED_SETUID_STRIP_ARGV
+    return segments == _EXPECTED_FINAL_RUN_SEGMENTS
 
 
 def _chmod_sets_special_bits(spec: str) -> bool:
@@ -514,7 +533,7 @@ def validate_containerfile(
         if i.keyword == "RUN":
             with suppress(ValueError, json.JSONDecodeError):
                 cmd, _ = _extract_run_command(i)
-                if _run_ends_with_setuid_strip(cmd):
+                if _run_matches_hardened_final_run(cmd):
                     strip_indices.append(idx)
     if not strip_indices:
         errors.append("final stage missing setuid/setgid strip command")
@@ -934,6 +953,13 @@ def test_rejects_missing_or_bypassed_setuid_strip() -> None:
         1,
     )
     assert any("setuid/setgid strip" in err for err in validate_containerfile(or_true_strip))
+
+    early_exit_before_strip = base.replace(
+        "&& find / -xdev -perm /6000 -type f -exec chmod a-s {} +",
+        "&& exit 0 && find / -xdev -perm /6000 -type f -exec chmod a-s {} +",
+        1,
+    )
+    assert any("setuid/setgid strip" in err for err in validate_containerfile(early_exit_before_strip))
 
     post_copy_plain = base.replace(
         "USER 10001:10001",
