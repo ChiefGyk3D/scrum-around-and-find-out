@@ -811,8 +811,22 @@ _INDIRECT_COMMANDS = frozenset(
         "sudo",
         "su",
         "doas",
+        "runuser",
+        "sg",
         "script",
         "expect",
+        "parallel",
+        "watch",
+        "flock",
+        "strace",
+        "ltrace",
+        "taskset",
+        "chrt",
+        "prlimit",
+        "nsenter",
+        "unshare",
+        "bwrap",
+        "busybox",
     }
 )
 _RUNNER_COMMANDS = frozenset({"uv", "poetry", "pipenv", "pipx"})
@@ -1128,14 +1142,20 @@ def _changes_exemptions(command: str, squeezed: str) -> bool:
             return True
         args = words[idx + 1 :]
         base = os.path.basename(cmd_word)
-        if base == "xargs":
-            if any(dyn for _, dyn in args) or any(
-                os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w, _ in args
+        if base == "find":
+            if any(w in _FIND_EXEC for w, _ in args) and (
+                has_mutation_hint
+                or any(
+                    dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w))
+                    for w, dyn in args
+                )
             ):
                 return True
             continue
         if base in _INDIRECT_COMMANDS:
-            if has_mutation_hint or any(os.path.basename(w) == "safo" for w, _ in args):
+            if has_mutation_hint or any(
+                dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w, dyn in args
+            ):
                 return True
             continue
         if base == "safo":
@@ -1164,46 +1184,128 @@ def _changes_exemptions(command: str, squeezed: str) -> bool:
     return False
 
 
-def _has_unquoted_globstar(command: str) -> bool:
-    """True when `**` appears outside quotes, or when quoting is unbalanced or contains an unquoted backslash."""
-    if "**" not in command:
-        return False
+_DOTGLOB_OPT = re.compile(r"(?<![\w.-])(?:dotglob|globdots|GLOBIGNORE)(?![\w-])")
+_ANY_CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd)(?![\w-])")
+
+
+def _unquoted_glob_tokens(command: str) -> set[str] | None:
+    """Return all shell tokens containing an unquoted glob character (`*`, `?`, `[`, `{`), or None (fail closed)
+    when quoting is unbalanced or an unquoted backslash appears."""
+    if not _GLOB.search(command):
+        return set()
+    tokens: set[str] = set()
+    current: list[str] = []
+    has_unquoted_glob = False
     quote = ""
     i = 0
     n = len(command)
-    prev_star = False
+
+    def flush() -> None:
+        nonlocal has_unquoted_glob
+        if current:
+            if has_unquoted_glob:
+                tokens.add("".join(current))
+            current.clear()
+            has_unquoted_glob = False
+
     while i < n:
         ch = command[i]
         if quote == "'":
             if ch == "'":
                 quote = ""
+            else:
+                current.append(ch)
             i += 1
             continue
         if quote == '"':
             if ch == "\\":
                 if i + 1 >= n:
-                    return True
+                    return None
+                current.append(command[i + 1])
                 i += 2
                 continue
             if ch == '"':
                 quote = ""
+            else:
+                current.append(ch)
             i += 1
             continue
         if ch == "\\":
-            return True
+            return None
         if ch in "'\"":
             quote = ch
-            prev_star = False
             i += 1
             continue
-        if ch == "*":
-            if prev_star:
-                return True
-            prev_star = True
-        else:
-            prev_star = False
+        if ch in " \t\n\r;|&<>()":
+            flush()
+            i += 1
+            continue
+        if ch in "*?[{}":
+            has_unquoted_glob = True
+        current.append(ch)
         i += 1
-    return bool(quote)
+    if quote:
+        return None
+    flush()
+    return tokens
+
+
+def _cd_targets(command: str, home: str) -> tuple[set[str], bool]:
+    """Return `(resolved_dirs, dynamic_cd)` for every `cd`/`pushd` in `command`."""
+    if not _ANY_CD_WORD.search(command):
+        return set(), False
+    commands = _split_shell_commands(command)
+    if commands is None:
+        return set(), True
+    home_norm = os.path.normpath(home)
+    dirs: set[str] = set()
+    dynamic = False
+    for words in commands:
+        idx = 0
+        while idx < len(words):
+            word, dyn = words[idx]
+            if dyn:
+                break
+            if word in _SIMPLE_WRAPPERS:
+                idx += 1
+                continue
+            if _ASSIGNMENT.match(word):
+                idx += 1
+                continue
+            break
+        if idx >= len(words):
+            continue
+        cmd_word, cmd_dyn = words[idx]
+        if cmd_dyn or cmd_word not in ("cd", "pushd"):
+            continue
+        args = words[idx + 1 :]
+        arg_idx = 0
+        while arg_idx < len(args) and args[arg_idx][0].startswith("-") and args[arg_idx][0] != "-":
+            flag = args[arg_idx][0]
+            arg_idx += 1
+            if flag == "--":
+                break
+        if arg_idx >= len(args):
+            dirs.add(home_norm)
+            continue
+        target, target_dyn = args[arg_idx]
+        if target in ("~", "$HOME", "${HOME}"):
+            dirs.add(home_norm)
+        elif target == "-":
+            dynamic = True
+        elif target.startswith(("~/", "$HOME/", "${HOME}/")):
+            expanded = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", target)
+            if any(ch in expanded for ch in "$*?[{"):
+                dynamic = True
+            else:
+                dirs.add(os.path.normpath(expanded))
+        elif target_dyn or any(ch in target for ch in "$*?[{") or ".." in target.split("/"):
+            dynamic = True
+        elif target.startswith(os.sep):
+            dirs.add(os.path.normpath(target))
+        else:
+            dynamic = True
+    return dirs, dynamic
 
 
 def _exempt_glob(loose: str) -> bool:
@@ -1421,7 +1523,10 @@ def _protected_token(
     home: str,
     destructive: bool,
     *,
-    unquoted_globstar: bool = True,
+    unquoted_globs: set[str] | None = None,
+    cd_dirs: set[str] | None = None,
+    dynamic_cd: bool = False,
+    dotglob: bool = False,
 ) -> bool:
     """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
     # Even a read-only traversal of an explicit config root can enumerate protected files.
@@ -1453,10 +1558,16 @@ def _protected_token(
     else:
         targets.update(str(config / name) for name in _PROTECTED_NAMES)
     destructive_targets = set(targets)
+    ancestor_dirs = {os.sep, str(config), *ancestors}
     for parent in config.parents:
         parent_str = str(parent)
-        if parent_str.startswith(os.sep) and parent_str != os.sep:
-            destructive_targets.add(parent_str)
+        if parent_str.startswith(os.sep):
+            ancestor_dirs.add(parent_str)
+            if parent_str != os.sep:
+                destructive_targets.add(parent_str)
+    active_cd_ancestors = {d for d in (cd_dirs or ()) if d in ancestor_dirs}
+    unquoted_globstar = unquoted_globs is None or any("**" in g for g in unquoted_globs)
+    protected_basenames = {os.path.basename(t) for t in destructive_targets if os.path.basename(t)}
     for match in re.finditer(r"[^\s;&|<>]+", loose):
         token = match.group()
         relative = not token.startswith(("/", "~", "$"))
@@ -1478,6 +1589,11 @@ def _protected_token(
                 return True
             if relative and ".config" in normalized.split(os.sep):
                 return True
+            if relative and active_cd_ancestors:
+                for cd_dir in active_cd_ancestors:
+                    joined = os.path.normpath(os.path.join(cd_dir, token))
+                    if joined in destructive_targets or joined.startswith(str(config) + os.sep):
+                        return True
         if _GLOB.search(token):
             # A read-only glob is refused only when it can match a protected path itself; matching an ancestor such
             # as ~/.config (`ls ~/.*`) is a read of nothing protected (round 3 review, #1108).
@@ -1493,13 +1609,20 @@ def _protected_token(
                         norm_glob = os.path.normpath(token)
                         if norm_glob != token:
                             candidates.append(norm_glob)
+                    is_unquoted = unquoted_globs is None or token in unquoted_globs
+                    if relative and is_unquoted and active_cd_ancestors:
+                        for cd_dir in active_cd_ancestors:
+                            candidates.append(os.path.normpath(os.path.join(cd_dir, token)))
                     hit = any(
                         _glob_component_match(cand, target) for cand in candidates for target in destructive_targets
                     )
+                    if not hit and relative and is_unquoted and (dotglob or dynamic_cd):
+                        norm_rel = os.path.normpath(token)
+                        hit = any(fnmatch.fnmatchcase(name, norm_rel) for name in protected_basenames)
             else:
                 pool = targets - ancestors - {str(config)}
                 hit = any(_glob_component_match(token, target) for target in pool)
-            if token.startswith(("/", "*", "?", "[", "~/")) and hit:
+            if (token.startswith(("/", "*", "?", "[", "~/")) or (destructive and relative)) and hit:
                 return True
     return False
 
@@ -1538,7 +1661,9 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
     write = bool(write_verb or _SPONGE.search(loose) or redirect)
     interpreter = _INTERPRETER.search(loose) is not None
     destructive = write or interpreter or bool(_ANCESTOR_VERB.search(loose))
-    unquoted_globstar = _has_unquoted_globstar(command)
+    unquoted_globs = _unquoted_glob_tokens(command)
+    cd_dirs, dynamic_cd = _cd_targets(command, home)
+    dotglob = _DOTGLOB_OPT.search(loose) is not None
     spans = _shell_spans(command, "|;&\n") if "find" in loose else None
     segments = spans[2] if spans and len(spans[2]) <= 256 else [command]
     if "find" in loose and any(len(seg) >= 4 and _FIND_CMD.match(_loose_command(seg)) for seg in segments):
@@ -1552,7 +1677,10 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
                 folder,
                 home,
                 destructive,
-                unquoted_globstar=_has_unquoted_globstar(seg),
+                unquoted_globs=_unquoted_glob_tokens(seg),
+                cd_dirs=cd_dirs,
+                dynamic_cd=dynamic_cd,
+                dotglob=dotglob,
             )
             for seg in segments
         ):
@@ -1563,7 +1691,10 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
         folder,
         home,
         destructive or bool(_DELETE.search(loose)),
-        unquoted_globstar=unquoted_globstar,
+        unquoted_globs=unquoted_globs,
+        cd_dirs=cd_dirs,
+        dynamic_cd=dynamic_cd,
+        dotglob=dotglob,
     ):
         return True
     directory = config and (
