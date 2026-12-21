@@ -72,8 +72,9 @@ does only that and needs no command. Skip it with `--no-preflight` or `preflight
   subprocess calls and `which` lookups; whether each test skips when a tool is absent was not checked one by one.
 - The runner image needs the OpenSSH client package (it provides `ssh-keygen`). That is an owner-side change to the runner,
   not something this command does or can do.
-- If the target does not answer the check (the probe exits non-zero or prints nothing usable) the tools could not be verified;
-  a warning is printed and the run goes on. `--check` then exits 3.
+- If the target does not answer the check (the probe exits non-zero or prints incomplete/unusable output) the tools
+  could not be verified; `safo-suite` stops with exit 3 (`preflight=unverified`) and runs nothing. Pass `--no-preflight`
+  to bypass when you explicitly want to proceed without tool verification.
 
 ## Compact output and the summary
 
@@ -99,7 +100,7 @@ log, exit-code and fallback behavior come with it.
 
 ## Probing availability
 
-`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `75` (busy), or `255` (unreachable).
+`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `2` (refused, unsupported `--probe`, or oversized output), `75` (busy), `124` (timed out), or `255` (unreachable).
 
 Before staging or transferring a large archive during a remote run (including `safo-suite --check`), `safo-suite` runs a bounded read-only `ra-remote --probe` reachability check. If `ra-remote` reports all backends unreachable (or times out), `safo-suite` fast-fails with `transport=unreachable outcome=unreachable` (exit `75`) without packing or uploading the checkout. If an older installed `ra-remote` binary does not support `--probe`, `safo-suite` logs a notice and falls back cleanly to the direct path.
 

@@ -80,8 +80,16 @@ _MEMORY = re.compile(r"([1-9][0-9]?)g")
 _HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_UNSUPPORTED_PROBE_RE = re.compile(r"(?:unknown|unrecognized|invalid)\s+option\b[^\n]*--probe", re.IGNORECASE)
+_UNSUPPORTED_PROBE_LINE = re.compile(
+    r"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?--probe['\"]?$",
+    re.IGNORECASE,
+)
+_PROBE_WARNING_LINE = re.compile(r"^ra-remote:\s*warning:\s+", re.IGNORECASE)
+_PROBE_STATUS_LINE = re.compile(
+    r"^backend=([a-z0-9][a-z0-9-]{0,31}) state=(ready|busy|unreachable)(?: exit=[0-9]{1,3})?$"
+)
 _TUNNEL_OFFLINE_TOKENS = frozenset({"offline", "authenticating", "disconnected", "stopped", "starting", "stopping"})
+TUNNEL_SEARCH_DIRS: tuple[Path, ...] = (Path("/usr/bin"), Path("/usr/local/bin"))
 
 
 class Refused(SafoError):
@@ -294,6 +302,7 @@ class Job:
     fetch: tuple[str, ...] = ()
     with_uncommitted: bool = False
     backend: str = ""
+    worktree: Path | None = None
 
 
 class Adapter(ABC):
@@ -329,15 +338,35 @@ class RaRemoteAdapter(Adapter):
     def __init__(self, settings: RaRemoteSettings) -> None:
         self.settings = settings
 
-    def _binary(self) -> str:
-        found = shutil.which(self.settings.command)
-        if not found:
-            refuse(f"the ra-remote command '{self.settings.command}' is not on PATH")
-        return found
+    @staticmethod
+    def _exclude_roots(job: Job) -> tuple[Path, ...]:
+        return (job.checkout, job.worktree) if job.worktree is not None else (job.checkout,)
+
+    def _binary(self, *, exclude_roots: Sequence[Path] = ()) -> str:
+        cmd = self.settings.command
+        if "/" in cmd:
+            if not os.path.isabs(cmd):
+                refuse(f"the ra-remote command '{cmd}' must be a bare name or an absolute path")
+            found = _trusted_exec_path(Path(cmd), exclude_roots=exclude_roots)
+            if found is None:
+                refuse(f"the ra-remote command '{cmd}' is not a trusted executable outside the worktree")
+            return found
+        seen: set[Path] = set()
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry or not os.path.isabs(entry):
+                continue
+            folder = Path(entry)
+            if folder in seen:
+                continue
+            seen.add(folder)
+            found = _trusted_exec_path(folder / cmd, exclude_roots=exclude_roots)
+            if found is not None:
+                return found
+        refuse(f"the ra-remote command '{cmd}' is not a trusted executable on PATH")
 
     def _argv(self, job: Job, *, plan: bool) -> list[str]:
         limits = job.limits
-        argv = [self._binary()]
+        argv = [self._binary(exclude_roots=self._exclude_roots(job))]
         backend = job.backend or self.settings.backend
         if backend:
             argv += ["--backend", backend]
@@ -365,11 +394,12 @@ class RaRemoteAdapter(Adapter):
             argv.append("--plan")
         return [*argv, str(job.checkout), "--", *job.command]
 
-    def probe_argv(self, backend: str = "") -> list[str]:
+    def probe_argv(self, backend: str = "", *, exclude_roots: Sequence[Path] = ()) -> list[str]:
         chosen = backend or self.settings.backend
+        binary = self._binary(exclude_roots=exclude_roots)
         if chosen:
-            return [self._binary(), "--backend", chosen, "--probe"]
-        return [self._binary(), "--probe"]
+            return [binary, "--backend", chosen, "--probe"]
+        return [binary, "--probe"]
 
     def plan_argv(self, job: Job) -> list[str] | None:
         return self._argv(job, plan=True)
@@ -396,16 +426,22 @@ class RaRemoteAdapter(Adapter):
         return None
 
 
-def _trusted_exec_path(path: Path) -> str | None:
-    """Verify an absolute executable path by walking every component with O_NOFOLLOW from root."""
-    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
-        return None
+def _under_excluded(path: Path, exclude_roots: Sequence[Path]) -> bool:
     try:
-        cwd = Path(os.path.realpath(os.getcwd()))
         real = Path(os.path.realpath(path))
+        roots: list[Path] = [Path(os.path.realpath(os.getcwd()))]
+        for root in exclude_roots:
+            roots.append(Path(os.path.realpath(root)))
     except OSError:
+        return True
+    return any(path == root or path.is_relative_to(root) or real == root or real.is_relative_to(root) for root in roots)
+
+
+def _trusted_exec_path(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Verify an absolute executable path by walking every component with O_NOFOLLOW from root."""
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2 or path.parts[0] != "/":
         return None
-    if real == cwd or real.is_relative_to(cwd):
+    if _under_excluded(path, exclude_roots):
         return None
     uid = os.geteuid()
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -456,7 +492,7 @@ def _trusted_exec_path(path: Path) -> str | None:
     return str(path)
 
 
-def _trusted_ai_run() -> str | None:
+def _trusted_ai_run(*, exclude_roots: Sequence[Path] = ()) -> str | None:
     """Return a trusted `ai-run` executable when a user systemd session bus is reachable, else None."""
     if os.environ.get("SAFO_LOCAL_NO_AI_RUN"):
         return None
@@ -469,7 +505,7 @@ def _trusted_ai_run() -> str | None:
         if folder in seen:
             continue
         seen.add(folder)
-        found = _trusted_exec_path(folder / "ai-run")
+        found = _trusted_exec_path(folder / "ai-run", exclude_roots=exclude_roots)
         if found is not None:
             return found
     return None
@@ -483,7 +519,7 @@ class TunnelStatus:
     guidance: str
 
 
-def _resolve_trusted_tunnel_exec(path: Path) -> str | None:
+def _resolve_trusted_tunnel_exec(path: Path, *, exclude_roots: Sequence[Path] = ()) -> str | None:
     """Verify an absolute tunnel-client executable with descriptor walks from root.
 
     Follows bounded root-or-self-owned symlinks (e.g. Debian alternatives chains) by re-verifying
@@ -491,10 +527,6 @@ def _resolve_trusted_tunnel_exec(path: Path) -> str | None:
     binaries packaged by vendor installers while rejecting any group/world write by non-root accounts.
     """
     uid = os.geteuid()
-    try:
-        cwd = Path(os.path.realpath(os.getcwd()))
-    except OSError:
-        return None
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     current = path
@@ -558,8 +590,7 @@ def _resolve_trusted_tunnel_exec(path: Path) -> str | None:
                     or not os.access(current, os.X_OK)
                 ):
                     return None
-                real = Path(os.path.realpath(current))
-                if current == cwd or current.is_relative_to(cwd) or real == cwd or real.is_relative_to(cwd):
+                if _under_excluded(current, exclude_roots):
                     return None
                 return str(current)
         except OSError:
@@ -574,32 +605,27 @@ def _resolve_trusted_tunnel_exec(path: Path) -> str | None:
     return None
 
 
-def _trusted_tunnel_binary() -> str | None:
-    """Locate a trusted `twingate` binary on PATH (falling back to /usr/bin, /usr/local/bin when PATH is empty)."""
-    raw_path = os.environ.get("PATH", "")
-    if raw_path:
-        dirs = [Path(e) for e in raw_path.split(os.pathsep) if e and os.path.isabs(e)]
-    else:
-        dirs = [Path("/usr/bin"), Path("/usr/local/bin")]
+def _trusted_tunnel_binary(*, exclude_roots: Sequence[Path] = ()) -> str | None:
+    """Locate a trusted `twingate` binary ONLY in fixed system directories (never caller PATH)."""
     seen: set[Path] = set()
-    for folder in dirs:
-        if folder in seen:
+    for folder in TUNNEL_SEARCH_DIRS:
+        if folder in seen or not folder.is_absolute():
             continue
         seen.add(folder)
-        found = _resolve_trusted_tunnel_exec(folder / "twingate")
+        found = _resolve_trusted_tunnel_exec(folder / "twingate", exclude_roots=exclude_roots)
         if found is not None:
             return found
     return None
 
 
-def check_tunnel_status() -> TunnelStatus:
+def check_tunnel_status(*, exclude_roots: Sequence[Path] = ()) -> TunnelStatus:
     """Run a bounded read-only `twingate status` check and return a sanitized classification.
 
     Never echoes raw subprocess output and never reports `not-running` as a confirmed host outage,
     because restricted sandboxes cause `twingate status` to print `not-running` even while the host
     daemon is online.
     """
-    binary = _trusted_tunnel_binary()
+    binary = _trusted_tunnel_binary(exclude_roots=exclude_roots)
     if binary is None:
         return TunnelStatus(
             state="unavailable",
@@ -610,7 +636,7 @@ def check_tunnel_status() -> TunnelStatus:
             ),
         )
     tunnel_env = {
-        "PATH": idea_gate_io.trusted_path(os.environ.get("PATH", "")),
+        "PATH": "/usr/bin:/bin",
         "LC_ALL": "C",
     }
     try:
@@ -676,7 +702,7 @@ def check_tunnel_status() -> TunnelStatus:
                 "check runner host DHCP lease and sshd."
             ),
         )
-    if status_word in _TUNNEL_OFFLINE_TOKENS:
+    if ran.rc == 0 and status_word in _TUNNEL_OFFLINE_TOKENS:
         return TunnelStatus(
             state="offline",
             guidance=(
@@ -697,8 +723,17 @@ def check_tunnel_status() -> TunnelStatus:
     )
 
 
-def _probe_unsupported(text: str) -> bool:
-    return bool(_UNSUPPORTED_PROBE_RE.search(text))
+def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
+    """True only when stdout is empty and stderr consists strictly of optional ra-remote warnings followed by an
+    exact unknown/unrecognized/invalid `--probe` option error."""
+    if out_text.strip():
+        return False
+    lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+    if not lines or len(lines) > 10:
+        return False
+    return bool(_UNSUPPORTED_PROBE_LINE.fullmatch(lines[-1])) and all(
+        _PROBE_WARNING_LINE.match(ln) for ln in lines[:-1]
+    )
 
 
 class LocalAdapter(Adapter):
@@ -709,7 +744,8 @@ class LocalAdapter(Adapter):
         return None
 
     def run_argv(self, job: Job) -> list[str]:
-        ai_run = _trusted_ai_run()
+        excludes = (job.checkout, job.worktree) if job.worktree is not None else (job.checkout,)
+        ai_run = _trusted_ai_run(exclude_roots=excludes)
         if ai_run is not None:
             return [ai_run, *job.command]
         nice = shutil.which("nice")
@@ -952,11 +988,13 @@ def stream(
         if pipe is None:
             refuse("the command's output could not be read")
         for chunk in iter(lambda: pipe.readline(65_536), b""):
-            if written < MAX_LOG_BYTES:
-                log.write(chunk)
-                log.flush()
-                written += len(chunk)
             text = chunk.decode("utf-8", "replace").rstrip("\r\n")
+            safe = output.line(text)
+            if written < MAX_LOG_BYTES:
+                record = f"child: {safe}\n".encode()
+                log.write(record)
+                log.flush()
+                written += len(record)
             if observe is not None:
                 observe(text)
             output.write(sys.stdout, text)
@@ -1124,6 +1162,7 @@ def _stop_unavailable(
     *,
     log: IO[bytes] | None = None,
     preflight: str | None = None,
+    exclude_roots: Sequence[Path] = (),
 ) -> int:
     detail = {"unreachable": "unreachable", "busy": "busy (runner busy or disk low)", "refused": "refused the request"}[
         why
@@ -1133,7 +1172,7 @@ def _stop_unavailable(
         "The runner or target is unavailable: tell the owner now."
     )
     if why == "unreachable" and not adapter.local:
-        tunnel = check_tunnel_status()
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
         diag = f"tunnel={tunnel.state}: {tunnel.guidance}"
         warn(diag)
         _write_log_line(log, diag)
@@ -1165,7 +1204,8 @@ def _fast_fail_probe(
     Returns an exit code when the run should stop immediately, or None to continue (including clean
     fallback when an older installed `ra-remote` binary does not support `--probe`).
     """
-    argv = adapter.probe_argv(job.backend)
+    excludes = RaRemoteAdapter._exclude_roots(job)
+    argv = adapter.probe_argv(job.backend, exclude_roots=excludes)
     try:
         ran = idea_gate_io.run_bounded(
             argv,
@@ -1180,30 +1220,41 @@ def _fast_fail_probe(
     _write_log_line(log, f"fast-probe rc={ran.rc} timed_out={ran.timed_out}")
     if ran.timed_out:
         warn("probe: timed out waiting for runner backend reachability; skipping archive transfer")
-        return _stop_unavailable(adapter, "unreachable", EXIT_TIMEOUT, log_path, log=log, preflight=preflight_state)
+        return _stop_unavailable(
+            adapter, "unreachable", EXIT_TIMEOUT, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
     if ran.out_capped or ran.err_capped:
         warn("probe: runner backend status output exceeded size limit; stopping before archive transfer")
-        return _stop_unavailable(adapter, "refused", EXIT_REFUSED, log_path, log=log, preflight=preflight_state)
+        return _stop_unavailable(
+            adapter, "refused", EXIT_REFUSED, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
     if ran.rc == 0:
         return None
     if ran.rc == 75:
         if job.limits.wait_seconds > 0:
             return None
-        return _stop_unavailable(adapter, "busy", 75, log_path, log=log, preflight=preflight_state)
+        return _stop_unavailable(
+            adapter, "busy", 75, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
     if ran.rc == 2:
         err_text = ran.err.decode("utf-8", "replace")
         out_text = ran.out.decode("utf-8", "replace")
-        if _probe_unsupported(err_text) or _probe_unsupported(out_text):
+        if _is_unsupported_probe_output(out_text, err_text):
             note = "probe: installed ra-remote does not support --probe; continuing without fast-fail probe"
             say(note)
             _write_log_line(log, note)
             return None
-        for ln in err_text.splitlines():
-            if ln.strip():
-                output.write(sys.stderr, ln)
-        return _stop_unavailable(adapter, "refused", 2, log_path, log=log, preflight=preflight_state)
+        warn(
+            "probe: ra-remote refused the reachability probe (exit 2); "
+            "run 'ra-remote --probe' directly to inspect local configuration"
+        )
+        return _stop_unavailable(
+            adapter, "refused", 2, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+        )
     code = ran.rc if ran.rc is not None else 255
-    return _stop_unavailable(adapter, "unreachable", code, log_path, log=log, preflight=preflight_state)
+    return _stop_unavailable(
+        adapter, "unreachable", code, log_path, log=log, preflight=preflight_state, exclude_roots=excludes
+    )
 
 
 def run_preflight(
@@ -1211,6 +1262,7 @@ def run_preflight(
 ) -> int | None:
     """Ask the target, through the same path as the job, which tools the tests call are missing. Returns an exit code
     to stop with, or None to go on (always an exit code in `check` mode)."""
+    excludes = RaRemoteAdapter._exclude_roots(job)
     probe = replace(
         job,
         command=probe_command(),
@@ -1236,18 +1288,27 @@ def run_preflight(
     )
     why = adapter.unavailable(rc, planning=False)
     if why:
-        return _stop_unavailable(adapter, why, rc, log_path, log=log, preflight="not-run" if check else None)
+        return _stop_unavailable(
+            adapter,
+            why,
+            rc,
+            log_path,
+            log=log,
+            preflight="not-run" if check else None,
+            exclude_roots=excludes,
+        )
     transport = None if adapter.local else "reachable"
     present, missing = parse_probe(seen)
     asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
     if rc != 0 or not (present | missing) >= asked or present & missing:
-        if check and transport is not None:
+        if transport is not None:
             say(f"transport={transport} preflight=unverified")
-        warn(f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified")
-        if check:
-            _report(adapter, "unverified", EXIT_PREREQ, log_path, transport=transport, preflight="unverified", log=log)
-            return EXIT_PREREQ
-        return None
+        warn(
+            f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified. "
+            "Nothing ran (pass --no-preflight to bypass)."
+        )
+        _report(adapter, "unverified", EXIT_PREREQ, log_path, transport=transport, preflight="unverified", log=log)
+        return EXIT_PREREQ
     absent_required = [t for t in REQUIRED_TOOLS if t in missing]
     absent_optional = [t for t in OPTIONAL_TOOLS if t in missing]
     if absent_optional:
@@ -1313,17 +1374,22 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     out_text = ran.out.decode("utf-8", errors="replace")
     err_text = ran.err.decode("utf-8", errors="replace")
     for ln in out_text.splitlines():
-        if ln.strip():
-            output.write(sys.stdout, ln)
-    for ln in err_text.splitlines():
-        if ln.strip():
-            output.write(sys.stderr, ln)
+        stripped = ln.strip()
+        if _PROBE_STATUS_LINE.fullmatch(stripped):
+            output.write(sys.stdout, stripped)
     rc = ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
-    if rc == 2 and (_probe_unsupported(err_text) or _probe_unsupported(out_text)):
-        warn("probe: installed ra-remote does not support --probe")
+    if rc == 2:
+        if _is_unsupported_probe_output(out_text, err_text):
+            warn("probe: installed ra-remote does not support --probe")
+        else:
+            warn("probe: ra-remote refused the probe (exit 2)")
+    elif rc == 75:
+        warn("probe: runner backends reported busy (exit 75)")
     elif rc == 255:
         tunnel = check_tunnel_status()
         warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
+    elif rc != 0:
+        warn(f"probe: runner backend probe failed (exit {rc})")
     return rc
 
 
@@ -1370,7 +1436,9 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         fetch=fetch,
         with_uncommitted=args.with_uncommitted,
         backend=backend,
+        worktree=worktree,
     )
+    excludes = RaRemoteAdapter._exclude_roots(job)
     logs = private_dir(log_dir())
     stream_out, log_path = open_log(logs, sha)
     with stream_out:
@@ -1390,6 +1458,7 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
                     log_path,
                     log=stream_out,
                     preflight="not-run" if args.check else None,
+                    exclude_roots=excludes,
                 )
             if rc != 0:
                 _report(adapter, "plan-failed", rc, log_path, log=stream_out)
@@ -1420,7 +1489,7 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             code = stream(adapter.run_argv(job), env, None, stream_out, adapter.wall_seconds(job), summary.feed)
         why = adapter.unavailable(code, planning=False)
         if why:
-            return _stop_unavailable(adapter, why, code, log_path, log=stream_out)
+            return _stop_unavailable(adapter, why, code, log_path, log=stream_out, exclude_roots=excludes)
         for line in summary.report():
             say(line)
         transport = None if adapter.local else "reachable"
