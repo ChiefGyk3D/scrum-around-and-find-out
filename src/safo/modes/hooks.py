@@ -80,17 +80,20 @@ from safo.hooks import (
     bind_repo,
     check_dispatch,
     claim_notice,
+    configured_runner_backends,
     decide,
     guard_forms,
     guard_output,
     guard_timeout_report,
     installed_guard_timeout,
     is_safo_path,
+    latest_runner_job,
     log_record,
     merge_hint_signature,
     merge_settings,
     notice_unclaimed,
     probe_all,
+    probe_runner_detail,
     probe_state_updater,
     prune_state,
     read_bound_repo,
@@ -1377,19 +1380,24 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         started = time.monotonic()
         wall_budget = float(dispatch_hooks.PROBE_WALL_SECONDS)
         runner_deadline = started + wall_budget
-        runner_result = [RUNNER_NA]
-        runner = RUNNER_NA
+        runner_result: list[tuple[str, list[str]]] = [(RUNNER_NA, [])]
+        runner_state = RUNNER_NA
+        runner_backends: list[str] = []
         runner_thread: threading.Thread | None = None
-        if ctx.env.get(RUNNER_ENV, "").strip() or runner_status is not dispatch_hooks.runner_status:
+        custom_runner = runner_status is not dispatch_hooks.runner_status
+        custom_detail = probe_runner_detail is not dispatch_hooks.probe_runner_detail
+        if ctx.env.get(RUNNER_ENV, "").strip() or custom_runner or custom_detail or configured_runner_backends(ctx.env):
 
             def run_runner() -> None:
                 try:
-                    if runner_status is dispatch_hooks.runner_status:
-                        runner_result[0] = runner_status(ctx.env, max_wall=wall_budget)
+                    if custom_runner:
+                        runner_result[0] = (runner_status(ctx.env), [])
+                    elif custom_detail:
+                        runner_result[0] = probe_runner_detail(ctx.env)
                     else:
-                        runner_result[0] = runner_status(ctx.env)
+                        runner_result[0] = probe_runner_detail(ctx.env, max_wall=wall_budget)
                 except Exception:
-                    runner_result[0] = RUNNER_DOWN
+                    runner_result[0] = (RUNNER_DOWN, [])
 
             runner_thread = threading.Thread(target=run_runner, daemon=True)
             runner_thread.start()
@@ -1446,8 +1454,11 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         finally:
             if runner_thread is not None:
                 runner_thread.join(timeout=max(0.0, runner_deadline - time.monotonic()))
-                runner = RUNNER_DOWN if runner_thread.is_alive() else runner_result[0]
-        message = session_message(doc, state, runner)
+                if runner_thread.is_alive():
+                    runner_state, runner_backends = RUNNER_DOWN, []
+                else:
+                    runner_state, runner_backends = runner_result[0]
+        message = session_message(doc, state, runner_state, runner_backends)
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning
@@ -2592,6 +2603,13 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"  merge hint: {'installed' if installed else 'absent'}")
     except (ConfigError, OSError, AttributeError, TypeError):
         ctx.say("  merge hint: unknown (settings unreadable)")
+    backends = configured_runner_backends(ctx.env)
+    ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
+    r_state, r_details = probe_runner_detail(ctx.env)
+    detail_suffix = f" ({', '.join(r_details)})" if r_details else ""
+    ctx.say(f"  runner probe: {r_state}{detail_suffix}")
+    last_job = latest_runner_job(ctx.env)
+    ctx.say(f"  runner last job: {last_job or 'none'}")
     # No session supplied: report unknown; never pick another session's cached state.
     if not args.session:
         ctx.say("  local LLM probe: unknown (supply --session and matching --agents)")

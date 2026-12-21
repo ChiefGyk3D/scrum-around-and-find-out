@@ -41,6 +41,10 @@ if printf '%s\n' "$@" | grep -qx safo-probe; then
   exit "${PROBE_RC:-0}"
 fi
 for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "backend=laptop state=ready"
+    exit "${PROBE_BACKEND_RC:-0}"
+  fi
   if [ "$a" = "--plan" ]; then echo "PLAN would send"; exit "${PLAN_RC:-0}"; fi
 done
 echo "remote output line"
@@ -283,6 +287,40 @@ def test_the_checkout_is_a_detached_worktree_of_the_exact_commit_and_the_caller_
     git(repo, "commit", "-q", "-am", "two")
     assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
     assert len(list(agents(home).iterdir())) == 2
+
+
+@pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored"])
+def test_reused_checkout_must_be_clean(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    (repo / ".gitignore").write_text("ignored.txt\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore generated file")
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = heavy.ensure_checkout(repo, sha, agents(home))
+    assert heavy.ensure_checkout(repo, sha, agents(home)) == checkout
+    stray = checkout / ("a.txt" if change in {"modified", "staged"} else f"{change}.txt")
+    stray.write_text("unexpected content")
+    if change == "staged":
+        git(checkout, "add", "a.txt")
+    code, _, err = suite(capsys, "--local", str(repo), "--", "true")
+    assert code == 2 and "not clean" in err
+    assert all_calls(fake) == []
+    assert stray.read_text() == "unexpected content"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_reused_checkout_refuses_hidden_changes(home: Path, repo: Path, flag: str) -> None:
+    sha = git(repo, "rev-parse", "HEAD")
+    root = agents(home)
+    checkout = heavy.ensure_checkout(repo, sha, root)
+    assert heavy.ensure_checkout(repo, sha, root) == checkout
+
+    git(checkout, "update-index", flag, "a.txt")
+    (checkout / "a.txt").write_text("hidden change\n")
+    assert git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored") == ""
+    with pytest.raises(heavy.Refused, match="not clean"):
+        heavy.ensure_checkout(repo, sha, root)
 
 
 def test_an_explicit_commit_is_checked_out(
@@ -696,3 +734,225 @@ def test_local_with_uncommitted_runs_a_worktree_anywhere(
     assert code == 0 and "allowed folder" not in err and calls(fake) == []
     code, _, err = suite(capsys, "--with-uncommitted", str(repo), "--", "true", config=cfg)
     assert code == 2 and "allowed folder" in err  # the remote path still needs it
+
+
+def test_profile_backend_and_wait_pass_through_and_omit_py(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, _ = suite(
+        capsys,
+        "--no-preflight",
+        "--profile",
+        "node",
+        "--backend",
+        "laptop",
+        "--wait",
+        "45",
+        str(repo),
+        "--",
+        "npm",
+        "test",
+        config=cfg,
+    )
+    assert code == 0
+    argv = real_argv(fake)
+    assert "--backend" in argv and argv[argv.index("--backend") + 1] == "laptop"
+    assert "--profile" in argv and argv[argv.index("--profile") + 1] == "node"
+    assert "--wait" in argv and argv[argv.index("--wait") + 1] == "45"
+    assert "--py" not in argv
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--profile", "node", "--py", "3.13"],
+        ["--profile", "bogus"],
+        ["--backend", "Bad_Name"],
+        ["--local", "--backend", "laptop"],
+        ["--wait", "-1"],
+        ["--wait", "3601"],
+    ],
+)
+def test_bad_profile_backend_or_wait_is_refused(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], flags: list[str]
+) -> None:
+    code, _, err = suite(capsys, *flags, str(repo), "--", "true", config=write_config(home, CONFIG))
+    assert code == 2 and "refused" in err and calls(fake) == []
+
+
+def test_probe_refuses_trailing_command(home: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = suite(capsys, "--probe", "--", "pytest", config=write_config(home, CONFIG))
+    assert code == 2 and "--probe" in err
+    assert all_calls(fake) == []
+
+
+def test_probe_runs_read_only_without_creating_a_checkout(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = write_config(home, "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n")
+    code, out, _ = suite(capsys, "--probe", "--backend", "laptop", config=cfg)
+    assert code == 0 and "backend=laptop state=ready" in out
+    assert list(agents(home).iterdir()) == []
+    assert calls(fake) == [{"argv": ["--backend", "laptop", "--probe"], "env": {}}]
+    monkeypatch.setenv("PROBE_BACKEND_RC", "75")
+    code_busy, _, _ = suite(capsys, "--probe", config=cfg)
+    assert code_busy == 75
+    code_local, out_local, _ = suite(capsys, "--local", "--probe", config=cfg)
+    assert code_local == 0 and "target=local state=ready" in out_local
+    assert not heavy.log_dir().exists()
+
+
+def test_local_probe_checks_the_job_lock_without_staging_or_running(
+    home: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = heavy.private_dir(heavy.log_dir())
+    with heavy.local_slot(logs) as held:
+        assert held
+        code, out, _ = suite(capsys, "--local", "--probe")
+        assert code == 75 and "target=local state=busy" in out and "ready" not in out
+    code, out, _ = suite(capsys, "--local", "--probe")
+    assert code == 0 and "target=local state=ready" in out
+    assert list(logs.iterdir()) == [logs / heavy.LOCK_NAME]
+    assert not list(agents(home).iterdir()) and not all_calls(fake)
+
+
+def test_local_probe_refuses_an_invalid_lock(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (heavy.private_dir(heavy.log_dir()) / heavy.LOCK_NAME).mkdir()
+    code, out, err = suite(capsys, "--local", "--probe")
+    assert code == 2 and "not a regular file" in err and "ready" not in out
+
+
+def test_local_probe_refuses_an_explicit_backend(home: Path, fake: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = suite(capsys, "--local", "--backend", "laptop", "--probe")
+    assert code == 2 and "--local" in err and "--backend" in err and not all_calls(fake)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "version: 1\nheavy_work:\n  enabled: false\n",
+        "version: 1\nheavy_work:\n  enabled: true\n  target: local\n",
+    ],
+)
+def test_local_config_refuses_an_explicit_backend(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], body: str
+) -> None:
+    cfg = write_config(home, body)
+    code_probe, _, err_probe = suite(capsys, "--backend", "laptop", "--probe", config=cfg)
+    assert code_probe == 2 and "--backend" in err_probe and not all_calls(fake)
+    code_run, _, err_run = suite(capsys, "--backend", "laptop", str(repo), "--", "true", config=cfg)
+    assert code_run == 2 and "--backend" in err_run and not all_calls(fake)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "version: 1\nheavy_work: {limits: {profile: python}}\n",
+        "version: 1\nheavy_work: {limits: {wait_seconds: 5000}}\n",
+        "version: 1\nheavy_work: {ra_remote: {backend: '../bad'}}\n",
+    ],
+)
+def test_bad_profile_wait_or_backend_config_is_refused(home: Path, body: str) -> None:
+    with pytest.raises(ConfigError):
+        heavy.load_config(write_config(home, body))
+
+
+def test_ra_remote_wall_seconds_includes_wait_seconds() -> None:
+    adapter = heavy.RaRemoteAdapter(heavy.RaRemoteSettings())
+    job = heavy.Job(checkout=Path("."), command=("pytest",), limits=heavy.Limits(timeout=3600, wait_seconds=3600))
+    assert adapter.wall_seconds(job) == float(3600 + 3600) + heavy.WALL_SLACK_SECONDS
+
+
+def test_preflight_preserves_profile_and_wait_seconds(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, _ = suite(
+        capsys,
+        "--profile",
+        "node",
+        "--wait",
+        "30",
+        str(repo),
+        "--",
+        "npm",
+        "test",
+        config=cfg,
+    )
+    assert code == 0
+    probe_calls = [c["argv"] for c in all_calls(fake) if "safo-probe" in c["argv"] and "--plan" not in c["argv"]]
+    assert probe_calls
+    argv = probe_calls[0]
+    assert "--profile" in argv and argv[argv.index("--profile") + 1] == "node"
+    assert "--wait" in argv and argv[argv.index("--wait") + 1] == "30"
+    assert "--py" not in argv
+
+
+def test_probe_caps_oversize_output(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    noisy = tmp_path / "noisy-ra-remote"
+    noisy.write_text(
+        f"#!/bin/sh\npython3 -c 'import sys; sys.stdout.write(\"a\" * {heavy.PROBE_MAX_BYTES + 4096})'\n",
+        encoding="utf-8",
+    )
+    noisy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {noisy}\n",
+    )
+    code, _, err = suite(capsys, "--probe", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "exceeded size limit" in err
+
+
+def test_probe_timeout_kills_process_group(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    hung = tmp_path / "hung-ra-remote"
+    hung.write_text(
+        f"#!/bin/sh\nsleep 30 &\necho $! > {pid_file}\nwait\n",
+        encoding="utf-8",
+    )
+    hung.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {hung}\n",
+    )
+    monkeypatch.setattr(heavy, "PROBE_WALL_SECONDS", 0.3)
+    code, _, err = suite(capsys, "--probe", config=cfg)
+    assert code == heavy.EXIT_TIMEOUT
+    assert "timed out" in err
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+def test_trusted_ai_run_rejects_writable_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    bad_bin = tmp_path / "writable-bin"
+    bad_bin.mkdir()
+    bad_bin.chmod(0o777)
+    bad_ai = bad_bin / "ai-run"
+    bad_ai.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bad_ai.chmod(0o755)
+
+    good_bin = tmp_path / "safe-bin"
+    good_bin.mkdir(mode=0o700)
+    good_ai = good_bin / "ai-run"
+    good_ai.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    good_ai.chmod(0o755)
+
+    monkeypatch.delenv("SAFO_LOCAL_NO_AI_RUN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+    monkeypatch.setenv("PATH", str(bad_bin))
+    assert heavy._trusted_ai_run() is None
+
+    monkeypatch.setenv("PATH", f"{bad_bin}{os.pathsep}{good_bin}")
+    assert heavy._trusted_ai_run() == str(good_ai)

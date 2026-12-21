@@ -579,6 +579,9 @@ def test_a_value_with_a_newline_or_a_leading_dash_is_refused_by_real_git(tmp_pat
 )
 def test_an_allowlisted_key_with_an_ordinary_value_still_passes_real_git(tmp_path: Path, key: str, value: str) -> None:
     gitbin, repo = real_repo(tmp_path)
+    if key == "remote.origin.pushurl":
+        # a pushurl is only accepted next to a url that is the same address, so give the remote one
+        real_config(gitbin, repo, "remote.origin.url", value)
     real_config(gitbin, repo, key, value)
     codexrun.check_repo_config(gitbin, str(tmp_path), str(repo))
 
@@ -892,10 +895,12 @@ def test_a_symlinked_submodule_gitfile_is_checked(world: World, tmp_path: Path) 
     refused(world, go(world, "implementer"))
 
 
-def test_an_absent_submodule_folder_is_skipped(world: World, tmp_path: Path) -> None:
+def test_an_absent_submodule_folder_is_refused(world: World, tmp_path: Path) -> None:
+    # An indexed submodule whose folder is gone cannot have its own config checked, so nothing runs (the config check
+    # in safo.gitconfig refuses it; see test_missing_indexed_submodule_is_refused).
     sub = add_submodule(world, tmp_path)
     shutil.rmtree(sub)
-    assert go(world, "review") == 0
+    refused(world, go(world, "review"))
 
 
 def test_the_submodule_depth_limit_bites_only_at_the_limit(world: World, tmp_path: Path) -> None:
@@ -2351,3 +2356,952 @@ def test_hardlinked_run_ledger(world: World) -> None:
     (world.home / "alias").hardlink_to(ledger)
     with pytest.raises(codexrun.CodexRunError, match="ledger"):
         codexrun.open_ledger(str(world.home))
+
+
+# -- 10. read-only standalone clones in agents/<id>/ and actionable permission diagnostics (#1213) -------------------
+
+
+def _make_standalone_clone(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "readme.txt").write_text("clean standalone repo\n")
+    git(path, "add", "readme.txt")
+    git(path, "commit", "-q", "-m", "init")
+    git(path, "remote", "add", "origin", "https://example.invalid/external.git")
+    path.chmod(0o700)
+    (path / ".git").chmod(0o700)
+    return path
+
+
+def _run_on_target(world: World, cls: str, target: Path | str, *extra: str) -> int:
+    return codexrun.main(
+        ["--class", cls, "--prompt-file", str(world.prompt), "--worktree", str(target), *extra],
+        env=world.env,
+        home=str(world.home),
+    )
+
+
+@pytest.mark.parametrize("rel", ["agents/ext-review/external-repo", "agents/ext-review-direct"])
+def test_review_accepts_clean_standalone_clone_in_agent_folder(world: World, rel: str) -> None:
+    clone = _make_standalone_clone(world.dev / rel)
+    assert _run_on_target(world, "review", clone) == 0
+    (call,) = world.calls()
+    argv = call["argv"]
+    assert argv[argv.index("-s") + 1] == "read-only"
+    assert argv[argv.index("-C") + 1] == str(clone.resolve())
+    assert call["cwd"] == str(clone.resolve())
+
+
+def test_implementer_still_refuses_clean_standalone_clone_in_agent_folder(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-review" / "repo")
+    refused(world, _run_on_target(world, "implementer", clone))
+    assert "not a linked git worktree" in capsys.readouterr().err
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.worktree_identity(str(clone), str(world.home))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "outside-standalone",
+        "other/agents/id/repo",
+    ],
+)
+def test_review_refuses_standalone_clone_outside_agent_folder(world: World, rel: str) -> None:
+    clone = _make_standalone_clone(world.dev / rel)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_standalone_clone_at_agents_parent_or_claude_worktrees(world: World) -> None:
+    agents_repo = _make_standalone_clone(world.dev / "agents")
+    refused(world, _run_on_target(world, "review", agents_repo))
+    claude_wt = _make_standalone_clone(world.home / ".claude" / "worktrees" / "standalone-1")
+    refused(world, _run_on_target(world, "review", claude_wt))
+
+
+def test_review_refuses_dirty_or_untracked_or_index_hidden_standalone_clone(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-dirty" / "repo")
+    (clone / "readme.txt").write_text("modified\n")
+    refused(world, _run_on_target(world, "review", clone))
+    assert "must be clean" in capsys.readouterr().err
+    with pytest.raises(codexrun.CodexRunError, match="--allow-dirty"):
+        codexrun.check_worktree(str(clone), str(world.home), "review", ["readme.txt"])
+    git(clone, "checkout", "--", "readme.txt")
+    (clone / "untracked.txt").write_text("new\n")
+    refused(world, _run_on_target(world, "review", clone))
+    (clone / "untracked.txt").unlink()
+    git(clone, "update-index", "--assume-unchanged", "readme.txt")
+    (clone / "readme.txt").write_text("hidden change\n")
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_standalone_clone_symlinks_and_traversal(world: World) -> None:
+    real_clone = _make_standalone_clone(world.dev / "agents" / "agent-a" / "repo")
+    # Symlink to a clean standalone clone inside another agent dir (with and without trailing slash)
+    link_parent = world.dev / "agents" / "agent-b"
+    link_parent.mkdir(mode=0o700)
+    link_clone = link_parent / "repo-link"
+    link_clone.symlink_to(real_clone)
+    refused(world, _run_on_target(world, "review", link_clone))
+    refused(world, _run_on_target(world, "review", str(link_clone) + "/"))
+    # Symlinked parent directory under agents/
+    parent_link = world.dev / "agents" / "agent-link"
+    parent_link.symlink_to(world.dev / "agents" / "agent-a")
+    refused(world, _run_on_target(world, "review", parent_link / "repo"))
+    # Path traversal using '..'
+    traversal = f"{world.dev}/agents/agent-b/../agent-a/repo"
+    refused(world, _run_on_target(world, "review", traversal))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "git-symlink",
+        "commondir-file",
+        "commondir-dangling-link",
+        "objects-symlink",
+        "head-symlink",
+        "head-hardlink",
+        "config-world-writable",
+        "config-fifo",
+        "index-symlink",
+        "index-fifo",
+    ],
+)
+def test_review_refuses_tampered_standalone_git_metadata(world: World, tmp_path: Path, tamper: str) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-tamper" / "repo")
+    gitdir = clone / ".git"
+    if tamper == "git-symlink":
+        moved = tmp_path / "moved-git"
+        shutil.move(str(gitdir), str(moved))
+        gitdir.symlink_to(moved)
+    elif tamper == "commondir-file":
+        (gitdir / "commondir").write_text("..\n")
+    elif tamper == "commondir-dangling-link":
+        (gitdir / "commondir").symlink_to(tmp_path / "missing")
+    elif tamper == "objects-symlink":
+        moved = tmp_path / "moved-objects"
+        shutil.move(str(gitdir / "objects"), str(moved))
+        (gitdir / "objects").symlink_to(moved)
+    elif tamper == "head-symlink":
+        moved = tmp_path / "moved-head"
+        shutil.move(str(gitdir / "HEAD"), str(moved))
+        (gitdir / "HEAD").symlink_to(moved)
+    elif tamper == "head-hardlink":
+        os.link(gitdir / "HEAD", tmp_path / "head-alias")
+    elif tamper == "config-world-writable":
+        (gitdir / "config").chmod(0o666)
+    elif tamper == "config-fifo":
+        (gitdir / "config").unlink()
+        os.mkfifo(gitdir / "config", 0o600)
+    elif tamper == "index-symlink":
+        moved = tmp_path / "moved-index"
+        shutil.move(str(gitdir / "index"), str(moved))
+        (gitdir / "index").symlink_to(moved)
+    elif tamper == "index-fifo":
+        (gitdir / "index").unlink()
+        os.mkfifo(gitdir / "index", 0o600)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_hostile_config_in_standalone_clone(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-hostile" / "repo")
+    marker = hostile_script(tmp_path)
+    git(clone, "config", "filter.x.clean", str(tmp_path / "hostile.sh"))
+    refused(world, _run_on_target(world, "review", clone))
+    assert not marker.exists()
+
+
+def test_standalone_clone_replaced_between_check_and_launch_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-swap" / "repo")
+    real_env = codexrun.child_env
+
+    def swap_config(*args: Any, **kwargs: Any) -> Any:
+        cfg = clone / ".git" / "config"
+        replacement = clone / ".git" / "config.new"
+        replacement.write_text(cfg.read_text())
+        replacement.chmod(0o600)
+        replacement.replace(cfg)
+        return real_env(*args, **kwargs)
+
+    monkeypatch.setattr(codexrun, "child_env", swap_config)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_untrusted_git_worktrees_0777_reports_actionable_diagnostic_without_leaking_ancestors(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    worktrees_dir = gitdir.parent
+    assert worktrees_dir.name == "worktrees"
+    worktrees_dir.chmod(0o777)
+    try:
+        refused(world, go(world, "review"))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/repo/.git/worktrees" in err
+        assert "0777" in err
+        assert "world-writable" in err
+        assert str(world.home.parent) not in err
+    finally:
+        worktrees_dir.chmod(0o700)
+
+
+def test_untrusted_git_worktrees_non_private_group_reports_actionable_diagnostic(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    worktrees_dir = gitdir.parent
+    worktrees_dir.chmod(0o775)
+    try:
+        refused(world, go(world, "review"))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/repo/.git/worktrees" in err
+        assert "0775" in err
+        assert "non-private group" in err
+    finally:
+        worktrees_dir.chmod(0o700)
+
+
+def test_untrusted_standalone_git_dir_0777_reports_actionable_diagnostic(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-perms" / "repo")
+    (clone / ".git").chmod(0o777)
+    try:
+        refused(world, _run_on_target(world, "review", clone))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/agents/ext-perms/repo/.git" in err
+        assert "0777" in err
+        assert "world-writable" in err
+        assert str(world.home.parent) not in err
+    finally:
+        (clone / ".git").chmod(0o700)
+
+
+def test_diagnostic_path_hides_unrelated_ancestors_and_sanitizes_control_chars(tmp_path: Path) -> None:
+    home = tmp_path / "secret-parent" / "home"
+    home.mkdir(parents=True)
+    # Ancestor above home (depth > 1) must not leak its real path
+    assert codexrun._diagnostic_path(str(tmp_path / "secret-parent"), str(home), str(home)) == "<ancestor above home>"
+    assert codexrun._diagnostic_path("/", str(home), str(home)) == "/"
+    assert codexrun._diagnostic_path("/tmp", str(home), str(home)) == "/tmp"
+    assert codexrun._diagnostic_path(str(home), str(home), str(home)) == "~"
+    # Control chars and workflow command syntax are neutralized
+    bad = str(home / "bad\n::error::dir")
+    formatted = codexrun._diagnostic_path(bad, bad, str(home))
+    assert "\n" not in formatted and "::" not in formatted and formatted.startswith("~/bad")
+
+
+def test_review_standalone_clone_submodule_cleanliness(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-sub" / "repo")
+    upstream = tmp_path / "ext-sub-upstream"
+    make_repo(upstream, {"s.txt": "clean\n"})
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add sub")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    # Clean initialized submodule passes
+    assert _run_on_target(world, "review", clone) == 0
+    # Modified tracked file inside submodule is refused
+    (clone / "sub" / "s.txt").write_text("dirty\n")
+    assert _run_on_target(world, "review", clone) == 2
+    git(clone / "sub", "checkout", "--", "s.txt")
+    # Untracked file inside submodule is refused
+    (clone / "sub" / "extra.txt").write_text("untracked\n")
+    assert _run_on_target(world, "review", clone) == 2
+    (clone / "sub" / "extra.txt").unlink()
+    # Submodule moved to a different commit than superproject index is refused
+    (clone / "sub" / "s.txt").write_text("new commit\n")
+    git(clone / "sub", "add", "s.txt")
+    git(clone / "sub", "commit", "-q", "-m", "advance sub")
+    assert _run_on_target(world, "review", clone) == 2
+    # Empty uninitialized submodule dir is accepted, but dropping a file inside it is refused
+    shutil.rmtree(clone / "sub")
+    (clone / "sub").mkdir(mode=0o700)
+    assert _run_on_target(world, "review", clone) == 0
+    (clone / "sub" / "stray.txt").write_text("stray\n")
+    assert _run_on_target(world, "review", clone) == 2
+
+
+def test_sealed_status_refuses_oversized_index(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-bigidx" / "repo")
+    index_size = (clone / ".git" / "index").stat().st_size
+    assert index_size > 16
+    monkeypatch.setattr(codexrun, "MAX_INDEX_BYTES", 16)
+    refused(world, _run_on_target(world, "review", clone))
+    # Also test streaming cap when st_size appears small but more bytes are read
+    real_fstat = os.fstat
+
+    def small_size_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_size == index_size:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 8, 0, 0, 0))
+        return st
+
+    monkeypatch.setattr(os, "fstat", small_size_fstat)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "alternates-file",
+        "http-alternates-file",
+        "alternates-dangling-link",
+        "objects-info-symlink",
+        "objects-pack-symlink",
+        "objects-pack-file-symlink",
+    ],
+)
+def test_review_refuses_standalone_object_store_indirection(world: World, tmp_path: Path, tamper: str) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-alt" / "repo")
+    ext_repo = tmp_path / "external-ref"
+    make_repo(ext_repo, {"secret.txt": "outside\n"})
+    objects = clone / ".git" / "objects"
+    info = objects / "info"
+    pack = objects / "pack"
+    info.mkdir(exist_ok=True)
+    pack.mkdir(exist_ok=True)
+    if tamper == "alternates-file":
+        (info / "alternates").write_text(str(ext_repo / ".git" / "objects") + "\n")
+    elif tamper == "http-alternates-file":
+        (info / "http-alternates").write_text("https://example.invalid/objects\n")
+    elif tamper == "alternates-dangling-link":
+        (info / "alternates").symlink_to(tmp_path / "missing-alternates")
+    elif tamper == "objects-info-symlink":
+        shutil.rmtree(info)
+        ext_info = tmp_path / "ext-info"
+        ext_info.mkdir(mode=0o700)
+        info.symlink_to(ext_info)
+    elif tamper == "objects-pack-symlink":
+        shutil.rmtree(pack)
+        ext_pack = tmp_path / "ext-pack"
+        ext_pack.mkdir(mode=0o700)
+        pack.symlink_to(ext_pack)
+    elif tamper == "objects-pack-file-symlink":
+        ext_file = tmp_path / "fake.pack"
+        ext_file.write_bytes(b"PACK")
+        (pack / "fake.pack").symlink_to(ext_file)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+@pytest.mark.parametrize("target_kind", ["index-replace", "objects-replace"])
+def test_standalone_index_or_objects_replaced_between_check_and_launch_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, target_kind: str
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-toctou" / "repo")
+    real_env = codexrun.child_env
+
+    def swap_metadata(*args: Any, **kwargs: Any) -> Any:
+        gitdir = clone / ".git"
+        if target_kind == "index-replace":
+            idx = gitdir / "index"
+            replacement = gitdir / "index.new"
+            replacement.write_bytes(idx.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(idx)
+        else:
+            objects = gitdir / "objects"
+            new_objects = gitdir / "objects.new"
+            shutil.copytree(objects, new_objects)
+            new_objects.chmod(0o700)
+            old_objects = gitdir / "objects.old"
+            objects.rename(old_objects)
+            new_objects.rename(objects)
+        return real_env(*args, **kwargs)
+
+    monkeypatch.setattr(codexrun, "child_env", swap_metadata)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_world_writable_or_commondir_or_alternates_submodule(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-sub-sec" / "repo")
+    upstream = tmp_path / "ext-sub-sec-upstream"
+    make_repo(upstream, {"s.txt": "clean\n"})
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add sub")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # World-writable submodule directory is refused
+    (clone / "sub").chmod(0o777)
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (clone / "sub").chmod(0o700)
+
+    # Submodule commondir pointing outside the standalone clone is refused
+    sub_gitdir = Path(git(clone / "sub", "rev-parse", "--path-format=absolute", "--git-dir"))
+    ext_repo = tmp_path / "ext-common"
+    make_repo(ext_repo, {"x.txt": "x\n"})
+    (sub_gitdir / "commondir").write_text(str(ext_repo / ".git") + "\n")
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (sub_gitdir / "commondir").unlink()
+
+    # Submodule objects/info/alternates is refused
+    sub_info = sub_gitdir / "objects" / "info"
+    sub_info.mkdir(exist_ok=True)
+    (sub_info / "alternates").write_text(str(ext_repo / ".git" / "objects") + "\n")
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (sub_info / "alternates").unlink()
+
+    # Restored clean submodule passes again
+    assert _run_on_target(world, "review", clone) == 0
+    assert len(world.calls()) == seen + 1
+
+
+def test_review_refuses_symlinks_inside_standalone_clone_worktree_and_submodules(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-symlink" / "repo")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("sensitive\n")
+
+    # Committed symlink pointing outside the clone is clean in git status but must be refused
+    (clone / "notes").symlink_to(outside)
+    git(clone, "add", "notes")
+    git(clone, "commit", "-q", "-m", "commit symlink")
+    refused(world, _run_on_target(world, "review", clone))
+    git(clone, "rm", "-q", "notes")
+    git(clone, "commit", "-q", "-m", "remove symlink")
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # Gitignored symlink in working tree is invisible to git status but must be refused
+    (clone / ".gitignore").write_text("ignored_link\n")
+    git(clone, "add", ".gitignore")
+    git(clone, "commit", "-q", "-m", "add gitignore")
+    (clone / "ignored_link").symlink_to(outside)
+    assert _run_on_target(world, "review", clone) == 2
+    assert len(world.calls()) == seen
+    (clone / "ignored_link").unlink()
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # Committed symlink inside a checked-out submodule must be refused
+    upstream = tmp_path / "ext-sub-link-upstream"
+    make_repo(upstream, {"s.txt": "ok\n"})
+    (upstream / "leak").symlink_to(outside)
+    git(upstream, "add", "leak")
+    git(upstream, "commit", "-q", "-m", "add symlink in sub")
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add symlink submodule")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    assert _run_on_target(world, "review", clone) == 2
+    assert len(world.calls()) == seen
+
+
+# -- 12. Antigravity CLI scratchpad confinement (#1212) -------------------------------------------------------------
+
+AGY_UUID = "ea21d00f-4281-4e82-9645-daf83a8e2c90"
+AGY_UUID_OTHER = "11111111-2222-3333-4444-555555555555"
+
+
+def make_agy_scratch(world: World, uuid: str = AGY_UUID) -> Path:
+    scratch = world.home / ".gemini" / "antigravity-cli" / "brain" / uuid / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    return scratch
+
+
+def write_agy_file(scratch: Path, rel: str, text: str, mode: int = 0o600) -> Path:
+    target = scratch / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+    target.chmod(mode)
+    return target
+
+
+@pytest.mark.parametrize(
+    ("rel", "expected_ok"),
+    [
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/prompt.md", True),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/sub/diff.txt", True),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/logs/run.log", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/transcript.jsonl", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/.system_generated/logs/transcript.jsonl", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/settings.json", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch-other/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/prompt.md", False),
+        (".gemini/antigravity-cli/brain/prompt.md", False),
+        (".gemini/antigravity-cli/brain/conv-1/scratch/prompt.md", False),
+        (".gemini/antigravity-cli/brain/not-a-uuid/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID.upper()}/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID[:-1]}/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}0/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID.replace('-', '_')}/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID[:-1]}g/scratch/prompt.md", False),
+        (f".gemini/other/brain/{AGY_UUID}/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/other/{AGY_UUID}/scratch/prompt.md", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/../transcript.jsonl", False),
+        (f".gemini/antigravity-cli/brain/{AGY_UUID}/logs/../scratch/prompt.md", False),
+    ],
+)
+def test_antigravity_scratch_folder_classifier(world: World, rel: str, expected_ok: bool) -> None:
+    candidate = str(world.home / rel)
+    assert codexrun.in_antigravity_scratch(candidate, str(world.home)) is expected_ok
+    assert codexrun.allowed_prompt_folder(candidate, str(world.home)) is expected_ok
+
+
+def test_antigravity_scratch_classifier_rejects_sibling_home_and_relative_paths(tmp_path: Path) -> None:
+    home = tmp_path / "user"
+    sibling = tmp_path / "user2" / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID / "scratch" / "p.md"
+    assert codexrun.in_antigravity_scratch(str(sibling), str(home)) is False
+    assert codexrun.in_antigravity_scratch(f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/p.md", str(home)) is False
+    assert codexrun.in_antigravity_scratch(str(home / "x"), "relative/home") is False
+    assert codexrun.in_antigravity_scratch("", str(home)) is False
+
+
+def test_antigravity_scratch_prompt_and_attach_accepted(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_confinement(world)
+    monkeypatch.setattr("safo.codexrun.secrets.token_hex", lambda n: "b" * (2 * n))
+    scratch = make_agy_scratch(world)
+    prompt_file = write_agy_file(scratch, "prompt.md", f"Review scratch change. {PROMPT_CANARY}\n")
+    attach_file = write_agy_file(scratch, "sub/context.py", "def ok() -> int:\n    return 1\n")
+    assert go(world, "review", prompt=prompt_file) == 0
+    assert world.calls()[-1]["stdin"] == prompt_file.read_text()
+    assert go(world, "security", "--attach", str(attach_file), prompt=prompt_file) == 0
+    call = world.calls()[-1]
+    rel = f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/sub/context.py"
+    start, end = codexrun._attach_frame("b" * 24, rel, attach_file.read_bytes())
+    expected_stdin = prompt_file.read_text() + start.decode() + attach_file.read_text() + end.decode()
+    assert call["stdin"] == expected_stdin
+    row = world.ledger()[-1]
+    assert row["prompt_bytes"] == len(expected_stdin.encode())
+    assert row["prompt_sha256"] == hashlib.sha256(expected_stdin.encode()).hexdigest()
+
+
+def test_antigravity_scratch_private_group_dir_accepted(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: True)
+    fake_confinement(world)
+    scratch = make_agy_scratch(world)
+    (world.home / ".gemini").chmod(0o775)
+    prompt_file = write_agy_file(scratch, "prompt.md", "Review.\n", mode=0o600)
+    attach_file = write_agy_file(scratch, "diff.txt", "diff text\n", mode=0o664)
+    assert go(world, "security", "--attach", str(attach_file), prompt=prompt_file) == 0
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/transcript.jsonl",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/logs/run.txt",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/.system_generated/logs/transcript.jsonl",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/settings.json",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch-other/prompt.md",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/prompt.md",
+        ".gemini/antigravity-cli/brain/prompt.md",
+        ".gemini/antigravity-cli/brain/not-a-uuid/scratch/prompt.md",
+        f".gemini/antigravity-cli/brain/{AGY_UUID.upper()}/scratch/prompt.md",
+        ".gemini/antigravity-cli/brain/conv-1/scratch/prompt.md",
+    ],
+)
+def test_antigravity_scratch_refuses_non_scratch_and_non_uuid_prompt(world: World, rel: str) -> None:
+    target = world.home / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("Review.\n")
+    target.chmod(0o600)
+    refused(world, go(world, "review", prompt=target))
+
+
+def test_antigravity_scratch_refuses_traversal_and_dir_prompt(world: World) -> None:
+    scratch = make_agy_scratch(world)
+    write_agy_file(scratch, "prompt.md", "Review.\n")
+    sibling = scratch.parent / "transcript.jsonl"
+    sibling.write_text("secret transcript\n")
+    sibling.chmod(0o600)
+    logs = scratch.parent / "logs"
+    logs.mkdir()
+    for bad in (
+        str(scratch),
+        f"{scratch}/",
+        f"{scratch}/prompt.md/.",
+        f"{scratch}/../transcript.jsonl",
+        f"{logs}/../scratch/prompt.md",
+        f"{scratch}/sub/../prompt.md",
+    ):
+        refused(
+            world,
+            codexrun.main(
+                ["--class", "review", "--prompt-file", bad, "--worktree", str(world.worktree)],
+                env=world.env,
+                home=str(world.home),
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "leaf-outside",
+        "leaf-inside",
+        "scratch-to-other-uuid",
+        "scratch-to-dev",
+        "subdir-symlink",
+        "uuid-symlink",
+        "brain-symlink",
+        "gemini-symlink",
+        "dev-to-scratch",
+    ],
+)
+def test_antigravity_scratch_refuses_symlinks_anywhere_in_prompt_chain(world: World, case: str) -> None:
+    scratch = make_agy_scratch(world)
+    other_scratch = make_agy_scratch(world, AGY_UUID_OTHER)
+    write_agy_file(other_scratch, "real.md", "Review.\n")
+    outside = world.home / "outside.txt"
+    outside.write_text("outside\n")
+    outside.chmod(0o600)
+    if case == "leaf-outside":
+        target = scratch / "link.md"
+        target.symlink_to(outside)
+    elif case == "leaf-inside":
+        real = write_agy_file(scratch, "real.md", "Review.\n")
+        target = scratch / "link.md"
+        target.symlink_to(real)
+    elif case == "scratch-to-other-uuid":
+        scratch.rmdir()
+        scratch.symlink_to(other_scratch)
+        target = scratch / "real.md"
+    elif case == "scratch-to-dev":
+        scratch.rmdir()
+        scratch.symlink_to(world.prompt.parent)
+        target = scratch / world.prompt.name
+    elif case == "subdir-symlink":
+        real_sub = scratch / "real_sub"
+        real_sub.mkdir()
+        write_agy_file(scratch, "real_sub/p.md", "Review.\n")
+        (scratch / "sub").symlink_to(real_sub)
+        target = scratch / "sub" / "p.md"
+    elif case == "uuid-symlink":
+        shutil.rmtree(scratch.parent)
+        scratch.parent.symlink_to(other_scratch.parent)
+        target = scratch / "real.md"
+    elif case == "brain-symlink":
+        real_brain = world.home / "real_brain"
+        real_brain_scratch = real_brain / AGY_UUID / "scratch"
+        real_brain_scratch.mkdir(parents=True)
+        write_agy_file(real_brain_scratch, "p.md", "Review.\n")
+        brain = world.home / ".gemini" / "antigravity-cli" / "brain"
+        shutil.rmtree(brain)
+        brain.symlink_to(real_brain)
+        target = brain / AGY_UUID / "scratch" / "p.md"
+    elif case == "gemini-symlink":
+        real_gemini = world.home / "real_gemini"
+        real_g_scratch = real_gemini / "antigravity-cli" / "brain" / AGY_UUID / "scratch"
+        real_g_scratch.mkdir(parents=True)
+        write_agy_file(real_g_scratch, "p.md", "Review.\n")
+        shutil.rmtree(world.home / ".gemini")
+        (world.home / ".gemini").symlink_to(real_gemini)
+        target = world.home / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID / "scratch" / "p.md"
+    else:
+        assert case == "dev-to-scratch"
+        write_agy_file(scratch, "p.md", "Review.\n")
+        link_dir = world.dev / "prompts" / "agy-link"
+        link_dir.symlink_to(scratch)
+        target = link_dir / "p.md"
+    assert target.exists()
+    refused(world, go(world, "review", prompt=target))
+
+
+@pytest.mark.parametrize(
+    ("target_name", "mode", "private"),
+    [
+        ("scratch", 0o777, True),
+        ("scratch", 0o1777, True),
+        ("scratch", 0o775, False),
+        ("uuid", 0o777, True),
+        ("uuid", 0o775, False),
+        ("brain", 0o777, True),
+        ("gemini", 0o777, True),
+        ("file", 0o664, True),
+        ("file", 0o666, True),
+    ],
+)
+def test_antigravity_scratch_refuses_unsafe_prompt_permissions(
+    world: World, monkeypatch: pytest.MonkeyPatch, target_name: str, mode: int, private: bool
+) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: private)
+    scratch = make_agy_scratch(world)
+    prompt_file = write_agy_file(scratch, "prompt.md", "Review.\n")
+    targets = {
+        "scratch": scratch,
+        "uuid": scratch.parent,
+        "brain": scratch.parent.parent,
+        "gemini": world.home / ".gemini",
+        "file": prompt_file,
+    }
+    targets[target_name].chmod(mode)
+    refused(world, go(world, "review", prompt=prompt_file))
+
+
+def test_antigravity_scratch_refuses_hardlink_fifo_and_non_user_owner(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = make_agy_scratch(world)
+    prompt_file = write_agy_file(scratch, "prompt.md", "Review.\n")
+    hard = scratch / "hard.md"
+    hard.hardlink_to(prompt_file)
+    refused(world, go(world, "review", prompt=hard))
+    hard.unlink()
+    fifo = scratch / "fifo.md"
+    os.mkfifo(fifo, 0o600)
+    refused(world, go(world, "review", prompt=fifo))
+    # Simulate a root-owned scratch directory or root-owned file: user-owned requirement must fail closed.
+    real_fstat = os.fstat
+    scratch_ino = scratch.stat().st_ino
+
+    def root_scratch_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if st.st_ino == scratch_ino:
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+        return st
+
+    monkeypatch.setattr(os, "fstat", root_scratch_fstat)
+    refused(world, go(world, "review", prompt=prompt_file))
+
+
+def test_antigravity_scratch_refuses_prompt_changed_during_read(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    scratch = make_agy_scratch(world)
+    prompt_file = write_agy_file(scratch, "prompt.md", "Review.\n")
+    real_snapshot = trust._snapshot
+    calls = 0
+
+    def mutated_snapshot(info: Any) -> tuple[int, ...]:
+        nonlocal calls
+        calls += 1
+        snap = real_snapshot(info)
+        return (*snap[:-1], snap[-1] + calls)
+
+    monkeypatch.setattr(trust, "_snapshot", mutated_snapshot)
+    refused(world, go(world, "review", prompt=prompt_file))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/logs/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/transcript.jsonl",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/settings.json",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/.system_generated/a.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch-other/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/file.py",
+        ".gemini/antigravity-cli/brain/file.py",
+        ".gemini/antigravity-cli/brain/not-a-uuid/scratch/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID.upper()}/scratch/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/../logs/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/logs/../scratch/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/.env",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/.npmrc",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/auth.json",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/token.yaml",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/secrets.yml",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/prod-api-key.yaml",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/password.txt",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/kubeconfig.yaml",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/.hidden/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/.system_generated/file.py",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/archive.bin",
+        f".gemini/antigravity-cli/brain/{AGY_UUID}/scratch/noext",
+    ],
+)
+def test_antigravity_scratch_attach_path_refused(world: World, rel: str) -> None:
+    fake_confinement(world)
+    source = world.home / rel
+    if ".." not in Path(rel).parts:
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("print('hi')\n")
+        source.chmod(0o600)
+    with pytest.raises(codexrun.CodexRunError, match="attachment"):
+        codexrun._attachment_path(str(source), str(world.home))
+    refused(world, go(world, "security", "--attach", str(source)))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "leaf-link",
+        "scratch-to-src",
+        "scratch-to-other-uuid",
+        "subdir-link",
+        "uuid-link",
+        "hardlink",
+        "fifo",
+        "folder",
+        "scratch-world",
+        "scratch-shared-group",
+        "file-world",
+        "file-shared-group",
+        "root-owned-file",
+        "root-owned-scratch",
+        "binary",
+        "secret",
+    ],
+)
+def test_antigravity_scratch_attach_unsafe_refused(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_confinement(world)
+    scratch = make_agy_scratch(world)
+    other_scratch = make_agy_scratch(world, AGY_UUID_OTHER)
+    other_file = write_agy_file(other_scratch, "a.py", "x = 1\n")
+    src_dir = world.home / "src" / "repo"
+    src_dir.mkdir(parents=True)
+    src_file = src_dir / "a.py"
+    src_file.write_text("x = 1\n")
+    src_file.chmod(0o600)
+
+    target = scratch / "a.py"
+    if case == "leaf-link":
+        target.symlink_to(src_file)
+    elif case == "scratch-to-src":
+        scratch.rmdir()
+        scratch.symlink_to(src_dir)
+    elif case == "scratch-to-other-uuid":
+        scratch.rmdir()
+        scratch.symlink_to(other_scratch)
+    elif case == "subdir-link":
+        real_sub = scratch / "real_sub"
+        real_sub.mkdir()
+        write_agy_file(scratch, "real_sub/a.py", "x = 1\n")
+        (scratch / "sub").symlink_to(real_sub)
+        target = scratch / "sub" / "a.py"
+    elif case == "uuid-link":
+        shutil.rmtree(scratch.parent)
+        scratch.parent.symlink_to(other_scratch.parent)
+    elif case == "hardlink":
+        target.hardlink_to(other_file)
+    elif case == "fifo":
+        os.mkfifo(target, 0o600)
+    elif case == "folder":
+        target.mkdir()
+    elif case == "scratch-world":
+        write_agy_file(scratch, "a.py", "x = 1\n")
+        scratch.chmod(0o777)
+    elif case == "scratch-shared-group":
+        monkeypatch.setattr(trust, "private_group", lambda gid: False)
+        write_agy_file(scratch, "a.py", "x = 1\n")
+        scratch.chmod(0o775)
+    elif case == "file-world":
+        write_agy_file(scratch, "a.py", "x = 1\n", mode=0o666)
+    elif case == "file-shared-group":
+        monkeypatch.setattr(trust, "private_group", lambda gid: False)
+        write_agy_file(scratch, "a.py", "x = 1\n", mode=0o664)
+    elif case in ("root-owned-file", "root-owned-scratch"):
+        write_agy_file(scratch, "a.py", "x = 1\n")
+        real_fstat = os.fstat
+        target_ino = target.stat().st_ino if case == "root-owned-file" else scratch.stat().st_ino
+
+        def root_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            if st.st_ino == target_ino:
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        0,
+                        0,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        monkeypatch.setattr(os, "fstat", root_fstat)
+    elif case == "binary":
+        target.write_bytes(b"ok\0bad")
+        target.chmod(0o600)
+    else:
+        assert case == "secret"
+        write_agy_file(scratch, "a.py", "TOKEN = 'ghp_" + "a1B2" * 9 + "'\n")
+    # Ensure world.prompt's ancestors stay 0755 so shared-group tests exercise the attachment gate itself.
+    for ancestor in (
+        world.home,
+        world.home / ".local",
+        world.home / ".local" / "share",
+        world.dev,
+        world.prompt.parent,
+    ):
+        ancestor.chmod(0o755)
+    refused(world, go(world, "security", "--attach", str(target)))
+
+
+def test_claude_scratch_symlink_to_brain_refused(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daybreak 1212-1: `/tmp/claude-<uid>` symlinked to `brain/<uuid>` must not expose sibling transcripts."""
+    scratch_parent = tmp_path / "tmp-root"
+    scratch_parent.mkdir(mode=0o755)
+    monkeypatch.setattr(codexrun, "CLAUDE_SCRATCH_PARENT", str(scratch_parent))
+    brain_uuid = world.home / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID
+    brain_uuid.mkdir(parents=True)
+    transcript = brain_uuid / "transcript.jsonl"
+    transcript.write_text("Review transcript.\n")
+    transcript.chmod(0o600)
+    claude_dir = scratch_parent / f"claude-{os.geteuid()}"
+    claude_dir.symlink_to(brain_uuid)
+    alias_transcript = claude_dir / "transcript.jsonl"
+    assert alias_transcript.exists()
+    assert codexrun.allowed_prompt_folder(os.path.realpath(str(alias_transcript)), str(world.home)) is False
+    refused(world, go(world, "review", prompt=alias_transcript))
+    # Replace the symlink with a real directory and confirm legitimate Claude scratchpad prompts still pass.
+    claude_dir.unlink()
+    claude_dir.mkdir(mode=0o700)
+    real_prompt = claude_dir / "ok.md"
+    real_prompt.write_text("Review real claude scratch.\n")
+    real_prompt.chmod(0o600)
+    assert codexrun.allowed_prompt_folder(os.path.realpath(str(real_prompt)), str(world.home)) is True
+    assert go(world, "review", prompt=real_prompt) == 0
+
+
+def test_dev_parent_swapped_to_unsafe_scratch_symlink_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daybreak 1212-2: swapping a dev ancestor to a symlink between classification and open fails closed."""
+    scratch = make_agy_scratch(world)
+    write_agy_file(scratch, "p.txt", "Review swapped scratch.\n", mode=0o600)
+    scratch.chmod(0o777)
+    real_prompt_root = codexrun._prompt_root
+    swapped = False
+
+    def swap_after_classify(lexical: Path, home: str) -> tuple[str, Path] | None:
+        nonlocal swapped
+        result = real_prompt_root(lexical, home)
+        if not swapped and result is not None and result[0] == "dev":
+            swapped = True
+            shutil.rmtree(world.prompt.parent)
+            world.prompt.parent.symlink_to(scratch)
+        return result
+
+    monkeypatch.setattr(codexrun, "_prompt_root", swap_after_classify)
+    refused(world, go(world, "review", prompt=world.prompt))
+    assert swapped
+
+
+def test_in_dev_folder_does_not_follow_share_symlink(world: World) -> None:
+    brain_dev = world.home / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID / "fake-dev"
+    brain_dev.mkdir(parents=True)
+    target = brain_dev / "p.md"
+    target.write_text("Review.\n")
+    target.chmod(0o600)
+    share = world.home / ".local" / "share"
+    shutil.rmtree(share)
+    share.symlink_to(brain_dev.parent)
+    aliased = share / "fake-dev" / "p.md"
+    assert aliased.exists()
+    assert codexrun.in_dev_folder(os.path.realpath(str(aliased)), str(world.home)) is False
+    refused(world, go(world, "review", prompt=aliased))

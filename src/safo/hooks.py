@@ -20,11 +20,14 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import signal
+import stat
 import subprocess
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -360,6 +363,13 @@ RUNNER_BUSY_EXIT = 75  # EX_TEMPFAIL, as llm-local uses it: busy is not unreacha
 RUNNER_OK, RUNNER_BUSY, RUNNER_DOWN, RUNNER_NA = "ok", "busy", "down", "n/a"
 
 RUNNER_GRACE_SECONDS = 1  # after SIGTERM on a timeout, before SIGKILL to the whole process group
+RUNNER_PROBE_MAX_BYTES = 4096
+RUNNER_BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+RUNNER_PROBE_LINE = re.compile(
+    r"^backend=([a-z0-9][a-z0-9-]{0,31}) state=(ready|busy|unreachable)(?: exit=[0-9]{1,3})?$"
+)
+RUNNER_LOG_NAME = re.compile(r"^[a-f0-9]{16}\.log$")
+RUNNER_LOG_MAX_BYTES = 65_536
 
 NOT_SEEN_CHOICES = (
     "Tell the owner this turn, before troubleshooting or any workaround, and ask exactly: "
@@ -396,34 +406,212 @@ def _probe_exit(
     argv: list[str],
     env: Mapping[str, str],
     *,
+    capture_out: bool = False,
     timeout: float | None = None,
     grace: float | None = None,
-) -> int | None:
-    """Run the status command with no pipes, in its own session, and return its exit code. None means no clean answer:
-    it timed out, or it left processes running in its group after it exited. Nothing it started survives this call."""
+) -> tuple[int | None, bytes]:
+    """Run the status command in its own session and return (exit_code, bounded_stdout). None exit code means no clean
+    answer: it timed out, exceeded RUNNER_PROBE_MAX_BYTES, or left processes running in its group after it exited.
+    Nothing it started survives."""
     wait_timeout = float(RUNNER_TIMEOUT_SECONDS) if timeout is None else float(timeout)
     wait_grace = float(RUNNER_GRACE_SECONDS) if grace is None else float(grace)
-    proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command, output discarded
+    proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command
         argv,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture_out else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
         env=dict(env),
     )
     code: int | None = None
+    oversize = False
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + wait_timeout
     try:
-        code = proc.wait(timeout=wait_timeout)
-    except subprocess.TimeoutExpired:
-        _signal_group(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=wait_grace)
+        if capture_out and proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            selector = selectors.PollSelector()
+            try:
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not selector.select(timeout=remaining):
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
+                    try:
+                        chunk = os.read(fd, min(4096, RUNNER_PROBE_MAX_BYTES + 1 - total))
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > RUNNER_PROBE_MAX_BYTES:
+                        oversize = True
+                        break
+            finally:
+                with contextlib.suppress(Exception):
+                    selector.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+        if oversize:
+            _signal_group(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=wait_grace)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    code = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    _signal_group(proc.pid, signal.SIGTERM)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=wait_grace)
+            else:
+                _signal_group(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=wait_grace)
     finally:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
         left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
         _signal_group(proc.pid, signal.SIGKILL)
         proc.wait()  # reap the leader
         _wait_group_gone(proc.pid, wait_grace)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
-    return None if code is None or left_running else code
+    if code is None or left_running or oversize:
+        return None, b""
+    return code, b"".join(chunks)
+
+
+def configured_runner_backends(env: Mapping[str, str]) -> list[str]:
+    """Read backend names from an owner-only ~/.config/ra-remote/backends/order file; empty if absent or unsafe."""
+    home = env.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        return []
+    home_path = Path(home)
+    cfg_dir = home_path / ".config"
+    ra_dir = cfg_dir / "ra-remote"
+    be_dir = ra_dir / "backends"
+    order = be_dir / "order"
+    uid = os.geteuid()
+    for folder in (home_path, cfg_dir, ra_dir, be_dir):
+        try:
+            st = os.stat(folder)
+        except OSError:
+            return []
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o022):
+            return []
+    try:
+        lst = os.lstat(order)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_uid != uid or (lst.st_mode & 0o7177):
+            return []
+        fd = os.open(order, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino) or fst.st_size > RUNNER_PROBE_MAX_BYTES:
+                return []
+            raw = os.read(fd, RUNNER_PROBE_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except OSError:
+        return []
+    names: list[str] = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        if not RUNNER_BACKEND_NAME.fullmatch(cleaned) or cleaned in names or len(names) >= 8:
+            return []
+        names.append(cleaned)
+    return names
+
+
+def _parse_probe_backends(raw: bytes) -> list[str]:
+    found: list[str] = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        m = RUNNER_PROBE_LINE.fullmatch(line.strip())
+        if m:
+            found.append(f"{m.group(1)}={m.group(2)}")
+            if len(found) >= 8:
+                break
+    return found
+
+
+def _resolve_on_path(binary: str, env: Mapping[str, str]) -> str | None:
+    if os.path.isabs(binary):
+        return binary if os.path.isfile(binary) and os.access(binary, os.X_OK) else None
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if os.path.isabs(entry):
+            cand = os.path.join(entry, binary)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def probe_runner_detail(env: Mapping[str, str], *, max_wall: float | None = None) -> tuple[str, list[str]]:
+    """Probe the configured runner (via SAFO_RUNNER_STATUS, else auto-detected ra-remote --probe when
+    ~/.config/ra-remote/backends/order exists) and return (status, [backend=state, ...]). When `max_wall` is given,
+    both command timeout and SIGTERM/SIGKILL cleanup grace are bounded so the full call completes inside `max_wall`."""
+    raw_cmd = env.get(RUNNER_ENV, "")
+    try:
+        argv = shlex.split(raw_cmd)
+    except ValueError:
+        return RUNNER_DOWN, []  # configured, but not a command we can run
+    auto_probe = False
+    wall_end: float | None = None
+    if max_wall is not None:
+        if isinstance(max_wall, bool) or not isinstance(max_wall, int | float) or not finite_time(max_wall):
+            raise ValueError("max_wall must be a non-negative finite number")
+        wall_end = time.monotonic() + float(max_wall)
+    if not argv:
+        if not configured_runner_backends(env):
+            return RUNNER_NA, []
+        ra_remote = _resolve_on_path("ra-remote", env)
+        if ra_remote is None:
+            return RUNNER_NA, []
+        argv = [ra_remote, "--probe"]
+        auto_probe = True
+    elif not os.path.isabs(argv[0]):
+        found = _resolve_on_path(argv[0], env)
+        if found is not None:
+            argv[0] = found
+    cmd_timeout = float(RUNNER_TIMEOUT_SECONDS)
+    grace = float(RUNNER_GRACE_SECONDS)
+    if wall_end is not None:
+        if max_wall is not None and max_wall <= 0.0:
+            return RUNNER_DOWN, []
+        remaining = wall_end - time.monotonic()
+        if remaining <= 0.0:
+            return RUNNER_DOWN, []
+        grace = min(grace, remaining / 4.0)
+        headroom = min(0.1, remaining / 8.0)
+        cmd_timeout = min(cmd_timeout, remaining - 2.0 * grace - headroom)
+        if cmd_timeout <= 0.0:
+            return RUNNER_DOWN, []
+    try:
+        code, stdout = _probe_exit(
+            argv,
+            env,
+            capture_out=auto_probe or "--probe" in argv,
+            timeout=cmd_timeout,
+            grace=grace,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return RUNNER_DOWN, []
+    details = _parse_probe_backends(stdout) if stdout else []
+    if code is None:
+        return RUNNER_DOWN, details
+    if code == 0:
+        return RUNNER_OK, details
+    return (RUNNER_BUSY if code == RUNNER_BUSY_EXIT else RUNNER_DOWN), details
 
 
 def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> str:
@@ -431,59 +619,87 @@ def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> s
     (exit 75), down (any other exit, a command that cannot start, a timeout, or processes left running) or n/a (nothing
     configured: no error). When `max_wall` is given, both command timeout and SIGTERM/SIGKILL cleanup grace are
     bounded so the full call completes inside `max_wall`."""
-    try:
-        argv = shlex.split(env.get(RUNNER_ENV, ""))
-    except ValueError:
-        return RUNNER_DOWN  # configured, but not a command we can run
-    if not argv:
-        return RUNNER_NA
-    cmd_timeout = float(RUNNER_TIMEOUT_SECONDS)
-    grace = float(RUNNER_GRACE_SECONDS)
-    wall_end: float | None = None
-    if max_wall is not None:
-        if isinstance(max_wall, bool) or not isinstance(max_wall, int | float) or not finite_time(max_wall):
-            raise ValueError("max_wall must be a non-negative finite number")
-        if max_wall <= 0.0:
-            return RUNNER_DOWN
-        wall_end = time.monotonic() + float(max_wall)
-    if not os.path.isabs(argv[0]):
-        found = (
-            c
-            for e in env.get("PATH", "").split(os.pathsep)
-            if os.path.isabs(e) and os.path.isfile(c := os.path.join(e, argv[0])) and os.access(c, os.X_OK)
-        )
-        argv[0] = next(found, argv[0])
-    if wall_end is not None:
-        remaining = wall_end - time.monotonic()
-        if remaining <= 0.0:
-            return RUNNER_DOWN
-        grace = min(grace, remaining / 4.0)
-        headroom = min(0.1, remaining / 8.0)
-        cmd_timeout = min(cmd_timeout, remaining - 2.0 * grace - headroom)
-        if cmd_timeout <= 0.0:
-            return RUNNER_DOWN
-    try:
-        code = _probe_exit(argv, env, timeout=cmd_timeout, grace=grace)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return RUNNER_DOWN
-    if code is None:
-        return RUNNER_DOWN
-    if code == 0:
-        return RUNNER_OK
-    return RUNNER_BUSY if code == RUNNER_BUSY_EXIT else RUNNER_DOWN
+    return probe_runner_detail(env, max_wall=max_wall)[0]
 
 
-def runner_message(runner: str) -> str:
+def latest_runner_job(env: Mapping[str, str]) -> str | None:
+    """Read the most recent sanitized audit metadata (backend=, profile=, failover) from ra-remote logs."""
+    xdg = env.get("XDG_STATE_HOME", "")
+    home = env.get("HOME", "")
+    if xdg and os.path.isabs(xdg):
+        logs = Path(xdg) / "ra-remote" / "logs"
+    elif home and os.path.isabs(home):
+        logs = Path(home) / ".local" / "state" / "ra-remote" / "logs"
+    else:
+        return None
+    if not trusted_dir(logs):
+        return None
+    newest_path: Path | None = None
+    newest_mtime = -1.0
+    try:
+        for entry in os.scandir(logs):
+            if not RUNNER_LOG_NAME.fullmatch(entry.name):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                continue
+            if st.st_mtime > newest_mtime:
+                newest_mtime = st.st_mtime
+                newest_path = Path(entry.path)
+    except OSError:
+        return None
+    if newest_path is None:
+        return None
+    try:
+        fd = os.open(newest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            raw = os.read(fd, RUNNER_LOG_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    backend = ""
+    profile = ""
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("backend="):
+            val = line.removeprefix("backend=").strip()
+            if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}(?: forced)?", val):
+                backend = val
+        elif line.startswith("profile="):
+            val = line.removeprefix("profile=").strip()
+            if re.fullmatch(r"[a-z0-9]{1,16}", val):
+                profile = val
+    job_id = newest_path.stem
+    parts = [f"job={job_id}"]
+    if backend:
+        parts.append(f"backend={backend}")
+    if profile:
+        parts.append(f"profile={profile}")
+    return " ".join(parts)
+
+
+def runner_message(runner: str, backends: Sequence[str] = ()) -> str:
+    suffix = f" Backends: {', '.join(backends)}." if backends else ""
     if runner == RUNNER_OK:
+        if suffix:
+            return f"Runner: reachable.{suffix} Offload full suites with safo-suite / ra-remote."
         return "Runner: reachable."
     if runner == RUNNER_BUSY:
-        return "Runner: busy (exit 75), not unreachable: retry or wait; no notice and no approval needed."
+        return f"Runner: busy (exit 75), not unreachable: retry or wait; no notice and no approval needed.{suffix}"
     if runner == RUNNER_DOWN:
-        return "Runner: NOT SEEN (its status command failed or timed out). " + NOT_SEEN_CHOICES
+        return f"Runner: NOT SEEN (its status command failed or timed out).{suffix} " + NOT_SEEN_CHOICES
     return ""
 
 
-def session_message(doc: AgentsFile | None, state: dict[str, Any] | None, runner: str = RUNNER_NA) -> str:
+def session_message(
+    doc: AgentsFile | None,
+    state: dict[str, Any] | None,
+    runner: str = RUNNER_NA,
+    runner_backends: Sequence[str] = (),
+) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
     if doc is None:
@@ -504,7 +720,7 @@ def session_message(doc: AgentsFile | None, state: dict[str, Any] | None, runner
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
-    extra = runner_message(runner)
+    extra = runner_message(runner, runner_backends)
     from safo import routing_health
 
     prefix = f"{local} {extra}" if extra else local
@@ -968,12 +1184,17 @@ def antigravity_model(model: object) -> bool:
     names, arbitrary text, non-ASCII, non-strings) is False. Only the antigravity-cli client may call this."""
     if not isinstance(model, str) or not model.isascii():
         return False
-    lowered = " ".join(model.strip().lower().split())
+    lowered = model.lower()
     return (
         lowered in ANTIGRAVITY_ALIASES
         or _GEMINI_ID.fullmatch(lowered) is not None
         or _GEMINI_NAME.fullmatch(lowered) is not None
     )
+
+
+def _concrete_gemini_model(model: object) -> bool:
+    """The adapter recognizes symbolic aliases, but the guard cannot verify their effective target."""
+    return isinstance(model, str) and model.lower() not in ANTIGRAVITY_ALIASES and antigravity_model(model)
 
 
 def potentially_gated(
@@ -990,15 +1211,15 @@ def potentially_gated(
     if client == ANTIGRAVITY_CLIENT and model == "inherit":
         # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
         return True
-    alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
-    if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
+    gemini = client == ANTIGRAVITY_CLIENT and _concrete_gemini_model(raw)
+    if client == ANTIGRAVITY_CLIENT and not gemini and not is_clearly_ungated(raw):
         return True
     if doc is None:
-        return not (is_clearly_ungated(model) or alias)
+        return not (is_clearly_ungated(model) or gemini)
     agents = known_agents(doc, model) if model else []
     if agents:
-        return any(agent.approval_required for agent in agents)
-    return model not in ("sonnet", "haiku") and not alias
+        return any(agent.approval_required or (gemini and agent.model.lower() != model) for agent in agents)
+    return model not in ("sonnet", "haiku") and not gemini
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -1021,13 +1242,39 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     if not isinstance(models, list) or not models:
         return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
     for model in models:
-        if not antigravity_model(model) or names_cyber_tier(model):
+        if not _concrete_gemini_model(model) or names_cyber_tier(model):
             return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
         if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
             return Verdict(
                 ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
             )
     return None
+
+
+def _antigravity_research_dispatch(client: str, tool_input: Mapping[str, Any]) -> bool:
+    """Only invoke_subagent supplies a subtype through the trusted shim. Role and prose cannot select it.
+
+    Waives missing issue/local-LLM lines only for Antigravity GUI `browser` subagents; `research`
+    subagents remain governed by the explicit audited `issue: n/a - <reason>` marker rule (#1209).
+    """
+    prompt, model = tool_input.get("prompt"), tool_input.get("model")
+    return (
+        client == ANTIGRAVITY_CLIENT
+        and tool_input.get("subagent_type") == "browser"
+        and "extra_models" not in tool_input
+        and isinstance(prompt, str)
+        and bool(prompt.strip())
+        and _concrete_gemini_model(model)
+        and not names_cyber_tier(model)
+    )
+
+
+def _has_issue_marker(prompt: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", prompt)
+    visible = "".join(
+        ch for ch in normalized if ch in " \t\n\r\f\v" or unicodedata.category(ch) not in {"Mn", "Mc", "Me", "Cf", "Cc"}
+    )
+    return re.search(r"\bissue\s*:", visible, re.IGNORECASE) is not None
 
 
 def check_dispatch(
@@ -1046,8 +1293,8 @@ def check_dispatch(
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
-    With a `resolve`, the no-hidden-work rule applies too: the brief must name an open tracking item. The guard always
-    passes one; a caller that leaves it out checks the routing rules alone.
+    The guard supplies `resolve` to require an open tracking item. Trusted GUI research can omit the reference
+    and the local step. Any supplied reference still goes through the normal tracking check.
     """
     raw_prompt, raw_model = tool_input.get("prompt"), tool_input.get("model")
     prompt = raw_prompt if isinstance(raw_prompt, str) else ""
@@ -1056,9 +1303,15 @@ def check_dispatch(
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
     known = bool(agents)
+    gui_research = _antigravity_research_dispatch(client, tool_input)
     if client == ANTIGRAVITY_CLIENT:
         # Only registered Sonnet and Haiku hosts can also use Claude routing.
-        known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+        known = _concrete_gemini_model(raw_model) or (known and is_clearly_ungated(raw_model))
+        # An approved Gemini spelling cannot cover a different configured target, even with a complete brief.
+        if _concrete_gemini_model(raw_model) and any(
+            a.model.lower() != raw.lower() or (gui_research and names_cyber_tier((a.id, a.limits))) for a in agents
+        ):
+            known = False
     if client == ANTIGRAVITY_CLIENT and not known:
         return Verdict(
             (UNKNOWN_MODEL, "approval-required"),
@@ -1134,15 +1387,18 @@ def check_dispatch(
         if reachable
         else ((not outage_exception if text_class else not na) if confirmed_outage else False)
     )
-    if missing_local:
+    if missing_local and not gui_research:
         rules.append(NO_LOCAL_STEP)
         reasons.append(
             "the brief names no local step and gives no reason for none; "
             "outage text work needs a timestamped outage line"
         )
     read_only_issue_exempt = False
-    if resolve is not None and not tracking.exempt(
-        repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
+    # A supplied marker anywhere in a research brief must reach the strict tracking parser.
+    if resolve is not None and (
+        _has_issue_marker(prompt)
+        if gui_research
+        else not tracking.exempt(repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos)
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
         # Read-only exemption is gated strictly on the trusted tool-call envelope's subagent_type (exact-case

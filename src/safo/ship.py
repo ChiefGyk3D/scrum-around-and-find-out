@@ -52,7 +52,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml
 
-from safo import bounded, output, shipscan
+from safo import bounded, gitconfig, output, safegit, shipscan
 from safo.credentials import find_executable, find_gh
 
 EXIT_MERGED = 0
@@ -221,6 +221,10 @@ class PrCtx:
     head_branch: str
 
 
+# What a credential helper (the CLI's own `auth git-credential`) needs from the environment; git gets nothing else.
+GIT_KEEP_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR")
+
+
 @dataclass
 class Gh:
     """`gh` and `git` as fixed argument lists, no shell, stdin closed, output captured."""
@@ -233,7 +237,7 @@ class Gh:
     clock: Clock = time.monotonic
     limit: float | None = None  # absolute clock time the whole run must end by; caps each call's time
 
-    def _call(self, argv: list[str]) -> tuple[int, str, str]:
+    def _call(self, argv: list[str], env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
         wait = float(CALL_TIMEOUT)
         if self.limit is not None:
             left = self.limit - self.clock()
@@ -248,7 +252,7 @@ class Gh:
                 text=True,
                 check=False,
                 timeout=wait,
-                env=dict(self.env),
+                env=dict(self.env if env is None else env),
                 cwd=self.cwd,
             )
         except subprocess.TimeoutExpired:
@@ -261,8 +265,20 @@ class Gh:
     def gh_call(self, *args: str) -> tuple[int, str, str]:
         return self._call([self.gh, *args])
 
-    def git_call(self, *args: str) -> tuple[int, str, str]:
-        return self._call([self.git, *args])
+    def git_call(self, *args: str, repo: str | None = None) -> tuple[int, str, str]:
+        """git through `safegit` (#1024): its overrides and built environment; the ssh command and credential helpers
+        come from the user's global config, never the repository's. A push first needs an inert repository config."""
+        folder = self.cwd or os.getcwd()
+        try:
+            host = self.env.get("GH_HOST") or safegit.DEFAULT_GITHUB_HOST
+            command, env = safegit.prepare(
+                folder, *args, base=self.env, user_config=True, keep=GIT_KEEP_ENV, expect_repo=repo, github_host=host
+            )
+            # the narrowest window before the exec
+            safegit.recheck(folder, *args, user_config=True, base=self.env, expect_repo=repo, github_host=host)
+        except (gitconfig.GitConfigRefused, safegit.GitUnavailable) as error:
+            raise ShipError(EXIT_ERROR, str(error)) from None
+        return self._call(command, env)
 
     def json(self, *args: str) -> Any:
         code, out, err = self.gh_call(*args)
@@ -1789,7 +1805,7 @@ def open_pr(gh: Gh, repo: str, branch: str, base: str, title: str, issue: str) -
     sha = sha.strip()
     if code != 0 or not SHA.fullmatch(sha):
         raise ShipError(EXIT_ERROR, f"cannot read branch {branch}: {err.strip()[:200]}")
-    code, _o, err = gh.git_call("push", "-u", "origin", branch)
+    code, _o, err = gh.git_call("push", "-u", "origin", branch, repo=repo)
     if code != 0:
         raise ShipError(EXIT_ERROR, f"push failed: {err.strip()[:200]}")
     existing = gh.json("pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number")

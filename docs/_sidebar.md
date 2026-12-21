@@ -38,6 +38,7 @@
 - [safo-claude-run](claude-run.md)
 - [safo-codex-run](codex-run.md)
 - [safo-agy-run](agy-run.md)
+- [Podman isolation](podman-isolation.md)
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
@@ -54,6 +55,7 @@
 - [Idle policy](idle-policy.md)
 - [Guard exemptions](exemptions.md)
 - [Key approval](key-approval.md)
+- [Key approval UX](key-approval-ux.md)
 - [Key approval rollout](key-approval-apply.md)
 - [Key management](wiki-key-management.md)
 - [Key approval recovery](key-approval-recovery.md)
@@ -105,12 +107,14 @@
 - [Model output validation](model-output-validation.md)
 - [Untrusted-data canaries](untrusted-data-canaries.md)
 - [Agent sandbox policy](agent-sandbox-policy.md)
+- [System policy](system-policy.md)
 - [Audit chain](audit-chain.md)
 - [Security findings](security-findings.md)
 - [Privacy check](privacy.md)
 - [Brief scan](brief-scan.md)
 - [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
+- [Git on an untrusted checkout](git-hardening.md)
 
 ## Practice
 
