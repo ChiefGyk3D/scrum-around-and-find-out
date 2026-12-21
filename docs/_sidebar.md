@@ -4,6 +4,7 @@
 
 - [Home](home.md)
 - [Why](why.md)
+- [Design principles](design-principles.md)
 - [Journey](journey.md)
 - [Roles](roles.md)
 - [Adoption](adoption.md)
@@ -65,6 +66,7 @@
 
 ## Local and Gemini
 
+- [Local memory](mem.md)
 - [Local LLM](local-llm.md)
 - [Local drafts](local-draft.md)
 - [Local evaluation](local-eval.md)
@@ -77,6 +79,7 @@
 - [Gemini passkeys](gemini-passkeys.md)
 - [Gemini broker](gemini-broker.md)
 - [Gemini broker threat model](gemini-broker-threat-model.md)
+- [SubQ overflow](overflow-subq.md)
 
 ## Ship
 
@@ -109,6 +112,7 @@
 - [Brief scan](brief-scan.md)
 - [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
+- [Git on an untrusted checkout](git-hardening.md)
 
 ## Practice
 
