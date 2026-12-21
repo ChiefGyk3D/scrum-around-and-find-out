@@ -65,6 +65,7 @@
 
 ## Local and Gemini
 
+- [Local memory](mem.md)
 - [Local LLM](local-llm.md)
 - [Local drafts](local-draft.md)
 - [Local evaluation](local-eval.md)
