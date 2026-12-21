@@ -782,7 +782,9 @@ _CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd)\s")
 
 def _glob_under_config(command: str) -> bool:
     """A path token with a glob or variable character after `.config`."""
-    for token in _TOKEN.findall(command):
+    if ".config" not in command:
+        return False
+    for token in set(_TOKEN.findall(command)):
         at = token.find(".config")
         if at >= 0 and any(ch in token[at:] for ch in _GLOB_CHARS):
             return True
@@ -791,6 +793,8 @@ def _glob_under_config(command: str) -> bool:
 
 def _cd_into_config(command: str) -> bool:
     """A statement that is a cd or pushd and names `.config`."""
+    if ".config" not in command:
+        return False
     return any(".config" in seg and _CD_WORD.search(seg) for seg in _SEGMENT.split(command))
 
 
@@ -829,7 +833,7 @@ _INDIRECT_COMMANDS = frozenset(
         "busybox",
     }
 )
-_RUNNER_COMMANDS = frozenset({"uv", "poetry", "pipenv", "pipx"})
+_RUNNER_COMMANDS = frozenset({"uv", "uvx", "poetry", "pipenv", "pipx"})
 _SIMPLE_WRAPPERS = frozenset(
     {
         "command",
@@ -911,10 +915,28 @@ def _strip_quoted_heredoc_body(command: str) -> str:
     return f"cat {redir} {dest}"
 
 
+_SHELL_FAST_STOP = re.compile(r"['\"\\`$#\r<>*?\[{]")
+_SHELL_STMT_SEP = re.compile(r"[;|&()\n]+")
+_SHELL_PLAIN_WORD = re.compile(r"[^ \t]+")
+_DQUOTE_SPECIAL = re.compile(r'["\\`$]')
+_SHELL_WS_RUN = re.compile(r"[ \t]+")
+_SHELL_PLAIN_RUN = re.compile(r"[^'\"\\`$ \t#;&|\n()<>\r*?\[{]+")
+_SHELL_WORD_CONT_PLAIN = re.compile(r"[^'\"\\`$ \t;&|\n()<>\r*?\[{]+")
+_SHELL_WORD_CONT_DYN = re.compile(r"[^'\"\\`$ \t;&|\n()<>\r]+")
+
+
 def _split_shell_commands(command: str) -> list[list[tuple[str, bool]]] | None:
     """Split a shell command into statements of `(dequoted_word, is_dynamic)` pairs in one linear pass.
     Returns None (fail closed) on unbalanced quotes, trailing backslash, unquoted CR, command/process substitution,
     ANSI-C `$'...'` quoting, or an unstripped here-document `<<`."""
+    if _SHELL_FAST_STOP.search(command) is None:
+        fast_commands: list[list[tuple[str, bool]]] = []
+        for seg in _SHELL_STMT_SEP.split(command):
+            words = _SHELL_PLAIN_WORD.findall(seg)
+            if words:
+                fast_commands.append([(w, False) for w in words])
+        return fast_commands
+
     commands: list[list[tuple[str, bool]]] = []
     current_cmd: list[tuple[str, bool]] = []
     current_word: list[str] = []
@@ -945,47 +967,71 @@ def _split_shell_commands(command: str) -> list[list[tuple[str, bool]]] | None:
             current_cmd.clear()
 
     while i < n:
-        ch = command[i]
         if quote == "'":
-            if ch == "'":
-                quote = ""
-            else:
-                current_word.append(ch)
-            i += 1
+            end = command.find("'", i)
+            if end < 0:
+                return None
+            if end > i:
+                current_word.append(command[i:end])
+            quote = ""
+            i = end + 1
             continue
         if quote == '"':
+            m = _DQUOTE_SPECIAL.search(command, i)
+            if m is None:
+                return None
+            pos = m.start()
+            if pos > i:
+                current_word.append(command[i:pos])
+            ch = command[pos]
             if ch == '"':
                 quote = ""
-                i += 1
+                i = pos + 1
                 continue
             if ch == "\\":
-                if i + 1 >= n:
+                if pos + 1 >= n:
                     return None
-                nxt = command[i + 1]
+                nxt = command[pos + 1]
                 if nxt == "\n":
-                    i += 2
+                    i = pos + 2
                     continue
                 if nxt in ('"', "\\", "$", "`"):
                     current_word.append(nxt)
                 else:
                     current_word.append("\\")
                     current_word.append(nxt)
-                i += 2
+                i = pos + 2
                 continue
             if ch == "`":
                 return None
-            if ch == "$":
-                if i + 1 < n and command[i + 1] == "(":
-                    return None
-                word_dynamic = True
-                current_word.append(ch)
-                i += 1
-                continue
-            current_word.append(ch)
-            i += 1
+            # ch == "$"
+            if pos + 1 < n and command[pos + 1] == "(":
+                return None
+            word_dynamic = True
+            current_word.append("$")
+            i = pos + 1
             continue
 
-        # Outside quotes
+        # Outside quotes: skip whole plain runs in C before checking special characters.
+        ch = command[i]
+        if ch in " \t":
+            flush_word()
+            m_ws = _SHELL_WS_RUN.match(command, i)
+            i = m_ws.end() if m_ws is not None else i + 1
+            continue
+        if word_started:
+            m_run = (_SHELL_WORD_CONT_DYN if word_dynamic else _SHELL_WORD_CONT_PLAIN).match(command, i)
+            if m_run is not None:
+                current_word.append(m_run.group())
+                i = m_run.end()
+                continue
+        else:
+            m_run = _SHELL_PLAIN_RUN.match(command, i)
+            if m_run is not None:
+                current_word.append(m_run.group())
+                word_started = True
+                i = m_run.end()
+                continue
         if ch == "\r":
             return None
         if ch == "\\":
@@ -1010,12 +1056,8 @@ def _split_shell_commands(command: str) -> list[list[tuple[str, bool]]] | None:
             if i + 1 < n and command[i + 1] in ("(", "'"):
                 return None
             word_dynamic = True
-            current_word.append(ch)
+            current_word.append("$")
             word_started = True
-            i += 1
-            continue
-        if ch in " \t":
-            flush_word()
             i += 1
             continue
         if ch == "#" and not word_started:
@@ -1052,8 +1094,14 @@ def _split_shell_commands(command: str) -> list[list[tuple[str, bool]]] | None:
             continue
         if ch in "*?[" or (ch == "{" and (word_started or (i + 1 < n and command[i + 1] not in " \t\n;|&"))):
             word_dynamic = True
-        current_word.append(ch)
         word_started = True
+        if word_dynamic:
+            m_dyn = _SHELL_WORD_CONT_DYN.match(command, i)
+            if m_dyn is not None:
+                current_word.append(m_dyn.group())
+                i = m_dyn.end()
+                continue
+        current_word.append(ch)
         i += 1
 
     if quote:
@@ -1133,9 +1181,17 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
         word, dyn = words[idx]
         if dyn:
             return True
+        if word == "function":
+            # Bash `function name { ...; }` form: consume `function` and its name, failing closed on dynamic names.
+            if idx + 1 < len(words) and words[idx + 1][1]:
+                return True
+            idx += 2
+            continue
         if word in _SIMPLE_WRAPPERS:
             idx += 1
-            if word in ("command", "exec"):
+            if word == "coproc" and idx + 1 < len(words) and not words[idx][1] and words[idx + 1][0] == "{":
+                idx += 1
+            elif word in ("command", "exec"):
                 while idx < len(words) and words[idx][0].startswith("-"):
                     if words[idx][1]:
                         return True
@@ -1223,13 +1279,39 @@ def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint
         return any(
             w == "safo" or w.startswith("safo.") or os.path.basename(w) == "safo" for w in vals
         ) and _has_exempt_mutation_args(args)
-    if base in _RUNNER_COMMANDS and args and args[0][0] == "run":
-        tail = args[1:]
-        if any(dyn for _, dyn in tail):
-            return True
-        for pos, (arg_w, _) in enumerate(tail):
-            if os.path.basename(arg_w) == "safo" and _has_exempt_mutation_args(tail[pos + 1 :]):
+    if base == "alias":
+        return any(dyn or "=" in w for w, dyn in args)
+    if base in _RUNNER_COMMANDS and args:
+        vals = [w for w, _ in args]
+        tail: list[tuple[str, bool]] | None = None
+        if base == "uvx":
+            tail = args
+        elif "run" in vals:
+            run_idx = vals.index("run")
+            if any(dyn for _, dyn in args[:run_idx]):
                 return True
+            tail = args[run_idx + 1 :]
+        elif args[0][1] or (
+            any(dyn for _, dyn in args)
+            and any(
+                os.path.basename(w) in ("safo", "exempt") or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w in vals
+            )
+        ):
+            return True
+        if tail is not None:
+            if any(dyn for _, dyn in tail):
+                return True
+            for pos, (arg_w, _) in enumerate(tail):
+                arg_base = os.path.basename(arg_w)
+                if (
+                    arg_base == "safo"
+                    or _PYTHON_BIN.fullmatch(arg_base)
+                    or arg_base == "env"
+                    or arg_base in _OPT_WRAPPERS
+                    or arg_base in _INDIRECT_COMMANDS
+                    or arg_w in _SIMPLE_WRAPPERS
+                ) and _command_mutates_exemptions(tail[pos:], has_mutation_hint, depth + 1):
+                    return True
     return False
 
 
@@ -1237,7 +1319,9 @@ def _changes_exemptions(command: str, squeezed: str) -> bool:
     """True when a command invokes `safo exempt add` or `safo exempt remove` (directly, via `python -m safo*`, via
     wrappers, or via dynamic/indirect execution). Ordinary paths or separate statements that happen to contain those
     substrings (such as `cd .../safo-1209-ro-exempt && git add ...`) are allowed; unparseable quoting, expansions in
-    command position, command substitutions and indirect executors fail closed."""
+    command position, command substitutions and indirect executors fail closed. Opaque stdin/script pipelines with
+    zero `safo`/`exempt` hints stay outside this text prefilter to avoid breaking normal pipelines; `safo exempt
+    add`/`remove` remain backstopped by mandatory hardware-key user presence and manifest signature verification."""
     has_indirect_safo = "safo" in squeezed and (
         "xargs" in squeezed or "parallel" in squeezed or "exec" in squeezed or "-ok" in command
     )
@@ -1258,11 +1342,19 @@ _DOTGLOB_OPT = re.compile(r"(?<![\w.-])(?:dotglob|globdots|GLOBIGNORE)(?![\w-])"
 _ANY_CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd)(?![\w-])")
 
 
+_UNQUOTED_TOK = re.compile(r"[^ \t\n\r;|&<>()]+")
+_UNQ_SEP_RUN = re.compile(r"[ \t\n\r;|&<>()]+")
+_UNQ_WORD_RUN = re.compile(r"[^'\"\\ \t\n\r;|&<>()]+")
+_DQUOTE_BS_OR_END = re.compile(r'["\\]')
+
+
 def _unquoted_glob_tokens(command: str) -> set[str] | None:
     """Return all shell tokens containing an unquoted glob character (`*`, `?`, `[`, `{`), or None (fail closed)
     when quoting is unbalanced or an unquoted backslash appears."""
     if not _GLOB.search(command):
         return set()
+    if "'" not in command and '"' not in command and "\\" not in command:
+        return {tok for tok in set(_UNQUOTED_TOK.findall(command)) if _GLOB.search(tok)}
     tokens: set[str] = set()
     current: list[str] = []
     has_unquoted_glob = False
@@ -1279,27 +1371,32 @@ def _unquoted_glob_tokens(command: str) -> set[str] | None:
             has_unquoted_glob = False
 
     while i < n:
-        ch = command[i]
         if quote == "'":
-            if ch == "'":
-                quote = ""
-            else:
-                current.append(ch)
-            i += 1
+            end = command.find("'", i)
+            if end < 0:
+                return None
+            if end > i:
+                current.append(command[i:end])
+            quote = ""
+            i = end + 1
             continue
         if quote == '"':
-            if ch == "\\":
-                if i + 1 >= n:
+            m = _DQUOTE_BS_OR_END.search(command, i)
+            if m is None:
+                return None
+            pos = m.start()
+            if pos > i:
+                current.append(command[i:pos])
+            if command[pos] == "\\":
+                if pos + 1 >= n:
                     return None
-                current.append(command[i + 1])
-                i += 2
+                current.append(command[pos + 1])
+                i = pos + 2
                 continue
-            if ch == '"':
-                quote = ""
-            else:
-                current.append(ch)
-            i += 1
+            quote = ""
+            i = pos + 1
             continue
+        ch = command[i]
         if ch == "\\":
             return None
         if ch in "'\"":
@@ -1308,7 +1405,16 @@ def _unquoted_glob_tokens(command: str) -> set[str] | None:
             continue
         if ch in " \t\n\r;|&<>()":
             flush()
-            i += 1
+            m_sep = _UNQ_SEP_RUN.match(command, i)
+            i = m_sep.end() if m_sep is not None else i + 1
+            continue
+        m_word = _UNQ_WORD_RUN.match(command, i)
+        if m_word is not None:
+            chunk = m_word.group()
+            if not has_unquoted_glob and _GLOB.search(chunk):
+                has_unquoted_glob = True
+            current.append(chunk)
+            i = m_word.end()
             continue
         if ch in "*?[{}":
             has_unquoted_glob = True
@@ -1378,10 +1484,17 @@ def _cd_targets(command: str, home: str) -> tuple[set[str], bool]:
     return dirs, dynamic
 
 
+_EXEMPT_GLOB_CHAR = re.compile(r"[*?\[{$]")
+_NONSPACE_4096 = re.compile(r"\S{1,4096}")
+
+
 def _exempt_glob(loose: str) -> bool:
     """A path token that says exempt and holds a glob or variable character."""
+    if "exempt" not in loose or _EXEMPT_GLOB_CHAR.search(loose) is None:
+        return False
     return any(
-        "exempt" in token and any(ch in token for ch in _GLOB_CHARS) for token in re.findall(r"\S{1,4096}", loose)
+        "exempt" in token and _EXEMPT_GLOB_CHAR.search(token) is not None
+        for token in set(_NONSPACE_4096.findall(loose))
     )
 
 
@@ -1468,7 +1581,7 @@ def _directory_reference(loose: str, squeezed: str, directory: str) -> bool:
         return True
     if directory in loose and not _TOKEN.fullmatch(directory):
         return True
-    for token in _TOKEN.findall(loose):
+    for token in set(_TOKEN.findall(loose)):
         _, match, suffix = token.partition(directory)
         if match and (
             not _CONFIG_FILE.fullmatch(suffix)
@@ -1513,6 +1626,12 @@ _INTERPRETER = re.compile(
 )
 
 
+_SPANS_PIPE_SEP = re.compile(r"\|")
+_SPANS_PIPE_Q = re.compile(r"['\"|]")
+_SPANS_MULTI_SEP = re.compile(r"[|;&\n]")
+_SPANS_MULTI_Q = re.compile(r"['\"|;&\n]")
+
+
 def _shell_spans(command: str, separators: str = "|") -> tuple[str, str, list[str]] | None:
     """Split one command the way the shell reads quotes. Returns (text outside single quotes, text outside any quotes,
     segments split on unquoted separators), or None for an unbalanced quote or a backslash (fail closed). Inside
@@ -1520,36 +1639,54 @@ def _shell_spans(command: str, separators: str = "|") -> tuple[str, str, list[st
     not, so they leave the second (round 4 review, #1108)."""
     if "\\" in command:
         return None
+    if separators == "|":
+        sep_re, stop_re = _SPANS_PIPE_SEP, _SPANS_PIPE_Q
+    elif separators == "|;&\n":
+        sep_re, stop_re = _SPANS_MULTI_SEP, _SPANS_MULTI_Q
+    else:
+        escaped = re.escape(separators)
+        sep_re = re.compile(f"[{escaped}]")
+        stop_re = re.compile(f"['\"{escaped}]")
+    if "'" not in command and '"' not in command:
+        return command, command, sep_re.split(command)
     outside_single: list[str] = []
     outside_any: list[str] = []
     segments: list[str] = []
     current: list[str] = []
-    quote = ""
-    for ch in command:
-        if quote:
-            if ch == quote:
-                quote = ""
-            elif quote == '"':
-                outside_single.append(ch)
+    i = 0
+    n = len(command)
+    while i < n:
+        m = stop_re.search(command, i)
+        if m is None:
+            chunk = command[i:]
+            outside_single.append(chunk)
+            outside_any.append(chunk)
+            current.append(chunk)
+            break
+        pos = m.start()
+        if pos > i:
+            chunk = command[i:pos]
+            outside_single.append(chunk)
+            outside_any.append(chunk)
+            current.append(chunk)
+        ch = command[pos]
+        if ch in "'\"":
+            end = command.find(ch, pos + 1)
+            if end < 0:
+                return None
+            if ch == '"' and end > pos + 1:
+                outside_single.append(command[pos + 1 : end])
             # A placeholder keeps a quoted part joined to its word (`>/dev/null"x"` is one target), so redirect and
             # separator checks see the word the shell builds instead of a shortened one.
-            outside_any.append("x")
-            current.append(ch)
-            continue
-        if ch in "'\"":
-            quote = ch
-            outside_any.append("x")
-            current.append(ch)
+            outside_any.append("x" * (end - pos + 1))
+            current.append(command[pos : end + 1])
+            i = end + 1
             continue
         outside_single.append(ch)
         outside_any.append(ch)
-        if ch in separators:
-            segments.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-    if quote:
-        return None
+        segments.append("".join(current))
+        current = []
+        i = pos + 1
     segments.append("".join(current))
     return "".join(outside_single), "".join(outside_any), segments
 
@@ -1576,40 +1713,155 @@ def _config_pipeline(command: str) -> bool:
     return True
 
 
+_LEAF_BRACE = re.compile(r"\{[^{}]*\}")
+_BRACE_RUN = re.compile(r"\{+|\}+|/|\*\*")
+
+
 def _brace_to_glob(pattern: str) -> str:
     """Over-approximate balanced Bash brace expressions (`{a,b}`, `{a..z}`) into glob wildcards in linear O(n) time.
     A brace group containing `/` becomes `**` (may expand across path components); an intra-component brace group
     becomes `*`."""
     if "{" not in pattern or "}" not in pattern:
         return pattern
-    stack: list[list[int]] = []  # [start_index, has_slash (0 or 1)]
-    spans: dict[int, tuple[int, bool]] = {}
-    for idx, ch in enumerate(pattern):
+    pattern = _LEAF_BRACE.sub(lambda m: "**" if ("/" in m.group(0) or "**" in m.group(0)) else "*", pattern)
+    if "{" not in pattern or "}" not in pattern:
+        return pattern
+    stack: list[list[int]] = []  # [start_index, run_count, has_slash (0 or 1)]
+    top_spans: list[tuple[int, int, bool]] = []
+    for m in _BRACE_RUN.finditer(pattern):
+        tok = m.group(0)
+        ch = tok[0]
         if ch == "{":
-            stack.append([idx, 0])
-        elif ch == "/":
-            if stack:
-                stack[-1][1] = 1
+            stack.append([m.start(), len(tok), 0])
         elif ch == "}" and stack:
-            start, has_slash = stack.pop()
-            if stack and has_slash:
-                stack[-1][1] = 1
-            spans[start] = (idx + 1, bool(has_slash))
-    if not spans:
+            close_rem = len(tok)
+            close_pos = m.start()
+            while close_rem > 0 and stack:
+                top = stack[-1]
+                take = close_rem if close_rem < top[1] else top[1]
+                match_start = top[0] + top[1] - take
+                match_end = close_pos + take
+                has_slash = bool(top[2])
+                if take == top[1]:
+                    stack.pop()
+                    if stack and has_slash:
+                        stack[-1][2] = 1
+                else:
+                    top[1] -= take
+                while top_spans and top_spans[-1][0] >= match_start:
+                    top_spans.pop()
+                top_spans.append((match_start, match_end, has_slash))
+                close_rem -= take
+                close_pos += take
+        elif ch in ("/", "*") and stack:
+            stack[-1][2] = 1
+    if not top_spans:
         return pattern
     out: list[str] = []
-    i = 0
-    n = len(pattern)
-    while i < n:
-        span = spans.get(i)
-        if span is not None:
-            end, has_slash = span
-            out.append("**" if has_slash else "*")
-            i = end
-        else:
-            out.append(pattern[i])
-            i += 1
+    pos = 0
+    for start, end, has_slash in top_spans:
+        if start > pos:
+            out.append(pattern[pos:start])
+        out.append("**" if has_slash else "*")
+        pos = end
+    if pos < len(pattern):
+        out.append(pattern[pos:])
     return "".join(out)
+
+
+_PROTECTED_TOK = re.compile(r"[^\s;&|<>]+")
+
+
+def _has_destructive_root_arg(command: str) -> bool:
+    """True when a parsed shell statement (other than `cd`/`pushd`) passes a standalone argument normalizing to `/`
+    to a destructive, indirect, or piped-xargs command, or when quoting cannot be parsed (fail closed). Keeps inline
+    code like `python3 -c 'print(1 / 2)'` allowed while refusing `rm -rf /`, `rm -rf /.`, and `find / -delete`."""
+    commands = _split_shell_commands(command)
+    if commands is None:
+        return True
+    has_pipe_exec = any(any(os.path.basename(w) in ("xargs", "parallel") for w, _ in words) for words in commands)
+    for words in commands:
+        idx = 0
+        while idx < len(words):
+            word, dyn = words[idx]
+            if dyn:
+                break
+            if word in _SIMPLE_WRAPPERS:
+                idx += 1
+                if word in ("command", "exec"):
+                    while idx < len(words) and words[idx][0].startswith("-"):
+                        flag = words[idx][0]
+                        idx += 2 if word == "exec" and flag == "-a" else 1
+                        if flag == "--":
+                            break
+                continue
+            if _ASSIGNMENT.match(word):
+                idx += 1
+                continue
+            base_w = os.path.basename(word)
+            if base_w == "env":
+                idx += 1
+                while idx < len(words):
+                    ew, edyn = words[idx]
+                    if edyn:
+                        break
+                    if ew == "--":
+                        idx += 1
+                        break
+                    if ew in ("-u", "-C", "--unset", "--chdir"):
+                        idx += 2
+                        continue
+                    if ew.startswith("-") or _ASSIGNMENT.match(ew):
+                        idx += 1
+                        continue
+                    break
+                continue
+            if base_w in _OPT_WRAPPERS:
+                val_flags = _OPT_WRAPPERS[base_w]
+                idx += 1
+                while idx < len(words):
+                    fw, fdyn = words[idx]
+                    if fdyn:
+                        break
+                    if fw == "--":
+                        idx += 1
+                        break
+                    if fw in val_flags:
+                        idx += 2
+                        continue
+                    if fw.startswith("-"):
+                        idx += 1
+                        continue
+                    if base_w == "timeout":
+                        idx += 1
+                    break
+                continue
+            break
+        if idx >= len(words):
+            continue
+        cmd_word, cmd_dyn = words[idx]
+        base = os.path.basename(cmd_word)
+        if not cmd_dyn and base in ("cd", "pushd"):
+            continue
+        args = words[idx + 1 :]
+        if not any(w.startswith("/") and os.path.normpath(w) in ("/", "//") for w, _ in args):
+            continue
+        stmt_text = " ".join(w for w, _ in words[idx:])
+        is_find_destructive = base == "find" and (
+            any(w in _FIND_ACTIONS for w, _ in args) or any(dyn for _, dyn in args)
+        )
+        if (
+            cmd_dyn
+            or has_pipe_exec
+            or is_find_destructive
+            or base in _INDIRECT_COMMANDS
+            or _WRITE_VERB.search(stmt_text) is not None
+            or _ANCESTOR_VERB.search(stmt_text) is not None
+            or _INTERPRETER.search(stmt_text) is not None
+            or _SPONGE.search(stmt_text) is not None
+        ):
+            return True
+    return False
 
 
 def _glob_component_match(pattern: str, target: str) -> bool:
@@ -1633,6 +1885,7 @@ def _protected_token(
     cd_dirs: set[str] | None = None,
     dynamic_cd: bool = False,
     dotglob: bool = False,
+    raw_command: str | None = None,
 ) -> bool:
     """Check shell path spellings without consulting the filesystem or expanding arbitrary variables."""
     # Even a read-only traversal of an explicit config root can enumerate protected files.
@@ -1663,19 +1916,18 @@ def _protected_token(
         targets.add(str(folder))
     else:
         targets.update(str(config / name) for name in _PROTECTED_NAMES)
-    destructive_targets = set(targets)
+    destructive_targets = set(targets) | {os.sep}
     ancestor_dirs = {os.sep, str(config), *ancestors}
     for parent in config.parents:
         parent_str = str(parent)
         if parent_str.startswith(os.sep):
             ancestor_dirs.add(parent_str)
-            if parent_str != os.sep:
-                destructive_targets.add(parent_str)
+            destructive_targets.add(parent_str)
     active_cd_ancestors = {d for d in (cd_dirs or ()) if d in ancestor_dirs}
     unquoted_globstar = unquoted_globs is None or any("**" in g for g in unquoted_globs)
     protected_basenames = {os.path.basename(t) for t in destructive_targets if os.path.basename(t)}
-    for match in re.finditer(r"[^\s;&|<>]+", loose):
-        raw_token = match.group()
+    checked_root = False
+    for raw_token in set(_PROTECTED_TOK.findall(loose)):
         token = raw_token
         relative = not token.startswith(("/", "~", "$"))
         if token.startswith(("~", "$")):
@@ -1684,6 +1936,10 @@ def _protected_token(
             normalized = os.path.normpath(token)
             if normalized in targets or normalized.startswith(str(config) + os.sep):
                 return True
+            if destructive and normalized == os.sep and not checked_root:
+                checked_root = True
+                if raw_command is None or _has_destructive_root_arg(raw_command):
+                    return True
             # A parent traversal that climbs above the config folder (`rm -rf ~/.config/..`) names an ancestor the
             # target set does not list, such as the home folder itself (PR 1109 review). Only traversals count, so
             # `cp notes.txt ~` stays allowed.
@@ -1789,6 +2045,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
                 cd_dirs=cd_dirs,
                 dynamic_cd=dynamic_cd,
                 dotglob=dotglob,
+                raw_command=seg,
             )
             for seg in segments
         ):
@@ -1803,6 +2060,7 @@ def command_writes(command: str, files: list[Path], folder: Path | None, home: s
         cd_dirs=cd_dirs,
         dynamic_cd=dynamic_cd,
         dotglob=dotglob,
+        raw_command=command,
     ):
         return True
     directory = config and (

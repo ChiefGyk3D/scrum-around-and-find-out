@@ -1606,6 +1606,25 @@ def test_find_actions_and_protected_redirects_are_refused(command: str) -> None:
         "safo exempt list && git add src/foo.py",
         "echo src/safo/exemptions.py | xargs wc -l",
         "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && uv run pytest && git add src/foo.py",
+        (
+            "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt "
+            "&& uv --project . run pytest && git add src/foo.py"
+        ),
+        (
+            "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt "
+            "&& uv run python3 -m pytest && git add src/foo.py"
+        ),
+        "function f { safo exempt list; }; f && git add src/foo.py",
+        "alias ll='ls -la'",
+        "alias && cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && git add src/foo.py",
+        "python3 -c 'print(1 / 2)'",
+        'python3 -c "print(10 / 2)"',
+        "cd / && python3 -c 'print(1 / 2)'",
+        "git commit -m 'fix a / b'",
+        'echo "1 / 2" > /tmp/out.txt',
+        "ls /",
+        "cd / && git status",
+        "find / -maxdepth 1 -name foo",
         # Quoted heredoc writing a review prompt or diff to an unrelated file
         (
             "cat > /tmp/claude-1000/daybreak-prompt.md << 'EOF'\n"
@@ -1674,6 +1693,17 @@ def test_1195_false_positives_are_allowed(command: str) -> None:
         "cd /home/owner && rm -rf ./*",
         "cd /home && rm -rf *",
         "cd / && rm -rf *",
+        "cd / && rm -rf .",
+        "cd / && rm -rf ./",
+        "rm -rf /",
+        "rm -rf / --no-preserve-root",
+        'rm -rf "/"',
+        "rm -rf ///",
+        "rm -rf /.",
+        "tar -xf evil.tar -C /",
+        "find / -delete",
+        "echo / | xargs rm -rf",
+        "rm -rf /home/owner/{a/{.config/safo},tmp}",
         "cd /home && rm -rf owner",
         "cd /home/owner && rm -rf .",
         "if cd /home/owner; then rm -rf *; fi",
@@ -1713,6 +1743,23 @@ def test_1195_false_positives_are_allowed(command: str) -> None:
         "python3 -m safo.modes.exempt add --rule no-issue",
         "python3 /usr/local/bin/safo exempt remove abcdef",
         "uv run --extra dev safo exempt add --rule no-issue",
+        "uv --project /tmp run safo exempt add --rule no-issue",
+        "poetry --directory /tmp run safo exempt add --rule no-issue",
+        "poetry -C /tmp run safo exempt remove abcdef",
+        "pipenv --python 3.12 run safo exempt add --rule no-issue",
+        "pipx --global run safo exempt add --rule no-issue",
+        "uv tool run safo exempt add --rule no-issue",
+        "uvx safo exempt add --rule no-issue",
+        "uv --project /tmp run python3 -m safo exempt add --rule no-issue",
+        "SUB=run; uv $SUB safo exempt add --rule no-issue",
+        "function f { safo exempt add --rule no-issue; }; f",
+        "function f { command safo exempt remove abcdef; }; f",
+        "function $NAME { safo exempt add --rule no-issue; }",
+        "coproc MYPROC { safo exempt add --rule no-issue; }",
+        "shopt -s expand_aliases; alias x=safo; x exempt add",
+        "shopt -s expand_aliases; alias x='safo exempt add'; x",
+        "shopt -s expand_aliases; DEF='x=safo'; alias \"$DEF\"; x exempt add",
+        "builtin alias x=safo; x exempt remove abcdef",
         "A=safo; B=exempt; $A $B add",
         "X=exempt; safo $X add",
         "ACTION=add; safo exempt $ACTION",
@@ -1760,5 +1807,8 @@ def test_1195_adversarial_bypasses_remain_blocked(command: str) -> None:
 
 def test_1195_home_unset_still_blocks_protected_globs_without_false_positive_on_star() -> None:
     assert exemptions.writes_exemptions(call("Bash", command="python3 -c 'print(2 * 3)'"), {}) is False
+    assert exemptions.writes_exemptions(call("Bash", command="python3 -c 'print(1 / 2)'"), {}) is False
     assert exemptions.writes_exemptions(call("Bash", command="rm -rf ~/.config/safo/exemptions.state"), {}) is True
     assert exemptions.writes_exemptions(call("Bash", command="rm -rf **"), {}) is True
+    assert exemptions.writes_exemptions(call("Bash", command="rm -rf /"), {}) is True
+    assert exemptions.writes_exemptions(call("Bash", command="cd / && rm -rf ."), {}) is True
