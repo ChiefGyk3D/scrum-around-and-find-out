@@ -2351,3 +2351,244 @@ def test_hardlinked_run_ledger(world: World) -> None:
     (world.home / "alias").hardlink_to(ledger)
     with pytest.raises(codexrun.CodexRunError, match="ledger"):
         codexrun.open_ledger(str(world.home))
+
+
+# -- 10. read-only standalone clones in agents/<id>/ and actionable permission diagnostics (#1213) -------------------
+
+
+def _make_standalone_clone(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    (path / "readme.txt").write_text("clean standalone repo\n")
+    git(path, "add", "readme.txt")
+    git(path, "commit", "-q", "-m", "init")
+    git(path, "remote", "add", "origin", "https://example.invalid/external.git")
+    path.chmod(0o700)
+    (path / ".git").chmod(0o700)
+    return path
+
+
+def _run_on_target(world: World, cls: str, target: Path | str, *extra: str) -> int:
+    return codexrun.main(
+        ["--class", cls, "--prompt-file", str(world.prompt), "--worktree", str(target), *extra],
+        env=world.env,
+        home=str(world.home),
+    )
+
+
+@pytest.mark.parametrize("rel", ["agents/ext-review/external-repo", "agents/ext-review-direct"])
+def test_review_accepts_clean_standalone_clone_in_agent_folder(world: World, rel: str) -> None:
+    clone = _make_standalone_clone(world.dev / rel)
+    assert _run_on_target(world, "review", clone) == 0
+    (call,) = world.calls()
+    argv = call["argv"]
+    assert argv[argv.index("-s") + 1] == "read-only"
+    assert argv[argv.index("-C") + 1] == str(clone.resolve())
+    assert call["cwd"] == str(clone.resolve())
+
+
+def test_implementer_still_refuses_clean_standalone_clone_in_agent_folder(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-review" / "repo")
+    refused(world, _run_on_target(world, "implementer", clone))
+    assert "not a linked git worktree" in capsys.readouterr().err
+    with pytest.raises(codexrun.CodexRunError):
+        codexrun.worktree_identity(str(clone), str(world.home))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "outside-standalone",
+        "other/agents/id/repo",
+    ],
+)
+def test_review_refuses_standalone_clone_outside_agent_folder(world: World, rel: str) -> None:
+    clone = _make_standalone_clone(world.dev / rel)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_standalone_clone_at_agents_parent_or_claude_worktrees(world: World) -> None:
+    agents_repo = _make_standalone_clone(world.dev / "agents")
+    refused(world, _run_on_target(world, "review", agents_repo))
+    claude_wt = _make_standalone_clone(world.home / ".claude" / "worktrees" / "standalone-1")
+    refused(world, _run_on_target(world, "review", claude_wt))
+
+
+def test_review_refuses_dirty_or_untracked_or_index_hidden_standalone_clone(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-dirty" / "repo")
+    (clone / "readme.txt").write_text("modified\n")
+    refused(world, _run_on_target(world, "review", clone))
+    assert "must be clean" in capsys.readouterr().err
+    with pytest.raises(codexrun.CodexRunError, match="--allow-dirty"):
+        codexrun.check_worktree(str(clone), str(world.home), "review", ["readme.txt"])
+    git(clone, "checkout", "--", "readme.txt")
+    (clone / "untracked.txt").write_text("new\n")
+    refused(world, _run_on_target(world, "review", clone))
+    (clone / "untracked.txt").unlink()
+    git(clone, "update-index", "--assume-unchanged", "readme.txt")
+    (clone / "readme.txt").write_text("hidden change\n")
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_standalone_clone_symlinks_and_traversal(world: World) -> None:
+    real_clone = _make_standalone_clone(world.dev / "agents" / "agent-a" / "repo")
+    # Symlink to a clean standalone clone inside another agent dir (with and without trailing slash)
+    link_parent = world.dev / "agents" / "agent-b"
+    link_parent.mkdir(mode=0o700)
+    link_clone = link_parent / "repo-link"
+    link_clone.symlink_to(real_clone)
+    refused(world, _run_on_target(world, "review", link_clone))
+    refused(world, _run_on_target(world, "review", str(link_clone) + "/"))
+    # Symlinked parent directory under agents/
+    parent_link = world.dev / "agents" / "agent-link"
+    parent_link.symlink_to(world.dev / "agents" / "agent-a")
+    refused(world, _run_on_target(world, "review", parent_link / "repo"))
+    # Path traversal using '..'
+    traversal = f"{world.dev}/agents/agent-b/../agent-a/repo"
+    refused(world, _run_on_target(world, "review", traversal))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "git-symlink",
+        "commondir-file",
+        "commondir-dangling-link",
+        "objects-symlink",
+        "head-symlink",
+        "head-hardlink",
+        "config-world-writable",
+        "config-fifo",
+        "index-symlink",
+        "index-fifo",
+    ],
+)
+def test_review_refuses_tampered_standalone_git_metadata(world: World, tmp_path: Path, tamper: str) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-tamper" / "repo")
+    gitdir = clone / ".git"
+    if tamper == "git-symlink":
+        moved = tmp_path / "moved-git"
+        shutil.move(str(gitdir), str(moved))
+        gitdir.symlink_to(moved)
+    elif tamper == "commondir-file":
+        (gitdir / "commondir").write_text("..\n")
+    elif tamper == "commondir-dangling-link":
+        (gitdir / "commondir").symlink_to(tmp_path / "missing")
+    elif tamper == "objects-symlink":
+        moved = tmp_path / "moved-objects"
+        shutil.move(str(gitdir / "objects"), str(moved))
+        (gitdir / "objects").symlink_to(moved)
+    elif tamper == "head-symlink":
+        moved = tmp_path / "moved-head"
+        shutil.move(str(gitdir / "HEAD"), str(moved))
+        (gitdir / "HEAD").symlink_to(moved)
+    elif tamper == "head-hardlink":
+        os.link(gitdir / "HEAD", tmp_path / "head-alias")
+    elif tamper == "config-world-writable":
+        (gitdir / "config").chmod(0o666)
+    elif tamper == "config-fifo":
+        (gitdir / "config").unlink()
+        os.mkfifo(gitdir / "config", 0o600)
+    elif tamper == "index-symlink":
+        moved = tmp_path / "moved-index"
+        shutil.move(str(gitdir / "index"), str(moved))
+        (gitdir / "index").symlink_to(moved)
+    elif tamper == "index-fifo":
+        (gitdir / "index").unlink()
+        os.mkfifo(gitdir / "index", 0o600)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_hostile_config_in_standalone_clone(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-hostile" / "repo")
+    marker = hostile_script(tmp_path)
+    git(clone, "config", "filter.x.clean", str(tmp_path / "hostile.sh"))
+    refused(world, _run_on_target(world, "review", clone))
+    assert not marker.exists()
+
+
+def test_standalone_clone_replaced_between_check_and_launch_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-swap" / "repo")
+    real_env = codexrun.child_env
+
+    def swap_config(*args: Any, **kwargs: Any) -> Any:
+        cfg = clone / ".git" / "config"
+        replacement = clone / ".git" / "config.new"
+        replacement.write_text(cfg.read_text())
+        replacement.chmod(0o600)
+        replacement.replace(cfg)
+        return real_env(*args, **kwargs)
+
+    monkeypatch.setattr(codexrun, "child_env", swap_config)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_untrusted_git_worktrees_0777_reports_actionable_diagnostic_without_leaking_ancestors(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    worktrees_dir = gitdir.parent
+    assert worktrees_dir.name == "worktrees"
+    worktrees_dir.chmod(0o777)
+    try:
+        refused(world, go(world, "review"))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/repo/.git/worktrees" in err
+        assert "0777" in err
+        assert "world-writable" in err
+        assert str(world.home.parent) not in err
+    finally:
+        worktrees_dir.chmod(0o700)
+
+
+def test_untrusted_git_worktrees_non_private_group_reports_actionable_diagnostic(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(trust, "private_group", lambda gid: False)
+    gitdir = Path(git(world.worktree, "rev-parse", "--absolute-git-dir"))
+    worktrees_dir = gitdir.parent
+    worktrees_dir.chmod(0o775)
+    try:
+        refused(world, go(world, "review"))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/repo/.git/worktrees" in err
+        assert "0775" in err
+        assert "non-private group" in err
+    finally:
+        worktrees_dir.chmod(0o700)
+
+
+def test_untrusted_standalone_git_dir_0777_reports_actionable_diagnostic(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-perms" / "repo")
+    (clone / ".git").chmod(0o777)
+    try:
+        refused(world, _run_on_target(world, "review", clone))
+        err = capsys.readouterr().err
+        assert "~/.local/share/t-dev/agents/ext-perms/repo/.git" in err
+        assert "0777" in err
+        assert "world-writable" in err
+        assert str(world.home.parent) not in err
+    finally:
+        (clone / ".git").chmod(0o700)
+
+
+def test_diagnostic_path_hides_unrelated_ancestors_and_sanitizes_control_chars(tmp_path: Path) -> None:
+    home = tmp_path / "secret-parent" / "home"
+    home.mkdir(parents=True)
+    # Ancestor above home (depth > 1) must not leak its real path
+    assert codexrun._diagnostic_path(str(tmp_path / "secret-parent"), str(home), str(home)) == "<ancestor above home>"
+    assert codexrun._diagnostic_path("/", str(home), str(home)) == "/"
+    assert codexrun._diagnostic_path("/tmp", str(home), str(home)) == "/tmp"
+    assert codexrun._diagnostic_path(str(home), str(home), str(home)) == "~"
+    # Control chars and workflow command syntax are neutralized
+    bad = str(home / "bad\n::error::dir")
+    formatted = codexrun._diagnostic_path(bad, bad, str(home))
+    assert "\n" not in formatted and "::" not in formatted and formatted.startswith("~/bad")

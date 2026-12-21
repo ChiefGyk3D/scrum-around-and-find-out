@@ -516,6 +516,33 @@ def test_refuses_non_worktree_and_hostile_gitconfig(world: World, tmp_path: Path
     assert not marker.exists()
 
 
+def test_review_accepts_clean_standalone_clone_in_agent_folder_while_implementer_refuses(world: World) -> None:
+    clone = world.dev / "agents" / "ext-review" / "repo"
+    clone.mkdir(parents=True)
+    git(clone, "init", "-q", "-b", "main")
+    (clone / "a.txt").write_text("clean\n", encoding="utf-8")
+    git(clone, "add", "a.txt")
+    git(clone, "commit", "-q", "-m", "init")
+    clone.chmod(0o700)
+    (clone / ".git").chmod(0o700)
+    refused(
+        world,
+        clauderun.main(
+            ["--class", "implementer", "--prompt-file", str(world.prompt), "--worktree", str(clone)],
+            env=world.env,
+            home=str(world.home),
+        ),
+    )
+    assert (
+        clauderun.main(
+            ["--class", "review", "--prompt-file", str(world.prompt), "--worktree", str(clone)],
+            env=world.env,
+            home=str(world.home),
+        )
+        == 0
+    )
+
+
 # -- 6. config & binary trust checks ---------------------------------------------------------------------------------
 
 

@@ -18,7 +18,16 @@ Before codex starts, the wrapper checks the worktree it is pointed at.
 
 What is checked and closed:
 
-- The worktree and its linked git directory must be ours, below the account home, and not writable by others.
+- The worktree and its linked git directory must be ours, below the account home, and not writable by others (or by a
+  non-private group). When a directory component fails this check (for example, an interrupted run leaving
+  `.git/worktrees` mode `0777`), the wrapper refuses fail-closed and reports the offending home-relative directory and
+  permission mismatch without leaking unrelated ancestor paths.
+- `--class implementer` strictly requires a linked git worktree (`.git` is a plain file pointing to
+  `<main>/.git/worktrees/<name>`). Read-only `--class review` also accepts a verified clean standalone clone at or
+  below `~/.local/share/<name>-dev/agents/<id>` (direct non-symlink path with no `..`, trusted directory chain, real
+  `.git` directory without `commondir`, inert git config, and a clean working tree verified through sealed status).
+  Standalone clones outside `agents/<id>` (such as `~/.local/share/<name>-dev/repo` or `.claude/worktrees/`), dirty
+  standalone clones, and symlinks are refused.
 - The repository config, and the config of every submodule (nested ones too, to a fixed depth), may set only keys on an
   allowlist of known-inert settings (core layout flags, user name and email, remote and branch bookkeeping). Any other
   key is refused, so a setting nobody listed never passes. Values are checked too: no control byte, no `::` helper form, no leading `-`; URLs must use the https or ssh scheme, or the scp-style `user at host, colon, path` form (no local paths, no file scheme); refspecs and refs have a plain `refs/...` shape. A submodule's the `worktree` key of the `core` section must resolve to the submodule's own folder. git 2.32 or newer is required (checked at start; older or unreadable fails closed). A symlinked submodule path is refused.
