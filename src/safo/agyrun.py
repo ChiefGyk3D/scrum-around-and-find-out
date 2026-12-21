@@ -797,8 +797,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         raise AgyRunError(verdict.message)
     if verdict.kind == "notice":
         output.write(sys.stderr, verdict.message)
+    allow_standalone = not spec.clean_tree
     worktree = _check_worktree(args, spec, home) if spec.needs_worktree else ""
-    identity = codexrun.worktree_identity(worktree, home) if worktree else ()
+    try:
+        identity = codexrun.worktree_identity(worktree, home, allow_standalone=allow_standalone) if worktree else ()
+    except codexrun.CodexRunError as err:
+        raise AgyRunError(str(err)) from None
     agy = configured_agy(home)
     ledger = open_ledger(home)
     meta = empty = result = ""
@@ -828,8 +832,13 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         root = worktree or empty
         argv = build_argv(agy, spec, prompt, args.timeout)
         env = child_env(home, agy, spec, run_id, meta, args)
-        if worktree and codexrun.worktree_identity(worktree, home) != identity:
-            raise AgyRunError("the worktree was replaced after it was checked; nothing was run")
+        if worktree:
+            try:
+                current_identity = codexrun.worktree_identity(worktree, home, allow_standalone=allow_standalone)
+            except codexrun.CodexRunError as err:
+                raise AgyRunError(str(err)) from None
+            if current_identity != identity:
+                raise AgyRunError("the worktree was replaced after it was checked; nothing was run")
         if stop_flag[0]:
             output.write(sys.stderr, "safo-agy-run: terminated by SIGTERM before starting agy")
             return EXIT_TERMINATED

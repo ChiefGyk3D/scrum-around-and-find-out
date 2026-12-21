@@ -29,6 +29,32 @@ def test_record_requires_exact_canonical_ascii() -> None:
             keyapproval.parse(bad)
 
 
+def test_store_rejects_world_writable_ancestor_before_creation(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o777)
+    with pytest.raises(keyapproval.StoreUnavailable):
+        keyapproval.Store(parent / "missing" / "state", tmp_path / "signers", tmp_path / "revoked")
+    assert not (parent / "missing").exists()
+
+
+def test_store_rejects_symlinked_ancestor(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(keyapproval.StoreUnavailable):
+        keyapproval.Store(link / "missing" / "state", tmp_path / "signers", tmp_path / "revoked")
+    assert not (tmp_path / "missing").exists()
+
+
+def test_store_rechecks_ancestors_on_access(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    store = keyapproval.Store(parent / "state", tmp_path / "signers", tmp_path / "revoked")
+    assert store.challenge_records() == []
+    parent.chmod(0o777)
+    with pytest.raises(keyapproval.StoreUnavailable):
+        store.challenge_records()
+
+
 def test_model_approval_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datetime as dt
 
@@ -237,10 +263,51 @@ def test_used_log_safety_and_rotation(tmp_path: Path) -> None:
         store.find_valid("model-a", "a" * 64, now)
 
 
+def test_used_nonce_lengths(tmp_path: Path) -> None:
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    with store._directory() as fd:
+        for bad in ("a" * 31, "a" * 65, "A" * 32, "a" * 32 + "\n"):
+            with pytest.raises(ValueError):
+                store._used_append(fd, bad)
+        nonces = {"a" * 32, "b" * 47, "c" * 64}
+        for nonce in sorted(nonces, reverse=True):
+            store._used_append(fd, nonce)
+            assert nonce in store._used_read(fd)
+        assert store._used_read(fd) == nonces
+
+
+@pytest.mark.parametrize("operation", ["read", "append"])
+def test_used_nonce_fifo(tmp_path: Path, operation: str) -> None:
+    import errno
+    import os
+    import signal
+
+    store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
+    os.mkfifo(tmp_path / keyapproval.USED_LOG, 0o600)
+
+    def timed_out(*_: object) -> None:
+        pytest.fail("blocked opening used-nonces FIFO")
+
+    with store._directory() as fd:
+        previous = signal.signal(signal.SIGALRM, timed_out)
+        try:
+            signal.alarm(2)
+            if operation == "read":
+                with pytest.raises(keyapproval.StoreUnavailable):
+                    store._used_read(fd)
+            else:
+                with pytest.raises(OSError) as exc:
+                    store._used_append(fd, "a" * 32)
+                assert exc.value.errno == errno.ENXIO
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+
 def test_damaged_nonce_log_fails_closed(tmp_path: Path) -> None:
     store = keyapproval.Store(tmp_path, tmp_path / "signers", tmp_path / "revoked")
     log = tmp_path / keyapproval.USED_LOG
-    for data in (b"bad\n", b"a" * 32, b"a" * 64 + b"\n"):
+    for data in (b"bad\n", b"a" * 32, b"a" * 65 + b"\n", b"A" * 32 + b"\n"):
         log.write_bytes(data)
         log.chmod(0o600)
         with store._directory() as fd, pytest.raises(keyapproval.StoreUnavailable):

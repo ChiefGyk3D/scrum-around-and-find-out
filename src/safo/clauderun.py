@@ -966,7 +966,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         check_cls = "implementer" if spec.clean_tree_required else "review"
         try:
             worktree = codexrun.check_worktree(args.worktree, home, check_cls, args.allow_dirty)
-            identity = codexrun.worktree_identity(worktree, home)
+            identity = codexrun.worktree_identity(worktree, home, allow_standalone=check_cls == "review")
         except codexrun.CodexRunError as err:
             raise ClaudeRunError(str(err)) from None
     cfg = configured_claude(home)
@@ -1008,7 +1008,9 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         )
         if worktree:
             try:
-                current_identity = codexrun.worktree_identity(worktree, home)
+                current_identity = codexrun.worktree_identity(
+                    worktree, home, allow_standalone=not spec.clean_tree_required
+                )
             except codexrun.CodexRunError as err:
                 raise ClaudeRunError(str(err)) from None
             if current_identity != identity:

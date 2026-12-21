@@ -22,6 +22,7 @@ import yaml
 
 from agentsdata import agents_dict
 from codexrundata import OUTPUT_CANARY, PROMPT_CANARY, World, make_world
+from gitrepo import git
 from safo import agyrun, dispatchcheck
 
 REPO = Path(__file__).resolve().parent.parent
@@ -297,6 +298,52 @@ def test_dirty_worktree_is_allowed_on_review_classes(world: World, cls: str) -> 
     (world.worktree / "dirty.txt").write_text("x")
     assert go(world, cls) == 0
     assert go(world, cls, "--allow-dirty", "dirty.txt") == 2  # not an implementer class
+
+
+def test_review_accepts_clean_standalone_clone_in_agent_folder_while_implementer_refuses(world: World) -> None:
+    clone = world.dev / "agents" / "ext-review" / "repo"
+    clone.mkdir(parents=True)
+    git(clone, "init", "-q", "-b", "main")
+    (clone / "a.txt").write_text("clean\n")
+    git(clone, "add", "a.txt")
+    git(clone, "commit", "-q", "-m", "init")
+    clone.chmod(0o700)
+    (clone / ".git").chmod(0o700)
+    assert (
+        agyrun.main(
+            [
+                "--class",
+                "implementer-gemini",
+                "--prompt-file",
+                str(world.prompt),
+                "--worktree",
+                str(clone),
+                "--data-class",
+                "public",
+            ],
+            env=world.env,
+            home=str(world.home),
+        )
+        == 2
+    )
+    assert calls(world) == []
+    assert (
+        agyrun.main(
+            [
+                "--class",
+                "review-gemini",
+                "--prompt-file",
+                str(world.prompt),
+                "--worktree",
+                str(clone),
+                "--data-class",
+                "public",
+            ],
+            env=world.env,
+            home=str(world.home),
+        )
+        == 0
+    )
 
 
 def test_research_refuses_worktree_and_worktree_classes_need_one(world: World) -> None:

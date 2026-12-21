@@ -1354,11 +1354,14 @@ def main(
             guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
             remaining = deadline - time.monotonic()
             guard_env: dict[str, str] = dict(proc_env)
-            # The client identity travels only as an explicit flag on the verified safo-guard command line, never in the
-            # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
+            # Pass client identity only on verified guard command lines, never in the environment or JSON.
             guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
-                if pool_guard or (needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard"):
+                requested_name = Path(options.guard_argv[0]).name
+                if (
+                    pool_guard
+                    or (needs_host_client(payload) and requested_name in ("safo-guard", "agent-dispatch-guard"))
+                ) and Path(guard_argv[0]).name == requested_name:
                     guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
