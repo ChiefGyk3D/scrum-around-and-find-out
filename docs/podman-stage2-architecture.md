@@ -59,10 +59,11 @@ Phase 2B separates the shared minimal toolchain base image from thin per-client 
 3. **Per-client digest-pinned worker images (or verified RO CLI layer):**
    - Each runner class consumes a thin client image (`containers/worker/codex/Containerfile`, `containers/worker/agy/Containerfile`, `containers/worker/claude/Containerfile`) layered `FROM <worker-base>@sha256:<digest>` that adds only the pinned, hash-verified headless CLI binary/runtime for that client (keeping `ENTRYPOINT []` and `USER 10001:10001`).
    - All client image digests are pinned in `/etc/safo/worker-policy.json` by worker class; runners never pull mutable tags or accept CLI-supplied image overrides.
-4. **Non-root user and read-only rootfs compatibility:**
-   - Create a dedicated unprivileged account (`uid=10001`, `gid=10001`, `USER 10001:10001`) so GYST's `require-non-root: true` passes and `--userns=keep-id` maps cleanly without UID 0.
-   - Set `ENV HOME=/tmp XDG_CACHE_HOME=/tmp/.cache RUFF_CACHE_DIR=/tmp/.ruff_cache MYPY_CACHE_DIR=/tmp/.mypy_cache PYTHONDONTWRITEBYTECODE=1` so every tool operates cleanly under `--read-only` + `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m`.
-   - `WORKDIR /work`.
+4. **Non-root user, `--userns=keep-id` UID alignment, and read-only rootfs compatibility:**
+   - Create a dedicated unprivileged account (`uid=10001`, `gid=10001`, `USER 10001:10001`) as the static image default so GYST's `require-non-root: true` check passes when the image is tested standalone.
+   - At runtime, `src/safo/podman.py` passes `--userns=keep-id` together with `--user=<euid>:<egid>` (using the non-zero launching host effective UID/GID; `preflight` already refuses UID `0`). Because `--userns=keep-id` maps the host launching UID/GID to the same numeric UID/GID inside the container, passing `--user=<euid>:<egid>` guarantees the container process runs as that mapped host UID on **any** workstation (not only UID `10001`), giving it exact ownership of `/work` and the `0600` broker socket while host `SO_PEERCRED` matches the launching effective user ID.
+   - Set `ENV HOME=/tmp XDG_CACHE_HOME=/tmp/.cache RUFF_CACHE_DIR=/tmp/.ruff_cache MYPY_CACHE_DIR=/tmp/.mypy_cache PYTHONDONTWRITEBYTECODE=1` so every tool operates cleanly under `--read-only` + `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m` regardless of the runtime `--user` UID.
+   - `WORKDIR /work` (`/work` and `/run/safo` exist as `0755` mount points in the image).
 5. **Reference shared base `Containerfile` skeleton (`containers/worker/Containerfile`):**
 
 ```dockerfile
@@ -132,14 +133,14 @@ A Tier-2 worker container runs with `--network=none` and holds **zero** credenti
      - `("tmpfs", None/""/"tmpfs", "/tmp", RW=True)`
    - **Broker mount (when `broker_socket` is enabled):**
      - `("bind", <verified single 0600 socket file>, "/run/safo/broker-ipc", RW=True)`
-   - **Git worktree boundary mount (per configured `git_mode`, see Phase 2D):**
+   - **Git worktree boundary mounts (per configured `git_mode`, see Phase 2D):**
      - `git_mode="none"` (empty/non-git working directory): no extra mount (3 mounts total with broker).
      - `git_mode="detached"` (default for git worktrees with `.git`): `("bind", "/dev/null", "/work/.git", RW=False)` (4 mounts total with broker).
-     - `git_mode="ro-objects"` (optional read-only git inspection): `("bind", <verified main-repo .git/objects>, "/run/safo/git-objects", RW=False)` (4 mounts total with broker).
+     - `git_mode="ro-objects"` (optional read-only git inspection): **both** `("bind", "/dev/null", "/work/.git", RW=False)` (masking the host `.git` pointer read-only so the container cannot alter or replace it) **and** `("bind", <verified main-repo .git/objects>, "/run/safo/git-objects", RW=False)` (5 mounts total with broker).
    - Any unexpected mount, missing required mount, or `RW=True` on a read-only mount fails closed immediately before `podman start`.
 4. **Peer authentication and server-bound identity:**
    - On every `accept()`, the broker reads `SO_PEERCRED` (`pid, uid, gid`) and immediately closes the connection if peer `uid` does not equal the effective user ID.
-   - Because rootless Podman uses `--userns=keep-id`, the container process UID maps directly to the launching host UID, while other local host users are blocked by both `0700`/`0600` DAC permissions and `SO_PEERCRED`.
+   - Because `src/safo/podman.py` launches the container with `--userns=keep-id` and `--user=<euid>:<egid>` (the verified non-zero host effective UID/GID), the container process executes as the mapped host UID regardless of the image's static default `USER 10001:10001`. It can therefore open the host-owned `0600` socket file and passes `SO_PEERCRED`, while other local host users are blocked by both `0700`/`0600` DAC permissions and `SO_PEERCRED`.
    - The worker's `run_id`, `worker_class`, and allowlist profile are bound **server-side** to the per-run listener instance. The broker never reads or trusts a worker class or profile asserted in a request payload or header.
 
 ### Wire protocol and framing
@@ -236,16 +237,16 @@ Using `src/safo/system_policy.py` (`read_policy_json` for `worker-policy.json` w
 
 Stage 1 (`src/safo/podman.py` `_scan_tree`) already walks the worktree without following symlinks, refuses hardlinked regular files (including under `.git/objects`), and bounds scans at 250,000 entries and depth 128. Phase 2D strengthens `_scan_tree` with two additional mandatory checks:
 
-1. **Special-file and symlink rejection:** For every directory entry inspected via descriptor-relative `stat` (`follow_symlinks=False`):
+1. **Special-file, symlink, and `.git` pointer integrity checks:** For every directory entry inspected via descriptor-relative `stat` (`follow_symlinks=False`):
    - Reject FIFOs (`S_ISFIFO`), Unix sockets (`S_ISSOCK`), character devices (`S_ISCHR`), and block devices (`S_ISBLK`) unconditionally (`PodmanError("worktree contains disallowed special file")`).
    - Reject symbolic links (`S_ISLNK`) when the resolved link target escapes the worktree root (or unconditionally when `reject_all_symlinks=True` in strict policy).
    - Reject regular files carrying setuid or setgid bits (`S_ISUID` or `S_ISGID`).
-   - Re-run this exact boundary scan **after** container exit and before host-side git operations or diff handoff (`P08`).
+   - **Pre-run and post-run `.git` identity snapshot:** Before `podman create`, record whether `<worktree>/.git` exists and, if present, capture its regular-file single-link status, device/inode pair, and exact SHA-256 byte digest (already validated against the linked worktree gitdir by `src/safo/codexrun.py`). After container teardown and before any host-side git command or diff handoff (`P08`), re-run the full boundary scan and verify `<worktree>/.git` is byte-for-byte, inode-for-inode, and type-unchanged (or still absent in `git_mode="none"`). Any mutation, replacement, deletion, or newly planted `.git` file fails closed immediately.
 2. **Linked git worktree `.git` object store boundary:**
-   - Standard `git worktree add` creates a `.git` file inside the worktree pointing to `<main-repo>/.git/worktrees/<name>` on the host. Mounting `<main-repo>/.git` read-write would expose the host repository's hooks, config, refs, and objects to the container.
-   - Phase 2D defines two safe modes controlled by policy:
-     - **Detached source mode (`git_mode="detached"`, default for git worktrees):** The container receives the verified `/work` directory with `.git` masked via a read-only `/dev/null` bind mount (`--mount=type=bind,src=/dev/null,dst=/work/.git,ro`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) so the worker edits and tests files inside `/work` without ever seeing host `.git` admin pointers. Host-side hardened `git` (`src/safo/safegit.py`) handles `git status`, `git diff`, and `git commit` after the post-run scan passes.
-     - **Read-only git metadata mode (`git_mode="ro-objects"`, optional):** When a worker class explicitly requires read-only `git diff`/`git log`, the runner mounts only the verified object store (`<main-repo>/.git/objects`) read-only (`--mount=type=bind,src=<main-repo>/.git/objects,dst=/run/safo/git-objects,ro,nodev,nosuid,noexec`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) alongside a sanitized ephemeral gitdir in `/tmp` containing a single pinned `HEAD` ref and hardened git settings (hooks path set to `/dev/null`, fsmonitor disabled, external protocols disabled), with zero write access to host `.git/refs`, `.git/hooks`, or `.git/config`.
+   - Standard `git worktree add` creates a `.git` file inside the worktree pointing to `<main-repo>/.git/worktrees/<name>` on the host. Mounting `<main-repo>/.git` read-write would expose the host repository's hooks, config, refs, and objects to the container, and leaving `/work/.git` unmasked would let a container replace the host pointer file.
+   - Phase 2D defines two safe modes controlled by policy, **both** of which mask `/work/.git` read-only with `/dev/null`:
+     - **Detached source mode (`git_mode="detached"`, default for git worktrees):** The container receives the verified `/work` directory with `.git` masked via a read-only `/dev/null` bind mount (`--mount=type=bind,src=/dev/null,dst=/work/.git,ro`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) so the worker edits and tests files inside `/work` without seeing or mutating host `.git` admin pointers. Host-side hardened `git` (`src/safo/safegit.py`) handles `git status`, `git diff`, and `git commit` only after the post-run scan and `.git` integrity snapshot check pass.
+     - **Read-only git metadata mode (`git_mode="ro-objects"`, optional):** When a worker class explicitly requires read-only `git diff`/`git log`, the runner **still masks `/work/.git` read-only with `/dev/null`** (`RW=False`) so `/work/.git` cannot be overwritten inside the container, and additionally mounts only the verified object store (`<main-repo>/.git/objects`) read-only (`--mount=type=bind,src=<main-repo>/.git/objects,dst=/run/safo/git-objects,ro,nodev,nosuid,noexec`, verified as `RW=False` in the 5-mount `_verify_mounts` allowlist). The runner initializes a sanitized ephemeral gitdir under `/tmp/safo-gitdir` (pointing `objects/info/alternates` at `/run/safo/git-objects`, pinned single `HEAD` ref, hardened git settings with hooks path `/dev/null`, fsmonitor disabled, external protocols disabled) and passes `GIT_DIR=/tmp/safo-gitdir` and `GIT_WORK_TREE=/work`, giving zero write access to host `.git`, `.git/refs`, `.git/hooks`, or `.git/config`.
 
 ### Deterministic cleanup and orphan prevention
 

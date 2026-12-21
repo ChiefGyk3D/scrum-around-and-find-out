@@ -201,7 +201,7 @@ Ranked 1 (highest priority) through 14 by impact and exploit prerequisites. All 
   - **V.** Host runners invoke git exclusively with hardened flags (hooks path set to `/dev/null`, fsmonitor disabled, external protocols disabled) and repository config allowlists (`src/safo/gitconfig.py`, `src/safo/codexrun.py`).
   - **V.** Heavy test suites for public repositories offload to BladeRunner via `safo-suite` rather than running unsandboxed on the laptop.
   - **V.** Independent code review and Daybreak cyber-tier review gate PRs before owner-approved merge.
-  - **P.** Phase 2D adds a post-run worktree integrity check rejecting newly introduced out-of-tree symlinks, special files, or unauthorized `.git` modifications before handoff.
+  - **P.** Phase 2D masks `/work/.git` read-only in both `detached` and `ro-objects` modes and verifies a pre/post-run worktree boundary and `.git` pointer hash/inode snapshot before host handoff.
 - **Verification:** `tests/test_safegit.py`, `tests/test_safegit_families.py`, `tests/test_codexrun.py`, `tests/test_review_gate.py`, and planned Phase 2D post-run worktree tests.
 - **Residual risk:** Malicious logic written into ordinary source files that passes automated tests relies on independent review and Daybreak review.
 
