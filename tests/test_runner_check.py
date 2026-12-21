@@ -489,6 +489,8 @@ def test_not_full_suite(command: str) -> None:
         'sh -c "pytest"',
         "(pytest)",
         "$(pytest)",
+        "$(make check)",
+        "env FLAG=1 $(echo unittest)",
         "echo $(pytest)",
         "xargs pytest",
         "find . | xargs pytest",
@@ -2276,3 +2278,340 @@ def test_listing_fatal_exceptions_propagate(tmp_path: Path, exc: BaseException) 
     repo = clean_repo(tmp_path)
     with pytest.raises(type(exc)):
         proof(tmp_path, repo, raising(exc))
+
+
+def test_extra_dev_folders_require_explicit_names(tmp_path: Path) -> None:
+    env = {"HOME": str(tmp_path)}
+    share = tmp_path / ".local" / "share"
+    configured = {**env, "SAFO_EXTRA_DEV_FOLDERS": "sample-dev, demo-dev, ../outside-dev, *-dev"}
+    for folder in ("sample-dev", "demo-dev"):
+        root = share / folder
+        wt = root / "wt-1"
+        wt.mkdir(parents=True)
+        assert not rc.worktree_allowed(wt, env)
+        assert rc.worktree_allowed(wt, configured)
+        assert not rc.worktree_allowed(root, configured)
+    assert not rc.worktree_allowed(share / "other-dev" / "wt-1", configured)
+    assert not rc.worktree_allowed(share.parent / "outside-dev" / "wt-1", configured)
+
+
+def test_safo_suite_remote_is_wrapped_and_local_is_not() -> None:
+    remote_hits = rc.classify("safo-suite . -- pytest")
+    assert len(remote_hits) == 1 and remote_hits[0].wrapped is True
+    local_hits = rc.classify("safo-suite --local . -- pytest")
+    assert len(local_hits) == 1 and local_hits[0].klass == rc.FULL and not local_hits[0].wrapped
+    for cfg_cmd in ("safo-suite --config local.yaml . -- pytest", "safo-suite --config=local.yaml -- pytest"):
+        cfg_hits = rc.classify(cfg_cmd)
+        assert len(cfg_hits) == 1 and cfg_hits[0].klass == rc.FULL and not cfg_hits[0].wrapped, cfg_cmd
+    assert rc.classify("safo-suite --local -- pytest tests/test_one.py") == []
+    assert rc.classify("echo $(echo pytest)") == []
+    assert rc.classify('echo "$(echo pytest)"') == []
+    assert [hit.klass for hit in rc.classify('echo "$(pytest)"')] == [rc.FULL]
+    assert [hit.klass for hit in rc.classify('echo "`pytest`"')] == [rc.FULL]
+    export_hits = rc.classify("export SAFO_HEAVY_CONFIG=local.yaml; safo-suite . -- pytest")
+    assert len(export_hits) == 1 and export_hits[0].klass == rc.FULL and not export_hits[0].wrapped
+    assert [hit.klass for hit in rc.classify("$(printf mutmut)")] == [rc.MUTATION]
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(None, id="closed-stream"),
+        "",
+        '{"sensitive":',
+        '["sensitive"]',
+        "{}",
+        '{"tool_name":"Bash","tool_input":[]}',
+        '{"tool_name":"Bash","tool_input":{"command":" "}}',
+        pytest.param("oversized", id="too-large"),
+    ],
+)
+def test_hook_invalid_input_is_visible(raw: str | None, enforce: bool) -> None:
+    if raw == "oversized":
+        from safo import bounded
+
+        raw = json.dumps({"tool_name": "Read", "value": "é" * (bounded.MAX_BYTES // 2)}, ensure_ascii=False)
+    stream = io.StringIO(raw or "")
+    if raw is None:
+        stream.close()
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["--hook", "--enforce"] if enforce else ["--hook"]
+    code = rc.main(argv, env={}, out=out, err=err, stdin=stream)
+    assert code == (2 if enforce else 0)
+    assert "hook input" in err.getvalue()
+    assert "sensitive" not in out.getvalue() + err.getvalue()
+    response = json.loads(out.getvalue())["hookSpecificOutput"]
+    assert response["hookEventName"] == "PreToolUse"
+    if enforce:
+        assert response["permissionDecision"] == "deny"
+        assert response["permissionDecisionReason"] == err.getvalue().strip()
+    else:
+        assert "permissionDecision" not in response
+        assert response["additionalContext"] == err.getvalue().strip()
+
+
+def test_hook_ignores_other_tools() -> None:
+    assert run(["--hook", "--enforce"], {}, stdin='{"tool_name":"Read"}') == (0, "", "")
+
+
+def test_hook_mode_warns_and_enforces_on_public_dev_worktree(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    wt = home / ".local" / "share" / "sample-dev" / "wt-test"
+    wt.mkdir(parents=True)
+    _git(wt, "init", "-q")
+    _git(wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+    event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": "pytest"}})
+
+    out_warn, err_warn = io.StringIO(), io.StringIO()
+    code_w = rc.main(["--hook"], env=env, out=out_warn, err=err_warn, stdin=io.StringIO(event))
+    assert code_w == 0
+    warn_data = json.loads(out_warn.getvalue())
+    assert "Bladerunner offload" in warn_data["hookSpecificOutput"]["additionalContext"]
+    assert "permissionDecision" not in warn_data["hookSpecificOutput"]
+
+    for command in (
+        "pytest",
+        "safo-suite --local -- pytest",
+        "safo-suite --config local.yaml . -- pytest",
+        "$(echo pytest)",
+        "`echo pytest`",
+        '"$(echo vitest)"',
+    ):
+        event = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": command}})
+        out_deny, err_deny = io.StringIO(), io.StringIO()
+        code_d = rc.main(["--hook", "--enforce"], env=env, out=out_deny, err=err_deny, stdin=io.StringIO(event))
+        assert code_d == 2 and out_deny.getvalue(), command
+        deny_data = json.loads(out_deny.getvalue())
+        assert deny_data["hookSpecificOutput"]["permissionDecision"] == "deny", command
+
+    # Already wrapped or targeted commands stay silent.
+    for ok_cmd in ("safo-suite . -- pytest", "pytest tests/test_one.py"):
+        ok_ev = json.dumps({"tool_name": "Bash", "cwd": str(wt), "tool_input": {"command": ok_cmd}})
+        buf = io.StringIO()
+        assert rc.main(["--hook", "--enforce"], env=env, out=buf, err=io.StringIO(), stdin=io.StringIO(ok_ev)) == 0
+        assert buf.getvalue() == ""
+
+
+def test_hook_stdin_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"tool_name": "Ba')
+    monkeypatch.setattr(rc, "HOOK_STDIN_TIMEOUT", 0.05)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with os.fdopen(r_fd, "r", encoding="utf-8") as reader:
+            code = rc.main(["--hook", "--enforce"], env={}, out=out, err=err, stdin=reader)
+    finally:
+        os.close(w_fd)
+    assert code == 2
+    assert "hook input" in err.getvalue()
+    assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_hook_requires_complete_runner_configuration(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("# comment only\n\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    assert not rc._runner_configured({"HOME": str(home)})
+    assert not rc._runner_configured({"HOME": str(home), "RA_RUNNER_HOST": "runner"})
+    assert not rc._runner_configured({"HOME": str(home), "SAFO_RUNNER_STATUS": "true"})
+    assert rc._runner_configured(
+        {"HOME": str(home), "RA_RUNNER_HOST": "runner", "RA_RUNNER_KEY": "/k", "RA_RUNNER_USER": "u"}
+    )
+    order.write_text("# comment\nlaptop\n", encoding="utf-8")
+    assert rc._runner_configured({"HOME": str(home)})
+
+    # Complete heavy.yaml ra_remote config also counts as configured (when enabled and not placeholders).
+    order.unlink()
+    safo_cfg = home / ".config" / "safo"
+    safo_cfg.mkdir(parents=True, mode=0o700)
+    heavy_yaml = safo_cfg / "heavy.yaml"
+    heavy_yaml.write_text(
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        "  ra_remote:\n    host: runner\n    key: /opt/runner.key\n    user: runner\n",
+        encoding="utf-8",
+    )
+    heavy_yaml.chmod(0o600)
+    assert rc._runner_configured({"HOME": str(home)})
+    heavy_yaml.write_text(
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        "  ra_remote:\n    host: REPLACE-host\n    key: /opt/runner.key\n    user: runner\n",
+        encoding="utf-8",
+    )
+    assert not rc._runner_configured({"HOME": str(home)})
+
+
+def test_hook_catches_public_worktree_via_cd_or_explicit_repo_and_respects_content_gate(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    private_wt = tmp_path / "private-repo"
+    private_wt.mkdir()
+    _git(private_wt, "init", "-q")
+    _git(private_wt, "remote", "add", "origin", "https://github.com/other-org/secret.git")
+
+    pub_wt = home / ".local" / "share" / "sample-dev" / "wt-pub"
+    pub_wt.mkdir(parents=True)
+    _git(pub_wt, "init", "-q")
+    _git(pub_wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+
+    for cmd in (
+        f"cd {pub_wt} && pytest",
+        f"(cd {pub_wt} && pytest)",
+        f"{{ cd {pub_wt}; pytest; }}",
+        f'PUBLIC_REPO={pub_wt}; cd "$PUBLIC_REPO" && pytest',
+        f"env -C {pub_wt} pytest",
+        f"nice env -C {pub_wt} pytest",
+        f"cd {pub_wt} || true; pytest",
+        f"bash -c 'cd {pub_wt} && pytest'",
+    ):
+        ev = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": cmd}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
+        assert code == 2, cmd
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # Environment variable expansion in `cd "$PUBLIC_REPO" && pytest`.
+    env_with_var = {**env, "PUBLIC_REPO": str(pub_wt)}
+    ev_var = json.dumps(
+        {"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": 'cd "$PUBLIC_REPO" && pytest'}}
+    )
+    out_var = io.StringIO()
+    code_var = rc.main(
+        ["--hook", "--enforce"],
+        env=env_with_var,
+        out=out_var,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_var),
+    )
+    assert code_var == 2
+    assert json.loads(out_var.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Explicit --repo overrides untrusted event cwd.
+    ev_spoof = json.dumps({"tool_name": "Bash", "cwd": str(private_wt), "tool_input": {"command": "pytest"}})
+    out_spoof = io.StringIO()
+    code_spoof = rc.main(
+        ["--hook", "--enforce", "--repo", str(pub_wt)],
+        env=env,
+        out=out_spoof,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_spoof),
+    )
+    assert code_spoof == 2
+    assert json.loads(out_spoof.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Untracked/private file trips content_gate, keeping the worktree local even with --enforce.
+    (pub_wt / "draft.txt").write_text("private draft\n", encoding="utf-8")
+    ev_dirty = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": "pytest"}})
+    out_dirty = io.StringIO()
+    code_dirty = rc.main(
+        ["--hook", "--enforce"],
+        env=env,
+        out=out_dirty,
+        err=io.StringIO(),
+        stdin=io.StringIO(ev_dirty),
+    )
+    assert code_dirty == 0
+    assert out_dirty.getvalue() == ""
+
+
+def test_hook_rejects_local_heavy_config_subshell_cd_and_pytest_rootdir(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    be_dir = home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (home / ".config").chmod(0o700)
+    (home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    private_wt = tmp_path / "private-repo"
+    private_wt.mkdir()
+    _git(private_wt, "init", "-q")
+    _git(private_wt, "remote", "add", "origin", "https://github.com/other-org/secret.git")
+
+    pub_wt = home / ".local" / "share" / "sample-dev" / "wt-pub"
+    pub_wt.mkdir(parents=True)
+    _git(pub_wt, "init", "-q")
+    _git(pub_wt, "remote", "add", "origin", "https://github.com/example-org/sample.git")
+
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "SAFO_PUBLIC_OWNERS": "example-org",
+        "SAFO_EXTRA_DEV_FOLDERS": "sample-dev",
+    }
+
+    # R10a: subshell, command-substitution, pipeline, or || cd to private does not hide top-level pytest in pub_wt.
+    # R10b: pytest --rootdir /private still runs in pub_wt and must be denied.
+    for cmd in (
+        f"(cd {private_wt} && true); pytest",
+        f"$(cd {private_wt} && true); pytest",
+        f"cd {private_wt}; pytest",
+        f"cd {private_wt}\npytest",
+        f"cd {private_wt} || pytest",
+        f"cd {private_wt} | pytest",
+        f"pytest --rootdir {private_wt}",
+        f"pytest --rootdir={private_wt}",
+        'echo "$(pytest)"',
+        "export SAFO_HEAVY_CONFIG=local.yaml; safo-suite . -- pytest",
+    ):
+        ev = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": cmd}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
+        assert code == 2, cmd
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+    # R3a: default heavy.yaml disabling offload or selecting target: local makes safo-suite unwrapped.
+    safo_cfg_dir = home / ".config" / "safo"
+    safo_cfg_dir.mkdir(parents=True, mode=0o700)
+    heavy_cfg = safo_cfg_dir / "heavy.yaml"
+    for body in (
+        "version: 1\nheavy_work:\n  enabled: false\n",
+        "version: 1\nheavy_work:\n  enabled: true\n  target: local\n",
+    ):
+        heavy_cfg.write_text(body, encoding="utf-8")
+        heavy_cfg.chmod(0o600)
+        ev = json.dumps({"tool_name": "Bash", "cwd": str(pub_wt), "tool_input": {"command": "safo-suite . -- pytest"}})
+        out = io.StringIO()
+        code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
+        assert code == 2, body
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", body

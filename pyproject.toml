@@ -20,6 +20,7 @@ passkeys = ["cryptography==50.0.2"]  # Tier 2 passkey approvals only; hash-locke
 [project.scripts]
 safo-audit-chain = "safo.audit_chain:run_cli"
 safo-askpass = "safo.askpass:run"
+safo-key-ux = "safo.key_ux:run_cli"
 safo = "safo.cli:run"
 safo-claude-run = "safo.clauderun:run"
 safo-codex-run = "safo.codexrun:run"
@@ -57,6 +58,7 @@ safo-shared-venv = "safo.sharedvenv:run"
 safo-digest = "safo.digest:run"
 safo-mem = "safo.mem:main"
 safo-suite = "safo.heavy:run"
+safo-system-policy = "safo.system_policy:run_cli"
 
 [tool.setuptools.dynamic]
 version = { attr = "safo.__version__" }

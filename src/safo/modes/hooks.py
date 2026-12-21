@@ -78,24 +78,26 @@ from safo.hooks import (
     bind_repo,
     check_dispatch,
     claim_notice,
+    configured_runner_backends,
     decide,
     guard_forms,
     guard_output,
     guard_timeout_report,
     installed_guard_timeout,
     is_safo_path,
+    latest_runner_job,
     log_record,
     merge_hint_signature,
     merge_settings,
     notice_unclaimed,
     probe_all,
+    probe_runner_detail,
     probe_state,
     prune_state,
     read_bound_repo,
     read_state,
     refresh_bound_repo,
     reprobe,
-    runner_status,
     save_state,
     session_message,
     session_output,
@@ -1368,7 +1370,8 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ValueError("the session has no bound repository")
         code = "state-write"
         prune_state(folder, ctx.now.timestamp())
-        message = session_message(doc, state, runner_status(ctx.env))
+        runner_state, runner_backends = probe_runner_detail(ctx.env)
+        message = session_message(doc, state, runner_state, runner_backends)
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning
@@ -2645,6 +2648,13 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     except (OSError, ValueError, ConfigError):
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     _hook_status(ctx, args)
+    backends = configured_runner_backends(ctx.env)
+    ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
+    r_state, r_details = probe_runner_detail(ctx.env)
+    detail_suffix = f" ({', '.join(r_details)})" if r_details else ""
+    ctx.say(f"  runner probe: {r_state}{detail_suffix}")
+    last_job = latest_runner_job(ctx.env)
+    ctx.say(f"  runner last job: {last_job or 'none'}")
     # No session supplied: report unknown; never pick another session's cached state.
     if not args.session:
         ctx.say("  local LLM probe: unknown (supply --session and matching --agents)")
