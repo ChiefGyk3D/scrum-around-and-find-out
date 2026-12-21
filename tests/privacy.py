@@ -118,6 +118,13 @@ BROKER_DOC_NAMES = {
 EXEMPTION_DOCS = ("docs/exemptions.md",)
 EXEMPTION_DOC_NAMES = {"exemptions.state", "exemptions.bak"}
 
+# OWASP Threat Dragon v2 cell `data.type` identifiers scoped strictly to the Podman threat model artifacts.
+THREAT_DRAGON_DOCS = (
+    "docs/threat-models/podman-worker-isolation.json",
+    "docs/podman-threat-model.md",
+)
+THREAT_DRAGON_NAMES = {"tm.actor", "tm.process", "tm.store", "tm.boundarybox", "tm.flow"}
+
 ALLOWED_HOSTS = {
     "github.com",
     "api.github.com",
@@ -195,6 +202,7 @@ def findings(text: str, name: str = "") -> list[str]:
             and not (name == "docs/key-approval-recovery.md" and host in {"docs.yubico.com", "yk5-apps-fido.html"})
             and not (name in BROKER_DOCS and host in BROKER_DOC_NAMES)
             and not (name in EXEMPTION_DOCS and host in EXEMPTION_DOC_NAMES)
+            and not (name in THREAT_DRAGON_DOCS and host in THREAT_DRAGON_NAMES)
             and host.rsplit(".", 1)[-1] not in FILE_SUFFIXES
         ):
             record("hostname", m.start())

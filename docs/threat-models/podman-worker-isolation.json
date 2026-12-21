@@ -1,0 +1,1001 @@
+{
+  "version": "2.6.2",
+  "summary": {
+    "title": "SAFO Tier-2 Podman Worker Isolation Threat Model",
+    "owner": "ChiefGyk3D",
+    "description": "Living OWASP Threat Dragon v2 threat model for SAFO Tier-2 rootless Podman worker isolation (SAFO #1227, Part of #1132, companion SHIT #408). Models the host workstation runner, host auth and egress broker, rootless Podman worker container (--userns=keep-id, --read-only, --cap-drop=ALL, --pids-limit, --network=none), bind-mounted git worktree boundary, /etc/safo immutable policy store, safo-audit-chain append-only ledger, and remote model APIs / BladeRunner offload. Every threat maps CIA triad impact, Microsoft STRIDE category, MITRE ATT&CK technique ID, MITRE ATLAS technique ID, concrete mitigations, and verification test hooks. This is a living threat model, not a complete security audit."
+  },
+  "detail": {
+    "contributors": [
+      {
+        "name": "ChiefGyk3D"
+      }
+    ],
+    "diagrams": [
+      {
+        "id": 0,
+        "title": "SAFO Tier-2 Podman Worker Isolation Data Flow",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "tb-external",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 1260,
+              "height": 180
+            },
+            "zIndex": 0,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Untrusted External Inputs and Remote Services",
+              "description": "Attacker-controlled repository/issue text, upstream packages/images, remote model provider APIs, and BladeRunner offload target.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Untrusted External Inputs and Remote Services",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-system-policy",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 40,
+              "y": 260
+            },
+            "size": {
+              "width": 320,
+              "height": 200
+            },
+            "zIndex": 1,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Root-Owned Host Policy (/etc/safo)",
+              "description": "Administrator-controlled root-owned immutable policy files that take strict precedence over user configuration.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Root-Owned Host Policy (/etc/safo)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-host",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 400,
+              "y": 260
+            },
+            "size": {
+              "width": 900,
+              "height": 400
+            },
+            "zIndex": 2,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Host Workstation (Unprivileged Maintainer Account)",
+              "description": "Host orchestration runners, host auth and egress broker holding credentials outside the container, single git worktree, and local append-only audit ledger.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Host Workstation (Unprivileged Maintainer Account)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-container",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 400,
+              "y": 720
+            },
+            "size": {
+              "width": 900,
+              "height": 220
+            },
+            "zIndex": 3,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Rootless Podman Worker Container (--network=none)",
+              "description": "Isolated execution namespace with --userns=keep-id, --read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --pids-limit, --cpus, --memory, bounded tmpfs, and zero host secrets.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Rootless Podman Worker Container (--network=none)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "a-untrusted-content",
+            "shape": "actor",
+            "position": {
+              "x": 100,
+              "y": 90
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Untrusted Repo and Issue Content",
+              "description": "External contributors, pull request diffs, issues, dependency files, and adversarial text capable of indirect prompt injection.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Untrusted Repo and\nIssue Content"
+              }
+            }
+          },
+          {
+            "id": "a-remote-apis",
+            "shape": "actor",
+            "position": {
+              "x": 980,
+              "y": 90
+            },
+            "size": {
+              "width": 240,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Remote Model APIs and BladeRunner",
+              "description": "Allowlisted HTTPS model provider endpoints, signed container image registries, and BladeRunner test offload target.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Remote Model APIs\nand BladeRunner"
+              }
+            }
+          },
+          {
+            "id": "s-etc-safo",
+            "shape": "store",
+            "position": {
+              "x": 90,
+              "y": 320
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "/etc/safo Immutable Policy Store",
+              "description": "Root-owned, single-link, non-group/world-writable policy directory read via src/safo/system_policy.py with fail-closed precedence over ~/.config/safo.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p07",
+                  "number": 7,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P07: Host policy bypass or silent downgrade from Tier-2 Podman to host execution",
+                  "description": "Rank 7. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1562. ATLAS: AML.T0053. Asset at risk: Tier-2 isolation mandate and host policy integrity. Actor class: a same-user process or prompt-injected agent modifying ~/.config/safo, planting a symlink in /etc/safo, or inducing a Podman failure to force host fallback. Prerequisites: same-user write access on the host or ability to trigger a Podman preflight/launch error.",
+                  "mitigation": "[V] src/safo/system_policy.py walks every ancestor descriptor with O_NOFOLLOW, requires root ownership, single hard link, non-group/world-writable modes, strict 65,536-byte cap, bounded JSON parsing, and fails closed without falling back to ~/.config/safo on any tamper. [V] src/safo/podman.py run_isolated never retries on the host on preflight, inspect, or launch error. [P] Phase 2D wires /etc/safo/worker-policy.json precedence into codexrun.py, agyrun.py, and clauderun.py so user CLI flags cannot downgrade a system-mandated Podman requirement. Verification: tests/test_system_policy.py, tests/test_podman.py (test_run_stops_on_failed_preflight), and planned Phase 2D policy-precedence tests. Residual: Root can modify /etc/safo; accepted by owner and reopened on any silent fallback event."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "/etc/safo Immutable\nPolicy Store"
+              }
+            }
+          },
+          {
+            "id": "s-worktree",
+            "shape": "store",
+            "position": {
+              "x": 440,
+              "y": 320
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "Bind-Mounted Git Worktree",
+              "description": "Single dedicated RW git worktree mounted at /work inside the container with read-only .git object store boundary and pre-launch boundary scans.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p04",
+                  "number": 4,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P04: Worktree mount escape via symlinks, hardlinks, special files, or shared .git object tampering",
+                  "description": "Rank 4. CIA: Confidentiality, Integrity. STRIDE: Tampering. ATT&CK: T1611. ATLAS: AML.T0025. Asset at risk: host filesystem outside /work and main repository git objects/hooks. Actor class: untrusted checkout content or a same-user process racing the pre-launch worktree scan. Prerequisites: untrusted repository tree inside the worktree or same-user filesystem race.",
+                  "mitigation": "[V] src/safo/podman.py walks every worktree ancestor with O_NOFOLLOW, refuses /, HOME, and sensitive home subdirectories, rejects hardlinked regular files (including under .git/objects), caps scans at 250,000 entries and depth 128, re-verifies device/inode identity before launch, and verifies exact mounts via podman inspect before start. [P] Phase 2D extends _scan_tree to reject out-of-tree symlinks, FIFOs, sockets, device nodes, and setuid/setgid files, and enforces a detached or read-only .git common object boundary with hardened git config. Verification: tests/test_podman.py (test_hardlink, test_scan_limit, test_swap_before_launch, test_recheck_worktree, test_run_isolated_refuses_injected_mount), tests/test_safegit.py, and planned Phase 2D special-file boundary tests. Residual: A same-user process can still race between host check and kernel mount resolution; keep worktrees under exclusive user control."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Bind-Mounted Git\nWorktree"
+              }
+            }
+          },
+          {
+            "id": "p-host-runner",
+            "shape": "process",
+            "position": {
+              "x": 740,
+              "y": 310
+            },
+            "size": {
+              "width": 160,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "Host Workstation Runner",
+              "description": "safo-codex-run, safo-agy-run, safo-claude-run, and src/safo/podman.py orchestrating preflight, policy resolution, container create/inspect/start, and cleanup.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p14",
+                  "number": 14,
+                  "status": "Open",
+                  "severity": "Low",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P14: Untrusted Podman binary, ambient environment, or default mounts expand container surface",
+                  "description": "Rank 14. CIA: Confidentiality, Integrity. STRIDE: Spoofing. ATT&CK: T1552. ATLAS: AML.T0040. Asset at risk: container runtime integrity and host secret isolation. Actor class: local process writing to user PATH or user container mounts config. Prerequisites: local write access to a PATH directory or container config file on the host.",
+                  "mitigation": "[V] src/safo/podman.py resolves podman strictly from root-owned non-writable system executable directories (/usr/local/bin, /usr/bin, /bin) with zero setuid/setgid bits, passes minimal fixed client env (PATH, HOME, XDG_RUNTIME_DIR), sets --default-mounts-file=/dev/null and --env-host=false, and runs two-phase podman create -> podman inspect mount allowlist check -> podman start --attach. Verification: tests/test_podman.py (test_untrusted_path, test_system_binary, test_default_mounts_file_disabled, test_run_isolated_sequence, test_run_isolated_refuses_injected_mount, test_run_isolated_refuses_bad_inspect). Residual: Compromise of root-owned system binaries is outside the unprivileged threat model."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Host Workstation\nRunner"
+              }
+            }
+          },
+          {
+            "id": "p-egress-broker",
+            "shape": "process",
+            "position": {
+              "x": 1020,
+              "y": 310
+            },
+            "size": {
+              "width": 160,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "Host Auth and Egress Broker",
+              "description": "Host-side Unix-domain socket broker holding credentials outside the container, enforcing HTTPS/host/method/path allowlists, size caps, header scrubbing, and audit logging.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p02",
+                  "number": 2,
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Information disclosure",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P02: Credential exfiltration or secret leakage across the container-to-broker boundary",
+                  "description": "Rank 2. CIA: Confidentiality. STRIDE: Information disclosure. ATT&CK: T1552. ATLAS: AML.T0025, AML.T0057. Asset at risk: model provider API keys, GitHub tokens, and host secret directories. Actor class: a compromised or prompt-injected worker attempting to read host secrets from environment variables, mounted paths, echoed request headers, or broker error replies. Prerequisites: code execution inside the worker container.",
+                  "mitigation": "[V] src/safo/podman.py blocks secret-shaped env keys (_SECRET regex), disables ambient env (--env-host=false), disables default mounts (--default-mounts-file=/dev/null), refuses sensitive home directories (.ssh, .gnupg, .aws, .config, .kube, .docker, .gemini, .claude, .codex), and verifies exact mounts via podman inspect. [V] src/safo/audit_chain.py rejects secret-shaped detail keys. [P] Phase 2C host broker holds all credentials outside the container, scrubs inbound auth headers before injecting host credentials on outbound TLS only, and returns closed coded error replies with zero raw upstream error echoes. Verification: tests/test_podman.py (test_disallowed_env_key, test_sensitive_home_subdirs_refused, test_run_isolated_refuses_injected_mount), tests/test_audit_chain.py, and planned Phase 2C broker credential-isolation tests. Residual: Memory-safety flaws in the host broker process or host same-user access remain outside container isolation."
+                },
+                {
+                  "id": "t-p10",
+                  "number": 10,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P10: Host egress broker saturation, slow-client deadlock, or API quota exhaustion",
+                  "description": "Rank 10. CIA: Availability. STRIDE: Denial of service. ATT&CK: T1496. ATLAS: AML.T0029. Asset at risk: broker responsiveness and model subscription/API quota headroom. Actor class: a runaway or compromised worker opening concurrent connections, stalling socket reads/writes, or flooding inference requests. Prerequisites: access to the worker's mounted broker Unix-domain socket.",
+                  "mitigation": "[V] Existing SAFO broker patterns enforce bounded framing, connection caps, per-frame read/write deadlines, and pool-guard quota accounting. [P] Phase 2C egress broker enforces per-run connection caps, strict read/write/upstream deadlines, request/response byte limits, per-run request budgets integrated with safo-pool-guard, and zero automatic retry loops on HTTP 429. Verification: tests/test_broker_server.py, tests/test_broker_deadline.py, tests/test_poolguard.py, and planned Phase 2C broker concurrency/deadline/rate-cap tests. Residual: A single worker can consume its own per-run budget until the cap trips; host and other workers remain isolated."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Host Auth and\nEgress Broker"
+              }
+            }
+          },
+          {
+            "id": "s-audit-chain",
+            "shape": "store",
+            "position": {
+              "x": 840,
+              "y": 530
+            },
+            "size": {
+              "width": 240,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "safo-audit-chain Append-Only Ledger",
+              "description": "Private 0700 directory and 0600 single-link SHA-256 hash-chained JSONL ledger with atomic sibling checkpoint and external anchor verification.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p12",
+                  "number": 12,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Repudiation",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P12: Audit trail tampering, truncation, or silent omission of container and egress events",
+                  "description": "Rank 12. CIA: Integrity. STRIDE: Repudiation. ATT&CK: T1070. ATLAS: AML.T0025. Asset at risk: forensic integrity of container lifecycle and egress allow/deny logs. Actor class: a same-user host process rewriting or rolling back local audit files, or an unhandled crash omitting closing events. Prerequisites: same-user write access to the host audit directory or a crash/storage fault during logging.",
+                  "mitigation": "[V] src/safo/audit_chain.py locks the 0700 ledger directory under flock, enforces 0600 single-link files without following symlinks, verifies the full SHA-256 chain before every append, atomically publishes a sibling checkpoint, rolls back unanchored tails, supports external anchor verification (--anchor-seq/--anchor-hash) and one-way syslog export. [V] Host runners write a started ledger row before launch and fail closed on audit write error. [P] Phase 2C/2D wire broker and container lifecycle events directly into safo-audit-chain. Verification: tests/test_audit_chain.py, tests/test_codexrun.py, tests/test_agyrun.py, tests/test_clauderun.py, and planned Phase 2C/2D audit integration tests. Residual: A same-user process can replace both local files together unless checkpoints are preserved externally."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "safo-audit-chain\nAppend-Only Ledger"
+              }
+            }
+          },
+          {
+            "id": "p-worker",
+            "shape": "process",
+            "position": {
+              "x": 700,
+              "y": 780
+            },
+            "size": {
+              "width": 260,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "Rootless Podman Worker Container",
+              "description": "Digest-pinned non-root OCI image running under --userns=keep-id, --read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --pids-limit, --network=none, bounded noexec/nosuid/nodev /tmp tmpfs.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p05",
+                  "number": 5,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P05: Supply chain compromise of the worker OCI image or embedded toolchain",
+                  "description": "Rank 5. CIA: Integrity, Availability. STRIDE: Tampering. ATT&CK: T1195. ATLAS: AML.T0010. Asset at risk: worker container execution integrity and mounted worktree code. Actor class: compromised upstream base image, mutable registry tag, or malicious dependency package inside the worker image. Prerequisites: upstream compromise prior to image build or tag mutation before pull.",
+                  "mitigation": "[V] PodmanConfig(require_digest=True) enforces immutable @sha256: image digests and rejects unpinned or latest tags unless explicitly opted in. [P] Phase 2B Containerfile pins base image by SHA-256 digest, installs minimal hash-locked toolchain (python3, git, ruff, mypy, rg) under a 7-day dependency cooldown, runs as non-root UID, and builds exclusively through GYST container-release.yml (hadolint, no Actions cache on publish, non-root and --read-only probes, Trivy SARIF scan, keyless Sigstore Cosign signing, SPDX SBOM attestation, SLSA provenance). Verification: tests/test_podman.py (test_image_policy, test_invalid_image) and planned Phase 2B GYST container-release and Cosign verification gates. Residual: A malicious change accepted inside a signed upstream base image after the 7-day cooldown remains dependent on Trivy, SBOM, and review."
+                },
+                {
+                  "id": "t-p06",
+                  "number": 6,
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P06: Container escape to host via kernel flaw, UID 0 mapping, or retained capabilities",
+                  "description": "Rank 6. CIA: Confidentiality, Integrity, Availability. STRIDE: Elevation of privilege. ATT&CK: T1611, T1548. ATLAS: AML.T0025. Asset at risk: full host workstation user account and credentials. Actor class: compromised worker exploiting retained Linux capabilities, setuid binaries, rootful Podman misconfiguration, or a host kernel vulnerability. Prerequisites: arbitrary code execution inside the container plus either runtime misconfiguration or an unpatched host kernel flaw.",
+                  "mitigation": "[V] src/safo/podman.py preflight refuses effective UID 0 and requires explicit boolean rootless: true from a verified root-owned system Podman binary; every container launches with --userns=keep-id, --cap-drop=ALL, --security-opt=no-new-privileges:true, --read-only, --tmpfs=/tmp:rw,noexec,nosuid,nodev, and --init, with default Seccomp active and zero host fallback on error. Verification: tests/test_podman.py (test_preflight, test_unverified_engine, test_uid_zero, test_system_binary, test_default_command, test_run_stops_on_failed_preflight) and planned Phase 2D live rootless E2E verification. Residual: Containers share the host Linux kernel; zero-day kernel escapes are out of scope for rootless Podman and require host patching or VM isolation."
+                },
+                {
+                  "id": "t-p09",
+                  "number": 9,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P09: Resource exhaustion via fork bombs, memory/CPU abuse, stdout floods, or orphaned containers",
+                  "description": "Rank 9. CIA: Availability. STRIDE: Denial of service. ATT&CK: T1496. ATLAS: AML.T0029. Asset at risk: host workstation CPU, RAM, PID table, disk, and runner availability. Actor class: runaway or hostile worker spawning unbounded processes, filling tmpfs, flooding stdout/stderr, or hanging past timeout. Prerequisites: code execution inside the worker container.",
+                  "mitigation": "[V] src/safo/podman.py enforces --pids-limit (default 256, max 4096), --cpus (default 2.0, max 16), --memory (default 2048m), bounded /tmp tmpfs (default 256m), hard timeout_s (default 900s), and independent stdout/stderr byte caps (1 MiB default, max 64 MiB). [V] On abnormal exit or timeout, runner kills the process group, runs podman kill and podman rm -f, and verifies container removal via podman container exists (failing closed if unverified). Verification: tests/test_podman.py (test_resource_bounds, test_custom_limits, test_output_overflow, test_timeout, test_run_isolated_kills_on_abnormal_exit, test_run_isolated_unverified_cleanup, test_run_isolated_storage_error_on_exists_fails_closed). Residual: Tmpfs cap does not bound disk writes into the mounted host /work directory; host filesystem quota or monitoring remains the backstop."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Rootless Podman Worker\nContainer (--network=none)"
+              }
+            }
+          },
+          {
+            "id": "f-untrusted-to-worktree",
+            "shape": "flow",
+            "source": {
+              "cell": "a-untrusted-content"
+            },
+            "target": {
+              "cell": "s-worktree"
+            },
+            "vertices": [
+              {
+                "x": 550,
+                "y": 130
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Untrusted Repo, PR Diff, and Issue Text",
+              "description": "External repository files and issue/PR text checked out into the worktree or framed into briefs.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p01",
+                  "number": 1,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P01: Indirect prompt injection triggers unauthorized tool abuse inside the worker container",
+                  "description": "Rank 1. CIA: Confidentiality, Integrity, Availability. STRIDE: Elevation of privilege. ATT&CK: T1059. ATLAS: AML.T0051.001, AML.T0053. Asset at risk: worktree integrity, host secrets, and downstream PR/repo actions. Actor class: any external contributor authoring text in a repository, issue, or PR read by an AI worker. Prerequisites: ability to submit text to a repository or issue processed by the worker.",
+                  "mitigation": "[V] Tier-2 container flags (--read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --network=none, --env-host=false) confine tool abuse to the single mounted /work worktree without host credentials or direct network access. [V] Host-side brief scanning, untrusted-data framing, model output validation, and owner-only merge approval remain active. [P] Phase 2C broker enforces strict per-class API allowlists outside the container. Verification: tests/test_podman.py, tests/test_briefscan.py, tests/test_modelout.py, and planned Phase 2C broker allowlist refusal tests. Residual: No control prevents a model from following an injected instruction within /work; independent review and Daybreak cyber-tier review gate every diff before merge."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "Untrusted repo/PR text"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-policy-to-runner",
+            "shape": "flow",
+            "source": {
+              "cell": "s-etc-safo"
+            },
+            "target": {
+              "cell": "p-host-runner"
+            },
+            "vertices": [
+              {
+                "x": 200,
+                "y": 470
+              },
+              {
+                "x": 820,
+                "y": 470
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Root-Owned Policy Precedence to Runner",
+              "description": "Immutable backend requirement, digest enforcement, and resource bounds resolved via src/safo/system_policy.py.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Worker policy"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-policy-to-broker",
+            "shape": "flow",
+            "source": {
+              "cell": "s-etc-safo",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -40,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "p-egress-broker"
+            },
+            "vertices": [
+              {
+                "x": 160,
+                "y": 495
+              },
+              {
+                "x": 1100,
+                "y": 495
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Root-Owned Egress Allowlist Policy to Broker",
+              "description": "Per-class HTTPS host, method, path, size, and rate policy resolved fail-closed from /etc/safo.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.52,
+                "attrs": {
+                  "label": {
+                    "text": "Egress allowlist"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-worktree-to-worker",
+            "shape": "flow",
+            "source": {
+              "cell": "s-worktree"
+            },
+            "target": {
+              "cell": "p-worker"
+            },
+            "vertices": [
+              {
+                "x": 550,
+                "y": 830
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Single Worktree Bind Mount (/work RW + RO .git Boundary)",
+              "description": "One verified host worktree bound read-write at /work; edits persist after container exit and are reviewed on the host.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p08",
+                  "number": 8,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P08: Poisoned worktree artifacts execute on the host after container exit",
+                  "description": "Rank 8. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1059. ATLAS: AML.T0051.001. Asset at risk: host workstation execution integrity after worker teardown. Actor class: a compromised worker writing malicious git hooks, git config directives, scripts, or test fixtures into /work that run later on the host. Prerequisites: write access inside /work during a run followed by host-side git or test invocation.",
+                  "mitigation": "[V] Host runners execute git exclusively with hardened flags (hooks path set to /dev/null, fsmonitor disabled, external protocols disabled) and repository config allowlists (src/safo/gitconfig.py, src/safo/codexrun.py). [V] Heavy public-repo test suites offload to BladeRunner via safo-suite rather than executing unsandboxed on the laptop. [V] Independent code review and Daybreak cyber-tier review gate PRs before owner-approved merge. [P] Phase 2D adds a post-run worktree boundary check rejecting newly introduced symlinks, special files, or unauthorized .git mutations before host handoff. Verification: tests/test_safegit.py, tests/test_safegit_families.py, tests/test_codexrun.py, tests/test_review_gate.py, and planned Phase 2D post-run integrity tests. Residual: A subtle bug or backdoor inside normal source files that passes tests and human review remains a human review boundary."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "/work RW mount"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-runner-to-worker",
+            "shape": "flow",
+            "source": {
+              "cell": "p-host-runner",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -40,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "p-worker",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -50,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Container Lifecycle Control and Bounded Stdio",
+              "description": "podman create, podman inspect, podman start --attach, allowlisted non-secret env vars, bounded stdout/stderr, and verified teardown.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Lifecycle / stdio"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-worker-to-broker",
+            "shape": "flow",
+            "source": {
+              "cell": "p-worker"
+            },
+            "target": {
+              "cell": "p-egress-broker",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 60,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [
+              {
+                "x": 1160,
+                "y": 830
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Per-Run Unix-Domain Socket (0600, Secretless API Request)",
+              "description": "Single mounted Unix-domain socket carrying secretless framed model/tool API requests from the --network=none container to the host broker.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p03",
+                  "number": 3,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P03: Unauthorized network egress or data leakage through the host auth and egress broker",
+                  "description": "Rank 3. CIA: Confidentiality. STRIDE: Information disclosure. ATT&CK: T1041. ATLAS: AML.T0024, AML.T0057. Asset at risk: private repository code and local worktree contents. Actor class: a prompt-injected or compromised worker attempting to reach arbitrary hosts, smuggle payloads via non-allowlisted endpoints, or exploit HTTP redirects over the broker socket. Prerequisites: execution inside a Tier-2 worker container with access to the mounted broker socket.",
+                  "mitigation": "[V] Container runs with --network=none (no IP stack, no DNS, no direct internet) and network opt-in refuses host/bridge modes. [V] src/safo/netguard.py validates remote addresses and blocks private/link-local targets. [P] Phase 2C broker enforces strict per-class HTTPS host/method/path allowlists, refuses all HTTP 3xx redirects, caps request/response payload sizes, and logs every allow/deny decision to safo-audit-chain. Verification: tests/test_podman.py (test_default_command, test_network_requires_opt_in, test_unsupported_network), tests/test_netguard.py, and planned Phase 2C broker allowlist/redirect/size-cap tests. Residual: Sensitive text placed inside a legitimate prompt to an allowlisted model API cannot be distinguished by network policy alone; brief/secret scanning remains the defense-in-depth control."
+                },
+                {
+                  "id": "t-p11",
+                  "number": 11,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P11: Unauthorized local process connects to the broker socket or spoofs a worker class",
+                  "description": "Rank 11. CIA: Confidentiality, Integrity. STRIDE: Spoofing. ATT&CK: T1552. ATLAS: AML.T0040. Asset at risk: per-class egress isolation and credential mediation boundaries. Actor class: another local user or a lower-privilege worker container connecting to a higher-privilege broker socket or forging class headers. Prerequisites: local filesystem access to the socket path or shared socket reuse across worker classes.",
+                  "mitigation": "[V] src/safo/podman.py _verify_mounts restricts container mounts to the exact allowlisted set before start. [P] Phase 2C broker creates a per-run 0700 directory and 0600 owner-only socket, verifies SO_PEERCRED UID on every accept(), mounts only that single socket file (never a shared directory), binds worker class and run ID server-side to the listener, and unlinks the socket on teardown. Verification: tests/test_podman.py (test_run_isolated_refuses_injected_mount) and planned Phase 2C SO_PEERCRED, socket-mode, per-run isolation, and server-bound class tests. Residual: Another host process running as the exact same UID can reach the host socket while the run is active."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "UDS 0600 (no secrets)"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-broker-to-remote",
+            "shape": "flow",
+            "source": {
+              "cell": "p-egress-broker"
+            },
+            "target": {
+              "cell": "a-remote-apis"
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Allowlisted HTTPS Egress with Host-Injected Auth",
+              "description": "TLS-verified outbound HTTPS requests to allowlisted model APIs with host-injected credentials, no redirects, and bounded response streams.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p13",
+                  "number": 13,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P13: Hostile, oversized, or redirect-poisoned upstream API responses corrupt broker or host state",
+                  "description": "Rank 13. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1059. ATLAS: AML.T0051, AML.T0054. Asset at risk: broker parser integrity, credential confidentiality, and host log integrity. Actor class: a compromised or malfunctioning remote API endpoint or TLS-intercepting intermediary returning 3xx redirects, deeply nested JSON, or oversized streams. Prerequisites: compromise or malfunction of an allowlisted upstream endpoint or CA trust store.",
+                  "mitigation": "[V] src/safo/bounded.py enforces byte and nesting depth caps with duplicate-key rejection; src/safo/netguard.py pins resolved non-private IPs; src/safo/output.py sanitizes control characters in emitted output. [P] Phase 2C broker enforces TLS verification with ambient proxy variables disabled, refuses all HTTP 3xx redirects so credentials never carry across hosts, bounds response streaming bytes and timeouts, and validates control metadata strictly. Verification: tests/test_schema_caps.py, tests/test_duplicate_keys.py, tests/test_netguard.py, tests/test_output.py, tests/test_broker_vendor.py, and planned Phase 2C hostile-upstream broker tests. Residual: Compromise of a trusted root CA or legitimate upstream model provider remains outside local broker control."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "HTTPS allowlist"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-runner-to-audit",
+            "shape": "flow",
+            "source": {
+              "cell": "p-host-runner",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 50,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "s-audit-chain",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -90,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Container Lifecycle Audit Events",
+              "description": "Structured preflight, image digest, mount verification, start, exit, and teardown events appended to safo-audit-chain.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Lifecycle audit"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-broker-to-audit",
+            "shape": "flow",
+            "source": {
+              "cell": "p-egress-broker",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -50,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "s-audit-chain",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 90,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Egress Allow/Deny Audit Events",
+              "description": "Structured broker request allow/deny metadata (host, method, path pattern, status, byte counts; zero secrets or prompts) appended to safo-audit-chain.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Egress audit"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "diagramTop": 1,
+    "reviewer": "",
+    "threatTop": 14
+  }
+}
