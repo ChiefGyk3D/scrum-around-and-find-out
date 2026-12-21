@@ -132,6 +132,8 @@ ALLOWED_HOSTS = {
     "shellcheck.net",
     "generativelanguage.googleapis.com",  # the Gemini API host the key is sent to, and the vendor docs host
     "ai.google.dev",
+    "api.subq.ai",  # SubQ AI API host and console host documented in docs/overflow-subq.md
+    "console.subq.ai",
     "openssh.com",  # the domain in OpenSSH key type names such as sk-ssh-ed25519@openssh.com
     "code.claude.com",  # the Claude Code documentation pages read for docs/rmguard.md
     "developers.yubico.com",  # vendor pages read for docs/gemini-keys.md

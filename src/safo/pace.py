@@ -466,6 +466,11 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         help="opt in to Kimi pool eligibility for public data only (default: disabled)",
     )
     parser.add_argument(
+        "--allow-subq",
+        action="store_true",
+        help="report SubQ eligibility for public mechanical work when no pool is available (no paid dispatch)",
+    )
+    parser.add_argument(
         "--local-available",
         action="store_true",
         help="mark the llm-local pool as healthy and available for --balance",
