@@ -209,6 +209,10 @@ def test_brace_list_matches_real_bash_expansion_outcomes() -> None:
     assert _brace_list('{"a b",c}')
     assert _bash_words(r"{a\ b,c}") == ["a b", "c"]
     assert _brace_list(r"{a\ b,c}")
+    assert _bash_words(r"{a,\ b,c}") == ["a", " b", "c"]
+    assert _brace_list(r"{a,\ b,c}")
+    assert GEMINI_PAID in _rules(r"{a,\ b,c} --paid" + "\n" + PUBLIC, prose=True)
+    assert GEMINI_PAID in _rules(r"{a,\ b,c} --paid" + "\n" + PUBLIC, prose=False)
 
 
 DICT_BRIEFS = [
@@ -248,6 +252,9 @@ ADVERSARIAL_PAID_OR_OBFUSCATED = [
     "safo-\\gemini ask --model m --prompt-file p.md\n" + PUBLIC,
     "safo-gemini ask --pa{i,}d --model m\n" + PUBLIC,
     "sa{f,}o-gemini ask --paid\n" + PUBLIC,
+    "sa{f,}o-gemini ask --model m --prompt-file p.md\n" + PUBLIC,
+    "s?fo-gemini ask --model m --prompt-file p.md\n" + PUBLIC,
+    "sa[f]o-gemini ask --model m --prompt-file p.md\n" + PUBLIC,
     "safo-{g,G}emini ask --paid\n" + PUBLIC,
     "safo-gem{i,}ni ask --model m\n" + PUBLIC,
     "ACT=ask\nsafo-gemini $ACT --model m --prompt-file p.md\n" + PUBLIC,
@@ -280,6 +287,8 @@ ADVERSARIAL_PAID_OR_OBFUSCATED = [
     "safo g{e,a}mini ask\n" + PUBLIC,
     '{"a b",c} --paid\n' + PUBLIC,
     r"{a\ b,c} --paid" + "\n" + PUBLIC,
+    r"{a,\ b,c} --paid" + "\n" + PUBLIC,
+    r'{"a \"b\"",c} --paid' + "\n" + PUBLIC,
 ]
 
 

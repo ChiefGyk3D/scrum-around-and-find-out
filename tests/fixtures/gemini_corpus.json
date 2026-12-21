@@ -1042,6 +1042,20 @@
    "expect": "deny",
    "why": "unspaced compact dict word at command position brace-expands in bash and stays blocked beside --paid (#1211)",
    "text": "{\"a\":1,\"b\":2} --paid\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-safo-gemini-brace-prefix-free",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "brace-spliced prefix before -gemini stays blocked even without --paid (#1211)",
+   "text": "sa{f,}o-gemini ask --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-brace-escaped-space-after-comma",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "bash-valid brace list with escaped space after comma stays blocked beside --paid (#1211)",
+   "text": "{a,\\ b,c} --paid\n{PUBLIC}\n"
   }
  ]
 }

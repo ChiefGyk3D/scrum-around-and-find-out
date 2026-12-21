@@ -680,7 +680,10 @@ def _scan_line(
         if _is_safo(v)
         or _is_safo_gemini(v)
         or _core(v) == "gemini"
-        or (_core(v).rsplit("/", 1)[-1].startswith("safo-") and _is_wild_token(v, raws[i]))
+        or (
+            (_core(v).rsplit("/", 1)[-1].startswith("safo-") or _core(v).rsplit("/", 1)[-1].endswith("-gemini"))
+            and _is_wild_token(v, raws[i])
+        )
     }
     wild_near = any(_is_wild_token(v, raws[i]) and segments[i] in anchored for i, v in enumerate(values))
     if risky and wild_near:
@@ -1176,8 +1179,8 @@ def _brace_list(word: str) -> bool:
     frame of its own, so a comma inside it never makes the braces around it a list and its `}` never closes one.
     Unquoted whitespace inside `{...}` prevents bash brace expansion, so spaced Python dict literals
     (`{"a": 1, "b": 2}`) return False, while unspaced dict-shaped words (`{"a":1,"b":2}`) return True because bash
-    brace-expands them into `a:1` and `b:2`. One linear pass over the text, no string built; more than 64 levels deep
-    fails closed."""
+    brace-expands them into `a:1` and `b:2`. Any unquoted `..` inside `{...}` is treated conservatively (fail-closed)
+    as a sequence expression. One linear pass over the text, no string built; more than 64 levels deep fails closed."""
     return _brace_list_scan(word, ignore_compact_dict=False)
 
 
@@ -1272,7 +1275,7 @@ def _risk_line(norm: str, low: str) -> bool:
 # the shell separators, by a risk option or a risk action word. A risk word BEFORE the built word does not count.
 # Kept as pattern TEXT, not compiled module attributes: it is not a detector of the Gemini surface itself.
 _SIMPLE_EXPANSION = r"\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])"
-_BRACE_BODY = r"""\{((?:[^{}\s'"]|'[^']*'|"[^"]*")*)\}"""
+_BRACE_BODY = r"""\{((?:[^{}\s'"\\]|\\[^\n]|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*")*)\}"""
 _WORD_RUN = r"[\w./-]+"
 _EXPANSION_CLOSE = {"(": ")", "{": "}", "[": "]", "'": "'"}
 _ADJACENT_SEPARATORS = r"[\s|;&()<>`'\"]"
