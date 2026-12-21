@@ -62,6 +62,9 @@ GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
 PROBE_WALL_SECONDS = 60.0
 PROBE_MAX_BYTES = 65_536
+TUNNEL_CHECK_SECONDS = 5.0
+TUNNEL_CHECK_MAX_BYTES = 4096
+MAX_SYMLINK_HOPS = 8
 WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
 TARGET_RA_REMOTE = "runner-ra-remote"
 TARGET_LOCAL = "local"
@@ -76,6 +79,9 @@ _COMMAND = re.compile(r"/?[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}")
 _MEMORY = re.compile(r"([1-9][0-9]?)g")
 _HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_UNSUPPORTED_PROBE_RE = re.compile(r"(?:unknown|unrecognized|invalid)\s+option\b[^\n]*--probe", re.IGNORECASE)
+_TUNNEL_OFFLINE_TOKENS = frozenset({"offline", "authenticating", "disconnected", "stopped", "starting", "stopping"})
 
 
 class Refused(SafoError):
@@ -469,6 +475,232 @@ def _trusted_ai_run() -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class TunnelStatus:
+    """Sanitized result of a bounded read-only tunnel health check."""
+
+    state: str
+    guidance: str
+
+
+def _resolve_trusted_tunnel_exec(path: Path) -> str | None:
+    """Verify an absolute tunnel-client executable with descriptor walks from root.
+
+    Follows bounded root-or-self-owned symlinks (e.g. Debian alternatives chains) by re-verifying
+    every hop and every ancestor directory from root with O_NOFOLLOW, and accepts root:root 0775
+    binaries packaged by vendor installers while rejecting any group/world write by non-root accounts.
+    """
+    uid = os.geteuid()
+    try:
+        cwd = Path(os.path.realpath(os.getcwd()))
+    except OSError:
+        return None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    current = path
+    for _ in range(MAX_SYMLINK_HOPS + 1):
+        if not current.is_absolute() or ".." in current.parts or len(current.parts) < 2 or current.parts[0] != "/":
+            return None
+        parts = current.parts
+        parents = parts[1:-1]
+        leaf = parts[-1]
+        dir_fd = -1
+        next_target: Path | None = None
+        try:
+            dir_fd = os.open(parts[0], dir_flags)
+            root_st = os.fstat(dir_fd)
+            root_group_only = root_st.st_uid == 0 and root_st.st_gid == 0
+            if (
+                not stat.S_ISDIR(root_st.st_mode)
+                or root_st.st_uid not in (0, uid)
+                or (root_st.st_mode & stat.S_IWOTH)
+                or ((root_st.st_mode & stat.S_IWGRP) and not root_group_only)
+            ):
+                return None
+            for idx, part in enumerate(parents):
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+                st = os.fstat(dir_fd)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    return None
+                is_last_parent = idx == len(parents) - 1
+                sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+                grp_root = st.st_uid == 0 and st.st_gid == 0
+                if (st.st_mode & stat.S_IWOTH) and (is_last_parent or not sticky_root):
+                    return None
+                if (st.st_mode & stat.S_IWGRP) and not grp_root and (is_last_parent or not sticky_root):
+                    return None
+            lst = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(lst.st_mode):
+                if lst.st_uid not in (0, uid):
+                    return None
+                raw_link = os.readlink(leaf, dir_fd=dir_fd)
+                if not raw_link or "\x00" in raw_link:
+                    return None
+                if os.path.isabs(raw_link):
+                    next_target = Path(os.path.normpath(raw_link))
+                else:
+                    next_target = Path(os.path.normpath(str(Path(*parts[:-1]) / raw_link)))
+            else:
+                file_fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+                try:
+                    fst = os.fstat(file_fd)
+                finally:
+                    os.close(file_fd)
+                file_grp_root = fst.st_uid == 0 and fst.st_gid == 0
+                if (
+                    not stat.S_ISREG(fst.st_mode)
+                    or fst.st_uid not in (0, uid)
+                    or (fst.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_IWOTH))
+                    or ((fst.st_mode & stat.S_IWGRP) and not file_grp_root)
+                    or not (fst.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+                    or not os.access(current, os.X_OK)
+                ):
+                    return None
+                real = Path(os.path.realpath(current))
+                if current == cwd or current.is_relative_to(cwd) or real == cwd or real.is_relative_to(cwd):
+                    return None
+                return str(current)
+        except OSError:
+            return None
+        finally:
+            if dir_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+        if next_target is None:
+            return None
+        current = next_target
+    return None
+
+
+def _trusted_tunnel_binary() -> str | None:
+    """Locate a trusted `twingate` binary on PATH (falling back to /usr/bin, /usr/local/bin when PATH is empty)."""
+    raw_path = os.environ.get("PATH", "")
+    if raw_path:
+        dirs = [Path(e) for e in raw_path.split(os.pathsep) if e and os.path.isabs(e)]
+    else:
+        dirs = [Path("/usr/bin"), Path("/usr/local/bin")]
+    seen: set[Path] = set()
+    for folder in dirs:
+        if folder in seen:
+            continue
+        seen.add(folder)
+        found = _resolve_trusted_tunnel_exec(folder / "twingate")
+        if found is not None:
+            return found
+    return None
+
+
+def check_tunnel_status() -> TunnelStatus:
+    """Run a bounded read-only `twingate status` check and return a sanitized classification.
+
+    Never echoes raw subprocess output and never reports `not-running` as a confirmed host outage,
+    because restricted sandboxes cause `twingate status` to print `not-running` even while the host
+    daemon is online.
+    """
+    binary = _trusted_tunnel_binary()
+    if binary is None:
+        return TunnelStatus(
+            state="unavailable",
+            guidance=(
+                "Trusted twingate client binary was not found. Check Twingate client and connector routing on the "
+                "host first (another reachable homelab service does not prove Twingate connectivity to a different "
+                "connector or resource), then check runner host DHCP lease and sshd."
+            ),
+        )
+    tunnel_env = {
+        "PATH": idea_gate_io.trusted_path(os.environ.get("PATH", "")),
+        "LC_ALL": "C",
+    }
+    try:
+        ran = idea_gate_io.run_bounded(
+            [binary, "status"],
+            env=tunnel_env,
+            out_cap=TUNNEL_CHECK_MAX_BYTES,
+            err_cap=TUNNEL_CHECK_MAX_BYTES,
+            timeout=TUNNEL_CHECK_SECONDS,
+        )
+    except SafoError:
+        return TunnelStatus(
+            state="unverified",
+            guidance=(
+                "Tunnel status check could not start (possible sandbox or permission restriction). Verify on the host "
+                "first with 'twingate status', check Twingate connector/resource routing (another reachable homelab "
+                "service does not prove Twingate connectivity to a different connector or resource), and check runner "
+                "host DHCP lease and sshd."
+            ),
+        )
+    if ran.timed_out:
+        return TunnelStatus(
+            state="timeout",
+            guidance=(
+                "twingate status timed out. Verify Twingate on the host with 'twingate status' (restart with "
+                "'sudo systemctl restart twingate' if stuck), check Twingate connector/resource routing (another "
+                "reachable homelab service does not prove Twingate connectivity to a different connector or "
+                "resource), and check runner host DHCP lease and sshd."
+            ),
+        )
+    if ran.out_capped or ran.err_capped:
+        return TunnelStatus(
+            state="unverified",
+            guidance=(
+                "twingate status output exceeded the bounded limit. Verify Twingate on the host first with "
+                "'twingate status', check Twingate connector/resource routing (another reachable homelab service does "
+                "not prove Twingate connectivity to a different connector or resource), and check runner host DHCP "
+                "lease and sshd."
+            ),
+        )
+    cleaned = _ANSI_RE.sub("", ran.out.decode("utf-8", "replace"))
+    lines = [ln.strip().lower() for ln in cleaned.splitlines() if ln.strip()]
+    status_word = lines[0] if len(lines) == 1 else ""
+    if ran.rc == 0 and status_word == "online":
+        return TunnelStatus(
+            state="online",
+            guidance=(
+                "Twingate client reports online, yet the runner is unreachable. Check Twingate connector/resource "
+                "routing for this target first (another reachable homelab service does not prove Twingate "
+                "connectivity to a different connector or resource); if online-but-timing-out, run "
+                "'sudo systemctl restart twingate' on the host, then check runner host power, DHCP lease, and sshd."
+            ),
+        )
+    if status_word == "not-running":
+        return TunnelStatus(
+            state="not-running-or-sandboxed",
+            guidance=(
+                "twingate status reported not-running (this occurs both when the daemon is stopped and inside a "
+                "restricted sandbox where the host daemon is unreachable; do not treat this as confirmed downtime). "
+                "Verify on the host with 'twingate status', start/authenticate or run "
+                "'sudo systemctl restart twingate' if needed, check connector/resource routing (another reachable "
+                "homelab service does not prove Twingate connectivity to a different connector or resource), and "
+                "check runner host DHCP lease and sshd."
+            ),
+        )
+    if status_word in _TUNNEL_OFFLINE_TOKENS:
+        return TunnelStatus(
+            state="offline",
+            guidance=(
+                "Twingate client is not online. Authenticate or reconnect Twingate on the host until "
+                "'twingate status' reports online, check connector/resource routing (another reachable homelab "
+                "service does not prove Twingate connectivity to a different connector or resource), and verify "
+                "runner host DHCP lease and sshd."
+            ),
+        )
+    return TunnelStatus(
+        state="unverified",
+        guidance=(
+            "Tunnel status could not be verified (command error or sandbox restriction). Verify Twingate on the host "
+            "first with 'twingate status' (another reachable homelab service does not prove Twingate connectivity to "
+            "a different connector or resource; restart with 'sudo systemctl restart twingate' if "
+            "online-but-timing-out), then check runner host DHCP lease and sshd."
+        ),
+    )
+
+
+def _probe_unsupported(text: str) -> bool:
+    return bool(_UNSUPPORTED_PROBE_RE.search(text))
+
+
 class LocalAdapter(Adapter):
     name = TARGET_LOCAL
     local = True
@@ -857,11 +1089,42 @@ def _child_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _report(adapter: Adapter, outcome: str, code: int, log_path: Path) -> None:
-    say(f"target={adapter.name} outcome={outcome} exit={code} log={log_path}")
+def _write_log_line(log: IO[bytes] | None, text: str) -> None:
+    if log is not None and not log.closed:
+        log.write(f"safo-suite: {output.line(text)}\n".encode())
+        log.flush()
 
 
-def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> int:
+def _report(
+    adapter: Adapter,
+    outcome: str,
+    code: int,
+    log_path: Path,
+    *,
+    transport: str | None = None,
+    preflight: str | None = None,
+    log: IO[bytes] | None = None,
+) -> None:
+    parts = [f"target={adapter.name}"]
+    if transport is not None:
+        parts.append(f"transport={transport}")
+    if preflight is not None:
+        parts.append(f"preflight={preflight}")
+    parts.extend([f"outcome={outcome}", f"exit={code}", f"log={log_path}"])
+    line = " ".join(parts)
+    say(line)
+    _write_log_line(log, line)
+
+
+def _stop_unavailable(
+    adapter: Adapter,
+    why: str,
+    rc: int,
+    log_path: Path,
+    *,
+    log: IO[bytes] | None = None,
+    preflight: str | None = None,
+) -> int:
     detail = {"unreachable": "unreachable", "busy": "busy (runner busy or disk low)", "refused": "refused the request"}[
         why
     ]
@@ -869,12 +1132,78 @@ def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> in
         f"the heavy-work target '{adapter.name}' is unavailable: {detail} (exit {rc}). Nothing ran. "
         "The runner or target is unavailable: tell the owner now."
     )
+    if why == "unreachable" and not adapter.local:
+        tunnel = check_tunnel_status()
+        diag = f"tunnel={tunnel.state}: {tunnel.guidance}"
+        warn(diag)
+        _write_log_line(log, diag)
     warn(
         f"one local fallback exists: run the same command again with --local (niced {NICE_LEVEL}, one heavy local "
         "job at a time). Nothing runs locally unless you pass it."
     )
-    _report(adapter, why, EXIT_UNAVAILABLE, log_path)
+    transport: str | None = None
+    if not adapter.local:
+        if why == "unreachable":
+            transport = "unreachable"
+        elif why == "busy":
+            transport = "reachable"
+    _report(adapter, why, EXIT_UNAVAILABLE, log_path, transport=transport, preflight=preflight, log=log)
     return EXIT_UNAVAILABLE
+
+
+def _fast_fail_probe(
+    adapter: RaRemoteAdapter,
+    job: Job,
+    env: dict[str, str],
+    log: IO[bytes],
+    log_path: Path,
+    *,
+    check: bool,
+) -> int | None:
+    """Run a bounded read-only `ra-remote --probe` before packing/sending an archive.
+
+    Returns an exit code when the run should stop immediately, or None to continue (including clean
+    fallback when an older installed `ra-remote` binary does not support `--probe`).
+    """
+    argv = adapter.probe_argv(job.backend)
+    try:
+        ran = idea_gate_io.run_bounded(
+            argv,
+            env=env,
+            out_cap=PROBE_MAX_BYTES,
+            err_cap=PROBE_MAX_BYTES,
+            timeout=min(PROBE_WALL_SECONDS, float(job.limits.timeout)),
+        )
+    except SafoError as err:
+        refuse(f"reachability probe could not start ({err})")
+    preflight_state = "not-run" if check else None
+    _write_log_line(log, f"fast-probe rc={ran.rc} timed_out={ran.timed_out}")
+    if ran.timed_out:
+        warn("probe: timed out waiting for runner backend reachability; skipping archive transfer")
+        return _stop_unavailable(adapter, "unreachable", EXIT_TIMEOUT, log_path, log=log, preflight=preflight_state)
+    if ran.out_capped or ran.err_capped:
+        warn("probe: runner backend status output exceeded size limit; stopping before archive transfer")
+        return _stop_unavailable(adapter, "refused", EXIT_REFUSED, log_path, log=log, preflight=preflight_state)
+    if ran.rc == 0:
+        return None
+    if ran.rc == 75:
+        if job.limits.wait_seconds > 0:
+            return None
+        return _stop_unavailable(adapter, "busy", 75, log_path, log=log, preflight=preflight_state)
+    if ran.rc == 2:
+        err_text = ran.err.decode("utf-8", "replace")
+        out_text = ran.out.decode("utf-8", "replace")
+        if _probe_unsupported(err_text) or _probe_unsupported(out_text):
+            note = "probe: installed ra-remote does not support --probe; continuing without fast-fail probe"
+            say(note)
+            _write_log_line(log, note)
+            return None
+        for ln in err_text.splitlines():
+            if ln.strip():
+                output.write(sys.stderr, ln)
+        return _stop_unavailable(adapter, "refused", 2, log_path, log=log, preflight=preflight_state)
+    code = ran.rc if ran.rc is not None else 255
+    return _stop_unavailable(adapter, "unreachable", code, log_path, log=log, preflight=preflight_state)
 
 
 def run_preflight(
@@ -907,13 +1236,16 @@ def run_preflight(
     )
     why = adapter.unavailable(rc, planning=False)
     if why:
-        return _stop_unavailable(adapter, why, rc, log_path)
+        return _stop_unavailable(adapter, why, rc, log_path, log=log, preflight="not-run" if check else None)
+    transport = None if adapter.local else "reachable"
     present, missing = parse_probe(seen)
     asked = {*REQUIRED_TOOLS, *OPTIONAL_TOOLS}
     if rc != 0 or not (present | missing) >= asked or present & missing:
+        if check and transport is not None:
+            say(f"transport={transport} preflight=unverified")
         warn(f"preflight: the target did not answer the tool check (exit {rc}); the tools could not be verified")
         if check:
-            _report(adapter, "unverified", EXIT_PREREQ, log_path)
+            _report(adapter, "unverified", EXIT_PREREQ, log_path, transport=transport, preflight="unverified", log=log)
             return EXIT_PREREQ
         return None
     absent_required = [t for t in REQUIRED_TOOLS if t in missing]
@@ -924,15 +1256,28 @@ def run_preflight(
             f"{', '.join(absent_optional)}"
         )
     if absent_required:
+        if transport is not None:
+            say(f"transport={transport} preflight=missing-tools")
         warn(
-            f"preflight: required tools missing on the target: {', '.join(absent_required)}. The runner image needs "
-            "them (the OpenSSH client package provides ssh-keygen); that is an owner-side runner change. Nothing ran."
+            f"preflight: required tools missing on the target: {', '.join(absent_required)}. "
+            "Transport is reachable, but the runner image needs them (the OpenSSH client package provides "
+            "ssh-keygen); that is an owner-side runner change. Nothing ran."
         )
-        _report(adapter, "missing-tools", EXIT_PREREQ, log_path)
+        _report(
+            adapter,
+            "missing-tools",
+            EXIT_PREREQ,
+            log_path,
+            transport=transport,
+            preflight="missing-tools",
+            log=log,
+        )
         return EXIT_PREREQ
     say("preflight: every required tool is present on the target")
     if check:
-        _report(adapter, "ok", EXIT_OK, log_path)
+        if transport is not None:
+            say(f"transport={transport} preflight=ok")
+        _report(adapter, "ok", EXIT_OK, log_path, transport=transport, preflight="ok", log=log)
         return EXIT_OK
     return None
 
@@ -958,18 +1303,28 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     except SafoError as err:
         refuse(f"probe could not start ({err})")
     if ran.timed_out:
+        tunnel = check_tunnel_status()
         warn("probe: timed out waiting for runner backend status")
+        warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
         return EXIT_TIMEOUT
     if ran.out_capped or ran.err_capped:
         warn("probe: runner backend status output exceeded size limit")
         return EXIT_REFUSED
-    for ln in ran.out.decode("utf-8", errors="replace").splitlines():
+    out_text = ran.out.decode("utf-8", errors="replace")
+    err_text = ran.err.decode("utf-8", errors="replace")
+    for ln in out_text.splitlines():
         if ln.strip():
             output.write(sys.stdout, ln)
-    for ln in ran.err.decode("utf-8", errors="replace").splitlines():
+    for ln in err_text.splitlines():
         if ln.strip():
             output.write(sys.stderr, ln)
-    return ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
+    rc = ran.rc if ran.rc is not None else EXIT_UNAVAILABLE
+    if rc == 2 and (_probe_unsupported(err_text) or _probe_unsupported(out_text)):
+        warn("probe: installed ra-remote does not support --probe")
+    elif rc == 255:
+        tunnel = check_tunnel_status()
+        warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
+    return rc
 
 
 def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
@@ -1028,13 +1383,24 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             rc = stream(plan, env, None, stream_out, PLAN_WALL_SECONDS)
             why = adapter.unavailable(rc, planning=True)
             if why:
-                return _stop_unavailable(adapter, why, rc, log_path)
+                return _stop_unavailable(
+                    adapter,
+                    why,
+                    rc,
+                    log_path,
+                    log=stream_out,
+                    preflight="not-run" if args.check else None,
+                )
             if rc != 0:
-                _report(adapter, "plan-failed", rc, log_path)
+                _report(adapter, "plan-failed", rc, log_path, log=stream_out)
                 return rc
         if args.plan_only:
-            _report(adapter, "plan-only", 0, log_path)
+            _report(adapter, "plan-only", 0, log_path, log=stream_out)
             return EXIT_OK
+        if isinstance(adapter, RaRemoteAdapter):
+            stopped = _fast_fail_probe(adapter, job, env, stream_out, log_path, check=args.check)
+            if stopped is not None:
+                return stopped
         if args.check:
             checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
             return EXIT_PREREQ if checked is None else checked
@@ -1047,18 +1413,26 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             with local_slot(logs) as held:
                 if not held:
                     warn("another heavy local job is running (one at a time); nothing ran. Wait for it and run again.")
-                    _report(adapter, "busy", EXIT_UNAVAILABLE, log_path)
+                    _report(adapter, "busy", EXIT_UNAVAILABLE, log_path, log=stream_out)
                     return EXIT_UNAVAILABLE
                 code = stream(adapter.run_argv(job), env, checkout, stream_out, adapter.wall_seconds(job), summary.feed)
         else:
             code = stream(adapter.run_argv(job), env, None, stream_out, adapter.wall_seconds(job), summary.feed)
-    why = adapter.unavailable(code, planning=False)
-    if why:
-        return _stop_unavailable(adapter, why, code, log_path)
-    for line in summary.report():
-        say(line)
-    _report(adapter, "ok" if code == 0 else "command-failed", code, log_path)
-    return code
+        why = adapter.unavailable(code, planning=False)
+        if why:
+            return _stop_unavailable(adapter, why, code, log_path, log=stream_out)
+        for line in summary.report():
+            say(line)
+        transport = None if adapter.local else "reachable"
+        _report(
+            adapter,
+            "ok" if code == 0 else "command-failed",
+            code,
+            log_path,
+            transport=transport,
+            log=stream_out,
+        )
+        return code
 
 
 def main(argv: Sequence[str] | None = None) -> int:

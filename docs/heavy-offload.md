@@ -101,6 +101,10 @@ log, exit-code and fallback behavior come with it.
 
 `safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `75` (busy), or `255` (unreachable).
 
+Before staging or transferring a large archive during a remote run (including `safo-suite --check`), `safo-suite` runs a bounded read-only `ra-remote --probe` reachability check. If `ra-remote` reports all backends unreachable (or times out), `safo-suite` fast-fails with `transport=unreachable outcome=unreachable` (exit `75`) without packing or uploading the checkout. If an older installed `ra-remote` binary does not support `--probe`, `safo-suite` logs a notice and falls back cleanly to the direct path.
+
+`safo-suite --check [WORKTREE]` reports transport reachability (`transport=reachable` vs `transport=unreachable`) separately from runner-image tool preflight (`preflight=ok`, `preflight=missing-tools`, `preflight=unverified`, or `preflight=not-run`) on stdout and in the structured run log. Exit `3` with `transport=reachable preflight=missing-tools` proves the network/SSH path works and only a container-image tool (such as `ssh-keygen`) is missing.
+
 `safo-suite --local --probe` checks the local job slot without starting a job. It reports `ready` (exit 0)
 or `busy` (exit 75). Combining `--local` with an explicit `--backend` exits 2.
 
@@ -110,12 +114,22 @@ When the local fallback (`--local`) runs on a Linux workstation with a trusted `
 
 If `ra-remote` cannot reach the runner (exit 255), the runner is busy or low on disk (75), or it refuses the request in the
 plan step (a privacy gate, a missing setting), `safo-suite` stops, says which, and prints that the runner or target is
-unavailable: tell the owner in the same turn. Nothing runs locally by itself. Exactly one fallback exists: run the same
+unavailable: tell the owner in the same turn. On `unreachable`, `safo-suite` also runs a bounded read-only tunnel status check (never claiming a false outage when a restricted sandbox makes the client report `not-running`) and prints sanitized recovery guidance. Nothing runs locally by itself. Exactly one fallback exists: run the same
 command again with `--local`. A local job runs in the same checkout, niced at 10, and only one heavy local job runs at a
 time (a lock file in the log folder; a second one stops with exit 75 instead of waiting).
 
+## Outage troubleshooting (after power, network, or reboot events)
+
+When either Local AI or the private-network runner becomes unreachable after a power outage, router bounce, or host reboot, check in this order:
+
+1. **Check the zero-trust remote-access client on the host first.** Run the tunnel client's status check directly on the workstation (never trust a `not-running` answer from inside a restricted sandbox, which cannot reach the host daemon socket). If the client is offline or awaiting authentication, sign in or reconnect on the host. If the client reports `online` while connections time out, restart the host tunnel service and re-check.
+2. **Do not infer connector health from a different service.** Reaching Local AI does not prove tunnel connectivity to the runner's connector or resource, and reaching the runner does not prove connectivity to Local AI. Verify the specific connector and resource routing for each unreachable target.
+3. **Verify the runner host and SSH daemon.** Confirm the runner machine finished booting, holds its expected DHCP lease / DNS entry, and accepts SSH on its configured alias. Run `safo-suite --probe` (read-only) or `safo-suite --check WORKTREE` to verify `transport=reachable`.
+4. **Separate transport reachability from image preflight gaps.** If `safo-suite --check` prints `transport=reachable preflight=missing-tools` (exit 3), the tunnel and SSH transport are healthy and only the runner container image needs the missing package (for example, the OpenSSH client package for `ssh-keygen`). Suites that do not need the missing tool can pass `--no-preflight` while the image is rebuilt.
+
 ## Limits
 
+- Because the runner sits on the owner's private network, both public repositories and private repositories explicitly listed on `ra-remote`'s allow list should offload heavy suites whenever the runner is reachable, keeping workstation load and hosted CI costs down.
 - It does not install anything and writes only into the checkout folder and the log folder. It never reads or edits the
   `ra-remote` deny file or allow list, the ssh config or any key. A private repository must already be on the owner's
   allow list for `ra-remote` to accept it.

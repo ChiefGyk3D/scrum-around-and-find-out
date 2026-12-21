@@ -2133,7 +2133,12 @@ def main(
                 f"(move or clone it under ~/{DEV_FOLDERS[0]} first)\n"
             )
         else:
-            out.write(f"local {f.klass}: {f.command}\n  keep local: runner is for public repos only\n")
+            out.write(
+                f"local {f.klass}: {f.command}\n"
+                "  keep local: not on the public allowlist "
+                "(private repos may offload when explicitly permitted on the runner's allow list "
+                "and the runner is reachable)\n"
+            )
     if not findings:
         rows.append(("none", "ok-targeted", rclass))
         out.write("ok: no local full suite or mutation sweep found\n")

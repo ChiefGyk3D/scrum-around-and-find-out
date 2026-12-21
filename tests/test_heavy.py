@@ -113,13 +113,21 @@ def is_probe(call: dict[str, Any]) -> bool:
     return "safo-probe" in call["argv"]
 
 
+def is_backend_probe(call: dict[str, Any]) -> bool:
+    return "--probe" in call["argv"]
+
+
 def calls(log: Path) -> list[dict[str, Any]]:
-    """The plan and run calls; the preflight probe is counted apart (see probes)."""
-    return [c for c in all_calls(log) if not is_probe(c)]
+    """The plan and run calls; preflight and backend reachability probes are counted apart."""
+    return [c for c in all_calls(log) if not is_probe(c) and not is_backend_probe(c)]
 
 
 def probes(log: Path) -> list[dict[str, Any]]:
     return [c for c in all_calls(log) if is_probe(c)]
+
+
+def backend_probes(log: Path) -> list[dict[str, Any]]:
+    return [c for c in all_calls(log) if is_backend_probe(c)]
 
 
 def write_config(home: Path, body: str) -> Path:
@@ -579,8 +587,15 @@ def test_a_preflight_probe_runs_through_the_same_path_before_the_job(
     assert argv[argv.index("--") + 1 : argv.index("--") + 3] == ["sh", "-c"]
     assert "--no-deps" in argv and argv[argv.index("--timeout") + 1] == "120" and "ssh-keygen" in argv
     assert probe["env"]["RA_RUNNER_HOST"] == "runner-alias"
-    order = [("probe" if is_probe(c) else ("plan" if "--plan" in c["argv"] else "run")) for c in all_calls(fake)]
-    assert order == ["plan", "probe", "run"]
+    order = [
+        (
+            "backend-probe"
+            if is_backend_probe(c)
+            else ("probe" if is_probe(c) else ("plan" if "--plan" in c["argv"] else "run"))
+        )
+        for c in all_calls(fake)
+    ]
+    assert order == ["plan", "backend-probe", "probe", "run"]
 
 
 def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
@@ -590,7 +605,9 @@ def test_a_missing_required_tool_stops_before_the_run_with_a_clear_message(
     code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
     assert code == 3 and "ssh-keygen" in err and "OpenSSH client" in err and "owner-side" in err
     assert "optional tools missing" in out and "curl" in out
-    assert [c for c in all_calls(fake) if not is_probe(c) and "--plan" not in c["argv"]] == []  # no real run
+    assert [
+        c for c in all_calls(fake) if not is_probe(c) and not is_backend_probe(c) and "--plan" not in c["argv"]
+    ] == []  # no real run
 
 
 def test_check_mode_needs_no_command_and_reports_the_exit(
@@ -794,7 +811,7 @@ def test_probe_runs_read_only_without_creating_a_checkout(
     code, out, _ = suite(capsys, "--probe", "--backend", "laptop", config=cfg)
     assert code == 0 and "backend=laptop state=ready" in out
     assert list(agents(home).iterdir()) == []
-    assert calls(fake) == [{"argv": ["--backend", "laptop", "--probe"], "env": {}}]
+    assert backend_probes(fake) == [{"argv": ["--backend", "laptop", "--probe"], "env": {}}]
     monkeypatch.setenv("PROBE_BACKEND_RC", "75")
     code_busy, _, _ = suite(capsys, "--probe", config=cfg)
     assert code_busy == 75
@@ -956,3 +973,401 @@ def test_trusted_ai_run_rejects_writable_parent_directory(tmp_path: Path, monkey
 
     monkeypatch.setenv("PATH", f"{bad_bin}{os.pathsep}{good_bin}")
     assert heavy._trusted_ai_run() == str(good_ai)
+
+
+# -- #1226: fast-fail reachability probe, bounded tunnel check, and transport vs preflight separation --------------
+
+
+def _make_fake_twingate(tmp_path: Path, body: str, *, mode: int = 0o700) -> Path:
+    tmp_path.chmod(0o700)
+    bindir = tmp_path / "twbin"
+    bindir.mkdir(mode=0o700, exist_ok=True)
+    script = bindir / "twingate"
+    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    script.chmod(mode)
+    return bindir
+
+
+def _extract_log(out: str) -> Path:
+    found = re.search(r"log=(\S+\.log)", out)
+    assert found is not None, f"missing log= path in output: {out!r}"
+    return Path(found.group(1))
+
+
+def test_fast_fail_probe_stops_before_preflight_or_archive_transfer_when_unreachable(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, "echo online\nexit 0")
+    monkeypatch.setenv("PATH", f"{twbin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("PROBE_BACKEND_RC", "255")
+    code, out, err = suite(capsys, str(repo), "--", "pytest", config=write_config(home, CONFIG))
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "transport=unreachable" in out and "outcome=unreachable" in out
+    assert "tunnel=online:" in err and "connector/resource" in err
+    assert "another reachable homelab service does not prove" in err
+    assert "sudo systemctl restart twingate" in err and "sshd" in err
+    # Neither preflight nor archive transfer ran after --probe returned 255.
+    assert probes(fake) == []
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+    assert len(backend_probes(fake)) == 1
+    log_text = _extract_log(out).read_text(encoding="utf-8")
+    assert "transport=unreachable" in log_text and "tunnel=online:" in log_text
+
+
+def test_fast_fail_probe_timeout_stops_before_archive_transfer(
+    home: Path,
+    repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid_file = tmp_path / "fast-probe.pid"
+    run_marker = tmp_path / "real-run-called"
+    script = tmp_path / "hung-probe-ra-remote"
+    script.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+  if [ "$a" = "--probe" ]; then sleep 30 & echo $! > {pid_file}; wait; fi
+done
+touch {run_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {script}\n",
+    )
+    monkeypatch.setattr(heavy, "PROBE_WALL_SECONDS", 0.3)
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "timed out" in err and "transport=unreachable" in out and "outcome=unreachable" in out
+    assert not run_marker.exists()
+    if pid_file.exists():
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+def test_fast_fail_probe_busy_stops_without_wait_and_continues_with_wait(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROBE_BACKEND_RC", "75")
+    cfg = write_config(home, CONFIG)
+    code, out, err = suite(capsys, str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE
+    assert "transport=reachable" in out and "outcome=busy" in out
+    assert "tunnel=" not in err
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True]
+    assert probes(fake) == []
+
+    fake.unlink()
+    code_wait, out_wait, _ = suite(capsys, "--wait", "30", str(repo), "--", "true", config=cfg)
+    assert code_wait == 0 and "outcome=ok" in out_wait
+    assert [("--plan" in c["argv"]) for c in calls(fake)] == [True, False]
+
+
+def test_fast_fail_probe_falls_back_gracefully_for_older_ra_remote_without_probe(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ran_marker = tmp_path / "older-ran"
+    legacy = tmp_path / "legacy-ra-remote"
+    legacy.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "ra-remote: unknown option: --probe" >&2
+    exit 2
+  fi
+  if [ "$a" = "--plan" ]; then
+    echo "PLAN legacy"
+    exit 0
+  fi
+done
+touch {ran_marker}
+echo "legacy ran ok"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {legacy}\n",
+    )
+    code, out, _ = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == 0
+    assert "does not support --probe; continuing without fast-fail probe" in out
+    assert "legacy ran ok" in out and "transport=reachable" in out
+    assert ran_marker.exists()
+
+
+def test_fast_fail_probe_fails_closed_on_real_exit_2_refusal_and_unexpected_rc(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran_marker = tmp_path / "should-not-run"
+    refusing = tmp_path / "refusing-ra-remote"
+    refusing.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    echo "ra-remote: backend key must be mode 600" >&2
+    exit "${{FAIL_RC:-2}}"
+  fi
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    refusing.chmod(0o700)
+    cfg = write_config(
+        home,
+        "version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n"
+        f"  ra_remote:\n    command: {refusing}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "outcome=refused" in out
+    assert "backend key must be mode 600" in err
+    assert not ran_marker.exists()
+
+    monkeypatch.setenv("FAIL_RC", "1")
+    code2, out2, _ = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code2 == heavy.EXIT_UNAVAILABLE and "transport=unreachable" in out2 and "outcome=unreachable" in out2
+    assert not ran_marker.exists()
+
+
+def test_fast_fail_probe_fails_closed_on_oversize_output(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ran_marker = tmp_path / "should-not-run"
+    noisy = tmp_path / "noisy-fast-probe"
+    noisy.write_text(
+        f"""#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "--probe" ]; then
+    python3 -c 'import sys; sys.stdout.write("x" * {heavy.PROBE_MAX_BYTES + 4096})'
+    exit 0
+  fi
+  if [ "$a" = "--plan" ]; then echo "PLAN ok"; exit 0; fi
+done
+touch {ran_marker}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    noisy.chmod(0o700)
+    cfg = write_config(
+        home,
+        f"version: 1\nheavy_work:\n  enabled: true\n  target: runner-ra-remote\n  ra_remote:\n    command: {noisy}\n",
+    )
+    code, out, err = suite(capsys, "--no-preflight", str(repo), "--", "true", config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "outcome=refused" in out and "exceeded size limit" in err
+    assert not ran_marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("script_body", "expected_state", "must_contain", "must_not_contain"),
+    [
+        (
+            "echo online\nexit 0",
+            "online",
+            (
+                "connector/resource",
+                "another reachable homelab service does not prove",
+                "sudo systemctl restart twingate",
+                "sshd",
+            ),
+            ("not-running",),
+        ),
+        (
+            "echo offline\nexit 0",
+            "offline",
+            ("not online", "twingate status", "connector/resource", "sshd"),
+            ("client reports online",),
+        ),
+        (
+            "echo authenticating\nexit 0",
+            "offline",
+            ("not online", "twingate status", "sshd"),
+            ("client reports online",),
+        ),
+        (
+            "echo not-running\nexit 0",
+            "not-running-or-sandboxed",
+            ("restricted sandbox", "do not treat this as confirmed downtime", "twingate status", "sshd"),
+            ("client is not online",),
+        ),
+        (
+            "echo 'EACCES: /run/twingate/sock permission denied' >&2\nexit 1",
+            "unverified",
+            ("could not be verified", "twingate status", "sshd"),
+            ("EACCES", "/run/twingate/sock", "client is not online"),
+        ),
+        (
+            "echo 'host 192.168.1.99 secret.internal.lan'\necho 'extra line'\nexit 0",
+            "unverified",
+            ("could not be verified", "twingate status"),
+            ("192.168.1.99", "secret.internal.lan"),
+        ),
+    ],
+)
+def test_tunnel_status_classification_and_sanitization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_body: str,
+    expected_state: str,
+    must_contain: tuple[str, ...],
+    must_not_contain: tuple[str, ...],
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, script_body)
+    monkeypatch.setenv("PATH", str(twbin))
+    status = heavy.check_tunnel_status()
+    assert status.state == expected_state
+    for token in must_contain:
+        assert token in status.guidance
+    for forbidden in must_not_contain:
+        assert forbidden not in status.guidance
+    assert "\u2014" not in status.guidance
+    assert "--local" not in status.guidance
+
+
+def test_tunnel_binary_trust_handles_absent_writable_symlinks_and_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path.chmod(0o700)
+    empty = tmp_path / "empty"
+    empty.mkdir(mode=0o700)
+    monkeypatch.setenv("PATH", str(empty))
+    status = heavy.check_tunnel_status()
+    assert status.state == "unavailable" and "connector routing" in status.guidance
+
+    # World-writable parent dir must be rejected and never executed.
+    marker = tmp_path / "bad-ran"
+    bad_dir = tmp_path / "badbin"
+    bad_dir.mkdir()
+    bad_dir.chmod(0o777)
+    bad_bin = bad_dir / "twingate"
+    bad_bin.write_text(f"#!/bin/sh\ntouch {marker}\necho online\n", encoding="utf-8")
+    bad_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bad_dir))
+    assert heavy._trusted_tunnel_binary() is None
+    assert heavy.check_tunnel_status().state == "unavailable"
+    assert not marker.exists()
+
+    # Valid multi-hop symlink chain (mirrors /usr/bin/twingate -> /etc/alternatives/twingate -> twingate-classic).
+    real_dir = tmp_path / "realbin"
+    alt_dir = tmp_path / "altbin"
+    link_dir = tmp_path / "linkbin"
+    for d in (real_dir, alt_dir, link_dir):
+        d.mkdir(mode=0o700)
+    real_bin = real_dir / "twingate-classic"
+    real_bin.write_text("#!/bin/sh\necho online\n", encoding="utf-8")
+    real_bin.chmod(0o700)
+    alt_link = alt_dir / "twingate"
+    alt_link.symlink_to(real_bin)
+    (link_dir / "twingate").symlink_to(alt_link)
+    monkeypatch.setenv("PATH", str(link_dir))
+    assert heavy._trusted_tunnel_binary() == str(real_bin)
+    assert heavy.check_tunnel_status().state == "online"
+
+    # Symlink into an untrusted world-writable directory must be rejected.
+    sneaky_dir = tmp_path / "sneakybin"
+    sneaky_dir.mkdir(mode=0o700)
+    (sneaky_dir / "twingate").symlink_to(bad_bin)
+    monkeypatch.setenv("PATH", str(sneaky_dir))
+    assert heavy._trusted_tunnel_binary() is None
+
+    # Symlink loop must fail closed cleanly.
+    loop_dir = tmp_path / "loopbin"
+    loop_dir.mkdir(mode=0o700)
+    (loop_dir / "twingate").symlink_to(loop_dir / "twingate-b")
+    (loop_dir / "twingate-b").symlink_to(loop_dir / "twingate")
+    monkeypatch.setenv("PATH", str(loop_dir))
+    assert heavy._trusted_tunnel_binary() is None
+
+
+def test_tunnel_status_timeout_kills_process_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid_file = tmp_path / "tw-child.pid"
+    twbin = _make_fake_twingate(tmp_path, f"/bin/sleep 30 &\necho $! > {pid_file}\nwait")
+    monkeypatch.setenv("PATH", str(twbin))
+    monkeypatch.setattr(heavy, "TUNNEL_CHECK_SECONDS", 0.3)
+    status = heavy.check_tunnel_status()
+    assert status.state == "timeout" and "timed out" in status.guidance
+    assert pid_file.exists(), "timeout test must actually spawn the grandchild process"
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_check_separates_transport_reachable_from_preflight_status_in_output_and_log(
+    home: Path,
+    repo: Path,
+    fake: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, "echo not-running\nexit 0")
+    monkeypatch.setenv("PATH", f"{twbin}{os.pathsep}{os.environ['PATH']}")
+    cfg = write_config(home, CONFIG)
+
+    # 1. Reachable transport + all preflight tools present.
+    code_ok, out_ok, _ = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_ok == heavy.EXIT_OK
+    assert "transport=reachable preflight=ok" in out_ok
+    assert "transport=reachable preflight=ok outcome=ok exit=0" in _extract_log(out_ok).read_text(encoding="utf-8")
+
+    # 2. Reachable transport + missing required tool (ssh-keygen).
+    monkeypatch.setenv("NO_SSHKEYGEN", "1")
+    code_miss, out_miss, err_miss = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_miss == heavy.EXIT_PREREQ
+    assert "transport=reachable preflight=missing-tools" in out_miss
+    assert "Transport is reachable" in err_miss and "ssh-keygen" in err_miss
+    assert "transport=reachable preflight=missing-tools outcome=missing-tools exit=3" in _extract_log(
+        out_miss
+    ).read_text(encoding="utf-8")
+    monkeypatch.delenv("NO_SSHKEYGEN", raising=False)
+
+    # 3. Reachable transport + truncated/unverified probe output.
+    monkeypatch.setenv("PROBE_ONLY_FIRST", "1")
+    code_unv, out_unv, _ = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_unv == heavy.EXIT_PREREQ
+    assert "transport=reachable preflight=unverified" in out_unv
+    assert "transport=reachable preflight=unverified outcome=unverified exit=3" in _extract_log(out_unv).read_text(
+        encoding="utf-8"
+    )
+    monkeypatch.delenv("PROBE_ONLY_FIRST", raising=False)
+
+    # 4. Unreachable transport during --check (fast-fail probe returns 255).
+    monkeypatch.setenv("PROBE_BACKEND_RC", "255")
+    code_down, out_down, err_down = suite(capsys, "--check", str(repo), config=cfg)
+    assert code_down == heavy.EXIT_UNAVAILABLE
+    assert "transport=unreachable preflight=not-run outcome=unreachable exit=75" in out_down
+    assert "tunnel=not-running-or-sandboxed:" in err_down
+    down_log = _extract_log(out_down).read_text(encoding="utf-8")
+    assert "transport=unreachable preflight=not-run outcome=unreachable exit=75" in down_log
+    assert "tunnel=not-running-or-sandboxed:" in down_log
+
+
+def test_standalone_probe_unreachable_reports_tunnel_diagnostic(
+    home: Path,
+    fake: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twbin = _make_fake_twingate(tmp_path, "echo offline\nexit 0")
+    monkeypatch.setenv("PATH", f"{twbin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("PROBE_BACKEND_RC", "255")
+    code, _, err = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code == 255
+    assert "transport=unreachable" in err and "tunnel=offline:" in err
