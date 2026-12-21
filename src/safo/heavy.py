@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, NoReturn
 
-from safo import idea_gate_io, output
+from safo import gitconfig, idea_gate_io, output, safegit
 from safo.errors import ConfigError, SafoError
 from safo.heavy_report import (
     DEFAULT_MAXFAIL,
@@ -517,28 +517,21 @@ def make_adapter(cfg: HeavyConfig) -> Adapter:
 # -- git: the exact commit in a detached checkout -----------------------------------------------------------------
 
 
-def _git_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-
-
 def _git_bytes(cwd: Path, *args: str) -> bytes:
+    """git on a worktree that may be an untrusted checkout, through `safegit` (no fsmonitor, no hooks, pinned git)."""
     try:
-        done = subprocess.run(  # noqa: S603 - fixed argument list, no shell
-            ["git", "-C", str(cwd), *args],  # noqa: S607 - git from PATH, as everywhere in this repository
-            capture_output=True,
-            check=False,
-            timeout=GIT_TIMEOUT,
-            env=_git_env(),
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError) as err:
-        refuse(f"git could not run ({type(err).__name__})")
+        done = safegit.run(cwd, *args, timeout=GIT_TIMEOUT, text=False, user_config=True)
+    except gitconfig.GitConfigRefused as err:
+        refuse(str(err))
+    except safegit.GitUnavailable as err:
+        refuse(str(err))
     if done.returncode != 0:
         refuse(f"git {args[0]} failed")
-    return done.stdout
+    return done.stdout if isinstance(done.stdout, bytes) else os.fsencode(done.stdout)
 
 
 def git(cwd: Path, *args: str) -> str:
+    """git on a worktree that may be an untrusted checkout, through `safegit` (no fsmonitor, no hooks, pinned git)."""
     return os.fsdecode(_git_bytes(cwd, *args)).strip()
 
 

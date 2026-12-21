@@ -3023,3 +3023,75 @@ def test_probe_exit_rejects_oversize_stdout() -> None:
     )
     assert code is None
     assert out == b""
+
+
+def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defenses(
+    _private_home: Path, agents: Path
+) -> None:
+    """Issue #1209: Antigravity `TypeName=research` with audited marker passes; write-capable/spoofed fail closed."""
+    from safo import agyhook, guardlog
+    from safo.context import LocalContext
+    from safo.guard import scan
+    from safo.modes.hooks import run_guard
+
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    ro_prompt = "issue: n/a - read-only inspection\nlocal-llm: n/a - initial inspection\nInspect repo."
+
+    def run_agy_invoke(args: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        payload = {
+            "hookEventName": "PreToolUse",
+            "conversationId": "session-a",
+            "toolCall": {"name": "invoke_subagent", "args": args},
+            "modelName": "flash",
+        }
+        event = agyhook.translate_payload("pre-tool", payload, {})
+        assert event is not None
+        flags = scan(["--host-client", "antigravity-cli", "--agents", str(agents)])
+        output = io.StringIO()
+        ctx = LocalContext(output, {"HOME": str(_private_home), "PATH": ""}, NOW, stdin=io.StringIO(json.dumps(event)))
+        assert run_guard(ctx, flags) == 0
+        return output.getvalue(), read_log(_private_home)
+
+    # Valid read-only `research` subagent with audited marker passes and records read_only_issue_exempt=True.
+    out, log = run_agy_invoke({"TypeName": "research", "Role": "Inspector", "Model": "flash", "Prompt": ro_prompt})
+    assert not out or "permissionDecision" not in json.loads(out).get("hookSpecificOutput", {})
+    assert log[-1]["decision"] == "allow"
+    assert log[-1]["read_only_issue_exempt"] is True
+    assert guardlog.valid_record(log[-1])
+
+    # Read-only `research` subagent missing the explicit marker fails closed.
+    out_missing, log_missing = run_agy_invoke(
+        {"TypeName": "research", "Role": "Inspector", "Model": "flash", "Prompt": "local-llm: n/a - audit\nInspect."}
+    )
+    assert json.loads(out_missing)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert log_missing[-1]["rules"] == ["no-issue"]
+    assert "read_only_issue_exempt" not in log_missing[-1]
+
+    # Adversarial bypasses: write-capable `self` with spoofed Role="research", case-tricked `Research`,
+    # and cross-client `Explore`.
+    for bad_args in (
+        {"TypeName": "self", "Role": "research", "Model": "flash", "Prompt": ro_prompt},
+        {"TypeName": "Research", "Role": "research", "Model": "flash", "Prompt": ro_prompt},
+        {"TypeName": "Explore", "Role": "Inspector", "Model": "flash", "Prompt": ro_prompt},
+        {"Role": "research", "Model": "flash", "Prompt": ro_prompt},
+    ):
+        out_bad, log_bad = run_agy_invoke(bad_args)
+        assert json.loads(out_bad)["hookSpecificOutput"]["permissionDecision"] == "deny", bad_args
+        assert log_bad[-1]["rules"] == ["no-issue"], bad_args
+        assert "read_only_issue_exempt" not in log_bad[-1], bad_args
+
+    # Multi-agent workflow scripts (`extra_models`) never get read-only exemption even if subagent_type is injected.
+    doc = parse_agents(agents_dict())
+    wf_verdict = safo_hooks.check_dispatch(
+        doc,
+        {"prompt": ro_prompt, "model": "flash", "subagent_type": "research", "extra_models": ["flash"]},
+        True,
+        lambda ref: "open",
+        client="antigravity-cli",
+    )
+    assert "no-issue" in wf_verdict.rules and wf_verdict.read_only_issue_exempt is False
+
+    # guardlog.valid_record rejects non-boolean read_only_issue_exempt values.
+    bad_row = {**log[-1], "read_only_issue_exempt": "yes"}
+    assert not guardlog.valid_record(bad_row)

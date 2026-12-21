@@ -83,7 +83,11 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
    `gh api repos/OWNER/REPO/issues/N` (its own rate-limit counter), then `gh issue view` (GraphQL) only if REST gave no
    answer; an open issue is remembered for five minutes. In `block` mode a lookup that fails on both denies and the
    denial names which source failed. Nothing is exempt unless `hooks.tracking_exempt_repos` lists the
-   repository. See [No hidden work](no-hidden-work.md).
+   repository, or the trusted tool-call envelope proves a built-in host-enforced read-only subagent (`Explore` in
+   Claude Code, `research` in Antigravity, exact case; `hooks.read_only_subagent_types` can only narrow or disable via
+   `[]`) carrying an explicit own-line `issue: n/a - read-only inspection` marker outside fenced code blocks (logged as
+   `"read_only_issue_exempt": true`; write-capable, custom, and CLI wrapper dispatches always fail closed). See
+   [No hidden work](no-hidden-work.md).
 
    The five-minute cache (`issue-cache.json` in the state directory) is trusted only when it provably is ours, and a
    cache that fails any test is a miss that falls through to the REST check, never a pass: the state directory must be
