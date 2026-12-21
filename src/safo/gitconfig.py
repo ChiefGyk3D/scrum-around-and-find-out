@@ -94,10 +94,10 @@ def config_key_is_inert(key: str) -> bool:
     return bool(dot and subsection and name in INERT_SUBSECTION_NAMES.get(section, ()))
 
 
-def config_value_is_inert(key: str, value: str) -> bool:
+def config_value_is_inert(key: str, value: str, owner_local_paths: Container[str] = ()) -> bool:
     """A value must not carry a control byte or newline, name a helper (`::`) or look like an option (leading `-`,
     except the two tag options), and the subsection keys that move trust or traffic must have their exact shape.
-    Local paths and file:// are not accepted as URLs."""
+    Local paths are accepted only when the owner's global config names that exact path."""
     key = key.lower()
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value) or "::" in value or ".." in value.split("/"):
         return False
@@ -106,7 +106,9 @@ def config_value_is_inert(key: str, value: str) -> bool:
     subsectioned = "." in rest
     if section in INERT_SUBSECTION_NAMES and subsectioned:
         if name in {"url", "pushurl"}:
-            return any(form.match(value) for form in URL_FORMS)
+            return any(form.fullmatch(value) for form in URL_FORMS) or (
+                value.startswith("/") and value in owner_local_paths
+            )
         if name == "fetch":
             return bool(REFSPEC_FORM.match(value))
         if name == "tagopt":
@@ -131,7 +133,13 @@ def check_git_version(version_output: str, minimum: tuple[int, int] = MIN_GIT_VE
         raise GitConfigRefused(f"git is missing or older than {needed}; nothing was run")
 
 
-def check_config_keys(run: Runner, folder: str, skip: Container[tuple[str, str]], submodule: bool = False) -> None:
+def check_config_keys(
+    run: Runner,
+    folder: str,
+    skip: Container[tuple[str, str]],
+    submodule: bool = False,
+    owner_local_paths: Container[str] = (),
+) -> None:
     """Git prints `scope NUL key [NEWLINE value] NUL` per setting. Anything that does not fit that shape is refused, and
     only the (key, value) pairs in `skip`, in command scope, are passed over."""
     listing = run(folder, "config", "--list", "--show-scope", "-z")
@@ -140,6 +148,7 @@ def check_config_keys(run: Runner, folder: str, skip: Container[tuple[str, str]]
         tokens.pop()
     if not tokens or len(tokens) % 2:
         raise GitConfigRefused("the repository config listing is not in the expected form; nothing was run")
+    urls: dict[str, dict[str, list[str]]] = {}  # remote name -> {"url": [...], "pushurl": [...]}
     for scope, record in zip(tokens[0::2], tokens[1::2], strict=True):
         key, _, value = record.partition("\n")
         key = key.lower()
@@ -147,6 +156,10 @@ def check_config_keys(run: Runner, folder: str, skip: Container[tuple[str, str]]
             raise GitConfigRefused("the repository config listing is not in the expected form; nothing was run")
         if scope == "command" and (key, value) in skip:
             continue
+        head, _, tail = key.partition(".")
+        remote_name, _, field = tail.rpartition(".")
+        if head == "remote" and remote_name and field in {"url", "pushurl"}:
+            urls.setdefault(remote_name, {"url": [], "pushurl": []})[field].append(value)
         if submodule and key == "core.worktree":
             # git writes a relative path from the submodule's git directory to its working folder. Resolve it the way
             # git does and require it to be exactly that folder; anything else moves the worktree somewhere unchecked.
@@ -161,11 +174,45 @@ def check_config_keys(run: Runner, folder: str, skip: Container[tuple[str, str]]
                 f"the repository config sets {output.line(key[:60])}, which is not on the list of inert settings; "
                 "nothing was run"
             )
-        if not config_value_is_inert(key, value):
+        if not config_value_is_inert(key, value, owner_local_paths):
             raise GitConfigRefused(
                 f"the repository config sets {output.line(key[:60])} to a value that is not an accepted form; "
                 "nothing was run"
             )
+    for name, found in urls.items():
+        check_remote_targets(name, found["url"], found["pushurl"])
+
+
+_HOST_SPLIT = re.compile(r"((?:[A-Za-z][A-Za-z0-9+.-]*://)?(?:[^@/\s]*@)?)(\[[^\]]*\]|[^:/\s]+)(.*)", re.DOTALL)
+
+
+def url_target(value: str) -> str:
+    """The url as one comparable string: whitespace trimmed, then at most ONE trailing `/` and then at most one `.git`,
+    and the host (only) lower-cased. Nothing else is normalized: scp-like `host:o/r` is never equated with
+    `ssh://host/o/r` (git sends `o/r`, relative to the home, for one and `/o/r` for the other), the user part is part
+    of the identity, a trailing-dot host or a port is a different target, and a local path is its own value."""
+    trimmed = value.strip().removesuffix("/").removesuffix(".git")
+    found = _HOST_SPLIT.fullmatch(trimmed)
+    if found is None:
+        return trimmed
+    return found.group(1) + found.group(2).lower() + found.group(3)
+
+
+def check_remote_targets(name: str, urls: list[str], pushurls: list[str]) -> None:
+    """A remote has one url; its pushurl is absent or is the same string as that url (`url_target`), so a branch can
+    only be pushed where the validated url says. A second url, a second pushurl, a pushurl with no url, or
+    another string is refused. (`url.<base>.insteadOf` and `pushInsteadOf` are not on the inert list
+    at all, so they are refused as unknown keys before this point.)"""
+    label = output.line(name[:60])
+    if len(urls) > 1:
+        raise GitConfigRefused(f"the repository config gives remote {label} more than one url; nothing was run")
+    if len(pushurls) > 1:
+        raise GitConfigRefused(f"the repository config gives remote {label} more than one pushurl; nothing was run")
+    if pushurls and (not urls or url_target(pushurls[0]) != url_target(urls[0])):
+        raise GitConfigRefused(
+            f"the repository config gives remote {label} a pushurl that is not the same url as its own "
+            "(only a trailing slash, `.git` or the case of the host may differ); nothing was run"
+        )
 
 
 def submodule_folders(run: Runner, folder: str) -> list[str]:
@@ -175,6 +222,12 @@ def submodule_folders(run: Runner, folder: str) -> list[str]:
     for entry in raw.split("\0"):
         meta, _, name = entry.partition("\t")
         if meta.startswith("160000 ") and name:
+            try:
+                round_trip = os.fsdecode(os.fsencode(name)) == name
+            except UnicodeError:
+                round_trip = False
+            if not round_trip:
+                raise GitConfigRefused("a submodule path does not round trip through the filesystem; nothing was run")
             found.append(os.path.join(folder, name))
     return found
 
@@ -186,11 +239,12 @@ def check_repo_config(
     depth: int = 0,
     max_depth: int = MAX_SUBMODULE_DEPTH,
     submodules: Callable[[str], list[str]] | None = None,
+    owner_local_paths: Container[str] = (),
 ) -> None:
     """Refuse a repository whose own config has any key that is not known to be inert. The same check runs on every
     submodule, nested ones too, because a submodule keeps its own config. Listing config runs nothing."""
     find = submodules or (lambda folder: submodule_folders(run, folder))
-    check_config_keys(run, root, skip, submodule=depth > 0)
+    check_config_keys(run, root, skip, submodule=depth > 0, owner_local_paths=owner_local_paths)
     if depth >= max_depth:
         if find(root):
             raise GitConfigRefused("the repository nests submodules too deeply to check; nothing was run")
@@ -199,9 +253,43 @@ def check_repo_config(
         if os.path.islink(folder):
             raise GitConfigRefused("a submodule path is a symbolic link; nothing was run")
         if not os.path.lexists(folder):
-            continue  # not checked out: git has no repository of its own there
+            raise GitConfigRefused("a submodule path is missing from the worktree; nothing was run")
         if not os.path.isdir(folder):
             raise GitConfigRefused("a submodule path is not a folder; nothing was run")
         if os.path.realpath(folder) != os.path.join(os.path.realpath(root), os.path.relpath(folder, root)):
             raise GitConfigRefused("a submodule folder resolves outside its place in the worktree; nothing was run")
-        check_repo_config(run, folder, skip, depth + 1, max_depth, submodules)
+        check_repo_config(run, folder, skip, depth + 1, max_depth, submodules, owner_local_paths)
+
+
+# The one shape a remote may have to be used for a push or fetch: github-style, no port, no query, no local path.
+_REPO_PART = r"[\w.-]+"
+_REMOTE_REPO_FORMS = (
+    re.compile(rf"https://(?P<host>[\w.-]+)/(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+    re.compile(rf"ssh://(?:[\w.-]+@)?(?P<host>[\w.-]+)/(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+    re.compile(rf"[\w.-]+@(?P<host>[\w.-]+):(?P<owner>{_REPO_PART})/(?P<name>{_REPO_PART}?)(?:\.git)?"),
+)
+REPO_FORM = re.compile(r"[\w.-]+/[\w.-]+")
+
+
+def remote_url_is_repo(url: str, repo: str, host: str) -> bool:
+    """`url` names `repo` (exactly `owner/name`, one optional `.git`) on `host` (case-insensitive), over https, ssh://
+    or scp-like ssh, with no port. A local path, another host, another owner or another repository is not."""
+    for form in _REMOTE_REPO_FORMS:
+        found = form.fullmatch(url)
+        if found:
+            named = f"{found.group('owner')}/{found.group('name')}"
+            return found.group("host").lower() == host.lower() and named == repo
+    return False
+
+
+def check_remotes_match_repo(remotes: dict[str, list[str]], repo: str | None, host: str) -> None:
+    """Every url and pushurl of every configured remote must be `repo` on `host`, so whichever remote a push or fetch
+    uses (named, default, or all of them) it reaches the repository that was asked for and nothing else. Refuses, with
+    the remote's name, when `repo` is unknown or malformed."""
+    if repo is None or REPO_FORM.fullmatch(repo) is None:
+        raise GitConfigRefused("the repository to push to or fetch from is not known; nothing was run")
+    for name, urls in remotes.items():
+        for url in urls:
+            if not remote_url_is_repo(url, repo, host):
+                wanted = f"{output.line(repo[:80])} on {output.line(host[:80])}"
+                raise GitConfigRefused(f"remote {output.line(name[:60])} does not name {wanted}; nothing was run")
