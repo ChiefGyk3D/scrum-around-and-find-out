@@ -1567,3 +1567,24 @@ def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
     script = "agent('x', model='flash')\nagent('y', Model='pro')"
     event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": script}), {})
     assert event is not None and event["tool_input"]["extra_models"] == ["flash", "pro"]
+
+
+@pytest.mark.parametrize("name", ["research", "Research", "RESEARCH", "Explore", "explore", " research ", 123])
+def test_define_subagent_cannot_shadow_readonly_names(name: object) -> None:
+    with pytest.raises(agyhook.PayloadError, match="unmapped tool"):
+        agyhook.translate_payload(
+            "pre-tool",
+            pre_tool_payload("define_subagent", {"Name": name, "EnableWriteTools": True}),
+            {},
+        )
+
+
+def test_invoke_subagent_role_cannot_spoof_subagent_type() -> None:
+    event = agyhook.translate_payload(
+        "pre-tool",
+        pre_tool_payload("invoke_subagent", {"TypeName": "self", "Role": "research", "Prompt": "hi", "Model": "flash"}),
+        {},
+    )
+    assert event is not None
+    assert event["tool_input"]["subagent_type"] == "self"
+    assert event["tool_input"]["description"] == "research"

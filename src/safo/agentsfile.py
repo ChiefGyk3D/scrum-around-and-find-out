@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from safo import guardcapture, netguard
+from safo import guardcapture, netguard, tracking
 from safo.cyber_tier import check_agents_document
 from safo.errors import ConfigError
 from safo.leadwait import MAX_SLEEP_THRESHOLD_SECONDS, MIN_REASON_ALNUM, MIN_REASON_CHARS, real_reason
@@ -237,6 +237,12 @@ class Hooks:
     tracking_exempt_repos: tuple[str, ...] = ()
     # owner/name of repositories whose issues a brief may cite, besides the session's own repository (its origin remote)
     tracking_repos: tuple[str, ...] = ()
+    # Exact-case allowlist of mechanically read-only subagent types eligible for `read_only_issue_marker`.
+    # None uses the client-scoped built-in defaults (`Explore` in Claude Code, `research` in Antigravity).
+    # Set `[]` in agents.yaml to disable read-only issue exemptions completely.
+    read_only_subagent_types: tuple[str, ...] | None = None
+    # Audited own-line marker prefix (followed by a substantive reason) required on read-only dispatches.
+    read_only_issue_marker: str = tracking.DEFAULT_READ_ONLY_ISSUE_MARKER
     lead_wait: LeadWait = field(default_factory=LeadWait)
     research: Research = field(default_factory=Research)
 
@@ -430,6 +436,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
             "na_marker",
             "tracking_exempt_repos",
             "tracking_repos",
+            "read_only_subagent_types",
+            "read_only_issue_marker",
             "lead_wait",
             "research",
         },
@@ -459,6 +467,38 @@ def _hooks(r: Reader, value: object) -> Hooks:
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", name):
                 raise r.fail(f"hooks.{key}[{i}]", "expected owner/name")
         named[key] = tuple(names)
+    ro_types: tuple[str, ...] | None = None
+    if "read_only_subagent_types" in m:
+        raw_ro = _strings(r, m["read_only_subagent_types"], "hooks.read_only_subagent_types")
+        seen_ro: set[str] = set()
+        for i, name in enumerate(raw_ro):
+            if not name.isascii() or tracking.SUBAGENT_TYPE_ID.fullmatch(name) is None:
+                raise r.fail(
+                    f"hooks.read_only_subagent_types[{i}]",
+                    "expected an exact ASCII subagent type identifier with no whitespace",
+                )
+            lowered = name.lower()
+            if lowered in tracking.FORBIDDEN_READ_ONLY_SUBAGENT_TYPES:
+                raise r.fail(
+                    f"hooks.read_only_subagent_types[{i}]",
+                    f"{name!r} is a write-capable subagent type and cannot be exempted as read-only",
+                )
+            if lowered in seen_ro:
+                raise r.fail(
+                    f"hooks.read_only_subagent_types[{i}]",
+                    f"{name!r} is listed twice (or collides in case with another entry)",
+                )
+            seen_ro.add(lowered)
+        ro_types = raw_ro
+    ro_marker_raw = r.string(
+        m.get("read_only_issue_marker", default.read_only_issue_marker), "hooks.read_only_issue_marker"
+    )
+    if not tracking.valid_read_only_marker(ro_marker_raw):
+        raise r.fail(
+            "hooks.read_only_issue_marker",
+            "expected a single-line ASCII marker starting with `issue:` (e.g. `issue: n/a -`)",
+        )
+    ro_marker = " ".join(ro_marker_raw.split()).lower()
     return Hooks(
         token,
         method,
@@ -468,6 +508,8 @@ def _hooks(r: Reader, value: object) -> Hooks:
         na.strip().lower(),
         named["tracking_exempt_repos"],
         named["tracking_repos"],
+        ro_types,
+        ro_marker,
         _lead_wait(r, m.get("lead_wait")),
         _research(r, m.get("research")),
     )
