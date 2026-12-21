@@ -1092,7 +1092,7 @@ def test_fast_fail_probe_falls_back_gracefully_for_older_ra_remote_without_probe
         f"""#!/bin/sh
 for a in "$@"; do
   if [ "$a" = "--probe" ]; then
-    echo "ra-remote: warning: using per-user deny file" >&2
+    echo "ra-remote: warning: /system/deny is absent; using the per-user file /user/deny" >&2
     echo "ra-remote: unknown option: --probe" >&2
     exit 2
   fi
@@ -1124,6 +1124,7 @@ exit 0
     [
         "echo 'ra-remote: refused: private-host.internal /keys/secret_ed25519' >&2; exit 2",
         "echo 'ra-remote: refused: deny rule matched' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
+        "echo 'ra-remote: warning: access denied' >&2; echo 'ra-remote: unknown option: --probe' >&2; exit 2",
         "echo 'ra-remote: unknown option: --probe'; exit 2",
         "echo 'ra-remote: refused: unknown option --probe in deny file' >&2; exit 2",
     ],
@@ -1381,6 +1382,10 @@ def test_ra_remote_binary_rejects_worktree_supplied_executable(
     monkeypatch.setenv("PATH", str(wt_bin))
     code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
     assert code == heavy.EXIT_REFUSED and "trusted executable" in err
+    assert not pwn_marker.exists()
+    # Standalone --probe with a supplied worktree must also reject worktree binaries (R2-1).
+    code_probe, _, err_probe = suite(capsys, "--probe", str(repo), config=write_config(home, CONFIG))
+    assert code_probe == heavy.EXIT_REFUSED and "trusted executable" in err_probe
     assert not pwn_marker.exists()
 
 

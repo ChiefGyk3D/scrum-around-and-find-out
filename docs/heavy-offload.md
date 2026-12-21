@@ -100,7 +100,7 @@ log, exit-code and fallback behavior come with it.
 
 ## Probing availability
 
-`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `2` (refused, unsupported `--probe`, or oversized output), `75` (busy), `124` (timed out), or `255` (unreachable).
+`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `2` (refused, unsupported `--probe`, or oversized output), `75` (busy), `124` (timed out), `255` (unreachable), or propagates any other non-zero exit code returned by `ra-remote`.
 
 Before staging or transferring a large archive during a remote run (including `safo-suite --check`), `safo-suite` runs a bounded read-only `ra-remote --probe` reachability check. If `ra-remote` reports all backends unreachable (or times out), `safo-suite` fast-fails with `transport=unreachable outcome=unreachable` (exit `75`) without packing or uploading the checkout. If an older installed `ra-remote` binary does not support `--probe`, `safo-suite` logs a notice and falls back cleanly to the direct path.
 

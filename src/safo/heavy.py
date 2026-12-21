@@ -84,7 +84,9 @@ _UNSUPPORTED_PROBE_LINE = re.compile(
     r"^(?:ra-remote:\s*)?(?:unknown|unrecognized|invalid)\s+option:?\s+['\"]?--probe['\"]?$",
     re.IGNORECASE,
 )
-_PROBE_WARNING_LINE = re.compile(r"^ra-remote:\s*warning:\s+", re.IGNORECASE)
+_PROBE_WARNING_LINE = re.compile(
+    r"^ra-remote:\s*warning:\s+\S+\s+is absent;\s+using the per-user file\s+\S+$",
+)
 _PROBE_STATUS_LINE = re.compile(
     r"^backend=([a-z0-9][a-z0-9-]{0,31}) state=(ready|busy|unreachable)(?: exit=[0-9]{1,3})?$"
 )
@@ -724,15 +726,15 @@ def check_tunnel_status(*, exclude_roots: Sequence[Path] = ()) -> TunnelStatus:
 
 
 def _is_unsupported_probe_output(out_text: str, err_text: str) -> bool:
-    """True only when stdout is empty and stderr consists strictly of optional ra-remote warnings followed by an
-    exact unknown/unrecognized/invalid `--probe` option error."""
+    """True only when stdout is empty and stderr consists strictly of up to two harmless per-user fallback warnings
+    followed by an exact unknown/unrecognized/invalid `--probe` option error."""
     if out_text.strip():
         return False
     lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
-    if not lines or len(lines) > 10:
+    if not lines or len(lines) > 3:
         return False
     return bool(_UNSUPPORTED_PROBE_LINE.fullmatch(lines[-1])) and all(
-        _PROBE_WARNING_LINE.match(ln) for ln in lines[:-1]
+        _PROBE_WARNING_LINE.fullmatch(ln) for ln in lines[:-1]
     )
 
 
@@ -1343,7 +1345,7 @@ def run_preflight(
     return None
 
 
-def run_backend_probe(adapter: Adapter, backend: str) -> int:
+def run_backend_probe(adapter: Adapter, backend: str, *, exclude_roots: Sequence[Path] = ()) -> int:
     """Run a read-only availability probe against configured backends without creating a checkout or staging files."""
     if adapter.local:
         with local_slot(private_dir(log_dir(), read_only=True), probe=True) as available:
@@ -1352,7 +1354,7 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     if not isinstance(adapter, RaRemoteAdapter):
         refuse(f"target '{adapter.name}' does not support --probe")
     env = _child_env(adapter.environment(Job(checkout=Path("."), command=("true",), limits=Limits())))
-    argv = adapter.probe_argv(backend)
+    argv = adapter.probe_argv(backend, exclude_roots=exclude_roots)
     try:
         ran = idea_gate_io.run_bounded(
             argv,
@@ -1364,7 +1366,7 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     except SafoError as err:
         refuse(f"probe could not start ({err})")
     if ran.timed_out:
-        tunnel = check_tunnel_status()
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
         warn("probe: timed out waiting for runner backend status")
         warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
         return EXIT_TIMEOUT
@@ -1386,7 +1388,7 @@ def run_backend_probe(adapter: Adapter, backend: str) -> int:
     elif rc == 75:
         warn("probe: runner backends reported busy (exit 75)")
     elif rc == 255:
-        tunnel = check_tunnel_status()
+        tunnel = check_tunnel_status(exclude_roots=exclude_roots)
         warn(f"transport=unreachable tunnel={tunnel.state}: {tunnel.guidance}")
     elif rc != 0:
         warn(f"probe: runner backend probe failed (exit {rc})")
@@ -1407,7 +1409,13 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     if adapter.local and args.backend is not None:
         refuse("--backend cannot be used when the selected target is local")
     if args.probe:
-        return run_backend_probe(adapter, backend)
+        probe_excludes: tuple[Path, ...] = ()
+        if args.worktree:
+            try:
+                probe_excludes = (Path(args.worktree).resolve(strict=False),)
+            except (OSError, RuntimeError, ValueError):
+                refuse("the worktree path could not be resolved")
+        return run_backend_probe(adapter, backend, exclude_roots=probe_excludes)
     if args.check:
         command = probe_command()
     elif not adapter.local and cfg.pytest.compact and not args.no_compact:
