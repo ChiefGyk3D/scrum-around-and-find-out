@@ -135,6 +135,7 @@ for the owner's OK; that is why these stay separate entry points.
 
 | Command | Does |
 |---|---|
+| `safo-mem` | Appends notes to a local trust zone, searches them on demand and verifies the history. See [Local memory](docs/mem.md). |
 | `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the local Claude usage cache, or inspects Codex/Antigravity usage (`--client`) and balances across pools (`--balance`). No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md) |
 | `safo-codex-run` | Runs one Codex command per task class (`implementer`, `review`, `copy`, `security`) from a prompt file, with the model, sandbox and working root fixed in code and the worktree checked first. Stops with exit 2 and no Codex call on the first refusal. See [`docs/codex-run.md`](docs/codex-run.md) |
 | `safo-wait-ci <owner/repo> <pr\|sha>` | Read-only wait for CI on a pull request, or on a 40-hex commit that is the head of exactly one open pull request. Prints one result line. It is the same engine as `safo-ship` without the merge. See [`docs/ship.md`](docs/ship.md) |
@@ -224,6 +225,7 @@ replaced are gone.
 - [Home](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki)
 - [Journey](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Journey): a worked path from issue to merge
 - [Why](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Why)
+- [Design principles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Design-principles)
 - [Roles](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Roles)
 - [Routing](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Routing)
 - [Usage](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Usage)
@@ -259,6 +261,7 @@ replaced are gone.
 - [Audit chain](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Audit-chain) ([docs/audit-chain.md](docs/audit-chain.md))
 - [Security-findings](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Security-findings)
 - [Orchestrator](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Orchestrator)
+- [Local memory](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Mem)
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
 - [Sprint plan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Sprint-plan)
 - [Claude-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Claude-run): `safo-claude-run`, standalone headless Claude Code worker runner
@@ -285,6 +288,7 @@ replaced are gone.
 - [Gemini passkeys](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-passkeys)
 - [Gemini broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker)
 - [Gemini broker threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Gemini-broker-threat-model)
+- [SubQ overflow](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Overflow-subq): optional public-only SubQ overflow client and microdollar budget ledger
 - [Rmguard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Rmguard): `safo-rmguard`, the Bash hook that guards shared dev directories
 - [Pool guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pool-guard): `safo-pool-guard`, the PreToolUse hook that denies worker launches aimed at a hotter pool
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists

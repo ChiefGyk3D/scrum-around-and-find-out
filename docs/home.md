@@ -6,6 +6,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 ## Read in this order
 
 - [Journey](journey.md): a worked path from an issue to a merge.
+- [Design principles](design-principles.md): confidentiality, integrity and availability guide every change.
 - [Why](why.md): the problem, and the idea that the board is the one place work is visible.
 - [Roles](roles.md) and [Routing](routing.md): who does what, and which agent a task goes to (routing is generated from `agents.yaml`).
 - [Personas](personas.md): the four roles (implementer, reviewer, adversarial reviewer, transcriber) and six packs defined in the Department of Internal Arguments, how SAFO relates to them, and how to install and update them.
@@ -40,6 +41,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Gemini passkeys](gemini-passkeys.md): the opt-in passkey tier: real ES256 and EdDSA verification (optional `safo[passkeys]` extra); enrollment and approval wiring not built.
 - [Gemini broker](gemini-broker.md): the design of the privileged broker that will hold the paid key, the approval records and the spend ledger, with image generation as the first case. Design only.
 - [Gemini broker threat model](gemini-broker-threat-model.md): assets, actors, ranked risks, mitigations and verifications for that design.
+- [SubQ overflow](overflow-subq.md): optional, off-by-default public-only SubQ overflow client with dev-only credentials and a locked microdollar budget ledger.
 - [The Action](action.md): what it trusts from its caller: the trusted events, the bound revision the board file is read from, and what is and is not guaranteed.
 - [safo hooks](hooks.md): how Claude Code is made to hold the lead to `agents.yaml`, and what the guard cannot prove.
 - [safo-agy-hook](antigravity-hooks.md): the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards.
@@ -75,6 +77,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Multi-framework review](multi-framework-review.md)
 - [Claude Code plugins](plugins.md): set up the Codex and Ollama plugins, and where each one fits.
 - [Prerequisites](prerequisites.md): the tools, plugins, packs and accounts SAFO leans on, with verified minimum versions, and `safo doctor` to check them.
+- [Local memory](mem.md) covers storing, finding and checking notes by trust zone with `safo-mem`.
 - [Local LLM](local-llm.md): what a local model is good and bad at, and the guard that keeps it from evicting a resident model.
 - [Local drafts](local-draft.md): `safo-draft`, local-first drafts of issues, pull requests and comments, checked in code before filing, and short digests of CI logs and board drift.
 - [Coding model benchmark design](model-benchmark.md): a proposed coding model evaluation and task inventory.
