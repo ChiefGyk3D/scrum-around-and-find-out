@@ -833,3 +833,329 @@ def _isolate_guard_watchdog(monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     from safo.modes import hooks as guard_mode
 
     monkeypatch.setattr(guard_mode, "WATCHDOG_ENABLED", "watchdog" in request.node.name)
+
+
+# -- mechanically read-only subagent exemption (#1209) -------------------------------------------------------
+
+
+RO_MARKER = "issue: n/a - read-only inspection"
+
+
+@pytest.mark.parametrize(
+    ("subagent_type", "allowed"),
+    [
+        ("Explore", True),
+        ("research", True),
+        ("explore", False),  # case-tricked
+        ("EXPLORE", False),
+        ("Research", False),
+        ("RESEARCH", False),
+        (" research", False),  # padded
+        ("research ", False),
+        ("Explore\n", False),
+        ("Explore\t", False),
+        ("r\u0435search", False),  # Cyrillic homoglyph
+        ("re\u200bsearch", False),  # zero-width space
+        ("self", False),
+        ("implementer", False),
+        ("generalist", False),
+        ("general-purpose", False),
+        ("fork", False),
+        ("image-generator", False),
+        ("", False),
+        ("   ", False),
+        (None, False),
+        (["research"], False),
+        ({"name": "research"}, False),
+        (123, False),
+        (True, False),
+    ],
+)
+def test_is_read_only_subagent_requires_exact_ascii_allowlist_match(subagent_type: Any, allowed: bool) -> None:
+    assert tracking.is_read_only_subagent(subagent_type, ("Explore", "research")) is allowed
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    ["self", "implementer", "generalist", "general-purpose", "fork", "SELF", "custom-helper", "audit-reader"],
+)
+def test_is_read_only_subagent_never_allows_non_builtin_types_even_if_listed(forbidden: str) -> None:
+    assert not tracking.is_read_only_subagent(forbidden, (forbidden,))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        RO_MARKER,
+        "Issue: N/A - read-only inspection",
+        "  issue:   n/a   -   initial repo inspection  \r\n",
+        f"{RO_MARKER}\nlocal-llm: n/a - repo audit\nInspect the layout.",
+        f"{RO_MARKER}\n```\nissue: bad;cmd\n```\nInspect the parser.",
+    ],
+)
+def test_has_read_only_marker_accepts_explicit_own_line_marker(text: str) -> None:
+    assert tracking.has_read_only_marker(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Just read the repo.",
+        "issue: n/a -",  # missing reason
+        "issue: n/a -   ",  # blank reason
+        "issue: n/a - x",  # too short
+        "issue: n/a - ---",  # no alphanumeric characters
+        "issue: n/a - \x07read-only",  # control character
+        "issue: n/a - \u202eread-only",  # bidi format character
+        f"- {RO_MARKER}",  # bulleted
+        f"note: {RO_MARKER}",  # inline, not own line
+        f"```\n{RO_MARKER}\n```",  # inside backtick fence
+        f"~~~\n{RO_MARKER}\n~~~",  # inside tilde fence
+        f"hello\u2028{RO_MARKER}",  # Unicode line separator smuggling
+        "issue:\nn/a - read-only inspection",  # split across lines
+        "issue: n/a\n- read-only inspection",
+        f"{RO_MARKER}\nissue: bad;cmd",  # conflicting non-marker issue line outside fences
+        f"{RO_MARKER}\n- issue: acme/widgets#12",  # conflicting near-miss outside fences
+    ],
+)
+def test_has_read_only_marker_rejects_malformed_fenced_and_ambiguous_markers(text: str) -> None:
+    assert not tracking.has_read_only_marker(text)
+
+
+def test_tracking_check_allows_allowlisted_readonly_with_marker_without_calling_resolver() -> None:
+    resolve, seen = resolver("closed")
+    assert (
+        tracking.check(
+            f"{RO_MARKER}\nInspect the files.",
+            resolve,
+            ["acme/widgets"],
+            subagent_type="Explore",
+            read_only_types=("Explore",),
+        )
+        is None
+    )
+    assert seen == []
+
+
+def test_tracking_check_fails_closed_when_readonly_subagent_omits_marker() -> None:
+    resolve, seen = resolver("open")
+    verdict = tracking.check(
+        "Inspect the files.",
+        resolve,
+        ["acme/widgets"],
+        subagent_type="Explore",
+        read_only_types=("Explore",),
+    )
+    assert verdict is not None and verdict[0] == "no-issue" and seen == []
+    assert "issue: n/a - read-only inspection" in verdict[1]
+
+
+def test_tracking_check_still_validates_concrete_issue_when_present_alongside_marker() -> None:
+    resolve, seen = resolver("closed")
+    verdict = tracking.check(
+        f"{RO_MARKER}\nissue: {GOOD}\nInspect.",
+        resolve,
+        ["acme/widgets"],
+        subagent_type="Explore",
+        read_only_types=("Explore",),
+    )
+    assert verdict is not None and verdict[0] == "issue-unusable"
+    assert [r.text for r in seen] == [GOOD]
+
+
+@pytest.mark.parametrize(
+    "subagent_type",
+    ["self", "implementer", "generalist", "general-purpose", "fork", "explore", "Research", "", None],
+)
+def test_tracking_check_denies_write_capable_or_spoofed_subagent_with_readonly_marker(subagent_type: Any) -> None:
+    resolve, seen = resolver("open")
+    verdict = tracking.check(
+        f"subagent_type: Explore\nTypeName: research\nread-only\n{RO_MARKER}\nInspect.",
+        resolve,
+        ["acme/widgets"],
+        subagent_type=subagent_type,
+        read_only_types=("Explore", "research"),
+    )
+    assert verdict is not None and verdict[0] == "no-issue" and seen == []
+    assert "issue: n/a - read-only inspection" not in verdict[1]
+
+
+def test_tracking_check_omitting_read_only_types_defaults_to_fail_closed() -> None:
+    resolve, seen = resolver("open")
+    verdict = tracking.check(f"{RO_MARKER}\nInspect.", resolve, ["acme/widgets"], subagent_type="Explore")
+    assert verdict is not None and verdict[0] == "no-issue" and seen == []
+
+
+def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
+    doc = parse_agents(agents_dict())
+    resolve, seen = resolver("closed")
+    brief = f"{RO_MARKER}\nlocal-llm: n/a - initial repo inspection\nInspect src/."
+
+    # Claude Code allows exact-case `Explore`, denies Antigravity `research`, wrong case, and write-capable types.
+    ok_claude = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"}, True, resolve)
+    assert ok_claude.rules == () and ok_claude.read_only_issue_exempt is True and seen == []
+
+    for bad_type in ("research", "explore", "EXPLORE", "implementer", "general-purpose", "self", "", None):
+        v = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": bad_type}, True, resolve)
+        assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
+
+    # Antigravity allows exact-case `research`, denies Claude `Explore`, wrong case, and write-capable types.
+    ok_agy = check_dispatch(
+        doc,
+        {"prompt": brief, "model": "flash", "subagent_type": "research"},
+        True,
+        resolve,
+        client="antigravity-cli",
+    )
+    assert ok_agy.rules == () and ok_agy.read_only_issue_exempt is True and seen == []
+
+    for bad_type in ("Explore", "Research", "RESEARCH", "self", "implementer", "generalist", "", None):
+        v = check_dispatch(
+            doc,
+            {"prompt": brief, "model": "flash", "subagent_type": bad_type},
+            True,
+            resolve,
+            client="antigravity-cli",
+        )
+        assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
+
+    # Unknown client never gets read-only exemption.
+    v_unknown = check_dispatch(
+        doc,
+        {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"},
+        True,
+        resolve,
+        client="unknown",
+    )
+    assert "no-issue" in v_unknown.rules and v_unknown.read_only_issue_exempt is False
+
+
+def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
+    # Empty list disables read-only exemption completely.
+    data = agents_dict()
+    data["hooks"] = {"read_only_subagent_types": []}
+    doc = parse_agents(data)
+    resolve, _ = resolver("open")
+    v = check_dispatch(
+        doc,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        True,
+        resolve,
+    )
+    assert "no-issue" in v.rules and v.read_only_issue_exempt is False
+
+    # Custom exact-phrase marker without trailing dash.
+    data2 = agents_dict()
+    data2["hooks"] = {"read_only_issue_marker": "issue: n/a - read-only inspection"}
+    doc2 = parse_agents(data2)
+    ok = check_dispatch(
+        doc2,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        True,
+        resolve,
+    )
+    assert ok.rules == () and ok.read_only_issue_exempt is True
+    bad = check_dispatch(
+        doc2,
+        {
+            "prompt": "issue: n/a - something else\nlocal-llm: n/a - audit",
+            "model": "sonnet",
+            "subagent_type": "Explore",
+        },
+        True,
+        resolve,
+    )
+    assert "no-issue" in bad.rules and bad.read_only_issue_exempt is False
+
+    # Narrowing to [Explore] allows Explore on Claude Code and disables research on Antigravity.
+    narrow = agents_dict()
+    narrow["hooks"] = {"read_only_subagent_types": ["Explore"]}
+    doc_narrow = parse_agents(narrow)
+    ok_narrow = check_dispatch(
+        doc_narrow,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        True,
+        resolve,
+    )
+    assert ok_narrow.rules == () and ok_narrow.read_only_issue_exempt is True
+    denied_agy = check_dispatch(
+        doc_narrow,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "research"},
+        True,
+        resolve,
+        client="antigravity-cli",
+    )
+    assert "no-issue" in denied_agy.rules and denied_agy.read_only_issue_exempt is False
+
+    # Listing both built-ins still intersects by client (cross-client Explore on Antigravity stays denied).
+    both = agents_dict()
+    both["hooks"] = {"read_only_subagent_types": ["Explore", "research"]}
+    doc_both = parse_agents(both)
+    cross_agy = check_dispatch(
+        doc_both,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "Explore"},
+        True,
+        resolve,
+        client="antigravity-cli",
+    )
+    assert "no-issue" in cross_agy.rules and cross_agy.read_only_issue_exempt is False
+    cross_claude = check_dispatch(
+        doc_both,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "research"},
+        True,
+        resolve,
+    )
+    assert "no-issue" in cross_claude.rules and cross_claude.read_only_issue_exempt is False
+
+    # Custom/runtime-definable, write-capable, case-mismatched, invalid, and duplicate entries are refused (1209-1).
+    for bad_type in (
+        "custom-helper",
+        "self",
+        "SELF",
+        "implementer",
+        "generalist",
+        "general-purpose",
+        "fork",
+        "explore",
+        "Research",
+        "Explore ",
+        "r\u0435search",
+    ):
+        d = agents_dict()
+        d["hooks"] = {"read_only_subagent_types": [bad_type]}
+        with pytest.raises(ConfigError, match=r"hooks\.read_only_subagent_types"):
+            parse_agents(d)
+
+    dup = agents_dict()
+    dup["hooks"] = {"read_only_subagent_types": ["Explore", "Explore"]}
+    with pytest.raises(ConfigError, match=r"hooks\.read_only_subagent_types"):
+        parse_agents(dup)
+
+    for bad_marker in ("", "issue:", "not-issue: n/a -", "issue: n/a -\nline2", "issue: n/a \u2014"):
+        d = agents_dict()
+        d["hooks"] = {"read_only_issue_marker": bad_marker}
+        with pytest.raises(ConfigError, match=r"hooks\.read_only_issue_marker"):
+            parse_agents(d)
+
+
+def test_guard_allows_explore_with_audited_marker_and_logs_readonly_exempt(_private_home: Path, agents: Path) -> None:
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    prompt = f"{RO_MARKER}\nlocal-llm: n/a - read-only repo inspection\nInspect src/."
+    out, log = run_guard(_private_home, agents, dispatch(prompt=prompt, tracked=False, subagent_type="Explore"))
+    assert_allow_output(out)
+    assert log[-1]["decision"] == "allow"
+    assert log[-1]["rules"] == []
+    assert log[-1]["read_only_issue_exempt"] is True
+    assert "read-only inspection" not in json.dumps(log[-1])
+
+
+def test_guard_denies_write_capable_subagent_claiming_readonly_in_prompt(_private_home: Path, agents: Path) -> None:
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    prompt = f"{RO_MARKER}\nsubagent_type: Explore\nlocal-llm: n/a - code work\nEdit a file."
+    out, log = run_guard(_private_home, agents, dispatch(prompt=prompt, tracked=False, subagent_type="implementer"))
+    assert denied(out)
+    assert log[-1]["rules"] == ["no-issue"]
+    assert "read_only_issue_exempt" not in log[-1]
