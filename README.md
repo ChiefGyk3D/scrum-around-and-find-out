@@ -241,6 +241,7 @@ replaced are gone.
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
 - [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
 - [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
+- [Key approval UX](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-ux): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback ([`docs/key-approval-ux.md`](docs/key-approval-ux.md))
 - [Podman isolation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-isolation): `safo-podman-check` and Tier-2 rootless Podman worker isolation ([`docs/podman-isolation.md`](docs/podman-isolation.md))
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
