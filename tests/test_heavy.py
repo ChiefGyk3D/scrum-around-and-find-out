@@ -1387,6 +1387,16 @@ def test_ra_remote_binary_rejects_worktree_supplied_executable(
     code_probe, _, err_probe = suite(capsys, "--probe", str(repo), config=write_config(home, CONFIG))
     assert code_probe == heavy.EXIT_REFUSED and "trusted executable" in err_probe
     assert not pwn_marker.exists()
+    # Standalone --probe from or targeting a worktree subdirectory must reject sibling repo/bin binaries (R3-1).
+    subdir = repo / "subdir"
+    subdir.mkdir(mode=0o700)
+    code_sub_arg, _, err_sub_arg = suite(capsys, "--probe", str(subdir), config=write_config(home, CONFIG))
+    assert code_sub_arg == heavy.EXIT_REFUSED and "trusted executable" in err_sub_arg
+    assert not pwn_marker.exists()
+    monkeypatch.chdir(subdir)
+    code_sub_cwd, _, err_sub_cwd = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_sub_cwd == heavy.EXIT_REFUSED and "trusted executable" in err_sub_cwd
+    assert not pwn_marker.exists()
 
 
 def test_runner_output_cannot_forge_structured_log_report_lines(
