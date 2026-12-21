@@ -11,7 +11,7 @@
 
 **In scope:** Stage 1 rootless Podman execution (`src/safo/podman.py`, `docs/podman-isolation.md`), root-owned system policy resolution (`src/safo/system_policy.py`), append-only audit chaining (`src/safo/audit_chain.py`), host worker runners (`src/safo/codexrun.py`, `src/safo/agyrun.py`, `src/safo/clauderun.py`), and the Stage 2 design for the hardened worker OCI image (Phase 2B), host-side auth and egress broker (Phase 2C), and opt-in `--backend podman` runner wiring (Phase 2D).
 
-**Out of scope:** Linux kernel zero-day isolation (containers share the host kernel), remote model provider internal security, hardware-key paid Gemini billing (modeled separately in [Gemini broker: threat model](gemini-broker-threat-model.md)), and overall SAFO board/Action controls (modeled in [SAFO threat model](safo-threat-model.md)).
+**Out of scope:** Linux kernel zero-day isolation (containers share the host kernel), remote model provider internal security, the separate hardware-key billed broker path (modeled in [Gemini broker: threat model](gemini-broker-threat-model.md)), and overall SAFO board/Action controls (modeled in [SAFO threat model](safo-threat-model.md)).
 
 **Method and limits:**
 - Ranked by impact and exploit prerequisites (a high-impact risk requiring a heavy prerequisite ranks below a reachable risk with fewer prerequisites).
@@ -142,8 +142,8 @@ Ranked 1 (highest priority) through 14 by impact and exploit prerequisites. All 
 - **Prerequisites:** Execution inside a Tier-2 worker container with access to the mounted broker Unix-domain socket.
 - **Mitigation:**
   - **V.** `src/safo/podman.py` defaults to `--network=none` and rejects `host` and `bridge` networking.
-  - **V.** `src/safo/netguard.py` blocks private, loopback, link-local, and CGNAT IP ranges and pins DNS resolution.
-  - **P.** Phase 2C broker enforces strict per-class HTTPS host/method/path allowlists, refuses all HTTP 3xx redirects (zero credential carry), caps request/response payload sizes, and appends every allow/deny event to `safo-audit-chain`.
+  - **V.** `src/safo/netguard.py` pins DNS resolution once per connect and blocks link-local, cloud metadata, unspecified, and multicast targets (it intentionally permits loopback, private LAN, and CGNAT addresses for local-model endpoints).
+  - **P.** Phase 2C broker enforces strict per-class HTTPS host/method/path allowlists, adds public-only IP checks for non-local profiles, refuses all HTTP 3xx redirects (zero credential carry), caps request/response payload sizes, and appends `egress_attempt`, `egress_result`, and `egress_deny` events to `safo-audit-chain`.
 - **Verification:** `tests/test_podman.py` (`test_default_command`, `test_network_requires_opt_in`, `test_unsupported_network`), `tests/test_netguard.py`, and planned Phase 2C broker allowlist, redirect-refusal, and payload-cap tests.
 - **Residual risk:** Sensitive repository data embedded inside a legitimate prompt to an allowlisted model endpoint cannot be blocked by network policy alone; brief scanning and repo-visibility routing remain the compensating controls.
 
@@ -256,8 +256,8 @@ Ranked 1 (highest priority) through 14 by impact and exploit prerequisites. All 
 - **Abuse case:** A compromised or misbehaving remote API endpoint or TLS-intercepting intermediary returns HTTP 3xx redirects, deeply nested JSON, control characters, or multi-gigabyte response streams to redirect credentials, exhaust host memory, or corrupt host logs.
 - **Prerequisites:** Compromise or malfunction of an allowlisted upstream endpoint or CA trust store.
 - **Mitigation:**
-  - **V.** `src/safo/bounded.py` enforces byte and nesting depth caps with duplicate-key rejection; `src/safo/netguard.py` pins non-private resolved IPs; `src/safo/output.py` sanitizes control characters.
-  - **P.** Phase 2C broker enforces system-store TLS verification with ambient proxy variables disabled, refuses all HTTP 3xx redirects, caps streamed response bytes and deadlines, and parses control metadata through bounded loaders.
+  - **V.** `src/safo/bounded.py` enforces byte and nesting depth caps with duplicate-key rejection; `src/safo/netguard.py` pins resolved IPs once per connect and blocks link-local, metadata, unspecified, and multicast addresses (while permitting loopback, private LAN, and CGNAT for local-model use); `src/safo/output.py` sanitizes control characters.
+  - **P.** Phase 2C broker enforces system-store TLS verification with ambient proxy variables disabled, adds public-only IP checks for non-local HTTPS profiles, refuses all HTTP 3xx redirects, caps streamed response bytes and deadlines, and parses control metadata through bounded loaders.
 - **Verification:** `tests/test_schema_caps.py`, `tests/test_duplicate_keys.py`, `tests/test_netguard.py`, `tests/test_output.py`, `tests/test_broker_vendor.py`, and planned Phase 2C hostile-upstream broker tests.
 - **Residual risk:** Compromise of a trusted system CA or legitimate upstream model vendor sits outside local broker enforcement.
 

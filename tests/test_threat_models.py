@@ -115,6 +115,12 @@ def validate_schema(model: dict[str, Any]) -> list[str]:
             problems.append("diagram missing title")
         if type(diagram.get("id")) is not int:
             problems.append("diagram missing integer id")
+        thumb = diagram.get("thumbnail")
+        if not isinstance(thumb, str) or not thumb.strip():
+            problems.append(f"diagram {diagram.get('title')!r} missing required thumbnail")
+        diag_version = diagram.get("version")
+        if not isinstance(diag_version, str) or not diag_version.startswith("2."):
+            problems.append(f"diagram {diagram.get('title')!r} version must start with '2.', got {diag_version!r}")
         cells = diagram.get("cells")
         if not isinstance(cells, list) or not cells:
             problems.append("diagram has no cells")
@@ -337,6 +343,14 @@ def test_podman_threat_model_validator_bites() -> None:
     node["data"]["type"] = "tm.Store"
     assert any("data.type must be 'tm.Process'" in p for p in validate_schema(broken))
 
+    broken = json.loads(json.dumps(base))
+    broken["detail"]["diagrams"][0].pop("thumbnail", None)
+    assert any("missing required thumbnail" in p for p in validate_schema(broken))
+
+    broken = json.loads(json.dumps(base))
+    broken["detail"]["diagrams"][0]["version"] = "1.6.0"
+    assert any("version must start with '2.'" in p for p in validate_schema(broken))
+
     with pytest.raises(DuplicateKeyError):
         load_model('{"version": "1.0", "version": "2.6.2"}')
     with pytest.raises(ValueError, match="nonfinite"):
@@ -397,6 +411,10 @@ def test_threat_dragon_type_tokens_are_file_scoped() -> None:
         assert any(
             h.startswith("hostname:") for h in findings(f'              "description": "connect to {canonical}",', doc)
         )
+    thumb_line = '        "thumbnail": "./public/content/images/thumbnail.stride.jpg",'
+    assert findings(thumb_line, doc) == []
+    assert any(h.startswith("hostname:") for h in findings(thumb_line, "docs/home.md"))
+    assert any(h.startswith("hostname:") for h in findings('        "note": "thumbnail.stride.jpg",', doc))
 
 
 def test_docs_and_wiki_links_include_stage2a_deliverables() -> None:
