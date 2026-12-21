@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from hooksdata import agents_file, hooks, read_log
-from safo import stophook
+from safo import contextrot, stophook
 from safo.agentsfile import Research, load_agents
 from safo.errors import ConfigError
 from safo.guardlog import RULE_IDS, summarise
@@ -85,7 +85,7 @@ def test_the_same_message_with_a_web_search_in_the_turn_is_clean(
 ) -> None:
     for name in ("WebSearch", "WebFetch"):
         path = transcript(tmp_path, prompt(), tool(name), result(), said(RELAY))
-        code, out, _ = stop(_private_home, agents, RELAY, path)
+        code, out, _ = stop(_private_home, agents, RELAY, path, session_id=name)
         assert (code, out) == (0, ""), name
     assert read_log(_private_home) == []
 
@@ -131,9 +131,11 @@ def test_each_default_phrase_family_is_caught(_private_home: Path, agents: Path,
         "Nothing was missing; all three sources agree.",
     ],
 )
-def test_a_clean_turn_is_clean_and_reads_no_transcript(_private_home: Path, agents: Path, message: str) -> None:
+def test_clean_research_still_reports_unavailable_context(_private_home: Path, agents: Path, message: str) -> None:
     code, out, _ = stop(_private_home, agents, message, "/nonexistent/never-read.jsonl")
-    assert (code, out) == (0, "") and read_log(_private_home) == []
+    assert code == 0 and read_log(_private_home) == []
+    assert set(json.loads(out)) == {"systemMessage"}
+    assert "degraded" in json.loads(out)["systemMessage"].lower()
 
 
 @pytest.mark.parametrize(
@@ -295,7 +297,7 @@ def test_a_line_cut_by_the_window_edge_is_skipped_but_an_oversized_line_is_not_a
     # an oversized line is skipped on purpose (length over the cap, never parsed): not a fault
     giant = "z" * (stophook.MAX_LINE_BYTES + 10)
     path = transcript(tmp_path, prompt(), giant, tool("Bash"), said(RELAY))
-    out = stop(_private_home, agents, RELAY, path)[1]
+    out = stop(_private_home, agents, RELAY, path, session_id="other")[1]
     assert "research-lead" in out and "degraded" not in out
 
 
@@ -312,9 +314,36 @@ def test_a_missing_or_non_string_final_message_is_an_input_failure(
     assert row["decision"] == "error" and row["diagnostic"] == "input" and row["rules"] == []
 
 
-def test_an_empty_final_message_is_clean(_private_home: Path, agents: Path) -> None:
-    assert stop(_private_home, agents, "", None)[1:] == ("", "")
+def test_an_empty_final_message_is_clean(_private_home: Path, agents: Path, tmp_path: Path) -> None:
+    path = transcript(tmp_path, prompt(), said(""))
+    assert stop(_private_home, agents, "", path)[1:] == ("", "")
     assert read_log(_private_home) == []
+
+
+def test_legacy_stop_without_a_session_is_quiet(_private_home: Path, agents: Path) -> None:
+    event = json.dumps({"hook_event_name": "Stop", "last_assistant_message": ""})
+    assert hooks("stop", "--agents", str(agents), home=_private_home, stdin=event) == (0, "", "")
+    assert read_log(_private_home) == []
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_context_advisory_preserves_research_warning(
+    _private_home: Path, agents: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    def advisory(*_args: Any) -> str:
+        if failed:
+            raise OSError("private details")
+        return "context warning"
+
+    monkeypatch.setattr(contextrot, "stop_message", advisory)
+    path = transcript(tmp_path, prompt(), said(RELAY))
+    code, out, err = stop(_private_home, agents, RELAY, path)
+    data = json.loads(out)
+    assert code == 0 and set(data) == {"systemMessage"}
+    assert "research-lead" in data["systemMessage"]
+    assert ("degraded" if failed else "context warning") in data["systemMessage"]
+    assert "private details" not in out + err + json.dumps(read_log(_private_home))
+    assert read_log(_private_home)[-1]["rules"] == ["research-lead"]
 
 
 @pytest.fixture(autouse=True)
