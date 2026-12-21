@@ -30,12 +30,94 @@ APPROVED_BASE_NAME = "docker.io/library/python:3.12.15-slim-trixie"
 APPROVED_BASE_DIGEST = "sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704"
 APPROVED_BASE_IMAGE = f"{APPROVED_BASE_NAME}@{APPROVED_BASE_DIGEST}"
 _EXPECTED_PUSH_EXPR = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
+_EXPECTED_PROBE_CMD = "/usr/local/bin/python3 -I --version"
+_EXPECTED_DOCKER_TEST_COMMAND = """set -euo pipefail
+ep="$(docker inspect --format '{{json .Config.Entrypoint}}' "$IMAGE")"
+if [ "$ep" != "null" ] && [ "$ep" != "[]" ]; then
+  echo "Expected empty ENTRYPOINT, got: $ep" >&2
+  exit 1
+fi
+user="$(docker inspect --format '{{.Config.User}}' "$IMAGE")"
+if [ "$user" != "10001:10001" ]; then
+  echo "Expected USER 10001:10001, got: $user" >&2
+  exit 1
+fi
+docker run --rm \\
+  --read-only \\
+  --cap-drop=ALL \\
+  --security-opt=no-new-privileges:true \\
+  --network=none \\
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \\
+  "$IMAGE" /bin/sh -eu -c '
+    test "$(id -u)" = "10001"
+    test "$(id -g)" = "10001"
+    test -d /work && test -d /workspace && test -d /run/safo && test -d /home/worker
+    /usr/local/bin/python3 -I --version
+    git --version
+    ruff --version
+    mypy --version
+    rg --version
+    for forbidden in sudo su ssh gpg gh curl wget pip pip3; do
+      if command -v "$forbidden" >/dev/null 2>&1; then
+        echo "Forbidden binary present: $forbidden" >&2
+        exit 1
+      fi
+    done
+  '
+suid="$(docker run --rm \\
+  --user 0:0 \\
+  --read-only \\
+  --cap-drop=ALL \\
+  --security-opt=no-new-privileges:true \\
+  --network=none \\
+  "$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"
+if [ -n "$suid" ]; then
+  echo "Unexpected setuid/setgid binaries: $suid" >&2
+  exit 1
+fi"""
 _SETUID_CHMOD_RE = re.compile(r"(?i)\bchmod\b[^;&|\n]*(?:[ugoa]*[+=][rwxXst]*s|\b0*[2467][0-7]{3}\b)")
-_ROOT_FIND_PROBE_RE = re.compile(
-    r"docker run --rm\s+\\\s*\n\s*--user 0:0\s+\\\s*\n\s*--read-only\s+\\\s*\n"
-    r"\s*--cap-drop=ALL\s+\\\s*\n\s*--security-opt=no-new-privileges:true\s+\\\s*\n"
-    r"\s*--network=none\s+\\\s*\n\s*\"\$IMAGE\" /usr/bin/find / -xdev -perm /6000 -type f\b"
-)
+_EXPECTED_SETUID_STRIP_ARGV = [
+    "find",
+    "/",
+    "-xdev",
+    "-perm",
+    "/6000",
+    "-type",
+    "f",
+    "-exec",
+    "chmod",
+    "a-s",
+    "{}",
+    "+",
+]
+
+
+def _run_ends_with_setuid_strip(cmd: str) -> bool:
+    """Structurally verify a shell RUN command executes the setuid/setgid strip as its final && step."""
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok == "&&":
+            if not segments[-1]:
+                return False
+            segments.append([])
+        elif tok in {";", "|", "||", "&"}:
+            return False
+        else:
+            segments[-1].append(tok)
+    if not segments[-1] or segments[0] != ["set", "-eu"]:
+        return False
+    if any(seg[0] == "set" and any(arg.startswith("+") for arg in seg[1:]) for seg in segments[1:] if seg):
+        return False
+    return segments[-1] == _EXPECTED_SETUID_STRIP_ARGV
 
 
 def _chmod_sets_special_bits(spec: str) -> bool:
@@ -74,7 +156,6 @@ _PIPE_TO_SHELL_RE = re.compile(r"(?i)\|\s*(?:env\s+)?(?:/\S+/)?(?:ba|da|a|z|k)?s
 _APT_INSTALL_RE = re.compile(r"\bapt-get\s+install\b")
 _APT_PKG_PIN_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*=[A-Za-z0-9.+:~-]+$")
 _PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*\s+install\b")
-_SETUID_STRIP_RE = re.compile(r"find\s+/\s+-xdev\s+-perm\s+/6000\s+-type\s+f\s+-exec\s+chmod\s+a-s\s+\{\}\s+\+")
 _USER_NUMERIC_RE = re.compile(r"^(?P<uid>[0-9]+):(?P<gid>[0-9]+)$")
 _LOCK_PKG_RE = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)==(?P<version>[A-Za-z0-9_.+-]+)$")
 _LOCK_HASH_RE = re.compile(r"^--hash=sha256:[0-9a-f]{64}$")
@@ -428,11 +509,13 @@ def validate_containerfile(
         errors.append("final stage must not declare VOLUME")
 
     file_producing = [(idx, i) for idx, i in enumerate(final_stage[1:], 1) if i.keyword in {"RUN", "COPY", "ADD"}]
-    strip_indices = [
-        idx
-        for idx, i in file_producing
-        if i.keyword == "RUN" and _SETUID_STRIP_RE.search(i.args) and i.args.rstrip().endswith("chmod a-s {} +")
-    ]
+    strip_indices: list[int] = []
+    for idx, i in file_producing:
+        if i.keyword == "RUN":
+            with suppress(ValueError, json.JSONDecodeError):
+                cmd, _ = _extract_run_command(i)
+                if _run_ends_with_setuid_strip(cmd):
+                    strip_indices.append(idx)
     if not strip_indices:
         errors.append("final stage missing setuid/setgid strip command")
     elif strip_indices[-1] != file_producing[-1][0]:
@@ -571,6 +654,12 @@ def validate_container_workflow(text: str) -> list[str]:
     for bool_flag in ("hadolint", "require-non-root", "probe-read-only", "trivy", "sign", "sbom", "provenance"):
         if inputs.get(bool_flag) is not True:
             errors.append(f"workflow input {bool_flag} must be true")
+    if inputs.get("platforms") != "linux/amd64,linux/arm64":
+        errors.append("platforms must be linux/amd64,linux/arm64")
+    if inputs.get("hadolint-args") != "--failure-threshold warning":
+        errors.append("hadolint-args must be '--failure-threshold warning'")
+    if inputs.get("trivy-severity") != "CRITICAL,HIGH":
+        errors.append("trivy-severity must be 'CRITICAL,HIGH'")
     if str(inputs.get("trivy-exit-code", "")) != "1":
         errors.append("trivy-exit-code must be 1")
     push_expr = str(inputs.get("push", "")).strip()
@@ -595,25 +684,11 @@ def validate_container_workflow(text: str) -> list[str]:
             errors.append(f"{cmd_key} must be non-empty")
         if "${{" in val:
             errors.append(f"{cmd_key} must not contain GitHub Actions expression interpolation")
-    test_cmd = str(inputs.get("docker-test-command", ""))
-    for needle in (
-        "--read-only",
-        "--cap-drop=ALL",
-        "--network=none",
-        "--user 0:0",
-        "10001",
-        "ruff",
-        "mypy",
-        "rg",
-        "git",
-        "-perm /6000",
-    ):
-        if needle not in test_cmd:
-            errors.append(f"docker-test-command missing required check {needle!r}")
-    if not _ROOT_FIND_PROBE_RE.search(test_cmd):
-        errors.append("docker-test-command missing hardened --user 0:0 setuid find probe")
-    if re.search(r"find\b[^`'\"]*(?:2>/dev/null|2>&-|\|\|\s*(?:true|:))|\bset\s+\+e\b", test_cmd):
-        errors.append("docker-test-command setuid find probe must fail closed without suppressing errors")
+    if str(inputs.get("probe-command", "")).strip() != _EXPECTED_PROBE_CMD:
+        errors.append(f"probe-command must match {_EXPECTED_PROBE_CMD!r}")
+    test_cmd = str(inputs.get("docker-test-command", "")).strip()
+    if test_cmd != _EXPECTED_DOCKER_TEST_COMMAND:
+        errors.append("docker-test-command must match the verified read-only and root setuid probe script")
     return errors
 
 
@@ -846,6 +921,20 @@ def test_rejects_missing_or_bypassed_setuid_strip() -> None:
     )
     assert any("setuid/setgid strip" in err for err in validate_containerfile(trailing_cmd_after_strip))
 
+    commented_out_strip = base.replace(
+        "&& find / -xdev -perm /6000 -type f -exec chmod a-s {} +",
+        "&& true # find / -xdev -perm /6000 -type f -exec chmod a-s {} +",
+        1,
+    )
+    assert any("setuid/setgid strip" in err for err in validate_containerfile(commented_out_strip))
+
+    or_true_strip = base.replace(
+        "chmod a-s {} +",
+        "chmod a-s {} + || true",
+        1,
+    )
+    assert any("setuid/setgid strip" in err for err in validate_containerfile(or_true_strip))
+
     post_copy_plain = base.replace(
         "USER 10001:10001",
         "COPY --from=builder /opt/venv /opt/extra\nUSER 10001:10001",
@@ -920,6 +1009,11 @@ def test_rejects_hostile_worker_lock(bad_lock: str, expected: str) -> None:
             "exact tag-push expression",
         ),
         (
+            'trivy-severity: "CRITICAL,HIGH"',
+            'trivy-severity: "LOW"',
+            "trivy-severity must be 'CRITICAL,HIGH'",
+        ),
+        (
             'probe-command: "/usr/local/bin/python3 -I --version"',
             'probe-command: "${{ github.head_ref }}"',
             "expression interpolation",
@@ -927,12 +1021,17 @@ def test_rejects_hostile_worker_lock(bad_lock: str, expected: str) -> None:
         (
             '"$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"',
             '"$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f 2>/dev/null || true)"',
-            "without suppressing errors",
+            "verified read-only and root setuid probe script",
         ),
         (
             "--user 0:0 \\",
             "--user 10001:10001 \\",
-            "--user 0:0",
+            "verified read-only and root setuid probe script",
+        ),
+        (
+            'suid="$(docker run --rm \\',
+            'exit 0\n        suid="$(docker run --rm \\',
+            "verified read-only and root setuid probe script",
         ),
     ],
 )
