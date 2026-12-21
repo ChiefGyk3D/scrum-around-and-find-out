@@ -201,6 +201,10 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     )
     w = World(home, dev, bin_dir, state_dir, dev / "prompts" / "p.txt", worktree, {"PATH": f"{bin_dir}:/usr/bin:/bin"})
     w.configure()
+    # Pool-guard disables claude-code by default (#1178); isolate runner tests from pool policy.
+    pool_cfg = home / ".config" / "safo" / "pool-guard.json"
+    pool_cfg.write_text('{"mode": "off"}\n', encoding="utf-8")
+    pool_cfg.chmod(0o600)
     write_test_agents(home / ".config" / "safo" / "agents.yaml")
     monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
     w.write_prompt(valid_prompt())

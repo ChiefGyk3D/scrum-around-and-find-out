@@ -953,7 +953,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     verdict = poolguard.enforce_runner(poolguard.POOL_CLAUDE, home=home)
     if verdict.kind == "deny":
         raise ClaudeRunError(verdict.message)
-    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+    if verdict.kind == "notice":
         output.write(sys.stderr, verdict.message)
     worktree = ""
     identity: tuple[tuple[int, int], ...] = ()

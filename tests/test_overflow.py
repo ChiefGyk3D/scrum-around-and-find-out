@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from safo import bounded, gemini, multipool, pace, trust
+from safo import bounded, gemini, multipool, pace, poolguard, trust
 from safo import overflow as oq
 from safo.cyber_tier import CYBER_CLASSES
 
@@ -812,11 +812,27 @@ def test_security_review_never_uses_overflow(host: Host) -> None:
 
 def test_cli_eligibility(capsys: pytest.CaptureFixture[str]) -> None:
     args = ["--balance", "--task-class", "mechanical", "--data-class", "public", "--json"]
-    with patch.object(multipool, "collect_pool_readings", return_value={}):
-        assert pace.run([*args, "--allow-subq"]) == 0
-        assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
+    ready = dict.fromkeys(poolguard.WORKER_POOLS, poolguard.READY)
+    with patch.object(poolguard, "pool_readiness", return_value=ready):
+        with patch.object(multipool, "collect_pool_readings", return_value={}):
+            assert pace.run([*args, "--allow-subq"]) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
+        with patch.object(multipool, "collect_pool_readings", return_value=_exhausted_readings()):
+            assert pace.run(args) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
+            assert pace.run([*args, "--allow-subq"]) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == DECISION.reason
+
+    # Unconfigured/unavailable or unknown worker readiness fails closed; explicit disabled still honors active pools.
+    invalid = dict.fromkeys(poolguard.WORKER_POOLS, poolguard.Readiness("unavailable", "invalid-runner"))
+    unknown_one = {**ready, "agy-gemini": poolguard.Readiness("unknown", "stale-health")}
+    disabled_one = {**ready, "agy-sonnet-3p": poolguard.DISABLED}
     with patch.object(multipool, "collect_pool_readings", return_value=_exhausted_readings()):
-        assert pace.run(args) == 0
-        assert json.loads(capsys.readouterr().out)["reason"] == "no-eligible-pool"
-        assert pace.run([*args, "--allow-subq"]) == 0
-        assert json.loads(capsys.readouterr().out)["reason"] == DECISION.reason
+        for state, expected in (
+            (invalid, "no-eligible-pool"),
+            (unknown_one, "no-eligible-pool"),
+            (disabled_one, DECISION.reason),
+        ):
+            with patch.object(poolguard, "pool_readiness", return_value=state):
+                assert pace.run([*args, "--allow-subq"]) == 0
+                assert json.loads(capsys.readouterr().out)["reason"] == expected
