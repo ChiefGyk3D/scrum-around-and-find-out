@@ -2683,11 +2683,10 @@ def _agy_dispatch_input(tool: str, args: dict[str, Any], host_model: str | None 
 AGY_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code work"
 
 
-@pytest.mark.parametrize("kind", ["browser", "research"])
 @pytest.mark.parametrize("outage", [False, True])
-def test_gui_research_brief(kind: str, outage: bool) -> None:
+def test_gui_research_brief(outage: bool) -> None:
     inputs = _agy_dispatch_input(
-        "invoke_subagent", {"Prompt": "Read the page", "Model": "gemini-2.5-flash", "TypeName": kind}
+        "invoke_subagent", {"Prompt": "Read the page", "Model": "gemini-2.5-flash", "TypeName": "browser"}
     )
     verdict = safo_hooks.check_dispatch(
         parse_agents(agents_dict()),
@@ -2702,6 +2701,18 @@ def test_gui_research_brief(kind: str, outage: bool) -> None:
     assert not verdict.local_step and not verdict.na
 
 
+def test_antigravity_research_dispatch_requires_audited_marker_not_gui_waiver() -> None:
+    inputs = _agy_dispatch_input(
+        "invoke_subagent",
+        {"Prompt": "local-llm: n/a - audit\nRead the page", "Model": "gemini-2.5-flash", "TypeName": "research"},
+    )
+    verdict = safo_hooks.check_dispatch(
+        parse_agents(agents_dict()), inputs, True, lambda _: "closed", client="antigravity-cli"
+    )
+    assert verdict.rules == ("no-issue",)
+    assert safo_hooks.decide(verdict, "block") == "deny"
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -2709,6 +2720,7 @@ def test_gui_research_brief(kind: str, outage: bool) -> None:
         {"subagent_type": None},
         {"subagent_type": ["browser"]},
         {"subagent_type": "Browser"},
+        {"subagent_type": "research"},
         {"subagent_type": "research "},
         {"subagent_type": "self", "description": "browser"},
         {"subagent_type": "implementer", "description": "research"},
@@ -2739,7 +2751,6 @@ def test_gui_research_requires_trusted_client() -> None:
     assert safo_hooks.decide(verdict, "block") == "deny"
 
 
-@pytest.mark.parametrize("kind", ["browser", "research"])
 @pytest.mark.parametrize(
     ("line", "rule"),
     [
@@ -2762,10 +2773,10 @@ def test_gui_research_requires_trusted_client() -> None:
         ("issue: o/r#1", "issue-unusable"),
     ],
 )
-def test_gui_research_validates_supplied_tracking(kind: str, line: str, rule: str) -> None:
+def test_gui_research_validates_supplied_tracking(line: str, rule: str) -> None:
     data = agents_dict()
     data["hooks"]["tracking_repos"] = ["o/r"]
-    inputs = {"prompt": f"Read the page\n{line}", "model": "gemini-3-pro", "subagent_type": kind}
+    inputs = {"prompt": f"Read the page\n{line}", "model": "gemini-3-pro", "subagent_type": "browser"}
     verdict = safo_hooks.check_dispatch(parse_agents(data), inputs, True, lambda _: "closed", client="antigravity-cli")
     assert verdict.rules == (rule,)
     assert safo_hooks.decide(verdict, "block") == "deny"
@@ -2814,7 +2825,7 @@ def test_gui_research_requires_unambiguous_configured_gemini_model() -> None:
 @pytest.mark.parametrize(("floor", "rule"), [("token", safo_hooks.APPROVAL), ("invalid", "approval-unavailable")])
 def test_gui_research_keeps_model_gate(monkeypatch: pytest.MonkeyPatch, floor: str, rule: str) -> None:
     monkeypatch.setattr(safo_hooks, "approval_policy", lambda: (floor, frozenset({"gemini-2.5-flash"})))
-    inputs = {"prompt": "Read the page", "model": "gemini-2.5-flash", "subagent_type": "research"}
+    inputs = {"prompt": "Read the page", "model": "gemini-2.5-flash", "subagent_type": "browser"}
     verdict = safo_hooks.check_dispatch(
         parse_agents(agents_dict()), inputs, True, lambda _: "open", client="antigravity-cli"
     )
@@ -3158,3 +3169,87 @@ def test_antigravity_nested_model_denials(models: object) -> None:
     verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
     assert safo_hooks.decide(verdict, "warn") == "deny"
     assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defenses(
+    _private_home: Path, agents: Path
+) -> None:
+    """Issue #1209: Antigravity `TypeName=research` with audited marker passes; write-capable/spoofed fail closed."""
+    from safo import agyhook, guardlog
+    from safo.context import LocalContext
+    from safo.guard import scan
+    from safo.modes.hooks import run_guard
+
+    set_mode(_private_home, "block")
+    set_probe(_private_home, reachable=False, agents=agents)
+    ro_prompt = "issue: n/a - read-only inspection\nlocal-llm: n/a - initial inspection\nInspect repo."
+
+    def run_agy_invoke(args: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        payload = {
+            "hookEventName": "PreToolUse",
+            "conversationId": "session-a",
+            "toolCall": {"name": "invoke_subagent", "args": args},
+            "modelName": "gemini-2.5-flash",
+        }
+        event = agyhook.translate_payload("pre-tool", payload, {})
+        assert event is not None
+        flags = scan(["--host-client", "antigravity-cli", "--agents", str(agents)])
+        output = io.StringIO()
+        ctx = LocalContext(output, {"HOME": str(_private_home), "PATH": ""}, NOW, stdin=io.StringIO(json.dumps(event)))
+        assert run_guard(ctx, flags) == 0
+        return output.getvalue(), read_log(_private_home)
+
+    # Valid read-only `research` subagent with audited marker passes and records read_only_issue_exempt=True.
+    out, log = run_agy_invoke(
+        {"TypeName": "research", "Role": "Inspector", "Model": "gemini-2.5-flash", "Prompt": ro_prompt}
+    )
+    assert not out or "permissionDecision" not in json.loads(out).get("hookSpecificOutput", {})
+    assert log[-1]["decision"] == "allow"
+    assert log[-1]["read_only_issue_exempt"] is True
+    assert guardlog.valid_record(log[-1])
+
+    # Read-only `research` subagent missing the explicit marker fails closed.
+    out_missing, log_missing = run_agy_invoke(
+        {
+            "TypeName": "research",
+            "Role": "Inspector",
+            "Model": "gemini-2.5-flash",
+            "Prompt": "local-llm: n/a - audit\nInspect.",
+        }
+    )
+    assert json.loads(out_missing)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert log_missing[-1]["rules"] == ["no-issue"]
+    assert "read_only_issue_exempt" not in log_missing[-1]
+
+    # Adversarial bypasses: write-capable `self` with spoofed Role="research", case-tricked `Research`,
+    # and cross-client `Explore`.
+    for bad_args in (
+        {"TypeName": "self", "Role": "research", "Model": "gemini-2.5-flash", "Prompt": ro_prompt},
+        {"TypeName": "Research", "Role": "research", "Model": "gemini-2.5-flash", "Prompt": ro_prompt},
+        {"TypeName": "Explore", "Role": "Inspector", "Model": "gemini-2.5-flash", "Prompt": ro_prompt},
+        {"Role": "research", "Model": "gemini-2.5-flash", "Prompt": ro_prompt},
+    ):
+        out_bad, log_bad = run_agy_invoke(bad_args)
+        assert json.loads(out_bad)["hookSpecificOutput"]["permissionDecision"] == "deny", bad_args
+        assert log_bad[-1]["rules"] == ["no-issue"], bad_args
+        assert "read_only_issue_exempt" not in log_bad[-1], bad_args
+
+    # Multi-agent workflow scripts (`extra_models`) never get read-only exemption even if subagent_type is injected.
+    doc = parse_agents(agents_dict())
+    wf_verdict = safo_hooks.check_dispatch(
+        doc,
+        {
+            "prompt": ro_prompt,
+            "model": "gemini-2.5-flash",
+            "subagent_type": "research",
+            "extra_models": ["gemini-2.5-flash"],
+        },
+        True,
+        lambda ref: "open",
+        client="antigravity-cli",
+    )
+    assert "no-issue" in wf_verdict.rules and wf_verdict.read_only_issue_exempt is False
+
+    # guardlog.valid_record rejects non-boolean read_only_issue_exempt values.
+    bad_row = {**log[-1], "read_only_issue_exempt": "yes"}
+    assert not guardlog.valid_record(bad_row)

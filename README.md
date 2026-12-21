@@ -135,6 +135,7 @@ for the owner's OK; that is why these stay separate entry points.
 
 | Command | Does |
 |---|---|
+| `safo-mem` | Appends notes to a local trust zone, searches them on demand and verifies the history. See [Local memory](docs/mem.md). |
 | `safo-pace` | Prints the weekly pace routing mode (`normal`, `shift`, `lean`, `hard`, `lockdown` or `unknown`) on one line from the local Claude usage cache, or inspects Codex/Antigravity usage (`--client`) and balances across pools (`--balance`). No network; always exits 0, so a broken reader never blocks a caller. `--json` prints the decision as an object. See [`docs/pace.md`](docs/pace.md) and [`docs/multipool-pace.md`](docs/multipool-pace.md) |
 | `safo-codex-run` | Runs one Codex command per task class (`implementer`, `review`, `copy`, `security`) from a prompt file, with the model, sandbox and working root fixed in code and the worktree checked first. Stops with exit 2 and no Codex call on the first refusal. See [`docs/codex-run.md`](docs/codex-run.md) |
 | `safo-wait-ci <owner/repo> <pr\|sha>` | Read-only wait for CI on a pull request, or on a 40-hex commit that is the head of exactly one open pull request. Prints one result line. It is the same engine as `safo-ship` without the merge. See [`docs/ship.md`](docs/ship.md) |
@@ -240,6 +241,7 @@ replaced are gone.
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
 - [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
 - [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
+- [Podman isolation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-isolation): `safo-podman-check` and Tier-2 rootless Podman worker isolation ([`docs/podman-isolation.md`](docs/podman-isolation.md))
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
 - [Board](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Board)
@@ -259,6 +261,7 @@ replaced are gone.
 - [Audit chain](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Audit-chain) ([docs/audit-chain.md](docs/audit-chain.md))
 - [Security-findings](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Security-findings)
 - [Orchestrator](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Orchestrator)
+- [Local memory](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Mem)
 - [Exemptions](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Exemptions)
 - [Sprint plan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Sprint-plan)
 - [Claude-run](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Claude-run): `safo-claude-run`, standalone headless Claude Code worker runner
@@ -296,6 +299,7 @@ replaced are gone.
 - [Key approval rollout](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-apply): applying the policy
 - [Key management](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Wiki-key-management): enrolling, revoking and recovering hardware keys
 - [Key approval recovery](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-recovery): recover lost keys and access
+- [Git hardening](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Git-hardening): running git on a checkout you do not trust (the safegit module)
 - [Changelog](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/CHANGELOG): changes by release
 - [Shared venv](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Shared-venv): `safo-shared-venv`, one read-only, hash-locked venv per lockfile shared by every agent, with its trust boundary.
 - [Brief scan](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Brief-scan): `safo-brief-scan`, a standalone check that scans a brief or report for credentials and private data before it leaves the machine.

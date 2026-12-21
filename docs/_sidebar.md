@@ -38,6 +38,7 @@
 - [safo-claude-run](claude-run.md)
 - [safo-codex-run](codex-run.md)
 - [safo-agy-run](agy-run.md)
+- [Podman isolation](podman-isolation.md)
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
@@ -65,6 +66,7 @@
 
 ## Local and Gemini
 
+- [Local memory](mem.md)
 - [Local LLM](local-llm.md)
 - [Local drafts](local-draft.md)
 - [Local evaluation](local-eval.md)
@@ -110,6 +112,7 @@
 - [Brief scan](brief-scan.md)
 - [Instruction scan](instruction-scan.md)
 - [Pre-clone check](precheck.md)
+- [Git on an untrusted checkout](git-hardening.md)
 
 ## Practice
 

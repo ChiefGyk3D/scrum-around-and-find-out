@@ -38,6 +38,8 @@ The shim supplies Claude-compatible identity fields to guards such as `lead-role
 
 ## Payload translation
 
+For `safo-pool-guard`, the pre-tool shim appends `--host-client antigravity-cli` after validating the guard command. It forwards validated `swarm` dispatches, model switches, and `run_workflow` calls with their native arguments. It also passes through `extra_models` on `invoke_subagent` for the pool check.
+
 - `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
   - `update_focus` requires an exact empty `{}` `args` object in `toolCall`. The adapter classifies any field, missing arguments, or a non-object value as `unknown`. The tool name must match exactly.
   - `search_web` and `read_url_content` are read-only. Native `web_fetch` and `curl` remain unmapped. A `curl` command in `run_command` goes through the shell guards.
@@ -54,13 +56,13 @@ The shim supplies Claude-compatible identity fields to guards such as `lead-role
 
 ### Browser and research dispatches
 
-SAFO waives the required issue reference and local-LLM step only for a trusted Antigravity `invoke_subagent` dispatch with a nonblank `Prompt`, an exact `TypeName` of `browser` or `research`, and an effective concrete Gemini model ID or display name. A missing `Model` or `inherit` resolves to the host model as described below. Unresolved `inherit`, Opus, Fable, cyber-tier targets, and unknown models do not qualify. A `Role` description, a workflow, or a swarm action cannot grant the exemption.
+SAFO waives the required issue reference and local-LLM step only for a trusted Antigravity `invoke_subagent` dispatch with a nonblank `Prompt`, an exact `TypeName` of `browser`, and an effective concrete Gemini model ID or display name. Antigravity `research` dispatches remain governed by the audited read-only issue marker rule (`issue: n/a - <reason>` outside fenced code blocks) and fail closed without an issue reference or audited marker. A missing `Model` or `inherit` resolves to the host model as described below. Unresolved `inherit`, Opus, Fable, cyber-tier targets, and unknown models do not qualify. A `Role` description, a workflow, or a swarm action cannot grant the exemption.
 
 Use a concrete Gemini model ID or display name. The guard rejects extra internal whitespace and the unresolved aliases `pro`, `flash`, and `flash_lite`, including when inherited from the host.
 
-Any `issue:` marker anywhere in the prompt triggers tracking validation, even inside a quote or list. A malformed reference cannot qualify as an omitted reference. SAFO still checks model approvals, pace, and material restrictions. Pool limits and independent external guards still apply.
+Any `issue:` marker anywhere in a `browser` prompt triggers tracking validation, even inside a quote or list. A malformed reference cannot qualify as an omitted reference. SAFO still checks model approvals, pace, and material restrictions. Pool limits and independent external guards still apply.
 
-Configure the external `agent-dispatch-guard` with an absolute path and no arguments. Use a version that accepts `--host-client`. Only for pre-tool dispatches and model switches does the shim append `--host-client antigravity-cli` to verified `safo-guard` and `agent-dispatch-guard` commands. The resolved executable must have the same basename as the requested guard. Neither JSON nor environment variables supply this identity.
+Configure the external `agent-dispatch-guard` with an absolute path and no arguments. Use a version that accepts `--host-client`. For pre-tool dispatches and model switches, the shim appends `--host-client antigravity-cli` to verified `safo-guard` and `agent-dispatch-guard` commands (and to verified `safo-pool-guard` commands on pre-tool events). The resolved executable must have the same basename as the requested guard. Neither JSON nor environment variables supply this identity.
 
 ### Swarm actions
 
@@ -143,7 +145,7 @@ safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
         ]
       },
       {
-        "matcher": "invoke_subagent|run_command",
+        "matcher": "invoke_subagent|swarm|run_workflow|run_command",
         "hooks": [
           {
             "type": "command",
