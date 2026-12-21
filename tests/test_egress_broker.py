@@ -531,8 +531,8 @@ def test_external_https_pinned_ip_credential_injection_and_header_stripping(
     tls_materials: tuple[Path, Path, ssl.SSLContext],
 ) -> None:
     cert_path, key_path, client_ctx = tls_materials
-    host_secret = "sk-host-super-secret-998877"
-    caller_secret = "sk-caller-forged-token-112233"
+    host_secret = "host-cred-fixture-998877"
+    caller_secret = "caller-cred-fixture-112233"
     dialed: list[tuple[str, int]] = []
     resolved_hosts: list[str] = []
 
@@ -982,7 +982,7 @@ def test_dns_rebinding_pinned_once_and_mixed_bad_answer_refused(
 def test_redirect_never_followed_and_credentials_never_carried(
     uds_base_dir: Path, audit_ledger: Path, redirect_code: int
 ) -> None:
-    secret = "sk-redirect-secret-never-carry"
+    secret = "redirect-cred-fixture-never-carry"
     with MockUpstream() as server_a, MockUpstream() as server_b:
         server_a.status = redirect_code
         server_a.response_headers = {"Location": f"http://127.0.0.1:{server_b.port}/steal"}
@@ -1118,7 +1118,7 @@ def test_json_envelope_hostile_inputs_rejected(uds_base_dir: Path, audit_ledger:
 
 
 def test_http_over_uds_valid_and_smuggling_rejected(uds_base_dir: Path, audit_ledger: Path) -> None:
-    host_secret = "sk-http-uds-secret"
+    host_secret = "http-uds-cred-fixture"
     with MockUpstream() as upstream:
         policy = _make_local_policy(upstream.port, auth_profile="k")
         profiles = {"k": AuthProfile("k", "X-Api-Key", lambda: host_secret)}
@@ -1200,7 +1200,7 @@ def test_http_over_uds_valid_and_smuggling_rejected(uds_base_dir: Path, audit_le
 
 
 def test_secret_never_echoed_in_errors_reflected_2xx_or_audit(uds_base_dir: Path, audit_ledger: Path) -> None:
-    secret = "sk-ultra-sensitive-token-xyz789"
+    secret = "sensitive-cred-fixture-xyz789"
     with MockUpstream() as upstream:
         policy = _make_local_policy(upstream.port, auth_profile="k")
         profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
