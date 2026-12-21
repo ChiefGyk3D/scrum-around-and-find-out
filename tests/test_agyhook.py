@@ -7,6 +7,7 @@ import contextlib
 import errno
 import json
 import os
+import selectors
 import shlex
 import signal
 import subprocess
@@ -759,11 +760,18 @@ def test_run_guard_early_cleanup_checks_reservation(
     script = "import time; time.sleep(10)"
     if oversize:
         script = f"print('x' * {agyhook.MAX_STDOUT_BYTES + 1}, flush=True); " + script
-    result = agyhook.run_guard((sys.executable, "-c", script), b"", timeout=5.0 if oversize else 0.1)
-    assert result.oversize is oversize
-    assert result.timed_out is not oversize
-    assert len(checked) == 1
-    assert killed == (checked if reserved else [])
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", script), b"", timeout=5.0 if oversize else 0.1)
+        assert result.oversize is oversize
+        assert result.timed_out is not oversize
+        assert len(checked) == 1
+        assert killed == (checked if reserved else [])
+    finally:
+        if not reserved and checked:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(checked[0], signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(checked[0], 0)
 
 
 def test_run_guard_waitid_retries_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -806,19 +814,159 @@ def test_run_guard_transient_waitid_error_rechecks_only_for_cleanup(monkeypatch:
     assert killed == [checked[0]]
 
 
-def test_run_guard_waitid_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, subprocess, sys\n"
+        "null = subprocess.DEVNULL\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=null, stdout=null, stderr=null)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "sys.exit(0)\n"
+    )
+
+    def broken_waitid(*_args: object) -> None:
+        raise OSError(errno.EIO, "unexpected wait failure")
+
+    monkeypatch.setattr(os, "waitid", broken_waitid)
+    gone = False
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", script, str(pid_file)), b"", timeout=5.0)
+        assert result.returncode is None
+        assert result.exec_error and "waitid" in result.exec_error
+        assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        for _ in range(60):
+            if _exited(pid):
+                gone = True
+                return
+            time.sleep(0.05)
+        pytest.fail(f"grandchild pid {pid} survived persistent waitid error")
+    finally:
+        if not gone and pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_run_guard_waitid_error_unverified_owner_fails_closed_without_kill_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     killed: list[int] = []
 
     def broken_waitid(*_args: object) -> None:
         raise OSError(errno.EIO, "unexpected wait failure")
 
     monkeypatch.setattr(os, "waitid", broken_waitid)
+    monkeypatch.setattr(agyhook, "_is_owned_group_leader", lambda _pid: False)
     monkeypatch.setattr(agyhook, "_kill_group", killed.append)
     result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
     assert result.returncode is None
     assert result.exec_error and "waitid" in result.exec_error
     assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
     assert killed == []
+
+
+def test_run_guard_callable_sigchld_reaper_kills_grandchild_and_restores_handler(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, subprocess, sys\n"
+        "null = subprocess.DEVNULL\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=null, stdout=null, stderr=null)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "print('out')\n"
+        "print('err', file=sys.stderr)\n"
+        "sys.exit(2)\n"
+    )
+    reaped: list[int] = []
+
+    def reaper(_signum: int, _frame: object) -> None:
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            reaped.append(pid)
+
+    previous = signal.signal(signal.SIGCHLD, reaper)
+    gone = False
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", script, str(pid_file)), b"", timeout=5.0)
+        assert signal.getsignal(signal.SIGCHLD) is reaper
+        assert reaped == []
+        assert result == agyhook.GuardResult(returncode=2, stdout=b"out\n", stderr=b"err\n")
+        assert agyhook.translate_pre_tool_result(result, silent_allow=True) == {
+            "decision": "deny",
+            "reason": agyhook.FIXED_DENY_REASON,
+        }
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        for _ in range(60):
+            if _exited(pid):
+                gone = True
+                return
+            time.sleep(0.05)
+        pytest.fail(f"grandchild pid {pid} survived guard exit under callable SIGCHLD reaper")
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+        if not gone and pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_run_guard_unrestorable_sigchld_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(signal, "getsignal", lambda _sig: None)
+    result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error == "cannot reset SIGCHLD"
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+
+
+def test_run_guard_selector_construction_failure_kills_guard_and_grandchild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "pids.txt"
+    script = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "null = subprocess.DEVNULL\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=null, stdout=null, stderr=null)\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n{child.pid}\\n', encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    )
+
+    def failing_selector() -> selectors.BaseSelector:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if pid_file.exists() and len(pid_file.read_text(encoding="utf-8").splitlines()) == 2:
+                break
+            time.sleep(0.02)
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(selectors, "DefaultSelector", failing_selector)
+    pids: list[int] = []
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", script, str(pid_file)), b"", timeout=5.0)
+        assert result.returncode is None
+        assert result.exec_error == "guard selector unavailable"
+        assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+        assert pid_file.exists(), "guard and grandchild should have started before selector failure"
+        pids = [int(line) for line in pid_file.read_text(encoding="utf-8").splitlines()]
+        assert len(pids) == 2
+        for pid in pids:
+            for _ in range(60):
+                if _exited(pid):
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"pid {pid} survived selector construction failure")
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_run_command_background_detection_and_translation(tmp_path: Path) -> None:

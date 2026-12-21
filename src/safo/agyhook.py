@@ -765,6 +765,42 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
+def _is_owned_group_leader(pid: int) -> bool:
+    """Confirm `pid` is still our unreaped child process-group leader without reaping it.
+
+    Used only for group cleanup when `os.waitid` fails with a non-ECHILD error (never to
+    authorize a guard result). On Linux, `/proc/<pid>/stat` stays readable for both running
+    children and unreaped zombies; matching ppid, pgrp, and sid confirms the PID has not been
+    reaped and reused by an unrelated process.
+    """
+    if sys.platform == "linux":
+        try:
+            data = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        else:
+            tail = data.rsplit(b")", 1)
+            if len(tail) != 2:
+                return False
+            fields = tail[1].split()
+            if len(fields) < 4:
+                return False
+            try:
+                ppid = int(fields[1])
+                pgrp = int(fields[2])
+                sid = int(fields[3])
+            except ValueError:
+                return False
+            return ppid == os.getpid() and pgrp == pid and sid == pid
+    try:
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        return False
+    return waited == 0
+
+
 def _wait_unreaped(pid: int, deadline: float) -> tuple[int | None, bool]:
     """Wait for child `pid` to exit without reaping it, so its PID/PGID cannot be reused yet.
 
@@ -807,21 +843,37 @@ def run_guard(
     """
     if timeout <= 0:
         return GuardResult(returncode=None, stdout=b"", stderr=b"", timed_out=True)
-    # An inherited SIG_IGN would auto-reap the leader and discard its exit status.
-    ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
-    if ignored:
+    # An inherited SIG_IGN or reaping callable handler could auto-reap the leader and discard its exit status.
+    previous = signal.getsignal(signal.SIGCHLD)
+    reset_sigchld = previous != signal.SIG_DFL
+    if reset_sigchld:
+        if previous != signal.SIG_IGN and not callable(previous):
+            return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="cannot reset SIGCHLD")
         try:
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="cannot reset SIGCHLD")
     try:
         return _run_guard(argv, stdin_bytes, timeout, env)
     finally:
-        if ignored:
-            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        if reset_sigchld:
+            signal.signal(signal.SIGCHLD, previous)
 
 
 def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: Mapping[str, str] | None) -> GuardResult:
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    oversize = False
+    wait_for_exit = False
+    exec_error: str | None = None
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_len = 0
+    stderr_len = 0
+    stdin_view = memoryview(stdin_bytes)
+    stdin_offset = 0
+    selector: selectors.BaseSelector | None = None
+
     try:
         proc = subprocess.Popen(  # noqa: S603 - explicit guard argv list, never a shell
             list(argv),
@@ -835,109 +887,109 @@ def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: M
     except OSError:
         return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="guard binary could not be executed")
 
-    deadline = time.monotonic() + timeout
-    timed_out = False
-    oversize = False
-    wait_for_exit = False
-    exec_error = None
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_len = 0
-    stderr_len = 0
-    stdin_view = memoryview(stdin_bytes)
-    stdin_offset = 0
-
-    selector = selectors.DefaultSelector()
     try:
         if proc.stdin is None or proc.stdout is None or proc.stderr is None:
-            return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="guard pipes unavailable")
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            os.set_blocking(pipe.fileno(), False)
-
-        if stdin_bytes:
-            selector.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+            exec_error = "guard pipes unavailable"
         else:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
+            try:
+                selector = selectors.DefaultSelector()
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    os.set_blocking(pipe.fileno(), False)
 
-        selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-        selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+                if stdin_bytes:
+                    selector.register(proc.stdin, selectors.EVENT_WRITE, data="stdin")
+                else:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
 
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            events = selector.select(timeout=remaining)
-            if not events:
-                if time.monotonic() >= deadline:
+                selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+                selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+            except OSError:
+                exec_error = "guard selector unavailable"
+
+        if exec_error is None and selector is not None:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     timed_out = True
                     break
-                continue
-            for key, _ in events:
-                tag = key.data
-                if tag == "stdin":
-                    try:
-                        written = os.write(key.fd, stdin_view[stdin_offset:])
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stdin.close()
-                        continue
-                    stdin_offset += written
-                    if stdin_offset >= len(stdin_bytes):
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stdin.close()
-                elif tag == "stdout":
-                    try:
-                        chunk = os.read(key.fd, 65_536)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stdout.close()
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stdout.close()
-                        continue
-                    stdout_len += len(chunk)
-                    if stdout_len > MAX_STDOUT_BYTES:
-                        oversize = True
+                events = selector.select(timeout=remaining)
+                if not events:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
                         break
-                    stdout_chunks.append(chunk)
-                elif tag == "stderr":
-                    try:
-                        chunk = os.read(key.fd, 65_536)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stderr.close()
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        with contextlib.suppress(OSError):
-                            proc.stderr.close()
-                        continue
-                    stderr_len += len(chunk)
-                    if stderr_len > MAX_STDERR_BYTES:
-                        oversize = True
-                        break
-                    stderr_chunks.append(chunk)
-            if oversize:
-                break
+                    continue
+                for key, _ in events:
+                    tag = key.data
+                    if tag == "stdin":
+                        try:
+                            written = os.write(key.fd, stdin_view[stdin_offset:])
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            selector.unregister(key.fileobj)
+                            if proc.stdin is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stdin.close()
+                            continue
+                        stdin_offset += written
+                        if stdin_offset >= len(stdin_bytes):
+                            selector.unregister(key.fileobj)
+                            if proc.stdin is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stdin.close()
+                    elif tag == "stdout":
+                        try:
+                            chunk = os.read(key.fd, 65_536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            selector.unregister(key.fileobj)
+                            if proc.stdout is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stdout.close()
+                            continue
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            if proc.stdout is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stdout.close()
+                            continue
+                        stdout_len += len(chunk)
+                        if stdout_len > MAX_STDOUT_BYTES:
+                            oversize = True
+                            break
+                        stdout_chunks.append(chunk)
+                    elif tag == "stderr":
+                        try:
+                            chunk = os.read(key.fd, 65_536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            selector.unregister(key.fileobj)
+                            if proc.stderr is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stderr.close()
+                            continue
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            if proc.stderr is not None:
+                                with contextlib.suppress(OSError):
+                                    proc.stderr.close()
+                            continue
+                        stderr_len += len(chunk)
+                        if stderr_len > MAX_STDERR_BYTES:
+                            oversize = True
+                            break
+                        stderr_chunks.append(chunk)
+                if oversize:
+                    break
 
-        wait_for_exit = not (timed_out or oversize)
+            wait_for_exit = not (timed_out or oversize)
     finally:
-        with contextlib.suppress(Exception):
-            selector.close()
+        if selector is not None:
+            with contextlib.suppress(Exception):
+                selector.close()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 with contextlib.suppress(OSError):
@@ -949,27 +1001,34 @@ def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: M
         try:
             returncode, pid_reserved = _wait_unreaped(proc.pid, deadline if wait_for_exit else time.monotonic())
         except OSError as err:
-            exec_error = f"guard waitid failed (errno {err.errno})"
+            if exec_error is None:
+                exec_error = f"guard waitid failed (errno {err.errno})"
             # A fresh nonblocking ownership check can recover group cleanup only.
             # Never retry a lost reservation or use a retry to authorize the action.
             if err.errno != errno.ECHILD:
                 with contextlib.suppress(OSError):
                     _, pid_reserved = _wait_unreaped(proc.pid, time.monotonic())
+                if not pid_reserved:
+                    pid_reserved = _is_owned_group_leader(proc.pid)
         else:
             if not pid_reserved:
-                exec_error = "guard exit status unknown (ECHILD)"
+                if exec_error is None:
+                    exec_error = "guard exit status unknown (ECHILD)"
             elif wait_for_exit and returncode is None:
                 timed_out = True
         if pid_reserved:
             _kill_group(proc.pid)
-        if timed_out or oversize or proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=2.0)
+            if timed_out or oversize or exec_error is not None or returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2.0)
+        else:
+            with contextlib.suppress(Exception):
+                proc.poll()
 
     return GuardResult(
-        returncode=None if (timed_out or oversize or exec_error) else returncode,
+        returncode=None if (timed_out or oversize or exec_error is not None) else returncode,
         exec_error=exec_error,
         stdout=b"".join(stdout_chunks),
         stderr=b"".join(stderr_chunks),
