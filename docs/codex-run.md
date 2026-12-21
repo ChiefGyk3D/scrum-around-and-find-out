@@ -25,7 +25,8 @@ What is checked and closed:
 - `--class implementer` strictly requires a linked git worktree (`.git` is a plain file pointing to
   `<main>/.git/worktrees/<name>`). Read-only `--class review` also accepts a verified clean standalone clone at or
   below `~/.local/share/<name>-dev/agents/<id>` (direct non-symlink path with no `..`, trusted directory chain, real
-  `.git` directory without `commondir`, inert git config, and a clean working tree verified through sealed status).
+  `.git` directory without `commondir`, inert git config, and a clean working tree including checked-out submodules
+  verified through sealed status with a bounded index copy).
   Standalone clones outside `agents/<id>` (such as `~/.local/share/<name>-dev/repo` or `.claude/worktrees/`), dirty
   standalone clones, and symlinks are refused.
 - The repository config, and the config of every submodule (nested ones too, to a fixed depth), may set only keys on an

@@ -156,6 +156,7 @@ DAYBREAK_TIER = "daybreak_blue"
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 3600
 MAX_PROMPT_BYTES = 512 * 1024
+MAX_INDEX_BYTES = 64 * 1024 * 1024
 MAX_ATTACHMENTS = 16
 MAX_EVENT_LINE = 4 * 1024 * 1024  # longest event line read whole; a longer one is read in pieces and not parsed
 FILTER_PHRASE = "flagged for possible cybersecurity risk"
@@ -960,8 +961,18 @@ def _sealed_status(git: str, home: str, root: str, gitdir: str) -> str:
             idx_st = os.fstat(index_fd)
             if not stat.S_ISREG(idx_st.st_mode) or idx_st.st_uid != os.geteuid():
                 raise CodexRunError("the worktree's index is not a regular file we own; nothing was run")
+            if idx_st.st_size > MAX_INDEX_BYTES:
+                raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
+            remaining = MAX_INDEX_BYTES
             with os.fdopen(os.dup(index_fd), "rb") as src, open(os.path.join(scratch, "index"), "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while True:
+                    chunk = src.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > remaining:
+                        raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
         except OSError:
             raise CodexRunError("the worktree's index could not be read; nothing was run") from None
         finally:
@@ -988,6 +999,76 @@ def _sealed_status(git: str, home: str, root: str, gitdir: str) -> str:
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _submodule_entries(git: str, home: str, folder: str) -> list[tuple[str, str]]:
+    """(folder_path, gitlink_sha) for every gitlink (mode 160000) in `folder`'s index."""
+    raw = _git(git, home, folder, "ls-files", "--stage", "-z", errors="surrogateescape")
+    found: list[tuple[str, str]] = []
+    for entry in raw.split("\0"):
+        meta, sep, name = entry.partition("\t")
+        if sep and meta.startswith("160000 ") and name:
+            parts = meta.split()
+            if len(parts) < 2 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", parts[1]):
+                raise CodexRunError("a submodule index entry is malformed; nothing was run")
+            found.append((os.path.join(folder, name), parts[1]))
+    return found
+
+
+def _check_standalone_submodules_clean(git: str, home: str, root: str, root_gitdir: str, depth: int = 0) -> None:
+    """Verify checked-out submodules inside a standalone clone have clean working trees and match their gitlink
+    commits, using sealed status so submodule config is never trusted after the config check."""
+    entries = _submodule_entries(git, home, root)
+    if depth >= MAX_SUBMODULE_DEPTH:
+        if entries:
+            raise CodexRunError("the standalone clone nests submodules too deeply to verify; nothing was run")
+        return
+    real_root = os.path.realpath(root)
+    for folder, expected_sha in entries:
+        if os.path.islink(folder):
+            raise CodexRunError("a submodule path is a symbolic link; nothing was run")
+        if not os.path.lexists(folder):
+            continue
+        if not os.path.isdir(folder):
+            raise CodexRunError("a submodule path is not a folder; nothing was run")
+        real_sub = os.path.realpath(folder)
+        if real_sub != os.path.join(real_root, os.path.relpath(folder, root)):
+            raise CodexRunError(
+                "a submodule folder resolves outside its place in the standalone clone; nothing was run"
+            )
+        try:
+            contents = os.listdir(real_sub)
+        except OSError:
+            raise CodexRunError("a submodule folder cannot be inspected; nothing was run") from None
+        if not contents:
+            continue
+        sub_marker = os.path.join(real_sub, ".git")
+        if not os.path.lexists(sub_marker) or os.path.islink(sub_marker):
+            raise CodexRunError(
+                "a non-empty submodule directory in the standalone clone has no trusted .git entry; nothing was run"
+            )
+        sub_top = os.path.realpath(_git(git, home, real_sub, "rev-parse", "--show-toplevel").strip())
+        if sub_top != real_sub:
+            raise CodexRunError("a submodule folder is not the top of its git worktree; nothing was run")
+        sub_gitdir = os.path.realpath(
+            _git(git, home, real_sub, "rev-parse", "--path-format=absolute", "--git-dir").strip()
+        )
+        if not _under(sub_gitdir, root_gitdir) and sub_gitdir != os.path.join(real_sub, ".git"):
+            raise CodexRunError("a submodule's git directory resolves outside the standalone clone; nothing was run")
+        _trusted_chain(sub_gitdir, "git directory", worktree=True, home=home)
+        sub_head = _git(git, home, real_sub, "rev-parse", "--verify", "HEAD").strip()
+        if sub_head != expected_sha:
+            raise CodexRunError(
+                "a submodule in the standalone clone is checked out at a different commit than the index; "
+                "standalone review targets must be clean; nothing was run"
+            )
+        sub_dirty = _dirty_paths(_sealed_status(git, home, real_sub, sub_gitdir))
+        if sub_dirty:
+            raise CodexRunError(
+                f"a submodule in the standalone clone has {len(sub_dirty)} uncommitted or untracked path(s) "
+                f"(first: {output.line(sub_dirty[0][:80])}); standalone review targets must be clean; nothing was run"
+            )
+        _check_standalone_submodules_clean(git, home, real_sub, root_gitdir, depth + 1)
 
 
 def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -> str:
@@ -1058,6 +1139,8 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
                 f"the worktree has {len(loose)} uncommitted path(s) not named with --allow-dirty "
                 f"(first: {output.line(loose[0][:80])}); commit, stash or name them; nothing was run"
             )
+        if standalone:
+            _check_standalone_submodules_clean(git, home, real, gitdir)
     return real
 
 

@@ -2592,3 +2592,53 @@ def test_diagnostic_path_hides_unrelated_ancestors_and_sanitizes_control_chars(t
     bad = str(home / "bad\n::error::dir")
     formatted = codexrun._diagnostic_path(bad, bad, str(home))
     assert "\n" not in formatted and "::" not in formatted and formatted.startswith("~/bad")
+
+
+def test_review_standalone_clone_submodule_cleanliness(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-sub" / "repo")
+    upstream = tmp_path / "ext-sub-upstream"
+    make_repo(upstream, {"s.txt": "clean\n"})
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add sub")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    # Clean initialized submodule passes
+    assert _run_on_target(world, "review", clone) == 0
+    # Modified tracked file inside submodule is refused
+    (clone / "sub" / "s.txt").write_text("dirty\n")
+    assert _run_on_target(world, "review", clone) == 2
+    git(clone / "sub", "checkout", "--", "s.txt")
+    # Untracked file inside submodule is refused
+    (clone / "sub" / "extra.txt").write_text("untracked\n")
+    assert _run_on_target(world, "review", clone) == 2
+    (clone / "sub" / "extra.txt").unlink()
+    # Submodule moved to a different commit than superproject index is refused
+    (clone / "sub" / "s.txt").write_text("new commit\n")
+    git(clone / "sub", "add", "s.txt")
+    git(clone / "sub", "commit", "-q", "-m", "advance sub")
+    assert _run_on_target(world, "review", clone) == 2
+    # Empty uninitialized submodule dir is accepted, but dropping a file inside it is refused
+    shutil.rmtree(clone / "sub")
+    (clone / "sub").mkdir(mode=0o700)
+    assert _run_on_target(world, "review", clone) == 0
+    (clone / "sub" / "stray.txt").write_text("stray\n")
+    assert _run_on_target(world, "review", clone) == 2
+
+
+def test_sealed_status_refuses_oversized_index(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-bigidx" / "repo")
+    index_size = (clone / ".git" / "index").stat().st_size
+    assert index_size > 16
+    monkeypatch.setattr(codexrun, "MAX_INDEX_BYTES", 16)
+    refused(world, _run_on_target(world, "review", clone))
+    # Also test streaming cap when st_size appears small but more bytes are read
+    real_fstat = os.fstat
+
+    def small_size_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_size == index_size:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 8, 0, 0, 0))
+        return st
+
+    monkeypatch.setattr(os, "fstat", small_size_fstat)
+    refused(world, _run_on_target(world, "review", clone))
