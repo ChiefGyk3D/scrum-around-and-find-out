@@ -1035,6 +1035,13 @@
    "expect": "deny",
    "why": "brace expansion disguised with a dict-like first item stays blocked (#1211)",
    "text": "{\"a\":1,--paid} --cap 1\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-compact-dict-at-command-position",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "unspaced compact dict word at command position brace-expands in bash and stays blocked beside --paid (#1211)",
+   "text": "{\"a\":1,\"b\":2} --paid\n{PUBLIC}\n"
   }
  ]
 }

@@ -5,6 +5,8 @@ keeping real safo gemini / safo-gemini paid and private invocations strictly blo
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from safo.gemini import PaidOnlyThroughBroker
@@ -12,6 +14,7 @@ from safo.geminibrief import (
     GEMINI_MATERIAL,
     GEMINI_PAID,
     _brace_list,
+    _brace_list_prose,
     _expansion_at_command,
     _has_concealing_escape,
     _has_gemini_word,
@@ -114,13 +117,19 @@ def test_has_concealing_escape_blocks_ascii_homoglyphs_invisibles_and_ansi_c() -
 
 # -- 3. Regression tests: Python / JSON dict literals in _brace_list and briefs ---------------------------------------
 
-PYTHON_DICT_LITERALS = [
+SPACED_PYTHON_DICT_LITERALS = [
     '{"a": 1, "b": 2}',
     "{'a': 1, 'b': 2}",
-    '{"a":1,"b":2}',
-    "{'a':1,'b':2}",
     '{"status": "ok", "items": [1, 2]}',
     '{"outer": {"x": 1, "y": 2}, "b": 3}',
+    '{"a": 1, "b": "x}y"}',
+    '{"a": "x\\"y", "b": 2}',
+    '{"a":"foo,bar"}',
+]
+
+COMPACT_PYTHON_DICT_LITERALS = [
+    '{"a":1,"b":2}',
+    "{'a':1,'b':2}",
     '{"outer":{"x":1,"y":2},"b":3}',
     '{"outer":{"x":1,"y":2}}',
     '{"a":{},"b":2}',
@@ -128,16 +137,78 @@ PYTHON_DICT_LITERALS = [
     '{"a":"1..2","b":"3"}',
     '{1:"a",2:"b"}',
     '{"a":True,"b":False,"c":None}',
-    '{"a": 1, "b": "x}y"}',
     '{"a":"x}y","b":"z"}',
-    '{"a": "x\\"y", "b": 2}',
 ]
 
 
-@pytest.mark.parametrize("literal", PYTHON_DICT_LITERALS)
-def test_brace_list_allows_python_dict_literals(literal: str) -> None:
+def _bash_words(snippet: str) -> list[str]:
+    """Run real /bin/bash to observe how bash tokenizes and brace-expands `snippet`."""
+    done = subprocess.run(  # noqa: S603 - system bash on fixed test literals, no network
+        ["/bin/bash", "-c", f"printf '%s\\0' {snippet}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return done.stdout.split("\0")[:-1]
+
+
+@pytest.mark.parametrize("literal", SPACED_PYTHON_DICT_LITERALS)
+def test_brace_list_allows_spaced_and_non_expanding_dict_literals(literal: str) -> None:
     assert not _brace_list(literal), literal
     assert not _expansion_at_command(literal), literal
+
+
+@pytest.mark.parametrize("literal", COMPACT_PYTHON_DICT_LITERALS)
+def test_compact_dict_literals_match_bash_strictly_and_are_ignored_only_in_prose_mode(literal: str) -> None:
+    # Default _brace_list follows real bash: unspaced dicts with an unquoted comma brace-expand in bash
+    # (except single-key dicts like {"outer":{"x":1,"y":2}} where only the inner brace expands).
+    assert _brace_list(literal), literal
+    assert _expansion_at_command(literal), literal
+    # Non-command/prose mode ignores standalone compact key:value dicts whose expanded tokens retain ':'.
+    assert not _brace_list_prose(literal), literal
+
+
+def test_brace_list_matches_real_bash_expansion_outcomes() -> None:
+    # Spaced Python dicts do NOT brace-expand in bash (braces stay literal in the resulting tokens).
+    spaced = _bash_words('{"a": 1, "b": 2}')
+    assert spaced == ["{a:", "1,", "b:", "2}"]
+    assert not _brace_list('{"a": 1, "b": 2}')
+
+    # Quoted comma inside a single-key compact dict does NOT brace-expand in bash.
+    quoted_comma = _bash_words('{"a":"foo,bar"}')
+    assert quoted_comma == ["{a:foo,bar}"]
+    assert not _brace_list('{"a":"foo,bar"}')
+
+    # Unspaced compact dict DOES brace-expand in bash into colon-bearing words; default _brace_list catches it,
+    # while command-position `{"a":1,"b":2} --paid` stays blocked and prose-position `Config {"a":1,"b":2} --cap 1`
+    # is allowed.
+    compact = _bash_words('{"a":1,"b":2}')
+    assert compact == ["a:1", "b:2"]
+    assert all(":" in word for word in compact)
+    assert _brace_list('{"a":1,"b":2}')
+    assert GEMINI_PAID in _rules('{"a":1,"b":2} --paid\n' + PUBLIC, prose=True)
+    assert GEMINI_PAID in _rules('{"a":1,"b":2} --paid\n' + PUBLIC, prose=False)
+    assert _rules('Config {"a":1,"b":2} --cap 1', prose=True) == set()
+    assert _rules('Config {"a":1,"b":2} --cap 1', prose=False) == set()
+
+    # Scalar assignment RHS does NOT brace-expand in bash.
+    assigned = subprocess.run(
+        ["/bin/bash", "-c", 'd={"a":1,"b":2}; printf "%s" "$d"'],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert assigned.stdout == "{a:1,b:2}"
+    assert _rules('d={"a":1,"b":2} --paid', prose=True) == set()
+    assert _rules('d={"a":1,"b":2} --paid', prose=False) == set()
+
+    # Quoted spaces and escaped spaces inside braces DO brace-expand in bash and stay blocked.
+    assert _bash_words('{"a b",c}') == ["a b", "c"]
+    assert _brace_list('{"a b",c}')
+    assert _bash_words(r"{a\ b,c}") == ["a b", "c"]
+    assert _brace_list(r"{a\ b,c}")
 
 
 DICT_BRIEFS = [
@@ -147,9 +218,10 @@ DICT_BRIEFS = [
     'Example {"a": 1, "b": 2} for --job 1',
     'Config {"a": 1, "b": 2} and --cap 1',
     '{"a": 1, "b": 2} approve',
-    '{"a":1,"b":2} --paid',
+    '{"a": 1, "b": 2} --paid',
     "{'a': 1, 'b': 2} --paid",
-    "{'a':1,'b':2} --paid",
+    'Config {"a":1,"b":2} --cap 1',
+    "Example {'a':1,'b':2} --paid",
     'Read ~/.gemini/antigravity-cli/brain/abc/x.md and safo\n{"a": 1, "b": 2}',
     'Return {"a":1,"b":2} and pass --cap 1',
     'Return `{"a":1,"b":2}` from safo',
@@ -192,7 +264,9 @@ ADVERSARIAL_PAID_OR_OBFUSCATED = [
     r"No \u2014 here." + "\n" + r"safo \uff47emini ask" + "\n" + PUBLIC,
     r"No \u2014 here." + "\n" + r"safo g\u200bemini ask" + "\n" + PUBLIC,
     r"No \u2014 here." + "\n" + r"safo g\u0435mini ask" + "\n" + PUBLIC,
-    # Brace expansions disguised as Python dicts must still block
+    # Brace expansions disguised as Python dicts (or compact dicts at command position) must still block
+    '{"a":1,"b":2} --paid\n' + PUBLIC,
+    "{'a':1,'b':2} --paid\n" + PUBLIC,
     '{"a":1,--paid} --cap 1\n' + PUBLIC,
     '{"a":1,"--paid"} --cap 1\n' + PUBLIC,
     '{"a":1,"b":sa{f,}o} --paid\n' + PUBLIC,
@@ -249,12 +323,15 @@ def test_brace_list_disguised_attacks_return_true() -> None:
         "{" * 65 + "a" + "}" * 65,
     ):
         assert _brace_list(attack), attack
+        assert _brace_list_prose(attack), attack
 
 
 def test_brace_list_scales_linearly_on_large_dicts_and_unclosed_quotes() -> None:
     def work(size: int) -> None:
         compact = "{" + ",".join(f'"k{i}":{i}' for i in range(size)) + "}"
-        assert not _brace_list(compact)
+        assert not _brace_list_prose(compact)
+        spaced = "{" + ", ".join(f'"k{i}": {i}' for i in range(size)) + "}"
+        assert not _brace_list(spaced)
         unclosed = '"' + "a" * (size * 10) + "{a,b}"
         assert _brace_list(unclosed)
 

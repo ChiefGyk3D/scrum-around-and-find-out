@@ -663,12 +663,16 @@ def _scan_line(
             segments.append(segment)
     risky = any(_core(v) in RISKY_ACTIONS for v in values)
 
+    cmd_brace = "{" in norm and _expansion_at_command(norm)
+
     def _is_wild_token(value: str, raw: str) -> bool:
         if MARKDOWN_WORD.match(value):
             return False
         if any(c in value for c in _SHELL_WILD_PLAIN):
             return True
-        return ("{" in raw or "}" in raw) and _brace_list(raw)
+        if "{" not in raw and "}" not in raw:
+            return False
+        return _brace_list(raw) if cmd_brace else _brace_list_prose(raw)
 
     anchored = {
         segments[i]
@@ -1019,12 +1023,8 @@ _RISK_FLAG = re.compile(
 _BRACE_FRAGMENTS = ("--", "appro", "cap", "paid")
 
 
-def _brace_list(word: str) -> bool:
-    """Whether the word holds a brace expansion bash would perform (`{a,b}` or `{x..y}`, nested too). A `${...}` is a
-    frame of its own, so a comma inside it never makes the braces around it a list and its `}` never closes one.
-    Unquoted whitespace inside `{...}` cannot brace-expand in bash, and standalone Python/JSON dict literals
-    (`{"a": 1, "b": 2}`, `{"a":1,"b":2}`, `{'a':1,'b':2}`) with strict `key: value` entries and no glued prefix or
-    suffix are excluded. One linear pass over the text, no string built; more than 64 levels deep fails closed."""
+def _brace_list_scan(word: str, *, ignore_compact_dict: bool) -> bool:
+    """Single-pass scanner backing `_brace_list` and `_brace_list_prose`."""
     if "{" not in word:
         return False
     # Each frame is [kind, has_sep, has_range, has_space, glued_left, dict_ok, item_state]
@@ -1114,6 +1114,8 @@ def _brace_list(word: str) -> bool:
             frame = frames.pop()
             if frame[0]:
                 if frame[1] and not frame[3]:
+                    if not ignore_compact_dict:
+                        return True
                     nxt = word[i + 1] if i + 1 < n else ""
                     nested_dict_close = (
                         nxt == "}" and bool(frames) and frames[-1][0] and frames[-1][5] and frames[-1][6] == 2
@@ -1169,18 +1171,38 @@ def _brace_list(word: str) -> bool:
     return False
 
 
+def _brace_list(word: str) -> bool:
+    """Whether the word holds a brace expansion bash would perform (`{a,b}` or `{x..y}`, nested too). A `${...}` is a
+    frame of its own, so a comma inside it never makes the braces around it a list and its `}` never closes one.
+    Unquoted whitespace inside `{...}` prevents bash brace expansion, so spaced Python dict literals
+    (`{"a": 1, "b": 2}`) return False, while unspaced dict-shaped words (`{"a":1,"b":2}`) return True because bash
+    brace-expands them into `a:1` and `b:2`. One linear pass over the text, no string built; more than 64 levels deep
+    fails closed."""
+    return _brace_list_scan(word, ignore_compact_dict=False)
+
+
+def _brace_list_prose(word: str) -> bool:
+    """For non-command positions: True when `_brace_list(word)` holds and the expansion is not solely standalone
+    compact `key:value` Python/JSON dict literals (whose bash-expanded words all retain `:` and cannot spell a
+    protected wrapper command or `--` option)."""
+    return _brace_list(word) and _brace_list_scan(word, ignore_compact_dict=True)
+
+
 def _has_brace_word(norm: str) -> bool:
     """A word on the line that bash may brace-expand: an unquoted brace list, or a partly quoted word that holds a
-    real brace list. A word that is one quoted string or a Python/JSON dict literal is not expanded by the shell."""
+    real brace list. A whole-quoted string is not expanded by the shell; in non-command position, standalone compact
+    `key:value` dict literals are excluded because their expanded tokens retain `:`."""
     text = _strip_comment(norm)
     tokens = _lex(text)
     if tokens is None:
         return "{" in norm and _brace_list(norm)
+    cmd_brace = "{" in text and _expansion_at_command(text)
+    check = _brace_list if cmd_brace else _brace_list_prose
     return any(
         not t.op
         and "{" in t.value
         and not (t.quoted and not t.mixed)  # a word that is one quoted string is not brace-expanded
-        and _brace_list(text[t.start : t.end])
+        and check(text[t.start : t.end])
         for t in tokens
     )
 
@@ -1189,7 +1211,7 @@ def _brace_word_risk(low: str) -> bool:
     """For text with no lines (an oversized event): a brace expansion in a word that holds `--`, `appro`, `cap` or
     `paid`, so a risk token could be spelled by it. A word longer than LINE_CAP that holds a brace counts."""
     return any(
-        "{" in word and any(f in word for f in _BRACE_FRAGMENTS) and (len(word) > LINE_CAP or _brace_list(word))
+        "{" in word and any(f in word for f in _BRACE_FRAGMENTS) and (len(word) > LINE_CAP or _brace_list_prose(word))
         for word in low.split()
     )
 
@@ -1220,7 +1242,11 @@ def _risk_line(norm: str, low: str) -> bool:
     anywhere after the first word counts when the line carries an unambiguous flag; a line longer than LINE_CAP is
     judged by the same marks without being read further."""
     code = _strip_comment(norm)
-    if "{" in code and _brace_list(code) and _EXACT_OPTION.search(_strip(code).lower()):
+    if (
+        "{" in code
+        and (_brace_list(code) if _expansion_at_command(code) else _brace_list_prose(code))
+        and _EXACT_OPTION.search(_strip(code).lower())
+    ):
         return True
     if _GEMINI_WORD.search(_strip_dot_gemini_paths(_strip(code).lower())) and _brace_word_risk(code.lower()):
         return True
@@ -1343,11 +1369,13 @@ def _built_spans(text: str) -> list[tuple[int, int, int]]:
     if outer is not None and extra_end:
         spans.append((outer, extra_end, 0))
 
+    cmd_brace = "{" in text and _expansion_at_command(text)
+    check_brace = _brace_list if cmd_brace else _brace_list_prose
     for match in re.finditer(_BRACE_BODY, text):
         if "," in match[1] or ".." in match[1]:
             lo = max(0, match.start() - 1)
             hi = min(len(text), match.end() + 1)
-            if _brace_list(text[lo:hi]):
+            if check_brace(text[lo:hi]):
                 spans.append((match.start(), match.end(), 2))
 
     # Index each run once, including runs shared by two consecutive splices.
