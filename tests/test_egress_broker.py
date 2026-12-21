@@ -2233,13 +2233,27 @@ def test_r2_03_percent_encoded_secret_reflection_blocked_in_body_and_headers(
 def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
     uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Prove conn.request() is serialized with egress_result failure under _audit_lock (zero check-to-send gap)."""
+    """Prove conn.request() is serialized with egress_result failure under _audit_lock after connect() completes."""
     real_append = audit_chain.append
+    real_connect = egress_broker._PinnedHTTPConnection.connect
     real_request = egress_broker._PinnedHTTPConnection.request
     request_calls = 0
+    connect_calls = 0
     req_lock = threading.Lock()
-    b_dialed = threading.Event()
+    b_post_connect = threading.Event()
     a_in_result = threading.Event()
+    b_waiting_on_send_lock = threading.Event()
+
+    def _counting_connect(self: Any) -> None:
+        real_connect(self)
+        with req_lock:
+            nonlocal connect_calls
+            connect_calls += 1
+            idx = connect_calls
+        if idx == 2:
+            # Fires strictly AFTER Request B's conn.connect() succeeds (past connect()'s expiry check).
+            assert a_in_result.wait(timeout=3.0)
+            b_post_connect.set()
 
     def _counting_request(self: Any, *args: Any, **kwargs: Any) -> None:
         with req_lock:
@@ -2247,17 +2261,40 @@ def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
             request_calls += 1
         real_request(self, *args, **kwargs)
 
+    class _ObservedLock:
+        """Wraps a real Lock and signals when a 2nd thread attempts to acquire it while held."""
+
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self._held = False
+            self._meta = threading.Lock()
+
+        def __enter__(self) -> None:
+            with self._meta:
+                contended = self._held
+            if contended and b_post_connect.is_set():
+                b_waiting_on_send_lock.set()
+            self._inner.acquire()
+            with self._meta:
+                self._held = True
+
+        def __exit__(self, *_exc: object) -> None:
+            with self._meta:
+                self._held = False
+            self._inner.release()
+
     def _synchronized_fail_result(
         ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None
     ) -> Any:
         if event == "egress_result":
-            # Hold _audit_lock while Request B reaches the pre-send lock acquisition after connect().
+            # Hold _audit_lock until Request B finishes connect() AND actually reaches _audit_lock before send.
             a_in_result.set()
-            assert b_dialed.wait(timeout=3.0)
-            time.sleep(0.05)
+            assert b_post_connect.wait(timeout=3.0)
+            assert b_waiting_on_send_lock.wait(timeout=3.0)
             raise audit_chain.AuditChainError("simulated closing audit failure")
         return real_append(ledger_path, event, actor, detail)
 
+    monkeypatch.setattr(egress_broker._PinnedHTTPConnection, "connect", _counting_connect)
     monkeypatch.setattr(egress_broker._PinnedHTTPConnection, "request", _counting_request)
     monkeypatch.setattr(audit_chain, "append", _synchronized_fail_result)
 
@@ -2265,20 +2302,6 @@ def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
         upstream.gate = threading.Event()
         policy = _make_local_policy(upstream.port, auth_profile="k", max_in_flight=2)
         profiles = {"k": AuthProfile("k", "Authorization", lambda: "r3-01-cred-value", prefix="Bearer ")}
-        dial_count = 0
-        dial_lock = threading.Lock()
-
-        def _tracking_dial(ip: str, port: int, timeout: float) -> socket.socket:
-            nonlocal dial_count
-            sock = socket.create_connection((ip, port), timeout=timeout)
-            with dial_lock:
-                dial_count += 1
-                idx = dial_count
-            if idx == 2:
-                # Signal once Request B has connected and is about to enter the _audit_lock send gate.
-                assert a_in_result.wait(timeout=3.0)
-                b_dialed.set()
-            return sock
 
         with EgressBroker(
             run_id="run-r3-01",
@@ -2287,8 +2310,8 @@ def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
             audit_ledger=audit_ledger,
             socket_base_dir=uds_base_dir,
             auth_profiles=profiles,
-            dial=_tracking_dial,
         ) as broker:
+            monkeypatch.setattr(broker, "_audit_lock", _ObservedLock())
             assert broker.socket_path is not None
             sock_path = broker.socket_path
             replies: dict[str, dict[str, Any]] = {}
@@ -2329,12 +2352,14 @@ def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
             tb.start()
             assert b_attempted.wait(timeout=3.0)
 
-            # Release Request A -> enters egress_result (holding _audit_lock) -> B connects & waits on _audit_lock
-            # -> A fails & sets _audit_halted -> B wakes, sees _audit_halted, and NEVER invokes conn.request().
+            # Release Request A -> enters egress_result (holding _audit_lock) -> B finishes connect() and blocks
+            # directly on _audit_lock -> A fails & sets _audit_halted -> B wakes, sees _audit_halted, never sends.
             upstream.gate.set()
             ta.join(timeout=4.0)
             tb.join(timeout=4.0)
 
+            assert connect_calls == 2
+            assert b_waiting_on_send_lock.is_set()
             assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
             assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
             assert request_calls == 1
