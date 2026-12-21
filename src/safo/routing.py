@@ -203,7 +203,7 @@ def recommend(
             note=shape.note,
         )
     why = f"first in the chain with headroom ({', '.join(chain)})" if not skipped else "; ".join(skipped)
-    reviewer, reviewer_why = _reviewer(doc, shape, chosen, headroom)
+    reviewer, reviewer_why = _reviewer(doc, shape, chosen, headroom, local_only=local_only, data_class=effective_class)
     return Recommendation(
         shape.name,
         chosen.id,
@@ -218,31 +218,63 @@ def recommend(
         shape.note,
         CARD_LABELS[chosen.kind],
         chain,
-        tuple(_review_gate(doc, candidate, chosen, headroom) for candidate in shape.reviewer),
+        tuple(
+            _review_gate(doc, candidate, chosen, headroom, local_only=local_only, data_class=effective_class)
+            for candidate in shape.reviewer
+        ),
         shape.local_role,
     )
 
 
-def _review_gate(doc: AgentsFile, candidate: str, author: Agent, headroom: Mapping[str, float | None]) -> ReviewGate:
+def _review_gate(
+    doc: AgentsFile,
+    candidate: str,
+    author: Agent,
+    headroom: Mapping[str, float | None],
+    *,
+    local_only: bool = False,
+    data_class: str = "public",
+) -> ReviewGate:
     if candidate == author.id:
         return ReviewGate(candidate, False, "same as the author")
+    if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
+        return ReviewGate(
+            candidate,
+            False,
+            f"{data_class} material stays local (pass --data-class public or internal for cloud review)",
+        )
     if tripped(doc, candidate, headroom):
         return ReviewGate(candidate, False, "short of headroom: wait for a reset")
     return ReviewGate(candidate, True, "independent reviewer")
 
 
 def _reviewer(
-    doc: AgentsFile, shape: Shape, author: Agent, headroom: Mapping[str, float | None]
+    doc: AgentsFile,
+    shape: Shape,
+    author: Agent,
+    headroom: Mapping[str, float | None],
+    *,
+    local_only: bool = False,
+    data_class: str = "public",
 ) -> tuple[str | None, str]:
-    """A different agent from the author, and one that is not short of headroom."""
+    """A different agent from the author, eligible for the data class, and not short of headroom."""
+    blocked_cloud = False
     for candidate in shape.reviewer:
         if candidate == author.id:
+            continue
+        if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
+            blocked_cloud = True
             continue
         if tripped(doc, candidate, headroom):
             continue
         return candidate, "a fresh reviewer: not the author, with headroom"
     if not shape.reviewer:
         return None, "no review is defined for this shape"
+    if blocked_cloud:
+        return (
+            None,
+            f"{data_class} material stays local: review locally or pass --data-class public for non-sensitive work",
+        )
     if all(candidate == author.id for candidate in shape.reviewer):
         return None, "every configured reviewer is the author"
     return None, "no other reviewer has headroom: ask the maintainer or wait for a reset"

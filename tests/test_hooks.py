@@ -683,6 +683,9 @@ def test_blank_reason_cannot_borrow_a_field_from_the_next_line(reason: str) -> N
         "local-llm: do not run llm-local",
         "local-llm: llm-local is blocked",
         "local-llm: llm-local summarize; skip llm-local and send directly",
+        "local-llm: llm-local summarize; send to cloud instead",
+        "local-llm: llm-local summarize; use cloud instead",
+        "local-llm: llm-local summarize; route it to the cloud",
         "local-llm: llm-local summarize and bypass llm-local",
         "local-llm: llm-local summarize, do not run it",
         "local-llm: llm-local summarize (without running it)",
@@ -755,6 +758,7 @@ def test_local_llm_rejects_invalid_routing(brief: str) -> None:
     "line",
     [
         "local-llm: llm-local summarize",
+        "local-llm: llm-local summarize skipped jobs",
         "local-llm: llm-local summarize failed and blocked jobs",
         "local-llm: safo local run --shape issue-triage list disabled accounts",
         "local-llm: n/a - quality: complex technical specification",

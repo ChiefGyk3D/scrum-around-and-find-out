@@ -785,12 +785,13 @@ _LOCAL_NEGATION = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _LOCAL_STEP_SKIP = re.compile(
-    r"\b(?:skip(?:ped|ping)?|bypass(?:ed|ing)?|omit(?:ted|ting)?|avoid(?:ed|ing)?|"
-    r"ignore[ds]?|ignoring|never|don'?t|do[ \t]+not|cannot|can'?t|won'?t|"
+    r"\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|avoid(?:ing)?|"
+    r"ignore|ignoring|never|don'?t|do[ \t]+not|cannot|can'?t|won'?t|"
     r"not[ \t]+(?:use|run|call|invoke|execute)|"
     r"without[ \t]+(?:running|using|calling|invoking|local|llm-local|safo|it|this|that)|"
-    r"instead[ \t]+of[ \t]+(?:local|llm-local|safo)|"
-    r"(?:send|go|route)[ \t]+directly|direct[ \t]+to[ \t]+cloud)\b",
+    r"instead[ \t]*(?:$|[,;.)]|of[ \t]+(?:local|llm-local|safo))|"
+    r"(?:send|go|route|dispatch)[ \t]+(?:it[ \t]+)?(?:directly|to[ \t]+(?:the[ \t]+)?cloud)|"
+    r"(?:use|run)[ \t]+(?:the[ \t]+)?cloud\b|direct[ \t]+to[ \t]+cloud)\b",
     re.IGNORECASE | re.ASCII,
 )
 _LOCAL_CLAUSE_SPLIT = re.compile(r"[;,.\|\(\)]|&&|\|\||[ \t]+--?[ \t]+")

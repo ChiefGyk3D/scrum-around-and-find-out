@@ -72,7 +72,12 @@ def test_an_unknown_shape_lists_the_real_ones() -> None:
 def test_the_local_agent_is_used_when_reachable_and_the_guard_endpoint_is_never_routed_to() -> None:
     r = recommend(DOC, "ci-log-summary", {}, UP)
     assert (r.agent, r.endpoint, r.model) == ("ollama", "instance-a", "small-4b-agent"), "short text: the 4B model"
-    assert r.reviewer == "codex", "Codex reviews the local draft"
+    assert r.reviewer is None and "stays local" in r.reviewer_why, (
+        "private local work does not recommend a cloud reviewer"
+    )
+    assert all(not g.available for g in r.reviews)
+    pub = recommend(DOC, "ci-log-summary", {}, UP, data_class="public")
+    assert pub.reviewer == "codex", "Codex reviews public local drafts"
     assert recommend(DOC, "issue-triage", {}, UP).model == "resident-12b-thinking", "long text: the 12B model"
     r = recommend(DOC, "issue-triage", {}, UP, model="resident-safety", data_class="public")
     assert r.agent == "antigravity", "the safety model is a guard for a production bot, never a general-purpose model"

@@ -109,13 +109,13 @@ safo route only recommends: the lead sets the card and hands the work out.
 shape: project-retrieval
 recommended: rag (put Agent = RAG on the card)
 why: first in the chain with headroom (rag, antigravity)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
+required review: codex: unavailable (private material stays local (pass --data-class public or internal for cloud review))
+reviewer: nobody (private material stays local: review locally or pass --data-class public for non-sensitive work)
 note: RAG returns sources, not verdicts. The reviewer checks the passages and answers. The answer is checked against the source, never taken from the retrieval alone.
 chain: rag -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## project-retrieval --json exit=0
-{"shape":"project-retrieval","agent":"rag","why":"first in the chain with headroom (rag, antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"RAG returns sources, not verdicts. The reviewer checks the passages and answers. The answer is checked against the source, never taken from the retrieval alone.","card_label":"RAG","fallback_chain":["rag","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
+{"shape":"project-retrieval","agent":"rag","why":"first in the chain with headroom (rag, antigravity)","skipped":[],"reviewer":null,"reviewer_why":"private material stays local: review locally or pass --data-class public for non-sensitive work","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"RAG returns sources, not verdicts. The reviewer checks the passages and answers. The answer is checked against the source, never taken from the retrieval alone.","card_label":"RAG","fallback_chain":["rag","antigravity"],"reviews":[{"reviewer":"codex","available":false,"reason":"private material stays local (pass --data-class public or internal for cloud review)"}],"local_role":"","warnings":[]}
 ## prompt-language-for-local-llm  exit=0
 shape: prompt-language-for-local-llm
 recommended: chatgpt (put Agent = ChatGPT on the card)

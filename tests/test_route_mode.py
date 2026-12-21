@@ -30,8 +30,12 @@ def test_route_names_the_local_endpoint_and_the_command(_private_home: Path, tmp
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         code, out, _ = cli("route", "ci-log-summary", "--agents", str(agents), home=_private_home)
         assert b.generates == [], "the guard endpoint's card is never used"
-    assert code == 0 and "local: endpoint instance-a, model small-4b-agent" in out
-    assert "safo local run --shape ci-log-summary" in out and "reviewer: codex" in out
+        assert code == 0 and "local: endpoint instance-a, model small-4b-agent" in out
+        assert "safo local run --shape ci-log-summary" in out and "reviewer: nobody" in out and "stays local" in out
+        code, out, _ = cli(
+            "route", "ci-log-summary", "--data-class", "public", "--agents", str(agents), home=_private_home
+        )
+    assert code == 0 and "safo local run --shape ci-log-summary" in out and "reviewer: codex" in out
 
 
 def test_route_stays_local_by_default_and_falls_back_only_with_public_data_class(
