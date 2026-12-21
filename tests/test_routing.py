@@ -154,3 +154,52 @@ def test_security_shape_keeps_both_required_reviews_even_when_unavailable() -> N
     assert {gate.reviewer for gate in r.reviews} == {"claude-sonnet", "codex"}
     assert all(gate.reason for gate in r.reviews)
     assert any(not gate.available for gate in r.reviews)
+
+
+def test_internal_data_class_never_selects_public_only_gemini() -> None:
+    """PR #1224 High 5007864938: internal material must not route to public-only Gemini free tier."""
+    data = agents_dict()
+    data["agents"]["gemini"] = {
+        "name": "Gemini (free tier, public-source research)",
+        "kind": "gemini",
+        "role": "Public sources only",
+        "profile": {"status": "unmeasured", "brief": {"inline": "Public sources only."}},
+    }
+    data["shapes"]["public-source-research"] = {
+        "description": "Public research",
+        "prefer": ["gemini"],
+        "fallback": ["antigravity"],
+        "reviewer": ["gemini", "codex"],
+    }
+    doc = parse_agents(data)
+
+    pub = recommend(doc, "public-source-research", {}, UP, data_class="public")
+    assert pub.agent == "gemini"
+
+    internal = recommend(doc, "public-source-research", {}, UP, data_class="internal")
+    assert internal.agent == "antigravity"
+    assert any("public material only" in s for s in internal.skipped)
+    gemini_gate = next(g for g in internal.reviews if g.reviewer == "gemini")
+    assert not gemini_gate.available and "public material only" in gemini_gate.reason
+    assert internal.reviewer == "codex"
+
+    priv = recommend(doc, "public-source-research", {}, UP, data_class="private")
+    assert priv.agent is None
+
+    # A renamed free-tier Gemini agent is also restricted to public material only.
+    data["agents"]["gemini-free"] = {
+        "name": "Gemini Free",
+        "kind": "gemini",
+        "role": "Public sources only",
+        "limits": {"free_tier": "Free tier only"},
+        "profile": {"status": "unmeasured", "brief": {"inline": "Public sources only."}},
+    }
+    data["shapes"]["free-research"] = {
+        "description": "Free tier research",
+        "prefer": ["gemini-free"],
+        "fallback": ["antigravity"],
+        "reviewer": ["codex"],
+    }
+    renamed = recommend(parse_agents(data), "free-research", {}, UP, data_class="internal")
+    assert renamed.agent == "antigravity"
+    assert any("public material only" in s for s in renamed.skipped)

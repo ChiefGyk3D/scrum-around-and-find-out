@@ -63,6 +63,11 @@ class Recommendation:
     local_role: str = ""
 
 
+def _is_public_only_agent(agent: Agent) -> bool:
+    """Return True when an agent is restricted to public material only (free-tier Gemini)."""
+    return agent.id == "gemini" or (agent.kind == "gemini" and agent.limit("free_tier") is not None)
+
+
 def tripped(doc: AgentsFile, agent_id: str, headroom: Mapping[str, float | None]) -> Threshold | None:
     for t in doc.thresholds:
         value = headroom.get(t.meter)
@@ -172,6 +177,9 @@ def recommend(
                 "(pass --data-class public or internal only for non-sensitive data)"
             )
             continue
+        if _is_public_only_agent(agent) and effective_class != "public":
+            skipped.append(f"{agent.id}: {effective_class} material cannot use Gemini free tier (public material only)")
+            continue
         trip = tripped(doc, agent.id, headroom)
         if trip:
             used = headroom[trip.meter]
@@ -243,6 +251,12 @@ def _review_gate(
             False,
             f"{data_class} material stays local (pass --data-class public or internal for cloud review)",
         )
+    if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
+        return ReviewGate(
+            candidate,
+            False,
+            f"{data_class} material cannot use Gemini free tier (public material only)",
+        )
     if tripped(doc, candidate, headroom):
         return ReviewGate(candidate, False, "short of headroom: wait for a reset")
     return ReviewGate(candidate, True, "independent reviewer")
@@ -259,11 +273,15 @@ def _reviewer(
 ) -> tuple[str | None, str]:
     """A different agent from the author, eligible for the data class, and not short of headroom."""
     blocked_cloud = False
+    blocked_public_only = False
     for candidate in shape.reviewer:
         if candidate == author.id:
             continue
         if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
             blocked_cloud = True
+            continue
+        if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
+            blocked_public_only = True
             continue
         if tripped(doc, candidate, headroom):
             continue
@@ -274,6 +292,11 @@ def _reviewer(
         return (
             None,
             f"{data_class} material stays local: review locally or pass --data-class public for non-sensitive work",
+        )
+    if blocked_public_only:
+        return (
+            None,
+            f"{data_class} material cannot use Gemini free tier (public material only)",
         )
     if all(candidate == author.id for candidate in shape.reviewer):
         return None, "every configured reviewer is the author"

@@ -1476,3 +1476,24 @@ def test_agy_invalid_group_capture_rejects_document_time(capture: object) -> Non
     doc["command"]["data"]["groups"][0]["captured_at"] = capture
     pools = multipool.parse_antigravity_usage(json.dumps(doc).encode(), now)
     assert pools["agy-gemini"].reason == "bad-schema"
+
+
+@pytest.mark.parametrize("task_class", ["security-review", "adversarial-review"])
+@pytest.mark.parametrize("data_class", ["private", "sensitive"])
+@pytest.mark.parametrize("author", ["anthropic", "openai"])
+def test_cyber_classes_respect_local_only_privacy_gate(task_class: str, data_class: str, author: str) -> None:
+    """PR #1224 High 5007864875: private/sensitive cyber tasks must fail closed before cyber-tier selection."""
+    readings = {
+        "codex-cyber": make_reading("codex-cyber", weekly_used=5, five_used=5),
+        "agy-gemini": make_reading("agy-gemini", weekly_used=5, five_used=5),
+        "agy-sonnet-3p": make_reading("agy-sonnet-3p", weekly_used=5, five_used=5),
+        "llm-local": multipool.PoolReading("llm-local", "local", "local", "normal", "ok", available=True),
+    }
+    decision = multipool.select_pool(task_class, readings, author_family=author, data_class=data_class)
+    assert (decision.pool, decision.mode, decision.reason) == (None, "unknown", "local-only-unsupported")
+
+    # Explicit public and internal classes still reach cyber-tier / cross-family routing.
+    for allowed_class in ("public", "internal"):
+        ok = multipool.select_pool(task_class, readings, author_family=author, data_class=allowed_class)
+        expected_pool = "agy-gemini" if author == "openai" else "codex-cyber"
+        assert ok.pool == expected_pool

@@ -3267,7 +3267,7 @@ def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defen
 
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
-    ro_prompt = "issue: n/a - read-only inspection\nlocal-llm: n/a - initial inspection\nInspect repo."
+    ro_prompt = "issue: n/a - read-only inspection\nlocal-llm: n/a - read-only local inspection\nInspect repo."
 
     def run_agy_invoke(args: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
         payload = {
@@ -3293,7 +3293,12 @@ def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defen
 
     # Read-only `research` subagent missing the explicit marker fails closed.
     out_missing, log_missing = run_agy_invoke(
-        {"TypeName": "research", "Role": "Inspector", "Model": "flash", "Prompt": "local-llm: n/a - audit\nInspect."}
+        {
+            "TypeName": "research",
+            "Role": "Inspector",
+            "Model": "flash",
+            "Prompt": "local-llm: n/a - read-only local inspection\nInspect.",
+        }
     )
     assert json.loads(out_missing)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert log_missing[-1]["rules"] == ["no-issue"]
@@ -3326,3 +3331,45 @@ def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defen
     # guardlog.valid_record rejects non-boolean read_only_issue_exempt values.
     bad_row = {**log[-1], "read_only_issue_exempt": "yes"}
     assert not guardlog.valid_record(bad_row)
+
+
+def test_private_terms_config_error_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #1224 High 5007864828: ConfigError from private-terms loading must fail closed, never return empty."""
+    import re
+
+    from safo import gemini
+    from safo.errors import ConfigError
+    from safo.modes import hooks as guard_mode
+
+    doc = parse_agents(agents_dict())
+    prompt = "local-llm: n/a - code: refactor dispatch parser"
+
+    def broken_terms() -> tuple[re.Pattern[str], ...]:
+        raise ConfigError("gemini config: not valid YAML")
+
+    verdict = safo_hooks.check_dispatch(
+        doc, {"model": "sonnet", "prompt": prompt}, True, terms=broken_terms, data_class="public"
+    )
+    assert safo_hooks.LOCAL_ONLY in verdict.rules and safo_hooks.decide(verdict, "warn") == "deny"
+
+    # dispatch_private_terms_provider returns () only when both config and terms files are absent,
+    # and raises (failing closed) when gemini.yaml is present and malformed.
+    cfg_dir = tmp_path / ".config" / "safo"
+    cfg_dir.mkdir(parents=True)
+    cfg_dir.chmod(0o700)
+    loc = gemini.Locations(tmp_path, cfg_dir / "gemini.yaml", tmp_path / "approvals", cfg_dir / "privacy-terms.txt")
+    monkeypatch.setattr(gemini, "fixed_locations", lambda: loc)
+    assert guard_mode.dispatch_private_terms_provider() == ()
+
+    loc.config.write_text(":::bad yaml:::\n", encoding="utf-8")
+    loc.config.chmod(0o600)
+    with pytest.raises(ConfigError):
+        guard_mode.dispatch_private_terms_provider()
+    malformed_verdict = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": prompt},
+        True,
+        terms=guard_mode.dispatch_private_terms_provider,
+        data_class="public",
+    )
+    assert safo_hooks.LOCAL_ONLY in malformed_verdict.rules and safo_hooks.decide(malformed_verdict, "warn") == "deny"

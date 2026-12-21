@@ -85,7 +85,7 @@ def check_brief(
             resolve=make_resolver(ctx),
             repo=no_session_repo,
             approval_check=guard_mode.approval_checker(ctx),
-            terms=guard_mode.private_terms_provider,
+            terms=guard_mode.dispatch_private_terms_provider,
             deadline=time.monotonic() + CHECK_SECONDS,
             client=dispatch_client,
             data_class=effective_data_class,

@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
+from agentsdata import agents_dict
 from codexrundata import OUTPUT_CANARY, PROMPT_CANARY, World, make_world
-from safo import agyrun
+from safo import agyrun, dispatchcheck
 
 REPO = Path(__file__).resolve().parent.parent
 BRIEF = "issue: ChiefGyk3D/scrum-around-and-find-out#1073\nlocal-llm: n/a - unit test, no public prose\n"
@@ -81,7 +83,7 @@ elif mode == "sparse":
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> World:
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     w = make_world(tmp_path)
     state = tmp_path / "agystate"
     state.mkdir()
@@ -92,6 +94,18 @@ def world(tmp_path: Path) -> World:
     config = w.home / ".config" / "safo" / "agy-run.json"
     config.write_text(json.dumps({"agy": str(fake)}))
     config.chmod(0o600)
+    agents_data = agents_dict()
+    agents_data["hooks"] = {
+        **agents_data.get("hooks", {}),
+        "tracking_repos": ["ChiefGyk3D/scrum-around-and-find-out"],
+    }
+    agents_path = w.home / ".config" / "safo" / "agents.yaml"
+    agents_path.write_text(yaml.safe_dump(agents_data), encoding="utf-8")
+    agents_path.chmod(0o600)
+    lessons = agents_path.parent / "docs" / "lessons.md"
+    lessons.parent.mkdir(exist_ok=True)
+    lessons.write_bytes((REPO / "docs" / "lessons.md").read_bytes())
+    monkeypatch.setattr(dispatchcheck, "make_resolver", lambda ctx: lambda ref: "open")
     w.write_prompt(f"{BRIEF}Do the thing. {PROMPT_CANARY}\n")
     w.env = {"PATH": "/usr/bin:/bin", "GH_TOKEN": "ghp_leak", "GEMINI_API_KEY": "key-leak", "SAFO_ROLE": "lead"}
     return w
@@ -111,9 +125,18 @@ def ledger(w: World) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def go(w: World, cls: str, *extra: str, prompt: Path | None = None, worktree: bool | None = None) -> int:
+def go(
+    w: World,
+    cls: str,
+    *extra: str,
+    prompt: Path | None = None,
+    worktree: bool | None = None,
+    data_class: str | None = "public",
+) -> int:
     needs = agyrun.SPECS[cls].needs_worktree if worktree is None else worktree
     argv = ["--class", cls, "--prompt-file", str(prompt or w.prompt)]
+    if data_class is not None:
+        argv += ["--data-class", data_class]
     if needs:
         argv += ["--worktree", str(w.worktree)]
     return agyrun.main([*argv, *extra], env=w.env, home=str(w.home))
@@ -487,9 +510,22 @@ def test_sigterm_kills_grandchild_writes_finished_row_and_cleans_scratch(world: 
         "args, env, home = json.loads(sys.argv[1]); "
         "raise SystemExit(agyrun.main(args, env=env, home=home))"
     )
+    sigterm_prompt = world.write_prompt(
+        f"issue: TEST-1\nlocal-llm: n/a - unit test, no public prose\nDo the thing. {PROMPT_CANARY}\n",
+        name="sigterm.txt",
+    )
     payload = json.dumps(
         [
-            ["--class", "research", "--prompt-file", str(world.prompt), "--timeout", "60"],
+            [
+                "--class",
+                "research",
+                "--prompt-file",
+                str(sigterm_prompt),
+                "--data-class",
+                "public",
+                "--timeout",
+                "60",
+            ],
             world.env,
             str(world.home),
         ]
@@ -809,3 +845,29 @@ def test_sigterm_before_started_cleans_up_temp_resources_and_exits_143(
     assert list(scratch.iterdir()) == []
     results_dir = world.home / ".local" / "state" / "safo" / "agy-runs"
     assert list(results_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("cls", ["research", "implementer-gemini", "implementer-sonnet"])
+def test_missing_data_class_fails_closed(world: World, cls: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert go(world, cls, data_class=None) == 2
+    assert calls(world) == []
+    assert ledger(world) == []
+    assert "stay local" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("data_class", ["private", "sensitive"])
+def test_private_and_sensitive_data_class_fail_closed(
+    world: World, data_class: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert go(world, "research", data_class=data_class) == 2
+    assert calls(world) == []
+    assert ledger(world) == []
+    assert "stay local" in capsys.readouterr().err
+
+
+def test_prompt_private_classification_overrides_public_flag(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    p = world.write_prompt(f"data-class: private\n{BRIEF}Do the thing.\n", name="priv.txt")
+    assert go(world, "implementer-gemini", prompt=p, data_class="public") == 2
+    assert calls(world) == []
+    assert ledger(world) == []
+    assert "stay local" in capsys.readouterr().err

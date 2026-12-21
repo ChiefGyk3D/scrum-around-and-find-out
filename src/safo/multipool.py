@@ -1364,9 +1364,10 @@ def _select_pool(
             mode="normal",
         )
 
-    # Never downgrade a review, implementation or network task to a local text model.
+    # Never downgrade a review, implementation, cyber or network task to a local text model,
+    # and never route private or sensitive material to cloud or cyber pools.
     local_only = data_class in {"private", "sensitive"}
-    if local_only and task_class not in {"text-local", "public-copy", "design-judgment", "mechanical"}:
+    if local_only and (is_cyber or task_class not in {"text-local", "public-copy", "design-judgment", "mechanical"}):
         return BalanceDecision(
             pool=None, family=None, task_class=task_class, reason="local-only-unsupported", mode="unknown"
         )

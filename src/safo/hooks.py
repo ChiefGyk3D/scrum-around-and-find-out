@@ -556,7 +556,9 @@ class Verdict:
         return len(self.pace_override) if self.pace_override is not None else None
 
 
-FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*")  # claude-opus-5-5: a full id of a named family
+FULL_MODEL_ID = re.compile(
+    r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*(?:-(?:low|medium|high|xhigh))?"
+)  # claude-opus-5-5 or claude-sonnet-5-5-medium: a full id of a named family
 APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
@@ -678,7 +680,8 @@ def is_clearly_ungated(model: object) -> bool:
     model = model.strip().lower()
     return (
         model in ("sonnet", "haiku")
-        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?", model) is not None
+        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?(-(low|medium|high|xhigh))?", model)
+        is not None
     )
 
 
@@ -883,8 +886,6 @@ def _has_private_content(prompt: str, terms: TermsSource, deadline: float | None
     if callable(terms):
         try:
             loaded = tuple(terms())
-        except ConfigError:
-            loaded = ()
         except Exception:
             return True
     elif terms:
@@ -1010,8 +1011,11 @@ def check_dispatch(
     if unknown:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
-            "unknown-model: name a known agent explicitly. A token cannot authorize an unknown model or a fork "
-            f"with no model. {APPROVAL_NOTE}"
+            "unknown-model: the model is not a known agent. A model-less fork runs on the lead's model, which the "
+            "guard cannot see; a placeholder or an unrecognised model name is refused the same way. Set model to "
+            "sonnet or haiku in the Agent call (or a known agent from agents.yaml). A token cannot authorize an "
+            "unknown model or a fork with no model, and the approval token from agents.yaml (hooks.approval_token) "
+            f"is not proof of approval; {APPROVAL_NOTE}"
         )
     if method == "token" and any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)

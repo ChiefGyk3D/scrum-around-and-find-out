@@ -1001,14 +1001,18 @@ def test_tracking_check_omitting_read_only_types_defaults_to_fail_closed() -> No
 def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
     doc = parse_agents(agents_dict())
     resolve, seen = resolver("closed")
-    brief = f"{RO_MARKER}\nlocal-llm: n/a - initial repo inspection\nInspect src/."
+    brief = f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection\nInspect src/."
 
     # Claude Code allows exact-case `Explore`, denies Antigravity `research`, wrong case, and write-capable types.
-    ok_claude = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"}, True, resolve)
+    ok_claude = check_dispatch(
+        doc, {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"}, True, resolve, data_class="public"
+    )
     assert ok_claude.rules == () and ok_claude.read_only_issue_exempt is True and seen == []
 
     for bad_type in ("research", "explore", "EXPLORE", "implementer", "general-purpose", "self", "", None):
-        v = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": bad_type}, True, resolve)
+        v = check_dispatch(
+            doc, {"prompt": brief, "model": "sonnet", "subagent_type": bad_type}, True, resolve, data_class="public"
+        )
         assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
 
     # Antigravity allows exact-case `research`, denies Claude `Explore`, wrong case, and write-capable types.
@@ -1018,6 +1022,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
         True,
         resolve,
         client="antigravity-cli",
+        data_class="public",
     )
     assert ok_agy.rules == () and ok_agy.read_only_issue_exempt is True and seen == []
 
@@ -1028,6 +1033,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
             True,
             resolve,
             client="antigravity-cli",
+            data_class="public",
         )
         assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
 
@@ -1038,6 +1044,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
         True,
         resolve,
         client="unknown",
+        data_class="public",
     )
     assert "no-issue" in v_unknown.rules and v_unknown.read_only_issue_exempt is False
 
@@ -1062,20 +1069,26 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     doc2 = parse_agents(data2)
     ok = check_dispatch(
         doc2,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
-        True,
-        resolve,
-    )
-    assert ok.rules == () and ok.read_only_issue_exempt is True
-    bad = check_dispatch(
-        doc2,
         {
-            "prompt": "issue: n/a - something else\nlocal-llm: n/a - audit",
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
             "model": "sonnet",
             "subagent_type": "Explore",
         },
         True,
         resolve,
+        data_class="public",
+    )
+    assert ok.rules == () and ok.read_only_issue_exempt is True
+    bad = check_dispatch(
+        doc2,
+        {
+            "prompt": "issue: n/a - something else\nlocal-llm: n/a - read-only local inspection",
+            "model": "sonnet",
+            "subagent_type": "Explore",
+        },
+        True,
+        resolve,
+        data_class="public",
     )
     assert "no-issue" in bad.rules and bad.read_only_issue_exempt is False
 
@@ -1085,17 +1098,27 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     doc_narrow = parse_agents(narrow)
     ok_narrow = check_dispatch(
         doc_narrow,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        {
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
+            "model": "sonnet",
+            "subagent_type": "Explore",
+        },
         True,
         resolve,
+        data_class="public",
     )
     assert ok_narrow.rules == () and ok_narrow.read_only_issue_exempt is True
     denied_agy = check_dispatch(
         doc_narrow,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "research"},
+        {
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
+            "model": "flash",
+            "subagent_type": "research",
+        },
         True,
         resolve,
         client="antigravity-cli",
+        data_class="public",
     )
     assert "no-issue" in denied_agy.rules and denied_agy.read_only_issue_exempt is False
 
@@ -1153,7 +1176,7 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
 def test_guard_allows_explore_with_audited_marker_and_logs_readonly_exempt(_private_home: Path, agents: Path) -> None:
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
-    prompt = f"{RO_MARKER}\nlocal-llm: n/a - read-only repo inspection\nInspect src/."
+    prompt = f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection\nInspect src/."
     out, log = run_guard(_private_home, agents, dispatch(prompt=prompt, tracked=False, subagent_type="Explore"))
     assert_allow_output(out)
     assert log[-1]["decision"] == "allow"

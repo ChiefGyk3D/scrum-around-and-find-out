@@ -1417,6 +1417,23 @@ def private_terms_provider() -> tuple[re.Pattern[str], ...]:
     return gemini.load_private_terms(gemini.load_config(loc.config, loc.home).private_terms, loc.terms)
 
 
+def dispatch_private_terms_provider() -> tuple[re.Pattern[str], ...]:
+    """Load configured private terms for non-Gemini dispatches; fail closed on any unreadable or malformed file."""
+    loc = gemini.fixed_locations()
+    for ancestor in (loc.config.parent, loc.config.parent.parent):
+        if ancestor.is_symlink():
+            raise ConfigError("private-terms config directory cannot be a symlink")
+    try:
+        os.lstat(loc.config)
+    except FileNotFoundError:
+        try:
+            os.lstat(loc.terms)
+        except FileNotFoundError:
+            return ()
+        return gemini.load_private_terms("default", loc.terms)
+    return gemini.load_private_terms(gemini.load_config(loc.config, loc.home).private_terms, loc.terms)
+
+
 def approval_checker(ctx: LocalContext) -> ApprovalCheck | None:
     """What the guard is given for a paid Gemini step: a refusal, always (#287). The paid path exists only through the
     broker client (`safo gemini paid`), which needs a person's touch on a security key at a terminal, so no brief can
@@ -1823,7 +1840,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 resolve,
                 repo,
                 approval_check=approval_checker(ctx),
-                terms=private_terms_provider,
+                terms=dispatch_private_terms_provider,
                 deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
                 confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
                 client=client,
