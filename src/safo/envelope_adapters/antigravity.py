@@ -488,6 +488,15 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
             dispatch_model=_invoke_model(args.get("Model"), host_model),
             dispatch_agent_type=string(args.get("TypeName")),
         )
+    if tool == "define_subagent":
+        if args_malformed:
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        name = args.get("Name")
+        if name is not None and (
+            not isinstance(name, str) or not name.isascii() or name.strip().lower() in ("research", "explore")
+        ):
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        return Action(event="pre_action", kind="read_only", cwd=cwd)
     if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     return Action(event="pre_action", kind="unknown", cwd=cwd)
