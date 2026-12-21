@@ -20,6 +20,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,23 @@ GITHUB_REF = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,
 JIRA_KEY = re.compile(r"([A-Z][A-Z0-9]{1,9})-([1-9][0-9]{0,8})")
 LOOKUP_TIMEOUT_SECONDS = 5
 ISSUE_URL = re.compile(r"https://[^/\s]+/[^/\s]+/[^/\s]+/(issues|pull)/[0-9]+")
+
+# Mechanically read-only subagent types per client (matched strictly, exact case, ASCII-only, against the trusted
+# tool-call envelope's `subagent_type` / `TypeName`). Never inferred from prompt text and never widened by config:
+# `hooks.read_only_subagent_types` may only narrow this built-in cohort (or set `[]` to disable).
+DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT: Mapping[str, tuple[str, ...]] = {
+    "claude-code": ("Explore",),
+    "antigravity-cli": ("research",),
+}
+READ_ONLY_ENVELOPE_CLIENTS: frozenset[str] = frozenset(DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT)
+DEFAULT_READ_ONLY_SUBAGENT_TYPES: tuple[str, ...] = tuple(
+    kind for types in DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT.values() for kind in types
+)
+DEFAULT_READ_ONLY_ISSUE_MARKER = "issue: n/a -"
+DEFAULT_READ_ONLY_ISSUE_EXAMPLE = "issue: n/a - read-only inspection"
+MIN_READ_ONLY_REASON_CHARS = 4
+MIN_READ_ONLY_REASON_ALNUM = 3
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 
 State = Literal["open", "closed", "missing", "pull_request", "error"]
 
@@ -69,6 +87,118 @@ def parse(text: str) -> Ref | None:
 
 def has_issue_line(text: str) -> bool:
     return LINE.search(text) is not None
+
+
+def default_read_only_types(client: str) -> tuple[str, ...]:
+    """The built-in mechanically read-only subagent types for `client`, or () for any unrecognized client."""
+    return DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT.get(client, ())
+
+
+def is_read_only_subagent(
+    subagent_type: object,
+    allowed_types: Collection[str] = DEFAULT_READ_ONLY_SUBAGENT_TYPES,
+) -> bool:
+    """True only when the envelope's `subagent_type` is an exact, ASCII, case-sensitive match in both the built-in
+    host-enforced read-only cohort and `allowed_types`. Custom, runtime-definable, empty, missing, non-string, padded,
+    case-mismatched, or non-ASCII values always fail closed."""
+    if not isinstance(subagent_type, str) or not subagent_type or not subagent_type.isascii():
+        return False
+    if subagent_type not in DEFAULT_READ_ONLY_SUBAGENT_TYPES:
+        return False
+    return any(isinstance(entry, str) and entry == subagent_type for entry in allowed_types)
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split strictly on ASCII LF (stripping a single trailing CR), matching `re.MULTILINE` and rejecting Unicode
+    line-separator smuggling (such as U+2028/U+2029)."""
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
+def _lines_outside_fences(text: str) -> list[str]:
+    """Lines of `text` outside Markdown fenced code blocks (backtick or tilde fences, LF-delimited)."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in _split_lf_lines(text):
+        if not fence_char:
+            opened = _FENCE_OPEN.match(line)
+            if opened:
+                run, info = opened.group(1), opened.group(2)
+                if not (run[0] == "`" and "`" in info):
+                    fence_char, fence_len = run[0], len(run)
+                    continue
+            out.append(line)
+        else:
+            stripped = line.lstrip(" \t")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and stripped.rstrip(" \t").strip(fence_char) == ""
+            ):
+                fence_char, fence_len = "", 0
+    return out
+
+
+def _valid_read_only_reason(reason: str) -> bool:
+    if len(reason) < MIN_READ_ONLY_REASON_CHARS:
+        return False
+    if any(not ch.isprintable() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Co", "Cn"} for ch in reason):
+        return False
+    return sum(ch.isascii() and ch.isalnum() for ch in reason) >= MIN_READ_ONLY_REASON_ALNUM
+
+
+def _compile_read_only_marker(marker: str) -> tuple[re.Pattern[str], bool] | None:
+    if not isinstance(marker, str) or not marker.isascii() or any(c in "\r\n\x00" for c in marker):
+        return None
+    words = marker.strip().split()
+    if len(words) < 2 or words[0].lower() != "issue:":
+        return None
+    prefix = r"[ \t]+".join(re.escape(w) for w in words)
+    needs_reason = words[-1].endswith("-")
+    if needs_reason:
+        return re.compile(rf"^[ \t]*{prefix}[ \t]+(.+?)[ \t]*$", re.IGNORECASE | re.ASCII), True
+    return re.compile(rf"^[ \t]*{prefix}[ \t]*$", re.IGNORECASE | re.ASCII), False
+
+
+def valid_read_only_marker(marker: object) -> bool:
+    """True when `marker` is a valid single-line ASCII `issue: ...` marker configuration."""
+    return isinstance(marker, str) and _compile_read_only_marker(marker) is not None
+
+
+def has_read_only_marker(text: str, marker: str = DEFAULT_READ_ONLY_ISSUE_MARKER) -> bool:
+    """True when `text` has an explicit own-line audited read-only marker outside fenced code blocks, and no other
+    non-marker `issue:` line outside fences. Never matches inline, bulleted, fenced, or empty-reason markers."""
+    compiled = _compile_read_only_marker(marker)
+    if compiled is None:
+        return False
+    pattern, needs_reason = compiled
+    matched = False
+    for line in _lines_outside_fences(text):
+        hit = pattern.fullmatch(line)
+        if hit:
+            if needs_reason and not _valid_read_only_reason(hit.group(1)):
+                return False
+            matched = True
+            continue
+        if NEAR_ISSUE_LINE.match(line):
+            return False
+    return matched
+
+
+def read_only_exempt(
+    text: str,
+    subagent_type: object,
+    allowed_types: Collection[str] = DEFAULT_READ_ONLY_SUBAGENT_TYPES,
+    marker: str = DEFAULT_READ_ONLY_ISSUE_MARKER,
+) -> bool:
+    """True only when BOTH the trusted tool-call envelope proves a mechanically read-only subagent type AND the brief
+    carries the explicit audited marker line with no concrete issue reference to validate."""
+    if not is_read_only_subagent(subagent_type, allowed_types):
+        return False
+    if parse(text) is not None:
+        return False
+    return has_read_only_marker(text, marker)
 
 
 REMOTE = re.compile(
@@ -333,16 +463,42 @@ def gh_resolver(
     return resolve
 
 
-def check(text: str, resolve: Resolver, accepted: Collection[str] | None = None) -> tuple[str, str] | None:
+def check(
+    text: str,
+    resolve: Resolver,
+    accepted: Collection[str] | None = None,
+    *,
+    subagent_type: object = None,
+    read_only_types: Collection[str] = (),
+    read_only_marker: str = DEFAULT_READ_ONLY_ISSUE_MARKER,
+) -> tuple[str, str] | None:
     """(rule id, reason) for a brief that breaks the rule, or None. Reasons never repeat unvalidated brief text.
 
     With `accepted` (owner/name values), a GitHub reference outside those repositories is refused before any lookup,
     so an unrelated open issue cannot satisfy the rule. A Jira key is not tied to a repository.
+
+    With `subagent_type` and `read_only_types`, an allowlisted mechanically read-only subagent (exact-case match from
+    the trusted tool-call envelope, never prompt text) may pass using the audited read-only marker when no concrete
+    issue reference is supplied. Omitting `subagent_type` or `read_only_types` fails closed.
     """
+    if read_only_exempt(text, subagent_type, read_only_types, read_only_marker):
+        return None
     ref = parse(text)
     if ref is None:
         invalid = has_issue_line(text)
         near_miss = not invalid and NEAR_ISSUE_LINE.search(text) is not None
+        ro_hint = ""
+        if is_read_only_subagent(subagent_type, read_only_types):
+            example = (
+                DEFAULT_READ_ONLY_ISSUE_EXAMPLE
+                if read_only_marker.strip().lower() == DEFAULT_READ_ONLY_ISSUE_MARKER
+                else (
+                    f"{read_only_marker.strip()} read-only inspection"
+                    if read_only_marker.strip().endswith("-")
+                    else read_only_marker.strip()
+                )
+            )
+            ro_hint = f", or for read-only inspection use `{example}`"
         return (
             "no-issue",
             (
@@ -353,7 +509,8 @@ def check(text: str, resolve: Resolver, accepted: Collection[str] | None = None)
                 if near_miss
                 else "the brief names no tracking item; "
             )
-            + HOW_TO_FILE,
+            + HOW_TO_FILE
+            + ro_hint,
         )
     if accepted is not None and ref.tracker == "github" and ref.repo.lower() not in {a.lower() for a in accepted}:
         where = ", ".join(sorted(accepted)) or "none (set hooks.tracking_repos, or run in a repository with an origin)"

@@ -658,6 +658,9 @@ def translate_payload(
     if event == "stop":
         if act.transcript_ref is not None:
             translated["transcript_path"] = act.transcript_ref
+        # Antigravity can omit the final reply. An empty message skips only the research check.
+        message = payload.get("lastAssistantMessage", payload.get("last_assistant_message"))
+        translated["last_assistant_message"] = message if isinstance(message, str) else ""
         translated["stop_hook_active"] = payload.get("continuationActive") is True
         return translated
 

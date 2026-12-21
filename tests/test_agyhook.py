@@ -19,7 +19,8 @@ import pytest
 import yaml
 
 from agentsdata import agents_dict
-from safo import agyhook, bounded
+from safo import agyhook, bounded, stophook
+from safo.agentsfile import Research
 
 ROOT = Path(__file__).parent.parent
 ROOT_ID = "11111111-1111-4111-8111-111111111111"
@@ -1028,6 +1029,27 @@ def test_session_start_injection_and_degraded_fallback(tmp_path: Path) -> None:
     assert "degraded" in out_err["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
+def test_stop_preserves_assistant_message() -> None:
+    event = {**stop_payload(), "lastAssistantMessage": "No statement found."}
+    translated = agyhook.translate_payload("stop", event, {})
+    assert translated is not None
+    assert translated["last_assistant_message"] == event["lastAssistantMessage"]
+
+
+def test_stop_without_assistant_message_skips_research() -> None:
+    translated = agyhook.translate_payload("stop", stop_payload(), {})
+    assert translated is not None
+    assert translated["last_assistant_message"] == ""
+    assert stophook.evaluate(translated, Research()) == []
+
+
+def test_stop_advisory_never_continues() -> None:
+    for message in ("Consider a fresh session.", "SAFO context monitor degraded."):
+        result = agyhook.GuardResult(0, json.dumps({"systemMessage": message}).encode(), b"")
+        for active in (False, True):
+            assert agyhook.translate_stop_result(result, continuation_active=active) == {}
+
+
 def test_stop_continue_and_allow_translation(tmp_path: Path) -> None:
     capture = tmp_path / "stop_in.json"
     block_stop = write_fake_guard(
@@ -1626,3 +1648,24 @@ def test_workflow_path_denial_and_inner_models(tmp_path: Path) -> None:
     script = "agent('x', model='flash')\nagent('y', Model='pro')"
     event = agyhook.translate_payload("pre-tool", pre_tool_payload("run_workflow", {"Script": script}), {})
     assert event is not None and event["tool_input"]["extra_models"] == ["flash", "pro"]
+
+
+@pytest.mark.parametrize("name", ["research", "Research", "RESEARCH", "Explore", "explore", " research ", 123])
+def test_define_subagent_cannot_shadow_readonly_names(name: object) -> None:
+    with pytest.raises(agyhook.PayloadError, match="unmapped tool"):
+        agyhook.translate_payload(
+            "pre-tool",
+            pre_tool_payload("define_subagent", {"Name": name, "EnableWriteTools": True}),
+            {},
+        )
+
+
+def test_invoke_subagent_role_cannot_spoof_subagent_type() -> None:
+    event = agyhook.translate_payload(
+        "pre-tool",
+        pre_tool_payload("invoke_subagent", {"TypeName": "self", "Role": "research", "Prompt": "hi", "Model": "flash"}),
+        {},
+    )
+    assert event is not None
+    assert event["tool_input"]["subagent_type"] == "self"
+    assert event["tool_input"]["description"] == "research"
