@@ -1037,11 +1037,11 @@ def _check_standalone_submodules_clean(git: str, home: str, root: str, root_gitd
                 "a submodule folder resolves outside its place in the standalone clone; nothing was run"
             )
         try:
-            contents = os.listdir(real_sub)
+            with os.scandir(real_sub) as sub_entries:
+                if next(sub_entries, None) is None:
+                    continue
         except OSError:
             raise CodexRunError("a submodule folder cannot be inspected; nothing was run") from None
-        if not contents:
-            continue
         sub_marker = os.path.join(real_sub, ".git")
         if not os.path.lexists(sub_marker) or os.path.islink(sub_marker):
             raise CodexRunError(
