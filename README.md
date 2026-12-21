@@ -244,6 +244,7 @@ replaced are gone.
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
 - [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
 - [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
+- [Key approval UX](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-ux): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback ([`docs/key-approval-ux.md`](docs/key-approval-ux.md))
 - [Podman isolation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-isolation): `safo-podman-check` and Tier-2 rootless Podman worker isolation ([`docs/podman-isolation.md`](docs/podman-isolation.md))
 - [Podman threat model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-threat-model): living OWASP Threat Dragon v2 threat model for Tier-2 rootless Podman worker isolation ([`docs/podman-threat-model.md`](docs/podman-threat-model.md))
 - [Podman Stage 2 architecture](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-stage2-architecture): Phase 2B-2D hardened worker OCI image, host auth/egress broker, and runner wiring spec ([`docs/podman-stage2-architecture.md`](docs/podman-stage2-architecture.md))
@@ -313,6 +314,7 @@ replaced are gone.
 - [Threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Threat-model)
 - [Safo-threat-model](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Safo-threat-model)
 - [Agent-sandbox-policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Agent-sandbox-policy)
+- [MCP confinement](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Mcp-confinement) ([source](docs/mcp-confinement.md))
 - [Untrusted-model-paths](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-model-paths)
 - [Model-output-validation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Model-output-validation)
 - [Untrusted-data-canaries](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Untrusted-data-canaries): data block, per-call canary and counts-only events log for text that reaches a model

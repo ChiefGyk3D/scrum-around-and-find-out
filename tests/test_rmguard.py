@@ -358,7 +358,7 @@ def test_hook_denies_the_damage_command_with_a_message_that_says_what_to_do(caps
     assert "agents/<issue>-<role>" in reason
     assert "EXACT path" in reason
     assert "owner" in reason and "batch" in reason
-    assert "—" not in reason  # no em dash
+    assert "\u2014" not in reason  # no em dash
 
 
 def test_hook_allows_the_own_folder_command(capsys: pytest.CaptureFixture[str]) -> None:

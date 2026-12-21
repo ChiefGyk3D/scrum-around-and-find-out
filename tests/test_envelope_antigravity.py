@@ -262,9 +262,15 @@ def test_write_tools_and_path_keys() -> None:
         assert act.dispatch_prompt is None
 
 
-def test_ui_and_coordination_tools_are_read_only() -> None:
-    for tool in ("update_steps", "ask_question", "manage_subagents", "define_subagent", "send_message", "schedule"):
+def test_ui_and_coordination_tools() -> None:
+    for tool in ("update_steps", "ask_question"):
         assert action(pre_tool_fixture(tool, {})).kind == "read_only", tool
+
+    assert action(pre_tool_fixture("manage_subagents", {"Action": "list"})).kind == "read_only"
+    for args in ({}, {"Action": "status"}, {"Action": "kill"}, {"Action": ["list"]}):
+        assert action(pre_tool_fixture("manage_subagents", args)).kind == "unknown", args
+    for tool in ("define_subagent", "send_message", "schedule"):
+        assert action(pre_tool_fixture(tool, {})).kind == "unknown", tool
 
 
 def test_native_web_tools_are_read_only() -> None:
@@ -299,9 +305,9 @@ def test_update_focus_requires_empty_object_args() -> None:
 
 
 def test_manage_task_only_allows_specific_actions() -> None:
-    for value in ("list", "status", "kill"):
+    for value in ("list", "status"):
         assert action(pre_tool_fixture("manage_task", {"Action": value})).kind == "read_only", value
-    for args in ({}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
+    for args in ({}, {"Action": "kill"}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
         assert action(pre_tool_fixture("manage_task", args)).kind == "unknown", args
 
 
@@ -812,5 +818,5 @@ def test_define_subagent_rejects_reserved_readonly_names(name: object) -> None:
     assert action(pre_tool_fixture("define_subagent", {"Name": name, "EnableWriteTools": True})).kind == "unknown"
 
 
-def test_define_subagent_allows_non_reserved_names() -> None:
-    assert action(pre_tool_fixture("define_subagent", {"Name": "custom-helper"})).kind == "read_only"
+def test_define_subagent_fails_closed_for_non_reserved_names() -> None:
+    assert action(pre_tool_fixture("define_subagent", {"Name": "custom-helper"})).kind == "unknown"
