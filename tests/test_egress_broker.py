@@ -2017,3 +2017,211 @@ def test_r1_06_concurrent_audit_halt_blocks_already_admitted_request(
             assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
             # Upstream MUST have seen ONLY Request A (Request B was blocked before dispatch!).
             assert len(upstream.requests) == 1
+
+
+# -- 13. Daybreak Round-2 Security Regression Tests (R2-01 through R2-03) -------------------------------------
+
+
+def test_r2_01_audit_halt_between_connect_and_request_blocks_send(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause Request B inside connect/dial AFTER TCP connect, fail Request A's egress_result, prove B never sends."""
+    real_append = audit_chain.append
+    dial_count = 0
+    dial_lock = threading.Lock()
+    b_connected = threading.Event()
+    a_failed_result = threading.Event()
+
+    def _fail_result(ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None) -> Any:
+        if event == "egress_result":
+            raise audit_chain.AuditChainError("simulated closing audit failure")
+        return real_append(ledger_path, event, actor, detail)
+
+    monkeypatch.setattr(audit_chain, "append", _fail_result)
+
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile="k", max_in_flight=2)
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: "r2-01-cred-value", prefix="Bearer ")}
+
+        def _pausing_dial(ip: str, port: int, timeout: float) -> socket.socket:
+            nonlocal dial_count
+            sock = socket.create_connection((ip, port), timeout=timeout)
+            with dial_lock:
+                dial_count += 1
+                idx = dial_count
+            if idx == 2:
+                # Request B has finished TCP connect() and pauses right before conn.request().
+                b_connected.set()
+                a_failed_result.wait(timeout=3.0)
+            return sock
+
+        with EgressBroker(
+            run_id="run-r2-01",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+            dial=_pausing_dial,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            replies: dict[str, dict[str, Any]] = {}
+
+            def _req_a() -> None:
+                replies["a"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                a_failed_result.set()
+
+            def _req_b() -> None:
+                replies["b"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            ta = threading.Thread(target=_req_a)
+            ta.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            tb = threading.Thread(target=_req_b)
+            tb.start()
+            assert b_connected.wait(timeout=3.0)
+
+            # Release Request A -> egress_result fails -> _audit_halted set -> Request B must abort before send.
+            upstream.gate.set()
+            ta.join(timeout=3.0)
+            tb.join(timeout=3.0)
+
+            assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
+            assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
+            assert len(upstream.requests) == 1
+
+
+def test_r2_02_helper_cap_reserves_slot_under_concurrency(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """With max_in_flight=2 (_max_active_helpers=4), 3 stalled + 2 concurrent callers cannot exceed cap=4."""
+    release_all = threading.Event()
+    entered_count = 0
+    max_observed = 0
+    cnt_lock = threading.Lock()
+
+    def _blocking_secret() -> str:
+        nonlocal entered_count, max_observed
+        with cnt_lock:
+            entered_count += 1
+            if entered_count > max_observed:
+                max_observed = entered_count
+        release_all.wait(timeout=5.0)
+        return "never-used"
+
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(
+            upstream.port,
+            auth_profile="k",
+            max_in_flight=2,
+            connect_timeout_s=1.0,
+            read_timeout_s=5.0,
+        )
+        profiles = {"k": AuthProfile("k", "Authorization", _blocking_secret, prefix="Bearer ")}
+        try:
+            with EgressBroker(
+                run_id="run-r2-02",
+                worker_class="implementer",
+                policy=policy,
+                audit_ledger=audit_ledger,
+                socket_base_dir=uds_base_dir,
+                auth_profiles=profiles,
+            ) as broker:
+                assert broker.socket_path is not None
+                assert broker._max_active_helpers == 4
+                sock_path = broker.socket_path
+
+                # Stall 3 helper threads sequentially (each times out at 1s).
+                for _ in range(3):
+                    r = uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                    assert r["ok"] is False and r["code"] == "broker_internal_error"
+                assert broker._active_helpers == 3
+
+                # Now launch 2 concurrent requests when only 1 helper slot remains (3 of 4 used).
+                barrier = threading.Barrier(2)
+                results: list[dict[str, Any]] = []
+                res_lock = threading.Lock()
+
+                def _concurrent_call() -> None:
+                    barrier.wait(timeout=3.0)
+                    rep = uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                    with res_lock:
+                        results.append(rep)
+
+                t1 = threading.Thread(target=_concurrent_call)
+                t2 = threading.Thread(target=_concurrent_call)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+                assert len(results) == 2
+                codes = sorted(r["code"] for r in results)
+                assert codes == ["broker_internal_error", "rate_limited"]
+                assert max_observed == 4
+                assert broker._active_helpers <= 4
+        finally:
+            release_all.set()
+
+
+@pytest.mark.parametrize(
+    "encoded_form",
+    [
+        "abc%2Ddef-cred!",
+        "abc%2ddef%2dcred%21",
+        "%61%62%63%2d%64%65%66%2d%63%72%65%64%21",
+        "abc%252Ddef-cred!",
+    ],
+)
+def test_r2_03_percent_encoded_secret_reflection_blocked_in_body_and_headers(
+    uds_base_dir: Path, audit_ledger: Path, encoded_form: str
+) -> None:
+    secret = "abc-def-cred!"
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile="k")
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-r2-03",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+
+            # 1. Reflected in 2xx body -> blocked completely.
+            upstream.response_headers = {"Content-Type": "text/plain"}
+            upstream.response_body = f"body:{encoded_form}".encode()
+            r_body = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert r_body["ok"] is False
+            assert r_body["code"] == "broker_internal_error"
+            assert r_body["body"] == ""
+            assert encoded_form not in json.dumps(r_body)
+
+            # 2. Reflected in allowlisted response header -> header stripped.
+            upstream.response_headers = {"Content-Type": f"text/plain; x={encoded_form}"}
+            upstream.response_body = b"safe-body"
+            r_hdr = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert r_hdr["ok"] is True
+            assert "content-type" not in r_hdr["headers"]
+            assert encoded_form not in json.dumps(r_hdr)

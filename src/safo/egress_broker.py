@@ -1381,7 +1381,7 @@ def _default_ssl_context(candidates: tuple[str, ...] | None = None) -> ssl.SSLCo
 
 
 def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
-    """Return verbatim and standard encoded forms of `secret` for defense-in-depth reflection checks."""
+    """Return verbatim, base64, URL-safe base64, and hex forms of `secret` for reflection checks."""
     raw = secret.encode("utf-8")
     variants: list[bytes] = [raw]
     if len(raw) >= 6:
@@ -1389,7 +1389,6 @@ def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
         b64_url = base64.urlsafe_b64encode(raw)
         hex_lower = raw.hex().encode("ascii")
         hex_upper = hex_lower.upper()
-        pct = urllib.parse.quote(secret, safe="").encode("ascii")
         for candidate in (
             b64_std,
             b64_std.rstrip(b"="),
@@ -1397,7 +1396,6 @@ def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
             b64_url.rstrip(b"="),
             hex_lower,
             hex_upper,
-            pct,
         ):
             if candidate and candidate not in variants:
                 variants.append(candidate)
@@ -1405,7 +1403,19 @@ def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
 
 
 def _contains_secret_encoding(data: bytes, secret: str) -> bool:
-    return any(variant in data for variant in _secret_encoded_variants(secret))
+    """Detect verbatim, base64, hex, or arbitrary percent-encoded reflections of `secret`."""
+    variants = _secret_encoded_variants(secret)
+    if any(variant in data for variant in variants):
+        return True
+    if b"%" in data:
+        unquoted = urllib.parse.unquote_to_bytes(data)
+        if any(variant in unquoted for variant in variants):
+            return True
+        if b"%" in unquoted:
+            unquoted_twice = urllib.parse.unquote_to_bytes(unquoted)
+            if any(variant in unquoted_twice for variant in variants):
+                return True
+    return False
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -1633,8 +1643,8 @@ class EgressBroker:
 
         self._in_flight = 0
         self._total_requests = 0
-        self._stalled_helpers = 0
-        self._max_stalled_helpers = max(4, self._class_policy.max_in_flight * 2)
+        self._active_helpers = 0
+        self._max_active_helpers = max(4, self._class_policy.max_in_flight * 2)
         self._workers: set[threading.Thread] = set()
         self._cancel_hooks: set[Callable[[], None]] = set()
         self._accept_thread: threading.Thread | None = None
@@ -1804,7 +1814,8 @@ class EgressBroker:
                 return False
 
     def _append_result_serialized(self, detail: dict[str, Any]) -> bool:
-        """Append egress_result under _audit_lock; set _audit_halted atomically on failure."""
+        """Append egress_result under _audit_lock; set _audit_halted atomically on failure and cancel active calls."""
+        failed = False
         with self._audit_lock:
             if self._audit_halted.is_set():
                 return False
@@ -1813,7 +1824,10 @@ class EgressBroker:
                 return True
             except Exception:
                 self._audit_halted.set()
-                return False
+                failed = True
+        if failed:
+            self._cancel_active_calls()
+        return False
 
     def _run_bounded_call(
         self,
@@ -1823,41 +1837,38 @@ class EgressBroker:
         timeout_code: str,
         timeout_reason: str,
     ) -> Any:
-        """Run a blocking host helper (DNS or secret provider) under a strict deadline and stalled-thread cap."""
+        """Run a blocking host helper (DNS or secret provider) under a deadline and reserved active-helper slot."""
         with self._lock:
-            if self._stalled_helpers >= self._max_stalled_helpers:
+            if self._active_helpers >= self._max_active_helpers:
                 raise _RequestRefusal("rate_limited", "helper_saturation")
+            self._active_helpers += 1
 
         done = threading.Event()
-        state_done = False
-        state_timed_out = False
         result_box: list[Any] = []
         error_box: list[BaseException] = []
 
         def _runner() -> None:
-            nonlocal state_done
             try:
                 result_box.append(fn())
             except BaseException as exc:
                 error_box.append(exc)
             finally:
                 with self._lock:
-                    state_done = True
-                    if state_timed_out:
-                        self._stalled_helpers = max(0, self._stalled_helpers - 1)
+                    self._active_helpers = max(0, self._active_helpers - 1)
                 done.set()
 
         thread = threading.Thread(target=_runner, daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            with self._lock:
+                self._active_helpers = max(0, self._active_helpers - 1)
+            raise
 
         deadline = self._clock() + timeout_s
         while not done.is_set():
             left = deadline - self._clock()
             if self._stopping.is_set() or left <= 0:
-                with self._lock:
-                    if not state_done:
-                        state_timed_out = True
-                        self._stalled_helpers += 1
                 if not done.is_set():
                     raise _RequestRefusal(timeout_code, timeout_reason)
                 break
@@ -2326,6 +2337,8 @@ class EgressBroker:
 
         try:
             conn.connect()
+            if self._audit_halted.is_set():
+                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             read_deadline = min(self._clock() + endpoint.read_timeout_s, total_deadline)
             left = read_deadline - self._clock()
             if left <= 0 or late.is_set() or self._stopping.is_set():
@@ -2333,6 +2346,8 @@ class EgressBroker:
             if conn.sock is not None:
                 conn.sock.settimeout(left)
 
+            if self._audit_halted.is_set():
+                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             conn.request(method, target, body=body if body else None, headers=outbound_headers)
             resp = conn.getresponse()
             status = int(resp.status)
@@ -2384,8 +2399,12 @@ class EgressBroker:
 
             return _UpstreamOutcome(True, status, "ok", None, safe_headers, resp_body, len(resp_body))
         except TimeoutError:
+            if self._audit_halted.is_set():
+                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             return _UpstreamOutcome(False, 0, "timeout", "upstream_timeout", {}, b"", 0)
         except Exception:
+            if self._audit_halted.is_set():
+                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             if late.is_set():
                 return _UpstreamOutcome(False, 0, "timeout", "upstream_timeout", {}, b"", 0)
             return _UpstreamOutcome(False, 0, "transport_error", "upstream_http_error", {}, b"", 0)
