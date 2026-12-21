@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -581,6 +584,22 @@ def test_read_bounded_stdin_regular_file_respects_expired_deadline(tmp_path: Pat
             raise AssertionError("expected PayloadError on expired regular-file deadline")
 
 
+def _exited(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    if sys.platform == "linux" and Path("/proc/self/stat").exists():
+        # A terminated orphan may remain visible until its new parent reaps it.
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
+            return True
+        # The parenthesized process name can itself contain spaces and parentheses.
+        return stat.rsplit(b")", 1)[-1].split()[0] in (b"Z", b"X")
+    return False
+
+
 def test_pre_tool_timeout_kills_guard_and_grandchild_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     slow_guard = write_fake_guard(
@@ -601,18 +620,205 @@ def test_pre_tool_timeout_kills_guard_and_grandchild_process_group(tmp_path: Pat
     assert out["decision"] == "deny"
     assert "timed out" in out["reason"]
 
-    # Give the kernel a brief moment to reap the SIGKILLed grandchild.
     assert pid_file.exists(), "grandchild should have started before timeout"
     grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
     dead = False
     for _ in range(30):
-        try:
-            os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
+        if _exited(grandchild_pid):
             dead = True
             break
         time.sleep(0.05)
     assert dead, f"grandchild pid {grandchild_pid} survived timeout SIGKILL"
+
+
+def _assert_guard_exit_kills_grandchild(tmp_path: Path, code: int) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, subprocess, sys\n"
+        "null = subprocess.DEVNULL\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=null, stdout=null, stderr=null)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "print('out')\n"
+        "print('err', file=sys.stderr)\n"
+        "sys.exit(int(sys.argv[2]))\n"
+    )
+    argv = (sys.executable, "-c", script, str(pid_file), str(code))
+    gone = False
+    try:
+        result = agyhook.run_guard(argv, b"", timeout=5.0)
+        assert result == agyhook.GuardResult(returncode=code, stdout=b"out\n", stderr=b"err\n")
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        for _ in range(60):
+            if _exited(pid):
+                gone = True
+                return
+            time.sleep(0.05)
+        pytest.fail(f"grandchild pid {pid} survived guard exit {code}")
+    finally:
+        if not gone and pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_run_guard_normal_exit_kills_surviving_grandchild(tmp_path: Path) -> None:
+    _assert_guard_exit_kills_grandchild(tmp_path, 0)
+
+
+def test_run_guard_nonzero_exit_kills_surviving_grandchild(tmp_path: Path) -> None:
+    _assert_guard_exit_kills_grandchild(tmp_path, 7)
+
+
+def test_run_guard_missing_process_group_preserves_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int]] = []
+
+    def missing_group(pgid: int, sig: int) -> None:
+        calls.append((pgid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", missing_group)
+    script = "import os, sys; print(os.getpid()); print('err', file=sys.stderr)"
+    result = agyhook.run_guard((sys.executable, "-c", script), b"", timeout=5.0)
+    pid = int(result.stdout)
+    assert calls == [(pid, signal.SIGKILL)]
+    assert result == agyhook.GuardResult(returncode=0, stdout=f"{pid}\n".encode(), stderr=b"err\n")
+
+
+def test_run_guard_normal_exit_signals_group_before_reaping(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    real_kill_group = agyhook._kill_group
+    real_wait = subprocess.Popen.wait
+
+    def recording_kill_group(pgid: int) -> None:
+        events.append("kill_group")
+        real_kill_group(pgid)
+
+    def recording_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        events.append("wait")
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(agyhook, "_kill_group", recording_kill_group)
+    monkeypatch.setattr(subprocess.Popen, "wait", recording_wait)
+    result = agyhook.run_guard((sys.executable, "-c", "print('ok')"), b"", timeout=5.0)
+    assert result.returncode == 0
+    assert result.stdout == b"ok\n"
+    assert events[0] == "kill_group"
+    assert "wait" in events
+
+
+def test_run_guard_echild_skips_kill_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[int] = []
+
+    def fake_waitid(*_args: object, **_kwargs: object) -> object:
+        raise ChildProcessError(errno.ECHILD, "No child processes")
+
+    monkeypatch.setattr(os, "waitid", fake_waitid)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error and "ECHILD" in result.exec_error
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+    assert killed == []
+
+
+def test_run_guard_ignored_sigchld_preserves_silent_deny() -> None:
+    options = agyhook.parse_argv(
+        ["--event", "pre-tool", "--silent-allow", "--", sys.executable, "-c", "raise SystemExit(2)"]
+    )
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        result = agyhook.run_guard(options.guard_argv, b"", timeout=5.0)
+        assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert agyhook.translate_pre_tool_result(result, silent_allow=options.silent_allow) == {
+        "decision": "deny",
+        "reason": agyhook.FIXED_DENY_REASON,
+    }
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+@pytest.mark.parametrize("reserved", [False, True])
+def test_run_guard_early_cleanup_checks_reservation(
+    monkeypatch: pytest.MonkeyPatch, oversize: bool, reserved: bool
+) -> None:
+    real_waitid = os.waitid
+    checked: list[int] = []
+    killed: list[int] = []
+
+    def check_child(kind: int, pid: int, flags: int) -> object:
+        checked.append(pid)
+        if not reserved:
+            raise ChildProcessError(errno.ECHILD, "No child processes")
+        return real_waitid(kind, pid, flags)
+
+    monkeypatch.setattr(os, "waitid", check_child)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    script = "import time; time.sleep(10)"
+    if oversize:
+        script = f"print('x' * {agyhook.MAX_STDOUT_BYTES + 1}, flush=True); " + script
+    result = agyhook.run_guard((sys.executable, "-c", script), b"", timeout=5.0 if oversize else 0.1)
+    assert result.oversize is oversize
+    assert result.timed_out is not oversize
+    assert len(checked) == 1
+    assert killed == (checked if reserved else [])
+
+
+def test_run_guard_waitid_retries_interruption(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_waitid = os.waitid
+    checked: list[int] = []
+    killed: list[int] = []
+
+    def interrupted(kind: int, pid: int, flags: int) -> object:
+        checked.append(pid)
+        if len(checked) == 1:
+            raise InterruptedError(errno.EINTR, "Interrupted")
+        return real_waitid(kind, pid, flags)
+
+    monkeypatch.setattr(os, "waitid", interrupted)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode == 0
+    assert len(checked) >= 2
+    assert killed == [checked[0]]
+
+
+def test_run_guard_transient_waitid_error_rechecks_only_for_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_waitid = os.waitid
+    checked: list[int] = []
+    killed: list[int] = []
+
+    def transient(kind: int, pid: int, flags: int) -> object:
+        checked.append(pid)
+        if len(checked) == 1:
+            raise OSError(errno.EIO, "unexpected wait failure")
+        assert flags & os.WNOWAIT
+        return real_waitid(kind, pid, flags)
+
+    monkeypatch.setattr(os, "waitid", transient)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error and "waitid" in result.exec_error
+    assert len(checked) == 2
+    assert killed == [checked[0]]
+
+
+def test_run_guard_waitid_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed: list[int] = []
+
+    def broken_waitid(*_args: object) -> None:
+        raise OSError(errno.EIO, "unexpected wait failure")
+
+    monkeypatch.setattr(os, "waitid", broken_waitid)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error and "waitid" in result.exec_error
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+    assert killed == []
 
 
 def test_run_command_background_detection_and_translation(tmp_path: Path) -> None:

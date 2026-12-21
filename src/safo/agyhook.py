@@ -9,6 +9,7 @@ valid Antigravity 1.5.31 protojson (`{"decision": "deny", "reason": "..."}` on a
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -759,15 +760,68 @@ def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[s
     return (str(target), *args)
 
 
+def _kill_group(pgid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+def _wait_unreaped(pid: int, deadline: float) -> tuple[int | None, bool]:
+    """Wait for child `pid` to exit without reaping it, so its PID/PGID cannot be reused yet.
+
+    Returns `(returncode, pid_reserved)`. `pid_reserved` is False when the reservation is already lost
+    (ECHILD, e.g. SIGCHLD=SIG_IGN auto-reaped the child). Other errors propagate. Signal the group
+    only if the reservation is confirmed, since the PGID might otherwise have been reused.
+    """
+    retried = False
+    while True:
+        try:
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except OSError as err:
+            if err.errno == errno.ECHILD:
+                return (None, False)
+            # Allow one retry even for an immediate cleanup probe, without spinning forever.
+            if err.errno == errno.EINTR and (not retried or time.monotonic() < deadline):
+                retried = True
+                continue
+            raise
+        if info is not None:
+            # Popen can synthesize success on ECHILD. Use only the observed kernel status.
+            code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+            return (code, True)
+        if time.monotonic() >= deadline:
+            return (None, True)
+        time.sleep(0.005)
+
+
 def run_guard(
     argv: tuple[str, ...],
     stdin_bytes: bytes,
     timeout: float,
     env: Mapping[str, str] | None = None,
 ) -> GuardResult:
-    """Run the inner guard with non-blocking selector I/O, bounded streams, and process-group SIGKILL cleanup."""
+    """Run a guard in the single-threaded hook, which owns child reaping.
+
+    Cleanup covers the original process group. Descendants that change groups or call
+    setsid() require Tier-2 container containment (Podman, SAFO #1132). A subreaper
+    adopts orphans but cannot keep them in the group.
+    """
     if timeout <= 0:
         return GuardResult(returncode=None, stdout=b"", stderr=b"", timed_out=True)
+    # An inherited SIG_IGN would auto-reap the leader and discard its exit status.
+    ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    if ignored:
+        try:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        except (OSError, ValueError):
+            return GuardResult(returncode=None, stdout=b"", stderr=b"", exec_error="cannot reset SIGCHLD")
+    try:
+        return _run_guard(argv, stdin_bytes, timeout, env)
+    finally:
+        if ignored:
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
+def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: Mapping[str, str] | None) -> GuardResult:
     try:
         proc = subprocess.Popen(  # noqa: S603 - explicit guard argv list, never a shell
             list(argv),
@@ -784,6 +838,8 @@ def run_guard(
     deadline = time.monotonic() + timeout
     timed_out = False
     oversize = False
+    wait_for_exit = False
+    exec_error = None
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     stdout_len = 0
@@ -878,12 +934,7 @@ def run_guard(
             if oversize:
                 break
 
-        if not timed_out and not oversize:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+        wait_for_exit = not (timed_out or oversize)
     finally:
         with contextlib.suppress(Exception):
             selector.close()
@@ -891,16 +942,35 @@ def run_guard(
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()
+        # Even on early termination, probe ownership before signaling the group.
+        # WNOWAIT keeps an exited leader reserved until cleanup finishes.
+        returncode = None
+        pid_reserved = False
+        try:
+            returncode, pid_reserved = _wait_unreaped(proc.pid, deadline if wait_for_exit else time.monotonic())
+        except OSError as err:
+            exec_error = f"guard waitid failed (errno {err.errno})"
+            # A fresh nonblocking ownership check can recover group cleanup only.
+            # Never retry a lost reservation or use a retry to authorize the action.
+            if err.errno != errno.ECHILD:
+                with contextlib.suppress(OSError):
+                    _, pid_reserved = _wait_unreaped(proc.pid, time.monotonic())
+        else:
+            if not pid_reserved:
+                exec_error = "guard exit status unknown (ECHILD)"
+            elif wait_for_exit and returncode is None:
+                timed_out = True
+        if pid_reserved:
+            _kill_group(proc.pid)
         if timed_out or oversize or proc.poll() is None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 proc.kill()
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=2.0)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2.0)
 
     return GuardResult(
-        returncode=None if (timed_out or oversize) else proc.returncode,
+        returncode=None if (timed_out or oversize or exec_error) else returncode,
+        exec_error=exec_error,
         stdout=b"".join(stdout_chunks),
         stderr=b"".join(stderr_chunks),
         timed_out=timed_out,
