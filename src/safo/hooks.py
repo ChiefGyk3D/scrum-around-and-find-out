@@ -789,9 +789,12 @@ _LOCAL_STEP_SKIP = re.compile(
     r"ignore|ignoring|never|don'?t|do[ \t]+not|cannot|can'?t|won'?t|"
     r"not[ \t]+(?:use|run|call|invoke|execute)|"
     r"without[ \t]+(?:running|using|calling|invoking|local|llm-local|safo|it|this|that)|"
-    r"instead[ \t]*(?:$|[,;.)]|of[ \t]+(?:local|llm-local|safo))|"
     r"(?:send|go|route|dispatch)[ \t]+(?:it[ \t]+)?(?:directly|to[ \t]+(?:the[ \t]+)?cloud)|"
-    r"(?:use|run)[ \t]+(?:the[ \t]+)?cloud\b|direct[ \t]+to[ \t]+cloud)\b",
+    r"direct[ \t]+to[ \t]+cloud)\b|"
+    r"\binstead\b(?=[ \t]*(?:$|[,;:.)!?\]|]|&&|of[ \t]+(?:the[ \t]+)?(?:local|llm-local|safo)\b)|[ \t]+--?[ \t]+)|"
+    r"(?:^|[;,:.\|(\[]|&&|\|\||[ \t]+--?[ \t]+|\b(?:and|or|but|then)\b)[ \t]*(?:(?:just|please)[ \t]+)?"
+    r"(?:use|run)[ \t]+(?:(?:the|a)[ \t]+)?cloud\b"
+    r"(?=[ \t]*(?:$|[,;:.)!?\]|]|&&|(?:instead|directly|only|models?|llms?|ai|agents?|to|for)\b)|[ \t]+--?[ \t]+)",
     re.IGNORECASE | re.ASCII,
 )
 _LOCAL_CLAUSE_SPLIT = re.compile(r"[;,.\|\(\)]|&&|\|\||[ \t]+--?[ \t]+")
