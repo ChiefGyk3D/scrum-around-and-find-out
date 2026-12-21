@@ -2779,4 +2779,76 @@ def test_antigravity_scratch_attach_unsafe_refused(world: World, case: str, monk
     else:
         assert case == "secret"
         write_agy_file(scratch, "a.py", "TOKEN = 'ghp_" + "a1B2" * 9 + "'\n")
+    # Ensure world.prompt's ancestors stay 0755 so shared-group tests exercise the attachment gate itself.
+    for ancestor in (
+        world.home,
+        world.home / ".local",
+        world.home / ".local" / "share",
+        world.dev,
+        world.prompt.parent,
+    ):
+        ancestor.chmod(0o755)
     refused(world, go(world, "security", "--attach", str(target)))
+
+
+def test_claude_scratch_symlink_to_brain_refused(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daybreak 1212-1: `/tmp/claude-<uid>` symlinked to `brain/<uuid>` must not expose sibling transcripts."""
+    scratch_parent = tmp_path / "tmp-root"
+    scratch_parent.mkdir(mode=0o755)
+    monkeypatch.setattr(codexrun, "CLAUDE_SCRATCH_PARENT", str(scratch_parent))
+    brain_uuid = world.home / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID
+    brain_uuid.mkdir(parents=True)
+    transcript = brain_uuid / "transcript.jsonl"
+    transcript.write_text("Review transcript.\n")
+    transcript.chmod(0o600)
+    claude_dir = scratch_parent / f"claude-{os.geteuid()}"
+    claude_dir.symlink_to(brain_uuid)
+    alias_transcript = claude_dir / "transcript.jsonl"
+    assert alias_transcript.exists()
+    assert codexrun.allowed_prompt_folder(os.path.realpath(str(alias_transcript)), str(world.home)) is False
+    refused(world, go(world, "review", prompt=alias_transcript))
+    # Replace the symlink with a real directory and confirm legitimate Claude scratchpad prompts still pass.
+    claude_dir.unlink()
+    claude_dir.mkdir(mode=0o700)
+    real_prompt = claude_dir / "ok.md"
+    real_prompt.write_text("Review real claude scratch.\n")
+    real_prompt.chmod(0o600)
+    assert codexrun.allowed_prompt_folder(os.path.realpath(str(real_prompt)), str(world.home)) is True
+    assert go(world, "review", prompt=real_prompt) == 0
+
+
+def test_dev_parent_swapped_to_unsafe_scratch_symlink_refused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daybreak 1212-2: swapping a dev ancestor to a symlink between classification and open fails closed."""
+    scratch = make_agy_scratch(world)
+    write_agy_file(scratch, "p.txt", "Review swapped scratch.\n", mode=0o600)
+    scratch.chmod(0o777)
+    real_prompt_root = codexrun._prompt_root
+    swapped = False
+
+    def swap_after_classify(lexical: Path, home: str) -> tuple[str, Path] | None:
+        nonlocal swapped
+        result = real_prompt_root(lexical, home)
+        if not swapped and result is not None and result[0] == "dev":
+            swapped = True
+            shutil.rmtree(world.prompt.parent)
+            world.prompt.parent.symlink_to(scratch)
+        return result
+
+    monkeypatch.setattr(codexrun, "_prompt_root", swap_after_classify)
+    refused(world, go(world, "review", prompt=world.prompt))
+    assert swapped
+
+
+def test_in_dev_folder_does_not_follow_share_symlink(world: World) -> None:
+    brain_dev = world.home / ".gemini" / "antigravity-cli" / "brain" / AGY_UUID / "fake-dev"
+    brain_dev.mkdir(parents=True)
+    target = brain_dev / "p.md"
+    target.write_text("Review.\n")
+    target.chmod(0o600)
+    share = world.home / ".local" / "share"
+    shutil.rmtree(share)
+    share.symlink_to(brain_dev.parent)
+    aliased = share / "fake-dev" / "p.md"
+    assert aliased.exists()
+    assert codexrun.in_dev_folder(os.path.realpath(str(aliased)), str(world.home)) is False
+    refused(world, go(world, "review", prompt=aliased))
