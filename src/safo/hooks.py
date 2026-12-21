@@ -27,6 +27,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -905,12 +906,17 @@ def antigravity_model(model: object) -> bool:
     names, arbitrary text, non-ASCII, non-strings) is False. Only the antigravity-cli client may call this."""
     if not isinstance(model, str) or not model.isascii():
         return False
-    lowered = " ".join(model.strip().lower().split())
+    lowered = model.lower()
     return (
         lowered in ANTIGRAVITY_ALIASES
         or _GEMINI_ID.fullmatch(lowered) is not None
         or _GEMINI_NAME.fullmatch(lowered) is not None
     )
+
+
+def _concrete_gemini_model(model: object) -> bool:
+    """The adapter recognizes symbolic aliases, but the guard cannot verify their effective target."""
+    return isinstance(model, str) and model.lower() not in ANTIGRAVITY_ALIASES and antigravity_model(model)
 
 
 def potentially_gated(
@@ -927,15 +933,15 @@ def potentially_gated(
     if client == ANTIGRAVITY_CLIENT and model == "inherit":
         # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
         return True
-    alias = client == ANTIGRAVITY_CLIENT and antigravity_model(raw)
-    if client == ANTIGRAVITY_CLIENT and not alias and not is_clearly_ungated(raw):
+    gemini = client == ANTIGRAVITY_CLIENT and _concrete_gemini_model(raw)
+    if client == ANTIGRAVITY_CLIENT and not gemini and not is_clearly_ungated(raw):
         return True
     if doc is None:
-        return not (is_clearly_ungated(model) or alias)
+        return not (is_clearly_ungated(model) or gemini)
     agents = known_agents(doc, model) if model else []
     if agents:
-        return any(agent.approval_required for agent in agents)
-    return model not in ("sonnet", "haiku") and not alias
+        return any(agent.approval_required or (gemini and agent.model.lower() != model) for agent in agents)
+    return model not in ("sonnet", "haiku") and not gemini
 
 
 def gate_outcome(potential: bool, method: str, policy_state: str, approval: str, mode: str) -> tuple[bool, str]:
@@ -958,13 +964,39 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
     if not isinstance(models, list) or not models:
         return Verdict(("approval-unavailable",), ("Missing Antigravity model list.",), "", False, False)
     for model in models:
-        if not antigravity_model(model) or names_cyber_tier(model):
+        if not _concrete_gemini_model(model) or names_cyber_tier(model):
             return Verdict(("approval-required",), ("A concrete approved Gemini model is required.",), "", False, False)
         if potentially_gated({"model": model}, doc, policy, ANTIGRAVITY_CLIENT):
             return Verdict(
                 ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
             )
     return None
+
+
+def _antigravity_research_dispatch(client: str, tool_input: Mapping[str, Any]) -> bool:
+    """Only invoke_subagent supplies a subtype through the trusted shim. Role and prose cannot select it.
+
+    Waives missing issue/local-LLM lines only for Antigravity GUI `browser` subagents; `research`
+    subagents remain governed by the explicit audited `issue: n/a - <reason>` marker rule (#1209).
+    """
+    prompt, model = tool_input.get("prompt"), tool_input.get("model")
+    return (
+        client == ANTIGRAVITY_CLIENT
+        and tool_input.get("subagent_type") == "browser"
+        and "extra_models" not in tool_input
+        and isinstance(prompt, str)
+        and bool(prompt.strip())
+        and _concrete_gemini_model(model)
+        and not names_cyber_tier(model)
+    )
+
+
+def _has_issue_marker(prompt: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", prompt)
+    visible = "".join(
+        ch for ch in normalized if ch in " \t\n\r\f\v" or unicodedata.category(ch) not in {"Mn", "Mc", "Me", "Cf", "Cc"}
+    )
+    return re.search(r"\bissue\s*:", visible, re.IGNORECASE) is not None
 
 
 def check_dispatch(
@@ -983,8 +1015,8 @@ def check_dispatch(
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
-    With a `resolve`, the no-hidden-work rule applies too: the brief must name an open tracking item. The guard always
-    passes one; a caller that leaves it out checks the routing rules alone.
+    The guard supplies `resolve` to require an open tracking item. Trusted GUI research can omit the reference
+    and the local step. Any supplied reference still goes through the normal tracking check.
     """
     raw_prompt, raw_model = tool_input.get("prompt"), tool_input.get("model")
     prompt = raw_prompt if isinstance(raw_prompt, str) else ""
@@ -993,9 +1025,15 @@ def check_dispatch(
     # the parent's model, which the hook cannot see, so they are treated as if they might be an approval-required one.
     agents = known_agents(doc, raw) if raw else []
     known = bool(agents)
+    gui_research = _antigravity_research_dispatch(client, tool_input)
     if client == ANTIGRAVITY_CLIENT:
         # Only registered Sonnet and Haiku hosts can also use Claude routing.
-        known = antigravity_model(raw_model) or (known and is_clearly_ungated(raw_model))
+        known = _concrete_gemini_model(raw_model) or (known and is_clearly_ungated(raw_model))
+        # An approved Gemini spelling cannot cover a different configured target, even with a complete brief.
+        if _concrete_gemini_model(raw_model) and any(
+            a.model.lower() != raw.lower() or (gui_research and names_cyber_tier((a.id, a.limits))) for a in agents
+        ):
+            known = False
     if client == ANTIGRAVITY_CLIENT and not known:
         return Verdict(
             (UNKNOWN_MODEL, "approval-required"),
@@ -1071,15 +1109,18 @@ def check_dispatch(
         if reachable
         else ((not outage_exception if text_class else not na) if confirmed_outage else False)
     )
-    if missing_local:
+    if missing_local and not gui_research:
         rules.append(NO_LOCAL_STEP)
         reasons.append(
             "the brief names no local step and gives no reason for none; "
             "outage text work needs a timestamped outage line"
         )
     read_only_issue_exempt = False
-    if resolve is not None and not tracking.exempt(
-        repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
+    # A supplied marker anywhere in a research brief must reach the strict tracking parser.
+    if resolve is not None and (
+        _has_issue_marker(prompt)
+        if gui_research
+        else not tracking.exempt(repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos)
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
         # Read-only exemption is gated strictly on the trusted tool-call envelope's subagent_type (exact-case
