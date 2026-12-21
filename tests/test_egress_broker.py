@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.server
 import json
 import os
@@ -292,12 +293,13 @@ def _send_raw_uds(socket_path: Path, payload: bytes, timeout_s: float = 3.0) -> 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout_s)
         sock.connect(str(socket_path))
-        sock.sendall(payload)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            sock.sendall(payload)
         chunks: list[bytes] = []
         while True:
             try:
                 part = sock.recv(65536)
-            except TimeoutError:
+            except (TimeoutError, ConnectionResetError, BrokenPipeError):
                 break
             if not part:
                 break
@@ -1556,7 +1558,7 @@ def test_load_egress_policy_valid_and_hostile_rejections(tmp_path: Path) -> None
     user_dir = tmp_path / "user_cfg"
     user_dir.mkdir(mode=0o700)
     os.chmod(user_dir, 0o700)
-    missing_sys = tmp_path / "no_sys"
+    missing_sys = Path("/nonexistent-safo-system-policy-test-dir")
 
     valid_doc: dict[str, Any] = {
         "schema": 1,
