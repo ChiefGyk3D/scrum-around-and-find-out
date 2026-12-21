@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hardened Tier-2 rootless Podman shared worker base image (SAFO #1231, Part of #1132).
+# Base digest verified live against the Docker Hub OCI index for python:3.12.15-slim-trixie
+# (pushed 2026-10-22; satisfies the 7-day dependency cooldown).
+# Multi-arch manifest index covers linux/amd64 and linux/arm64.
+
+FROM docker.io/library/python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS builder
+
+COPY requirements-worker.lock /tmp/requirements-worker.lock
+
+RUN set -eu \
+    && /usr/local/bin/python3 -m venv /opt/venv \
+    && /opt/venv/bin/python -m pip install \
+        --no-cache-dir \
+        --disable-pip-version-check \
+        --require-hashes \
+        --only-binary=:all: \
+        --no-deps \
+        -r /tmp/requirements-worker.lock \
+    && rm -rf \
+        /tmp/requirements-worker.lock \
+        /opt/venv/lib/python3.12/site-packages/pip \
+        /opt/venv/lib/python3.12/site-packages/pip-*.dist-info \
+        /opt/venv/bin/pip \
+        /opt/venv/bin/pip3 \
+        /opt/venv/bin/pip3.12
+
+FROM docker.io/library/python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
+
+LABEL org.opencontainers.image.title="SAFO Tier-2 Worker Base" \
+      org.opencontainers.image.description="Minimal non-root, read-only-compatible Tier-2 rootless Podman base image for SAFO workers." \
+      org.opencontainers.image.url="https://github.com/ChiefGyk3D/scrum-around-and-find-out" \
+      org.opencontainers.image.source="https://github.com/ChiefGyk3D/scrum-around-and-find-out" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.vendor="ChiefGyk3D" \
+      org.opencontainers.image.base.name="docker.io/library/python:3.12.15-slim-trixie" \
+      org.opencontainers.image.base.digest="sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704"
+
+COPY --from=builder --chown=0:0 /opt/venv /opt/venv
+
+RUN set -eu \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates=20250419+deb13u1 \
+        git=1:2.47.3-0+deb13u1 \
+        ripgrep=14.1.1-1+b4 \
+    && rm -rf \
+        /var/lib/apt/lists/* \
+        /var/cache/apt/archives/*.deb \
+        /var/cache/apt/archives/partial/* \
+        /var/cache/apt/*.bin \
+        /usr/local/lib/python3.12/ensurepip \
+        /usr/local/lib/python3.12/site-packages/pip \
+        /usr/local/lib/python3.12/site-packages/pip-*.dist-info \
+        /usr/local/bin/pip \
+        /usr/local/bin/pip3 \
+        /usr/local/bin/pip3.12 \
+        /bin/su \
+        /usr/bin/su \
+    && groupadd -g 10001 worker \
+    && useradd -u 10001 -g 10001 -d /home/worker -s /bin/sh -M worker \
+    && mkdir -p /work /workspace /run/safo /home/worker \
+    && chown 10001:10001 /work /workspace /run/safo /home/worker \
+    && chmod 0755 /work /workspace /run/safo \
+    && chmod 0750 /home/worker \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+
+ENV HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    RUFF_CACHE_DIR=/tmp/.ruff_cache \
+    MYPY_CACHE_DIR=/tmp/.mypy_cache \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+
+USER 10001:10001
+WORKDIR /work
+ENTRYPOINT []
+CMD ["/usr/local/bin/python3", "-I", "--version"]
