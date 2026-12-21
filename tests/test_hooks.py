@@ -439,6 +439,50 @@ def test_blank_runner_config_is_not_applicable_and_never_an_error(_private_home:
     assert "Runner" not in message
 
 
+def test_runner_auto_probes_backends_order_and_surfaces_status(
+    _private_home: Path, agents: Path, tmp_path: Path
+) -> None:
+    be_dir = _private_home / ".config" / "ra-remote" / "backends"
+    be_dir.mkdir(parents=True, mode=0o700)
+    (_private_home / ".config").chmod(0o700)
+    (_private_home / ".config" / "ra-remote").chmod(0o700)
+    order = be_dir / "order"
+    order.write_text("laptop\n", encoding="utf-8")
+    order.chmod(0o600)
+
+    bindir = tmp_path / "rabin"
+    bindir.mkdir(mode=0o700)
+    fake_ra = bindir / "ra-remote"
+    fake_ra.write_text("#!/bin/sh\necho 'backend=laptop state=ready'\nexit 0\n", encoding="utf-8")
+    fake_ra.chmod(0o700)
+
+    logs = _private_home / ".local" / "state" / "ra-remote" / "logs"
+    logs.mkdir(parents=True, mode=0o700)
+    (_private_home / ".local").chmod(0o700)
+    (_private_home / ".local" / "state").chmod(0o700)
+    (_private_home / ".local" / "state" / "ra-remote").chmod(0o700)
+    job_log = logs / "0123456789abcdef.log"
+    job_log.write_text("profile=py313\nremote: SECRET_SHOULD_NOT_SHOW\nbackend=laptop\n", encoding="utf-8")
+    job_log.chmod(0o600)
+
+    path_env = f"{bindir}{os.pathsep}{os.environ['PATH']}"
+    message = probe_message(_private_home, agents, PATH=path_env)
+    assert "Runner: reachable." in message
+    assert "Backends: laptop=ready." in message
+    assert "safo-suite" in message
+
+    code, out, _ = hooks("status", home=_private_home, env={"PATH": path_env})
+    assert code == 0
+    assert "runner backends: laptop" in out
+    assert "runner probe: ok (laptop=ready)" in out
+    assert "runner last job: job=0123456789abcdef backend=laptop profile=py313" in out
+    assert "SECRET_SHOULD_NOT_SHOW" not in out
+
+    # Group-writable order file is refused (fail closed -> n/a).
+    order.chmod(0o660)
+    assert safo_hooks.configured_runner_backends({"HOME": str(_private_home)}) == []
+
+
 def test_probe_counts_only_a_general_endpoint_as_the_local_llm_being_there(_private_home: Path, tmp_path: Path) -> None:
     with FakeOllama(B_MODELS, B_MODELS[:1]).serve() as guard_only:
         path = agents_file(tmp_path / "agents.yaml", "http://127.0.0.1:9", guard_only.url)
@@ -2967,6 +3011,18 @@ def test_antigravity_nested_model_denials(models: object) -> None:
     verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
     assert safo_hooks.decide(verdict, "warn") == "deny"
     assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+def test_probe_exit_rejects_oversize_stdout() -> None:
+    import sys
+
+    code, out = safo_hooks._probe_exit(
+        [sys.executable, "-c", f"import sys; sys.stdout.write('x' * {safo_hooks.RUNNER_PROBE_MAX_BYTES + 1024})"],
+        os.environ,
+        capture_out=True,
+    )
+    assert code is None
+    assert out == b""
 
 
 def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defenses(
