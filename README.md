@@ -241,6 +241,7 @@ replaced are gone.
 - [Hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Hooks)
 - [Antigravity hooks](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Antigravity-hooks): `safo-agy-hook`, the fail-closed Antigravity CLI hook shim and envelope adapter for SAFO guards
 - [Review gate](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Review-gate) checks Daybreak receipts before a pull request opens.
+- [Key approval UX](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval-ux): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback ([`docs/key-approval-ux.md`](docs/key-approval-ux.md))
 - [Podman isolation](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Podman-isolation): `safo-podman-check` and Tier-2 rootless Podman worker isolation ([`docs/podman-isolation.md`](docs/podman-isolation.md))
 - [Handoff](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Handoff)
 - [Limits](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Limits)
@@ -293,6 +294,7 @@ replaced are gone.
 - [Pool guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pool-guard): `safo-pool-guard`, the PreToolUse hook that denies worker launches aimed at a hotter pool
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
 - [Idle policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-policy): `safo ready`, debounce and event-driven idle enforcement
+- [System policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/System-policy) ([repository guide](docs/system-policy.md))
 - [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker): proposed root-owned approval boundary
 - [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers

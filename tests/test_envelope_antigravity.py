@@ -210,6 +210,14 @@ def test_dispatch_model_precedence_and_prompt_never_sets_identity() -> None:
     assert build(no_dispatch_model, {}).model == "gemini-4-hydrogen-low"
 
 
+@pytest.mark.parametrize("subtype", ["browser", "research", "self", " Browser ", ["browser"], None])
+def test_invoke_subagent_preserves_exact_type_independently_of_role(subtype: object) -> None:
+    args = {"Prompt": "Look up docs", "Model": "flash", "TypeName": subtype, "Role": "research"}
+    act = action(pre_tool_fixture("invoke_subagent", args), host_model="pro")
+    assert (act.kind, act.dispatch_model) == ("dispatch", "flash")
+    assert act.dispatch_agent_type == (subtype if isinstance(subtype, str) else None)
+
+
 def test_real_captured_event_fixtures() -> None:
     start = action(session_start_fixture())
     assert (start.event, start.kind, start.cwd) == ("session_start", "unknown", "/workspace/demo")
@@ -265,6 +273,37 @@ def test_ui_and_coordination_tools() -> None:
         assert action(pre_tool_fixture(tool, {})).kind == "unknown", tool
 
 
+def test_native_web_tools_are_read_only() -> None:
+    for tool in ("search_web", "read_url_content"):
+        assert action(pre_tool_fixture(tool, {})).kind == "read_only", tool
+    assert action(pre_tool_fixture("run_command", {"CommandLine": "curl https://example.com"})).kind == "shell"
+
+
+def test_update_focus_requires_empty_object_args() -> None:
+    payload = pre_tool_fixture("update_focus", {})
+    assert action(payload).kind == "read_only"
+    del payload["toolCall"]["args"]
+    assert action(payload).kind == "unknown"
+    args: object
+    for args in (
+        None,
+        [],
+        "",
+        1,
+        False,
+        {"Path": "../../outside", "Action": "write", "Content": "x"},
+        {"Path": "/workspace/demo/file.py"},
+        {"Action": "read"},
+        {"Focus": "demo"},
+        {"Focus": None},
+        {"Focus": "a\nb"},
+        {"Focus": "x" * 4096},
+        {"\0": ""},
+    ):
+        payload["toolCall"]["args"] = args
+        assert action(payload).kind == "unknown", args
+
+
 def test_manage_task_only_allows_specific_actions() -> None:
     for value in ("list", "status"):
         assert action(pre_tool_fixture("manage_task", {"Action": value})).kind == "read_only", value
@@ -278,6 +317,10 @@ def test_read_only_allowlist_and_unmapped_tools_are_unknown() -> None:
         assert (act.event, act.kind) == ("pre_action", "read_only")
 
     for unmapped in (
+        "update_focus ",
+        "Update_Focus",
+        "web_fetch",
+        "curl",
         "run_workflow",
         "swarm",
         "mcp__server__write",
@@ -465,30 +508,44 @@ def test_swarm_kill_and_title_are_non_dispatch_with_valid_args() -> None:
 
 
 def test_swarm_model_switch_is_never_read_only_and_needs_an_approved_model() -> None:
-    for model in ("flash", "pro", "flash_lite", "gemini-3.1-pro"):
+    for model in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-3.1-pro"):
         switch: dict[str, Any] = {"action": "model", "name": "w-1", "model": model}
         act = action(pre_tool_fixture("swarm", switch))
         assert (act.kind, act.dispatch_model) == ("model_switch", model), model
     # The name may be omitted (switch yourself) but not empty or non-string.
-    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "flash"})).kind == "model_switch"
-    assert action(pre_tool_fixture("swarm", {"action": "model", "name": None, "model": "flash"})).kind == "model_switch"
+    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "gemini-2.5-flash"})).kind == "model_switch"
+    assert (
+        action(pre_tool_fixture("swarm", {"action": "model", "name": None, "model": "gemini-2.5-flash"})).kind
+        == "model_switch"
+    )
     for bad_name in ("", " ", 5, ["w"]):
-        bad_name_args: dict[str, Any] = {"action": "model", "name": bad_name, "model": "flash"}
+        bad_name_args: dict[str, Any] = {"action": "model", "name": bad_name, "model": "gemini-2.5-flash"}
         assert action(pre_tool_fixture("swarm", bad_name_args)).kind == "unknown", bad_name
-    for bad in ("opus", "fable", "gpt-6-sol", "", None, 5, ["pro"], "unknown-model", "inherit", "Inherit"):
+    for bad in ("opus", "fable", "gpt-6-sol", "", None, 5, ["gemini-2.5-pro"], "unknown-model", "inherit", "Inherit"):
         bad_args: dict[str, Any] = {"action": "model", "name": "w-1", "model": bad}
         assert action(pre_tool_fixture("swarm", bad_args)).kind == "unknown", bad
     assert action(pre_tool_fixture("swarm", {"action": "model", "name": "w-1"})).kind == "unknown"
-    assert action(pre_tool_fixture("swarm", {"action": "model", "model": "pro", "extra": 1})).kind == "unknown"
+    assert (
+        action(pre_tool_fixture("swarm", {"action": "model", "model": "gemini-2.5-pro", "extra": 1})).kind == "unknown"
+    )
+
+
+@pytest.mark.parametrize("alias", ["flash", "pro", "flash_lite"])
+def test_swarm_switch_and_workflow_reject_symbolic_models(alias: str) -> None:
+    assert action(pre_tool_fixture("swarm", {"action": "model", "model": alias})).kind == "unknown"
+    assert run_workflow(Script=f"agent('x', model={alias!r})").kind == "unknown"
 
 
 def test_swarm_model_switch_honors_the_approval_policy_floor(monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import hooks
 
-    payload = pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "pro"})
-    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
+    payload = pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "gemini-2.5-pro"})
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"gemini-2.5-pro"})))
     assert action(payload).kind == "unknown"
-    assert action(pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "flash"})).kind == "model_switch"
+    assert (
+        action(pre_tool_fixture("swarm", {"action": "model", "name": "w", "model": "gemini-2.5-flash"})).kind
+        == "model_switch"
+    )
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("invalid", frozenset()))
     assert action(payload).kind == "unknown"
     monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
@@ -502,7 +559,7 @@ def test_swarm_model_switch_honors_the_approval_policy_floor(monkeypatch: pytest
 
 
 WORKFLOW_BRIEF = "issue: o/r#1\nlocal-llm: n/a - code"
-CLEAN_SCRIPT = "agent('x', model='flash')\n"
+CLEAN_SCRIPT = "agent('x', model='gemini-2.5-flash')\n"
 
 
 def write_script(directory: Path, text: str | bytes, name: str = "wf.py", mode: int = 0o600) -> Path:
@@ -591,7 +648,7 @@ def test_workflow_allows_only_direct_primitive_calls(script: str) -> None:
         "foo(**kwargs)",
         "foo(*args)",
         "{**other}",
-        "{'mo' + 'del': 'flash'}",
+        "{'mo' + 'del': 'gemini-2.5-flash'}",
         "print(dict(**kw))",
         "dict(Model=target)",
     ),
@@ -603,20 +660,20 @@ def test_run_workflow_rejects_indirect_dispatch_and_dynamic_arguments(script: st
 @pytest.mark.parametrize(
     "script",
     [
-        'jobs = [{"model": "flash"}]; jobs[0]["model"] = "o" + "pus"; parallel(jobs)',
-        'job = {}; alias = job; alias["model"] = "pro"; parallel([job])',
-        'job = {}; other = job.model = "flash"',
+        'jobs = [{"model": "gemini-2.5-flash"}]; jobs[0]["model"] = "o" + "pus"; parallel(jobs)',
+        'job = {}; alias = job; alias["model"] = "gemini-2.5-pro"; parallel([job])',
+        'job = {}; other = job.model = "gemini-2.5-flash"',
         "a, jobs[0] = pair",
         "a, *rest = jobs",
         'for job["model"] in models: pass',
-        'parallel([{} | {"model": "flash"}])',
-        'job = {"model": "flash"}; parallel([job | overrides])',
+        'parallel([{} | {"model": "gemini-2.5-flash"}])',
+        'job = {"model": "gemini-2.5-flash"}; parallel([job | overrides])',
         "parallel([(job := {})])",
         "parallel([{k: v for k, v in pairs}])",
         "parallel([job for job in jobs])",
         "parallel({job for job in jobs})",
         "parallel(job for job in jobs)",
-        'parallel([{"model": f"flash"}])',
+        'parallel([{"model": f"gemini-2.5-flash"}])',
         'parallel([dict([("model", target)])])',
     ],
 )
@@ -625,8 +682,8 @@ def test_workflow_rejects_mutation_and_dynamic_specs(script: str) -> None:
 
 
 def test_workflow_literal_jobs_keep_their_models() -> None:
-    script = 'jobs = [{"model": "flash"}, dict(Model="pro")]; parallel(jobs)'
-    assert run_workflow(Script=script).extra_models == ("flash", "pro")
+    script = 'jobs = [{"model": "gemini-2.5-flash"}, dict(Model="gemini-2.5-pro")]; parallel(jobs)'
+    assert run_workflow(Script=script).extra_models == ("gemini-2.5-flash", "gemini-2.5-pro")
 
 
 def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
@@ -642,7 +699,7 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
         "ex" + "ec('1')",
         "compile('1', 'f', 'exec')",
         "__import__('os')",
-        "getattr(x, 'agent')(model='flash')",
+        "getattr(x, 'agent')(model='gemini-2.5-flash')",
         "e = eval\ne('1')",
         "import builtins\nbuiltins.ev" + "al('1')",
         'builtins.__dict__["ex"+"ec"]("x")',
@@ -670,8 +727,8 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
         "pipeline([agent('x')])",
         "invoke_subagent('x')",
         "swarm('x')",
-        "agent('x', model='gemini-3.1-pro')\nparallel([agent('y', Model='pro')])",
-        "print(dict(Model='flash'))",
+        "agent('x', model='gemini-3.1-pro')\nparallel([agent('y', Model='gemini-2.5-pro')])",
+        "print(dict(Model='gemini-2.5-flash'))",
         "agent('x')",
     ):
         assert run_workflow(Script=script, Description=WORKFLOW_BRIEF).kind == "dispatch", script
@@ -680,9 +737,9 @@ def test_run_workflow_scripts_cannot_smuggle_a_model() -> None:
 def test_run_workflow_script_models_honor_the_approval_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     from safo import hooks
 
-    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"pro"})))
-    assert run_workflow(Script="agent('x', model='pro')").kind == "unknown"
-    assert run_workflow(Script="agent('x', model='flash')").kind == "dispatch"
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset({"gemini-2.5-pro"})))
+    assert run_workflow(Script="agent('x', model='gemini-2.5-pro')").kind == "unknown"
+    assert run_workflow(Script="agent('x', model='gemini-2.5-flash')").kind == "dispatch"
 
 
 def test_run_workflow_script_path_is_read_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

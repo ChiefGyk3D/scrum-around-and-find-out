@@ -30,8 +30,12 @@ What it does, in order, and stops at the first refusal with NO codex call (exit 
    repository; a hit names the line number only). What codex receives is a private copy of exactly the bytes that were
    hashed.
 2. For `implementer` and `review`, checks the worktree: a linked git worktree (its `.git` is a file, its top level is
-   the folder named) under `~/.local/share/<name>-dev/` or a `.claude/worktrees/` folder below the account home. An
-   `implementer` run also needs a clean tree, except for paths named with `--allow-dirty` (repeatable).
+   the folder named) under `~/.local/share/<name>-dev/` or a `.claude/worktrees/` folder below the account home. For
+   read-only `review` only, a verified clean standalone clone at or below `~/.local/share/<name>-dev/agents/<id>` (a
+   direct non-symlink path without `..`, trusted directory chain, real `.git` directory without `commondir`, inert
+   config, and a clean working tree verified via sealed status) is also accepted; `implementer` stays strictly limited
+   to linked git worktrees. An `implementer` run also needs a clean tree, except for paths named with `--allow-dirty`
+   (repeatable).
 3. Finds codex (and node) ONLY through the private config `~/.config/safo/codex-run.json`, a JSON object with the key
    "codex" (an absolute, normalized path) and optionally "node"; the caller's PATH is never searched, and an unset
    or unusable config is exit 2 naming the expected key. The binary, its real path and EVERY folder above both must be
@@ -154,6 +158,9 @@ DAYBREAK_TIER = "daybreak_blue"
 DEFAULT_TIMEOUT = 1800
 MAX_TIMEOUT = 3600
 MAX_PROMPT_BYTES = 512 * 1024
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_OBJECTS_WALK_DEPTH = 8
+MAX_STANDALONE_WALK_DEPTH = 64
 MAX_ATTACHMENTS = 16
 MAX_EVENT_LINE = 4 * 1024 * 1024  # longest event line read whole; a longer one is read in pieces and not parsed
 FILTER_PHRASE = "flagged for possible cybersecurity risk"
@@ -388,6 +395,24 @@ def in_dev_folder(real: str, home: str) -> bool:
         return False
     parts = candidate.relative_to(share).parts
     return len(parts) >= 2 and len(parts[0]) > len("-dev") and parts[0].endswith("-dev")
+
+
+def in_agent_folder(real: str, home: str) -> bool:
+    """`~/.local/share/<name>-dev/agents/<id>` or a folder below it (never `agents` itself)."""
+    if not real or not home or "\0" in real or "\0" in home or not os.path.isabs(home):
+        return False
+    share = Path(os.path.realpath(home)) / ".local" / "share"
+    candidate = Path(real)
+    if not candidate.is_absolute() or ".." in candidate.parts or not candidate.is_relative_to(share):
+        return False
+    parts = candidate.relative_to(share).parts
+    return (
+        len(parts) >= 3
+        and len(parts[0]) > len("-dev")
+        and parts[0].endswith("-dev")
+        and parts[1] == "agents"
+        and parts[2] not in ("", ".", "..")
+    )
 
 
 def in_claude_scratch(real: str) -> bool:
@@ -871,18 +896,299 @@ def check_gitfile(marker: str, worktree: str, home: str) -> str:
             "the worktree's .git file does not point into a main repository's .git/worktrees folder that we own "
             "outside the worktree; nothing was run"
         )
-    _trusted_chain(gitdir, "git directory", worktree=True)
+    _trusted_chain(gitdir, "git directory", worktree=True, home=home)
     back = _read_small(os.path.join(gitdir, "gitdir")).strip()
     if not back or os.path.realpath(back) != os.path.join(worktree, ".git"):
         raise CodexRunError("the git directory does not name this worktree back; nothing was run")
     return gitdir
 
 
-def worktree_identity(worktree: str, home: str) -> tuple[tuple[int, int], ...]:
-    """(device, inode) of the worktree, its `.git` file and its git directory, to compare just before codex starts."""
-    gitdir = check_gitfile(os.path.join(worktree, ".git"), worktree, home)
+def _has_symlink_or_traversal(path: str, real: str, home: str) -> bool:
+    """True when `path` contains `..` or traverses any symlink at or below `home`."""
+    if ".." in Path(path).parts:
+        return True
+    stripped = path.rstrip("/") or "/"
     try:
-        stats = (os.lstat(worktree), os.lstat(os.path.join(worktree, ".git")), os.lstat(gitdir))
+        if stat.S_ISLNK(os.lstat(stripped).st_mode):
+            return True
+    except OSError:
+        return True
+    abs_path = os.path.normpath(os.path.abspath(stripped))
+    real_home = os.path.realpath(home)
+    abs_home = os.path.normpath(os.path.abspath(home))
+    if abs_path == real:
+        return False
+    return not (
+        abs_home != real_home
+        and _under(abs_path, abs_home)
+        and _under(real, real_home)
+        and abs_path[len(abs_home) :] == real[len(real_home) :]
+    )
+
+
+def _check_standalone_objects_dir(git_fd: int, gitdir: str, home: str) -> os.stat_result:
+    """Verify `.git/objects` in a standalone clone or submodule has no alternates, symlinks, or untrusted entries."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    obj_path = os.path.join(gitdir, "objects")
+    try:
+        obj_fd = os.open("objects", dir_flags, dir_fd=git_fd)
+    except OSError as err:
+        try:
+            olst = os.lstat("objects", dir_fd=git_fd)
+            odetail = _worktree_dir_issue(olst, parent=False) or (err.strerror or "cannot be opened")
+        except OSError:
+            odetail = err.strerror or "cannot be opened"
+        raise CodexRunError(
+            f"the git directory path has an untrusted directory ({_diagnostic_path(obj_path, obj_path, home)}: "
+            f"{odetail}); nothing was run"
+        ) from None
+    try:
+        obj_st = os.fstat(obj_fd)
+        obj_issue = _worktree_dir_issue(obj_st, parent=False)
+        if obj_issue is not None:
+            raise CodexRunError(
+                f"the git directory path has an untrusted directory ({_diagnostic_path(obj_path, obj_path, home)}: "
+                f"{obj_issue}); nothing was run"
+            )
+
+        def _walk_objects(cur_fd: int, cur_path: str, rel_parts: tuple[str, ...]) -> None:
+            if len(rel_parts) > MAX_OBJECTS_WALK_DEPTH:
+                raise CodexRunError("the standalone clone's .git/objects tree is nested too deeply; nothing was run")
+            try:
+                names = os.listdir(cur_fd)
+            except OSError:
+                raise CodexRunError("the standalone clone's .git/objects tree cannot be listed; nothing was run") from (
+                    None
+                )
+            for name in names:
+                child_rel = (*rel_parts, name)
+                child_path = os.path.join(cur_path, name)
+                if child_rel in (("info", "alternates"), ("info", "http-alternates")):
+                    raise CodexRunError(
+                        "the standalone clone uses git object alternates, which are not allowed; nothing was run"
+                    )
+                try:
+                    lst = os.lstat(name, dir_fd=cur_fd)
+                except OSError:
+                    raise CodexRunError(
+                        "the standalone clone's .git/objects tree cannot be verified; nothing was run"
+                    ) from None
+                if stat.S_ISLNK(lst.st_mode):
+                    raise CodexRunError(
+                        "the standalone clone's .git/objects tree contains a symbolic link "
+                        f"({_diagnostic_path(child_path, child_path, home)}); nothing was run"
+                    )
+                if stat.S_ISDIR(lst.st_mode):
+                    try:
+                        child_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                    except OSError as err:
+                        detail = err.strerror or "cannot be opened"
+                        raise CodexRunError(
+                            "the git directory path has an untrusted directory "
+                            f"({_diagnostic_path(child_path, child_path, home)}: {detail}); nothing was run"
+                        ) from None
+                    try:
+                        cst = os.fstat(child_fd)
+                        cissue = _worktree_dir_issue(cst, parent=False)
+                        if cissue is not None:
+                            raise CodexRunError(
+                                "the git directory path has an untrusted directory "
+                                f"({_diagnostic_path(child_path, child_path, home)}: {cissue}); nothing was run"
+                            )
+                        _walk_objects(child_fd, child_path, child_rel)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(lst.st_mode):
+                    if (
+                        lst.st_uid != os.geteuid()
+                        or lst.st_mode & 0o002
+                        or (lst.st_mode & 0o020 and not trust.private_group(lst.st_gid))
+                    ):
+                        raise CodexRunError(
+                            "the standalone clone's .git/objects tree contains an untrusted file "
+                            f"({_diagnostic_path(child_path, child_path, home)}); nothing was run"
+                        )
+                else:
+                    raise CodexRunError(
+                        "the standalone clone's .git/objects tree contains a non-regular file "
+                        f"({_diagnostic_path(child_path, child_path, home)}); nothing was run"
+                    )
+
+        _walk_objects(obj_fd, obj_path, ())
+        return obj_st
+    finally:
+        os.close(obj_fd)
+
+
+def _verify_standalone_git_fd(
+    git_fd: int, gitdir: str, home: str
+) -> tuple[os.stat_result, os.stat_result, tuple[os.stat_result, ...]]:
+    """Verify a standalone clone or submodule git directory fd has no commondir, clean objects, and trusted metadata."""
+    git_st = os.fstat(git_fd)
+    issue = _worktree_dir_issue(git_st, parent=False)
+    if issue is not None:
+        raise CodexRunError(
+            f"the git directory path has an untrusted directory ({_diagnostic_path(gitdir, gitdir, home)}: "
+            f"{issue}); nothing was run"
+        )
+    try:
+        os.lstat("commondir", dir_fd=git_fd)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise CodexRunError("the standalone .git directory cannot be verified; nothing was run") from None
+    else:
+        raise CodexRunError("the standalone .git directory unexpectedly contains commondir; nothing was run")
+    obj_st = _check_standalone_objects_dir(git_fd, gitdir, home)
+    file_stats: list[os.stat_result] = []
+    for name in ("HEAD", "config", "index"):
+        try:
+            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=git_fd)
+        except OSError:
+            raise CodexRunError(
+                f"the standalone .git/{name} file is missing or not a plain file; nothing was run"
+            ) from None
+        try:
+            fst = os.fstat(ffd)
+        finally:
+            os.close(ffd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_nlink != 1
+            or fst.st_uid != os.geteuid()
+            or fst.st_mode & 0o002
+            or (fst.st_mode & 0o020 and not trust.private_group(fst.st_gid))
+        ):
+            raise CodexRunError(f"the standalone .git/{name} file is not a trusted regular file; nothing was run")
+        if name == "index" and fst.st_size > MAX_INDEX_BYTES:
+            raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
+        file_stats.append(fst)
+    return git_st, obj_st, tuple(file_stats)
+
+
+def _check_standalone_gitdir(worktree: str, home: str) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Verify a standalone clone's `.git` directory inside an agent folder and capture its identity."""
+    if not in_agent_folder(worktree, home):
+        raise CodexRunError(
+            "a standalone clone for read-only review must live inside ~/.local/share/<name>-dev/agents/<id>/; "
+            "nothing was run"
+        )
+    gitdir = os.path.join(worktree, ".git")
+    wt_fd, wt_st = _open_trusted_dir_chain(worktree, "worktree", home=home)
+    git_fd: int | None = None
+    try:
+        try:
+            git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=wt_fd)
+        except OSError as err:
+            try:
+                lst = os.lstat(".git", dir_fd=wt_fd)
+                detail = _worktree_dir_issue(lst, parent=False) or (err.strerror or "cannot be opened")
+            except OSError:
+                detail = err.strerror or "cannot be opened"
+            raise CodexRunError(
+                f"the git directory path has an untrusted directory ({_diagnostic_path(gitdir, gitdir, home)}: "
+                f"{detail}); nothing was run"
+            ) from None
+        git_st, obj_st, file_stats = _verify_standalone_git_fd(git_fd, gitdir, home)
+        ident = (
+            (wt_st.st_dev, wt_st.st_ino),
+            (git_st.st_dev, git_st.st_ino),
+            (obj_st.st_dev, obj_st.st_ino),
+            *((s.st_dev, s.st_ino) for s in file_stats),
+            *((s.st_size, s.st_mtime_ns) for s in file_stats),
+        )
+        return gitdir, ident
+    finally:
+        if git_fd is not None:
+            os.close(git_fd)
+        os.close(wt_fd)
+
+
+def _check_standalone_worktree_confined(root: str, home: str) -> None:
+    """Walk a standalone clone working tree via dir_fd + O_NOFOLLOW; refuse symlinks, untrusted dirs, and specials."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_fd, _ = _open_trusted_dir_chain(root, "worktree", home=home)
+    try:
+
+        def _walk(cur_fd: int, cur_path: str, depth: int) -> None:
+            try:
+                names = os.listdir(cur_fd)
+            except OSError:
+                raise CodexRunError("the standalone clone working tree cannot be listed; nothing was run") from None
+            for name in names:
+                if depth == 0 and name == ".git":
+                    continue
+                child_path = os.path.join(cur_path, name)
+                try:
+                    lst = os.lstat(name, dir_fd=cur_fd)
+                except OSError:
+                    raise CodexRunError("the standalone clone working tree cannot be verified; nothing was run") from (
+                        None
+                    )
+                if stat.S_ISLNK(lst.st_mode):
+                    raise CodexRunError(
+                        "the standalone clone contains a symbolic link "
+                        f"({_diagnostic_path(child_path, root, home)}); nothing was run"
+                    )
+                if stat.S_ISDIR(lst.st_mode):
+                    if depth >= MAX_STANDALONE_WALK_DEPTH:
+                        raise CodexRunError(
+                            "the standalone clone directory tree is nested too deeply to verify; nothing was run"
+                        )
+                    try:
+                        child_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                    except OSError as err:
+                        raise CodexRunError(
+                            "the worktree path has an untrusted directory "
+                            f"({_diagnostic_path(child_path, root, home)}: {err.strerror or 'cannot be opened'}); "
+                            "nothing was run"
+                        ) from None
+                    try:
+                        cst = os.fstat(child_fd)
+                        cissue = _worktree_dir_issue(cst, parent=False)
+                        if cissue is not None:
+                            raise CodexRunError(
+                                "the worktree path has an untrusted directory "
+                                f"({_diagnostic_path(child_path, root, home)}: {cissue}); nothing was run"
+                            )
+                        _walk(child_fd, child_path, depth + 1)
+                    finally:
+                        os.close(child_fd)
+                elif not stat.S_ISREG(lst.st_mode):
+                    raise CodexRunError(
+                        "the standalone clone contains a non-regular file "
+                        f"({_diagnostic_path(child_path, root, home)}); nothing was run"
+                    )
+
+        _walk(root_fd, root, 0)
+    finally:
+        os.close(root_fd)
+
+
+def _check_standalone_index_no_symlinks(git: str, home: str, folder: str) -> None:
+    """Refuse committed symlink entries (mode 120000) in a standalone clone or submodule index."""
+    raw = _git(git, home, folder, "ls-files", "--stage", "-z", errors="surrogateescape")
+    for entry in raw.split("\0"):
+        meta, sep, name = entry.partition("\t")
+        if sep and meta.startswith("120000 ") and name:
+            raise CodexRunError(
+                f"the standalone clone index contains a symbolic link entry ({output.line(name[:80])}); nothing was run"
+            )
+
+
+def worktree_identity(worktree: str, home: str, *, allow_standalone: bool = False) -> tuple[tuple[int, int], ...]:
+    """(device, inode) of the worktree and its git metadata, to compare just before codex starts."""
+    marker = os.path.join(worktree, ".git")
+    try:
+        marker_st = os.lstat(marker)
+    except OSError:
+        raise CodexRunError("the worktree changed while it was being checked; nothing was run") from None
+    if allow_standalone and stat.S_ISDIR(marker_st.st_mode):
+        _, ident = _check_standalone_gitdir(worktree, home)
+        return ident
+    gitdir = check_gitfile(marker, worktree, home)
+    try:
+        stats = (os.lstat(worktree), os.lstat(marker), os.lstat(gitdir))
         return tuple((s.st_dev, s.st_ino) for s in stats)
     except OSError:
         raise CodexRunError("the worktree changed while it was being checked; nothing was run") from None
@@ -948,9 +1254,32 @@ def _sealed_status(git: str, home: str, root: str, gitdir: str) -> str:
         with open(os.path.join(scratch, "config"), "w", encoding="utf-8") as handle:
             handle.write("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n")
         try:
-            shutil.copyfile(os.path.join(gitdir, "index"), os.path.join(scratch, "index"))
+            index_fd = os.open(
+                os.path.join(gitdir, "index"),
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
         except OSError:
             raise CodexRunError("the worktree's index could not be read; nothing was run") from None
+        try:
+            idx_st = os.fstat(index_fd)
+            if not stat.S_ISREG(idx_st.st_mode) or idx_st.st_uid != os.geteuid():
+                raise CodexRunError("the worktree's index is not a regular file we own; nothing was run")
+            if idx_st.st_size > MAX_INDEX_BYTES:
+                raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
+            remaining = MAX_INDEX_BYTES
+            with os.fdopen(os.dup(index_fd), "rb") as src, open(os.path.join(scratch, "index"), "wb") as dst:
+                while True:
+                    chunk = src.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > remaining:
+                        raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+        except OSError:
+            raise CodexRunError("the worktree's index could not be read; nothing was run") from None
+        finally:
+            os.close(index_fd)
         sealed = (f"--git-dir={scratch}", f"--work-tree={root}")
         # assume-unchanged ("h", any lower-case tag) and skip-worktree ("S") entries are never compared with the
         # files, so a modified file behind one of them would read as clean: refuse such an index.
@@ -975,8 +1304,110 @@ def _sealed_status(git: str, home: str, root: str, gitdir: str) -> str:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _submodule_entries(git: str, home: str, folder: str) -> list[tuple[str, str]]:
+    """(folder_path, gitlink_sha) for every gitlink (mode 160000) in `folder`'s index."""
+    raw = _git(git, home, folder, "ls-files", "--stage", "-z", errors="surrogateescape")
+    found: list[tuple[str, str]] = []
+    for entry in raw.split("\0"):
+        meta, sep, name = entry.partition("\t")
+        if sep and meta.startswith("160000 ") and name:
+            parts = meta.split()
+            if len(parts) < 2 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", parts[1]):
+                raise CodexRunError("a submodule index entry is malformed; nothing was run")
+            found.append((os.path.join(folder, name), parts[1]))
+    return found
+
+
+def _check_standalone_submodules_clean(git: str, home: str, root: str, root_gitdir: str, depth: int = 0) -> None:
+    """Verify checked-out submodules inside a standalone clone have clean working trees and match their gitlink
+    commits, using sealed status so submodule config is never trusted after the config check."""
+    entries = _submodule_entries(git, home, root)
+    if depth >= MAX_SUBMODULE_DEPTH:
+        if entries:
+            raise CodexRunError("the standalone clone nests submodules too deeply to verify; nothing was run")
+        return
+    real_root = os.path.realpath(root)
+    for folder, expected_sha in entries:
+        if os.path.islink(folder):
+            raise CodexRunError("a submodule path is a symbolic link; nothing was run")
+        if not os.path.lexists(folder):
+            continue
+        if not os.path.isdir(folder):
+            raise CodexRunError("a submodule path is not a folder; nothing was run")
+        real_sub = os.path.realpath(folder)
+        if real_sub != os.path.join(real_root, os.path.relpath(folder, root)):
+            raise CodexRunError(
+                "a submodule folder resolves outside its place in the standalone clone; nothing was run"
+            )
+        _trusted_chain(real_sub, "submodule directory", worktree=True, home=home)
+        try:
+            with os.scandir(real_sub) as sub_entries:
+                if next(sub_entries, None) is None:
+                    continue
+        except OSError:
+            raise CodexRunError("a submodule folder cannot be inspected; nothing was run") from None
+        sub_marker = os.path.join(real_sub, ".git")
+        try:
+            sub_marker_st = os.lstat(sub_marker)
+        except OSError:
+            raise CodexRunError(
+                "a non-empty submodule directory in the standalone clone has no trusted .git entry; nothing was run"
+            ) from None
+        if stat.S_ISLNK(sub_marker_st.st_mode):
+            raise CodexRunError(
+                "a non-empty submodule directory in the standalone clone has no trusted .git entry; nothing was run"
+            )
+        if stat.S_ISREG(sub_marker_st.st_mode):
+            if (
+                sub_marker_st.st_nlink != 1
+                or sub_marker_st.st_uid != os.geteuid()
+                or sub_marker_st.st_mode & 0o002
+                or (sub_marker_st.st_mode & 0o020 and not trust.private_group(sub_marker_st.st_gid))
+            ):
+                raise CodexRunError(
+                    "a submodule .git file in the standalone clone is not a trusted regular file; nothing was run"
+                )
+        elif not stat.S_ISDIR(sub_marker_st.st_mode):
+            raise CodexRunError(
+                "a non-empty submodule directory in the standalone clone has no trusted .git entry; nothing was run"
+            )
+        sub_top = os.path.realpath(_git(git, home, real_sub, "rev-parse", "--show-toplevel").strip())
+        if sub_top != real_sub:
+            raise CodexRunError("a submodule folder is not the top of its git worktree; nothing was run")
+        sub_gitdir = os.path.realpath(
+            _git(git, home, real_sub, "rev-parse", "--path-format=absolute", "--git-dir").strip()
+        )
+        sub_common = os.path.realpath(
+            _git(git, home, real_sub, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        )
+        if sub_common != sub_gitdir:
+            raise CodexRunError("a submodule's common git directory does not match its git directory; nothing was run")
+        if not _under(sub_gitdir, root_gitdir) and sub_gitdir != os.path.join(real_sub, ".git"):
+            raise CodexRunError("a submodule's git directory resolves outside the standalone clone; nothing was run")
+        sub_git_fd, _ = _open_trusted_dir_chain(sub_gitdir, "git directory", home=home)
+        try:
+            _verify_standalone_git_fd(sub_git_fd, sub_gitdir, home)
+        finally:
+            os.close(sub_git_fd)
+        _check_standalone_index_no_symlinks(git, home, real_sub)
+        sub_head = _git(git, home, real_sub, "rev-parse", "--verify", "HEAD").strip()
+        if sub_head != expected_sha:
+            raise CodexRunError(
+                "a submodule in the standalone clone is checked out at a different commit than the index; "
+                "standalone review targets must be clean; nothing was run"
+            )
+        sub_dirty = _dirty_paths(_sealed_status(git, home, real_sub, sub_gitdir))
+        if sub_dirty:
+            raise CodexRunError(
+                f"a submodule in the standalone clone has {len(sub_dirty)} uncommitted or untracked path(s) "
+                f"(first: {output.line(sub_dirty[0][:80])}); standalone review targets must be clean; nothing was run"
+            )
+        _check_standalone_submodules_clean(git, home, real_sub, root_gitdir, depth + 1)
+
+
 def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -> str:
-    """The worktree's real path, after the checks; for the implementer the tree must be clean."""
+    """The worktree's real path, after the checks; for the implementer (and standalone review clones) the tree must
+    be clean."""
     if not path or "\0" in path:
         raise CodexRunError("the worktree path is empty or not a path; nothing was run")
     real = os.path.realpath(path)
@@ -985,11 +1416,32 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
             "the worktree is not a folder under ~/.local/share/<name>-dev or a .claude/worktrees folder; "
             "nothing was run"
         )
-    _trusted_chain(real, "worktree", worktree=True)
+    _trusted_chain(real, "worktree", worktree=True, home=home)
     marker = os.path.join(real, ".git")
-    if os.path.islink(marker) or not os.path.isfile(marker):
+    standalone = False
+    try:
+        marker_st = os.lstat(marker)
+    except OSError:
+        raise CodexRunError(
+            "the folder is not a linked git worktree (its .git is not a plain file); nothing was run"
+        ) from None
+    if stat.S_ISLNK(marker_st.st_mode):
         raise CodexRunError("the folder is not a linked git worktree (its .git is not a plain file); nothing was run")
-    gitdir = check_gitfile(marker, real, home)
+    if stat.S_ISREG(marker_st.st_mode):
+        gitdir = check_gitfile(marker, real, home)
+    elif stat.S_ISDIR(marker_st.st_mode) and cls == "review":
+        if _has_symlink_or_traversal(path, real, home):
+            raise CodexRunError(
+                "a standalone clone for read-only review must be a direct non-symlink path without '..'; "
+                "nothing was run"
+            )
+        if allow_dirty:
+            raise CodexRunError("--allow-dirty is not allowed on a standalone clone; nothing was run")
+        gitdir, _ = _check_standalone_gitdir(real, home)
+        _check_standalone_worktree_confined(real, home)
+        standalone = True
+    else:
+        raise CodexRunError("the folder is not a linked git worktree (its .git is not a plain file); nothing was run")
     git = shutil.which("git", path=SAFE_PATH)
     if not git:
         raise CodexRunError("git was not found; nothing was run")
@@ -997,17 +1449,35 @@ def check_worktree(path: str, home: str, cls: str, allow_dirty: Sequence[str]) -
     top = os.path.realpath(_git(git, home, real, "rev-parse", "--show-toplevel").strip())
     if top != real:
         raise CodexRunError("the folder named is not the top of its git worktree; nothing was run")
+    if standalone:
+        resolved_gitdir = os.path.realpath(
+            _git(git, home, real, "rev-parse", "--path-format=absolute", "--git-dir").strip()
+        )
+        resolved_common = os.path.realpath(
+            _git(git, home, real, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        )
+        if resolved_gitdir != gitdir or resolved_common != gitdir:
+            raise CodexRunError("the standalone clone's git directory does not match its .git folder; nothing was run")
     check_repo_config(git, home, real)
-    if cls == "implementer":
+    if standalone:
+        _check_standalone_index_no_symlinks(git, home, real)
+    if cls == "implementer" or standalone:
         raw = _sealed_status(git, home, real, gitdir)
         dirty = _dirty_paths(raw)
-        named = {os.path.normpath(p) for p in allow_dirty}
+        named = {os.path.normpath(p) for p in allow_dirty} if cls == "implementer" else set()
         loose = [p for p in dirty if os.path.normpath(p) not in named]
         if loose:
+            if standalone:
+                raise CodexRunError(
+                    f"the standalone clone has {len(loose)} uncommitted or untracked path(s) "
+                    f"(first: {output.line(loose[0][:80])}); standalone review targets must be clean; nothing was run"
+                )
             raise CodexRunError(
                 f"the worktree has {len(loose)} uncommitted path(s) not named with --allow-dirty "
                 f"(first: {output.line(loose[0][:80])}); commit, stash or name them; nothing was run"
             )
+        if standalone:
+            _check_standalone_submodules_clean(git, home, real, gitdir)
     return real
 
 
@@ -1030,19 +1500,112 @@ def _dirty_paths(raw: str) -> list[str]:
 # -- codex, its environment, and its argument list ------------------------------------------------------------------
 
 
+def _worktree_dir_issue(st: os.stat_result, *, parent: bool) -> str | None:
+    """Why a worktree or git-directory component fails trust checks, or None when trusted."""
+    if stat.S_ISLNK(st.st_mode):
+        return "is a symlink, not a real directory"
+    if not stat.S_ISDIR(st.st_mode):
+        return "is not a directory"
+    mode = f"{stat.S_IMODE(st.st_mode):04o}"
+    if parent and st.st_uid == 0:
+        if not st.st_mode & 0o022 or bool(st.st_mode & stat.S_ISVTX):
+            return None
+        if st.st_mode & 0o002:
+            return f"mode {mode} is world-writable without sticky bit"
+        return f"mode {mode} is group-writable without sticky bit"
+    if st.st_uid != os.geteuid():
+        return "is not owned by this user"
+    if st.st_mode & 0o002:
+        return f"mode {mode} is world-writable (run chmod go-w or chmod 0700)"
+    if st.st_mode & 0o020 and not trust.private_group(st.st_gid):
+        return f"mode {mode} is writable by a non-private group (run chmod g-w or chmod 0700)"
+    return None
+
+
 def _trusted_worktree_dir(st: os.stat_result, *, parent: bool) -> bool:
     """Only root-owned ancestors may use the sticky directory exception."""
-    if not stat.S_ISDIR(st.st_mode):
-        return False
-    if parent and st.st_uid == 0:
-        return not st.st_mode & 0o022 or bool(st.st_mode & stat.S_ISVTX)
-    if st.st_uid != os.geteuid() or st.st_mode & 0o002:
-        return False
-    return not st.st_mode & 0o020 or trust.private_group(st.st_gid)
+    return _worktree_dir_issue(st, parent=parent) is None
 
 
-def _trusted_chain(path: str, what: str, *, worktree: bool = False) -> None:
+def _diagnostic_path(current: str, target: str, home: str | None) -> str:
+    """Format an untrusted path component safely without leaking unrelated ancestor paths."""
+    if current == "/":
+        label = "/"
+    elif home:
+        real_home = os.path.realpath(home)
+        if current == real_home:
+            label = "~"
+        elif _under(current, real_home):
+            label = "~/" + current[len(real_home) :].lstrip("/")
+        else:
+            parts = [p for p in current.split("/") if p]
+            label = current if len(parts) == 1 else "<ancestor above home>"
+    else:
+        parts = [p for p in current.split("/") if p]
+        label = current if len(parts) <= 1 else ".../" + "/".join(parts[-2:])
+    safe = output.line(label)
+    return safe[:160] + "..." if len(safe) > 160 else safe
+
+
+def _open_trusted_dir_chain(path: str, what: str, *, home: str | None = None) -> tuple[int, os.stat_result]:
+    """Walk an absolute directory path from `/` with O_NOFOLLOW, checking every descriptor via fstat."""
+    parts = [p for p in path.split("/") if p]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    current = "/"
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as err:
+            raise CodexRunError(f"the {what} path cannot be examined (/: {err.strerror}); nothing was run") from None
+        st = os.fstat(fd)
+        issue = _worktree_dir_issue(st, parent=bool(parts))
+        if issue is not None:
+            raise CodexRunError(
+                f"the {what} path has an untrusted directory ({_diagnostic_path(current, path, home)}: {issue}); "
+                "nothing was run"
+            )
+        for idx, part in enumerate(parts):
+            current = os.path.join(current, part)
+            is_parent = idx < len(parts) - 1
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=fd)
+            except OSError as err:
+                try:
+                    lst = os.lstat(part, dir_fd=fd)
+                except OSError:
+                    raise CodexRunError(
+                        f"the {what} path cannot be examined ({_diagnostic_path(current, path, home)}: "
+                        f"{err.strerror}); nothing was run"
+                    ) from None
+                detail = _worktree_dir_issue(lst, parent=is_parent) or (err.strerror or "cannot be opened")
+                raise CodexRunError(
+                    f"the {what} path has an untrusted directory ({_diagnostic_path(current, path, home)}: "
+                    f"{detail}); nothing was run"
+                ) from None
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            issue = _worktree_dir_issue(st, parent=is_parent)
+            if issue is not None:
+                raise CodexRunError(
+                    f"the {what} path has an untrusted directory ({_diagnostic_path(current, path, home)}: "
+                    f"{issue}); nothing was run"
+                )
+        result_fd = fd
+        fd = None
+        return result_fd, st
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _trusted_chain(path: str, what: str, *, worktree: bool = False, home: str | None = None) -> None:
     """Check every component from root down. Only worktree directory walks allow private group writes."""
+    if worktree:
+        fd, _ = _open_trusted_dir_chain(path, what, home=home)
+        os.close(fd)
+        return
     parts = [p for p in path.split("/") if p]
     current = "/"
     for part in ["", *parts]:
@@ -1051,10 +1614,6 @@ def _trusted_chain(path: str, what: str, *, worktree: bool = False) -> None:
             st = os.lstat(current)
         except OSError:
             raise CodexRunError(f"the {what} path cannot be examined; nothing was run") from None
-        if worktree:
-            if not _trusted_worktree_dir(st, parent=current != path):
-                raise CodexRunError(f"the {what} path has an untrusted directory; nothing was run")
-            continue
         if st.st_uid not in (0, os.geteuid()):
             raise CodexRunError(f"the {what} path has a component owned by someone else; nothing was run")
         if stat.S_ISLNK(st.st_mode):
@@ -1809,7 +2368,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     if verdict.kind == "notice":
         output.write(sys.stderr, verdict.message)
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
-    identity = worktree_identity(worktree, home) if worktree else ()
+    identity = worktree_identity(worktree, home, allow_standalone=cls == "review") if worktree else ()
     confined_class = spec.root == "empty"
     cfg = configured_binaries(home, need_confinement=confined_class)
     if cls == "web":
@@ -1858,7 +2417,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
         argv = scope_argv(argv, cfg.cpu_slice, env["PATH"])
         if cfg.cpu_slice is not None:
             env["XDG_RUNTIME_DIR"] = runtime_dir(caller_env)
-        if worktree and worktree_identity(worktree, home) != identity:
+        if worktree and worktree_identity(worktree, home, allow_standalone=cls == "review") != identity:
             raise CodexRunError("the worktree was replaced after it was checked; nothing was run")
         try:  # no row, no run: the audit trail is written BEFORE codex starts
             append_row(

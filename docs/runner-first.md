@@ -27,7 +27,7 @@ Runner-first checks (issue: OWNER/REPO#N):
 ## The checker
 
 ```text
-safo-runner-check [--strict] [--repo DIR] (--command LINE | --brief FILE|-)
+safo-runner-check [--strict] [--repo DIR] (--command LINE | --brief FILE|- | --hook [--enforce])
 python -m safo.runner_check ...        # same entry point
 ```
 
@@ -60,7 +60,7 @@ under `--strict` is not). Known non-runner heads stay unflagged: `pip`, `pip3`, 
 - `jest` (like `vitest`); `tox`, `nox`; `make test`, `make check`.
 - `python -m unittest` with no module (or `discover`); `go test` with no package or `./...` and no `-run`;
   `cargo test` with no filter and no `--test`; `mvn test` without `-Dtest`; `gradle`/`gradlew test` without `--tests`.
-- A command already wrapped in `ra-remote` is accepted.
+- A command already wrapped in `ra-remote` or `safo-suite` (without `--local`, `--config`, or `SAFO_HEAVY_CONFIG`, and when the active `heavy.yaml` routes to a remote target) is accepted.
 
 ### What it prints
 
@@ -232,10 +232,20 @@ are never printed or stored.
 
 ### Dev-folder rule
 
-The ra-remote command is printed only when the resolved worktree (symlinks and `..` resolved, a real path check, never a
-substring test, resolved in exactly one place) is strictly below `~/.local/share/reach-around-dev`, `~/.local/share/safo-dev/agents` or
-`~/.local/share/chatty-kathy-dev` (the fixed list in `ra-remote`). Otherwise: "keep local: the worktree is outside the
-runner's allowed folders (move or clone it under ~/.local/share/reach-around-dev first)".
+The check resolves symlinks and `..` before comparing paths. The resolved worktree must be strictly below
+`~/.local/share/reach-around-dev`, `~/.local/share/safo-dev/agents`, or `~/.local/share/chatty-kathy-dev` by default.
+
+To include other folders that `ra-remote` already allows, set `SAFO_EXTRA_DEV_FOLDERS=sample-dev,demo-dev`.
+Each comma-separated name selects one folder under `~/.local/share`. Names must start with a letter or digit,
+end in `-dev`, and contain only ASCII letters, digits, dots, underscores, or hyphens. The check ignores invalid
+entries, including paths and wildcards. Worktrees outside the allowed folders stay local.
+
+### PreToolUse hook mode (`--hook`)
+
+`safo-runner-check --hook` reads a Claude/Antigravity `PreToolUse` JSON payload on stdin (compatible with `safo-agy-hook`, bounded in size and read time). When a `Bash` command invokes an unwrapped full suite or mutation sweep inside a clean, eligible public worktree under an allowed dev folder and a Bladerunner backend is configured, it emits an advisory `additionalContext` message pointing to `safo-suite` / `ra-remote` (exit 0), or denies with `--enforce` (exit 2 with a deny decision). It runs local content-gate checks (untracked, modified, nested git, escaping symlinks, risky filenames) and never runs network calls during `PreToolUse`.
+
+If the hook cannot read or validate the input, it reports the problem on stderr without echoing the payload.
+Advisory mode returns 0 with a warning. Enforcement returns 2 with a deny decision.
 
 `--strict` exits 1 only when a public repo, in an allowed folder, runs a full suite or sweep locally.
 

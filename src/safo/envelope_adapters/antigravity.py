@@ -496,6 +496,11 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
     if not isinstance(tool, str):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     args = tool_call.get("args")
+    if tool == "update_focus":
+        # Only the empty object is documented. Check before missing args default to {}.
+        if isinstance(args, dict) and not args:
+            return Action(event="pre_action", kind="read_only", cwd=cwd)
+        return Action(event="pre_action", kind="unknown", cwd=cwd)
     args_malformed = args is not None and not isinstance(args, dict)
     if not isinstance(args, dict):
         args = {}
