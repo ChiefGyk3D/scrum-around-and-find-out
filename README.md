@@ -293,6 +293,7 @@ replaced are gone.
 - [Pool guard](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Pool-guard): `safo-pool-guard`, the PreToolUse hook that denies worker launches aimed at a hotter pool
 - [Idle check](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-check): `safo-idle-check`, the Stop hook that blocks the end of a turn while workers are under the floor and ready work exists
 - [Idle policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Idle-policy): `safo ready`, debounce and event-driven idle enforcement
+- [System policy](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/System-policy) ([repository guide](docs/system-policy.md))
 - [Approval broker](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker): proposed root-owned approval boundary
 - [Approval broker skeleton](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Approval-broker-skeleton): refusal-only socket activation
 - [Key approval](https://github.com/ChiefGyk3D/scrum-around-and-find-out/wiki/Key-approval): approval for gated model tiers

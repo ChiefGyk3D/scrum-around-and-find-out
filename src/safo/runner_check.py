@@ -47,6 +47,9 @@ from urllib.parse import urlsplit
 
 FULL = "full-suite"
 MUTATION = "mutation"
+HOOK_STDIN_TIMEOUT = 5.0
+BACKEND_ORDER_MAX_BYTES = 4096
+BACKEND_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 INLINE = re.compile(r"`([^`\n]+)`")
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -131,7 +134,7 @@ NON_RUNNER_HEADS = frozenset(
 )
 KNOWN_HEADS = frozenset(
     {"pytest", "py.test", "vitest", "jest", "make", "tox", "nox", "go", "cargo", "mvn", "mvnw", "gradle", "gradlew"}
-    | {"unittest", "ra-remote"}
+    | {"unittest", "ra-remote", "safo-suite"}
     | SWEEPS
     | NODE_MANAGERS
     | SHELLS
@@ -179,12 +182,64 @@ def _tokens(segment: str) -> list[str]:
         return segment.split()
 
 
-def _split(command: str) -> tuple[list[str], bool]:
+def _extract_quoted_sub(command: str, start: int) -> tuple[str, int] | None:
+    """Extract a `$(...)` or `` `...` `` body starting at `start` inside double quotes; return (inner, end_index)."""
+    n = len(command)
+    if command[start : start + 2] == "$(":
+        depth = 1
+        quote = ""
+        j = start + 2
+        while j < n and depth > 0:
+            ch = command[j]
+            nxt = command[j + 1] if j + 1 < n else ""
+            if quote == "'":
+                quote = "" if ch == "'" else quote
+                j += 1
+            elif quote == '"':
+                if ch == "\\" and nxt:
+                    j += 2
+                    continue
+                quote = "" if ch == '"' else quote
+                j += 1
+            elif ch == "\\" and nxt:
+                j += 2
+            elif ch in "'\"":
+                quote = ch
+                j += 1
+            elif ch == "(":
+                depth += 1
+                j += 1
+            elif ch == ")":
+                depth -= 1
+                j += 1
+            else:
+                j += 1
+        if depth == 0:
+            return command[start + 2 : j - 1], j
+        return command[start + 2 :], n
+    if command[start] == "`":
+        j = start + 1
+        while j < n:
+            if command[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if command[j] == "`":
+                return command[start + 1 : j], j + 1
+            j += 1
+        return command[start + 1 :], n
+    return None
+
+
+def _split(command: str, depth: int = 0) -> tuple[list[str], bool]:
     """Quote-aware split into segments; also report whether the line is more than one plain command."""
+    if depth > SHELL_DEPTH_LIMIT:
+        raise _TooDeep
     segs: list[str] = []
+    nested: list[str] = []
     cur: list[str] = []
     quote = ""
     unsafe = False
+    backtick = False
     i, n = 0, len(command)
 
     def flush() -> None:
@@ -204,6 +259,16 @@ def _split(command: str) -> tuple[list[str], bool]:
                 cur.append(c + nxt)
                 i += 2
                 continue
+            if (c == "$" and nxt == "(") or c == "`":
+                unsafe = True
+                extracted = _extract_quoted_sub(command, i)
+                if extracted is not None:
+                    inner, end_idx = extracted
+                    cur.append(command[i:end_idx])
+                    if inner.strip():
+                        nested.append(inner)
+                    i = end_idx
+                    continue
             unsafe = unsafe or c == "`" or c == "$"
             cur.append(c)
             quote = "" if c == '"' else quote
@@ -215,21 +280,33 @@ def _split(command: str) -> tuple[list[str], bool]:
             cur.append(c + nxt)
             i += 2
             continue
-        elif c == "$" and nxt == "(":
+        elif (c == "$" and nxt == "(") or c == "`":
             unsafe = True
+            opening = c == "$" or not backtick
+            if c == "`":
+                backtick = not backtick
+            # Preserve the opener when the substitution supplies the command name.
+            # In argument position, classify the nested command on its own.
+            marker = "$(" if c == "$" else "`"
+            prefix = "".join(cur).strip()
             flush()
-            i += 2
+            if opening and (not prefix or _command_words([*_tokens(prefix), marker]) == [marker]):
+                cur.append(marker)
+            i += 2 if c == "$" else 1
             continue
         elif c == "$" or c in "<>":
             unsafe = True
             cur.append(c)
-        elif c in "&;|\n()`":
+        elif c in "&;|\n()":
             unsafe = unsafe or c != "\n"
             flush()
         else:
             cur.append(c)
         i += 1
     flush()
+    for inner in nested:
+        inner_segs, _ = _split(inner, depth + 1)
+        segs.extend(inner_segs)
     return segs, unsafe or len(segs) > 1 or quote != ""
 
 
@@ -307,6 +384,13 @@ def _command_words(words: Sequence[str]) -> list[str]:
 
 def _fail_closed(ws: Sequence[str]) -> tuple[str, bool] | None:
     """An unknown head that still carries a suite or sweep name is treated as a local run (false positives accepted)."""
+    if ws[0].startswith(("$(", "`")):
+        names = set(re.findall(r"[\w.-]+", " ".join(ws)))
+        if names & SWEEPS:
+            return MUTATION, False
+        if names & (FALLBACK_FULL | {"py.test"}) or ("test" in names and names & FALLBACK_TEST_AFTER):
+            return FULL, False
+        return None
     base = Path(ws[0]).name
     if base in NON_RUNNER_HEADS or (base == "uv" and ws[1:2] == ["pip"]):
         return None
@@ -394,21 +478,38 @@ def _tool_class(base: str, rest: list[str]) -> str | None:
     return None
 
 
-def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None:
+def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool = True) -> tuple[str, bool] | None:
     ws = _command_words(words)
     if not ws:
         return None
     if depth > SHELL_DEPTH_LIMIT:
         raise _TooDeep
+    if ws[0].startswith(("$(", "`")):
+        # Keep ordinary nested command detection as well as the dynamic head check.
+        first = ws[0].removeprefix("$(").removeprefix("`")
+        inner = [first, *ws[1:]] if first else ws[1:]
+        return _fail_closed(ws) or _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote)
     base, rest = Path(ws[0]).name, ws[1:]
     if base == "ra-remote":
         inner = rest[rest.index("--") + 1 :] if "--" in rest else []
-        found = _classify_words(inner, depth + 1) if inner else None
+        found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
+        return (found[0], True) if found else None
+    if base == "safo-suite":
+        if "--" not in rest:
+            return None
+        sep = rest.index("--")
+        opts, inner = rest[:sep], rest[sep + 1 :]
+        found = _classify_words(inner, depth + 1, safo_suite_remote=safo_suite_remote) if inner else None
+        has_config_override = any(opt == "--config" or opt.startswith("--config=") for opt in opts) or any(
+            w.startswith("SAFO_HEAVY_CONFIG=") for w in words
+        )
+        if not safo_suite_remote or "--local" in opts or has_config_override:
+            return found
         return (found[0], True) if found else None
     if base in SHELLS:
         for k, word in enumerate(rest[:-1]):
             if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
-                hits = classify(rest[k + 1], depth + 1)
+                hits = classify(rest[k + 1], depth + 1, safo_suite_remote=safo_suite_remote)
                 return (hits[0].klass, hits[0].wrapped) if hits else None
         return None
     if base in {"pytest", "py.test"}:
@@ -419,14 +520,20 @@ def _classify_words(words: Sequence[str], depth: int) -> tuple[str, bool] | None
     return None if base in KNOWN_HEADS else _fail_closed(ws)
 
 
-def classify(command: str, depth: int = 0) -> list[Finding]:
-    segs, unsafe = _split(command)
+def classify(command: str, depth: int = 0, *, safo_suite_remote: bool = True) -> list[Finding]:
+    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    try:
+        segs, unsafe = _split(command)
+    except _TooDeep:
+        if depth:
+            raise
+        return [Finding(FULL, command, False, False, tuple(_tokens(command)), TOO_DEEP)]
     simple = not unsafe
     out: list[Finding] = []
     for seg in segs:
         words = _tokens(seg)
         try:
-            hit = _classify_words(words, depth)
+            hit = _classify_words(words, depth, safo_suite_remote=effective_suite_remote)
         except _TooDeep:
             if depth:
                 raise  # the outermost call reports it, once
@@ -1315,13 +1422,17 @@ def _verify_content(
 
 
 def content_gate(
-    worktree: Path, env: Mapping[str, str], ls_remote: Callable[[str], list[str]] | None = None
+    worktree: Path,
+    env: Mapping[str, str],
+    ls_remote: Callable[[str], list[str]] | None = None,
+    *,
+    check_published: bool = True,
 ) -> ContentGate:
     """Inspect what ra-remote would copy (tracked plus untracked and not ignored; it skips ignored files)."""
     copied = _git_z(worktree, env, "ls-files", "-c", "-o", "--exclude-standard")
     untracked = _git_z(worktree, env, "ls-files", "-o", "--exclude-standard")
     modified = _modified(worktree, env)
-    unpublished = _published(worktree, env, ls_remote)
+    unpublished = _published(worktree, env, ls_remote) if check_published else ""
     if copied is None or untracked is None or modified is None:
         return ContentGate(incomplete=True, modified=modified or 0, unpublished=unpublished)
     verdict = _verify_content(worktree, env, copied, untracked)
@@ -1358,7 +1469,12 @@ def worktree_allowed(worktree: Path, env: Mapping[str, str]) -> bool:
     if not home:
         return False
     real = worktree
-    for folder in DEV_FOLDERS:
+    extras = [
+        f".local/share/{name}"
+        for entry in env.get("SAFO_EXTRA_DEV_FOLDERS", "").split(",")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*-dev", name := entry.strip())
+    ]
+    for folder in (*DEV_FOLDERS, *extras):
         root = Path(os.path.realpath(Path(home) / folder))
         if real != root and real.is_relative_to(root):
             return True
@@ -1415,6 +1531,524 @@ def _advice(f: Finding, worktree: str, out: TextIO) -> None:
         )
 
 
+def _load_active_heavy_config(env: Mapping[str, str]) -> object | None:
+    """Load the active trusted heavy.yaml config for `env`, or None if unreadable/invalid."""
+    from safo import heavy
+    from safo.errors import ConfigError
+    from safo.schema import _safe_load
+    from safo.trust import read_trusted_regular_file
+
+    named = env.get("SAFO_HEAVY_CONFIG", "")
+    if named:
+        target = Path(named)
+        required = True
+    else:
+        home = env.get("HOME", "")
+        if not home:
+            return heavy.HeavyConfig()
+        target = Path(home) / ".config" / "safo" / "heavy.yaml"
+        required = False
+    if not required and not target.exists() and not target.is_symlink():
+        return heavy.HeavyConfig()
+    try:
+        raw = read_trusted_regular_file(target, heavy.MAX_CONFIG_BYTES)
+        text = raw.decode("utf-8")
+        return heavy.parse_config(_safe_load(text, "heavy-work config"), "heavy-work config")
+    except (ConfigError, UnicodeDecodeError, OSError):
+        return None
+
+
+def _safo_suite_routes_remote(env: Mapping[str, str]) -> bool:
+    """True when default safo-suite config routes to a remote target (enabled and target != local)."""
+    from safo import heavy
+
+    cfg = _load_active_heavy_config(env)
+    if not isinstance(cfg, heavy.HeavyConfig):
+        return False
+    return bool(cfg.enabled and cfg.target != heavy.TARGET_LOCAL)
+
+
+def _runner_configured(env: Mapping[str, str]) -> bool:
+    """True when backends/order, RA_RUNNER_* env vars, or heavy.yaml ra_remote config provides a remote target."""
+    from safo import heavy
+
+    if all(env.get(name, "").strip() for name in ("RA_RUNNER_HOST", "RA_RUNNER_KEY", "RA_RUNNER_USER")):
+        return True
+    cfg = _load_active_heavy_config(env)
+    if isinstance(cfg, heavy.HeavyConfig) and cfg.enabled and cfg.target == heavy.TARGET_RA_REMOTE:
+        ra = cfg.ra_remote
+        if ra.host and ra.key and ra.user and all("REPLACE" not in val for val in (ra.host, ra.key, ra.user)):
+            return True
+    home = env.get("HOME", "")
+    if not home:
+        return False
+    order = Path(home) / ".config" / "ra-remote" / "backends" / "order"
+    walk = _ancestry(order, home)
+    if walk is not True:
+        return False
+    try:
+        info = os.lstat(order)
+        if not _owner_only(info, directory=False) or (stat.S_IMODE(info.st_mode) & 0o177):
+            return False
+        fd = os.open(order, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (info.st_dev, info.st_ino) or fst.st_size > BACKEND_ORDER_MAX_BYTES:
+                return False
+            raw = os.read(fd, BACKEND_ORDER_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    for line in raw.decode("utf-8", "replace").splitlines():
+        name = line.split("#", 1)[0].strip()
+        if name and BACKEND_NAME.fullmatch(name):
+            return True
+    return False
+
+
+_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+
+
+def _expand_vars(raw: str, env: Mapping[str, str], shell_vars: Mapping[str, str] | None = None) -> str | None:
+    """Expand simple `$VAR` / `${VAR}` references from `shell_vars` and `env`; return None if any stays unresolved."""
+    if "$" not in raw:
+        return raw
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        if shell_vars is not None and name in shell_vars:
+            return shell_vars[name]
+        if name in env:
+            return env[name]
+        raise KeyError(name)
+
+    try:
+        expanded = _VAR_REF.sub(repl, raw)
+    except KeyError:
+        return None
+    if "$" in expanded:
+        return None
+    return expanded
+
+
+def _resolve_dir_arg(
+    raw: str, current: Path, env: Mapping[str, str], shell_vars: Mapping[str, str] | None = None
+) -> Path | None:
+    """Resolve a literal or known-variable directory path argument relative to `current`."""
+    if not raw or any(ch in raw for ch in ("`", "*", "?", "\x00")):
+        return None
+    expanded = _expand_vars(raw, env, shell_vars)
+    if expanded is None or not expanded:
+        return None
+    if expanded == "~":
+        home = env.get("HOME", "")
+        target = Path(home) if home and os.path.isabs(home) else None
+    elif expanded.startswith("~/"):
+        home = env.get("HOME", "")
+        target = (Path(home) / expanded[2:]) if home and os.path.isabs(home) else None
+    else:
+        p = Path(expanded)
+        target = p if p.is_absolute() else (current / p)
+    if target is None:
+        return None
+    try:
+        if target.is_dir():
+            return Path(os.path.realpath(target))
+        if target.exists() and target.parent.is_dir():
+            return Path(os.path.realpath(target.parent))
+    except OSError:
+        return None
+    return None
+
+
+def _dir_flag_targets(
+    words: Sequence[str], current: Path, env: Mapping[str, str], shell_vars: Mapping[str, str] | None = None
+) -> list[Path]:
+    """Extract real chdir targets from `env -C/--chdir` wrappers (even under nice/timeout/etc.) or `make -C`."""
+    effective = current
+    changed = False
+    ws = list(words)
+    for _ in range(WRAPPER_LIMIT + 1):
+        while ws and ASSIGN.match(ws[0]):
+            ws.pop(0)
+        if not ws:
+            return [effective] if changed else []
+        head, rest = Path(ws[0]).name, ws[1:]
+        if head == "env":
+            i = 0
+            while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+                tok = rest[i]
+                raw: str | None = None
+                if tok in ("-C", "--chdir") and i + 1 < len(rest):
+                    raw = rest[i + 1]
+                    i += 2
+                elif tok.startswith("--chdir="):
+                    raw = tok.split("=", 1)[1]
+                    i += 1
+                elif tok.startswith("-C") and len(tok) > 2:
+                    raw = tok[2:]
+                    i += 1
+                elif tok in ("-u", "-S", "--unset", "--split-string"):
+                    i += 2
+                else:
+                    i += 1
+                if raw is not None:
+                    resolved = _resolve_dir_arg(raw, effective, env, shell_vars)
+                    if resolved is not None:
+                        effective = resolved
+                        changed = True
+            ws = rest[i + 1 :] if i < len(rest) and rest[i] == "--" else rest[i:]
+        elif head in {"nohup", "command", "builtin", "setsid", "unbuffer"}:
+            ws = _drop_options(rest, frozenset())
+        elif head == "time":
+            ws = _drop_options(rest, frozenset({"-f", "-o", "--format", "--output"}))
+        elif head == "exec":
+            ws = _drop_options(rest, frozenset({"-a"}))
+        elif head == "nice":
+            ws = _drop_options(rest, frozenset({"-n", "--adjustment"}))
+        elif head == "ionice":
+            ws = _drop_options(rest, frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}))
+        elif head == "stdbuf":
+            ws = _drop_options(rest, frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}))
+        elif head == "timeout":
+            rest = _drop_options(rest, frozenset({"-s", "-k", "--signal", "--kill-after"}))
+            ws = _drop_options(rest[1:], frozenset())
+        elif head in {"taskset", "chrt", "flock"}:
+            opts = {
+                "taskset": frozenset(),
+                "chrt": frozenset({"-T", "-P", "-D"}),
+                "flock": frozenset({"-w", "-E", "--timeout", "--conflict-exit-code"}),
+            }[head]
+            rest = _drop_options(rest, opts)
+            ws = _drop_options(rest[1:], frozenset())
+        elif head == "xvfb-run":
+            ws = _drop_options(rest, frozenset({"-e", "-f", "-n", "-s", "-w", "--error-file", "--auth-file"}))
+        else:
+            break
+    if ws and Path(ws[0]).name in ("make", "gmake"):
+        rest = ws[1:]
+        i = 0
+        while i < len(rest) and rest[i] != "--":
+            tok = rest[i]
+            raw = None
+            if tok in ("-C", "--directory") and i + 1 < len(rest):
+                raw = rest[i + 1]
+                i += 2
+            elif tok.startswith("--directory="):
+                raw = tok.split("=", 1)[1]
+                i += 1
+            elif tok.startswith("-C") and len(tok) > 2:
+                raw = tok[2:]
+                i += 1
+            else:
+                i += 1
+            if raw is not None:
+                resolved = _resolve_dir_arg(raw, effective, env, shell_vars)
+                if resolved is not None:
+                    effective = resolved
+                    changed = True
+    return [effective] if changed else []
+
+
+def _split_scoped(command: str) -> list[tuple[str, str]]:
+    """Split a shell command into (kind, text) events preserving subshell parens, brace groups, and list operators."""
+    events: list[tuple[str, str]] = []
+    cur: list[str] = []
+    quote = ""
+    in_backtick = False
+    i, n = 0, len(command)
+
+    def flush() -> None:
+        text = "".join(cur).strip()
+        cur.clear()
+        if text:
+            events.append(("seg", text))
+
+    while i < n:
+        c = command[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        if quote == "'":
+            cur.append(c)
+            quote = "" if c == "'" else quote
+            i += 1
+        elif quote == '"':
+            if c == "\\" and nxt:
+                cur.append(c + nxt)
+                i += 2
+                continue
+            cur.append(c)
+            quote = "" if c == '"' else quote
+            i += 1
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+            i += 1
+        elif c == "\\" and nxt:
+            cur.append(c + nxt)
+            i += 2
+        elif c == "$" and nxt == "(":
+            flush()
+            events.append(("paren", "("))
+            i += 2
+        elif c == "`":
+            flush()
+            in_backtick = not in_backtick
+            events.append(("paren", "(" if in_backtick else ")"))
+            i += 1
+        elif c == "{" and not "".join(cur).strip() and (not nxt or nxt in " \t\n;"):
+            # Shell brace group `{ cmd; ...; }` executes in the current shell.
+            i += 1
+        elif c == "}" and not "".join(cur).strip() and (not nxt or nxt in " \t\n;|&)"):
+            i += 1
+        elif c in "()":
+            flush()
+            events.append(("paren", c))
+            i += 1
+        elif (c == "&" and nxt == "&") or (c == "|" and nxt == "|"):
+            flush()
+            events.append(("op", c + nxt))
+            i += 2
+        elif c in "&;|\n":
+            flush()
+            events.append(("op", c))
+            i += 1
+        else:
+            cur.append(c)
+            i += 1
+    flush()
+    return events
+
+
+def _dedupe_paths(paths: Sequence[Path], limit: int = 256) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _record_shell_assignments(words: Sequence[str], shell_vars: dict[str, str], env: Mapping[str, str]) -> bool:
+    """Record literal VAR=VAL or `export VAR=VAL` assignments; return True if the segment only assigns variables."""
+    if not words:
+        return False
+    start = 0
+    if Path(words[0]).name in ("export", "declare", "typeset"):
+        start = 1
+        while start < len(words) and words[start].startswith("-"):
+            start += 1
+        if start >= len(words):
+            return True
+    assigned = False
+    for tok in words[start:]:
+        if not ASSIGN.match(tok):
+            return False
+        name, _, val = tok.partition("=")
+        expanded = _expand_vars(val, env, shell_vars)
+        if expanded is not None and len(shell_vars) < 64:
+            shell_vars[name] = expanded
+        assigned = True
+    return assigned
+
+
+def _hook_target_dirs(
+    command: str,
+    base: Path,
+    env: Mapping[str, str],
+    depth: int = 0,
+    *,
+    safo_suite_remote: bool = True,
+    shell_vars: dict[str, str] | None = None,
+) -> list[Path]:
+    """Return candidate directories where unwrapped findings in `command` execute."""
+    if depth > SHELL_DEPTH_LIMIT:
+        return [base]
+    effective_suite_remote = safo_suite_remote and not bool(re.search(r"\bSAFO_HEAVY_CONFIG\b", command))
+    vars_map = dict(shell_vars) if shell_vars is not None else {}
+    events = _split_scoped(command)
+    active: list[Path] = [base]
+    stack: list[tuple[list[Path], dict[str, str]]] = []
+    pending_cd: list[Path] | None = None
+    targets: list[Path] = []
+    for kind, text in events:
+        if kind == "paren":
+            if text == "(":
+                if pending_cd is not None:
+                    active = pending_cd
+                    pending_cd = None
+                stack.append((list(active), dict(vars_map)))
+            else:
+                pending_cd = None
+                if stack:
+                    active, vars_map = stack.pop()
+            continue
+        if kind == "op":
+            if pending_cd is not None:
+                if text == "&&":
+                    active = pending_cd
+                elif text in (";", "\n", "||"):
+                    # After ;, newline, or ||, the next command can run even if cd failed.
+                    active = _dedupe_paths([*active, *pending_cd])
+                pending_cd = None
+            continue
+        words = _tokens(text)
+        if not words:
+            continue
+        if _record_shell_assignments(words, vars_map, env):
+            continue
+        ws = _command_words(words)
+        if not ws:
+            continue
+        head = Path(ws[0]).name
+        rest = ws[1:]
+        if head in ("cd", "pushd"):
+            arg: str | None = None
+            idx = 0
+            while idx < len(rest):
+                if rest[idx] == "--":
+                    if idx + 1 < len(rest):
+                        arg = rest[idx + 1]
+                    break
+                if rest[idx].startswith("-") and rest[idx] != "-":
+                    idx += 1
+                    continue
+                arg = rest[idx]
+                break
+            if arg is None:
+                arg = "~"
+            resolved_list = [r for cur in active if (r := _resolve_dir_arg(arg, cur, env, vars_map)) is not None]
+            if resolved_list:
+                pending_cd = _dedupe_paths(resolved_list)
+            continue
+        if head in SHELLS:
+            shell_bases: list[Path] = []
+            for cur in active:
+                shell_dirs = _dir_flag_targets(words, cur, env, vars_map)
+                shell_bases.append(shell_dirs[-1] if shell_dirs else cur)
+            for k, word in enumerate(rest[:-1]):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
+                    for sbase in _dedupe_paths(shell_bases):
+                        targets.extend(
+                            _hook_target_dirs(
+                                rest[k + 1],
+                                sbase,
+                                env,
+                                depth + 1,
+                                safo_suite_remote=effective_suite_remote,
+                                shell_vars=vars_map,
+                            )
+                        )
+                    break
+            continue
+        try:
+            hit = _classify_words(words, depth, safo_suite_remote=effective_suite_remote)
+        except _TooDeep:
+            targets.extend(active)
+            continue
+        if hit is not None and not hit[1]:
+            for cur in active:
+                flag_dirs = _dir_flag_targets(words, cur, env, vars_map)
+                if flag_dirs:
+                    targets.extend(flag_dirs)
+                else:
+                    targets.append(cur)
+    return _dedupe_paths(targets or [base])
+
+
+def _hook_response(out: TextIO, enforce: bool, msg: str) -> None:
+    from safo import output as safo_output
+
+    response = {"hookEventName": "PreToolUse"}
+    if enforce:
+        response.update(permissionDecision="deny", permissionDecisionReason=msg)
+    else:
+        response["additionalContext"] = msg
+    safo_output.write(out, json.dumps({"hookSpecificOutput": response}))
+
+
+def _run_hook(
+    *,
+    env: Mapping[str, str],
+    out: TextIO,
+    err: TextIO,
+    stdin: TextIO | None,
+    enforce: bool,
+    default_repo: str | None,
+    ls_remote: Callable[[str], list[str]] | None = None,
+) -> int:
+    """Claude/Antigravity PreToolUse hook mode: warn (or deny with --enforce) on unwrapped local full suites."""
+    from safo import agyhook, bounded
+    from safo import output as safo_output
+
+    def invalid_input() -> int:
+        msg = "safo-runner-check: invalid or unreadable hook input. Could not check the command."
+        safo_output.write(err, msg)
+        _hook_response(out, enforce, msg)
+        return 2 if enforce else 0
+
+    try:
+        raw = agyhook.read_bounded_stdin(
+            stdin or sys.stdin,
+            limit=bounded.MAX_BYTES,
+            deadline=time.monotonic() + HOOK_STDIN_TIMEOUT,
+        )
+        event = bounded.loads(raw)
+    except (OSError, ValueError):
+        return invalid_input()
+    if not isinstance(event, dict):
+        return invalid_input()
+    tool_name = event.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return invalid_input()
+    if tool_name != "Bash":
+        return 0
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command.strip():
+        return invalid_input()
+    suite_remote = _safo_suite_routes_remote(env)
+    findings = [f for f in classify(command, safo_suite_remote=suite_remote) if not f.wrapped]
+    if not findings:
+        return 0
+    if not _runner_configured(env):
+        return 0
+    cwd_raw = event.get("cwd")
+    if default_repo is not None:
+        base_dir = Path(default_repo)
+    elif isinstance(cwd_raw, str) and os.path.isabs(cwd_raw) and Path(cwd_raw).is_dir():
+        base_dir = Path(cwd_raw)
+    else:
+        base_dir = Path(".")
+    candidates = _hook_target_dirs(command, base_dir, env, safo_suite_remote=suite_remote)
+    seen_worktrees: set[Path] = set()
+    for candidate in candidates:
+        top = _git(candidate, env, "rev-parse", "--show-toplevel")
+        if not top:
+            continue
+        worktree = Path(os.path.realpath(top))
+        if worktree in seen_worktrees:
+            continue
+        seen_worktrees.add(worktree)
+        rclass, _ = repo_class(worktree, env)
+        if rclass != "public" or not worktree_allowed(worktree, env):
+            continue
+        if content_gate(worktree, env, ls_remote, check_published=False).refusal():
+            continue
+        klass = findings[0].klass
+        msg = (
+            f"Bladerunner offload: detected local {klass} on a public repo in an allowed dev folder. "
+            "Run it via safo-suite (or ra-remote) to keep load off the workstation; "
+            "use safo-suite --local (or ai-run) only when approved."
+        )
+        _hook_response(out, enforce, msg)
+        return 2 if enforce else 0
+    return 0
+
+
 def main(
     argv: Sequence[str],
     *,
@@ -1428,11 +2062,24 @@ def main(
     parser.add_argument(
         "--strict", action="store_true", help="exit 1 when a public repo runs a full suite or sweep locally"
     )
-    parser.add_argument("--repo", default=".", help="repository directory (default: current)")
+    parser.add_argument("--enforce", action="store_true", help="with --hook, deny instead of warning")
+    parser.add_argument("--repo", default=None, help="repository directory (default: current)")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--command", help="one command line to check")
     source.add_argument("--brief", help="brief text file to scan, or - for stdin")
+    source.add_argument("--hook", action="store_true", help="read a PreToolUse hook JSON event on stdin")
     args = parser.parse_args(list(argv))
+
+    if args.hook:
+        return _run_hook(
+            env=env,
+            out=out,
+            err=err,
+            stdin=stdin,
+            enforce=args.enforce,
+            default_repo=args.repo,
+            ls_remote=ls_remote,
+        )
 
     if args.command is not None:
         commands = [args.command]
@@ -1441,7 +2088,7 @@ def main(
     else:
         commands = commands_from_brief(Path(args.brief).read_text(encoding="utf-8"))
 
-    repo = Path(args.repo)
+    repo = Path(args.repo or ".")
     top = _git(repo, env, "rev-parse", "--show-toplevel")
     worktree = Path(os.path.realpath(top or repo))  # the one place the worktree path is resolved
     rclass, rule = repo_class(repo, env)
@@ -1452,7 +2099,8 @@ def main(
     }[rclass]
     out.write(label + "\n")
 
-    findings = [f for c in commands for f in classify(c)]
+    suite_remote = _safo_suite_routes_remote(env)
+    findings = [f for c in commands for f in classify(c, safo_suite_remote=suite_remote)]
     in_dev = worktree_allowed(worktree, env)
     rows: list[tuple[str, str, str]] = []
     violation = False
