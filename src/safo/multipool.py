@@ -1289,6 +1289,7 @@ def _ordinary_pools_exhausted(
     *,
     local_available: bool | None,
     local_reading: PoolReading | None,
+    readiness: Mapping[str, poolguard.Readiness] | None = None,
 ) -> bool:
     """Require fresh positive exhaustion evidence on every eligible pool; missing, stale or unknown fail closed."""
     local_confirmed_out = local_available is False or (
@@ -1299,6 +1300,10 @@ def _ordinary_pools_exhausted(
         )
     )
     if not local_confirmed_out or not eligible:
+        return False
+    if readiness is not None and any(
+        readiness.get(pool, poolguard.UNKNOWN).state == "unknown" for pool in poolguard.WORKER_POOLS
+    ):
         return False
     for pool in eligible:
         reading = readings.get(pool)
@@ -1586,6 +1591,7 @@ def _select_pool(
                 readings,
                 local_available=local_available,
                 local_reading=local_reading,
+                readiness=readiness,
             )
         ):
             # Advisory only. Paid dispatch requires separate approval and never enters the ranking.
