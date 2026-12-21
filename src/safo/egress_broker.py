@@ -19,9 +19,17 @@ Security invariants:
 - HTTP 3xx redirects are NEVER followed; credentials can never carry across hosts.
 - Strict header validation and scrubbing: rejects CRLF/control injection and HTTP/1.1 request smuggling; strips all
   hop-by-hop and caller-supplied authentication headers; injects host-side credentials strictly at the outbound
-  dispatch boundary right before send; never logs or returns secrets.
+  dispatch boundary right before send; never logs or formats secrets into broker-generated output, strips raw upstream
+  error bodies (3xx/4xx/5xx), and applies defense-in-depth scrubbing against verbatim and standard encoded (base64,
+  URL-safe base64, hex, percent-encoded) secret reflections in 2xx responses. Note: an authorized allowlisted upstream
+  receives the credential over TLS and acts as an open semantic channel; arbitrary custom encodings by a compromised
+  upstream remain an accepted architectural residual (see docs/podman-threat-model.md P13).
+- TLS verification for external HTTPS profiles constructs an explicit TLS 1.2+ client context from a verified
+  root-owned system CA bundle using `O_NOFOLLOW` descriptor checks, ignoring ambient `SSL_CERT_FILE` / `SSL_CERT_DIR`
+  and proxy environment variables.
 - Two-phase write-ahead audit logging via `safo.audit_chain` (`egress_attempt`, `egress_result`, `egress_deny`)
-  containing metadata only (zero secrets, headers, prompts, or bodies), failing closed if pre-dispatch logging fails.
+  containing metadata only (zero secrets, headers, prompts, or bodies), failing closed if pre-dispatch logging fails
+  and halting any subsequent undispatched requests if a closing audit write fails.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ import stat
 import struct
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1267,16 +1276,136 @@ def _write_http_over_uds(
 # -- Pinned upstream HTTP/HTTPS connection --------------------------------------------------------------------
 
 
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+)
+_TRUSTED_CA_ROOTS = (
+    Path("/etc/ssl"),
+    Path("/etc/pki"),
+    Path("/usr/lib/ssl"),
+    Path("/usr/share/ca-certificates"),
+)
+_MAX_CA_BUNDLE_BYTES = 4 << 20
+_SECRET_PROVIDER_MAX_TIMEOUT_S = 5.0
+
+
 def _default_dial(ip: str, port: int, timeout: float) -> socket.socket:
     return socket.create_connection((ip, port), timeout=timeout)
 
 
-def _default_ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
+def _read_trusted_root_ca_file(candidate: Path) -> str | None:
+    """Resolve a fixed system CA candidate within trusted roots, verify root ownership via O_NOFOLLOW, and read PEM."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not any(resolved == root or root in resolved.parents for root in _TRUSTED_CA_ROOTS):
+        return None
+
+    parts = resolved.parts
+    dir_fd: int | None = None
+    file_fd: int | None = None
+    try:
+        dir_fd = os.open(parts[0], trust._DIR_FLAGS)
+        for part in parts[1:-1]:
+            info = os.fstat(dir_fd)
+            if info.st_uid != 0 or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+                return None
+            nxt = os.open(part, trust._DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        info = os.fstat(dir_fd)
+        if info.st_uid != 0 or info.st_mode & trust.GROUP_OR_OTHER_WRITE:
+            return None
+        file_fd = os.open(parts[-1], trust._FILE_FLAGS, dir_fd=dir_fd)
+        finfo = os.fstat(file_fd)
+        if (
+            not stat.S_ISREG(finfo.st_mode)
+            or finfo.st_uid != 0
+            or finfo.st_mode & trust.GROUP_OR_OTHER_WRITE
+            or finfo.st_size <= 0
+            or finfo.st_size > _MAX_CA_BUNDLE_BYTES
+        ):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, min(STREAM_CHUNK_BYTES, _MAX_CA_BUNDLE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_CA_BUNDLE_BYTES:
+                return None
+        return b"".join(chunks).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def _default_ssl_context(candidates: tuple[str, ...] | None = None) -> ssl.SSLContext:
+    """Create a TLS 1.2+ context using only a verified root-owned system CA bundle (ignoring SSL_CERT_FILE/DIR)."""
+    paths: list[Path] = []
+    if candidates is not None:
+        paths.extend(Path(c) for c in candidates)
+    else:
+        paths.extend(Path(c) for c in _SYSTEM_CA_BUNDLES)
+        openssl_ca = ssl.get_default_verify_paths().openssl_cafile
+        if openssl_ca and openssl_ca not in _SYSTEM_CA_BUNDLES:
+            paths.append(Path(openssl_ca))
+
+    pem_data: str | None = None
+    for candidate in paths:
+        pem_data = _read_trusted_root_ca_file(candidate)
+        if pem_data is not None:
+            break
+    if pem_data is None:
+        raise EgressBrokerError("no trusted root-owned system CA bundle found")
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
+    try:
+        ctx.load_verify_locations(cadata=pem_data)
+    except ssl.SSLError:
+        raise EgressBrokerError("trusted system CA bundle could not be loaded") from None
     return ctx
+
+
+def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
+    """Return verbatim and standard encoded forms of `secret` for defense-in-depth reflection checks."""
+    raw = secret.encode("utf-8")
+    variants: list[bytes] = [raw]
+    if len(raw) >= 6:
+        b64_std = base64.b64encode(raw)
+        b64_url = base64.urlsafe_b64encode(raw)
+        hex_lower = raw.hex().encode("ascii")
+        hex_upper = hex_lower.upper()
+        pct = urllib.parse.quote(secret, safe="").encode("ascii")
+        for candidate in (
+            b64_std,
+            b64_std.rstrip(b"="),
+            b64_url,
+            b64_url.rstrip(b"="),
+            hex_lower,
+            hex_upper,
+            pct,
+        ):
+            if candidate and candidate not in variants:
+                variants.append(candidate)
+    return tuple(variants)
+
+
+def _contains_secret_encoding(data: bytes, secret: str) -> bool:
+    return any(variant in data for variant in _secret_encoded_variants(secret))
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -1385,7 +1514,7 @@ def _scrub_response_headers(
         if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value):
             continue
         trimmed = value.strip(" \t")[:MAX_HEADER_VALUE_BYTES]
-        if active_secret and active_secret in trimmed:
+        if active_secret and _contains_secret_encoding(trimmed.encode("utf-8", errors="ignore"), active_secret):
             continue
         if lower == "retry-after" and (not trimmed.isascii() or not trimmed.isdigit() or int(trimmed) > 86_400):
             continue
@@ -1486,12 +1615,16 @@ class EgressBroker:
         self._shutdown_grace_s = float(shutdown_grace_s)
         self._resolver = resolver
         self._dial: DialFn = dial or _default_dial
-        self._ssl_context = ssl_context or _default_ssl_context()
+        needs_https = any(policy.endpoints[ep_id].scheme == "https" for ep_id in self._class_policy.allowed_endpoints)
+        self._ssl_context: ssl.SSLContext | None = (
+            ssl_context if ssl_context is not None else (_default_ssl_context() if needs_https else None)
+        )
         self._peer_cred_fn: PeerCredFn = peer_cred_fn or read_peer_credentials
         self._clock = clock
         self._log = log
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self._stopping = threading.Event()
         self._audit_halted = threading.Event()
@@ -1500,6 +1633,8 @@ class EgressBroker:
 
         self._in_flight = 0
         self._total_requests = 0
+        self._stalled_helpers = 0
+        self._max_stalled_helpers = max(4, self._class_policy.max_in_flight * 2)
         self._workers: set[threading.Thread] = set()
         self._cancel_hooks: set[Callable[[], None]] = set()
         self._accept_thread: threading.Thread | None = None
@@ -1529,41 +1664,43 @@ class EgressBroker:
 
     def start(self) -> Path:
         """Create the private 0700 run directory and 0600 UDS listener, and start serving."""
-        with self._lock:
-            if self._started or self._closed:
-                raise EgressBrokerError("broker cannot be restarted")
+        with self._lifecycle_lock:
+            if self._started or self._closed or self._stopping.is_set():
+                raise EgressBrokerError("broker cannot be started or restarted after stop/close")
+
+            base_fd, run_fd, run_dir = _create_private_run_dir(self._socket_base_dir, self._run_id)
+            try:
+                listener, socket_path, sock_stat = _bind_private_uds(run_dir, run_fd)
+            except BaseException:
+                os.close(run_fd)
+                with contextlib.suppress(OSError):
+                    os.rmdir(self._run_id, dir_fd=base_fd)
+                os.close(base_fd)
+                self._closed = True
+                raise
+
+            self._base_fd = base_fd
+            self._run_fd = run_fd
+            self._run_dir = run_dir
+            self._socket_path = socket_path
+            self._socket_stat = sock_stat
+            self._listener = listener
             self._started = True
 
-        base_fd, run_fd, run_dir = _create_private_run_dir(self._socket_base_dir, self._run_id)
-        try:
-            listener, socket_path, sock_stat = _bind_private_uds(run_dir, run_fd)
-        except BaseException:
-            os.close(run_fd)
-            with contextlib.suppress(OSError):
-                os.rmdir(self._run_id, dir_fd=base_fd)
-            os.close(base_fd)
-            with self._lock:
-                self._closed = True
-            raise
-
-        self._base_fd = base_fd
-        self._run_fd = run_fd
-        self._run_dir = run_dir
-        self._socket_path = socket_path
-        self._socket_stat = sock_stat
-        self._listener = listener
-
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop,
-            name=f"safo-egress-{self._run_id}",
-            daemon=True,
-        )
-        self._accept_thread.start()
-        return socket_path
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop,
+                name=f"safo-egress-{self._run_id}",
+                daemon=True,
+            )
+            self._accept_thread.start()
+            return socket_path
 
     def stop(self) -> None:
         """Signal the accept loop and active upstream calls to stop."""
         self._stopping.set()
+        self._cancel_active_calls()
+
+    def _cancel_active_calls(self) -> None:
         with self._lock:
             hooks = list(self._cancel_hooks)
         for hook in hooks:
@@ -1573,9 +1710,7 @@ class EgressBroker:
     def close(self) -> None:
         """Stop serving, cancel active calls, join workers within grace period, and remove UDS + run dir."""
         self.stop()
-        with self._lock:
-            if self._closed:
-                return
+        with self._lifecycle_lock:
             self._closed = True
             listener = self._listener
             self._listener = None
@@ -1590,15 +1725,32 @@ class EgressBroker:
         if accept_thread is not None and accept_thread is not threading.current_thread():
             accept_thread.join(max(0.0, deadline - self._clock()))
 
+        self._join_workers(deadline)
+        with self._lifecycle_lock:
+            self._cleanup_filesystem_locked()
+
+    def _join_workers(self, deadline: float) -> None:
         with self._lock:
             workers = list(self._workers)
         for worker in workers:
             if worker is not threading.current_thread():
                 worker.join(max(0.0, deadline - self._clock()))
 
-        self._cleanup_filesystem()
+    def _finish_accept_loop(self) -> None:
+        """Deterministically close listener, drain workers, and unlink UDS/run_dir when stopping."""
+        self._cancel_active_calls()
+        with self._lifecycle_lock:
+            listener = self._listener
+            self._listener = None
+            self._closed = True
+        if listener is not None:
+            with contextlib.suppress(OSError):
+                listener.close()
+        self._join_workers(self._clock() + self._shutdown_grace_s)
+        with self._lifecycle_lock:
+            self._cleanup_filesystem_locked()
 
-    def _cleanup_filesystem(self) -> None:
+    def _cleanup_filesystem_locked(self) -> None:
         run_fd = self._run_fd
         base_fd = self._base_fd
         sock_stat = self._socket_stat
@@ -1640,6 +1792,81 @@ class EgressBroker:
         with self._audit_lock:
             audit_chain.append(self._audit_ledger, event, ACTOR_NAME, detail)
 
+    def _append_attempt_serialized(self, detail: dict[str, Any]) -> bool:
+        """Check audit halt and append egress_attempt atomically under _audit_lock."""
+        with self._audit_lock:
+            if self._audit_halted.is_set():
+                return False
+            try:
+                audit_chain.append(self._audit_ledger, "egress_attempt", ACTOR_NAME, detail)
+                return True
+            except Exception:
+                return False
+
+    def _append_result_serialized(self, detail: dict[str, Any]) -> bool:
+        """Append egress_result under _audit_lock; set _audit_halted atomically on failure."""
+        with self._audit_lock:
+            if self._audit_halted.is_set():
+                return False
+            try:
+                audit_chain.append(self._audit_ledger, "egress_result", ACTOR_NAME, detail)
+                return True
+            except Exception:
+                self._audit_halted.set()
+                return False
+
+    def _run_bounded_call(
+        self,
+        fn: Callable[[], Any],
+        timeout_s: float,
+        *,
+        timeout_code: str,
+        timeout_reason: str,
+    ) -> Any:
+        """Run a blocking host helper (DNS or secret provider) under a strict deadline and stalled-thread cap."""
+        with self._lock:
+            if self._stalled_helpers >= self._max_stalled_helpers:
+                raise _RequestRefusal("rate_limited", "helper_saturation")
+
+        done = threading.Event()
+        state_done = False
+        state_timed_out = False
+        result_box: list[Any] = []
+        error_box: list[BaseException] = []
+
+        def _runner() -> None:
+            nonlocal state_done
+            try:
+                result_box.append(fn())
+            except BaseException as exc:
+                error_box.append(exc)
+            finally:
+                with self._lock:
+                    state_done = True
+                    if state_timed_out:
+                        self._stalled_helpers = max(0, self._stalled_helpers - 1)
+                done.set()
+
+        thread = threading.Thread(target=_runner, daemon=True)
+        thread.start()
+
+        deadline = self._clock() + timeout_s
+        while not done.is_set():
+            left = deadline - self._clock()
+            if self._stopping.is_set() or left <= 0:
+                with self._lock:
+                    if not state_done:
+                        state_timed_out = True
+                        self._stalled_helpers += 1
+                if not done.is_set():
+                    raise _RequestRefusal(timeout_code, timeout_reason)
+                break
+            done.wait(timeout=min(left, 0.05))
+
+        if error_box:
+            raise error_box[0]
+        return result_box[0]
+
     def _audit_deny(
         self,
         *,
@@ -1670,31 +1897,35 @@ class EgressBroker:
     # -- Accept loop & admission control ----------------------------------------------------------------------
 
     def _accept_loop(self) -> None:
-        listener = self._listener
-        if listener is None:
-            return
-        with selectors.DefaultSelector() as selector:
-            try:
-                selector.register(listener, selectors.EVENT_READ)
-            except (OSError, ValueError):
+        try:
+            with self._lifecycle_lock:
+                listener = self._listener
+            if listener is None:
                 return
-            while not self._stopping.is_set():
+            with selectors.DefaultSelector() as selector:
                 try:
-                    events = selector.select(SELECT_INTERVAL_S)
+                    selector.register(listener, selectors.EVENT_READ)
                 except (OSError, ValueError):
-                    break
-                for _key, _mask in events:
-                    if self._stopping.is_set():
-                        break
+                    return
+                while not self._stopping.is_set():
                     try:
-                        conn, _ = listener.accept()
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except OSError:
+                        events = selector.select(SELECT_INTERVAL_S)
+                    except (OSError, ValueError):
+                        break
+                    for _key, _mask in events:
                         if self._stopping.is_set():
-                            return
-                        continue
-                    self._admit_connection(conn)
+                            break
+                        try:
+                            conn, _ = listener.accept()
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError:
+                            if self._stopping.is_set():
+                                return
+                            continue
+                        self._admit_connection(conn)
+        finally:
+            self._finish_accept_loop()
 
     def _verify_peer(self, conn: socket.socket) -> bool:
         try:
@@ -1900,13 +2131,21 @@ class EgressBroker:
                 "body": "",
             }
 
-        # 4. DNS resolution and IP validation BEFORE connecting (eliminates rebinding / TOCTOU).
+        # 4. Bounded DNS resolution and IP validation BEFORE connecting (eliminates rebinding / TOCTOU).
         try:
-            pinned_ips = resolve_and_validate_ips(
-                endpoint.host,
-                endpoint.port,
-                local_profile=endpoint.local_profile,
-                resolver=self._resolver,
+            pinned_ips = cast(
+                tuple[str, ...],
+                self._run_bounded_call(
+                    lambda: resolve_and_validate_ips(
+                        endpoint.host,
+                        endpoint.port,
+                        local_profile=endpoint.local_profile,
+                        resolver=self._resolver,
+                    ),
+                    endpoint.connect_timeout_s,
+                    timeout_code="upstream_timeout",
+                    timeout_reason="dns_timeout",
+                ),
             )
         except _RequestRefusal as exc:
             audit_ok = self._audit_deny(
@@ -1925,7 +2164,7 @@ class EgressBroker:
                 "body": "",
             }
 
-        # 5. Phase-1 write-ahead audit append (FAIL CLOSED: never dispatch upstream without durable record).
+        # 5. Phase-1 write-ahead audit append (FAIL CLOSED: serialized with _audit_halted check).
         attempt_detail = {
             "run_id": self._run_id,
             "request_id": request_id,
@@ -1936,9 +2175,11 @@ class EgressBroker:
             "path_prefix": matched_prefix,
             "req_bytes": req_bytes,
         }
-        try:
-            self._append_audit("egress_attempt", attempt_detail)
-        except Exception:
+        if not self._append_attempt_serialized(attempt_detail):
+            return {"ok": False, "status": 0, "code": "broker_audit_failed", "headers": {}, "body": ""}
+
+        # Recheck halt immediately before dispatch to block interleaved already-admitted requests.
+        if self._audit_halted.is_set():
             return {"ok": False, "status": 0, "code": "broker_audit_failed", "headers": {}, "body": ""}
 
         # 6. Dispatch upstream with host-side credential injection at the boundary.
@@ -1953,7 +2194,7 @@ class EgressBroker:
         )
         duration_ms = max(0, int((self._clock() - started) * 1000))
 
-        # 7. Phase-2 closing audit append (if closing append fails, halt subsequent requests for this run).
+        # 7. Phase-2 closing audit append (if closing append fails, halt subsequent requests atomically).
         result_detail = {
             "run_id": self._run_id,
             "request_id": request_id,
@@ -1967,10 +2208,7 @@ class EgressBroker:
             "resp_bytes": outcome.resp_bytes,
             "duration_ms": duration_ms,
         }
-        try:
-            self._append_audit("egress_result", result_detail)
-        except Exception:
-            self._audit_halted.set()
+        if not self._append_result_serialized(result_detail):
             return {"ok": False, "status": 0, "code": "broker_audit_failed", "headers": {}, "body": ""}
 
         if not outcome.ok:
@@ -2022,10 +2260,24 @@ class EgressBroker:
             if profile is None:
                 return _UpstreamOutcome(False, 0, "auth_missing", "broker_internal_error", {}, b"", 0)
             try:
-                active_secret = _validate_secret_value(profile.secret_provider())
+                raw_secret = cast(
+                    str,
+                    self._run_bounded_call(
+                        profile.secret_provider,
+                        min(endpoint.connect_timeout_s, _SECRET_PROVIDER_MAX_TIMEOUT_S),
+                        timeout_code="broker_internal_error",
+                        timeout_reason="auth_provider_timeout",
+                    ),
+                )
+                active_secret = _validate_secret_value(raw_secret)
+            except _RequestRefusal as exc:
+                return _UpstreamOutcome(False, 0, exc.audit_reason, exc.code, {}, b"", 0)
             except Exception:
                 return _UpstreamOutcome(False, 0, "auth_error", "broker_internal_error", {}, b"", 0)
             outbound_headers[profile.header_name] = profile.prefix + active_secret
+
+        if self._audit_halted.is_set():
+            return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
 
         start_time = self._clock()
         connect_deadline = start_time + endpoint.connect_timeout_s
@@ -2035,6 +2287,8 @@ class EgressBroker:
 
         conn: _PinnedHTTPConnection
         if endpoint.scheme == "https":
+            if self._ssl_context is None:
+                return _UpstreamOutcome(False, 0, "tls_context_missing", "broker_internal_error", {}, b"", 0)
             conn = _PinnedHTTPSConnection(
                 endpoint.host,
                 endpoint.port,
@@ -2042,7 +2296,7 @@ class EgressBroker:
                 connect_timeout=endpoint.connect_timeout_s,
                 connect_deadline=connect_deadline,
                 clock=self._clock,
-                expired=lambda: late.is_set() or self._stopping.is_set(),
+                expired=lambda: late.is_set() or self._stopping.is_set() or self._audit_halted.is_set(),
                 dial=self._dial,
                 ssl_context=self._ssl_context,
             )
@@ -2054,7 +2308,7 @@ class EgressBroker:
                 connect_timeout=endpoint.connect_timeout_s,
                 connect_deadline=connect_deadline,
                 clock=self._clock,
-                expired=lambda: late.is_set() or self._stopping.is_set(),
+                expired=lambda: late.is_set() or self._stopping.is_set() or self._audit_halted.is_set(),
                 dial=self._dial,
             )
 
@@ -2124,13 +2378,9 @@ class EgressBroker:
                 raise TimeoutError("upstream read deadline exceeded")
 
             resp_body = b"".join(chunks)
-            # Defense-in-depth: never reflect an active host secret back into the container.
-            if active_secret is not None:
-                secret_bytes = active_secret.encode("utf-8")
-                if secret_bytes in resp_body:
-                    return _UpstreamOutcome(
-                        False, 0, "secret_redacted", "broker_internal_error", {}, b"", len(resp_body)
-                    )
+            # Defense-in-depth: block verbatim or standard encoded reflection of the active host credential.
+            if active_secret is not None and _contains_secret_encoding(resp_body, active_secret):
+                return _UpstreamOutcome(False, 0, "secret_redacted", "broker_internal_error", {}, b"", len(resp_body))
 
             return _UpstreamOutcome(True, status, "ok", None, safe_headers, resp_body, len(resp_body))
         except TimeoutError:
@@ -2180,11 +2430,12 @@ def uds_json_request(
 
 
 def install_signal_handlers(broker: EgressBroker) -> dict[int, Any]:
-    """Install SIGTERM and SIGINT handlers that deterministically stop `broker`, returning previous handlers."""
+    """Install async-signal-safe SIGTERM/SIGINT handlers that trigger deterministic stop and UDS teardown."""
     previous: dict[int, Any] = {}
 
     def _on_signal(_signum: int, _frame: FrameType | None) -> None:
-        broker.stop()
+        # Only set the stop event inside the signal handler; the accept thread performs listener close and UDS unlink.
+        broker._stopping.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         previous[int(sig)] = signal.getsignal(sig)

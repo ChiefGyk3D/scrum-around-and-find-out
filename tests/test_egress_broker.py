@@ -49,7 +49,11 @@ from safo.egress_broker import (
 @pytest.fixture(autouse=True)
 def mapped_system_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     """Model root ownership where a rootless sandbox maps system directories to nobody."""
-    system = {(os.stat(path).st_dev, os.stat(path).st_ino) for path in ("/", "/home", "/tmp") if os.path.exists(path)}
+    system = {
+        (os.stat(path).st_dev, os.stat(path).st_ino)
+        for path in ("/", "/home", "/tmp", "/etc", "/etc/ssl", "/etc/ssl/certs", "/etc/ssl/certs/ca-certificates.crt")
+        if os.path.exists(path)
+    }
     original = os.fstat
 
     def fstat(fd: int) -> os.stat_result:
@@ -1457,11 +1461,16 @@ def test_uds_slow_client_and_upstream_timeout_enforced(uds_base_dir: Path, audit
             )
             assert r_to["ok"] is False and r_to["code"] == "upstream_timeout"
 
-        # 3. Upstream read timeout via monotonic clock advancing past read_timeout_s.
-        ticks = iter([0.0, 0.0, 0.0, 0.1, 0.1, 0.1, 0.1, 0.1, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+        # 3. Upstream read timeout via monotonic clock advancing past read_timeout_s after connect.
+        now_box = [0.0]
 
-        def _jumping_clock() -> float:
-            return next(ticks, 100.0)
+        def _controlled_clock() -> float:
+            return now_box[0]
+
+        def _advancing_dial(ip: str, port: int, timeout: float) -> socket.socket:
+            sock = socket.create_connection((ip, port), timeout=timeout)
+            now_box[0] = 100.0
+            return sock
 
         with EgressBroker(
             run_id="run-read-to",
@@ -1469,7 +1478,8 @@ def test_uds_slow_client_and_upstream_timeout_enforced(uds_base_dir: Path, audit
             policy=policy,
             audit_ledger=audit_ledger,
             socket_base_dir=uds_base_dir,
-            clock=_jumping_clock,
+            dial=_advancing_dial,
+            clock=_controlled_clock,
         ) as broker:
             assert broker.socket_path is not None
             r_rto = uds_json_request(
@@ -1648,3 +1658,362 @@ def test_load_egress_policy_valid_and_hostile_rejections(tmp_path: Path) -> None
     for bad in hostile_mutations:
         with pytest.raises(EgressBrokerError):
             parse_egress_policy(bad)
+
+
+# -- 12. Daybreak Round-1 Security Regression Tests (R1-01 through R1-06) -------------------------------------
+
+
+def test_r1_01_default_ssl_context_ignores_ambient_ssl_cert_file(
+    uds_base_dir: Path,
+    audit_ledger: Path,
+    tls_materials: tuple[Path, Path, ssl.SSLContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path, key_path, _client_ctx = tls_materials
+    secret = "ambient-ca-must-never-get-this"
+
+    # Point ambient SSL_CERT_FILE at our self-signed cert; _default_ssl_context MUST ignore it.
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
+    monkeypatch.setenv("SSL_CERT_DIR", str(cert_path.parent))
+
+    # User-owned CA candidate outside root-owned system dirs must fail closed.
+    with pytest.raises(EgressBrokerError, match="trusted root-owned system CA"):
+        egress_broker._default_ssl_context(candidates=(str(cert_path),))
+
+    # Verify default SSL context built from trusted system CA refuses the self-signed server and sends zero creds.
+    try:
+        default_ctx = egress_broker._default_ssl_context()
+    except EgressBrokerError:
+        pytest.skip("sandbox lacks root-owned system CA bundle")
+
+    with MockUpstream(tls=(cert_path, key_path)) as upstream:
+
+        def _bridge(ip: str, port: int, timeout: float) -> socket.socket:
+            return socket.create_connection(("127.0.0.1", upstream.port), timeout=timeout)
+
+        policy = EgressPolicy(
+            endpoints={
+                "ext": EndpointPolicy(
+                    endpoint_id="ext",
+                    scheme="https",
+                    host="api.example.com",
+                    port=443,
+                    methods=("POST",),
+                    path_prefixes=("/v1/messages",),
+                    auth_profile="k",
+                    local_profile=False,
+                ),
+            },
+            worker_classes={"implementer": WorkerClassPolicy("implementer", ("ext",))},
+        )
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-r1-01",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+            resolver=_fake_resolver({"api.example.com": ["93.184.216.34"]}),
+            dial=_bridge,
+            ssl_context=default_ctx,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "ext", "method": "POST", "path": "/v1/messages"},
+            )
+            assert reply["ok"] is False
+            assert reply["code"] == "upstream_http_error"
+            assert upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda s: base64.b64encode(s.encode()).decode(),
+        lambda s: base64.b64encode(s.encode()).decode().rstrip("="),
+        lambda s: base64.urlsafe_b64encode(s.encode()).decode(),
+        lambda s: s.encode().hex(),
+        lambda s: s.encode().hex().upper(),
+    ],
+)
+def test_r1_02_encoded_secret_reflection_blocked(uds_base_dir: Path, audit_ledger: Path, transform: Any) -> None:
+    secret = "encoded-reflection-cred-42!"
+    encoded = transform(secret)
+    with MockUpstream() as upstream:
+        upstream.response_body = f"leaked:{encoded}".encode()
+        policy = _make_local_policy(upstream.port, auth_profile="k")
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-r1-02",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert reply["ok"] is False
+            assert reply["code"] == "broker_internal_error"
+            assert reply["body"] == ""
+            assert encoded not in json.dumps(reply)
+
+
+def test_r1_03_stalled_dns_resolver_and_secret_provider_bounded(uds_base_dir: Path, audit_ledger: Path) -> None:
+    release_dns = threading.Event()
+    dns_calls = 0
+
+    def _flaky_resolver(host: str, port: int, *_a: Any, **_kw: Any) -> list[Any]:
+        nonlocal dns_calls
+        dns_calls += 1
+        if dns_calls == 1:
+            release_dns.wait(timeout=5.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    with MockUpstream() as upstream:
+        # 1. Stalled DNS resolver must time out cleanly and free max_in_flight=1 for the next request.
+        dns_policy = EgressPolicy(
+            endpoints={
+                "local_named": EndpointPolicy(
+                    endpoint_id="local_named",
+                    scheme="http",
+                    host="localhost",
+                    port=upstream.port,
+                    methods=("POST",),
+                    path_prefixes=("/v1/messages",),
+                    local_profile=True,
+                    connect_timeout_s=1.0,
+                    read_timeout_s=5.0,
+                ),
+            },
+            worker_classes={
+                "implementer": WorkerClassPolicy("implementer", ("local_named",), max_in_flight=1),
+            },
+        )
+        try:
+            with EgressBroker(
+                run_id="run-r1-03-dns",
+                worker_class="implementer",
+                policy=dns_policy,
+                audit_ledger=audit_ledger,
+                socket_base_dir=uds_base_dir,
+                resolver=_flaky_resolver,
+            ) as broker:
+                assert broker.socket_path is not None
+                r1 = uds_json_request(
+                    broker.socket_path,
+                    {"schema": 1, "endpoint_id": "local_named", "method": "POST", "path": "/v1/messages"},
+                )
+                assert r1["ok"] is False and r1["code"] == "upstream_timeout"
+                # Slot is freed: 2nd request succeeds immediately.
+                r2 = uds_json_request(
+                    broker.socket_path,
+                    {"schema": 1, "endpoint_id": "local_named", "method": "POST", "path": "/v1/messages"},
+                )
+                assert r2["ok"] is True
+        finally:
+            release_dns.set()
+
+        # 2. Stalled secret_provider must time out cleanly and free max_in_flight=1.
+        release_sec = threading.Event()
+        sec_calls = 0
+
+        def _flaky_secret() -> str:
+            nonlocal sec_calls
+            sec_calls += 1
+            if sec_calls == 1:
+                release_sec.wait(timeout=5.0)
+            return "recovered-cred-value"
+
+        sec_policy = _make_local_policy(
+            upstream.port,
+            auth_profile="k",
+            max_in_flight=1,
+            connect_timeout_s=1.0,
+            read_timeout_s=5.0,
+        )
+        profiles = {"k": AuthProfile("k", "Authorization", _flaky_secret, prefix="Bearer ")}
+        try:
+            with EgressBroker(
+                run_id="run-r1-03-sec",
+                worker_class="implementer",
+                policy=sec_policy,
+                audit_ledger=audit_ledger,
+                socket_base_dir=uds_base_dir,
+                auth_profiles=profiles,
+            ) as broker:
+                assert broker.socket_path is not None
+                s1 = uds_json_request(
+                    broker.socket_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                assert s1["ok"] is False and s1["code"] == "broker_internal_error"
+                s2 = uds_json_request(
+                    broker.socket_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                assert s2["ok"] is True
+        finally:
+            release_sec.set()
+
+
+def test_r1_04_concurrent_start_and_close_leaves_no_leaked_socket_or_dir(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _make_local_policy(9999, auth_profile=None)
+    orig_create = egress_broker._create_private_run_dir
+    entered_start = threading.Event()
+    resume_start = threading.Event()
+
+    def _paused_create(base_dir: Path, run_id: str) -> tuple[int, int, Path]:
+        res = orig_create(base_dir, run_id)
+        entered_start.set()
+        resume_start.wait(timeout=3.0)
+        return res
+
+    monkeypatch.setattr(egress_broker, "_create_private_run_dir", _paused_create)
+    broker = EgressBroker(
+        run_id="run-r1-04",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+    )
+    start_errors: list[BaseException] = []
+
+    def _run_start() -> None:
+        try:
+            broker.start()
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    t_start = threading.Thread(target=_run_start)
+    t_start.start()
+    assert entered_start.wait(timeout=3.0)
+
+    # Call close() while start() is mid-flight, then allow start() to resume.
+    t_close = threading.Thread(target=broker.close)
+    t_close.start()
+    time.sleep(0.05)
+    resume_start.set()
+    t_start.join(timeout=3.0)
+    t_close.join(timeout=3.0)
+
+    assert not start_errors
+    assert not (uds_base_dir / "run-r1-04").exists()
+
+
+def test_r1_05_sigterm_automatically_unlinks_socket_and_allows_reuse(uds_base_dir: Path, audit_ledger: Path) -> None:
+    policy = _make_local_policy(9999, auth_profile=None)
+    broker1 = EgressBroker(
+        run_id="run-r1-05",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+    )
+    prev = install_signal_handlers(broker1)
+    try:
+        sock_path = broker1.start()
+        run_dir = broker1.run_dir
+        assert sock_path.exists() and run_dir is not None and run_dir.exists()
+        # Deliver SIGTERM WITHOUT calling broker1.close().
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert broker1._accept_thread is not None
+        broker1._accept_thread.join(timeout=3.0)
+        assert not sock_path.exists()
+        assert not run_dir.exists()
+    finally:
+        restore_signal_handlers(prev)
+
+    # Because SIGTERM cleaned up deterministically, reusing the same run_id succeeds.
+    with EgressBroker(
+        run_id="run-r1-05",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+    ) as broker2:
+        assert broker2.socket_path is not None and broker2.socket_path.exists()
+
+
+def test_r1_06_concurrent_audit_halt_blocks_already_admitted_request(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_append = audit_chain.append
+    attempt_count = 0
+    b_paused_after_attempt = threading.Event()
+    a_failed_result = threading.Event()
+    count_lock = threading.Lock()
+
+    def _fail_result(ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None) -> Any:
+        if event == "egress_result":
+            raise audit_chain.AuditChainError("simulated closing audit failure")
+        return real_append(ledger_path, event, actor, detail)
+
+    monkeypatch.setattr(audit_chain, "append", _fail_result)
+
+    with MockUpstream() as upstream:
+        # Hold Request A at upstream until Request B has completed its egress_attempt and paused.
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile=None, max_in_flight=2)
+        with EgressBroker(
+            run_id="run-r1-06",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+        ) as broker:
+            orig_attempt = broker._append_attempt_serialized
+
+            def _pause_second_attempt(detail: dict[str, Any]) -> bool:
+                nonlocal attempt_count
+                ok = orig_attempt(detail)
+                with count_lock:
+                    attempt_count += 1
+                    idx = attempt_count
+                if idx == 2:
+                    b_paused_after_attempt.set()
+                    a_failed_result.wait(timeout=3.0)
+                return ok
+
+            monkeypatch.setattr(broker, "_append_attempt_serialized", _pause_second_attempt)
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            replies: dict[str, dict[str, Any]] = {}
+
+            def _req_a() -> None:
+                replies["a"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                a_failed_result.set()
+
+            def _req_b() -> None:
+                replies["b"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            ta = threading.Thread(target=_req_a)
+            ta.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            tb = threading.Thread(target=_req_b)
+            tb.start()
+            assert b_paused_after_attempt.wait(timeout=3.0)
+
+            # Release Request A -> its egress_result fails -> sets _audit_halted -> Request B resumes.
+            upstream.gate.set()
+            ta.join(timeout=3.0)
+            tb.join(timeout=3.0)
+
+            assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
+            assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
+            # Upstream MUST have seen ONLY Request A (Request B was blocked before dispatch!).
+            assert len(upstream.requests) == 1
