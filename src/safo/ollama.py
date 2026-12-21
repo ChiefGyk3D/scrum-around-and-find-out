@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import secrets
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +27,11 @@ if TYPE_CHECKING:  # a runtime import closes the cycle agentsfile > guardcapture
     from safo.agentsfile import Endpoint
 
 PROBE_TIMEOUT = 3.0
+DEFAULT_PROBE_RETRIES = 2
+MAX_PROBE_RETRIES = 5
+DEFAULT_PROBE_RETRY_DELAY = 0.5
+MAX_PROBE_RETRY_DELAY = 5.0
+MIN_RETRY_REMAINING_SECONDS = 0.25
 REPLY_TOKEN_RESERVE = 1024
 CONFIGURED_LOCAL_CONTEXTS = {"qwen3.5:4b": 8192, "gemma4:12b": 131072}
 
@@ -99,6 +107,8 @@ class Probe:
     available: tuple[str, ...] = ()
     error: str = ""
     loaded_contexts: tuple[tuple[str, int], ...] = ()
+    attempts: int = 1
+    transient: bool = False
 
     def context_for(self, model: str) -> int | None:
         return next((ctx for name, ctx in self.loaded_contexts if name == model), None)
@@ -170,21 +180,108 @@ def _loaded_contexts(body: Any) -> tuple[tuple[str, int], ...]:
     return tuple(found)
 
 
-def probe(endpoint: Endpoint, timeout: float = PROBE_TIMEOUT) -> Probe:
-    """Reachable, installed models, loaded models. Two GETs; never a generate."""
-    try:
-        tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=timeout)
-        ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=timeout)
-    except (OSError, http.client.HTTPException, ValueError) as err:  # URLError, timeouts and resets are OSError
-        return Probe(endpoint.id, endpoint.url, False, error=err.__class__.__name__)
-    return Probe(
-        endpoint.id,
-        endpoint.url,
-        True,
-        _names(ps, "models"),
-        _names(tags, "models"),
-        loaded_contexts=_loaded_contexts(ps),
-    )
+def _is_transient_probe_error(err: BaseException) -> bool:
+    """True only for transport blips or HTTP 5xx; never for netguard refusals, redirects, 4xx, or malformed bodies."""
+    if isinstance(err, netguard.BlockedDestinationError):
+        return False
+    if isinstance(err, urllib.error.HTTPError):
+        return 500 <= err.code < 600
+    if isinstance(err, ValueError):
+        return False
+    return isinstance(err, (OSError, http.client.HTTPException))
+
+
+def jittered_delay(base_delay: float, retry_index: int, rng: Callable[[], float] | None = None) -> float:
+    """Bounded exponential backoff with jitter in [0.5x, 1.0x], capped at MAX_PROBE_RETRY_DELAY."""
+    if isinstance(base_delay, bool) or not math.isfinite(base_delay) or base_delay <= 0.0:
+        return 0.0
+    raw = min(MAX_PROBE_RETRY_DELAY, float(base_delay) * float(1 << max(0, min(retry_index, 10))))
+    unit = rng() if rng is not None else (secrets.randbelow(1000) / 1000.0)
+    if isinstance(unit, bool) or not math.isfinite(unit):
+        unit = 1.0
+    clamped = min(1.0, max(0.0, float(unit)))
+    return raw * (0.5 + 0.5 * clamped)
+
+
+def probe(
+    endpoint: Endpoint,
+    timeout: float = PROBE_TIMEOUT,
+    *,
+    retries: int = 0,
+    retry_delay: float = DEFAULT_PROBE_RETRY_DELAY,
+    deadline: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    rng: Callable[[], float] | None = None,
+) -> Probe:
+    """Reachable, installed models, loaded models. Two read-only GETs; never a generate.
+
+    Optional bounded retries absorb brief transport switchovers (e.g. Wi-Fi to cellular or zero-trust connector
+    failover) while failing closed on blocked destinations, redirects, HTTP 4xx, malformed JSON, or sustained outages.
+    """
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError("timeout must be a positive finite number")
+    if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_PROBE_RETRIES:
+        raise ValueError(f"retries must be an integer from 0 to {MAX_PROBE_RETRIES}")
+    if (
+        isinstance(retry_delay, bool)
+        or not math.isfinite(retry_delay)
+        or not 0.0 <= retry_delay <= MAX_PROBE_RETRY_DELAY
+    ):
+        raise ValueError(f"retry_delay must be a finite number from 0 to {MAX_PROBE_RETRY_DELAY}")
+    if deadline is not None and (isinstance(deadline, bool) or not math.isfinite(deadline)):
+        raise ValueError("deadline must be finite")
+
+    last = Probe(endpoint.id, endpoint.url, False, error="TimeoutError", attempts=1, transient=True)
+    for attempt in range(1, retries + 2):
+        req_timeout = timeout
+        if deadline is not None:
+            left = deadline - clock()
+            if left <= 0.0:
+                if attempt == 1:
+                    return Probe(endpoint.id, endpoint.url, False, error="TimeoutError", attempts=1, transient=True)
+                return last
+            req_timeout = min(timeout, left)
+        try:
+            tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=req_timeout)
+            if deadline is not None:
+                left = deadline - clock()
+                if left <= 0.0:
+                    raise TimeoutError("probe deadline reached between tags and ps")
+                req_timeout = min(timeout, left)
+            ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=req_timeout)
+        except (OSError, http.client.HTTPException, ValueError) as err:  # URLError, timeouts and resets are OSError
+            is_transient = _is_transient_probe_error(err)
+            last = Probe(
+                endpoint.id,
+                endpoint.url,
+                False,
+                error=err.__class__.__name__,
+                attempts=attempt,
+                transient=is_transient,
+            )
+            if not is_transient or attempt > retries:
+                return last
+            delay = jittered_delay(retry_delay, attempt - 1, rng)
+            if deadline is not None:
+                left = deadline - clock()
+                if left <= MIN_RETRY_REMAINING_SECONDS:
+                    return last
+                delay = min(delay, max(0.0, left - MIN_RETRY_REMAINING_SECONDS))
+            if delay > 0.0:
+                sleep(delay)
+            continue
+        return Probe(
+            endpoint.id,
+            endpoint.url,
+            True,
+            _names(ps, "models"),
+            _names(tags, "models"),
+            loaded_contexts=_loaded_contexts(ps),
+            attempts=attempt,
+            transient=False,
+        )
+    return last
 
 
 def generate(

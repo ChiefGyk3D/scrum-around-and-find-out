@@ -37,6 +37,7 @@ Exit codes (several pull requests: the highest code wins):
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -46,7 +47,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeVar
 from urllib.parse import quote, urlsplit
 
 import yaml
@@ -98,6 +99,27 @@ OK_REQUIRED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 FAILING = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
 SHA = re.compile(r"[0-9a-f]{40}")
 SERVER_ERROR = re.compile(r"\bHTTP 5\d\d\b")  # gh prints the status of a failed API call on stderr
+CLIENT_ERROR = re.compile(r"\bHTTP 4\d\d\b")
+TRANSIENT_MAX_RETRIES = 4
+TRANSIENT_BACKOFF_BASE = 2.0
+TRANSIENT_BACKOFF_CAP = 15.0
+TRANSIENT_NET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (SERVER_ERROR, "HTTP 5xx"),
+    (re.compile(r"(?i)connection reset"), "connection reset"),
+    (re.compile(r"(?i)connection refused"), "connection refused"),
+    (re.compile(r"(?i)connection timed out|i/o timeout|context deadline exceeded"), "connection timed out"),
+    (re.compile(r"(?i)tls handshake timeout|tls:"), "TLS handshake error"),
+    (re.compile(r"(?i)unexpected eof|\beof\b"), "unexpected EOF"),
+    (re.compile(r"(?i)broken pipe"), "broken pipe"),
+    (re.compile(r"(?i)no such host|temporary failure in name resolution|server misbehaving"), "DNS resolution failure"),
+    (re.compile(r"(?i)network is unreachable|host is unreachable"), "network unreachable"),
+    (
+        re.compile(r"(?i)dial tcp|read tcp|write tcp|error connecting to|client connection lost|stream error"),
+        "connection dropped",
+    ),
+    (re.compile(r"(?i)bad gateway|service unavailable|gateway timeout"), "gateway error"),
+)
+_T = TypeVar("_T")
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 BODY_LIMIT = 600  # characters of a review comment printed per thread; never more
@@ -125,7 +147,24 @@ class ShipError(Exception):
 
 
 class TransientError(ShipError):
-    """A server error (HTTP 5xx) on one read. The watch retries it at the next poll; never a result, never a success."""
+    """A transient server or network error on one read. Retried boundedly; never a result, never a success."""
+
+    def __init__(self, code: int, message: str, *, reason: str = ""):
+        super().__init__(code, message)
+        self.reason = reason
+
+
+def transient_reason(code: int, err: str) -> str:
+    """Fixed sanitized reason for a transient gh API/network failure, or '' when non-transient.
+
+    Never echoes stderr text, URLs, hostnames, or credentials. HTTP 4xx and exec errors (127) are never retried.
+    """
+    if code in (0, 127) or CLIENT_ERROR.search(err):
+        return ""
+    for pattern, label in TRANSIENT_NET_PATTERNS:
+        if pattern.search(err):
+            return label
+    return ""
 
 
 @dataclass(frozen=True)
@@ -228,7 +267,10 @@ class Gh:
     def json(self, *args: str) -> Any:
         code, out, err = self.gh_call(*args)
         if code != 0:
-            raise ShipError(EXIT_ERROR, f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {err.strip()[:200]}")
+            msg = f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {err.strip()[:200]}"
+            if cause := transient_reason(code, err):
+                raise TransientError(EXIT_ERROR, msg, reason=cause)
+            raise ShipError(EXIT_ERROR, msg)
         try:
             return bounded.loads(out)
         except ValueError as error:
@@ -548,7 +590,13 @@ class Watcher:
         gate_commands: Sequence[str] = (),
         gate_setup_lines: Sequence[str] = (),
         accept_base_race: bool = False,
+        transient_retries: int = 0,
+        transient_backoff: float = TRANSIENT_BACKOFF_BASE,
+        transient_backoff_cap: float = TRANSIENT_BACKOFF_CAP,
     ):
+        self.transient_retries = max(0, transient_retries)
+        self.transient_backoff = max(0.0, transient_backoff)
+        self.transient_backoff_cap = max(0.0, transient_backoff_cap)
         self.accept_base_race = accept_base_race
         self.race_accepted = False
         self.race_noticed = False
@@ -578,6 +626,45 @@ class Watcher:
     def say(self, line: str) -> None:
         output.write(self.out, line)
 
+    def retry_read(self, fn: Callable[[], _T], deadline: float | None) -> _T:
+        """Retry a read-only GitHub lookup on transient API/network drops, strictly bounded by count and `deadline`.
+
+        Never called for mutations (merge, rerun, update-branch, push, pr create). Logs a fixed sanitized NOTICE
+        for each retry and fails visibly once retries or `deadline` are exhausted.
+        """
+        for attempt in range(self.transient_retries + 1):
+            try:
+                return fn()
+            except TransientError as error:
+                cause = error.reason or "transient network error"
+                if attempt >= self.transient_retries:
+                    raise
+            except ShipError as error:
+                # Single gh call hit CALL_TIMEOUT while overall --timeout deadline still has budget left.
+                if (
+                    error.code != EXIT_TIMEOUT
+                    or deadline is None
+                    or deadline - self.clock() <= 0
+                    or attempt >= self.transient_retries
+                ):
+                    raise
+                cause = "API call timed out"
+            delay = min(self.transient_backoff_cap, self.transient_backoff * (2**attempt))
+            if deadline is not None:
+                left = deadline - self.clock()
+                if left <= 0:
+                    raise ShipError(EXIT_TIMEOUT, f"timed out during transient GitHub API error ({cause})") from None
+                delay = min(delay, left)
+            self.say(
+                f"NOTICE transient GitHub API error ({cause}); "
+                f"retrying ({attempt + 1}/{self.transient_retries}) in {delay:.1f}s"
+            )
+            if delay > 0:
+                self.sleep(delay)
+            if deadline is not None and deadline - self.clock() <= 0:
+                raise ShipError(EXIT_TIMEOUT, f"timed out during transient GitHub API error ({cause})") from None
+        raise ShipError(EXIT_ERROR, "unreachable")
+
     # reads
 
     def view(self, repo: str, number: int) -> dict[str, Any]:
@@ -596,7 +683,7 @@ class Watcher:
 
     def required(self, repo: str, base: str) -> tuple[list[str], dict[str, int]]:
         # -i puts the HTTP status line on stdout, so a missing protection is told by status, never by stderr text
-        code, out, _err = self.gh.gh_call(
+        code, out, err = self.gh.gh_call(
             "api", "-i", f"repos/{repo}/branches/{ref_part(base)}/protection/required_status_checks"
         )
         names = [GATE]
@@ -606,7 +693,12 @@ class Watcher:
         if status == 404:
             return names, {}
         if code != 0 or not 200 <= status < 300:
-            raise ShipError(EXIT_ERROR, f"cannot read the required checks of {base}: HTTP status {status or 'unknown'}")
+            msg = f"cannot read the required checks of {base}: HTTP status {status or 'unknown'}"
+            if 500 <= status < 600:
+                raise TransientError(EXIT_ERROR, msg, reason="HTTP 5xx")
+            if status == 0 and (cause := transient_reason(code, err)):
+                raise TransientError(EXIT_ERROR, msg, reason=cause)
+            raise ShipError(EXIT_ERROR, msg)
         try:
             data = bounded.loads(body)
         except ValueError as error:
@@ -624,7 +716,10 @@ class Watcher:
             return self.gate_workflow
         code, out, err = self.gh.gh_call(*contents_args(repo, ".github/workflows", base), "--jq", ".[].path")
         if code != 0:
-            raise ShipError(EXIT_ERROR, f"cannot list the workflows of {base}: {err.strip()[:200]}")
+            msg = f"cannot list the workflows of {base}: {err.strip()[:200]}"
+            if cause := transient_reason(code, err):
+                raise TransientError(EXIT_ERROR, msg, reason=cause)
+            raise ShipError(EXIT_ERROR, msg)
         found = [p for p in out.split() if p in (".github/workflows/ci.yml", ".github/workflows/ci.yaml")]
         if len(found) != 1:
             raise ShipError(EXIT_ERROR, "cannot tell which workflow file is the gate: pass --gate-workflow PATH")
@@ -794,7 +889,12 @@ class Watcher:
         if status == 404:
             return None
         if code != 0 or not 200 <= status < 300:
-            raise ShipError(EXIT_ERROR, f"cannot read {where}: HTTP status {status or 'unknown'} {err.strip()[:100]}")
+            msg = f"cannot read {where}: HTTP status {status or 'unknown'} {err.strip()[:100]}"
+            if 500 <= status < 600:
+                raise TransientError(EXIT_ERROR, msg, reason="HTTP 5xx")
+            if status == 0 and (cause := transient_reason(code, err)):
+                raise TransientError(EXIT_ERROR, msg, reason=cause)
+            raise ShipError(EXIT_ERROR, msg)
         try:
             data = bounded.loads(body)
             if isinstance(data, list):
@@ -1061,7 +1161,10 @@ class Watcher:
             " details_url: .details_url}",
         )
         if code != 0:
-            raise ShipError(EXIT_ERROR, f"cannot read the check runs of {sha[:12]}: {err.strip()[:200]}")
+            msg = f"cannot read the check runs of {sha[:12]}: {err.strip()[:200]}"
+            if cause := transient_reason(code, err):
+                raise TransientError(EXIT_ERROR, msg, reason=cause)
+            raise ShipError(EXIT_ERROR, msg)
         runs: list[dict[str, Any]] = []
         for raw in out.splitlines():
             if raw.strip():
@@ -1217,8 +1320,8 @@ class Watcher:
     def canary_jobs(self, repo: str, run_id: str) -> dict[str, bool]:
         """{job id: True when every failed step of that job is the EX-0001 canary, and at least one failed}."""
         code, out, err = self.gh.gh_call("run", "view", run_id, "-R", repo, "--json", "jobs")
-        if code != 0 and SERVER_ERROR.search(err):  # a 5xx on one read is retried at the next poll, never decided here
-            raise TransientError(EXIT_ERROR, f"the jobs of run {run_id} gave a server error")
+        if code != 0 and (cause := transient_reason(code, err)):  # retried at the next poll, never decided here
+            raise TransientError(EXIT_ERROR, f"the jobs of run {run_id} gave a transient error ({cause})", reason=cause)
         if code != 0:
             raise ShipError(EXIT_ERROR, f"gh run view failed: {err.strip()[:200]}")
         try:
@@ -1244,6 +1347,9 @@ class Watcher:
     def wait_ci(self, repo: str, number: int, pin: str, deadline: float | None = None) -> Result | None:
         """None when CI is green on `pin`; otherwise the Result that ends this PR."""
         start = self.clock()
+        eff_deadline = start + self.timeout if deadline is None else min(deadline, start + self.timeout)
+        prev_limit = self.gh.limit
+        self.gh.limit = eff_deadline if prev_limit is None else min(prev_limit, eff_deadline)
         base = ""
         required: list[str] = []
         apps: dict[str, int] = {}
@@ -1254,68 +1360,89 @@ class Watcher:
         canaries: dict[str, int] = {}
         grace: dict[tuple[str, str], int] = {}
         last = ""
-        for poll in range(1, self.max_polls + 1):
-            data = self.view(repo, number)
-            head = str(data["headRefOid"])
-            if head != pin:
-                return Result(EXIT_HEAD_MOVED, "HEAD-MOVED", f"pinned {pin[:12]}, head is now {head}")
-            if data.get("state") == "MERGED":
-                return Result(EXIT_MERGED, "MERGED", "already merged")
-            if data.get("state") != "OPEN":
-                return Result(EXIT_MERGE_REFUSED, "MERGE-REFUSED", f"pull request is {data.get('state')}")
-            if not required:
-                base = str(data.get("baseRefName") or "")
-                self.last_base = base
-                required, apps = self.required(repo, base)  # per call: nothing carries over from another PR
-                gate_path = self.gate_path(repo, base)
+        try:
+            for poll in range(1, self.max_polls + 1):
                 try:
-                    guard_gate = gate_path != GUARD_GATE_WORKFLOW and self.has_guard_gate(repo, base)
-                except LinkFoundError as link_error:
-                    return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", str(link_error))
-                if guard_gate:
-                    if GUARD_GATE_CONTEXT not in required:
-                        required.append(GUARD_GATE_CONTEXT)
-                    apps[GUARD_GATE_CONTEXT] = self.gate_app
-                ctx = PrCtx(number, base, str(data.get("headRefName") or ""))
-                self.chain = (required, apps, gate_path, ctx, guard_gate)
-                if not self.tip0:  # the base tip is pinned before any check is judged
-                    self.tip0 = self.base_tip(repo, base)
-            checks = parse_checks(data.get("statusCheckRollup"))
-            strict = (GATE, GUARD_GATE_CONTEXT) if guard_gate else (GATE,)
-            verdict = judge(checks, required, strict_contexts=strict)
-            if verdict.state == "green":
-                why = self.verify_sources(repo, pin, required, apps, gate_path, ctx, guard_gate=guard_gate)
-                if not why:
-                    return None
-                last = why
-            elif verdict.state == "failed":
-                held = [c for c in verdict.failing if grace.get((c.name, c.url), 0) > 0]
-                for c in held:
-                    grace[(c.name, c.url)] -= 1
-                if held:
-                    last = f"waiting for the re-run of {', '.join(c.name for c in held)} to register"
-                else:
-                    try:
-                        ended = self.handle_failure(repo, verdict, cancels, canaries, grace)
-                    except TransientError as error:  # nothing was re-run: the next poll judges the rollup again
-                        self.say(f"NOTICE {clean(str(error), 200)[0]}; retrying at the next poll")
-                        last = "a run lookup got a server error; retrying"
+                    data = self.retry_read(lambda: self.view(repo, number), eff_deadline)
+                    head = str(data["headRefOid"])
+                    if head != pin:
+                        return Result(EXIT_HEAD_MOVED, "HEAD-MOVED", f"pinned {pin[:12]}, head is now {head}")
+                    if data.get("state") == "MERGED":
+                        return Result(EXIT_MERGED, "MERGED", "already merged")
+                    if data.get("state") != "OPEN":
+                        return Result(EXIT_MERGE_REFUSED, "MERGE-REFUSED", f"pull request is {data.get('state')}")
+                    if not required:
+                        base = str(data.get("baseRefName") or "")
+                        self.last_base = base
+                        required, apps = self.retry_read(
+                            functools.partial(self.required, repo, base), eff_deadline
+                        )  # per call: nothing carries over from another PR
+                        gate_path = self.retry_read(functools.partial(self.gate_path, repo, base), eff_deadline)
+                        try:
+                            guard_gate = gate_path != GUARD_GATE_WORKFLOW and self.retry_read(
+                                functools.partial(self.has_guard_gate, repo, base), eff_deadline
+                            )
+                        except LinkFoundError as link_error:
+                            return Result(EXIT_NEEDS_HUMAN, "NEEDS-HUMAN", str(link_error))
+                        if guard_gate:
+                            if GUARD_GATE_CONTEXT not in required:
+                                required.append(GUARD_GATE_CONTEXT)
+                            apps[GUARD_GATE_CONTEXT] = self.gate_app
+                        ctx = PrCtx(number, base, str(data.get("headRefName") or ""))
+                        self.chain = (required, apps, gate_path, ctx, guard_gate)
+                        if not self.tip0:  # the base tip is pinned before any check is judged
+                            self.tip0 = self.retry_read(functools.partial(self.base_tip, repo, base), eff_deadline)
+                    checks = parse_checks(data.get("statusCheckRollup"))
+                    strict = (GATE, GUARD_GATE_CONTEXT) if guard_gate else (GATE,)
+                    verdict = judge(checks, required, strict_contexts=strict)
+                    if verdict.state == "green":
+                        why = self.retry_read(
+                            functools.partial(
+                                self.verify_sources,
+                                repo,
+                                pin,
+                                required,
+                                apps,
+                                gate_path,
+                                ctx,
+                                guard_gate=guard_gate,
+                            ),
+                            eff_deadline,
+                        )
+                        if not why:
+                            return None
+                        last = why
+                    elif verdict.state == "failed":
+                        held = [c for c in verdict.failing if grace.get((c.name, c.url), 0) > 0]
+                        for c in held:
+                            grace[(c.name, c.url)] -= 1
+                        if held:
+                            last = f"waiting for the re-run of {', '.join(c.name for c in held)} to register"
+                        else:
+                            try:
+                                ended = self.handle_failure(repo, verdict, cancels, canaries, grace)
+                            except TransientError as error:  # nothing was re-run: the next poll judges the rollup again
+                                self.say(f"NOTICE {clean(str(error), 200)[0]}; retrying at the next poll")
+                                last = "a run lookup got a server error; retrying"
+                            else:
+                                if ended is not None:
+                                    return ended
+                                last = "re-ran a job; waiting"
                     else:
-                        if ended is not None:
-                            return ended
-                        last = "re-ran a job; waiting"
-            else:
-                last = verdict.why
-            if (
-                poll == self.max_polls
-                or self.clock() - start >= self.timeout
-                or (deadline is not None and self.clock() >= deadline)
-            ):
-                break
-            if deadline is not None and deadline - self.clock() <= 0:
-                break
-            self.sleep(self.interval if deadline is None else min(self.interval, deadline - self.clock()))
-        return Result(EXIT_TIMEOUT, "TIMEOUT", f"still pending after the wait: {last}")
+                        last = verdict.why
+                except ShipError as error:
+                    if error.code == EXIT_TIMEOUT:
+                        return Result(EXIT_TIMEOUT, "TIMEOUT", str(error))
+                    raise
+                if poll == self.max_polls or self.clock() >= eff_deadline:
+                    break
+                left = eff_deadline - self.clock()
+                if left <= 0:
+                    break
+                self.sleep(min(self.interval, left))
+            return Result(EXIT_TIMEOUT, "TIMEOUT", f"still pending after the wait: {last}")
+        finally:
+            self.gh.limit = prev_limit
 
     def handle_failure(
         self,
@@ -1943,7 +2070,9 @@ def wait_ci_main(
     if gh_path is None or git_path is None:
         output.write(err, "error: gh and git must be on PATH")
         return EXIT_ERROR
-    gh = Gh(gh_path, git_path, env, run, workdir)
+    gh = Gh(gh_path, git_path, env, run, workdir, clock)
+    deadline = clock() + args.timeout
+    gh.limit = deadline
     watcher = Watcher(
         gh,
         out,
@@ -1955,13 +2084,14 @@ def wait_ci_main(
         gate_workflow=args.gate_workflow,
         sleep=sleep,
         clock=clock,
+        transient_retries=TRANSIENT_MAX_RETRIES,
     )
     try:
         if args.target.isdigit():
             number, pin = int(args.target), ""
         else:
             pin = args.target
-            pulls = gh.json("api", f"repos/{args.repo}/commits/{pin}/pulls")
+            pulls = watcher.retry_read(lambda: gh.json("api", f"repos/{args.repo}/commits/{pin}/pulls"), deadline)
             open_ones = (
                 [
                     p
@@ -1974,11 +2104,14 @@ def wait_ci_main(
             if len(open_ones) != 1 or not isinstance(open_ones[0].get("number"), int):
                 raise ShipError(EXIT_ERROR, f"{pin[:12]} is not the head of exactly one open pull request")
             number = open_ones[0]["number"]
-        pin = pin or str(watcher.view(args.repo, number)["headRefOid"])
-        ended = watcher.wait_ci(args.repo, number, pin)
+        pin = pin or str(watcher.retry_read(lambda: watcher.view(args.repo, number), deadline)["headRefOid"])
+        ended = watcher.wait_ci(args.repo, number, pin, deadline)
     except ShipError as error:
-        ended = Result(error.code, "ERROR", str(error))
+        word = "TIMEOUT" if error.code == EXIT_TIMEOUT else "ERROR"
+        ended = Result(error.code, word, str(error))
         number = int(args.target) if args.target.isdigit() else 0
+    finally:
+        gh.limit = None
     if ended is None:
         ended = Result(EXIT_MERGED, "GREEN", f"head={pin[:12]}")
     output.write(out, f"{ended.word} {args.repo}#{number} {ended.detail}".rstrip())

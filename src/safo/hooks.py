@@ -51,7 +51,15 @@ from safo.guardlog import (
 from safo.guardlog import (
     write_text as write_text,
 )
-from safo.ollama import Probe, probe
+from safo.ollama import (
+    MAX_PROBE_RETRIES,
+    MAX_PROBE_RETRY_DELAY,
+    MIN_RETRY_REMAINING_SECONDS,
+    Probe,
+    jittered_delay,
+    probe,
+)
+from safo.ollama import probe as _ollama_probe
 
 AGENT_TOOLS = ("Agent", "Task")  # the tool is Agent today and was called Task before
 BASH_TOOL = "Bash"  # the lead-never-waits rule watches this tool
@@ -60,6 +68,7 @@ LEGACY_GUARD_MATCHERS = ("Agent|Task",)  # what earlier installs wrote; a rerun 
 FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to name
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
+PROBE_WALL_SECONDS = 12.0  # bounded retry deadline inside SessionStart so probe never overruns PROBE_TIMEOUT_SECONDS
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
 # The host gives the guard hook this long (the installed settings.json hook `timeout` must be this value). Room for
 # one lazy re-probe (two requests per endpoint at REPROBE_TIMEOUT_SECONDS) and, for a one-shot exemption, a key
@@ -134,25 +143,97 @@ LADDER_TEXT = (
 # -- the probe -------------------------------------------------------------------------------------
 
 
+def _probe_endpoint_with_retry(
+    endpoint: Endpoint,
+    probe_one: Callable[[Endpoint], Probe],
+    *,
+    retries: int,
+    retry_delay: float,
+    deadline: float,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> Probe:
+    """Run one endpoint probe with bounded transient retries strictly inside `deadline`."""
+    if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_PROBE_RETRIES:
+        raise ValueError(f"retries must be an integer from 0 to {MAX_PROBE_RETRIES}")
+    if (
+        isinstance(retry_delay, bool)
+        or not isinstance(retry_delay, int | float)
+        or not finite_time(retry_delay)
+        or not 0.0 <= float(retry_delay) <= MAX_PROBE_RETRY_DELAY
+    ):
+        raise ValueError(f"retry_delay must be a finite number from 0 to {MAX_PROBE_RETRY_DELAY}")
+    if probe_one is _ollama_probe:
+        return _ollama_probe(
+            endpoint,
+            retries=retries,
+            retry_delay=float(retry_delay),
+            deadline=deadline,
+            sleep=sleep,
+            clock=clock,
+        )
+    last = Probe(endpoint.id, endpoint.url, False, error="TimeoutError", attempts=1, transient=True)
+    for attempt in range(1, retries + 2):
+        if attempt > 1 and deadline - clock() <= 0.0:
+            return last
+        result = probe_one(endpoint)
+        attempts = max(result.attempts, attempt)
+        if result.reachable or not result.transient or attempt > retries:
+            return dataclasses.replace(result, attempts=attempts) if attempts != result.attempts else result
+        last = dataclasses.replace(result, attempts=attempts) if attempts != result.attempts else result
+        delay = jittered_delay(float(retry_delay), attempt - 1)
+        left = deadline - clock()
+        if left <= MIN_RETRY_REMAINING_SECONDS:
+            return last
+        delay = min(delay, max(0.0, left - MIN_RETRY_REMAINING_SECONDS))
+        if delay > 0.0:
+            sleep(delay)
+    return last
+
+
 def probe_all(
-    doc: AgentsFile, probe_one: Callable[[Endpoint], Probe] = probe, wait: float | None = None
+    doc: AgentsFile,
+    probe_one: Callable[[Endpoint], Probe] = probe,
+    wait: float | None = None,
+    *,
+    retries: int | None = None,
+    retry_delay: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> list[tuple[Endpoint, Probe]]:
     """Every endpoint asked at once, so a session start waits for the slowest one and not for the sum.
 
-    With `wait`, the call returns after that many seconds in all: an endpoint still unanswered then counts as
-    unreachable, and its worker (a daemon thread, which a socket timeout per read cannot bound in total) is left behind.
+    Each endpoint gets bounded transient retries (`doc.hooks.probe_retries` with jittered delay) capped by `wait`
+    (or `PROBE_WALL_SECONDS` when `wait` is None). With `wait`, the call returns after that many seconds in all:
+    an endpoint still unanswered then counts as unreachable, and its worker (a daemon thread, which a socket
+    timeout per read cannot bound in total) is left behind.
     """
     endpoints = [e for a in doc.agents for e in a.endpoints]
     if not endpoints:
         return []
+    max_retries = doc.hooks.probe_retries if retries is None else retries
+    base_delay = doc.hooks.probe_retry_delay_seconds if retry_delay is None else retry_delay
+    retry_deadline = clock() + (PROBE_WALL_SECONDS if wait is None else wait)
+
+    def run_one(endpoint: Endpoint) -> Probe:
+        return _probe_endpoint_with_retry(
+            endpoint,
+            probe_one,
+            retries=max_retries,
+            retry_delay=base_delay,
+            deadline=retry_deadline,
+            sleep=sleep,
+            clock=clock,
+        )
+
     if wait is None:
         with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-            return list(zip(endpoints, pool.map(probe_one, endpoints), strict=True))
+            return list(zip(endpoints, pool.map(run_one, endpoints), strict=True))
     answers: list[Probe | None] = [None] * len(endpoints)
 
     def work(index: int) -> None:
         try:
-            answers[index] = probe_one(endpoints[index])
+            answers[index] = run_one(endpoints[index])
         except Exception:
             answers[index] = Probe(endpoints[index].id, endpoints[index].url, False, error="error")
 
@@ -165,14 +246,88 @@ def probe_all(
     return [(e, a or Probe(e.id, e.url, False, error="timeout")) for e, a in zip(endpoints, answers, strict=True)]
 
 
-def probe_state(results: list[tuple[Endpoint, Probe]], when: float) -> dict[str, Any]:
-    """What the guard needs later. Reachable means a general endpoint answered; a guard-only server is not routed to."""
+def _previous_last_seen(previous: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(previous, Mapping):
+        return None
+    cand = previous.get("last_seen")
+    if isinstance(cand, int | float) and not isinstance(cand, bool) and finite_time(cand):
+        return float(cand)
+    ts = previous.get("ts")
+    if (
+        previous.get("reachable") is True
+        and isinstance(ts, int | float)
+        and not isinstance(ts, bool)
+        and finite_time(ts)
+    ):
+        return float(ts)
+    return None
+
+
+def _previous_failures(previous: Mapping[str, Any] | None) -> int:
+    if not isinstance(previous, Mapping):
+        return 0
+    raw = previous.get("consecutive_failures")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+
+def probe_state(
+    results: list[tuple[Endpoint, Probe]],
+    when: float,
+    *,
+    previous: Mapping[str, Any] | None = None,
+    failure_threshold: int = 1,
+    max_state_age: int | None = None,
+) -> dict[str, Any]:
+    """What the guard needs later. Reachable means a general endpoint answered; a guard-only server is not routed to.
+
+    Records `last_seen`, `retries`, and `consecutive_failures` without endpoint labels or hostnames. When
+    `failure_threshold > 1`, an already-reachable fresh state absorbs transient failed probes until consecutive
+    failures reach the threshold or `last_seen` ages past `max_state_age`.
+    """
     rows = [{"general": "general" in e.roles, "reachable": p.reachable} for e, p in results]
-    return {"ts": when, "reachable": any(r["general"] and r["reachable"] for r in rows), "endpoints": rows}
+    raw_reachable = any(r["general"] and r["reachable"] for r in rows)
+    retries = sum(max(0, p.attempts - 1) for _, p in results)
+    prev_last_seen = _previous_last_seen(previous)
+    prev_failures = _previous_failures(previous)
+    prev_reachable = isinstance(previous, Mapping) and previous.get("reachable") is True
+
+    if raw_reachable:
+        reachable = True
+        last_seen: float | None = when
+        consecutive_failures = 0
+    else:
+        consecutive_failures = prev_failures + 1
+        last_seen = prev_last_seen
+        threshold_ok = (
+            isinstance(failure_threshold, int) and not isinstance(failure_threshold, bool) and failure_threshold > 1
+        )
+        within_age = (
+            finite_time(when)
+            and prev_last_seen is not None
+            and when >= prev_last_seen
+            and (max_state_age is None or (when - prev_last_seen) <= max_state_age)
+        )
+        reachable = threshold_ok and prev_reachable and consecutive_failures < failure_threshold and within_age
+
+    return {
+        "ts": when,
+        "reachable": reachable,
+        "last_seen": last_seen,
+        "retries": retries,
+        "consecutive_failures": consecutive_failures,
+        "endpoints": rows,
+    }
 
 
 def unprobed_state(when: float) -> dict[str, Any]:
-    return {"ts": when, "reachable": False, "endpoints": []}
+    return {
+        "ts": when,
+        "reachable": False,
+        "last_seen": None,
+        "retries": 0,
+        "consecutive_failures": 0,
+        "endpoints": [],
+    }
 
 
 # The runner's read-only status command (e.g. `ssh <host> status`); unset means not applicable, never an error.
@@ -484,9 +639,16 @@ def reprobe(
     try:
         if not claim_reprobe(path, now):
             return None
+        previous = read_state(path)
         started = time.monotonic()
         results = probe_all(doc, lambda endpoint: probe(endpoint, timeout), wait=2 * timeout + REPROBE_SLACK_SECONDS)
-        state = probe_state(results, now + time.monotonic() - started)  # completion time, as at SessionStart
+        state = probe_state(
+            results,
+            now + time.monotonic() - started,  # completion time, as at SessionStart
+            previous=previous,
+            failure_threshold=doc.hooks.probe_failure_threshold,
+            max_state_age=doc.hooks.max_state_age_seconds,
+        )
         return state if save_state(path, state) else None
     except Exception:
         return None

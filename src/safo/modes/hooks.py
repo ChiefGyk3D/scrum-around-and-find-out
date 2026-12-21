@@ -1374,12 +1374,20 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         started = time.monotonic()
         results = probe_all(doc)
         # Completion time, even when the injected test clock is fixed; no start-time stamp.
-        state = probe_state(results, ctx.now.timestamp() + time.monotonic() - started)
+        completed = ctx.now.timestamp() + time.monotonic() - started
         folder = state_dir(ctx.env)
         if folder is None:
             raise OSError("state unavailable")
         code = "state-write"
         path = state_path(folder, session, doc)
+        previous = read_state(path)
+        state = probe_state(
+            results,
+            completed,
+            previous=previous,
+            failure_threshold=doc.hooks.probe_failure_threshold,
+            max_state_age=doc.hooks.max_state_age_seconds,
+        )
         save_state(path, state)
         cwd = payload.get("cwd")
         found = None

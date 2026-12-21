@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import math
 import os
 import re
 import secrets
@@ -33,6 +34,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -61,6 +63,10 @@ MAX_LOG_BYTES = 256 * 1024 * 1024
 GIT_TIMEOUT = 120.0
 PLAN_WALL_SECONDS = 300.0
 WALL_SLACK_SECONDS = 600.0  # ra-remote enforces the timeout itself; this only bounds a hung client
+DEFAULT_PREFLIGHT_RETRIES = 1
+MAX_PREFLIGHT_RETRIES = 3
+DEFAULT_PREFLIGHT_RETRY_DELAY = 2.0
+MAX_PREFLIGHT_RETRY_DELAY = 10.0
 TARGET_RA_REMOTE = "runner-ra-remote"
 TARGET_LOCAL = "local"
 PYTHONS = ("3.11", "3.12", "3.13")
@@ -116,6 +122,8 @@ class HeavyConfig:
     checkout_root: str = "~/.local/share/safo-dev/agents"
     limits: Limits = field(default_factory=Limits)
     ra_remote: RaRemoteSettings = field(default_factory=RaRemoteSettings)
+    preflight_retries: int = DEFAULT_PREFLIGHT_RETRIES
+    preflight_retry_delay_seconds: float = DEFAULT_PREFLIGHT_RETRY_DELAY
 
 
 def limit_problem(limits: Limits) -> tuple[str, str] | None:
@@ -152,11 +160,42 @@ def parse_config(data: object, source: str) -> HeavyConfig:
     section = reader.mapping(
         top.get("heavy_work", {}),
         "heavy_work",
-        {"enabled", "preflight", "pytest", "target", "checkout_root", "limits", "ra_remote"},
+        {
+            "enabled",
+            "preflight",
+            "preflight_retries",
+            "preflight_retry_delay_seconds",
+            "pytest",
+            "target",
+            "checkout_root",
+            "limits",
+            "ra_remote",
+        },
     )
     cfg = HeavyConfig()
     enabled = _flag(reader, section["enabled"], "heavy_work.enabled") if "enabled" in section else cfg.enabled
     preflight = _flag(reader, section["preflight"], "heavy_work.preflight") if "preflight" in section else cfg.preflight
+    preflight_retries = (
+        reader.integer(section["preflight_retries"], "heavy_work.preflight_retries", minimum=0)
+        if "preflight_retries" in section
+        else cfg.preflight_retries
+    )
+    if preflight_retries > MAX_PREFLIGHT_RETRIES:
+        raise reader.fail("heavy_work.preflight_retries", f"expected 0 to {MAX_PREFLIGHT_RETRIES}")
+    preflight_retry_delay = cfg.preflight_retry_delay_seconds
+    if "preflight_retry_delay_seconds" in section:
+        raw_delay = section["preflight_retry_delay_seconds"]
+        if (
+            isinstance(raw_delay, bool)
+            or not isinstance(raw_delay, int | float)
+            or not math.isfinite(raw_delay)
+            or not 0.0 <= float(raw_delay) <= MAX_PREFLIGHT_RETRY_DELAY
+        ):
+            raise reader.fail(
+                "heavy_work.preflight_retry_delay_seconds",
+                f"expected a finite number from 0 to {MAX_PREFLIGHT_RETRY_DELAY}",
+            )
+        preflight_retry_delay = float(raw_delay)
     pytest_cfg = cfg.pytest
     if "pytest" in section:
         raw_py = reader.mapping(section["pytest"], "heavy_work.pytest", {"compact", "maxfail"})
@@ -222,6 +261,8 @@ def parse_config(data: object, source: str) -> HeavyConfig:
         checkout_root=root,
         limits=limits,
         ra_remote=ra,
+        preflight_retries=preflight_retries,
+        preflight_retry_delay_seconds=preflight_retry_delay,
     )
 
 
@@ -713,10 +754,23 @@ def _stop_unavailable(adapter: Adapter, why: str, rc: int, log_path: Path) -> in
 
 
 def run_preflight(
-    adapter: Adapter, job: Job, env: dict[str, str], log: IO[bytes], log_path: Path, *, check: bool
+    adapter: Adapter,
+    job: Job,
+    env: dict[str, str],
+    log: IO[bytes],
+    log_path: Path,
+    *,
+    check: bool,
+    retries: int = DEFAULT_PREFLIGHT_RETRIES,
+    retry_delay: float = DEFAULT_PREFLIGHT_RETRY_DELAY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int | None:
     """Ask the target, through the same path as the job, which tools the tests call are missing. Returns an exit code
-    to stop with, or None to go on (always an exit code in `check` mode)."""
+    to stop with, or None to go on (always an exit code in `check` mode).
+
+    On a transient unreachable exit (e.g. SSH reset during cellular or zero-trust connector failover), performs up to
+    `retries` quick bounded retries before warning and offering the local fallback. Busy and refused never retry.
+    """
     probe = replace(
         job,
         command=probe_command(),
@@ -729,10 +783,33 @@ def run_preflight(
         if len(seen) < 200:
             seen.append(line)
 
-    rc = stream(
-        adapter.run_argv(probe), env, job.checkout if adapter.local else None, log, adapter.wall_seconds(probe), keep
+    max_retries = 0 if adapter.local else max(0, min(retries, MAX_PREFLIGHT_RETRIES))
+    delay = (
+        0.0
+        if isinstance(retry_delay, bool) or not math.isfinite(retry_delay)
+        else min(MAX_PREFLIGHT_RETRY_DELAY, max(0.0, float(retry_delay)))
     )
-    why = adapter.unavailable(rc, planning=False)
+    rc = 0
+    why: str | None = None
+    for attempt in range(max_retries + 1):
+        seen.clear()
+        rc = stream(
+            adapter.run_argv(probe),
+            env,
+            job.checkout if adapter.local else None,
+            log,
+            adapter.wall_seconds(probe),
+            keep,
+        )
+        why = adapter.unavailable(rc, planning=False)
+        if why != "unreachable" or attempt >= max_retries:
+            break
+        warn(
+            f"preflight: target '{adapter.name}' unreachable (exit {rc}); "
+            f"retrying ({attempt + 1}/{max_retries}) in {delay:.1f}s"
+        )
+        if delay > 0.0:
+            sleep(delay)
     if why:
         return _stop_unavailable(adapter, why, rc, log_path)
     present, missing = parse_probe(seen)
@@ -814,10 +891,28 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
             _report(adapter, "plan-only", 0, log_path)
             return EXIT_OK
         if args.check:
-            checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
+            checked = run_preflight(
+                adapter,
+                job,
+                env,
+                stream_out,
+                log_path,
+                check=True,
+                retries=cfg.preflight_retries,
+                retry_delay=cfg.preflight_retry_delay_seconds,
+            )
             return EXIT_PREREQ if checked is None else checked
         if not adapter.local and cfg.preflight and not args.no_preflight:
-            stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
+            stopped = run_preflight(
+                adapter,
+                job,
+                env,
+                stream_out,
+                log_path,
+                check=False,
+                retries=cfg.preflight_retries,
+                retry_delay=cfg.preflight_retry_delay_seconds,
+            )
             if stopped is not None:
                 return stopped
         summary = Summary()

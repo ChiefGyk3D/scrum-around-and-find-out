@@ -828,6 +828,9 @@ class ContentGate:
 LISTING_SECONDS = 20
 LISTING_BYTES = 1024 * 1024
 KILL_GRACE_SECONDS = 1
+LISTING_RETRIES = 1
+LISTING_RETRY_DELAY_SECONDS = 1.0
+TRANSIENT_PROOF_CLASSES = frozenset({"network", "timeout"})
 LISTING_REFS = 20000
 LOCAL_TIP_LIMIT = 200  # existing local tips tried for the ancestry test; more is refused ("cannot tell")
 LISTING_LINE = re.compile(r"([0-9a-f]{40}|[0-9a-f]{64})[ \t](refs/(?:heads|tags)/\S+)")
@@ -1023,12 +1026,24 @@ def _listed(ls_remote: Callable[[str], list[str]], url: str) -> list[str]:
         raise ProofError("git") from None
 
 
-def _published(worktree: Path, env: Mapping[str, str], ls_remote: Callable[[str], list[str]] | None = None) -> str:
+def _published(
+    worktree: Path,
+    env: Mapping[str, str],
+    ls_remote: Callable[[str], list[str]] | None = None,
+    *,
+    retries: int = LISTING_RETRIES,
+    retry_delay: float = LISTING_RETRY_DELAY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
     """Refusal text unless HEAD is proved to be part of the public repository's history.
 
     The proof asks the public remote (anonymous ls-remote of the URL rebuilt from the validated owner and name) for
     its branch and tag tips; HEAD must equal or be an ancestor of a tip that also exists locally. Local remote-tracking
-    refs prove nothing (no provenance); replace refs and grafts are off. Fixed words only, never names."""
+    refs prove nothing (no provenance); replace refs and grafts are off. Fixed words only, never names.
+
+    A transient network or timeout failure gets one bounded retry to absorb brief transport switchovers; unparseable
+    answers and sustained failures still fail closed immediately.
+    """
     head = _git_for_selection(worktree, env, "rev-parse", "--verify", "-q", "HEAD^{commit}")
     if head is None or head.returncode not in (0, 1):
         return _unproven("git")
@@ -1037,10 +1052,18 @@ def _published(worktree: Path, env: Mapping[str, str], ls_remote: Callable[[str]
     url = _proof_url(worktree, env)
     if url is None:
         return _unproven("remote-identity")
-    try:
-        tips = _listed(ls_remote or _ls_remote, url)
-    except ProofError as exc:
-        return _unproven(exc.klass)
+    listing = ls_remote or _ls_remote
+    max_retries = max(0, min(retries, 3))
+    tips: list[str] = []
+    for attempt in range(max_retries + 1):
+        try:
+            tips = _listed(listing, url)
+            break
+        except ProofError as exc:
+            if exc.klass not in TRANSIENT_PROOF_CLASSES or attempt >= max_retries:
+                return _unproven(exc.klass)
+            if retry_delay > 0:
+                sleep(retry_delay)
     unique = sorted(set(tips))
     present = _local_tips(worktree, env, unique)
     if present is None:
