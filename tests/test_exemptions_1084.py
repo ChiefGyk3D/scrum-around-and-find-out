@@ -1554,3 +1554,161 @@ def test_read_only_find_allows_hidden_path_patterns(command: str) -> None:
 )
 def test_find_actions_and_protected_redirects_are_refused(command: str) -> None:
     assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+# -- #1195: inline Python, quoted heredoc bodies and worktree path false positives -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Read-only inline Python scripts under safo-dev with multiplication, exponentiation or glob literals
+        (
+            "python3 -c 'import json; "
+            'd = json.load(open("/home/owner/.local/share/safo-dev/views.json")); print(d["used"] * 100)\''
+        ),
+        (
+            "python3 -c 'import json; "
+            'd = json.load(open("/home/owner/.local/share/safo-dev/state.json")); print("-" * 40, d)\''
+        ),
+        (
+            "python3 -c 'import json; "
+            'd = json.load(open("/home/owner/.local/share/safo-dev/state.json")); print(2 ** 10, len(d))\''
+        ),
+        (
+            "python3 -c 'import json; "
+            'pat = "*.yaml"; print(pat, json.load(open("/home/owner/.local/share/safo-dev/x.json")))\''
+        ),
+        (
+            'python3 -c "import json; print(\\"a\\nb\\", 2 ** 8, '
+            "json.load(open('/home/owner/.local/share/safo-dev/x.json')))\""
+        ),
+        # Unrelated git/worktree commands whose paths or commit messages contain safo + exempt + add/remove
+        "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && git add src/foo.py",
+        (
+            "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt "
+            "&& git add src/safo/exemptions.py && git commit -m 'add test'"
+        ),
+        'cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && git add "$FILE"',
+        "git -C /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt add src/foo.py",
+        "git add src/safo/exemptions.py && git commit -m 'add regression test'",
+        "git add src/safo/exemptions.py && git commit -m 'remove false positive'",
+        "git commit -m 'fix safo exempt add false positive'",
+        "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && git add *.py",
+        "safo exempt list && git add src/foo.py",
+        "echo src/safo/exemptions.py | xargs wc -l",
+        "cd /home/owner/.local/share/safo-dev/agents/safo-1209-ro-exempt && uv run pytest && git add src/foo.py",
+        # Quoted heredoc writing a review prompt or diff to an unrelated file
+        (
+            "cat > /tmp/claude-1000/daybreak-prompt.md << 'EOF'\n"
+            "CONTEXT: review diff\n"
+            "* allowlist\n"
+            "* ~/.config/safo/exemptions.yaml\n"
+            "* safo exempt add --rule no-issue\n"
+            "* python3 -c 'import safo.exemptions'\n"
+            "EOF\n"
+        ),
+        (
+            "cat << 'EOF' > /tmp/claude-1000/review.md\n"
+            "diff --git a/src/safo/exemptions.py b/src/safo/exemptions.py\n"
+            "**bold** and * item\n"
+            "XDG_CONFIG_HOME=/x\n"
+            "EOF"
+        ),
+        ('cat >> "/tmp/claude-1000/notes.md" << "END"\n* ~/.config/safo/exemptions.state\nEND\n'),
+        ("cat <<- 'EOF' > /tmp/claude-1000/tabbed.md\n\t* ~/.config/safo/exemptions.yaml\n\tEOF\n"),
+        ("cat > /tmp/claude-1000/backslash.md << \\EOF\n* safo exempt remove abcdef\nEOF"),
+        ("cat >/tmp/safo-exempt-add.md <<'EOF'\n* item\nEOF"),
+    ],
+)
+def test_1195_false_positives_are_allowed(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Inline Python targeting exemptions files, config dir, symlinks or dynamic paths MUST stay blocked
+        'python3 -c \'from pathlib import Path; Path("/home/owner/.config/safo/exemptions.yaml").write_text("x")\'',
+        'python3 -c \'import os; os.replace("/tmp/a", "/home/owner/.config/safo/exemptions.state")\'',
+        "python3 -c 'import os; os.unlink(\"/home/owner/.config/safo/exemptions.state\")'",
+        "python3 -c 'import os; os.chmod(\"/home/owner/.config/safo/exemptions.yaml\", 0o666)'",
+        'python3 -c \'import os; os.symlink("/home/owner/.config/safo/exemptions.state", "/tmp/s")\'',
+        (
+            "python3 -c 'import pathlib; "
+            '(pathlib.Path.home() / ".config" / "safo" / (chr(101) + "xemptions.state")).unlink()\''
+        ),
+        'python3 -c \'import os; os.remove("/home/owner/" + ".con" + "fig/safo/" + "ex" + "emptions.yaml")\'',
+        # Destructive globs matching protected paths or their ancestors MUST stay blocked
+        "rm -rf /*",
+        "rm -rf /home/*",
+        "rm -rf ~/.*",
+        "rm -rf ~/.conf?g",
+        "rm -rf /home/owner/.local/../.conf?g",
+        "rm -rf /**/.config/safo",
+        "rm -rf **/.config/safo",
+        "rm -rf **",
+        "rm -rf \\**",
+        "python3 -c 'print(2 ** 10",  # unbalanced quote with ** fails closed
+        # Heredoc attacks MUST stay blocked
+        "cat > ~/.config/safo/exemptions.yaml << 'EOF'\nharmless\nEOF",
+        "cat > ~/.config/safo/exemptions.state << 'EOF'\n{}\nEOF",
+        "cat > ~/.config/safo/board.yaml << 'EOF'\nharmless\nEOF",
+        "cat > /home/owner/.config/safo/exemptions.bak/old << 'EOF'\nx\nEOF",
+        "cat > exemptions.state << 'EOF'\n{}\nEOF",
+        "cat > /home/owner/.local/../.config/safo/x << 'EOF'\nx\nEOF",
+        "cat > .config/safo/x << 'EOF'\nx\nEOF",
+        "cat > $SAFO_EXEMPTIONS << 'EOF'\nx\nEOF",
+        "cat > ~/.config/s*/exemptions.state << 'EOF'\nx\nEOF",
+        "cat > /tmp/ok.md << EOF\n$(rm ~/.config/safo/exemptions.state)\nEOF",  # unquoted delimiter
+        "cat > /tmp/ok.md << 'EOF'\nharmless\nEOF\nrm ~/.config/safo/exemptions.state",  # trailing cmd
+        "cat > /tmp/ok.md << 'EOF'\nharmless\nEOF\nrm ~/.config/safo/exemptions.state\nEOF",  # fake second EOF
+        "cat > /tmp/ok.md << 'EOF' | bash\nrm ~/.config/safo/exemptions.state\nEOF",  # piped
+        "bash << 'EOF'\nrm ~/.config/safo/exemptions.state\nEOF",  # shell interpreter
+        "python3 - << 'EOF'\nopen('/home/owner/.config/safo/exemptions.state', 'w')\nEOF",  # python stdin
+        "cat > /tmp/ok.md << 'EOF'\n  EOF\nrm ~/.config/safo/exemptions.state",  # unterminated (spaces != tab)
+        "cat > /tmp/ok.md <<- 'EOF'\n  EOF\nrm ~/.config/safo/exemptions.state",  # <<- strips tabs only, not spaces
+        "cat > /tmp/ok.md << 'EOF'\r\nrm ~/.config/safo/exemptions.state\nEOF",  # CR in header fails closed
+        # safo exempt add/remove evasions MUST stay blocked
+        "env FOO=1 timeout -k 5 30 /usr/local/bin/safo exempt add --rule no-issue",
+        "env -S 'safo exempt add --rule no-issue'",
+        "command safo exempt add --rule no-issue",
+        "exec safo exempt remove abcdef",
+        "(safo exempt add --rule no-issue)",
+        "{ safo exempt remove abcdef; }",
+        ">/dev/null safo exempt add --rule no-issue",
+        "</dev/null safo exempt remove abcdef",
+        "python3 -m safo exempt add --rule no-issue",
+        "python3 -m safo.modes.exempt add --rule no-issue",
+        "python3 /usr/local/bin/safo exempt remove abcdef",
+        "uv run --extra dev safo exempt add --rule no-issue",
+        "A=safo; B=exempt; $A $B add",
+        "X=exempt; safo $X add",
+        "ACTION=add; safo exempt $ACTION",
+        "safo exempt $ACTION",
+        "cat /tmp/action | xargs safo exempt",
+        "safo exempt $(echo add)",
+        "git add $(safo exempt add --rule no-issue)",
+        "echo `safo exempt remove abcdef`",
+        "eval 'safo exempt add --rule no-issue'",
+        "echo add | xargs safo exempt",
+        "echo safo exempt add | sh",
+        "safo $'exempt' $'add'",
+        "safo 'unclosed exempt add",
+        "safo exempt &>/dev/null add",
+        "{safo,} exempt add --rule no-issue",
+        "safo {exempt,} add --rule no-issue",
+        "/usr/local/bin/s?fo exempt add --rule no-issue",
+        "time -p safo exempt add --rule no-issue",
+        "setsid -f safo exempt remove abcdef",
+        "bash << 'EOF'\nsafo exempt add\nEOF",
+    ],
+)
+def test_1195_adversarial_bypasses_remain_blocked(command: str) -> None:
+    assert exemptions.writes_exemptions(call("Bash", command=command), HOME) is True
+
+
+def test_1195_home_unset_still_blocks_protected_globs_without_false_positive_on_star() -> None:
+    assert exemptions.writes_exemptions(call("Bash", command="python3 -c 'print(2 * 3)'"), {}) is False
+    assert exemptions.writes_exemptions(call("Bash", command="rm -rf ~/.config/safo/exemptions.state"), {}) is True
+    assert exemptions.writes_exemptions(call("Bash", command="rm -rf **"), {}) is True
