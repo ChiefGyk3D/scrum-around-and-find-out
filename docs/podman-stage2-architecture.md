@@ -29,7 +29,7 @@ flowchart TD
     SCAN --> BRK["Start per-run host egress broker (0700 dir, 0600 UDS, SO_PEERCRED)"]
     BRK --> AUD1["Append started row to safo-audit-chain + runner ledger"]
     AUD1 --> CRE["podman create (--network=none, --read-only, --cap-drop=ALL, /work RW, UDS file mount)"]
-    CRE --> INS["podman inspect: verify exact 3-mount allowlist"]
+    CRE --> INS["podman inspect: verify exact mode-aware mount allowlist (RW/RO flags)"]
     INS --> RUN["podman start --attach (bounded stdout/stderr, hard timeout)"]
     RUN --> POST["Post-run worktree boundary check"]
     POST --> CLEAN["Teardown: stop broker, podman kill/rm -f, confirm container exists == 1, unlink UDS"]
@@ -44,10 +44,10 @@ Any failure at `POL`, `PRE`, `SCAN`, `BRK`, `AUD1`, `CRE`, or `INS` aborts immed
 
 ### Base image and toolchain contract (`Containerfile`)
 
-The worker image is built from a single `Containerfile` at `containers/worker/Containerfile`:
+Phase 2B separates the shared minimal toolchain base image from thin per-client worker images so each runner (`safo-codex-run`, `safo-agy-run`, `safo-claude-run`) executes its pinned worker CLI cleanly without an entrypoint collision:
 
 1. **Immutable base image pin:** `FROM <registry>/<base>@sha256:<64-hex>` only. Mutable tags (`latest`, `3.12-slim`) are forbidden and rejected by CI and `PodmanConfig(require_digest=True)`. Base digest updates follow a minimum 7-day cooldown (matching GYST Dependabot and `base-image-digest.yml` policy).
-2. **Minimal toolchain surface:** Install ONLY the runtime and verification tools workers need:
+2. **Minimal shared base toolchain (`containers/worker/Containerfile`):** Install ONLY the shared runtime and verification tools workers need:
    - `python3` (matching repository minimum 3.11+)
    - `git` (for read-only inspection or detached worktree diffs under hardened config)
    - `ruff` and `mypy` (installed from hash-locked wheels via `pip install --require-hashes --only-binary=:all: --no-deps`)
@@ -55,11 +55,15 @@ The worker image is built from a single `Containerfile` at `containers/worker/Co
    - `ca-certificates` (baseline TLS bundle; container itself runs `--network=none` so outbound TLS happens on the host broker)
    - Explicitly **exclude** `sudo`, `su`, `ssh`, `gpg`, `gh`, `curl`, `wget`, compilers (unless in a discarded multi-stage builder), and package managers in the final stage where feasible.
    - Strip setuid and setgid bits across the rootfs in the build stage (`find / -xdev -perm /6000 -type f -exec chmod a-s {} +`).
-3. **Non-root user and read-only rootfs compatibility:**
+   - Clear `ENTRYPOINT []` so `podman create ... -- <image@sha256:...> <worker-cli> <args>` executes the runner's exact verified command vector rather than passing it to a Python interpreter entrypoint.
+3. **Per-client digest-pinned worker images (or verified RO CLI layer):**
+   - Each runner class consumes a thin client image (`containers/worker/codex/Containerfile`, `containers/worker/agy/Containerfile`, `containers/worker/claude/Containerfile`) layered `FROM <worker-base>@sha256:<digest>` that adds only the pinned, hash-verified headless CLI binary/runtime for that client (keeping `ENTRYPOINT []` and `USER 10001:10001`).
+   - All client image digests are pinned in `/etc/safo/worker-policy.json` by worker class; runners never pull mutable tags or accept CLI-supplied image overrides.
+4. **Non-root user and read-only rootfs compatibility:**
    - Create a dedicated unprivileged account (`uid=10001`, `gid=10001`, `USER 10001:10001`) so GYST's `require-non-root: true` passes and `--userns=keep-id` maps cleanly without UID 0.
    - Set `ENV HOME=/tmp XDG_CACHE_HOME=/tmp/.cache RUFF_CACHE_DIR=/tmp/.ruff_cache MYPY_CACHE_DIR=/tmp/.mypy_cache PYTHONDONTWRITEBYTECODE=1` so every tool operates cleanly under `--read-only` + `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m`.
    - `WORKDIR /work`.
-4. **Reference `Containerfile` skeleton:**
+5. **Reference shared base `Containerfile` skeleton (`containers/worker/Containerfile`):**
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -91,7 +95,8 @@ ENV HOME=/tmp \
 
 USER 10001:10001
 WORKDIR /work
-ENTRYPOINT ["/usr/bin/python3", "-I"]
+ENTRYPOINT []
+CMD ["/usr/bin/python3", "-I", "--version"]
 ```
 
 ### GYST `container-release.yml` build, signing, and supply-chain pipeline
@@ -121,11 +126,17 @@ A Tier-2 worker container runs with `--network=none` and holds **zero** credenti
 2. **Single-socket bind mount:** The broker binds `<run-dir>/broker-ipc` with mode `0600` (set via `umask(0o177)` before `bind()` and verified via `fstat`/`lstat`). Podman mounts **only that single socket file** into the container:
    - `--mount=type=bind,src=<run-dir>/broker-ipc,dst=/run/safo/broker-ipc,rw`
    - Never mount `$XDG_RUNTIME_DIR`, `/run`, or the parent directory into the container.
-3. **Pre-start mount allowlist update (`src/safo/podman.py`):** Extend `_verify_mounts` so that when `broker_socket` is configured, the container MUST have **exact** 3 mounts:
-   - `bind`: `Source` equals the verified worktree path, `Destination` equals `container_workdir`
-   - `tmpfs`: `Destination` equals `"/tmp"`
-   - `bind`: `Source` equals the verified `broker_socket` path, `Destination` equals `"/run/safo/broker-ipc"`
-   - Any fourth mount, swapped source, or missing mount fails closed before `podman start`.
+3. **Pre-start mode-aware mount allowlist (`src/safo/podman.py`):** Extend `_verify_mounts` to compute the exact expected set of `(Type, Source, Destination, RW)` mount tuples from the active `PodmanConfig` and refuse any missing, extra, swapped-source, or mismatched-RW mount before `podman start`:
+   - **Always required (base mounts):**
+     - `("bind", <verified worktree>, container_workdir, RW=True)`
+     - `("tmpfs", None/""/"tmpfs", "/tmp", RW=True)`
+   - **Broker mount (when `broker_socket` is enabled):**
+     - `("bind", <verified single 0600 socket file>, "/run/safo/broker-ipc", RW=True)`
+   - **Git worktree boundary mount (per configured `git_mode`, see Phase 2D):**
+     - `git_mode="none"` (empty/non-git working directory): no extra mount (3 mounts total with broker).
+     - `git_mode="detached"` (default for git worktrees with `.git`): `("bind", "/dev/null", "/work/.git", RW=False)` (4 mounts total with broker).
+     - `git_mode="ro-objects"` (optional read-only git inspection): `("bind", <verified main-repo .git/objects>, "/run/safo/git-objects", RW=False)` (4 mounts total with broker).
+   - Any unexpected mount, missing required mount, or `RW=True` on a read-only mount fails closed immediately before `podman start`.
 4. **Peer authentication and server-bound identity:**
    - On every `accept()`, the broker reads `SO_PEERCRED` (`pid, uid, gid`) and immediately closes the connection if peer `uid` does not equal the effective user ID.
    - Because rootless Podman uses `--userns=keep-id`, the container process UID maps directly to the launching host UID, while other local host users are blocked by both `0700`/`0600` DAC permissions and `SO_PEERCRED`.
@@ -186,17 +197,21 @@ Every configured endpoint entry MUST declare:
 
 ### `safo-audit-chain` event schema (broker + runner)
 
-Every lifecycle and egress event is appended via `append()` in `src/safo/audit_chain.py` (which verifies the chain prefix, enforces `0700`/`0600` single-link files, rejects secret-shaped keys, and atomically publishes the sibling checkpoint):
+Every lifecycle and egress event is appended via `append()` in `src/safo/audit_chain.py` (which verifies the chain prefix, enforces `0700`/`0600` single-link files, rejects secret-shaped keys, and atomically publishes the sibling checkpoint). Outbound egress uses a strict two-phase write-ahead sequence (`egress_attempt` before TCP/TLS connect, `egress_result` after upstream completion) correlated by a broker-generated `request_id`:
 
-| Event name | Actor | Allowed `detail` fields (zero secrets, zero prompts) |
-| --- | --- | --- |
-| `podman_run_start` | `codexrun` / `agyrun` / `clauderun` | `run_id`, `worker_class`, `image_digest`, `policy_scope`, `worktree_hash`, `network` |
-| `podman_mount_refused` | `safo-podman` | `run_id`, `worker_class`, `reason_code` |
-| `egress_allow` | `safo-egress-broker` | `run_id`, `worker_class`, `endpoint_id`, `method`, `path_prefix`, `http_status`, `req_bytes`, `resp_bytes`, `duration_ms` |
-| `egress_deny` | `safo-egress-broker` | `run_id`, `worker_class`, `endpoint_id`, `method`, `reason_code`, `req_bytes` |
-| `podman_run_finish` | `codexrun` / `agyrun` / `clauderun` | `run_id`, `worker_class`, `exit_code`, `cleanup_verified`, `duration_s` |
+| Event name | Ordering | Actor | Allowed `detail` fields (zero secrets, zero prompts) |
+| --- | --- | --- | --- |
+| `podman_run_start` | Pre-launch (fail-closed) | `codexrun` / `agyrun` / `clauderun` | `run_id`, `worker_class`, `image_digest`, `policy_scope`, `worktree_hash`, `network` |
+| `podman_mount_refused` | Pre-start refusal | `safo-podman` | `run_id`, `worker_class`, `reason_code` |
+| `egress_attempt` | Pre-egress (write-ahead, fail-closed) | `safo-egress-broker` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `path_prefix`, `req_bytes` |
+| `egress_result` | Post-egress (closing record) | `safo-egress-broker` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `path_prefix`, `outcome`, `http_status`, `resp_bytes`, `duration_ms` |
+| `egress_deny` | Pre-egress policy refusal (fail-closed) | `safo-egress-broker` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `reason_code`, `req_bytes` |
+| `podman_run_finish` | Post-teardown (closing record) | `codexrun` / `agyrun` / `clauderun` | `run_id`, `worker_class`, `exit_code`, `cleanup_verified`, `duration_s` |
 
-If `safo-audit-chain` raises `AuditChainError` on a pre-launch or pre-egress append, the runner or broker **fails closed immediately** (refuses execution or egress). On closing-row failure after execution, the runner exits `50` (matching existing `EXIT_UNRECORDED` semantics in `codexrun.py`, `agyrun.py`, and `clauderun.py`).
+Fail-closed audit rules:
+- If `append()` raises `AuditChainError` on `podman_run_start`, `egress_attempt`, or `egress_deny`, the runner or broker **aborts before starting the container or opening any outbound socket**.
+- If `append()` fails on `egress_result`, the broker returns a coded `broker_audit_failed` error to the worker and refuses all subsequent requests for that run.
+- If `append()` fails on `podman_run_finish`, the runner exits `50` (matching existing `EXIT_UNRECORDED` semantics in `codexrun.py`, `agyrun.py`, and `clauderun.py`).
 
 ---
 
@@ -229,8 +244,8 @@ Stage 1 (`src/safo/podman.py` `_scan_tree`) already walks the worktree without f
 2. **Linked git worktree `.git` object store boundary:**
    - Standard `git worktree add` creates a `.git` file inside the worktree pointing to `<main-repo>/.git/worktrees/<name>` on the host. Mounting `<main-repo>/.git` read-write would expose the host repository's hooks, config, refs, and objects to the container.
    - Phase 2D defines two safe modes controlled by policy:
-     - **Detached source mode (default):** The container receives only the verified `/work` directory with `.git` masked via a read-only empty `/dev/null` or tmpfs overlay (`--mount=type=bind,src=/dev/null,dst=/work/.git,ro`) so the worker edits and tests files inside `/work` without ever seeing host `.git` admin pointers. Host-side hardened `git` (`src/safo/safegit.py`) handles `git status`, `git diff`, and `git commit` after the post-run scan passes.
-     - **Read-only git metadata mode (optional):** When a worker class explicitly requires read-only `git diff`/`git log`, the runner mounts only the verified object store (`<main-repo>/.git/objects`) read-only (`ro,nodev,nosuid,noexec`) alongside a sanitized ephemeral gitdir in `/tmp` containing a single pinned `HEAD` ref and hardened git settings (hooks path set to `/dev/null`, fsmonitor disabled, external protocols disabled), with zero write access to host `.git/refs`, `.git/hooks`, or `.git/config`.
+     - **Detached source mode (`git_mode="detached"`, default for git worktrees):** The container receives the verified `/work` directory with `.git` masked via a read-only `/dev/null` bind mount (`--mount=type=bind,src=/dev/null,dst=/work/.git,ro`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) so the worker edits and tests files inside `/work` without ever seeing host `.git` admin pointers. Host-side hardened `git` (`src/safo/safegit.py`) handles `git status`, `git diff`, and `git commit` after the post-run scan passes.
+     - **Read-only git metadata mode (`git_mode="ro-objects"`, optional):** When a worker class explicitly requires read-only `git diff`/`git log`, the runner mounts only the verified object store (`<main-repo>/.git/objects`) read-only (`--mount=type=bind,src=<main-repo>/.git/objects,dst=/run/safo/git-objects,ro,nodev,nosuid,noexec`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) alongside a sanitized ephemeral gitdir in `/tmp` containing a single pinned `HEAD` ref and hardened git settings (hooks path set to `/dev/null`, fsmonitor disabled, external protocols disabled), with zero write access to host `.git/refs`, `.git/hooks`, or `.git/config`.
 
 ### Deterministic cleanup and orphan prevention
 

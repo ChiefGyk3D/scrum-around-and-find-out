@@ -965,8 +965,8 @@
             "zIndex": 20,
             "data": {
               "type": "tm.Flow",
-              "name": "Egress Allow/Deny Audit Events",
-              "description": "Structured broker request allow/deny metadata (host, method, path pattern, status, byte counts; zero secrets or prompts) appended to safo-audit-chain.",
+              "name": "Egress Write-Ahead and Result Audit Events",
+              "description": "Two-phase broker audit metadata (egress_attempt pre-connect, egress_result post-response, egress_deny on refusal; host, method, path prefix, status, byte counts; zero secrets or prompts) appended to safo-audit-chain.",
               "hasOpenThreats": false,
               "threats": []
             },

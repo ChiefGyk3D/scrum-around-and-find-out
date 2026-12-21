@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 
 from privacy import THREAT_DRAGON_DOCS, THREAT_DRAGON_NAMES, findings
+from safo.bounded import MAX_BYTES, DuplicateKeyError
+from safo.bounded import loads as bounded_loads
 
 ROOT = Path(__file__).parent.parent
 MODEL = ROOT / "docs" / "threat-models" / "podman-worker-isolation.json"
@@ -58,7 +60,9 @@ NODE_SHAPES = ("actor", "process", "store")
 
 def load_model(text: str | None = None) -> dict[str, Any]:
     raw = MODEL.read_text(encoding="utf-8") if text is None else text
-    loaded: dict[str, Any] = json.loads(raw)
+    loaded = bounded_loads(raw.encode("utf-8"), MAX_BYTES)
+    if not isinstance(loaded, dict):
+        raise ValueError("Threat Dragon model root must be a JSON object")
     return loaded
 
 
@@ -333,6 +337,11 @@ def test_podman_threat_model_validator_bites() -> None:
     node["data"]["type"] = "tm.Store"
     assert any("data.type must be 'tm.Process'" in p for p in validate_schema(broken))
 
+    with pytest.raises(DuplicateKeyError):
+        load_model('{"version": "1.0", "version": "2.6.2"}')
+    with pytest.raises(ValueError, match="nonfinite"):
+        load_model('{"version": "2.6.2", "detail": {"threatTop": NaN}}')
+
 
 def test_companion_markdown_matches_json_model_and_existing_tests() -> None:
     model = load_model()
@@ -374,17 +383,20 @@ def test_no_em_dashes_or_private_data(path: Path) -> None:
 
 
 def test_threat_dragon_type_tokens_are_file_scoped() -> None:
-    expected_docs = (
-        "docs/threat-models/podman-worker-isolation.json",
-        "docs/podman-threat-model.md",
-    )
+    expected_docs = ("docs/threat-models/podman-worker-isolation.json",)
     expected_names = {"tm.actor", "tm.process", "tm.store", "tm.boundarybox", "tm.flow"}
     assert expected_docs == THREAT_DRAGON_DOCS
     assert expected_names == THREAT_DRAGON_NAMES
-    for doc in THREAT_DRAGON_DOCS:
-        for token in THREAT_DRAGON_NAMES:
-            assert findings(f'"type": "{token}"', doc) == []
-            assert any(h.startswith("hostname:") for h in findings(f'"type": "{token}"', "docs/home.md"))
+    doc = expected_docs[0]
+    for canonical in ("tm.Actor", "tm.Process", "tm.Store", "tm.BoundaryBox", "tm.Flow"):
+        exact_line = f'              "type": "{canonical}",'
+        assert findings(exact_line, doc) == []
+        assert any(h.startswith("hostname:") for h in findings(exact_line, "docs/home.md"))
+        # Same token inside free text or another key MUST still be flagged even inside the Threat Dragon JSON.
+        assert any(h.startswith("hostname:") for h in findings(f'              "note": "{canonical.lower()}",', doc))
+        assert any(
+            h.startswith("hostname:") for h in findings(f'              "description": "connect to {canonical}",', doc)
+        )
 
 
 def test_docs_and_wiki_links_include_stage2a_deliverables() -> None:
