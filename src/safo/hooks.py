@@ -298,6 +298,8 @@ def probe_state(
     else:
         consecutive_failures = prev_failures + 1
         last_seen = prev_last_seen
+        general_probes = [p for e, p in results if "general" in e.roles]
+        transient_failure = bool(general_probes) and all(p.transient for p in general_probes)
         threshold_ok = (
             isinstance(failure_threshold, int) and not isinstance(failure_threshold, bool) and failure_threshold > 1
         )
@@ -307,7 +309,13 @@ def probe_state(
             and when >= prev_last_seen
             and (max_state_age is None or (when - prev_last_seen) <= max_state_age)
         )
-        reachable = threshold_ok and prev_reachable and consecutive_failures < failure_threshold and within_age
+        reachable = (
+            transient_failure
+            and threshold_ok
+            and prev_reachable
+            and consecutive_failures < failure_threshold
+            and within_age
+        )
 
     return {
         "ts": when,

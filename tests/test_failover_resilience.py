@@ -326,6 +326,24 @@ def test_probe_state_never_masks_fresh_startup_outage_or_stale_last_seen_or_cloc
     assert rollback["reachable"] is False
 
 
+@pytest.mark.parametrize("error_name", ["BlockedDestinationError", "HTTPError", "ValueError"])
+def test_probe_state_hysteresis_never_holds_reachable_on_non_transient_failure(error_name: str) -> None:
+    ep = _endpoint("http://127.0.0.1:9")
+    prior_ok = {
+        "ts": 1000.0,
+        "reachable": True,
+        "last_seen": 1000.0,
+        "retries": 0,
+        "consecutive_failures": 0,
+        "endpoints": [{"general": True, "reachable": True}],
+    }
+    permanent = Probe(ep.id, ep.url, False, error=error_name, attempts=1, transient=False)
+    state = safo_hooks.probe_state([(ep, permanent)], 1010.0, previous=prior_ok, failure_threshold=3, max_state_age=300)
+    assert state["reachable"] is False
+    assert state["consecutive_failures"] == 1
+    assert state["last_seen"] == 1000.0
+
+
 def test_run_probe_persists_last_seen_and_hysteresis_end_to_end(
     _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -639,6 +657,131 @@ def test_ship_never_retries_non_idempotent_merge_on_connection_reset(tmp_path: P
     res = watcher.merge(REPO, 5, HEAD)
     assert res.code == ship.EXIT_MERGE_REFUSED
     assert sum(1 for c in calls if c[1:3] == ["pr", "merge"]) == 1
+
+
+def test_wait_ci_is_read_only_and_never_reruns_cancelled_jobs(tmp_path: Path) -> None:
+    env = _fake_bin(tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    calls: list[list[str]] = []
+
+    cancelled_view = json.dumps(
+        {
+            "state": "OPEN",
+            "headRefOid": HEAD,
+            "headRefName": "feat/failover",
+            "baseRefName": "main",
+            "url": f"https://github.com/{REPO}/pull/5",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "CI green",
+                    "status": "COMPLETED",
+                    "conclusion": "CANCELLED",
+                    "detailsUrl": f"https://github.com/{REPO}/actions/runs/100/job/200",
+                }
+            ],
+        }
+    )
+
+    def run(argv: list[str], **kw: Any) -> Any:
+        calls.append(list(argv))
+        args = argv[1:]
+        if args[:2] == ["pr", "view"]:
+            return _fake_completed(0, cancelled_view, "")
+        if args[:2] == ["api", "-i"] and any("required_status_checks" in a for a in args):
+            return _fake_completed(0, "HTTP/2.0 404 Not Found\r\n\r\n{}", "")
+        if args[:1] == ["api"] and any(a.endswith("/contents/.github/workflows") for a in args):
+            return _fake_completed(0, ".github/workflows/ci.yml\n", "")
+        if args[:2] == ["api", "-i"] and any("guard-gate.yml" in a for a in args):
+            return _fake_completed(0, "HTTP/2.0 404 Not Found\r\n\r\n{}", "")
+        if args[:1] == ["api"] and any("git/ref/heads/" in a for a in args):
+            return _fake_completed(0, json.dumps({"ref": "refs/heads/main", "object": {"sha": BASE_TIP}}), "")
+        raise AssertionError(f"unexpected mutating or extra gh call in read-only wait_ci: {argv}")
+
+    code = ship.wait_ci_main(
+        [REPO, "5", "--timeout", "60"],
+        env=env,
+        out=out,
+        err=err,
+        run=run,
+        sleep=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    assert code == ship.EXIT_CI_FAILED
+    assert "CI-FAILED" in out.getvalue() and "CANCELLED" in out.getvalue()
+    assert not any(c[1:3] == ["run", "rerun"] for c in calls)
+
+
+def test_wait_ci_exhausted_transient_error_redacts_credential_bearing_stderr(tmp_path: Path) -> None:
+    env = _fake_bin(tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    slept: list[float] = []
+    now = [0.0]
+
+    def sleep(s: float) -> None:
+        slept.append(s)
+        now[0] += s
+
+    secret_stderr = (
+        "Post https://user:ghp_SecretToken999@private.internal/graphql: "
+        "read tcp 10.20.30.40:443: connection reset by peer"
+    )
+    runner, _calls = _make_wait_ci_runner(view_failures=[(1, secret_stderr)] * 10)
+    code = ship.wait_ci_main(
+        [REPO, "5", "--timeout", "600"],
+        env=env,
+        out=out,
+        err=err,
+        run=runner,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    text = out.getvalue() + err.getvalue()
+    assert code == ship.EXIT_ERROR
+    assert "connection reset" in text
+    assert "ghp_SecretToken999" not in text
+    assert "private.internal" not in text
+    assert "10.20.30.40" not in text
+
+
+def test_wait_ci_retries_transient_gate_run_5xx_even_with_single_poll(tmp_path: Path) -> None:
+    env = _fake_bin(tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    slept: list[float] = []
+    now = [0.0]
+    gate_run_calls = 0
+
+    def sleep(s: float) -> None:
+        slept.append(s)
+        now[0] += s
+
+    base_runner, _calls = _make_wait_ci_runner(view_failures=[])
+
+    def run(argv: list[str], **kw: Any) -> Any:
+        nonlocal gate_run_calls
+        if argv[1:2] == ["api"] and any("/actions/runs/100" in a for a in argv[1:]):
+            gate_run_calls += 1
+            if gate_run_calls == 1:
+                return _fake_completed(1, "", "HTTP 502 Bad Gateway")
+        return base_runner(argv, **kw)
+
+    code = ship.wait_ci_main(
+        [REPO, "5", "--timeout", "120", "--max-polls", "1"],
+        env=env,
+        out=out,
+        err=err,
+        run=run,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    text = out.getvalue()
+    assert code == 0, text
+    assert f"GREEN {REPO}#5 head={HEAD[:12]}" in text
+    assert "NOTICE transient GitHub API error (HTTP 5xx); retrying (1/4)" in text
+    assert gate_run_calls == 2
+    assert slept == [2.0]
 
 
 # ---------------------------------------------------------------------------

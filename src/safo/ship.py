@@ -267,10 +267,10 @@ class Gh:
     def json(self, *args: str) -> Any:
         code, out, err = self.gh_call(*args)
         if code != 0:
-            msg = f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {err.strip()[:200]}"
+            sub = f" {args[1]}" if len(args) > 1 else ""
             if cause := transient_reason(code, err):
-                raise TransientError(EXIT_ERROR, msg, reason=cause)
-            raise ShipError(EXIT_ERROR, msg)
+                raise TransientError(EXIT_ERROR, f"gh {args[0]}{sub} failed ({cause})", reason=cause)
+            raise ShipError(EXIT_ERROR, f"gh {args[0]}{sub} failed: {err.strip()[:200]}")
         try:
             return bounded.loads(out)
         except ValueError as error:
@@ -590,10 +590,12 @@ class Watcher:
         gate_commands: Sequence[str] = (),
         gate_setup_lines: Sequence[str] = (),
         accept_base_race: bool = False,
+        read_only: bool = False,
         transient_retries: int = 0,
         transient_backoff: float = TRANSIENT_BACKOFF_BASE,
         transient_backoff_cap: float = TRANSIENT_BACKOFF_CAP,
     ):
+        self.read_only = read_only
         self.transient_retries = max(0, transient_retries)
         self.transient_backoff = max(0.0, transient_backoff)
         self.transient_backoff_cap = max(0.0, transient_backoff_cap)
@@ -716,10 +718,9 @@ class Watcher:
             return self.gate_workflow
         code, out, err = self.gh.gh_call(*contents_args(repo, ".github/workflows", base), "--jq", ".[].path")
         if code != 0:
-            msg = f"cannot list the workflows of {base}: {err.strip()[:200]}"
             if cause := transient_reason(code, err):
-                raise TransientError(EXIT_ERROR, msg, reason=cause)
-            raise ShipError(EXIT_ERROR, msg)
+                raise TransientError(EXIT_ERROR, f"cannot list the workflows of {base} ({cause})", reason=cause)
+            raise ShipError(EXIT_ERROR, f"cannot list the workflows of {base}: {err.strip()[:200]}")
         found = [p for p in out.split() if p in (".github/workflows/ci.yml", ".github/workflows/ci.yaml")]
         if len(found) != 1:
             raise ShipError(EXIT_ERROR, "cannot tell which workflow file is the gate: pass --gate-workflow PATH")
@@ -747,7 +748,9 @@ class Watcher:
             return False, False
         run_id = found.group(1)
         if run_id not in cache:
-            code, out, _err = self.gh.gh_call("api", f"repos/{repo}/actions/runs/{run_id}")
+            code, out, err = self.gh.gh_call("api", f"repos/{repo}/actions/runs/{run_id}")
+            if code != 0 and (cause := transient_reason(code, err)):
+                raise TransientError(EXIT_ERROR, f"cannot read workflow run {run_id} ({cause})", reason=cause)
             try:
                 run = bounded.loads(out) if code == 0 else None
             except ValueError:
@@ -889,12 +892,11 @@ class Watcher:
         if status == 404:
             return None
         if code != 0 or not 200 <= status < 300:
-            msg = f"cannot read {where}: HTTP status {status or 'unknown'} {err.strip()[:100]}"
             if 500 <= status < 600:
-                raise TransientError(EXIT_ERROR, msg, reason="HTTP 5xx")
+                raise TransientError(EXIT_ERROR, f"cannot read {where}: HTTP status {status}", reason="HTTP 5xx")
             if status == 0 and (cause := transient_reason(code, err)):
-                raise TransientError(EXIT_ERROR, msg, reason=cause)
-            raise ShipError(EXIT_ERROR, msg)
+                raise TransientError(EXIT_ERROR, f"cannot read {where}: {cause}", reason=cause)
+            raise ShipError(EXIT_ERROR, f"cannot read {where}: HTTP status {status or 'unknown'} {err.strip()[:100]}")
         try:
             data = bounded.loads(body)
             if isinstance(data, list):
@@ -1161,10 +1163,9 @@ class Watcher:
             " details_url: .details_url}",
         )
         if code != 0:
-            msg = f"cannot read the check runs of {sha[:12]}: {err.strip()[:200]}"
             if cause := transient_reason(code, err):
-                raise TransientError(EXIT_ERROR, msg, reason=cause)
-            raise ShipError(EXIT_ERROR, msg)
+                raise TransientError(EXIT_ERROR, f"cannot read the check runs of {sha[:12]} ({cause})", reason=cause)
+            raise ShipError(EXIT_ERROR, f"cannot read the check runs of {sha[:12]}: {err.strip()[:200]}")
         runs: list[dict[str, Any]] = []
         for raw in out.splitlines():
             if raw.strip():
@@ -1452,6 +1453,10 @@ class Watcher:
         canaries: dict[str, int],
         grace: dict[tuple[str, str], int],
     ) -> Result | None:
+        if self.read_only:
+            return Result(
+                EXIT_CI_FAILED, "CI-FAILED", ", ".join(f"{c.name}={c.outcome or '?'}" for c in verdict.failing)
+            )
         kinds = [(c, self.classify(repo, c)) for c in verdict.failing]
         # The gate fails or is skipped BECAUSE a job it needs was cancelled or hit the canary: re-running that job
         # re-runs the gate with it. Only the gate of the same run is excused, and only beside such a job.
@@ -2030,7 +2035,8 @@ def main(
 def wait_ci_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="safo-wait-ci",
-        description="Wait for CI on one pull request or commit and print one result line. Read-only: it never merges. "
+        description="Wait for CI on one pull request or commit and print one result line. "
+        "Read-only: it never merges or reruns jobs. "
         "Exit codes as safo-ship (0 green, 1 CI failed, 4 head moved, 5 timed out, 7 error).",
     )
     p.add_argument("repo", help="owner/name")
@@ -2084,6 +2090,7 @@ def wait_ci_main(
         gate_workflow=args.gate_workflow,
         sleep=sleep,
         clock=clock,
+        read_only=True,
         transient_retries=TRANSIENT_MAX_RETRIES,
     )
     try:
