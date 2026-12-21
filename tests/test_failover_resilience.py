@@ -403,6 +403,11 @@ def test_probe_all_bounds_slow_drip_endpoint_with_hard_outer_wait(monkeypatch: p
 
 
 def test_agentsfile_parses_and_validates_probe_hysteresis_settings() -> None:
+    defaults = parse_agents(agents_dict())
+    assert defaults.hooks.probe_retries == DEFAULT_PROBE_RETRIES
+    assert defaults.hooks.probe_retry_delay_seconds == DEFAULT_PROBE_RETRY_DELAY
+    assert defaults.hooks.probe_failure_threshold == 1
+
     raw = agents_dict()
     raw["hooks"]["probe_retries"] = 3
     raw["hooks"]["probe_retry_delay_seconds"] = 1.25
@@ -616,12 +621,23 @@ def test_concurrent_run_probe_failures_never_lose_failure_counts(
 
     results: list[tuple[int, str, str]] = []
     errors: list[BaseException] = []
+    from safo.cli import main as safo_main
 
     def worker(offset_seconds: int) -> None:
         try:
-            results.append(
-                hooks("probe", "--agents", str(path), home=_private_home, now=t0 + dt.timedelta(seconds=offset_seconds))
+            # Call safo.cli.main directly rather than hooksdata.hooks() so concurrent worker threads
+            # never race on hooksdata.state_io_cap's global GUARD_TIMEOUT_SECONDS mutation.
+            out, err = io.StringIO(), io.StringIO()
+            stdin = io.StringIO(json.dumps({"hook_event_name": "SessionStart", "session_id": "session-a"}))
+            code = safo_main(
+                ["hooks", "probe", "--agents", str(path)],
+                env={"HOME": str(_private_home), "PATH": ""},
+                out=out,
+                err=err,
+                now=t0 + dt.timedelta(seconds=offset_seconds),
+                stdin=stdin,
             )
+            results.append((code, out.getvalue(), err.getvalue()))
         except BaseException as exc:
             errors.append(exc)
 

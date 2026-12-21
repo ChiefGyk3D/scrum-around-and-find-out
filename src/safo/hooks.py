@@ -253,9 +253,8 @@ def probe_all(
     workers = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(endpoints))]
     for worker in workers:
         worker.start()
-    end = clock() + float(outer_wait)
     for worker in workers:
-        worker.join(max(0.0, end - clock()))
+        worker.join(max(0.0, retry_deadline - clock()))
     return [
         (e, a or Probe(e.id, e.url, False, error="timeout", transient=True))
         for e, a in zip(endpoints, answers, strict=True)
@@ -440,15 +439,13 @@ def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> s
         return RUNNER_NA
     cmd_timeout = float(RUNNER_TIMEOUT_SECONDS)
     grace = float(RUNNER_GRACE_SECONDS)
+    wall_end: float | None = None
     if max_wall is not None:
         if isinstance(max_wall, bool) or not isinstance(max_wall, int | float) or not finite_time(max_wall):
             raise ValueError("max_wall must be a non-negative finite number")
         if max_wall <= 0.0:
             return RUNNER_DOWN
-        grace = min(grace, float(max_wall) / 4.0)
-        cmd_timeout = min(cmd_timeout, float(max_wall) - 2.0 * grace)
-        if cmd_timeout <= 0.0:
-            return RUNNER_DOWN
+        wall_end = time.monotonic() + float(max_wall)
     if not os.path.isabs(argv[0]):
         found = (
             c
@@ -456,6 +453,15 @@ def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> s
             if os.path.isabs(e) and os.path.isfile(c := os.path.join(e, argv[0])) and os.access(c, os.X_OK)
         )
         argv[0] = next(found, argv[0])
+    if wall_end is not None:
+        remaining = wall_end - time.monotonic()
+        if remaining <= 0.0:
+            return RUNNER_DOWN
+        grace = min(grace, remaining / 4.0)
+        headroom = min(0.1, remaining / 8.0)
+        cmd_timeout = min(cmd_timeout, remaining - 2.0 * grace - headroom)
+        if cmd_timeout <= 0.0:
+            return RUNNER_DOWN
     try:
         code = _probe_exit(argv, env, timeout=cmd_timeout, grace=grace)
     except (OSError, ValueError, subprocess.SubprocessError):

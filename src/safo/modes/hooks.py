@@ -1376,7 +1376,9 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         code = "probe"
         started = time.monotonic()
         wall_budget = float(dispatch_hooks.PROBE_WALL_SECONDS)
+        runner_deadline = started + wall_budget
         runner_result = [RUNNER_NA]
+        runner = RUNNER_NA
         runner_thread: threading.Thread | None = None
         if ctx.env.get(RUNNER_ENV, "").strip() or runner_status is not dispatch_hooks.runner_status:
 
@@ -1443,8 +1445,9 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             prune_state(folder, ctx.now.timestamp())
         finally:
             if runner_thread is not None:
-                runner_thread.join()
-        message = session_message(doc, state, runner_result[0])
+                runner_thread.join(timeout=max(0.0, runner_deadline - time.monotonic()))
+                runner = RUNNER_DOWN if runner_thread.is_alive() else runner_result[0]
+        message = session_message(doc, state, runner)
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning

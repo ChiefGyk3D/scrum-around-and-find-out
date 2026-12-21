@@ -3039,3 +3039,78 @@ def test_antigravity_readonly_research_subagent_issue_exemption_and_bypass_defen
     # guardlog.valid_record rejects non-boolean read_only_issue_exempt values.
     bad_row = {**log[-1], "read_only_issue_exempt": "yes"}
     assert not guardlog.valid_record(bad_row)
+
+
+def test_probe_all_join_uses_initial_deadline_including_startup_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thread startup delay counts against probe_all's outer wait bound (PR #1225 review thread 5007846161)."""
+    from safo.ollama import Probe
+
+    data = agents_dict("http://127.0.0.1:9", "http://127.0.0.1:9")
+    # Keep a single endpoint so the fake clock sequence is deterministic.
+    data["agents"]["ollama"]["endpoints"] = data["agents"]["ollama"]["endpoints"][:1]
+    doc = parse_agents(data)
+
+    release = threading.Event()
+    join_timeouts: list[float | None] = []
+    real_join = threading.Thread.join
+
+    def spy_join(self: threading.Thread, timeout: float | None = None) -> None:
+        join_timeouts.append(timeout)
+        # Do not actually block for the full timeout in this unit test; release immediately after recording.
+        release.set()
+        real_join(self, timeout=1.0)
+
+    # First clock() sets retry_deadline (10.0 + 0.5 = 10.5); startup consumes 0.4 s before join reads 10.4.
+    ticks = iter([10.0, 10.4, 10.4, 10.4])
+
+    def fake_clock() -> float:
+        return next(ticks, 10.4)
+
+    def blocking_probe(ep: Any) -> Probe:
+        release.wait(timeout=2.0)
+        return Probe(ep.id, ep.url, False, error="timeout", transient=True)
+
+    monkeypatch.setattr(threading.Thread, "join", spy_join)
+    try:
+        safo_hooks.probe_all(doc, probe_one=blocking_probe, wait=0.5, retries=0, clock=fake_clock)
+    finally:
+        release.set()
+
+    assert len(join_timeouts) == 1
+    assert join_timeouts[0] == pytest.approx(0.1)
+
+
+def test_run_probe_bounds_stalled_runner_status_join_and_marks_down(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled runner_status (e.g. hung PATH scan or custom runner) cannot block run_probe past PROBE_WALL_SECONDS."""
+    import safo.modes.hooks as hooks_mode
+
+    release = threading.Event()
+    path = agents_file(tmp_path / "agents.yaml", "http://127.0.0.1:9", "http://127.0.0.1:9")
+
+    def hung_runner(env: Any) -> str:
+        release.wait(timeout=5.0)
+        return safo_hooks.RUNNER_OK
+
+    monkeypatch.setattr(safo_hooks, "PROBE_WALL_SECONDS", 0.3)
+    monkeypatch.setattr(hooks_mode, "probe_all", lambda doc: [])
+    monkeypatch.setattr(hooks_mode, "runner_status", hung_runner)
+    try:
+        started = time.monotonic()
+        code, out, _ = hooks(
+            "probe",
+            "--agents",
+            str(path),
+            home=_private_home,
+            env={"SAFO_RUNNER_STATUS": "/bin/true"},
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert code == 0
+    assert elapsed < 2.5, f"run_probe blocked {elapsed:.2f}s waiting on stalled runner_status"
+    msg = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Runner: NOT SEEN" in msg
+    assert "Runner: reachable." not in msg
