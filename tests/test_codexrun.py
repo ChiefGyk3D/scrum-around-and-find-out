@@ -2642,3 +2642,160 @@ def test_sealed_status_refuses_oversized_index(world: World, monkeypatch: pytest
 
     monkeypatch.setattr(os, "fstat", small_size_fstat)
     refused(world, _run_on_target(world, "review", clone))
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "alternates-file",
+        "http-alternates-file",
+        "alternates-dangling-link",
+        "objects-info-symlink",
+        "objects-pack-symlink",
+        "objects-pack-file-symlink",
+    ],
+)
+def test_review_refuses_standalone_object_store_indirection(world: World, tmp_path: Path, tamper: str) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-alt" / "repo")
+    ext_repo = tmp_path / "external-ref"
+    make_repo(ext_repo, {"secret.txt": "outside\n"})
+    objects = clone / ".git" / "objects"
+    info = objects / "info"
+    pack = objects / "pack"
+    info.mkdir(exist_ok=True)
+    pack.mkdir(exist_ok=True)
+    if tamper == "alternates-file":
+        (info / "alternates").write_text(str(ext_repo / ".git" / "objects") + "\n")
+    elif tamper == "http-alternates-file":
+        (info / "http-alternates").write_text("https://example.invalid/objects\n")
+    elif tamper == "alternates-dangling-link":
+        (info / "alternates").symlink_to(tmp_path / "missing-alternates")
+    elif tamper == "objects-info-symlink":
+        shutil.rmtree(info)
+        ext_info = tmp_path / "ext-info"
+        ext_info.mkdir(mode=0o700)
+        info.symlink_to(ext_info)
+    elif tamper == "objects-pack-symlink":
+        shutil.rmtree(pack)
+        ext_pack = tmp_path / "ext-pack"
+        ext_pack.mkdir(mode=0o700)
+        pack.symlink_to(ext_pack)
+    elif tamper == "objects-pack-file-symlink":
+        ext_file = tmp_path / "fake.pack"
+        ext_file.write_bytes(b"PACK")
+        (pack / "fake.pack").symlink_to(ext_file)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+@pytest.mark.parametrize("target_kind", ["index-replace", "objects-replace"])
+def test_standalone_index_or_objects_replaced_between_check_and_launch_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, target_kind: str
+) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-toctou" / "repo")
+    real_env = codexrun.child_env
+
+    def swap_metadata(*args: Any, **kwargs: Any) -> Any:
+        gitdir = clone / ".git"
+        if target_kind == "index-replace":
+            idx = gitdir / "index"
+            replacement = gitdir / "index.new"
+            replacement.write_bytes(idx.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(idx)
+        else:
+            objects = gitdir / "objects"
+            new_objects = gitdir / "objects.new"
+            shutil.copytree(objects, new_objects)
+            new_objects.chmod(0o700)
+            old_objects = gitdir / "objects.old"
+            objects.rename(old_objects)
+            new_objects.rename(objects)
+        return real_env(*args, **kwargs)
+
+    monkeypatch.setattr(codexrun, "child_env", swap_metadata)
+    refused(world, _run_on_target(world, "review", clone))
+
+
+def test_review_refuses_world_writable_or_commondir_or_alternates_submodule(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-sub-sec" / "repo")
+    upstream = tmp_path / "ext-sub-sec-upstream"
+    make_repo(upstream, {"s.txt": "clean\n"})
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add sub")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # World-writable submodule directory is refused
+    (clone / "sub").chmod(0o777)
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (clone / "sub").chmod(0o700)
+
+    # Submodule commondir pointing outside the standalone clone is refused
+    sub_gitdir = Path(git(clone / "sub", "rev-parse", "--path-format=absolute", "--git-dir"))
+    ext_repo = tmp_path / "ext-common"
+    make_repo(ext_repo, {"x.txt": "x\n"})
+    (sub_gitdir / "commondir").write_text(str(ext_repo / ".git") + "\n")
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (sub_gitdir / "commondir").unlink()
+
+    # Submodule objects/info/alternates is refused
+    sub_info = sub_gitdir / "objects" / "info"
+    sub_info.mkdir(exist_ok=True)
+    (sub_info / "alternates").write_text(str(ext_repo / ".git" / "objects") + "\n")
+    try:
+        assert _run_on_target(world, "review", clone) == 2
+        assert len(world.calls()) == seen
+    finally:
+        (sub_info / "alternates").unlink()
+
+    # Restored clean submodule passes again
+    assert _run_on_target(world, "review", clone) == 0
+    assert len(world.calls()) == seen + 1
+
+
+def test_review_refuses_symlinks_inside_standalone_clone_worktree_and_submodules(world: World, tmp_path: Path) -> None:
+    clone = _make_standalone_clone(world.dev / "agents" / "ext-symlink" / "repo")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("sensitive\n")
+
+    # Committed symlink pointing outside the clone is clean in git status but must be refused
+    (clone / "notes").symlink_to(outside)
+    git(clone, "add", "notes")
+    git(clone, "commit", "-q", "-m", "commit symlink")
+    refused(world, _run_on_target(world, "review", clone))
+    git(clone, "rm", "-q", "notes")
+    git(clone, "commit", "-q", "-m", "remove symlink")
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # Gitignored symlink in working tree is invisible to git status but must be refused
+    (clone / ".gitignore").write_text("ignored_link\n")
+    git(clone, "add", ".gitignore")
+    git(clone, "commit", "-q", "-m", "add gitignore")
+    (clone / "ignored_link").symlink_to(outside)
+    assert _run_on_target(world, "review", clone) == 2
+    assert len(world.calls()) == seen
+    (clone / "ignored_link").unlink()
+    assert _run_on_target(world, "review", clone) == 0
+    seen = len(world.calls())
+
+    # Committed symlink inside a checked-out submodule must be refused
+    upstream = tmp_path / "ext-sub-link-upstream"
+    make_repo(upstream, {"s.txt": "ok\n"})
+    (upstream / "leak").symlink_to(outside)
+    git(upstream, "add", "leak")
+    git(upstream, "commit", "-q", "-m", "add symlink in sub")
+    git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub")
+    git(clone, "commit", "-q", "-m", "add symlink submodule")
+    git(clone, "config", "submodule.sub.url", "https://example.invalid/sub.git")
+    git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
+    assert _run_on_target(world, "review", clone) == 2
+    assert len(world.calls()) == seen
