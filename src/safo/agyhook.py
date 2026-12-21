@@ -761,7 +761,7 @@ def _validate_guard_argv(event: EventMode, argv: tuple[str, ...], env: Mapping[s
 
 
 def _kill_group(pgid: int) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError):
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(pgid, signal.SIGKILL)
 
 
@@ -1010,10 +1010,11 @@ def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: M
             # A fresh nonblocking ownership check can recover group cleanup only.
             # Never retry a lost reservation or use a retry to authorize the action.
             if err.errno != errno.ECHILD:
-                with contextlib.suppress(OSError):
+                try:
                     _, pid_reserved = _wait_unreaped(proc.pid, time.monotonic())
-                if not pid_reserved:
-                    pid_reserved = _is_owned_group_leader(proc.pid)
+                except OSError as retry_err:
+                    if retry_err.errno != errno.ECHILD:
+                        pid_reserved = _is_owned_group_leader(proc.pid)
         else:
             if not pid_reserved:
                 if exec_error is None:
@@ -1021,12 +1022,34 @@ def _run_guard(argv: tuple[str, ...], stdin_bytes: bytes, timeout: float, env: M
             elif wait_for_exit and returncode is None:
                 timed_out = True
         if pid_reserved:
-            _kill_group(proc.pid)
+            try:
+                _kill_group(proc.pid)
+            except OSError as err:
+                if exec_error is None:
+                    exec_error = (
+                        f"guard group cleanup failed (errno {err.errno})"
+                        if err.errno is not None
+                        else "guard group cleanup failed"
+                    )
+            except Exception:
+                if exec_error is None:
+                    exec_error = "guard group cleanup failed"
             if timed_out or oversize or exec_error is not None or returncode is None:
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     proc.kill()
-            with contextlib.suppress(Exception):
+            try:
                 proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                if exec_error is None:
+                    exec_error = "guard reap timed out"
+            except OSError as err:
+                if exec_error is None:
+                    exec_error = (
+                        f"guard reap failed (errno {err.errno})" if err.errno is not None else "guard reap failed"
+                    )
+            except Exception:
+                if exec_error is None:
+                    exec_error = "guard reap failed"
         else:
             with contextlib.suppress(Exception):
                 proc.poll()

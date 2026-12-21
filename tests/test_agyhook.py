@@ -934,6 +934,148 @@ def test_run_guard_waitid_error_unverified_owner_fails_closed_without_kill_group
     assert killed == []
 
 
+def test_run_guard_waitid_error_followed_by_echild_recheck_skips_fallback_and_kill_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_pids: list[int] = []
+    fallback_calls: list[int] = []
+    killed: list[int] = []
+
+    def failing_then_echild(_kind: int, pid: int, _flags: int) -> object:
+        seen_pids.append(pid)
+        if len(seen_pids) == 1:
+            raise OSError(errno.EIO, "unexpected wait failure")
+        raise ChildProcessError(errno.ECHILD, "No child processes")
+
+    def unexpected_fallback(pid: int) -> bool:
+        fallback_calls.append(pid)
+        return True
+
+    monkeypatch.setattr(os, "waitid", failing_then_echild)
+    monkeypatch.setattr(agyhook, "_is_owned_group_leader", unexpected_fallback)
+    monkeypatch.setattr(agyhook, "_kill_group", killed.append)
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+        assert result.returncode is None
+        assert result.exec_error and "waitid" in result.exec_error
+        assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+        assert len(seen_pids) == 2
+        assert fallback_calls == []
+        assert killed == []
+    finally:
+        if seen_pids:
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(seen_pids[0], 0)
+
+
+def test_run_guard_killpg_permission_error_fails_closed_and_reaps_leader(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied_killpg(_pgid: int, _sig: int) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", denied_killpg)
+    allow_script = 'import json; print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))'
+    result = agyhook.run_guard((sys.executable, "-c", allow_script), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error == f"guard group cleanup failed (errno {errno.EPERM})"
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+
+    # Also verify a live timed-out guard is still killed and reaped when os.killpg raises PermissionError.
+    leader_pids: list[int] = []
+    real_kill = subprocess.Popen.kill
+    real_wait = subprocess.Popen.wait
+    events: list[str] = []
+
+    def recording_kill(self: subprocess.Popen[bytes]) -> None:
+        leader_pids.append(self.pid)
+        events.append("kill")
+        real_kill(self)
+
+    def recording_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        events.append("wait")
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "kill", recording_kill)
+    monkeypatch.setattr(subprocess.Popen, "wait", recording_wait)
+    timed = agyhook.run_guard((sys.executable, "-c", "import time; time.sleep(60)"), b"", timeout=0.1)
+    assert timed.returncode is None
+    assert timed.timed_out is True
+    assert timed.exec_error == f"guard group cleanup failed (errno {errno.EPERM})"
+    assert agyhook.translate_pre_tool_result(timed, silent_allow=True)["decision"] == "deny"
+    assert events == ["kill", "wait"]
+    assert leader_pids and _exited(leader_pids[0])
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_error"),
+    [
+        (OSError(errno.EINVAL, "invalid pgid"), f"guard group cleanup failed (errno {errno.EINVAL})"),
+        (RuntimeError("unexpected cleanup failure"), "guard group cleanup failed"),
+    ],
+)
+def test_run_guard_kill_group_unexpected_error_kills_and_reaps_leader(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception, expected_error: str
+) -> None:
+    leader_pids: list[int] = []
+    events: list[str] = []
+    real_kill = subprocess.Popen.kill
+    real_wait = subprocess.Popen.wait
+
+    def broken_kill_group(pgid: int) -> None:
+        leader_pids.append(pgid)
+        events.append("kill_group")
+        raise exc
+
+    def recording_kill(self: subprocess.Popen[bytes]) -> None:
+        events.append("kill")
+        real_kill(self)
+
+    def recording_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        events.append("wait")
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(agyhook, "_kill_group", broken_kill_group)
+    monkeypatch.setattr(subprocess.Popen, "kill", recording_kill)
+    monkeypatch.setattr(subprocess.Popen, "wait", recording_wait)
+    result = agyhook.run_guard((sys.executable, "-c", "import time; time.sleep(60)"), b"", timeout=0.1)
+    assert result.returncode is None
+    assert result.timed_out is True
+    assert result.exec_error == expected_error
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+    assert events == ["kill_group", "kill", "wait"]
+    assert leader_pids and _exited(leader_pids[0])
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_error"),
+    [
+        (subprocess.TimeoutExpired(cmd="guard", timeout=2.0), "guard reap timed out"),
+        (OSError(errno.EIO, "wait failed"), f"guard reap failed (errno {errno.EIO})"),
+        (RuntimeError("unexpected wait error"), "guard reap failed"),
+    ],
+)
+def test_run_guard_final_wait_failure_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception, expected_error: str
+) -> None:
+    procs: list[subprocess.Popen[bytes]] = []
+    real_wait = subprocess.Popen.wait
+
+    def failing_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        procs.append(self)
+        raise exc
+
+    monkeypatch.setattr(subprocess.Popen, "wait", failing_wait)
+    allow_script = 'import json; print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))'
+    try:
+        result = agyhook.run_guard((sys.executable, "-c", allow_script), b"", timeout=5.0)
+        assert result.returncode is None
+        assert result.exec_error == expected_error
+        assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+    finally:
+        for proc in procs:
+            with contextlib.suppress(Exception):
+                real_wait(proc, timeout=2.0)
+
+
 def test_run_guard_callable_sigchld_reaper_kills_grandchild_and_restores_handler(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     script = (
