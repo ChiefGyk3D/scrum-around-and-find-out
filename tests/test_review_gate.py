@@ -1064,18 +1064,9 @@ def test_unset_origin_head_reports_base_branch_message(repo: Path, tmp_path: Pat
         "No open findings.\n",
         "| No findings. | | |\n",
         "| None | - | - |\n",
-        (
-            "None\n\n"
-            "**Fix verification:** R2-1 now fails closed on invalid input and guards `src/safo/low_level.py`. "
-            "The supplied R2->R3 delta shows no fix-induced documentation defect.\n\n"
-            "**Class coverage:** F1, S1, O1, L1, P1, B1, E1, K1, and X1 retain their Round 2 CLEAR status; "
-            "T1 retains the supplied 6/6 passing test result; D1 is closed; G1 is N/A because no workflow file "
-            "changed, and claims were checked against attachments, not independently rerun.\n"
-        ),
-        "F1: CLEAR checked descriptor opens.\nS1: CLEAR checked argv and env.\n",
     ],
 )
-def test_empty_sentinels_and_benign_post_table_prose(repo: Path, middle: str) -> None:
+def test_empty_table_sentinels_and_placeholder_rows(repo: Path, middle: str) -> None:
     commit(repo, "app.py")
     head = git(repo, "rev-parse", "HEAD")
     report_text = f"Reviewed-Commit: {head}\n\n" + TABLE + middle + "\n" + END.replace("none", "None")
@@ -1095,50 +1086,29 @@ def test_empty_sentinels_and_benign_post_table_prose(repo: Path, middle: str) ->
 @pytest.mark.parametrize(
     "report",
     [
+        "High: authorization bypass remains open.\n" + CLEAN,
+        "Pre-table summary note.\n" + CLEAN,
+        TABLE + "**Fix verification:** R1-1 has an exploitable authorization bypass.\n" + END,
+        TABLE + "**Fix verification:** R2-1 verified.\n" + END,
+        TABLE + "**Class coverage:** F1..X1 CLEAR.\n" + END,
+        TABLE + "F1: CLEAR checked descriptor opens.\n" + END,
         TABLE + "Table omitted: command injection in app.py:42.\n" + END,
         TABLE + "- f1: path traversal in review_gate.py:90\n" + END,
         TABLE + "f1: command injection in app.py:42\n" + END,
-        TABLE + "F1: command injection in app.py:42\n" + END,
         TABLE + "R1-1: broken authorization check\n" + END,
-        TABLE + "**Fix verification:** R1-1 has High severity.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is **Critical**.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is _High_.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is *Low*.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is H*ig*h.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is \uff28\uff49\uff47\uff48.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is H\u200bigh.\n" + END,
-        TABLE + "**Fix verification:** R1-1 ok\u202e.\n" + END,
-        TABLE + "**Fix verification:** R1-1 ok\x07.\n" + END,
-        TABLE + "**Fix verification:** R1-1 remains open.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is still open.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is not fixed.\n" + END,
-        TABLE + "**Fix verification:** R1-1 is not fully closed.\n" + END,
-        TABLE + "**Fix verification:** 1 open finding detected.\n" + END,
-        TABLE + "**Fix verification:** R1-1 REPRODUCED-STATIC.\n" + END,
-        TABLE + "**Fix verification:** R1-1 ACCEPT-RESIDUAL.\n" + END,
-        TABLE + "**Fix verification:** R1-1 FIX.\n" + END,
-        TABLE + "**Class coverage:** F1 FOUND in app.py:10.\n" + END,
-        TABLE + "**Class coverage:** F1 FAIL.\n" + END,
-        TABLE + "**Class coverage:** F1 FAILED.\n" + END,
-        TABLE + "**Class coverage:** F1 UNCOVERED.\n" + END,
-        TABLE + "**Class coverage:** F1 INCOMPLETE.\n" + END,
-        TABLE + "**Fix verification:** Stop rule: CONTINUE\n" + END,
-        TABLE + "**Class coverage:** NOT COVERED: paths\n" + END,
-        TABLE + "**Fix verification:** severity: info\n" + END,
-        TABLE + "**Fix verification:** disposition: patch\n" + END,
         TABLE + "| f1 | Low | open |\nNone\n" + END,
         TABLE + "None\n| f1 | High | FIX |\n" + END,
-        TABLE + "**Fix verification:** R1-1 checked.\n| f1 | High | FIX |\n" + END,
         TABLE + "None\nNone\n" + END,
-        TABLE + "**Fix verification:** R1-1 checked.\nNone\n" + END,
-        "| id | severity | disposition |\n**Fix verification:** R1-1 checked.\n| --- | --- | --- |\n" + END,
+        "| id | severity | disposition |\nNone\n| --- | --- | --- |\n" + END,
+        TABLE + END + "None\n",
         TABLE + END + "**Fix verification:** trailing line\n",
         TABLE + "| f1 | None | FIX |\n" + END,
         TABLE + "| | | |\n" + END,
         TABLE + "| No findings. | High | FIX |\n" + END,
         TABLE + "| No findings. | | |\n| No findings. | | |\n" + END,
+        TABLE + "| No findings. | | |\n| f1 | Low | open |\n" + END,
     ],
 )
-def test_hostile_post_table_prose_and_sentinels_refused(report: str) -> None:
+def test_prose_and_sentinel_bypasses_refused(report: str) -> None:
     with pytest.raises(gate.Refusal):
         gate.parse_daybreak_report(report)

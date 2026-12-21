@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import time
-import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -33,23 +32,6 @@ _EMPTY_TABLE_SENTINELS = frozenset(
     {"none", "none.", "no findings", "no findings.", "no open findings", "no open findings."}
 )
 _EMPTY_CELL_FILLERS = frozenset({"", "-", "--", "---", "\u2014", "n/a", "none"})
-_POST_TABLE_PROSE = re.compile(
-    r"^(?:"
-    r"(?i:(?:Fix|Prior[- ]fix)\s+verification|Class\s+coverage|Coverage(?:\s+(?:summary|notes?))?"
-    r"|Verification(?:\s+(?:summary|notes?))?)\s*:\s*\S.*"
-    r"|(?:F1|S1|O1|L1|P1|B1|E1|K1|T1|D1|G1|X1)\s*:\s*(?:CLEAR|N/A|closed)\b.*"
-    r")$"
-)
-_HOSTILE_PROSE = re.compile(
-    r"(?i)"
-    r"\b(?:critical|high|medium|low)\b"
-    r"|\b(?:reproduced-static|accept-residual|continue|s3)\b"
-    r"|\b(?:remains?\s+open|still\s+open|open\s+findings?|not\s+(?:fully\s+)?(?:fixed|closed|resolved|covered)"
-    r"|unfixed|unresolved|incompletely\s+fixed|still\s+vulnerable|finding\s+below|new\s+finding|defect\s+found)\b"
-    r"|\b(?:covered|not\s+covered|stop\s+rule|disposition|severity|status)\s*:"
-    r"|(?-i:\b(?:FOUND|FIX|OPEN|FAIL|FAILED|UNCOVERED|INCOMPLETE)\b)"
-)
-_EMPHASIS_UNDERSCORE = re.compile(r"(?<!\w)_+([^_\s]+)_+(?!\w)")
 REMEDY = (
     "Run safo-codex-run --class security --reviewed-commit COMMIT --prompt-file PROMPT for the committed diff, "
     "then safo-review-gate record --worktree PATH --report FILE and retry from that worktree."
@@ -110,16 +92,6 @@ def _is_empty_table_row(cells: list[str]) -> bool:
     )
 
 
-def _is_benign_post_table_prose(line: str) -> bool:
-    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in line):
-        return False
-    if _POST_TABLE_PROSE.fullmatch(line) is None:
-        return False
-    nfkc = unicodedata.normalize("NFKC", line)
-    normalized = _EMPHASIS_UNDERSCORE.sub(r" \1 ", nfkc).replace("*", "")
-    return _HOSTILE_PROSE.search(line) is None and _HOSTILE_PROSE.search(normalized) is None
-
-
 def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
     bound = False
     counts = dict.fromkeys(SEVERITIES, 0)
@@ -174,17 +146,18 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
             finding_rows += 1
             if "status" not in header or cells[header.index("status")] not in ("closed", "fixed", "resolved"):
                 counts[severity] += 1
-        elif fields or not separated:
-            if fields or header:
-                raise Refusal("Unexpected text inside review results.")
+        elif (
+            separated
+            and not fields
+            and finding_rows == 0
+            and not empty_sentinel
+            and not table_ended
+            and line.lower() in _EMPTY_TABLE_SENTINELS
+        ):
+            empty_sentinel = True
+            table_ended = True
         else:
-            if finding_rows == 0 and not empty_sentinel and not table_ended and line.lower() in _EMPTY_TABLE_SENTINELS:
-                empty_sentinel = True
-                table_ended = True
-            elif _is_benign_post_table_prose(line):
-                table_ended = True
-            else:
-                raise Refusal("Unexpected text inside review results.")
+            raise Refusal("Unexpected text inside review results.")
     if state is not None and not bound:
         raise Refusal("Report must include Reviewed-Commit or Reviewed-Tree with the full SHA.")
     if not CLASSES.issubset(re.findall(r"\b[A-Z]1\b", fields.get("covered", ""))) or "not covered" not in fields:
