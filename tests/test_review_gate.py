@@ -838,7 +838,7 @@ def test_report_binding(repo: Path, label: str) -> None:
         gate.record_receipt(repo, report)
 
 
-@pytest.mark.parametrize("var", ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_NOSYSTEM", "CDPATH"])
+@pytest.mark.parametrize("var", ["GH_REPO", "GH_HOST", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_NOSYSTEM", "CDPATH"])
 def test_ambient_target_env_denied(repo: Path, monkeypatch: pytest.MonkeyPatch, var: str) -> None:
     recorded(repo)
     assert decision(repo) == "allow"
@@ -915,3 +915,230 @@ def test_broker_reader_requires_root_owned_evidence(repo: Path, monkeypatch: pyt
         if os.geteuid() != 0:
             assert decision(repo) == "deny"
         published.add(identity)
+
+
+@pytest.mark.parametrize(
+    "head_flag",
+    [
+        "--head topic",
+        "-H topic",
+        "--head=topic",
+        "-Htopic",
+        "--base main --head topic --title 'Fix review gate' --body-file /tmp/body.md",
+    ],
+)
+def test_literal_head_allowed_when_matching_branch(repo: Path, head_flag: str) -> None:
+    commit(repo, "app.py")
+    bind_report(repo)
+    command = f"gh pr create {head_flag}"
+    assert decision(repo, command) == "deny"
+    gate.record_receipt(repo, repo.parent / "report")
+    assert decision(repo, command) == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create --head other",
+        "gh pr create -H other",
+        "gh pr create --head=other",
+        "gh pr create -Hother",
+        "gh pr create --head owner:topic",
+        "gh pr create --head refs/heads/topic",
+        "gh pr create -H=topic",
+        "gh pr create --head topic --head topic",
+        "gh pr create --head topic -H topic",
+        "gh pr create --head",
+        "gh pr create --head=",
+        "gh pr create -dH topic",
+        "gh pr create --head-branch topic",
+        "gh pr create -- --head topic",
+    ],
+)
+def test_literal_head_mismatch_or_malformed_denied(repo: Path, command: str) -> None:
+    recorded(repo)
+    assert decision(repo, command) == "deny"
+
+
+def test_literal_head_denied_on_detached_head(repo: Path) -> None:
+    commit(repo, "app.py")
+    git(repo, "checkout", "--detach", "-q")
+    bind_report(repo)
+    gate.record_receipt(repo, repo.parent / "report")
+    assert decision(repo, "gh pr create") == "allow"
+    assert decision(repo, "gh pr create --head topic") == "deny"
+    assert decision(repo, "gh pr create --head HEAD") == "deny"
+
+
+def test_literal_head_checked_on_docs_only(repo: Path) -> None:
+    commit(repo, "note.md")
+    assert decision(repo, "gh pr create --head topic") == "allow"
+    assert decision(repo, "gh pr create --head other") == "deny"
+
+
+@pytest.mark.parametrize(
+    "origin_url",
+    [
+        "https://github.com/ChiefGyk3D/scrum-around-and-find-out.git",
+        "https://github.com/ChiefGyk3D/scrum-around-and-find-out",
+        "git@github.com:ChiefGyk3D/scrum-around-and-find-out.git",
+        "ssh://git@github.com/ChiefGyk3D/scrum-around-and-find-out.git",
+    ],
+)
+@pytest.mark.parametrize(
+    "repo_flag",
+    [
+        "--repo ChiefGyk3D/scrum-around-and-find-out",
+        "-R ChiefGyk3D/scrum-around-and-find-out",
+        "--repo=ChiefGyk3D/scrum-around-and-find-out",
+        "-RChiefGyk3D/scrum-around-and-find-out",
+    ],
+)
+def test_literal_repo_allowed_when_matching_origin(repo: Path, origin_url: str, repo_flag: str) -> None:
+    git(repo, "remote", "add", "origin", origin_url)
+    commit(repo, "app.py")
+    bind_report(repo)
+    command = f"gh pr create --base main --head topic {repo_flag} --title 'Fix' --body-file /tmp/body.md"
+    assert decision(repo, command) == "deny"
+    gate.record_receipt(repo, repo.parent / "report")
+    assert decision(repo, command) == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create --repo ChiefGyk3D/other-repo",
+        "gh pr create -R other-owner/scrum-around-and-find-out",
+        "gh pr create --repo chiefgyk3d/scrum-around-and-find-out",
+        "gh pr create --repo github.com/ChiefGyk3D/scrum-around-and-find-out",
+        "gh pr create --repo ChiefGyk3D/scrum-around-and-find-out.git",
+        "gh pr create --repo ChiefGyk3D/..",
+        "gh pr create --repo ChiefGyk3D/scrum-around-and-find-out -R ChiefGyk3D/scrum-around-and-find-out",
+        "gh pr create --repo",
+        "gh pr create --repo=",
+        "gh pr create -R=ChiefGyk3D/scrum-around-and-find-out",
+        "gh pr create -dR ChiefGyk3D/scrum-around-and-find-out",
+        "gh pr create --repo-name ChiefGyk3D/scrum-around-and-find-out",
+        "gh pr create -- --repo ChiefGyk3D/scrum-around-and-find-out",
+        "GH_HOST=evil.example gh pr create --repo ChiefGyk3D/scrum-around-and-find-out",
+    ],
+)
+def test_literal_repo_mismatch_or_malformed_denied(repo: Path, command: str) -> None:
+    git(repo, "remote", "add", "origin", "https://github.com/ChiefGyk3D/scrum-around-and-find-out.git")
+    recorded(repo)
+    assert decision(repo, command) == "deny"
+
+
+def test_literal_repo_denied_when_origin_missing_or_unsafe(repo: Path) -> None:
+    recorded(repo)
+    cmd = "gh pr create --repo ChiefGyk3D/scrum-around-and-find-out"
+    assert decision(repo, cmd) == "deny"
+    git(repo, "remote", "add", "origin", "https://evil.example/ChiefGyk3D/scrum-around-and-find-out.git")
+    assert decision(repo, cmd) == "deny"
+    git(repo, "remote", "set-url", "origin", "https://github.com/ChiefGyk3D/scrum-around-and-find-out.git")
+    assert decision(repo, cmd) == "allow"
+    git(repo, "config", "--add", "remote.origin.url", "https://github.com/other/repo.git")
+    assert decision(repo, cmd) == "deny"
+    git(repo, "config", "--unset-all", "remote.origin.url")
+    git(repo, "config", "remote.origin.url", "https://github.com/ChiefGyk3D/scrum-around-and-find-out.git")
+    git(repo, "config", "remote.origin.pushurl", "https://github.com/other/repo.git")
+    assert decision(repo, cmd) == "deny"
+
+
+def test_unset_origin_head_reports_base_branch_message(repo: Path, tmp_path: Path) -> None:
+    git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    with pytest.raises(gate.Refusal, match="Specify the PR base explicitly"):
+        gate.inspect_worktree(repo)
+    non_git = tmp_path / "not-a-repo"
+    non_git.mkdir()
+    with pytest.raises(gate.Refusal, match="Cannot inspect Git state"):
+        gate.inspect_worktree(non_git)
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        "None\n",
+        "None.\n",
+        "No findings.\n",
+        "No open findings.\n",
+        "| No findings. | | |\n",
+        "| None | - | - |\n",
+        (
+            "None\n\n"
+            "**Fix verification:** R2-1 now fails closed on invalid input and guards `src/safo/low_level.py`. "
+            "The supplied R2->R3 delta shows no fix-induced documentation defect.\n\n"
+            "**Class coverage:** F1, S1, O1, L1, P1, B1, E1, K1, and X1 retain their Round 2 CLEAR status; "
+            "T1 retains the supplied 6/6 passing test result; D1 is closed; G1 is N/A because no workflow file "
+            "changed, and claims were checked against attachments, not independently rerun.\n"
+        ),
+        "F1: CLEAR checked descriptor opens.\nS1: CLEAR checked argv and env.\n",
+    ],
+)
+def test_empty_sentinels_and_benign_post_table_prose(repo: Path, middle: str) -> None:
+    commit(repo, "app.py")
+    head = git(repo, "rev-parse", "HEAD")
+    report_text = f"Reviewed-Commit: {head}\n\n" + TABLE + middle + "\n" + END.replace("none", "None")
+    parsed = gate.parse_daybreak_report(report_text, state={"head_sha": head, "tree_hash": "0" * 40})
+    assert parsed["stop_rule"] == "S1"
+    assert sum(parsed["open_findings"].values()) == 0
+    report = repo.parent / "report"
+    report.write_text(report_text)
+    ledger = repo.parent / "ledger"
+    row = bounded.loads(ledger.read_bytes())
+    row["reviewed_commit"] = head
+    ledger.write_text(json.dumps(row))
+    gate.record_receipt(repo, report)
+    assert decision(repo) == "allow"
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        TABLE + "Table omitted: command injection in app.py:42.\n" + END,
+        TABLE + "- f1: path traversal in review_gate.py:90\n" + END,
+        TABLE + "f1: command injection in app.py:42\n" + END,
+        TABLE + "F1: command injection in app.py:42\n" + END,
+        TABLE + "R1-1: broken authorization check\n" + END,
+        TABLE + "**Fix verification:** R1-1 has High severity.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is **Critical**.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is _High_.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is *Low*.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is H*ig*h.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is \uff28\uff49\uff47\uff48.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is H\u200bigh.\n" + END,
+        TABLE + "**Fix verification:** R1-1 ok\u202e.\n" + END,
+        TABLE + "**Fix verification:** R1-1 ok\x07.\n" + END,
+        TABLE + "**Fix verification:** R1-1 remains open.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is still open.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is not fixed.\n" + END,
+        TABLE + "**Fix verification:** R1-1 is not fully closed.\n" + END,
+        TABLE + "**Fix verification:** 1 open finding detected.\n" + END,
+        TABLE + "**Fix verification:** R1-1 REPRODUCED-STATIC.\n" + END,
+        TABLE + "**Fix verification:** R1-1 ACCEPT-RESIDUAL.\n" + END,
+        TABLE + "**Fix verification:** R1-1 FIX.\n" + END,
+        TABLE + "**Class coverage:** F1 FOUND in app.py:10.\n" + END,
+        TABLE + "**Class coverage:** F1 FAIL.\n" + END,
+        TABLE + "**Class coverage:** F1 FAILED.\n" + END,
+        TABLE + "**Class coverage:** F1 UNCOVERED.\n" + END,
+        TABLE + "**Class coverage:** F1 INCOMPLETE.\n" + END,
+        TABLE + "**Fix verification:** Stop rule: CONTINUE\n" + END,
+        TABLE + "**Class coverage:** NOT COVERED: paths\n" + END,
+        TABLE + "**Fix verification:** severity: info\n" + END,
+        TABLE + "**Fix verification:** disposition: patch\n" + END,
+        TABLE + "| f1 | Low | open |\nNone\n" + END,
+        TABLE + "None\n| f1 | High | FIX |\n" + END,
+        TABLE + "**Fix verification:** R1-1 checked.\n| f1 | High | FIX |\n" + END,
+        TABLE + "None\nNone\n" + END,
+        TABLE + "**Fix verification:** R1-1 checked.\nNone\n" + END,
+        "| id | severity | disposition |\n**Fix verification:** R1-1 checked.\n| --- | --- | --- |\n" + END,
+        TABLE + END + "**Fix verification:** trailing line\n",
+        TABLE + "| f1 | None | FIX |\n" + END,
+        TABLE + "| | | |\n" + END,
+        TABLE + "| No findings. | High | FIX |\n" + END,
+        TABLE + "| No findings. | | |\n| No findings. | | |\n" + END,
+    ],
+)
+def test_hostile_post_table_prose_and_sentinels_refused(report: str) -> None:
+    with pytest.raises(gate.Refusal):
+        gate.parse_daybreak_report(report)

@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -22,12 +23,33 @@ from typing import Any
 from safo import bounded, output, shellunits, trust
 from safo.agyhook import read_bounded_stdin
 from safo.errors import SafoError
-from safo.gitconfig import base_git_env
+from safo.gitconfig import base_git_env, remote_url_is_repo
 from safo.idea_gate_io import run_bounded
 
 LIMIT = 65536
 CLASSES = frozenset(["F1", "S1", "O1", "L1", "P1", "B1", "E1", "K1", "T1", "D1", "G1", "X1"])
 SEVERITIES = ("Critical", "High", "Medium", "Low")
+_EMPTY_TABLE_SENTINELS = frozenset(
+    {"none", "none.", "no findings", "no findings.", "no open findings", "no open findings."}
+)
+_EMPTY_CELL_FILLERS = frozenset({"", "-", "--", "---", "\u2014", "n/a", "none"})
+_POST_TABLE_PROSE = re.compile(
+    r"^(?:"
+    r"(?i:(?:Fix|Prior[- ]fix)\s+verification|Class\s+coverage|Coverage(?:\s+(?:summary|notes?))?"
+    r"|Verification(?:\s+(?:summary|notes?))?)\s*:\s*\S.*"
+    r"|(?:F1|S1|O1|L1|P1|B1|E1|K1|T1|D1|G1|X1)\s*:\s*(?:CLEAR|N/A|closed)\b.*"
+    r")$"
+)
+_HOSTILE_PROSE = re.compile(
+    r"(?i)"
+    r"\b(?:critical|high|medium|low)\b"
+    r"|\b(?:reproduced-static|accept-residual|continue|s3)\b"
+    r"|\b(?:remains?\s+open|still\s+open|open\s+findings?|not\s+(?:fully\s+)?(?:fixed|closed|resolved|covered)"
+    r"|unfixed|unresolved|incompletely\s+fixed|still\s+vulnerable|finding\s+below|new\s+finding|defect\s+found)\b"
+    r"|\b(?:covered|not\s+covered|stop\s+rule|disposition|severity|status)\s*:"
+    r"|(?-i:\b(?:FOUND|FIX|OPEN|FAIL|FAILED|UNCOVERED|INCOMPLETE)\b)"
+)
+_EMPHASIS_UNDERSCORE = re.compile(r"(?<!\w)_+([^_\s]+)_+(?!\w)")
 REMEDY = (
     "Run safo-codex-run --class security --reviewed-commit COMMIT --prompt-file PROMPT for the committed diff, "
     "then safo-review-gate record --worktree PATH --report FILE and retry from that worktree."
@@ -35,6 +57,7 @@ REMEDY = (
 AMBIENT_TARGET_ENV = frozenset(
     {
         "GH_REPO",
+        "GH_HOST",
         "CDPATH",
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -77,12 +100,35 @@ def _eligible(report: Data) -> None:
         raise Refusal("Review requires S1 or S2, complete coverage and zero open Critical or High findings.")
 
 
+def _is_empty_table_row(cells: list[str]) -> bool:
+    allowed = _EMPTY_TABLE_SENTINELS | _EMPTY_CELL_FILLERS
+    return bool(
+        cells
+        and cells[0] in allowed
+        and any(cell in _EMPTY_TABLE_SENTINELS for cell in cells)
+        and all(cell in allowed for cell in cells)
+    )
+
+
+def _is_benign_post_table_prose(line: str) -> bool:
+    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in line):
+        return False
+    if _POST_TABLE_PROSE.fullmatch(line) is None:
+        return False
+    nfkc = unicodedata.normalize("NFKC", line)
+    normalized = _EMPHASIS_UNDERSCORE.sub(r" \1 ", nfkc).replace("*", "")
+    return _HOSTILE_PROSE.search(line) is None and _HOSTILE_PROSE.search(normalized) is None
+
+
 def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
     bound = False
     counts = dict.fromkeys(SEVERITIES, 0)
     fields: dict[str, str] = {}
     header: list[str] = []
     separated = False
+    finding_rows = 0
+    empty_sentinel = False
+    table_ended = False
     for raw in text.splitlines():
         if re.match(r"(?i)^[ \t]*(?:Reviewed-)?(?:Commit|Tree)[ \t]*:", raw):
             binding = re.fullmatch(r"(?:Reviewed-)?(Commit|Tree): ([0-9a-f]{40})", raw)
@@ -104,7 +150,7 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
             fields[key] = match[2].strip()
         elif "|" in line:
             cells = [s.strip().lower() for s in line.removeprefix("|").removesuffix("|").split("|")]
-            if fields:
+            if fields or table_ended:
                 raise Refusal("Unexpected table after coverage.")
             if not header:
                 if cells.count("severity") != 1 or len(set(cells)) != len(cells):
@@ -118,13 +164,27 @@ def parse_daybreak_report(text: str, *, state: Data | None = None) -> Data:
                     raise Refusal("Missing Markdown table separator.")
                 separated = True
                 continue
+            if finding_rows == 0 and not empty_sentinel and _is_empty_table_row(cells):
+                empty_sentinel = True
+                table_ended = True
+                continue
             severity = cells[header.index("severity")].capitalize()
             if severity not in SEVERITIES:
                 raise Refusal("Unknown finding severity.")
+            finding_rows += 1
             if "status" not in header or cells[header.index("status")] not in ("closed", "fixed", "resolved"):
                 counts[severity] += 1
-        elif fields or header:
-            raise Refusal("Unexpected text inside review results.")
+        elif fields or not separated:
+            if fields or header:
+                raise Refusal("Unexpected text inside review results.")
+        else:
+            if finding_rows == 0 and not empty_sentinel and not table_ended and line.lower() in _EMPTY_TABLE_SENTINELS:
+                empty_sentinel = True
+                table_ended = True
+            elif _is_benign_post_table_prose(line):
+                table_ended = True
+            else:
+                raise Refusal("Unexpected text inside review results.")
     if state is not None and not bound:
         raise Refusal("Report must include Reviewed-Commit or Reviewed-Tree with the full SHA.")
     if not CLASSES.issubset(re.findall(r"\b[A-Z]1\b", fields.get("covered", ""))) or "not covered" not in fields:
@@ -153,7 +213,13 @@ def _docs(path: str) -> bool:
     return path.endswith((".md", ".txt")) and not path.startswith(_NON_DOC_PREFIXES)
 
 
-def inspect_worktree(worktree_path: Path | str, base_ref: str | None = None) -> Data:
+def inspect_worktree(
+    worktree_path: Path | str,
+    base_ref: str | None = None,
+    *,
+    head_ref: str | None = None,
+    repo: str | None = None,
+) -> Data:
     def git(*args: str, optional: bool = False) -> bytes:
         result = run_bounded(
             [
@@ -212,10 +278,58 @@ def inspect_worktree(worktree_path: Path | str, base_ref: str | None = None) -> 
                 docs = False
         return paths, docs
 
+    def check_head(expected: str) -> None:
+        if not re.fullmatch(r"[\w][\w./-]*", expected, re.ASCII) or ".." in expected or expected == "HEAD":
+            raise Refusal("Invalid PR head branch.")
+        raw_head_ref = git("symbolic-ref", "--quiet", "HEAD", optional=True).strip()
+        if not raw_head_ref.startswith(b"refs/heads/"):
+            raise Refusal("PR head requires a checked-out local branch.")
+        try:
+            checked_out = raw_head_ref.removeprefix(b"refs/heads/").decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refusal("PR head does not match the checked-out branch.") from None
+        if checked_out != expected:
+            raise Refusal("PR head does not match the checked-out branch.")
+
+    def check_repo(expected: str) -> None:
+        parts = expected.split("/")
+        if (
+            len(parts) != 2
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", parts[0]) is None
+            or re.fullmatch(r"[A-Za-z0-9._-]+", parts[1]) is None
+            or parts[1] in (".", "..")
+            or parts[1].startswith("-")
+            or ".." in expected
+            or expected.endswith(".git")
+        ):
+            raise Refusal("Invalid PR repository.")
+        raw_urls = git("config", "--get-all", "-z", "remote.origin.url", optional=True)
+        if not raw_urls or not raw_urls.endswith(b"\0"):
+            raise Refusal("PR repository does not match the worktree origin remote.")
+        urls = raw_urls[:-1].split(b"\0")
+        raw_push = git("config", "--get-all", "-z", "remote.origin.pushurl", optional=True)
+        if raw_push:
+            if not raw_push.endswith(b"\0"):
+                raise Refusal("Malformed origin push URL configuration.")
+            urls.extend(raw_push[:-1].split(b"\0"))
+        for raw_url in urls:
+            try:
+                url = raw_url.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refusal("PR repository does not match the worktree origin remote.") from None
+            if not remote_url_is_repo(url, expected, "github.com"):
+                raise Refusal("PR repository does not match the worktree origin remote.")
+
     if base_ref is None:
-        if git("symbolic-ref", "refs/remotes/origin/HEAD").strip() != b"refs/remotes/origin/main":
+        if git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", optional=True).strip() != (
+            b"refs/remotes/origin/main"
+        ):
             raise Refusal("Specify the PR base explicitly when the default is unknown or differs from main.")
         base_ref = "origin/main"
+    if head_ref is not None:
+        check_head(head_ref)
+    if repo is not None:
+        check_repo(repo)
     branch = base_ref.removeprefix("origin/")
     if not re.fullmatch(r"[\w][\w./-]*", branch) or ".." in branch or branch == "HEAD":
         raise Refusal("Invalid base reference.")
@@ -237,6 +351,8 @@ def inspect_worktree(worktree_path: Path | str, base_ref: str | None = None) -> 
         raise Refusal("Commit or restore tracked code changes before review.")
     if head != git("rev-parse", "--verify", "HEAD").strip().decode():
         raise Refusal("HEAD changed during inspection.")
+    if head_ref is not None:
+        check_head(head_ref)
     return {
         "head_sha": head,
         "tree_hash": tree,
@@ -425,9 +541,11 @@ def check_worktree(
     *,
     receipts_dir: Path | None = None,
     base_ref: str | None = None,
+    head_ref: str | None = None,
+    repo: str | None = None,
     ledger_path: Path | None = None,
 ) -> Data:
-    state = inspect_worktree(worktree_path, base_ref)
+    state = inspect_worktree(worktree_path, base_ref, head_ref=head_ref, repo=repo)
     if state["docs_only"]:
         return {"cleared": True, "reason": "Documentation only.", "tree_hash": state["tree_hash"]}
     with _directory(_receipts(receipts_dir), receipts=True) as directory:
@@ -460,26 +578,62 @@ def check_worktree(
     return {"cleared": True, "tree_hash": state["tree_hash"], "reason": "Daybreak receipt verified."}
 
 
-def _base(args: list[str | None]) -> str | None:
-    base = None
+def _pr_options(args: list[str | None]) -> tuple[str | None, str | None, str | None]:
+    base: str | None = None
+    head: str | None = None
+    repo: str | None = None
     words = iter(args)
     for arg in words:
-        if arg is None or arg.startswith(("--repo", "--head", "-R", "-H", "-C")):
+        if arg is None or arg == "--" or arg.startswith("-C"):
             raise Refusal("Use a literal PR target.")
         if arg in ("--base", "-B"):
             value = next(words, None)
+            if base is not None or not value or value.startswith("origin/"):
+                raise Refusal("Specify a single literal base branch.")
+            base = value
         elif arg.startswith("--base="):
             value = arg[7:]
+            if base is not None or not value or value.startswith("origin/"):
+                raise Refusal("Specify a single literal base branch.")
+            base = value
         elif arg.startswith("-B"):
             value = arg[2:].removeprefix("=")
-        elif arg.startswith("--base") or re.match(r"^-[^-]*[BHR]", arg):
+            if base is not None or not value or value.startswith("origin/"):
+                raise Refusal("Specify a single literal base branch.")
+            base = value
+        elif arg in ("--head", "-H"):
+            value = next(words, None)
+            if head is not None or not value:
+                raise Refusal("Specify a single literal head branch.")
+            head = value
+        elif arg.startswith("--head="):
+            value = arg[7:]
+            if head is not None or not value:
+                raise Refusal("Specify a single literal head branch.")
+            head = value
+        elif arg.startswith("-H"):
+            value = arg[2:]
+            if head is not None or not value:
+                raise Refusal("Specify a single literal head branch.")
+            head = value
+        elif arg in ("--repo", "-R"):
+            value = next(words, None)
+            if repo is not None or not value:
+                raise Refusal("Specify a single literal repository.")
+            repo = value
+        elif arg.startswith("--repo="):
+            value = arg[7:]
+            if repo is not None or not value:
+                raise Refusal("Specify a single literal repository.")
+            repo = value
+        elif arg.startswith("-R"):
+            value = arg[2:]
+            if repo is not None or not value:
+                raise Refusal("Specify a single literal repository.")
+            repo = value
+        elif arg.startswith(("--base", "--head", "--repo")) or re.match(r"^-[^-]*[BHRC]", arg):
             raise Refusal("Ambiguous PR options.")
-        else:
-            continue
-        if base is not None or not value or value.startswith("origin/"):
-            raise Refusal("Specify a single literal base branch.")
-        base = value
-    return base
+    return base, head, repo
 
 
 # Keep path punctuation inside words. Quotes also delimit arguments in embedded commands.
@@ -530,7 +684,7 @@ def _wrapped_creation(call: shellunits.Eff) -> bool:
     return _api_args_creation(args)
 
 
-def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
+def _target(command: str, cwd: object) -> tuple[Path, str | None, str | None, str | None] | None:
     """Resolve one static target. Never execute or expand shell input."""
     ambiguous = Refusal("Use a literal gh pr create command in the intended worktree.")
     counter = shellunits._Counter()
@@ -558,7 +712,7 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
         raise ambiguous
     if creates and any(shellunits._INTERPRETER.fullmatch(c.cmd) for c in calls):
         raise ambiguous
-    found: tuple[Path, str | None] | None = None
+    found: tuple[Path, str | None, str | None, str | None] | None = None
     for index, call in enumerate(calls):
         if _wrapped_creation(call):
             raise ambiguous
@@ -617,12 +771,13 @@ def _target(command: str, cwd: object) -> tuple[Path, str | None] | None:
             args = args[2:]
         if (
             args[:2] != ["pr", "create"]
-            or re.search(r"\b(?:GH_REPO|GIT_\w+|CDPATH)=", command)
+            or re.search(r"\b(?:GH_REPO|GH_HOST|GIT_\w+|CDPATH)=", command)
             or any(os.environ.get(name) for name in AMBIENT_TARGET_ENV)
             or any(k.startswith("GIT_CONFIG") and v for k, v in os.environ.items())
         ):
             raise ambiguous
-        found = target, _base(args[2:])
+        base, head, repo = _pr_options(args[2:])
+        found = target, base, head, repo
     if found is None and creates and wrapped:
         raise ambiguous
     return found
@@ -656,7 +811,13 @@ def evaluate_hook_event(payload: Data, *, receipts_dir: Path | None = None) -> D
         target = _target(command, payload.get("cwd"))
         if target is None:
             return None
-        status = check_worktree(target[0], receipts_dir=receipts_dir, base_ref=target[1])
+        status = check_worktree(
+            target[0],
+            receipts_dir=receipts_dir,
+            base_ref=target[1],
+            head_ref=target[2],
+            repo=target[3],
+        )
         return _decision(True, status["reason"])
     except ERRORS as error:
         return _decision(False, _reason(error))
