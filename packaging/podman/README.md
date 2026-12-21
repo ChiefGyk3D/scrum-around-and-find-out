@@ -13,10 +13,12 @@ architecture specification and OWASP Threat Dragon v2 threat model (`P01`,
 
 - **Immutable base digest (`P05`, STRIDE Tampering, ATT&CK T1195, ATLAS AML.T0010):**
   Every `FROM` stage pins `docker.io/library/python:3.12.15-slim-trixie` by its
-  exact multi-arch OCI manifest index SHA-256 digest (`linux/amd64` and
-  `linux/arm64`). Floating tags (including `:latest`) and `ARG`-substituted
-  `FROM` references are forbidden. Digest and package updates observe a minimum
-  7-day dependency cooldown.
+  exact multi-arch OCI manifest index SHA-256 digest
+  (`sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704`,
+  covering `linux/amd64` and `linux/arm64`). Floating tags (including
+  `:latest`), unapproved base repositories/digests, and `ARG`-substituted
+  `FROM` references are rejected by `tests/test_podman_containerfile.py`.
+  Digest and package updates observe a minimum 7-day dependency cooldown.
 - **Minimal deterministic toolchain (`P05`, `P06`):**
   - Multi-stage build installs `ruff` and `mypy` (and their exact runtime
     dependencies) into `/opt/venv` from `requirements-worker.lock` using
@@ -72,9 +74,18 @@ podman run --rm \
     ruff --version
     mypy --version
     rg --version
-    test -z "$(find / -xdev -perm /6000 -type f 2>/dev/null)"
   '
+podman run --rm \
+  --user 0:0 \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --network=none \
+  safo-worker-base:local /usr/bin/find / -xdev -perm /6000 -type f
 ```
+
+The second probe must print nothing and exit `0` (traversing `/root` and all
+rootfs directories without suppressing errors).
 
 ## CI Build, Scan, Signing, and Provenance
 

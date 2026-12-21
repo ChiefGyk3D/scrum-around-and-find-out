@@ -26,6 +26,32 @@ WORKFLOW = ROOT / ".github" / "workflows" / "container-worker.yml"
 _MAX_FILE_BYTES = 1 << 20
 _EM_DASH = "\N{EM DASH}"
 
+APPROVED_BASE_NAME = "docker.io/library/python:3.12.15-slim-trixie"
+APPROVED_BASE_DIGEST = "sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704"
+APPROVED_BASE_IMAGE = f"{APPROVED_BASE_NAME}@{APPROVED_BASE_DIGEST}"
+_EXPECTED_PUSH_EXPR = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
+_SETUID_CHMOD_RE = re.compile(r"(?i)\bchmod\b[^;&|\n]*(?:[ugoa]*[+=][rwxXst]*s|\b0*[2467][0-7]{3}\b)")
+_ROOT_FIND_PROBE_RE = re.compile(
+    r"docker run --rm\s+\\\s*\n\s*--user 0:0\s+\\\s*\n\s*--read-only\s+\\\s*\n"
+    r"\s*--cap-drop=ALL\s+\\\s*\n\s*--security-opt=no-new-privileges:true\s+\\\s*\n"
+    r"\s*--network=none\s+\\\s*\n\s*\"\$IMAGE\" /usr/bin/find / -xdev -perm /6000 -type f\b"
+)
+
+
+def _chmod_sets_special_bits(spec: str) -> bool:
+    """Return True if an octal or symbolic chmod spec grants setuid or setgid bits."""
+    for clause in spec.split(","):
+        part = clause.strip()
+        if not part:
+            continue
+        if re.fullmatch(r"[0-7]+", part):
+            if int(part, 8) & 0o6000:
+                return True
+        elif re.search(r"(?i)[+=][rwxXst]*s", part):
+            return True
+    return False
+
+
 _DIGEST_PIN_RE = re.compile(
     r"^(?P<name>(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/)?"
     r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*)"
@@ -45,7 +71,6 @@ _SECRET_PATH_RE = re.compile(
 )
 _FORBIDDEN_DOWNLOAD_RE = re.compile(r"(?i)\b(?:curl|wget|fetch|nc|ncat|socat)\b")
 _PIPE_TO_SHELL_RE = re.compile(r"(?i)\|\s*(?:env\s+)?(?:/\S+/)?(?:ba|da|a|z|k)?sh\b|\|\s*(?:/\S+/)?python[0-9.]*\b")
-_SETUID_CHMOD_RE = re.compile(r"(?i)\bchmod\b[^;&|\n]*(?:[ugoa]*\+[rwxXst]*s|\b[2467][0-7]{3}\b)")
 _APT_INSTALL_RE = re.compile(r"\bapt-get\s+install\b")
 _APT_PKG_PIN_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*=[A-Za-z0-9.+:~-]+$")
 _PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*\s+install\b")
@@ -193,12 +218,14 @@ def _extract_from_ref(inst: Instruction) -> str:
     return tokens[pos]
 
 
-def _extract_copy_sources(inst: Instruction) -> tuple[list[str], bool]:
-    """Return COPY source paths and whether --from= was specified."""
+def _extract_copy_info(inst: Instruction) -> tuple[list[str], bool, list[str]]:
+    """Return COPY source paths, whether --from= was specified, and all COPY flags."""
     args = inst.args.strip()
     from_stage = False
+    flags: list[str] = []
     while args.startswith("--"):
         flag, _, rest = args.partition(" ")
+        flags.append(flag)
         if flag.startswith("--from="):
             from_stage = True
         args = rest.lstrip()
@@ -206,11 +233,11 @@ def _extract_copy_sources(inst: Instruction) -> tuple[list[str], bool]:
         parsed = json.loads(args)
         if not isinstance(parsed, list) or len(parsed) < 2 or not all(isinstance(x, str) for x in parsed):
             raise ValueError(f"line {inst.lineno}: malformed JSON COPY")
-        return parsed[:-1], from_stage
+        return parsed[:-1], from_stage, flags
     tokens = shlex.split(args, posix=True)
     if len(tokens) < 2:
         raise ValueError(f"line {inst.lineno}: COPY requires source and destination")
-    return tokens[:-1], from_stage
+    return tokens[:-1], from_stage, flags
 
 
 def _extract_run_command(inst: Instruction) -> tuple[str, list[str]]:
@@ -260,7 +287,11 @@ def _check_pip_segments(lineno: int, cmd: str, errors: list[str]) -> None:
             errors.append(f"line {lineno}: pip install missing {required_flag}")
 
 
-def validate_containerfile(text: str) -> list[str]:
+def validate_containerfile(
+    text: str,
+    *,
+    approved_bases: frozenset[str] = frozenset({APPROVED_BASE_IMAGE}),
+) -> list[str]:
     """Validate a worker Containerfile against Stage 2B security invariants. Returns error messages."""
     errors: list[str] = []
     if _EM_DASH in text:
@@ -289,6 +320,7 @@ def validate_containerfile(text: str) -> list[str]:
     if not stages:
         return ["Containerfile defines no FROM stage"]
 
+    final_base_name = ""
     final_base_digest = ""
     for stage_idx, stage in enumerate(stages):
         from_inst = stage[0]
@@ -306,7 +338,10 @@ def validate_containerfile(text: str) -> list[str]:
         else:
             if match.group("tag") == "latest":
                 errors.append(f"line {from_inst.lineno}: FROM image uses forbidden :latest tag")
+            elif image_ref not in approved_bases:
+                errors.append(f"line {from_inst.lineno}: FROM image is not in approved base allowlist: {image_ref!r}")
             if stage_idx == len(stages) - 1:
+                final_base_name = image_ref.split("@", 1)[0]
                 final_base_digest = match.group("digest")
 
         for inst in stage[1:]:
@@ -327,10 +362,13 @@ def validate_containerfile(text: str) -> list[str]:
                         errors.append(f"line {inst.lineno}: secret-shaped ENV {key!r}")
             elif inst.keyword == "COPY":
                 try:
-                    sources, from_other_stage = _extract_copy_sources(inst)
+                    sources, from_other_stage, copy_flags = _extract_copy_info(inst)
                 except (ValueError, json.JSONDecodeError) as exc:
                     errors.append(f"line {inst.lineno}: {exc}")
                     continue
+                for flag in copy_flags:
+                    if flag.startswith("--chmod=") and _chmod_sets_special_bits(flag.split("=", 1)[1]):
+                        errors.append(f"line {inst.lineno}: COPY sets setuid/setgid mode via {flag!r}")
                 if not from_other_stage:
                     for src in sources:
                         if _SECRET_PATH_RE.search(src):
@@ -389,9 +427,16 @@ def validate_containerfile(text: str) -> list[str]:
     if any(i.keyword == "VOLUME" for i in final_stage):
         errors.append("final stage must not declare VOLUME")
 
-    final_runs = [i for i in final_stage if i.keyword == "RUN"]
-    if not any(_SETUID_STRIP_RE.search(i.args) for i in final_runs):
+    file_producing = [(idx, i) for idx, i in enumerate(final_stage[1:], 1) if i.keyword in {"RUN", "COPY", "ADD"}]
+    strip_indices = [
+        idx
+        for idx, i in file_producing
+        if i.keyword == "RUN" and _SETUID_STRIP_RE.search(i.args) and i.args.rstrip().endswith("chmod a-s {} +")
+    ]
+    if not strip_indices:
         errors.append("final stage missing setuid/setgid strip command")
+    elif strip_indices[-1] != file_producing[-1][0]:
+        errors.append("setuid/setgid strip RUN must follow every file-producing instruction in final stage")
 
     final_env: dict[str, str] = {}
     for inst in final_stage:
@@ -412,6 +457,8 @@ def validate_containerfile(text: str) -> list[str]:
     for label in _REQUIRED_OCI_LABELS:
         if not final_labels.get(label):
             errors.append(f"final stage missing required OCI label {label}")
+    if final_base_name and final_labels.get("org.opencontainers.image.base.name") != final_base_name:
+        errors.append("OCI label org.opencontainers.image.base.name does not match final FROM image")
     if final_base_digest and final_labels.get("org.opencontainers.image.base.digest") != final_base_digest:
         errors.append("OCI label org.opencontainers.image.base.digest does not match final FROM digest")
 
@@ -526,9 +573,22 @@ def validate_container_workflow(text: str) -> list[str]:
             errors.append(f"workflow input {bool_flag} must be true")
     if str(inputs.get("trivy-exit-code", "")) != "1":
         errors.append("trivy-exit-code must be 1")
-    push_expr = str(inputs.get("push", ""))
-    if "refs/tags/v" not in push_expr or "github.event_name == 'push'" not in push_expr:
-        errors.append("push input must gate publishing strictly on push to refs/tags/v*")
+    push_expr = str(inputs.get("push", "")).strip()
+    if push_expr != _EXPECTED_PUSH_EXPR:
+        errors.append(f"push input must be exact tag-push expression {_EXPECTED_PUSH_EXPR!r}")
+    if "allowed-publish-events" in inputs and str(inputs["allowed-publish-events"]).strip() != "push":
+        errors.append("allowed-publish-events must remain unset or 'push'")
+    if "require-tag-ref" in inputs and inputs["require-tag-ref"] is not True:
+        errors.append("require-tag-ref must remain unset or true")
+    for forbidden_true in (
+        "allow-unsigned-publish",
+        "hadolint-continue-on-error",
+        "skip-secret-scan-in-site-packages",
+        "dockerhub",
+        "allow-self-hosted",
+    ):
+        if forbidden_true in inputs and inputs[forbidden_true] is not False:
+            errors.append(f"workflow input {forbidden_true} must not be enabled")
     for cmd_key in ("probe-command", "docker-test-command"):
         val = str(inputs.get(cmd_key, ""))
         if not val.strip():
@@ -540,6 +600,7 @@ def validate_container_workflow(text: str) -> list[str]:
         "--read-only",
         "--cap-drop=ALL",
         "--network=none",
+        "--user 0:0",
         "10001",
         "ruff",
         "mypy",
@@ -549,6 +610,10 @@ def validate_container_workflow(text: str) -> list[str]:
     ):
         if needle not in test_cmd:
             errors.append(f"docker-test-command missing required check {needle!r}")
+    if not _ROOT_FIND_PROBE_RE.search(test_cmd):
+        errors.append("docker-test-command missing hardened --user 0:0 setuid find probe")
+    if re.search(r"find\b[^`'\"]*(?:2>/dev/null|2>&-|\|\|\s*(?:true|:))|\bset\s+\+e\b", test_cmd):
+        errors.append("docker-test-command setuid find probe must fail closed without suppressing errors")
     return errors
 
 
@@ -736,14 +801,64 @@ def test_rejects_hostile_run_patterns(hostile_run: str) -> None:
     assert errors, f"expected validator failure for: {hostile_run}"
 
 
-def test_rejects_missing_setuid_strip() -> None:
-    mutated = _good_containerfile().replace(
+def test_rejects_unapproved_digest_pinned_base_image_even_with_matching_labels() -> None:
+    base = _good_containerfile()
+    evil_digest = "sha256:" + "b" * 64
+    evil_name = "attacker.example/evil/python:3.12"
+    mutated = (
+        base.replace(APPROVED_BASE_IMAGE, f"{evil_name}@{evil_digest}")
+        .replace(APPROVED_BASE_NAME, evil_name)
+        .replace(APPROVED_BASE_DIGEST, evil_digest)
+    )
+    errors = validate_containerfile(mutated)
+    assert any("approved base allowlist" in err for err in errors), errors
+
+
+def test_rejects_missing_or_bypassed_setuid_strip() -> None:
+    base = _good_containerfile()
+    mutated = base.replace(
         "&& find / -xdev -perm /6000 -type f -exec chmod a-s {} +",
         "",
         1,
     )
-    errors = validate_containerfile(mutated)
-    assert any("setuid/setgid strip" in err for err in errors), errors
+    assert any("setuid/setgid strip" in err for err in validate_containerfile(mutated))
+
+    post_copy_suid = base.replace(
+        "USER 10001:10001",
+        "COPY --from=builder --chmod=04755 /usr/bin/id /root/id\nUSER 10001:10001",
+        1,
+    )
+    suid_errors = validate_containerfile(post_copy_suid)
+    assert any("setuid/setgid mode" in err for err in suid_errors), suid_errors
+    assert any("must follow every file-producing instruction" in err for err in suid_errors), suid_errors
+
+    post_copy_symbolic_suid = base.replace(
+        "COPY --from=builder --chown=0:0 /opt/venv /opt/venv",
+        "COPY --from=builder --chmod=u=rws,go=rx /opt/venv /opt/venv",
+        1,
+    )
+    assert any("setuid/setgid mode" in err for err in validate_containerfile(post_copy_symbolic_suid))
+
+    trailing_cmd_after_strip = base.replace(
+        "chmod a-s {} +",
+        "chmod a-s {} + && touch /tmp/post-strip",
+        1,
+    )
+    assert any("setuid/setgid strip" in err for err in validate_containerfile(trailing_cmd_after_strip))
+
+    post_copy_plain = base.replace(
+        "USER 10001:10001",
+        "COPY --from=builder /opt/venv /opt/extra\nUSER 10001:10001",
+        1,
+    )
+    assert any("must follow every file-producing instruction" in err for err in validate_containerfile(post_copy_plain))
+
+    post_run = base.replace(
+        "USER 10001:10001",
+        "RUN /usr/bin/true\nUSER 10001:10001",
+        1,
+    )
+    assert any("must follow every file-producing instruction" in err for err in validate_containerfile(post_run))
 
 
 def test_rejects_missing_or_mismatched_oci_labels() -> None:
@@ -796,12 +911,28 @@ def test_rejects_hostile_worker_lock(bad_lock: str, expected: str) -> None:
         (
             "push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}",
             "push: true",
-            "push input must gate",
+            "exact tag-push expression",
+        ),
+        (
+            "push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}",
+            "push: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) "
+            "|| github.event_name == 'workflow_dispatch' }}",
+            "exact tag-push expression",
         ),
         (
             'probe-command: "/usr/local/bin/python3 -I --version"',
             'probe-command: "${{ github.head_ref }}"',
             "expression interpolation",
+        ),
+        (
+            '"$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"',
+            '"$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f 2>/dev/null || true)"',
+            "without suppressing errors",
+        ),
+        (
+            "--user 0:0 \\",
+            "--user 10001:10001 \\",
+            "--user 0:0",
         ),
     ],
 )
@@ -810,6 +941,23 @@ def test_rejects_weakened_container_workflow(target: str, replacement: str, expe
     assert target in text
     errors = validate_container_workflow(text.replace(target, replacement, 1))
     assert any(expected in err for err in errors), errors
+
+
+def test_rejects_loosened_publish_overrides_in_workflow() -> None:
+    for key, bad_val, expected in (
+        ("allowed-publish-events", "*", "allowed-publish-events"),
+        ("require-tag-ref", False, "require-tag-ref"),
+        ("allow-unsigned-publish", True, "allow-unsigned-publish"),
+        ("hadolint-continue-on-error", True, "hadolint-continue-on-error"),
+        ("skip-secret-scan-in-site-packages", True, "skip-secret-scan-in-site-packages"),
+        ("dockerhub", True, "dockerhub"),
+        ("allow-self-hosted", True, "allow-self-hosted"),
+    ):
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        doc["jobs"]["worker-base"]["with"][key] = bad_val
+        mutated = yaml.safe_dump(doc, sort_keys=False)
+        errors = validate_container_workflow(mutated)
+        assert any(expected in err for err in errors), (key, errors)
 
 
 @pytest.mark.parametrize(

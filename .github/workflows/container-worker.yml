@@ -80,11 +80,6 @@ jobs:
             ruff --version
             mypy --version
             rg --version
-            suid="$(find / -xdev -perm /6000 -type f 2>/dev/null || true)"
-            if [ -n "$suid" ]; then
-              echo "Unexpected setuid/setgid binaries: $suid" >&2
-              exit 1
-            fi
             for forbidden in sudo su ssh gpg gh curl wget pip pip3; do
               if command -v "$forbidden" >/dev/null 2>&1; then
                 echo "Forbidden binary present: $forbidden" >&2
@@ -92,3 +87,14 @@ jobs:
               fi
             done
           '
+        suid="$(docker run --rm \
+          --user 0:0 \
+          --read-only \
+          --cap-drop=ALL \
+          --security-opt=no-new-privileges:true \
+          --network=none \
+          "$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"
+        if [ -n "$suid" ]; then
+          echo "Unexpected setuid/setgid binaries: $suid" >&2
+          exit 1
+        fi
