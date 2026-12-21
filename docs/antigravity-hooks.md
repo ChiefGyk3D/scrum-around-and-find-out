@@ -38,6 +38,8 @@ The shim supplies Claude-compatible identity fields to guards such as `lead-role
 
 ## Payload translation
 
+For `safo-pool-guard`, the pre-tool shim appends `--host-client antigravity-cli` after validating the guard command. It forwards validated `swarm` dispatches, model switches, and `run_workflow` calls with their native arguments. It also passes through `extra_models` on `invoke_subagent` for the pool check.
+
 - `PreToolUse` + allowlisted `read_only` tools -> allowed immediately (`{"decision": "allow"}`, exit `0`) without spawning the inner guard.
 - `PreToolUse` + `unknown` (unmapped) tools -> denied fail-closed immediately (`{"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}`, exit `0`).
 - `PreToolUse` + `run_command` -> `Bash` with `tool_input.command` and `tool_input.run_in_background` (`true` only when `IsDaemon` is boolean `true` or `WaitMsBeforeAsync` is an integer in `0..500`, rejecting negative numbers and booleans).
@@ -131,7 +133,7 @@ safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
         ]
       },
       {
-        "matcher": "invoke_subagent|run_command",
+        "matcher": "invoke_subagent|swarm|run_workflow|run_command",
         "hooks": [
           {
             "type": "command",
