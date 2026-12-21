@@ -814,8 +814,9 @@ def test_run_guard_transient_waitid_error_rechecks_only_for_cleanup(monkeypatch:
     assert killed == [checked[0]]
 
 
+@pytest.mark.parametrize("mode", ["proc", "no-proc", "proc-eperm", "non-linux"])
 def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     pid_file = tmp_path / "grandchild.pid"
     script = (
@@ -826,28 +827,91 @@ def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
         "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
         "sys.exit(0)\n"
     )
+    events: list[str] = []
+    real_kill_group = agyhook._kill_group
+    real_wait = subprocess.Popen.wait
 
     def broken_waitid(*_args: object) -> None:
         raise OSError(errno.EIO, "unexpected wait failure")
 
-    monkeypatch.setattr(os, "waitid", broken_waitid)
+    def recording_kill_group(pgid: int) -> None:
+        events.append("kill_group")
+        real_kill_group(pgid)
+
+    def recording_wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        events.append("wait")
+        return real_wait(self, timeout=timeout)
+
+    class _UnavailableProcPath:
+        def __init__(self, target: str) -> None:
+            self._target = target
+
+        def read_bytes(self) -> bytes:
+            if mode == "proc-eperm":
+                raise PermissionError(errno.EACCES, "Permission denied", self._target)
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", self._target)
+
+        def exists(self) -> bool:
+            return False
+
     gone = False
     try:
-        result = agyhook.run_guard((sys.executable, "-c", script, str(pid_file)), b"", timeout=5.0)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "waitid", broken_waitid)
+            mp.setattr(agyhook, "_kill_group", recording_kill_group)
+            mp.setattr(subprocess.Popen, "wait", recording_wait)
+            if mode in ("no-proc", "proc-eperm"):
+                mp.setattr(agyhook, "Path", _UnavailableProcPath)
+            elif mode == "non-linux":
+                mp.setattr(sys, "platform", "darwin")
+            result = agyhook.run_guard((sys.executable, "-c", script, str(pid_file)), b"", timeout=5.0)
         assert result.returncode is None
         assert result.exec_error and "waitid" in result.exec_error
         assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+        assert events[0] == "kill_group"
+        assert "wait" in events
         pid = int(pid_file.read_text(encoding="utf-8"))
         for _ in range(60):
             if _exited(pid):
                 gone = True
                 return
             time.sleep(0.05)
-        pytest.fail(f"grandchild pid {pid} survived persistent waitid error")
+        pytest.fail(f"grandchild pid {pid} survived persistent waitid error ({mode})")
     finally:
         if not gone and pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_run_guard_waitid_error_missing_proc_entry_when_proc_mounted_skips_kill_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux /proc check")
+    killed: list[int] = []
+
+    class _MountedMissingProcPath:
+        def __init__(self, target: str) -> None:
+            self._target = target
+
+        def read_bytes(self) -> bytes:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", self._target)
+
+        def exists(self) -> bool:
+            return self._target == "/proc/self/stat"
+
+    def broken_waitid(*_args: object) -> None:
+        raise OSError(errno.EIO, "unexpected wait failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "waitid", broken_waitid)
+        mp.setattr(agyhook, "Path", _MountedMissingProcPath)
+        mp.setattr(agyhook, "_kill_group", killed.append)
+        result = agyhook.run_guard((sys.executable, "-c", "pass"), b"", timeout=5.0)
+    assert result.returncode is None
+    assert result.exec_error and "waitid" in result.exec_error
+    assert agyhook.translate_pre_tool_result(result, silent_allow=True)["decision"] == "deny"
+    assert killed == []
 
 
 def test_run_guard_waitid_error_unverified_owner_fails_closed_without_kill_group(

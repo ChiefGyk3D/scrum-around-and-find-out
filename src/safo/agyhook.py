@@ -769,15 +769,19 @@ def _is_owned_group_leader(pid: int) -> bool:
     """Confirm `pid` is still our unreaped child process-group leader without reaping it.
 
     Used only for group cleanup when `os.waitid` fails with a non-ECHILD error (never to
-    authorize a guard result). On Linux, `/proc/<pid>/stat` stays readable for both running
-    children and unreaped zombies; matching ppid, pgrp, and sid confirms the PID has not been
-    reaped and reused by an unrelated process.
+    authorize a guard result). On Linux with `/proc`, `/proc/<pid>/stat` stays readable for
+    both running children and unreaped zombies; matching ppid, pgrp, and sid confirms direct
+    child ownership. When `/proc` is unavailable (unmounted, restricted, or non-Linux), fall
+    back to non-reaping POSIX `getpgid`/`getsid` checks; `run_guard` holds `SIGCHLD=SIG_DFL`
+    and has not reaped `pid`, so a non-ECHILD `waitid` failure preserves the PID/PGID
+    reservation until `proc.wait()` runs after `_kill_group`.
     """
     if sys.platform == "linux":
         try:
             data = Path(f"/proc/{pid}/stat").read_bytes()
         except FileNotFoundError:
-            return False
+            if Path("/proc/self/stat").exists():
+                return False
         except OSError:
             pass
         else:
@@ -795,10 +799,9 @@ def _is_owned_group_leader(pid: int) -> bool:
                 return False
             return ppid == os.getpid() and pgrp == pid and sid == pid
     try:
-        waited, _ = os.waitpid(pid, os.WNOHANG)
+        return os.getpgid(pid) == pid and os.getsid(pid) == pid
     except OSError:
         return False
-    return waited == 0
 
 
 def _wait_unreaped(pid: int, deadline: float) -> tuple[int | None, bool]:
