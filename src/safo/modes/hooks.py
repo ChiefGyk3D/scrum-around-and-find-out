@@ -608,6 +608,7 @@ def diagnostic(
     shown: str | None = None,
     deny: str = "",
     check_ms: int | None = None,
+    extra_warning: str = "",
 ) -> None:
     """Fixed visible warning plus a bounded enum-only record; no exception text or input values. The warning is written
     first; the record is best effort (see emit_then_persist). `shown` replaces the enum in the visible line only."""
@@ -629,6 +630,8 @@ def diagnostic(
         return
     record = log_record(when, "error", read_mode(ctx.env), None, False, "degraded", code, check_ms)
     warning = warning_for(code, event)  # names the cause; a probe notice never reads like a guard denial
+    if extra_warning:
+        warning += " " + extra_warning
     data: dict[str, Any] = {
         "systemMessage": warning,
         "hookSpecificOutput": {
@@ -1354,9 +1357,17 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(PROBE_USAGE)  # a usage line, not a fault: no log entry, so it cannot count toward degraded health
         return EXIT_OK
     code = "input-parse"
+    start_warning = ""
     try:
         payload = event_input(ctx)
         session = session_id(payload)
+        # Record the start even if configuration or probing later fails. Keep a single host response.
+        try:
+            from safo import contextrot
+
+            contextrot.record_start(ctx, payload)
+        except Exception:
+            start_warning = "SAFO context tracking degraded: could not record the session start."
         code = "config"
         doc = load_agents_for(ctx, args)
         code = "probe"
@@ -1383,13 +1394,19 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise ValueError("the session has no bound repository")
         code = "state-write"
         prune_state(folder, ctx.now.timestamp())
-        ctx.say(session_output(session_message(doc, state, runner_status(ctx.env))))
+        message = session_message(doc, state, runner_status(ctx.env))
+        if start_warning:
+            response = json.loads(session_output(f"{message} {start_warning}"))
+            response["systemMessage"] = start_warning
+            ctx.say(json.dumps(response))
+        else:
+            ctx.say(session_output(message))
     except OversizeEvent:
-        diagnostic(ctx, "input-oversize", "SessionStart")
+        diagnostic(ctx, "input-oversize", "SessionStart", extra_warning=start_warning)
     except TimeoutError:
-        diagnostic(ctx, "timeout" if code == "input-parse" else code, "SessionStart")
+        diagnostic(ctx, "timeout" if code == "input-parse" else code, "SessionStart", extra_warning=start_warning)
     except Exception:
-        diagnostic(ctx, code, "SessionStart")
+        diagnostic(ctx, code, "SessionStart", extra_warning=start_warning)
     return EXIT_OK
 
 

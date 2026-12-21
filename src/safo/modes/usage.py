@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""usage: what each agent has used and has left, from local meters only. Read-only; nothing leaves the machine."""
+"""usage: what each agent has used and has left, from local meters only. Also reset saved usage maxima."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import datetime as dt
 import json
 from typing import Any
 
-from safo import outcomes
+from safo import highwater, outcomes
 from safo.agentsfile import Endpoint
 from safo.bounded import month as valid_month
 from safo.context import LocalContext
@@ -17,6 +17,18 @@ from safo.localfiles import add_agents_arguments, agents_path, load_agents_for, 
 from safo.meters import Meters, as_json, collect
 from safo.meters.codex import CodexUsage
 from safo.modes import LocalMode, register_local
+
+_REPORT_DEFAULTS = {
+    "days": 7.0,
+    "month": "",
+    "log": "",
+    "agents": "",
+    "agents_local": "",
+    "json": False,
+    "billing": False,
+    "no_local": False,
+    "report": False,
+}
 
 
 def _reset(epoch: int | None) -> str:
@@ -75,6 +87,28 @@ def text(m: Meters, days: float, month: str) -> list[str]:
 
 
 def run(ctx: LocalContext, args: argparse.Namespace) -> int:
+    if args.usage_action == "reset-highwater":
+        if ctx.dry_run:
+            raise ConfigError("reset-highwater does not support --dry-run")
+        for name in _REPORT_DEFAULTS:
+            if getattr(args, name) is not None:
+                raise ConfigError(f"reset-highwater does not support --{name.replace('_', '-')}")
+        if args.pool and len(args.pool) > 1:
+            raise ConfigError("reset-highwater accepts --pool only once")
+        try:
+            removed = highwater.reset_highwater(
+                highwater.default_path(ctx.env).parent,
+                pool=args.pool[0] if args.pool else None,
+                window=args.window,
+                all_pools=args.all,
+            )
+        except (OSError, ValueError, ConfigError) as exc:
+            raise ConfigError(f"cannot reset usage history: {exc}") from exc
+        ctx.say(f"{removed} removed from usage high-water history")
+        return EXIT_OK
+    for name, default in _REPORT_DEFAULTS.items():
+        if getattr(args, name) is None:
+            setattr(args, name, default)
     month = args.month or ctx.now.strftime("%Y-%m")
     try:
         valid_month(month)
@@ -146,9 +180,16 @@ def _avg(value: float | None) -> str:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    reset = parser.add_subparsers(dest="usage_action").add_parser(
+        "reset-highwater", allow_abbrev=False, help="clear saved usage maxima for a pool or all pools"
+    )
+    scope = reset.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--pool", action="append", help="exact pool name (once)")
+    scope.add_argument("--all", action="store_true", help="clear every pool and window")
+    reset.add_argument("--window", choices=("weekly", "five_hour"), help="limit --pool to one window")
     add_agents_arguments(parser)
-    parser.add_argument("--days", type=float, default=7.0, help="the window for Codex sessions and Claude transcripts")
-    parser.add_argument("--month", default="", help="YYYY-MM for Copilot and --report (default: this month)")
+    parser.add_argument("--days", type=float, help="the window for Codex sessions and Claude transcripts")
+    parser.add_argument("--month", help="YYYY-MM for Copilot and --report (default: this month)")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument(
         "--billing", action="store_true", help="also try the billing read for exact Copilot premium requests"
@@ -156,8 +197,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-local", action="store_true", help="do not probe the local LLM endpoints")
     parser.add_argument("--report", action="store_true", help="summarise the outcomes log for the month instead")
     parser.add_argument(
-        "--log", default="", help="the outcomes log (default: $SAFO_OUTCOMES, else ~/.local/state/safo/outcomes.jsonl)"
+        "--log", help="the outcomes log (default: $SAFO_OUTCOMES, else ~/.local/state/safo/outcomes.jsonl)"
     )
+    # Distinguish omitted options from explicit defaults such as --days 7 before a reset.
+    parser.set_defaults(**dict.fromkeys(_REPORT_DEFAULTS))
 
 
-register_local(LocalMode("usage", "what each agent has used and has left (local, read-only)", add_arguments, run))
+register_local(LocalMode("usage", "what each agent has used and has left (local)", add_arguments, run))
