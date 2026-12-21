@@ -2225,3 +2225,117 @@ def test_r2_03_percent_encoded_secret_reflection_blocked_in_body_and_headers(
             assert r_hdr["ok"] is True
             assert "content-type" not in r_hdr["headers"]
             assert encoded_form not in json.dumps(r_hdr)
+
+
+# -- 14. Daybreak Round-3 Security Regression Test (R3-01) ----------------------------------------------------
+
+
+def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove conn.request() is serialized with egress_result failure under _audit_lock (zero check-to-send gap)."""
+    real_append = audit_chain.append
+    real_request = egress_broker._PinnedHTTPConnection.request
+    request_calls = 0
+    req_lock = threading.Lock()
+    b_dialed = threading.Event()
+    a_in_result = threading.Event()
+
+    def _counting_request(self: Any, *args: Any, **kwargs: Any) -> None:
+        with req_lock:
+            nonlocal request_calls
+            request_calls += 1
+        real_request(self, *args, **kwargs)
+
+    def _synchronized_fail_result(
+        ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None
+    ) -> Any:
+        if event == "egress_result":
+            # Hold _audit_lock while Request B reaches the pre-send lock acquisition after connect().
+            a_in_result.set()
+            assert b_dialed.wait(timeout=3.0)
+            time.sleep(0.05)
+            raise audit_chain.AuditChainError("simulated closing audit failure")
+        return real_append(ledger_path, event, actor, detail)
+
+    monkeypatch.setattr(egress_broker._PinnedHTTPConnection, "request", _counting_request)
+    monkeypatch.setattr(audit_chain, "append", _synchronized_fail_result)
+
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile="k", max_in_flight=2)
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: "r3-01-cred-value", prefix="Bearer ")}
+        dial_count = 0
+        dial_lock = threading.Lock()
+
+        def _tracking_dial(ip: str, port: int, timeout: float) -> socket.socket:
+            nonlocal dial_count
+            sock = socket.create_connection((ip, port), timeout=timeout)
+            with dial_lock:
+                dial_count += 1
+                idx = dial_count
+            if idx == 2:
+                # Signal once Request B has connected and is about to enter the _audit_lock send gate.
+                assert a_in_result.wait(timeout=3.0)
+                b_dialed.set()
+            return sock
+
+        with EgressBroker(
+            run_id="run-r3-01",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+            dial=_tracking_dial,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            replies: dict[str, dict[str, Any]] = {}
+            b_attempted = threading.Event()
+            orig_attempt = broker._append_attempt_serialized
+            att_count = 0
+            att_lock = threading.Lock()
+
+            def _track_attempt(detail: dict[str, Any]) -> bool:
+                nonlocal att_count
+                ok = orig_attempt(detail)
+                with att_lock:
+                    att_count += 1
+                    idx = att_count
+                if idx == 2:
+                    b_attempted.set()
+                return ok
+
+            monkeypatch.setattr(broker, "_append_attempt_serialized", _track_attempt)
+
+            def _req_a() -> None:
+                replies["a"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            def _req_b() -> None:
+                replies["b"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            ta = threading.Thread(target=_req_a)
+            ta.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            tb = threading.Thread(target=_req_b)
+            tb.start()
+            assert b_attempted.wait(timeout=3.0)
+
+            # Release Request A -> enters egress_result (holding _audit_lock) -> B connects & waits on _audit_lock
+            # -> A fails & sets _audit_halted -> B wakes, sees _audit_halted, and NEVER invokes conn.request().
+            upstream.gate.set()
+            ta.join(timeout=4.0)
+            tb.join(timeout=4.0)
+
+            assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
+            assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
+            assert request_calls == 1
+            assert len(upstream.requests) == 1

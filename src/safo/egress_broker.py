@@ -1814,8 +1814,7 @@ class EgressBroker:
                 return False
 
     def _append_result_serialized(self, detail: dict[str, Any]) -> bool:
-        """Append egress_result under _audit_lock; set _audit_halted atomically on failure and cancel active calls."""
-        failed = False
+        """Append egress_result under _audit_lock; on failure set _audit_halted and cancel active calls atomically."""
         with self._audit_lock:
             if self._audit_halted.is_set():
                 return False
@@ -1824,10 +1823,8 @@ class EgressBroker:
                 return True
             except Exception:
                 self._audit_halted.set()
-                failed = True
-        if failed:
-            self._cancel_active_calls()
-        return False
+                self._cancel_active_calls()
+                return False
 
     def _run_bounded_call(
         self,
@@ -2337,8 +2334,6 @@ class EgressBroker:
 
         try:
             conn.connect()
-            if self._audit_halted.is_set():
-                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             read_deadline = min(self._clock() + endpoint.read_timeout_s, total_deadline)
             left = read_deadline - self._clock()
             if left <= 0 or late.is_set() or self._stopping.is_set():
@@ -2346,9 +2341,14 @@ class EgressBroker:
             if conn.sock is not None:
                 conn.sock.settimeout(left)
 
-            if self._audit_halted.is_set():
-                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
-            conn.request(method, target, body=body if body else None, headers=outbound_headers)
+            # Atomically verify audit health and dispatch the HTTP request under _audit_lock so a concurrent
+            # egress_result failure cannot transition _audit_halted between check and send (R3-01).
+            with self._audit_lock:
+                if self._audit_halted.is_set():
+                    return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
+                if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline:
+                    raise TimeoutError("upstream read deadline exceeded")
+                conn.request(method, target, body=body if body else None, headers=outbound_headers)
             resp = conn.getresponse()
             status = int(resp.status)
             safe_headers = _scrub_response_headers(resp.getheaders(), active_secret=active_secret)
