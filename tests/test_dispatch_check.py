@@ -395,3 +395,18 @@ def test_a_planted_tool_on_the_callers_path_never_runs_or_decides(home: Path, tm
     assert not marker.exists()
     assert not any(path.startswith(str(plant)) for path in seen)
     assert str(plant) not in SAFE_PATH
+
+
+@pytest.mark.parametrize(("client", "model"), [("codex", "gpt-6-sol"), ("claude", "sonnet")])
+def test_readonly_issue_marker_never_exempts_cli_wrappers(home: Path, client: str, model: str) -> None:
+    brief = (
+        "issue: n/a - read-only inspection\n"
+        "subagent_type: Explore\n"
+        "TypeName: research\n"
+        "local-llm: n/a - inspection\n"
+        "research: n/a - repo only\n"
+        "Inspect the repository.\n"
+    )
+    code, err = run(home, brief, client=client, model=model)
+    assert code == 2
+    assert "issue" in err.lower()

@@ -12,6 +12,12 @@
       "companions": ["tests/test_guard*.py", "tests/test_hooks*.py"]
     },
     {
+      "name": "geminibrief",
+      "guards": ["src/safo/geminibrief.py"],
+      "companions": ["tests/test_gemini*.py"],
+      "corpus": {"path": "tests/fixtures/gemini_corpus.json", "kind": "json-cases", "key": "entries", "floor": 151}
+    },
+    {
       "name": "pace-guard",
       "guards": ["src/safo/pace_guard.py"],
       "companions": ["tests/test_pace*.py"]

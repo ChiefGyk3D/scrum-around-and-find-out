@@ -309,6 +309,7 @@ def valid_record(row: Any) -> bool:
         "weaker_than_enrolled",
         "replay_refused",
         "outage_exception",
+        "read_only_issue_exempt",
     }
     if not isinstance(row, dict) or not keys <= set(row) or set(row) - keys - optional:
         return False
@@ -335,7 +336,13 @@ def valid_record(row: Any) -> bool:
         return False
     if any(
         key in row and type(row[key]) is not bool
-        for key in ("downgrade_blocked", "weaker_than_enrolled", "replay_refused", "outage_exception")
+        for key in (
+            "downgrade_blocked",
+            "weaker_than_enrolled",
+            "replay_refused",
+            "outage_exception",
+            "read_only_issue_exempt",
+        )
     ):
         return False
     if "override" in row and type(row["override"]) is not bool:

@@ -951,6 +951,111 @@
    "expect": "deny",
    "why": "one literal and one expanded assignment of the same name (review 4)",
    "text": "N=ok\nN=$(echo safo)\n$N gemini ask --model m --prompt-file p\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1211-dot-gemini-path-with-safo",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "Antigravity ~/.gemini path with apostrophe and safo command is not a Gemini invocation (#1211)",
+   "text": "Read Antigravity's ~/.gemini/antigravity-cli/brain/3184cfc8/plan.md and run safo audit.\nbash -c \"safo audit\"\nask if unsure.\n"
+  },
+  {
+   "id": "b-allow-1211-dot-gemini-path-home-var-and-func",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "absolute and home .gemini config paths beside python -c and safo are not a Gemini invocation (#1211)",
+   "text": "Check /home/user/.gemini/config/rules.md and ~/.gemini.\npython3 -c \"print(1)\"\nFix safo paid bug.\n"
+  },
+  {
+   "id": "b-allow-1211-unicode-emdash-with-safo",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "non-concealing unicode escape literal (em dash) in prose with safo and ask is allowed (#1211)",
+   "text": "Never use \\u2014 in safo output.\nForbid \\u2014 and ask the user if unclear.\n"
+  },
+  {
+   "id": "b-allow-1211-python-dict-spaced-with-options",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "spaced Python dict literals beside safo, ask, and --paid are not shell brace expansions (#1211)",
+   "text": "In safo, return {\"ok\": True, \"count\": 1} and ask if needed.\nPass {\"a\": 1, \"b\": 2} with --paid.\n"
+  },
+  {
+   "id": "b-allow-1211-python-dict-compact-with-options",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "compact standalone JSON/Python dict literals beside --cap and --paid are not shell brace expansions (#1211)",
+   "text": "Config {\"a\":1,\"b\":2} --cap 1\nExample {'paid':True,'cap':1} --paid\n"
+  },
+  {
+   "id": "b-allow-1211-combined-antigravity-brief",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "Antigravity brief combining ~/.gemini path, Python dict literal, safo, and em-dash escape (#1211)",
+   "text": "Read ~/.gemini/antigravity-cli/brain/abc123/scratch/out.md\nReturn {\"status\": \"ok\", \"items\": [1, 2]} from safo.\nNever emit \\u2014 in output.\n"
+  },
+  {
+   "id": "b-deny-1211-safo-gemini-hyphen-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "hyphenated safo-gemini paid command invocation stays blocked (#1211)",
+   "text": "safo-gemini ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-safo-gemini-hyphen-no-public",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "hyphenated safo-gemini ask without public material line stays blocked (#1211)",
+   "text": "safo-gemini ask --model m --prompt-file p.md\n"
+  },
+  {
+   "id": "b-deny-1211-safo-gemini-quoted-splice",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "quote-spliced safo-gemini invocation stays blocked fail-closed (#1211)",
+   "text": "safo-'gemini' ask --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-dot-gemini-path-beside-real-call",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "dot-gemini path does not mask a real paid wrapper command in the same brief (#1211)",
+   "text": "Read ~/.gemini/antigravity-cli/brain/abc123/prompt.md\n{WRAP} ask --paid --model m --prompt-file ~/.gemini/antigravity-cli/brain/abc123/prompt.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-ascii-unicode-escape-beside-emdash",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "ASCII unicode escape beside a benign em-dash escape stays blocked (#1211)",
+   "text": "No \\u2014 in output.\nprintf '\\u0073afo' ask\n"
+  },
+  {
+   "id": "b-deny-1211-dict-smuggled-brace-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "brace expansion disguised with a dict-like first item stays blocked (#1211)",
+   "text": "{\"a\":1,--paid} --cap 1\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-compact-dict-at-command-position",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "unspaced compact dict word at command position brace-expands in bash and stays blocked beside --paid (#1211)",
+   "text": "{\"a\":1,\"b\":2} --paid\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-safo-gemini-brace-prefix-free",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "brace-spliced prefix before -gemini stays blocked even without --paid (#1211)",
+   "text": "sa{f,}o-gemini ask --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1211-brace-escaped-space-after-comma",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "bash-valid brace list with escaped space after comma stays blocked beside --paid (#1211)",
+   "text": "{a,\\ b,c} --paid\n{PUBLIC}\n"
   }
  ]
 }

@@ -44,7 +44,7 @@ from safo.errors import ConfigError
 from safo.trust import ReadFailedError, TooLargeError, read_trusted_regular_file
 
 WEEK_SECONDS = 7 * 24 * 3600
-STALE_SECONDS = 30 * 60
+STALE_SECONDS = highwater.STALE_SECONDS
 FUTURE_SKEW_SECONDS = 5 * 60
 LOCK_WAIT_SECONDS = 0.25
 STEP_DOWN_GAP_SECONDS = 10 * 60
@@ -156,21 +156,19 @@ def _num(value: object) -> float | None:
     return float(value)
 
 
-def _latest(data: object, labels: tuple[str, ...]) -> tuple[Mapping[str, Any] | None, float | None]:
+def _latest(data: object, labels: tuple[str, ...]) -> tuple[Mapping[str, Any] | None, float | None, float | None]:
     """Select by capture time before consulting history, including document-level timestamps."""
     if not isinstance(data, Mapping) or not isinstance(data.get("windows"), Sequence):
-        return None, None
-    captured = _num(data.get("captured_at"))
-    latest = stamp = None
+        return None, None, None
+    captured = bounded.number(data.get("captured_at"))
+    latest = stamp = capture = None
     for row in data["windows"]:
         if not isinstance(row, Mapping) or row.get("label") not in labels:
             continue
-        when = _num(row.get("captured_at"))
-        if when is None:
-            when = captured
+        when, evidence = highwater.window_times(row.get("captured_at"), captured)
         if when is not None and (stamp is None or when > stamp):
-            latest, stamp = row, when
-    return latest, stamp
+            latest, stamp, capture = row, when, evidence
+    return latest, stamp, capture
 
 
 _WEEKLY = ("wk", "weekly")
@@ -179,12 +177,14 @@ _WEEKLY = ("wk", "weekly")
 def _apply_history(data: object, directory: Path, now: float, persist: bool) -> None:
     """Adjust just the selected fresh rows in the private copy loaded from disk."""
     for field, labels in (("weekly", _WEEKLY), ("five_hour", ("5h", "5hr", "five_hour"))):
-        row, stamp = _latest(data, labels)
+        row, stamp, capture = _latest(data, labels)
         if not isinstance(row, dict) or stamp is None or not -FUTURE_SKEW_SECONDS <= now - stamp <= STALE_SECONDS:
             continue
         used, reset = _num(row.get("used_percent")), _num(row.get("resets_at"))
         if used is not None and reset is not None and now < reset <= now + WEEK_SECONDS:
-            row["used_percent"] = highwater.clamp(directory, "claude-code", field, used, reset, now, persist=persist)
+            row["used_percent"] = highwater.clamp(
+                directory, "claude-code", field, used, reset, now, persist=persist, captured_at=capture
+            )
 
 
 def _raw_mode(pace: float, used: float, elapsed: float, any_full: bool) -> str:
@@ -222,7 +222,7 @@ def _unknown(reason: str, age: float | None = None) -> Decision:
 def decide(data: object, now: float, state: Mapping[str, Any] | None = None) -> tuple[Decision, dict[str, Any]]:
     """Pure: the cache content, the time and the saved state in; the decision and the new state out."""
     state = dict(state or {})
-    row, captured = _latest(data, _WEEKLY)
+    row, captured, _ = _latest(data, _WEEKLY)
     if row is None:
         return _unknown("no-weekly-row"), state
     resets, used = _num(row.get("resets_at")), _num(row.get("used_percent"))
@@ -281,11 +281,7 @@ def default_cache_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def default_state_path(env: Mapping[str, str] | None = None) -> Path:
-    values = os.environ if env is None else env
-    given = values.get("XDG_STATE_HOME", "")
-    home = Path(values.get("HOME", str(Path.home())))
-    base = Path(given) if given and Path(given).is_absolute() else home / ".local" / "state"
-    return base / "safo" / "pace-mode.json"
+    return highwater.default_path(env).with_name("pace-mode.json")
 
 
 def read_json_reason(path: Path) -> tuple[object, str | None]:
@@ -464,6 +460,11 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
         "--allow-kimi",
         action="store_true",
         help="opt in to Kimi pool eligibility for public data only (default: disabled)",
+    )
+    parser.add_argument(
+        "--allow-subq",
+        action="store_true",
+        help="report SubQ eligibility for public mechanical work when no pool is available (no paid dispatch)",
     )
     parser.add_argument(
         "--local-available",

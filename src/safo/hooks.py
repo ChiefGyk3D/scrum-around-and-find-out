@@ -543,6 +543,7 @@ class Verdict:
     gate_block_deny: bool = False
     gate_evaluated: bool = False
     outage_exception: bool = False
+    read_only_issue_exempt: bool = False
 
     @property
     def override_digest(self) -> str | None:
@@ -1057,14 +1058,35 @@ def check_dispatch(
             "Give one specific reason, such as quality: user-facing copy or mechanical: one-line correction. "
             "An outage exception requires a confirmed outage and timestamp."
         )
+    read_only_issue_exempt = False
     if resolve is not None and not tracking.exempt(
         bound_repo if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
-        broken = tracking.check(prompt, resolve, set(hooks.tracking_repos))
-        if broken:
-            rules.append(broken[0])
-            reasons.append("no hidden work: " + broken[1])
+        # Read-only exemption is gated strictly on the trusted tool-call envelope's subagent_type (exact-case
+        # client-scoped built-in allowlist, never prompt text; config may only narrow it) and never applies to
+        # multi-agent workflow scripts (extra_models) or unknown clients.
+        builtin_ro = tracking.default_read_only_types(client)
+        ro_types: tuple[str, ...] = (
+            builtin_ro
+            if hooks.read_only_subagent_types is None
+            else tuple(kind for kind in hooks.read_only_subagent_types if kind in builtin_ro)
+        )
+        subagent = None if "extra_models" in tool_input else tool_input.get("subagent_type")
+        if tracking.read_only_exempt(prompt, subagent, ro_types, hooks.read_only_issue_marker):
+            read_only_issue_exempt = True
+        else:
+            broken = tracking.check(
+                prompt,
+                resolve,
+                set(hooks.tracking_repos),
+                subagent_type=subagent,
+                read_only_types=ro_types,
+                read_only_marker=hooks.read_only_issue_marker,
+            )
+            if broken:
+                rules.append(broken[0])
+                reasons.append("no hidden work: " + broken[1])
     for rule, why in research_findings(hooks, prompt, tool_input.get("subagent_type")):
         rules.append(rule)
         reasons.append(why)
@@ -1211,6 +1233,7 @@ def check_dispatch(
         block_deny,
         True,
         outage_exception,
+        read_only_issue_exempt,
     )
 
 
@@ -1327,6 +1350,8 @@ def log_record(
     if verdict:
         if verdict.outage_exception:
             record["outage_exception"] = True
+        if verdict.read_only_issue_exempt:
+            record["read_only_issue_exempt"] = True
         if verdict.replay_refused:
             record["replay_refused"] = True
         if verdict.downgrade_blocked:
