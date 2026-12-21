@@ -875,8 +875,11 @@ def test_is_read_only_subagent_requires_exact_ascii_allowlist_match(subagent_typ
     assert tracking.is_read_only_subagent(subagent_type, ("Explore", "research")) is allowed
 
 
-@pytest.mark.parametrize("forbidden", ["self", "implementer", "generalist", "general-purpose", "fork", "SELF"])
-def test_is_read_only_subagent_never_allows_known_write_capable_types_even_if_listed(forbidden: str) -> None:
+@pytest.mark.parametrize(
+    "forbidden",
+    ["self", "implementer", "generalist", "general-purpose", "fork", "SELF", "custom-helper", "audit-reader"],
+)
+def test_is_read_only_subagent_never_allows_non_builtin_types_even_if_listed(forbidden: str) -> None:
     assert not tracking.is_read_only_subagent(forbidden, (forbidden,))
 
 
@@ -1065,14 +1068,57 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     )
     assert "no-issue" in bad.rules and bad.read_only_issue_exempt is False
 
-    # Known write-capable types, invalid identifiers, duplicates, and bad markers are refused.
+    # Narrowing to [Explore] allows Explore on Claude Code and disables research on Antigravity.
+    narrow = agents_dict()
+    narrow["hooks"] = {"read_only_subagent_types": ["Explore"]}
+    doc_narrow = parse_agents(narrow)
+    ok_narrow = check_dispatch(
+        doc_narrow,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        True,
+        resolve,
+    )
+    assert ok_narrow.rules == () and ok_narrow.read_only_issue_exempt is True
+    denied_agy = check_dispatch(
+        doc_narrow,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "research"},
+        True,
+        resolve,
+        client="antigravity-cli",
+    )
+    assert "no-issue" in denied_agy.rules and denied_agy.read_only_issue_exempt is False
+
+    # Listing both built-ins still intersects by client (cross-client Explore on Antigravity stays denied).
+    both = agents_dict()
+    both["hooks"] = {"read_only_subagent_types": ["Explore", "research"]}
+    doc_both = parse_agents(both)
+    cross_agy = check_dispatch(
+        doc_both,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "flash", "subagent_type": "Explore"},
+        True,
+        resolve,
+        client="antigravity-cli",
+    )
+    assert "no-issue" in cross_agy.rules and cross_agy.read_only_issue_exempt is False
+    cross_claude = check_dispatch(
+        doc_both,
+        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "research"},
+        True,
+        resolve,
+    )
+    assert "no-issue" in cross_claude.rules and cross_claude.read_only_issue_exempt is False
+
+    # Custom/runtime-definable, write-capable, case-mismatched, invalid, and duplicate entries are refused (1209-1).
     for bad_type in (
+        "custom-helper",
         "self",
         "SELF",
         "implementer",
         "generalist",
         "general-purpose",
         "fork",
+        "explore",
+        "Research",
         "Explore ",
         "r\u0435search",
     ):
@@ -1082,7 +1128,7 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
             parse_agents(d)
 
     dup = agents_dict()
-    dup["hooks"] = {"read_only_subagent_types": ["Explore", "explore"]}
+    dup["hooks"] = {"read_only_subagent_types": ["Explore", "Explore"]}
     with pytest.raises(ConfigError, match=r"hooks\.read_only_subagent_types"):
         parse_agents(dup)
 

@@ -750,7 +750,7 @@ def test_run_workflow_script_path_is_read_safely(tmp_path: Path, monkeypatch: py
     assert run_workflow(ScriptPath=str(cyber.resolve())).kind == "unknown"
 
 
-@pytest.mark.parametrize("name", ["research", "Research", "Explore", "explore", " research ", 7])
+@pytest.mark.parametrize("name", ["research", "Research", "Explore", "explore", " research ", "r\u0435search", 7])
 def test_define_subagent_rejects_reserved_readonly_names(name: object) -> None:
     assert action(pre_tool_fixture("define_subagent", {"Name": name, "EnableWriteTools": True})).kind == "unknown"
 

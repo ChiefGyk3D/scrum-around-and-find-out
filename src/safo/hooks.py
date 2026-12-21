@@ -876,16 +876,13 @@ def check_dispatch(
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
         # Read-only exemption is gated strictly on the trusted tool-call envelope's subagent_type (exact-case
-        # allowlist, never prompt text) and never applies to multi-agent workflow scripts (extra_models) or unknown
-        # clients.
+        # client-scoped built-in allowlist, never prompt text; config may only narrow it) and never applies to
+        # multi-agent workflow scripts (extra_models) or unknown clients.
+        builtin_ro = tracking.default_read_only_types(client)
         ro_types: tuple[str, ...] = (
-            ()
-            if client not in tracking.READ_ONLY_ENVELOPE_CLIENTS
-            else (
-                hooks.read_only_subagent_types
-                if hooks.read_only_subagent_types is not None
-                else tracking.default_read_only_types(client)
-            )
+            builtin_ro
+            if hooks.read_only_subagent_types is None
+            else tuple(kind for kind in hooks.read_only_subagent_types if kind in builtin_ro)
         )
         subagent = None if "extra_models" in tool_input else tool_input.get("subagent_type")
         if tracking.read_only_exempt(prompt, subagent, ro_types, hooks.read_only_issue_marker):

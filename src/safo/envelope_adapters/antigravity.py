@@ -492,7 +492,9 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
         if args_malformed:
             return Action(event="pre_action", kind="unknown", cwd=cwd)
         name = args.get("Name")
-        if name is not None and (not isinstance(name, str) or name.strip().lower() in ("research", "explore")):
+        if name is not None and (
+            not isinstance(name, str) or not name.isascii() or name.strip().lower() in ("research", "explore")
+        ):
             return Action(event="pre_action", kind="unknown", cwd=cwd)
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):

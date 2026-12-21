@@ -37,40 +37,20 @@ LOOKUP_TIMEOUT_SECONDS = 5
 ISSUE_URL = re.compile(r"https://[^/\s]+/[^/\s]+/[^/\s]+/(issues|pull)/[0-9]+")
 
 # Mechanically read-only subagent types per client (matched strictly, exact case, ASCII-only, against the trusted
-# tool-call envelope's `subagent_type` / `TypeName`). Never inferred from prompt text.
+# tool-call envelope's `subagent_type` / `TypeName`). Never inferred from prompt text and never widened by config:
+# `hooks.read_only_subagent_types` may only narrow this built-in cohort (or set `[]` to disable).
 DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT: Mapping[str, tuple[str, ...]] = {
     "claude-code": ("Explore",),
     "antigravity-cli": ("research",),
 }
 READ_ONLY_ENVELOPE_CLIENTS: frozenset[str] = frozenset(DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT)
-DEFAULT_READ_ONLY_SUBAGENT_TYPES: tuple[str, ...] = ("Explore", "research")
+DEFAULT_READ_ONLY_SUBAGENT_TYPES: tuple[str, ...] = tuple(
+    kind for types in DEFAULT_READ_ONLY_SUBAGENT_TYPES_BY_CLIENT.values() for kind in types
+)
 DEFAULT_READ_ONLY_ISSUE_MARKER = "issue: n/a -"
 DEFAULT_READ_ONLY_ISSUE_EXAMPLE = "issue: n/a - read-only inspection"
 MIN_READ_ONLY_REASON_CHARS = 4
 MIN_READ_ONLY_REASON_ALNUM = 3
-SUBAGENT_TYPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
-# Known write-capable or shell-capable built-in subagent types: never eligible for read-only issue exemption even if
-# misconfigured (compared case-insensitively as defense in depth).
-FORBIDDEN_READ_ONLY_SUBAGENT_TYPES: frozenset[str] = frozenset(
-    {
-        "self",
-        "implementer",
-        "generalist",
-        "general-purpose",
-        "fork",
-        "transcriber",
-        "image-generator",
-        "claude",
-        "cloud-engineer",
-        "devops-engineer",
-        "codex:codex-rescue",
-        "ollama:ollama-rescue",
-        "impeccable:impeccable-asset-producer",
-        "impeccable:impeccable-documenter",
-        "impeccable:impeccable-manual-edit-applier",
-        "statusline-setup",
-    }
-)
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 
 State = Literal["open", "closed", "missing", "pull_request", "error"]
@@ -118,14 +98,12 @@ def is_read_only_subagent(
     subagent_type: object,
     allowed_types: Collection[str] = DEFAULT_READ_ONLY_SUBAGENT_TYPES,
 ) -> bool:
-    """True only when the envelope's `subagent_type` is an exact, ASCII, case-sensitive match in `allowed_types`
-    and not a known write-capable subagent type. Empty, missing, non-string, padded, case-mismatched, or non-ASCII
-    values fail closed."""
+    """True only when the envelope's `subagent_type` is an exact, ASCII, case-sensitive match in both the built-in
+    host-enforced read-only cohort and `allowed_types`. Custom, runtime-definable, empty, missing, non-string, padded,
+    case-mismatched, or non-ASCII values always fail closed."""
     if not isinstance(subagent_type, str) or not subagent_type or not subagent_type.isascii():
         return False
-    if SUBAGENT_TYPE_ID.fullmatch(subagent_type) is None:
-        return False
-    if subagent_type.lower() in FORBIDDEN_READ_ONLY_SUBAGENT_TYPES:
+    if subagent_type not in DEFAULT_READ_ONLY_SUBAGENT_TYPES:
         return False
     return any(isinstance(entry, str) and entry == subagent_type for entry in allowed_types)
 

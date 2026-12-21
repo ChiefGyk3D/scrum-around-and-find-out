@@ -46,9 +46,9 @@ issue: ChiefGyk3D/example#123
   mode denies, and the decision is still written before the host gives up.
 - **Mechanically read-only subagent inspection (#1209).** Questions, read-only inspection, and in-session audits do not
   require an issue or board card (acting on findings still does). A dispatch whose trusted tool-call envelope
-  `subagent_type` / `TypeName` is an exact, ASCII, case-sensitive match in the client's read-only allowlist (`Explore`
-  in Claude Code, `research` in Antigravity by default; configurable via `hooks.read_only_subagent_types`, or `[]` to
-  disable) may pass with an explicit own-line marker outside fenced code blocks:
+  `subagent_type` / `TypeName` is an exact, ASCII, case-sensitive match in the client's built-in host-enforced
+  read-only cohort (`Explore` in Claude Code, `research` in Antigravity) may pass with an explicit own-line marker
+  outside fenced code blocks:
 
   ```
   issue: n/a - read-only inspection
@@ -56,13 +56,13 @@ issue: ChiefGyk3D/example#123
 
   The guard records `"read_only_issue_exempt": true` in `log.jsonl` (never prompt text). Prompt text alone can never
   grant this exemption: write-capable subagents (`self`, `implementer`, `generalist`, `general-purpose`, `fork`, etc.),
-  missing/empty/case-mismatched/unlisted `subagent_type` values, multi-agent workflow scripts (`run_workflow` /
-  `extra_models`), and CLI wrappers (`safo dispatch-check`, `safo-codex-run`, `safo-agy-run`, `safo-claude-run`) always
-  fail closed and require a verified open `issue: owner/repo#N` (or `KEY-N`). An allowlisted read-only subagent that
-  omits both an issue reference and the explicit marker, or that cites a concrete issue alongside the marker, also goes
-  through the strict check. Known write-capable subagent types are refused in `hooks.read_only_subagent_types`, and
-  configured entries should only name built-in or host-enforced read-only subagent types that the model cannot redefine
-  at runtime.
+  custom or runtime-definable subagent types, missing/empty/case-mismatched/unlisted `subagent_type` values,
+  multi-agent workflow scripts (`run_workflow` / `extra_models`), and CLI wrappers (`safo dispatch-check`,
+  `safo-codex-run`, `safo-agy-run`, `safo-claude-run`) always fail closed and require a verified open
+  `issue: owner/repo#N` (or `KEY-N`). An allowlisted read-only subagent that omits both an issue reference and the
+  explicit marker, or that cites a concrete issue alongside the marker, also goes through the strict check. In
+  `agents.yaml`, `hooks.read_only_subagent_types` may only narrow the built-in cohort (for example `[Explore]` or `[]`
+  to disable completely) and can never widen it to custom subagent types.
 - Nothing is exempt by default. A repository can opt out, deliberately, in `agents.yaml`:
 
   ```yaml

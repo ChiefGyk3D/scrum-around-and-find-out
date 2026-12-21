@@ -237,9 +237,9 @@ class Hooks:
     tracking_exempt_repos: tuple[str, ...] = ()
     # owner/name of repositories whose issues a brief may cite, besides the session's own repository (its origin remote)
     tracking_repos: tuple[str, ...] = ()
-    # Exact-case allowlist of mechanically read-only subagent types eligible for `read_only_issue_marker`.
-    # None uses the client-scoped built-in defaults (`Explore` in Claude Code, `research` in Antigravity).
-    # Set `[]` in agents.yaml to disable read-only issue exemptions completely.
+    # Exact-case subset of built-in mechanically read-only subagent types (`Explore`, `research`) eligible for
+    # `read_only_issue_marker`. None uses the client-scoped built-in defaults (`Explore` in Claude Code, `research`
+    # in Antigravity). Config may only narrow this cohort (or set `[]` to disable); it can never widen it.
     read_only_subagent_types: tuple[str, ...] | None = None
     # Audited own-line marker prefix (followed by a substantive reason) required on read-only dispatches.
     read_only_issue_marker: str = tracking.DEFAULT_READ_ONLY_ISSUE_MARKER
@@ -471,24 +471,16 @@ def _hooks(r: Reader, value: object) -> Hooks:
     if "read_only_subagent_types" in m:
         raw_ro = _strings(r, m["read_only_subagent_types"], "hooks.read_only_subagent_types")
         seen_ro: set[str] = set()
+        allowed_cohort = ", ".join(tracking.DEFAULT_READ_ONLY_SUBAGENT_TYPES)
         for i, name in enumerate(raw_ro):
-            if not name.isascii() or tracking.SUBAGENT_TYPE_ID.fullmatch(name) is None:
+            if not name.isascii() or name not in tracking.DEFAULT_READ_ONLY_SUBAGENT_TYPES:
                 raise r.fail(
                     f"hooks.read_only_subagent_types[{i}]",
-                    "expected an exact ASCII subagent type identifier with no whitespace",
+                    f"{name!r} is not a built-in host-enforced read-only subagent type (allowed: {allowed_cohort})",
                 )
-            lowered = name.lower()
-            if lowered in tracking.FORBIDDEN_READ_ONLY_SUBAGENT_TYPES:
-                raise r.fail(
-                    f"hooks.read_only_subagent_types[{i}]",
-                    f"{name!r} is a write-capable subagent type and cannot be exempted as read-only",
-                )
-            if lowered in seen_ro:
-                raise r.fail(
-                    f"hooks.read_only_subagent_types[{i}]",
-                    f"{name!r} is listed twice (or collides in case with another entry)",
-                )
-            seen_ro.add(lowered)
+            if name in seen_ro:
+                raise r.fail(f"hooks.read_only_subagent_types[{i}]", f"{name!r} is listed twice")
+            seen_ro.add(name)
         ro_types = raw_ro
     ro_marker_raw = r.string(
         m.get("read_only_issue_marker", default.read_only_issue_marker), "hooks.read_only_issue_marker"
