@@ -767,7 +767,7 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     )
     if verdict.kind == "deny":
         raise AgyRunError(verdict.message)
-    if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
+    if verdict.kind == "notice":
         output.write(sys.stderr, verdict.message)
     worktree = _check_worktree(args, spec, home) if spec.needs_worktree else ""
     identity = codexrun.worktree_identity(worktree, home) if worktree else ()
