@@ -67,7 +67,13 @@ LEGACY_GUARD_MATCHERS = ("Agent|Task",)  # what earlier installs wrote; a rerun 
 FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to name
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
-PROBE_WALL_SECONDS = 12.0  # bounded retry deadline inside SessionStart so probe never overruns PROBE_TIMEOUT_SECONDS
+# Headroom reserved inside PROBE_TIMEOUT_SECONDS so run_probe always finishes state persistence, repository binding,
+# pruning, and SessionStart JSON output before the host hook timeout fires. A single fresh SessionStart probe
+# therefore absorbs transient switchovers up to PROBE_WALL_SECONDS (12 s); longer switchovers (e.g. 15 s) fail closed
+# on a fresh startup rather than risking host termination without saved state, while established sessions can opt into
+# `hooks.probe_failure_threshold >= 2` to bridge a single failed probe until the next probe or lazy reprobe recovers.
+PROBE_WALL_MARGIN_SECONDS = 3.0
+PROBE_WALL_SECONDS = float(PROBE_TIMEOUT_SECONDS) - PROBE_WALL_MARGIN_SECONDS
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
 # The host gives the guard hook this long (the installed settings.json hook `timeout` must be this value). Room for
 # one lazy re-probe (two requests per endpoint at REPROBE_TIMEOUT_SECONDS) and, for a one-shot exemption, a key
@@ -580,13 +586,59 @@ def refresh_bound_repo(path: Path | None) -> None:
         touch(repo_path(path))
 
 
-def save_state(path: Path, state: dict[str, Any]) -> bool:
+def probe_state_updater(
+    results: list[tuple[Endpoint, Probe]],
+    when: float,
+    *,
+    failure_threshold: int = 1,
+    max_state_age: int | None = None,
+) -> Callable[[dict[str, Any] | None], dict[str, Any]]:
+    """Build a locked state transition callback for `save_state`.
+
+    Computes `probe_state` from the authoritative state read under the state file's lock so overlapping probes cannot
+    lose failure counts. If a slightly newer overlapping failed probe already wrote after the same `last_seen`, the
+    monotonic timestamp is preserved so this failure is still counted toward `failure_threshold` instead of dropped.
+    """
+    raw_reachable = any("general" in e.roles and p.reachable for e, p in results)
+
+    def update(previous: dict[str, Any] | None) -> dict[str, Any]:
+        effective_when = when
+        if not raw_reachable and isinstance(previous, Mapping):
+            prev_ts = previous.get("ts")
+            prev_failures = _previous_failures(previous)
+            prev_last_seen = _previous_last_seen(previous)
+            if (
+                prev_failures > 0
+                and isinstance(prev_ts, int | float)
+                and not isinstance(prev_ts, bool)
+                and finite_time(prev_ts)
+                and finite_time(when)
+                and float(prev_ts) > when
+                and (prev_last_seen is None or when >= prev_last_seen)
+            ):
+                effective_when = float(prev_ts)
+        return probe_state(
+            results,
+            effective_when,
+            previous=previous,
+            failure_threshold=failure_threshold,
+            max_state_age=max_state_age,
+        )
+
+    return update
+
+
+def save_state(
+    path: Path,
+    state: dict[str, Any] | Callable[[dict[str, Any] | None], dict[str, Any]],
+) -> bool:
     with file_lock(path.with_name(path.name + ".lock")):
         previous = read_state(path)
-        if previous and previous["ts"] > state["ts"]:
+        resolved = state(previous) if callable(state) else state
+        if previous and previous["ts"] > resolved["ts"]:
             return False
         try:
-            write_text(path, json.dumps(state, sort_keys=True))
+            write_text(path, json.dumps(resolved, sort_keys=True))
         except (OSError, ValueError):
             # Never leave a formerly reachable result active after a failed refresh.
             path.unlink(missing_ok=True)
@@ -654,17 +706,23 @@ def reprobe(
     try:
         if not claim_reprobe(path, now):
             return None
-        previous = read_state(path)
         started = time.monotonic()
         results = probe_all(doc, lambda endpoint: probe(endpoint, timeout), wait=2 * timeout + REPROBE_SLACK_SECONDS)
-        state = probe_state(
+        completed = now + time.monotonic() - started  # completion time, as at SessionStart
+        updater = probe_state_updater(
             results,
-            now + time.monotonic() - started,  # completion time, as at SessionStart
-            previous=previous,
+            completed,
             failure_threshold=doc.hooks.probe_failure_threshold,
             max_state_age=doc.hooks.max_state_age_seconds,
         )
-        return state if save_state(path, state) else None
+        written: dict[str, Any] | None = None
+
+        def capture(previous: dict[str, Any] | None) -> dict[str, Any]:
+            nonlocal written
+            written = updater(previous)
+            return written
+
+        return written if save_state(path, capture) else None
     except Exception:
         return None
 

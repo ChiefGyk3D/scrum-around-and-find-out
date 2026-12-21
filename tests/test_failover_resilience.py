@@ -258,6 +258,104 @@ def test_probe_default_retries_absorb_two_second_immediate_refusal_failover(
     assert sum(slept) >= 2.0
 
 
+@pytest.mark.parametrize("outage_seconds", [2.0, 5.0, 10.0, 11.0])
+@pytest.mark.parametrize("rng_value", [0.0, 0.5, 1.0])
+def test_probe_default_retries_cover_immediate_refusal_up_to_wall_ceiling(
+    monkeypatch: pytest.MonkeyPatch, outage_seconds: float, rng_value: float
+) -> None:
+    """Default retries absorb 2-11s immediate-refusal switchovers across all jitter bounds inside PROBE_WALL_SECONDS."""
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def refused_until_recovery(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
+        if now[0] < outage_seconds:
+            raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+        return {"models": [{"name": A_MODELS[0]}]}
+
+    monkeypatch.setattr("safo.ollama._request", refused_until_recovery)
+    result = probe(
+        _endpoint("http://127.0.0.1:11434"),
+        retries=DEFAULT_PROBE_RETRIES,
+        retry_delay=DEFAULT_PROBE_RETRY_DELAY,
+        deadline=safo_hooks.PROBE_WALL_SECONDS,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+        rng=lambda: rng_value,
+    )
+    assert result.reachable is True
+    assert now[0] <= safo_hooks.PROBE_WALL_SECONDS
+
+
+def test_probe_fifteen_second_outage_stops_inside_hook_margin_and_hysteresis_bridges_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 15s outage stops inside PROBE_WALL_SECONDS (3s margin under 15s hook); threshold>=2 bridges."""
+    assert safo_hooks.PROBE_WALL_MARGIN_SECONDS >= 3.0
+    expected_wall = float(safo_hooks.PROBE_TIMEOUT_SECONDS) - safo_hooks.PROBE_WALL_MARGIN_SECONDS
+    assert expected_wall == pytest.approx(safo_hooks.PROBE_WALL_SECONDS)
+
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def refused_until_15s(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
+        if now[0] < 15.0:
+            raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+        return {"models": [{"name": A_MODELS[0]}]}
+
+    monkeypatch.setattr("safo.ollama._request", refused_until_15s)
+    ep = _endpoint("http://127.0.0.1:11434")
+    first = probe(
+        ep,
+        retries=DEFAULT_PROBE_RETRIES,
+        retry_delay=DEFAULT_PROBE_RETRY_DELAY,
+        deadline=safo_hooks.PROBE_WALL_SECONDS,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+        rng=lambda: 0.0,
+    )
+    # Single probe must stop cleanly inside PROBE_WALL_SECONDS so SessionStart finishes before the 15s hook timeout.
+    assert first.reachable is False
+    assert first.transient is True
+    assert now[0] <= safo_hooks.PROBE_WALL_SECONDS < safo_hooks.PROBE_TIMEOUT_SECONDS
+
+    # Fresh startup fails closed; an established reachable session with threshold=2 holds across the 12s failed probe
+    # and recovers on the next probe once the 15s switchover finishes.
+    fresh_state = safo_hooks.probe_state([(ep, first)], 1012.0, previous=None, failure_threshold=2, max_state_age=300)
+    assert fresh_state["reachable"] is False
+
+    prior_ok = {
+        "ts": 1000.0,
+        "reachable": True,
+        "last_seen": 1000.0,
+        "retries": 0,
+        "consecutive_failures": 0,
+        "endpoints": [{"general": True, "reachable": True}],
+    }
+    bridged = safo_hooks.probe_state([(ep, first)], 1012.0, previous=prior_ok, failure_threshold=2, max_state_age=300)
+    assert bridged["reachable"] is True
+    assert bridged["consecutive_failures"] == 1
+
+    now[0] = 15.5
+    recovered = probe(
+        ep,
+        retries=DEFAULT_PROBE_RETRIES,
+        retry_delay=DEFAULT_PROBE_RETRY_DELAY,
+        deadline=now[0] + safo_hooks.PROBE_WALL_SECONDS,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+        rng=lambda: 0.0,
+    )
+    assert recovered.reachable is True
+    after = safo_hooks.probe_state([(ep, recovered)], 1015.5, previous=bridged, failure_threshold=2, max_state_age=300)
+    assert after["reachable"] is True
+    assert after["consecutive_failures"] == 0
+    assert after["last_seen"] == 1015.5
+
+
 def test_probe_all_bounds_slow_drip_endpoint_with_hard_outer_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """A slow-drip endpoint sending 1 byte per 0.1s cannot stall probe_all past its outer wall bound."""
     stop = threading.Event()
@@ -459,6 +557,134 @@ def test_run_probe_persists_last_seen_and_hysteresis_end_to_end(
     assert saved2["reachable"] is False
     assert saved2["consecutive_failures"] == 2
     assert saved2["last_seen"] == saved["last_seen"]
+
+
+def test_concurrent_run_probe_failures_never_lose_failure_counts(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two overlapping failed SessionStart probes serialize read+update under file_lock and reach threshold=2."""
+    import safo.modes.hooks as hooks_mode
+
+    path = agents_file(
+        tmp_path / "agents.yaml",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        probe_retries=0,
+        probe_retry_delay_seconds=0.0,
+        probe_failure_threshold=2,
+    )
+    t0 = dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=dt.UTC)
+    state_target = probe_file(_private_home, path)
+    state_target.parent.mkdir(parents=True, exist_ok=True)
+    safo_hooks.save_state(
+        state_target,
+        {
+            "ts": t0.timestamp(),
+            "reachable": True,
+            "last_seen": t0.timestamp(),
+            "retries": 0,
+            "consecutive_failures": 0,
+            "endpoints": [{"general": True, "reachable": True}],
+        },
+    )
+
+    probe_barrier = threading.Barrier(2, timeout=2.0)
+    read_barrier = threading.Barrier(2, timeout=0.05)
+    concurrent_reads = 0
+    real_read_state = safo_hooks.read_state
+
+    def synced_probe_all(doc: Any, *args: Any, **kwargs: Any) -> list[tuple[Endpoint, Probe]]:
+        probe_barrier.wait()
+        ep = doc.agent("ollama").endpoints[0]
+        return [(ep, Probe(ep.id, ep.url, False, error="ConnectionRefusedError", attempts=1, transient=True))]
+
+    def spy_read_state(p: Path | None) -> dict[str, Any] | None:
+        nonlocal concurrent_reads
+        result = real_read_state(p)
+        try:
+            read_barrier.wait()
+            concurrent_reads += 1
+        except threading.BrokenBarrierError:
+            pass
+        return result
+
+    monkeypatch.setattr(hooks_mode, "probe_all", synced_probe_all)
+    monkeypatch.setattr(safo_hooks, "read_state", spy_read_state)
+    monkeypatch.setattr(hooks_mode, "read_state", spy_read_state)
+
+    results: list[tuple[int, str, str]] = []
+    errors: list[BaseException] = []
+
+    def worker(offset_seconds: int) -> None:
+        try:
+            results.append(
+                hooks("probe", "--agents", str(path), home=_private_home, now=t0 + dt.timedelta(seconds=offset_seconds))
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(5,))
+    t2 = threading.Thread(target=worker, args=(6,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert len(results) == 2
+    assert all(code == 0 for code, _, _ in results)
+    assert concurrent_reads == 0
+    final = json.loads(state_target.read_text())
+    assert final["consecutive_failures"] == 2
+    assert final["reachable"] is False
+    assert final["last_seen"] == t0.timestamp()
+
+
+def test_probe_state_updater_counts_overlapping_out_of_order_failure_and_rejects_pre_recovery_stale(
+    tmp_path: Path,
+) -> None:
+    """Overlapping post-last_seen failures count out of order; pre-recovery stale failures are ignored."""
+    ep = _endpoint("http://127.0.0.1:9")
+    down = Probe(ep.id, ep.url, False, error="ConnectionRefusedError", attempts=1, transient=True)
+    path = tmp_path / "probe.json"
+    assert safo_hooks.save_state(
+        path,
+        {
+            "ts": 1000.0,
+            "reachable": True,
+            "last_seen": 1000.0,
+            "retries": 0,
+            "consecutive_failures": 0,
+            "endpoints": [{"general": True, "reachable": True}],
+        },
+    )
+
+    # Newer overlapping failure writes first (consecutive_failures=1, still reachable under threshold=2).
+    assert safo_hooks.save_state(
+        path,
+        safo_hooks.probe_state_updater([(ep, down)], 1006.0, failure_threshold=2, max_state_age=300),
+    )
+    mid = safo_hooks.read_state(path)
+    assert mid is not None and mid["consecutive_failures"] == 1 and mid["reachable"] is True
+
+    # Stale failure from BEFORE last_seen (995.0 < 1000.0) must be rejected and not count toward post-recovery failures.
+    assert not safo_hooks.save_state(
+        path,
+        safo_hooks.probe_state_updater([(ep, down)], 995.0, failure_threshold=2, max_state_age=300),
+    )
+    still_mid = safo_hooks.read_state(path)
+    assert still_mid is not None and still_mid["consecutive_failures"] == 1 and still_mid["reachable"] is True
+
+    # Slightly earlier overlapping failure AFTER last_seen (1005.0 >= 1000.0) must still be counted and keep ts=1006.0.
+    assert safo_hooks.save_state(
+        path,
+        safo_hooks.probe_state_updater([(ep, down)], 1005.0, failure_threshold=2, max_state_age=300),
+    )
+    final = safo_hooks.read_state(path)
+    assert final is not None
+    assert final["ts"] == 1006.0
+    assert final["consecutive_failures"] == 2
+    assert final["reachable"] is False
 
 
 # ---------------------------------------------------------------------------

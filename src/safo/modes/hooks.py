@@ -88,7 +88,7 @@ from safo.hooks import (
     merge_settings,
     notice_unclaimed,
     probe_all,
-    probe_state,
+    probe_state_updater,
     prune_state,
     read_bound_repo,
     read_state,
@@ -1380,15 +1380,28 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             raise OSError("state unavailable")
         code = "state-write"
         path = state_path(folder, session, doc)
-        previous = read_state(path)
-        state = probe_state(
+        updater = probe_state_updater(
             results,
             completed,
-            previous=previous,
             failure_threshold=doc.hooks.probe_failure_threshold,
             max_state_age=doc.hooks.max_state_age_seconds,
         )
-        save_state(path, state)
+        computed: dict[str, Any] | None = None
+        seen_previous: dict[str, Any] | None = None
+
+        def capture(previous: dict[str, Any] | None) -> dict[str, Any]:
+            nonlocal computed, seen_previous
+            seen_previous = previous
+            computed = updater(previous)
+            return computed
+
+        saved = save_state(path, capture)
+        if saved and computed is not None:
+            state = computed
+        elif seen_previous is not None:
+            state = seen_previous
+        else:
+            state = updater(None)
         cwd = payload.get("cwd")
         found = None
         if isinstance(cwd, str):
