@@ -68,6 +68,15 @@ DECODE = re.compile(
 )
 SINK_RE = re.compile(SINK)
 SHELL_WILD = frozenset("$*?[]{}`%")
+_SHELL_WILD_PLAIN = frozenset("$*?[]`%")
+_DOT_GEMINI_PATH = re.compile(
+    r"(?<!\w)\.gemini(?=/)|(?:~|\$home|\$\{home\})/\.gemini(?![\w/-]|\.\w)",
+    re.IGNORECASE,
+)
+_GEMINI_BARE_WORD = re.compile(r"\bgemini\b")
+_DICT_LEFT_OK = frozenset(" \t\n\r([,:=`")
+_DICT_RIGHT_OK = frozenset(" \t\n\r.,;:!?)]`")
+_DICT_VALUE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-+[]")
 RISKY_ACTIONS = ("ask", "approve", "paid", "paid-dryrun")  # the broker entries are paid action words (#287)
 ACTIONS = ("ask", "approve", "quota", "paid", "paid-dryrun")  # paid and paid-dryrun: the broker entries (#287)
 # inline code in prose that wraps a known word, an option or a file name; any other word in backticks runs as a command
@@ -408,6 +417,45 @@ def _is_safo(token: str) -> bool:
     return base == "safo" or base.startswith("safo.")
 
 
+def _is_safo_gemini(token: str) -> bool:
+    base = _core(token).rsplit("/", 1)[-1]
+    return base == "safo-gemini" or base.startswith("safo-gemini.")
+
+
+def _strip_dot_gemini_paths(text: str) -> str:
+    """Remove Antigravity/Gemini CLI hidden dot-directory segments (`~/.gemini/...`, `.gemini/...`) so config and
+    scratch paths do not match bare `gemini` command detectors. Leaves Python modules (`safo.gemini`), executables
+    (`./.gemini`, `/usr/bin/gemini`, `~/.gemini/bin/gemini`), and `safo-gemini` intact."""
+    return _DOT_GEMINI_PATH.sub(" ", text)
+
+
+def _has_gemini_word(text: str) -> bool:
+    """True when `text` contains a `gemini` word outside `.gemini/` hidden dot-directory paths."""
+    return bool(_GEMINI_BARE_WORD.search(_strip_dot_gemini_paths(text)))
+
+
+def _has_concealing_escape(text: str) -> bool:
+    """True when `text` holds an escape sequence that can conceal an ASCII command, option, shell character,
+    whitespace, invisible/combining character, or homoglyph. ANSI-C quoting (`$'...'`), `printf -v`, hex (`\\xNN`),
+    and octal (`\\NNN`) always count; a bare `\\uXXXX` literal counts unless its scalar value is a visible,
+    non-whitespace, non-surrogate non-ASCII character whose `fold()` is non-empty and contains no ASCII (such as
+    `\\u2014` em dash)."""
+    for match in CONCEAL.finditer(text):
+        token = match.group(0)
+        if not token.startswith("\\u"):
+            return True
+        cp = int(token[2:], 16)
+        if cp < 0x80 or 0xD800 <= cp <= 0xDFFF:
+            return True
+        ch = chr(cp)
+        if ch.isspace():
+            return True
+        folded = fold(ch)
+        if not folded or any(ord(c) < 0x80 for c in folded):
+            return True
+    return False
+
+
 _PARSE_CACHE: dict[str, Step | None] = {}
 _ARGPARSE_WORDS = (
     ("unrecognized arguments", "an option or argument the CLI does not know (abbreviations are refused too)"),
@@ -475,12 +523,12 @@ def _command_step(span: list[str], line: int, problems: tuple[str, ...] = ()) ->
 
 
 def _commands(text: str, number: int, steps: list[Step], budget: list[int], depth: int = 0) -> bool:
-    """Find `safo ... gemini ... <action>` commands in a line, also inside a quoted shell string (`bash -c '...'`).
-    True when at least one command was found."""
+    """Find `safo ... gemini ... <action>` and `safo-gemini ... <action>` commands in a line, also inside a quoted
+    shell string (`bash -c '...'`). True when at least one command was found."""
     tokens = _lex(text)
     if tokens is None:
-        low = text.lower()
-        if "safo" in low and "gemini" in low:
+        stripped_low = _strip(text).lower()
+        if "safo" in stripped_low and "gemini" in _strip_dot_gemini_paths(stripped_low):
             steps.append(Step(unreadable=True, line=number, why="the line has an unbalanced quote"))
             return True
         return False
@@ -488,8 +536,8 @@ def _commands(text: str, number: int, steps: list[Step], budget: list[int], dept
     for t in tokens:
         if t.quoted and " " in t.value and "safo" in t.value.lower() and depth < 3:
             found = _commands(t.value, number, steps, budget, depth + 1) or found
-    # `gemini` after a `safo` in the same simple command, however many flags sit between them; a redirection does not
-    # end the command, an unquoted `; | & ( )` does
+    # `gemini` after a `safo` in the same simple command, or a hyphenated `safo-gemini` command token, however many
+    # flags sit between them; a redirection does not end the command, an unquoted `; | & ( )` does
     last_safo = -1
     last_stop = -1
     mixed_since_safo = False
@@ -502,12 +550,16 @@ def _commands(text: str, number: int, steps: list[Step], budget: list[int], dept
             last_safo = g
             mixed_since_safo = t.mixed
             continue
-        mixed_since_safo = mixed_since_safo or t.mixed
-        if _core(t.value) != "gemini" or last_safo < 0 or last_safo < last_stop:
-            continue
+        if _is_safo_gemini(t.value):
+            mixed_command = t.mixed
+        else:
+            mixed_since_safo = mixed_since_safo or t.mixed
+            if _core(t.value) != "gemini" or last_safo < 0 or last_safo < last_stop:
+                continue
+            mixed_command = mixed_since_safo
         span: list[str] = []
         problems: list[str] = []
-        if mixed_since_safo:
+        if mixed_command:
             problems.append("a word with a quote or backslash in the middle of it")
         i = g + 1
         word_end = -1
@@ -591,6 +643,7 @@ def _scan_line(
     # no plain command: a name or a command built at run time (an expansion, a glob, printf) beside an action word
     tokens = _lex(norm) or []
     values: list[str] = []
+    raws: list[str] = []
     segments: list[int] = []
     segment = 0
     for t in tokens:
@@ -599,15 +652,33 @@ def _scan_line(
                 segment += 1
             continue
         # a quoted string that holds a command (`printf 'safo gem%s ask'`) is read word by word
-        for word in t.value.split() if t.quoted and " " in t.value else [t.value]:
-            values.append(word)
+        if t.quoted and " " in t.value:
+            for word in t.value.split():
+                values.append(word)
+                raws.append(word)
+                segments.append(segment)
+        else:
+            values.append(t.value)
+            raws.append(norm[t.start : t.end])
             segments.append(segment)
     risky = any(_core(v) in RISKY_ACTIONS for v in values)
-    anchored = {segments[i] for i, v in enumerate(values) if _is_safo(v) or _core(v) == "gemini"}
-    wild_near = any(
-        any(c in v for c in SHELL_WILD) and not MARKDOWN_WORD.match(v) and segments[i] in anchored
+
+    def _is_wild_token(value: str, raw: str) -> bool:
+        if MARKDOWN_WORD.match(value):
+            return False
+        if any(c in value for c in _SHELL_WILD_PLAIN):
+            return True
+        return ("{" in raw or "}" in raw) and _brace_list(raw)
+
+    anchored = {
+        segments[i]
         for i, v in enumerate(values)
-    )
+        if _is_safo(v)
+        or _is_safo_gemini(v)
+        or _core(v) == "gemini"
+        or (_core(v).rsplit("/", 1)[-1].startswith("safo-") and _is_wild_token(v, raws[i]))
+    }
+    wild_near = any(_is_wild_token(v, raws[i]) and segments[i] in anchored for i, v in enumerate(values))
     if risky and wild_near:
         steps.append(
             Step(
@@ -893,6 +964,7 @@ def _expansion_at_command(text: str) -> bool:
     shell expansion, an ANSI-C word or a command substitution, so what runs is not what is written. A line the lexer
     cannot read that holds one is unreadable, so True as well. A shell comment is not code."""
     text = _strip_comment(text)
+    scan_text = text
     tokens = _lex(text)
     if tokens is None:
         # Unbalanced quotes are unreadable. Retry without quote delimiters so the
@@ -903,6 +975,7 @@ def _expansion_at_command(text: str) -> bool:
             return _expands(text) or _brace_list(text)
         if _expands(text):
             return True
+        scan_text = repaired
     if _backtick_command(text):
         return True
     at_start = True
@@ -924,8 +997,8 @@ def _expansion_at_command(text: str) -> bool:
             continue  # NAME=value before the command word: the value is judged as an assignment, not as the command
         if at_start and _DOLLAR.search(t.value):
             return True
-        # Match the existing conservative treatment of partly quoted brace words.
-        if at_start and "{" in t.value and not (t.quoted and not t.mixed) and (t.mixed or _brace_list(t.value)):
+        # Inspect the raw unlexed word so quotes around dict keys and real shell brace expansions stay distinct.
+        if at_start and "{" in t.value and not (t.quoted and not t.mixed) and _brace_list(scan_text[t.start : t.end]):
             return True
         at_start = at_start and t.value in _PREFIX_WORDS
         wrapper = t.value if at_start else ""
@@ -948,39 +1021,166 @@ _BRACE_FRAGMENTS = ("--", "appro", "cap", "paid")
 
 def _brace_list(word: str) -> bool:
     """Whether the word holds a brace expansion bash would perform (`{a,b}` or `{x..y}`, nested too). A `${...}` is a
-    frame of its own, so a comma inside it never makes the braces around it a list and its `}` never closes one. One
-    pass over the text, no string built; more than 64 levels deep counts as a brace expansion."""
-    frames: list[int] = []  # 0: a ${...}, 1: a list so far, 2: a list that has a separator
+    frame of its own, so a comma inside it never makes the braces around it a list and its `}` never closes one.
+    Unquoted whitespace inside `{...}` cannot brace-expand in bash, and standalone Python/JSON dict literals
+    (`{"a": 1, "b": 2}`, `{"a":1,"b":2}`, `{'a':1,'b':2}`) with strict `key: value` entries and no glued prefix or
+    suffix are excluded. One linear pass over the text, no string built; more than 64 levels deep fails closed."""
+    if "{" not in word:
+        return False
+    # Each frame is [kind, has_sep, has_range, has_space, glued_left, dict_ok, item_state]
+    # kind: 0 = ${...}, 1 = {...}; item_state: 0 = expect key, 1 = expect ':', 2 = expect value, 3 = value seen
+    frames: list[list[int]] = []
+    n = len(word)
+    no_close_sq = False
+    no_close_dq = False
     i = 0
-    while i < len(word):
+    while i < n:
         c = word[i]
         if c == "\\":
+            if frames and frames[-1][0]:
+                frames[-1][5] = 0
             i += 2
+            continue
+        if c == "'" and not no_close_sq:
+            end = word.find("'", i + 1)
+            if end == -1:
+                no_close_sq = True
+                if frames and frames[-1][0]:
+                    frames[-1][5] = 0
+                i += 1
+                continue
+            if frames and frames[-1][0]:
+                top = frames[-1]
+                if top[6] == 0:
+                    top[6] = 1
+                elif top[6] == 2:
+                    top[6] = 3
+                else:
+                    top[5] = 0
+            i = end + 1
+            continue
+        if c == '"' and not no_close_dq:
+            j = i + 1
+            has_shell = False
+            while j < n:
+                d = word[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == '"':
+                    break
+                if d in "$`":
+                    has_shell = True
+                j += 1
+            if j >= n:
+                no_close_dq = True
+                if frames and frames[-1][0]:
+                    frames[-1][5] = 0
+                i += 1
+                continue
+            if frames and frames[-1][0]:
+                top = frames[-1]
+                if has_shell:
+                    top[5] = 0
+                elif top[6] == 0:
+                    top[6] = 1
+                elif top[6] == 2:
+                    top[6] = 3
+                else:
+                    top[5] = 0
+            i = j + 1
+            continue
+        if c in " \t\n\r":
+            for idx in range(len(frames) - 1, -1, -1):
+                frame = frames[idx]
+                if frame[0] == 0 or frame[3]:
+                    break
+                frame[3] = 1
+            i += 1
             continue
         if c == "{":
             if len(frames) >= 64:
                 return True
-            frames.append(0 if i > 0 and word[i - 1] == "$" else 1)
-        elif c == "}" and frames:
-            if frames.pop() == 2:
-                return True
-        elif frames and frames[-1] and (c == "," or (c == "." and word[i + 1 : i + 2] == ".")):
-            frames[-1] = 2
+            if i > 0 and word[i - 1] == "$":
+                if frames and frames[-1][0]:
+                    frames[-1][5] = 0
+                frames.append([0, 0, 0, 0, 0, 0, 0])
+            else:
+                glued_left = 1 if (i > 0 and word[i - 1] not in _DICT_LEFT_OK) else 0
+                frames.append([1, 0, 0, 0, glued_left, 0 if glued_left else 1, 0])
+            i += 1
+            continue
+        if c == "}" and frames:
+            frame = frames.pop()
+            if frame[0]:
+                if frame[1] and not frame[3]:
+                    nxt = word[i + 1] if i + 1 < n else ""
+                    nested_dict_close = (
+                        nxt == "}" and bool(frames) and frames[-1][0] and frames[-1][5] and frames[-1][6] == 2
+                    )
+                    glued_right = not (nxt == "" or nxt in _DICT_RIGHT_OK or nested_dict_close)
+                    is_dict = bool(frame[5] and frame[6] == 3 and not frame[2] and not frame[4] and not glued_right)
+                    if not is_dict:
+                        return True
+                if frames and frames[-1][0]:
+                    parent = frames[-1]
+                    if parent[6] == 2 and frame[5] and frame[6] in (0, 3):
+                        parent[6] = 3
+                    else:
+                        parent[5] = 0
+            i += 1
+            continue
+        if frames and frames[-1][0]:
+            top = frames[-1]
+            if c == ",":
+                top[1] = 1
+                if top[6] == 3:
+                    top[6] = 0
+                else:
+                    top[5] = 0
+            elif c == "." and word[i + 1 : i + 2] == ".":
+                top[1] = 1
+                top[2] = 1
+                top[5] = 0
+                i += 2
+                continue
+            elif c == ":":
+                if top[6] == 1:
+                    top[6] = 2
+                else:
+                    top[5] = 0
+            elif c in "$`":
+                top[5] = 0
+            elif top[6] == 0:
+                if c.isdigit():
+                    while i + 1 < n and word[i + 1].isdigit():
+                        i += 1
+                    top[6] = 1
+                else:
+                    top[5] = 0
+            elif top[6] == 1:
+                top[5] = 0
+            elif top[6] in (2, 3):
+                if c in _DICT_VALUE_CHARS:
+                    top[6] = 3
+                else:
+                    top[5] = 0
         i += 1
     return False
 
 
 def _has_brace_word(norm: str) -> bool:
-    """A word on the line that bash may brace-expand: an unquoted brace list, or any word holding a brace that is only
-    partly quoted. A word that is one quoted string is not expanded by the shell."""
-    tokens = _lex(_strip_comment(norm))
+    """A word on the line that bash may brace-expand: an unquoted brace list, or a partly quoted word that holds a
+    real brace list. A word that is one quoted string or a Python/JSON dict literal is not expanded by the shell."""
+    text = _strip_comment(norm)
+    tokens = _lex(text)
     if tokens is None:
         return "{" in norm and _brace_list(norm)
     return any(
         not t.op
         and "{" in t.value
         and not (t.quoted and not t.mixed)  # a word that is one quoted string is not brace-expanded
-        and (t.mixed or _brace_list(t.value))  # a partly quoted word still may be: any brace in it counts
+        and _brace_list(text[t.start : t.end])
         for t in tokens
     )
 
@@ -1022,7 +1222,7 @@ def _risk_line(norm: str, low: str) -> bool:
     code = _strip_comment(norm)
     if "{" in code and _brace_list(code) and _EXACT_OPTION.search(_strip(code).lower()):
         return True
-    if _GEMINI_WORD.search(_strip(code).lower()) and _brace_word_risk(code.lower()):
+    if _GEMINI_WORD.search(_strip_dot_gemini_paths(_strip(code).lower())) and _brace_word_risk(code.lower()):
         return True
     if len(norm) > LINE_CAP:
         return bool(
@@ -1046,7 +1246,7 @@ def _risk_line(norm: str, low: str) -> bool:
 # the shell separators, by a risk option or a risk action word. A risk word BEFORE the built word does not count.
 # Kept as pattern TEXT, not compiled module attributes: it is not a detector of the Gemini surface itself.
 _SIMPLE_EXPANSION = r"\$(?:[A-Za-z_]\w*|[0-9@*#?!$-])"
-_BRACE_BODY = r"\{([^{}\s]*)\}"
+_BRACE_BODY = r"""\{((?:[^{}\s'"]|'[^']*'|"[^"]*")*)\}"""
 _WORD_RUN = r"[\w./-]+"
 _EXPANSION_CLOSE = {"(": ")", "{": "}", "[": "]", "'": "'"}
 _ADJACENT_SEPARATORS = r"[\s|;&()<>`'\"]"
@@ -1145,7 +1345,10 @@ def _built_spans(text: str) -> list[tuple[int, int, int]]:
 
     for match in re.finditer(_BRACE_BODY, text):
         if "," in match[1] or ".." in match[1]:
-            spans.append((match.start(), match.end(), 2))
+            lo = max(0, match.start() - 1)
+            hi = min(len(text), match.end() + 1)
+            if _brace_list(text[lo:hi]):
+                spans.append((match.start(), match.end(), 2))
 
     # Index each run once, including runs shared by two consecutive splices.
     starts: dict[int, int] = {}
@@ -1441,13 +1644,13 @@ def _is_prose(words: list[Tok], callables: frozenset[str]) -> bool:
     items = [t for t in words if not t.op]
     while items and (_LIST_MARKER.fullmatch(items[0].value) or _ASSIGNMENT_WORD.match(items[0].value)):
         items = items[1:]
-    if len(items) < 4 or any(_is_safo(t.value) for t in items):
+    if len(items) < 4 or any(_is_safo(t.value) or _is_safo_gemini(t.value) for t in items):
         return False
     first = items[0]
     word = first.value.rstrip(":,")
     if word.lower() in callables:
         return False  # the brief defines this word as a function or an alias: it is a command, whatever it looks like
-    if first.quoted or "$" in first.value or "`" in first.value or CONCEAL.search(first.value.lower()):
+    if first.quoted or "$" in first.value or "`" in first.value or _has_concealing_escape(first.value.lower()):
         return False
     if re.fullmatch(r"[A-Z][a-z]+", word) is None or word.lower() not in _PROSE_STARTERS:
         return False
@@ -1537,9 +1740,9 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
     marker = bool(PAID_CONFIG.search(low) or VENDOR_HOST in low or SDK.search(low))
     tokens = _lex(text)
     if tokens is None:
-        return (marker or bool(re.search(r"(?<![\w/.-])gemini(?![\w/.-])", low))) and (
-            _expands(text) or any(m.group(1) in names for m in _REFERENCE.finditer(text))
-        )
+        return (
+            marker or bool(re.search(r"(?<![\w/.-])gemini(?![\w/.-])|\bsafo-gemini\b", _strip_dot_gemini_paths(low)))
+        ) and (_expands(text) or any(m.group(1) in names for m in _REFERENCE.finditer(text)))
     segments: dict[int, list[Tok]] = {}
     segment = 0
     for t in tokens:
@@ -1549,7 +1752,11 @@ def _gemini_expansion(text: str, low: str, names: set[str], callables: frozenset
             continue
         segments.setdefault(segment, []).append(t)
     for words in segments.values():
-        if not (marker or any(_core(t.value) == "gemini" for t in words)):
+        cmd_base = _core(words[0].value).rsplit("/", 1)[-1] if words else ""
+        has_gemini_word = cmd_base == ".gemini" or any(
+            _core(t.value).rsplit("/", 1)[-1] == "gemini" or _is_safo_gemini(t.value) for t in words
+        )
+        if not (marker or has_gemini_word):
             continue
         if not marker and _is_prose(words, callables):
             continue  # #1010: a sentence that names Gemini is not a command that runs it
@@ -1606,7 +1813,7 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         at_command = _expansion_at_command(views[0])
         if (_adjacent_length(views[0]) > 0) if prose else _risk_line(views[0], low):
             found.append((RISK_LINE, number, "always"))
-        concealed = bool(CONCEAL.search(text.lower()))
+        concealed = _has_concealing_escape(text.lower())
         expands = _expands(text)
         option = bool(_GEMINI_OPTION.search(low))
         # independent checks: every one that holds is recorded, and the brief-wide gating picks what counts
@@ -1614,7 +1821,7 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
             found.append(("a variable or escape sequence that is the command", number, "flow"))
         if at_command and not resolved:
             found.append(("an expansion that is the command", number, "weak"))
-        if callables and re.search(r"\bgemini\b", low) and _runs_defined_callable(text, callables):
+        if callables and _has_gemini_word(low) and _runs_defined_callable(text, callables):
             found.append(("a function or alias the brief defines, run on a line that names Gemini", number, "always"))
         if _gemini_expansion(text, low, names, callables):
             found.append(("a variable or expansion on a line that names Gemini", number, "flow"))
@@ -1623,7 +1830,9 @@ def _flows(lines: list[str], tick: Callable[[], None], prose: bool = False) -> l
         if expands and option:
             found.append(("an expansion in a Gemini command line", number, "weak"))
         if concealed and (
-            gemini_line or option or (_GEMINI_WORD.search(low) and not _prose_line(text, low, callables))
+            gemini_line
+            or option
+            or (_GEMINI_WORD.search(_strip_dot_gemini_paths(low)) and not _prose_line(text, low, callables))
         ):
             found.append(("an escape sequence on a Gemini line", number, "flow"))
     return found
@@ -1654,7 +1863,7 @@ def _findings(
     joined = _join(prompt)
     lines = joined.splitlines()
     whole = "\n".join(_views(line)[2] for line in lines)
-    runtime_scan = bool(re.search(r"\bgemini\b", whole)) and bool(
+    runtime_scan = _has_gemini_word(whole) and bool(
         re.search(r"(?<![\w-])(?:ask|approve|paid-dryrun|paid)(?![\w-])|--paid", whole)
     )
     steps: list[Step] = []
@@ -1662,13 +1871,14 @@ def _findings(
     materials: list[str] = []
     budget = [MAX_CANDIDATES]
     constructs = _flows(lines, tick, prose)
-    named = bool(re.search(r"\bsafo\b", whole) and re.search(r"\bgemini\b", whole))
+    named = bool(re.search(r"\bsafo\b", whole) and _has_gemini_word(whole))
     surface = bool(
-        re.search(r"\b(?:safo|gemini)\b", whole)
+        re.search(r"\bsafo\b", whole)
+        or _has_gemini_word(whole)
         or PAID_CONFIG.search(whole)
         or VENDOR_HOST in whole
         or SDK.search(whole)
-        or CONCEAL.search(joined.lower())
+        or _has_concealing_escape(joined.lower())
     )
     weak_on = named
     standalone_on = named and bool(_PAID_TOKEN.search(whole))
