@@ -71,6 +71,9 @@ from safo.hooks import (
     LEAD_WAITS,
     REPROBE_SLACK_SECONDS,
     REPROBE_TIMEOUT_SECONDS,
+    RUNNER_DOWN,
+    RUNNER_ENV,
+    RUNNER_NA,
     Verdict,
     append_log,
     attempt_path,
@@ -1372,50 +1375,76 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         doc = load_agents_for(ctx, args)
         code = "probe"
         started = time.monotonic()
-        results = probe_all(doc)
-        # Completion time, even when the injected test clock is fixed; no start-time stamp.
-        completed = ctx.now.timestamp() + time.monotonic() - started
-        folder = state_dir(ctx.env)
-        if folder is None:
-            raise OSError("state unavailable")
-        code = "state-write"
-        path = state_path(folder, session, doc)
-        updater = probe_state_updater(
-            results,
-            completed,
-            failure_threshold=doc.hooks.probe_failure_threshold,
-            max_state_age=doc.hooks.max_state_age_seconds,
-        )
-        computed: dict[str, Any] | None = None
-        seen_previous: dict[str, Any] | None = None
+        wall_budget = float(dispatch_hooks.PROBE_WALL_SECONDS)
+        runner_result = [RUNNER_NA]
+        runner_thread: threading.Thread | None = None
+        if ctx.env.get(RUNNER_ENV, "").strip() or runner_status is not dispatch_hooks.runner_status:
 
-        def capture(previous: dict[str, Any] | None) -> dict[str, Any]:
-            nonlocal computed, seen_previous
-            seen_previous = previous
-            computed = updater(previous)
-            return computed
+            def run_runner() -> None:
+                try:
+                    if runner_status is dispatch_hooks.runner_status:
+                        runner_result[0] = runner_status(ctx.env, max_wall=wall_budget)
+                    else:
+                        runner_result[0] = runner_status(ctx.env)
+                except Exception:
+                    runner_result[0] = RUNNER_DOWN
 
-        saved = save_state(path, capture)
-        if saved and computed is not None:
-            state = computed
-        elif seen_previous is not None:
-            state = seen_previous
-        else:
-            state = updater(None)
-        cwd = payload.get("cwd")
-        found = None
-        if isinstance(cwd, str):
-            found = ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
-        bound = bind_repo(path, found, payload.get("source"))
-        if bound == "changed":
-            code = "repo-changed"
-            raise ValueError("the session's repository changed after it was bound")
-        if bound == "unbound" and doc.hooks.tracking_exempt_repos:
-            code = "repo-unbound"  # a resumed session whose binding is gone: no exemption until a fresh startup
-            raise ValueError("the session has no bound repository")
-        code = "state-write"
-        prune_state(folder, ctx.now.timestamp())
-        message = session_message(doc, state, runner_status(ctx.env))
+            runner_thread = threading.Thread(target=run_runner, daemon=True)
+            runner_thread.start()
+        try:
+            results = probe_all(doc)
+            # Completion time, even when the injected test clock is fixed; no start-time stamp.
+            completed = ctx.now.timestamp() + time.monotonic() - started
+            folder = state_dir(ctx.env)
+            if folder is None:
+                raise OSError("state unavailable")
+            code = "state-write"
+            path = state_path(folder, session, doc)
+            updater = probe_state_updater(
+                results,
+                completed,
+                failure_threshold=doc.hooks.probe_failure_threshold,
+                max_state_age=doc.hooks.max_state_age_seconds,
+            )
+            computed: dict[str, Any] | None = None
+
+            def capture(previous: dict[str, Any] | None) -> dict[str, Any]:
+                nonlocal computed
+                computed = updater(previous)
+                return computed
+
+            saved = save_state(path, capture)
+            if saved and computed is not None:
+                state: dict[str, Any] | None = computed
+            elif computed is not None and not computed["reachable"]:
+                state = computed
+            else:
+                state = None
+            cwd = payload.get("cwd")
+            found = None
+            if isinstance(cwd, str):
+
+                def repo_remaining() -> float:
+                    return max(0.0, started + float(dispatch_hooks.PROBE_TIMEOUT_SECONDS) - 1.0 - time.monotonic())
+
+                found = (
+                    ctx.repo_lookup(cwd)
+                    if ctx.repo_lookup
+                    else tracking.cwd_repo(ctx.run, ctx.env, cwd, remaining=repo_remaining)
+                )
+            bound = bind_repo(path, found, payload.get("source"))
+            if bound == "changed":
+                code = "repo-changed"
+                raise ValueError("the session's repository changed after it was bound")
+            if bound == "unbound" and doc.hooks.tracking_exempt_repos:
+                code = "repo-unbound"  # a resumed session whose binding is gone: no exemption until a fresh startup
+                raise ValueError("the session has no bound repository")
+            code = "state-write"
+            prune_state(folder, ctx.now.timestamp())
+        finally:
+            if runner_thread is not None:
+                runner_thread.join()
+        message = session_message(doc, state, runner_result[0])
         if start_warning:
             response = json.loads(session_output(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning

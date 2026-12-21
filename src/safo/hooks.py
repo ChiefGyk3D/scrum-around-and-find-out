@@ -68,10 +68,13 @@ FORK_TYPES = ("fork",)  # a fork inherits its parent's model, so it has none to 
 LOG_LIMIT_BYTES = 4 * 1024 * 1024  # past this the log moves to log.jsonl.1 and starts again
 PROBE_TIMEOUT_SECONDS = 15
 # Headroom reserved inside PROBE_TIMEOUT_SECONDS so run_probe always finishes state persistence, repository binding,
-# pruning, and SessionStart JSON output before the host hook timeout fires. A single fresh SessionStart probe
-# therefore absorbs transient switchovers up to PROBE_WALL_SECONDS (12 s); longer switchovers (e.g. 15 s) fail closed
-# on a fresh startup rather than risking host termination without saved state, while established sessions can opt into
-# `hooks.probe_failure_threshold >= 2` to bridge a single failed probe until the next probe or lazy reprobe recovers.
+# pruning, and SessionStart JSON output before the host hook timeout fires. run_probe executes the Ollama probe and
+# any configured SAFO_RUNNER_STATUS command concurrently inside this same PROBE_WALL_SECONDS (12 s) wall ceiling
+# (with runner timeout plus cleanup grace capped inside PROBE_WALL_SECONDS, at most 8 s + 2 s = 10 s). A single fresh
+# SessionStart probe therefore absorbs transient switchovers up to PROBE_WALL_SECONDS (12 s); longer switchovers
+# (e.g. 15 s) fail closed on a fresh startup rather than risking host termination without saved state, while
+# established sessions can opt into `hooks.probe_failure_threshold >= 2` to bridge a single failed probe until the
+# next probe or lazy reprobe recovers.
 PROBE_WALL_MARGIN_SECONDS = 3.0
 PROBE_WALL_SECONDS = float(PROBE_TIMEOUT_SECONDS) - PROBE_WALL_MARGIN_SECONDS
 GUARD_MARGIN_SECONDS = 2  # the guard's own deadline falls this much before the host's, so its decision is written
@@ -383,15 +386,24 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
-def _wait_group_gone(pgid: int) -> None:
-    deadline = time.monotonic() + RUNNER_GRACE_SECONDS
+def _wait_group_gone(pgid: int, grace: float | None = None) -> None:
+    wait_grace = float(RUNNER_GRACE_SECONDS) if grace is None else float(grace)
+    deadline = time.monotonic() + wait_grace
     while _group_alive(pgid) and time.monotonic() < deadline:
         time.sleep(0.01)
 
 
-def _probe_exit(argv: list[str], env: Mapping[str, str]) -> int | None:
+def _probe_exit(
+    argv: list[str],
+    env: Mapping[str, str],
+    *,
+    timeout: float | None = None,
+    grace: float | None = None,
+) -> int | None:
     """Run the status command with no pipes, in its own session, and return its exit code. None means no clean answer:
     it timed out, or it left processes running in its group after it exited. Nothing it started survives this call."""
+    wait_timeout = float(RUNNER_TIMEOUT_SECONDS) if timeout is None else float(timeout)
+    wait_grace = float(RUNNER_GRACE_SECONDS) if grace is None else float(grace)
     proc = subprocess.Popen(  # noqa: S603 - argument vector only, no shell, operator-configured status command, output discarded
         argv,
         stdin=subprocess.DEVNULL,
@@ -402,29 +414,41 @@ def _probe_exit(argv: list[str], env: Mapping[str, str]) -> int | None:
     )
     code: int | None = None
     try:
-        code = proc.wait(timeout=RUNNER_TIMEOUT_SECONDS)
+        code = proc.wait(timeout=wait_timeout)
     except subprocess.TimeoutExpired:
         _signal_group(proc.pid, signal.SIGTERM)
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=RUNNER_GRACE_SECONDS)
+            proc.wait(timeout=wait_grace)
     finally:
         left_running = _group_alive(proc.pid)  # the leader is gone; anything it left in the group is still there
         _signal_group(proc.pid, signal.SIGKILL)
         proc.wait()  # reap the leader
-        _wait_group_gone(proc.pid)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
+        _wait_group_gone(proc.pid, wait_grace)  # SIGKILL lands asynchronously: wait, bounded, for the group to empty
     return None if code is None or left_running else code
 
 
-def runner_status(env: Mapping[str, str]) -> str:
+def runner_status(env: Mapping[str, str], *, max_wall: float | None = None) -> str:
     """Ask the configured runner status command (read-only, no shell, bounded) and classify the answer: ok, busy
     (exit 75), down (any other exit, a command that cannot start, a timeout, or processes left running) or n/a (nothing
-    configured: no error)."""
+    configured: no error). When `max_wall` is given, both command timeout and SIGTERM/SIGKILL cleanup grace are
+    bounded so the full call completes inside `max_wall`."""
     try:
         argv = shlex.split(env.get(RUNNER_ENV, ""))
     except ValueError:
         return RUNNER_DOWN  # configured, but not a command we can run
     if not argv:
         return RUNNER_NA
+    cmd_timeout = float(RUNNER_TIMEOUT_SECONDS)
+    grace = float(RUNNER_GRACE_SECONDS)
+    if max_wall is not None:
+        if isinstance(max_wall, bool) or not isinstance(max_wall, int | float) or not finite_time(max_wall):
+            raise ValueError("max_wall must be a non-negative finite number")
+        if max_wall <= 0.0:
+            return RUNNER_DOWN
+        grace = min(grace, float(max_wall) / 4.0)
+        cmd_timeout = min(cmd_timeout, float(max_wall) - 2.0 * grace)
+        if cmd_timeout <= 0.0:
+            return RUNNER_DOWN
     if not os.path.isabs(argv[0]):
         found = (
             c
@@ -433,7 +457,7 @@ def runner_status(env: Mapping[str, str]) -> str:
         )
         argv[0] = next(found, argv[0])
     try:
-        code = _probe_exit(argv, env)
+        code = _probe_exit(argv, env, timeout=cmd_timeout, grace=grace)
     except (OSError, ValueError, subprocess.SubprocessError):
         return RUNNER_DOWN
     if code is None:
@@ -453,11 +477,16 @@ def runner_message(runner: str) -> str:
     return ""
 
 
-def session_message(doc: AgentsFile | None, state: dict[str, Any], runner: str = RUNNER_NA) -> str:
+def session_message(doc: AgentsFile | None, state: dict[str, Any] | None, runner: str = RUNNER_NA) -> str:
     """The one line the session starts with: whether the local LLM and the runner are there, and what the briefs must
     then say. A thing not seen is reported to the owner with four choices; a hook line never approves a workaround."""
     if doc is None:
         local = "Local LLM: not checked (agents.yaml could not be read); treat it as not seen. " + NOT_SEEN_CHOICES
+    elif state is None:
+        local = (
+            "Local LLM: reachability UNKNOWN (the probe state was not updated because a newer timestamp is already "
+            "recorded); treat it as not seen. " + NOT_SEEN_CHOICES
+        )
     elif not state["reachable"]:
         local = (
             "Local LLM: UNREACHABLE from this session (off the network it lives on, or the server is down; "

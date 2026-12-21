@@ -14,6 +14,8 @@ import email.message
 import io
 import json
 import os
+import shlex
+import shutil
 import socket
 import subprocess
 import threading
@@ -685,6 +687,197 @@ def test_probe_state_updater_counts_overlapping_out_of_order_failure_and_rejects
     assert final["ts"] == 1006.0
     assert final["consecutive_failures"] == 2
     assert final["reachable"] is False
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def test_run_probe_bounds_combined_ollama_and_runner_duration_inside_probe_wall(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slow-drip Ollama plus a hanging SAFO_RUNNER_STATUS stay inside PROBE_WALL_SECONDS and reap descendants."""
+    # Verify production defaults fit runner timeout + 2*grace inside PROBE_WALL_SECONDS with 3s margin under 15s.
+    assert (
+        safo_hooks.RUNNER_TIMEOUT_SECONDS + 2 * safo_hooks.RUNNER_GRACE_SECONDS
+        <= safo_hooks.PROBE_WALL_SECONDS
+        < safo_hooks.PROBE_TIMEOUT_SECONDS
+    )
+
+    stop = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def drip() -> None:
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{")
+                    while not stop.is_set():
+                        time.sleep(0.08)
+                        conn.sendall(b" ")
+                except OSError:
+                    pass
+
+    pidfile = tmp_path / "runner-descendant.pid"
+    shell = shutil.which("sh")
+    assert shell is not None
+    command = f"{shell} -c " + shlex.quote(f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; sleep 30")
+    path = agents_file(
+        tmp_path / "agents.yaml",
+        f"http://127.0.0.1:{port}",
+        f"http://127.0.0.1:{port}",
+        probe_retries=0,
+        probe_retry_delay_seconds=0.0,
+    )
+
+    t = threading.Thread(target=drip, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(safo_hooks, "PROBE_WALL_SECONDS", 0.8)
+        started = time.monotonic()
+        code, out, _ = hooks(
+            "probe",
+            "--agents",
+            str(path),
+            home=_private_home,
+            env={"PATH": os.environ["PATH"], "SAFO_RUNNER_STATUS": command},
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        srv.close()
+        t.join(timeout=1.0)
+
+    assert code == 0
+    assert elapsed < 1.6, f"combined run_probe duration {elapsed:.2f}s exceeded bounded wall"
+    msg = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Local LLM: UNREACHABLE" in msg
+    assert "Runner: NOT SEEN" in msg
+    assert not _pid_alive(int(pidfile.read_text()))
+
+
+def test_run_probe_runs_ollama_probe_and_runner_status_concurrently(
+    _private_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ollama probing and SAFO_RUNNER_STATUS overlap in time rather than stacking sequentially."""
+    import safo.modes.hooks as hooks_mode
+
+    script = tmp_path / "slow-ok-runner"
+    script.write_text("#!/bin/sh\nsleep 0.35\nexit 0\n")
+    script.chmod(0o755)
+    path = agents_file(tmp_path / "agents.yaml", "http://127.0.0.1:9", "http://127.0.0.1:9", probe_retries=0)
+
+    def slow_probe(doc: Any) -> list[tuple[Endpoint, Probe]]:
+        time.sleep(0.35)
+        ep = doc.agent("ollama").endpoints[0]
+        return [(ep, Probe(ep.id, ep.url, True, loaded=(A_MODELS[0],)))]
+
+    monkeypatch.setattr(hooks_mode, "probe_all", slow_probe)
+    started = time.monotonic()
+    code, out, _ = hooks(
+        "probe",
+        "--agents",
+        str(path),
+        home=_private_home,
+        env={"PATH": os.environ["PATH"], "SAFO_RUNNER_STATUS": str(script)},
+    )
+    elapsed = time.monotonic() - started
+    assert code == 0
+    assert elapsed < 0.60, f"probe_all (0.35s) + runner_status (0.35s) ran sequentially ({elapsed:.2f}s)"
+    msg = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Local LLM: REACHABLE." in msg
+    assert "Runner: reachable." in msg
+
+
+def test_runner_status_max_wall_validation_and_bounds() -> None:
+    assert safo_hooks.runner_status({}, max_wall=0.0) == safo_hooks.RUNNER_NA
+    assert safo_hooks.runner_status({"SAFO_RUNNER_STATUS": "/bin/true"}, max_wall=0.0) == safo_hooks.RUNNER_DOWN
+    for bad in (-1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_wall"):
+            safo_hooks.runner_status({"SAFO_RUNNER_STATUS": "/bin/true"}, max_wall=bad)
+
+
+def test_run_probe_rejected_stale_write_never_announces_previous_reachable(_private_home: Path, tmp_path: Path) -> None:
+    """Clock-rollback/stale writes rejected by save_state must fail closed and never echo stale REACHABLE."""
+    t0 = dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=dt.UTC)
+    future_ts = (t0 + dt.timedelta(seconds=10)).timestamp()
+    older_now = t0 + dt.timedelta(seconds=5)
+
+    # Case 1 (R4-F2): existing state has ts=1010 reachable=True; failed probe at ts=1005 must report UNREACHABLE.
+    down_path = agents_file(
+        tmp_path / "agents-down.yaml",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        probe_retries=0,
+        probe_retry_delay_seconds=0.0,
+    )
+    down_state = probe_file(_private_home, down_path)
+    down_state.parent.mkdir(parents=True, exist_ok=True)
+    assert safo_hooks.save_state(
+        down_state,
+        {
+            "ts": future_ts,
+            "reachable": True,
+            "last_seen": future_ts,
+            "retries": 0,
+            "consecutive_failures": 0,
+            "endpoints": [{"general": True, "reachable": True}],
+        },
+    )
+    code, out, _ = hooks("probe", "--agents", str(down_path), home=_private_home, now=older_now)
+    assert code == 0
+    msg = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Local LLM: UNREACHABLE" in msg
+    assert "Local LLM: REACHABLE" not in msg
+    persisted = json.loads(down_state.read_text())
+    assert persisted["ts"] == future_ts
+
+    # Case 2: existing state has ts=1010 reachable=False (or True); rejected reachable probe at ts=1005 reports UNKNOWN.
+    with FakeOllama(A_MODELS, A_MODELS).serve() as server:
+        up_path = agents_file(
+            tmp_path / "agents-up.yaml",
+            server.url,
+            server.url,
+            probe_retries=0,
+            probe_retry_delay_seconds=0.0,
+        )
+        up_state = probe_file(_private_home, up_path)
+        for prior_reachable in (False, True):
+            up_state.unlink(missing_ok=True)
+            assert safo_hooks.save_state(
+                up_state,
+                {
+                    "ts": future_ts,
+                    "reachable": prior_reachable,
+                    "last_seen": future_ts if prior_reachable else None,
+                    "retries": 0,
+                    "consecutive_failures": 0 if prior_reachable else 1,
+                    "endpoints": [{"general": True, "reachable": prior_reachable}],
+                },
+            )
+            code_u, out_u, _ = hooks("probe", "--agents", str(up_path), home=_private_home, now=older_now)
+            assert code_u == 0
+            msg_u = json.loads(out_u)["hookSpecificOutput"]["additionalContext"]
+            assert "Local LLM: reachability UNKNOWN" in msg_u
+            assert "treat it as not seen" in msg_u
+            assert "Local LLM: REACHABLE" not in msg_u
+            assert json.loads(up_state.read_text())["ts"] == future_ts
 
 
 # ---------------------------------------------------------------------------
