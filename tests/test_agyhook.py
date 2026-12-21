@@ -1209,6 +1209,42 @@ def test_run_command_background_detection_and_translation(tmp_path: Path) -> Non
         assert "agent_id" not in received
 
 
+def test_pool_guard_host_client_and_native_dispatch_are_scoped_to_pre_tool(tmp_path: Path) -> None:
+    capture = tmp_path / "pool.json"
+    body = (
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(capture)!r}).write_text(json.dumps([sys.argv[1:], json.load(sys.stdin)]))"
+    )
+    pool = write_fake_guard(tmp_path, "pool", body, binary="safo-pool-guard")
+    other = write_fake_guard(tmp_path, "other", body, binary="safo-pace-guard")
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(pool)]
+    for name, expected, args in (
+        ("invoke_subagent", "Agent", {"Prompt": "check docs", "Model": "pro", "extra_models": ["sonnet"]}),
+        ("run_command", "Bash", {"CommandLine": "echo ok"}),
+        ("swarm", "swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"}),
+        ("run_workflow", "run_workflow", {"Script": "x = 1"}),
+    ):
+        payload = json.dumps(pre_tool_payload(name, args))
+        assert parse_out(run_shim(argv, payload)) == {"decision": "allow"}
+        flags, event = json.loads(capture.read_text(encoding="utf-8"))
+        assert flags == ["--host-client", "antigravity-cli"]
+        assert event["tool_name"] == expected
+        if expected == "Agent":
+            assert event["tool_input"]["extra_models"] == ["sonnet"]
+        if expected == name:
+            assert event["tool_input"] == args
+            assert parse_out(run_shim([*argv[:-1], str(other)], payload)) == {"decision": "allow"}
+            flags, event = json.loads(capture.read_text(encoding="utf-8"))
+            assert flags == []
+            assert event["tool_name"] == "Agent"
+
+    malformed = pre_tool_payload("swarm")
+    malformed["toolCall"]["args"] = ["invalid"]
+    for invalid in (malformed, pre_tool_payload("unknown_dispatch"), pre_tool_payload("run_workflow", {})):
+        assert parse_out(run_shim(argv, json.dumps(invalid)))["decision"] == "deny"
+    assert parse_out(run_shim([*argv, "--existing"], payload))["decision"] == "deny"
+
+
 def test_invoke_subagent_and_file_write_translation(tmp_path: Path) -> None:
     capture = tmp_path / "captured.json"
     recorder = write_fake_guard(
@@ -1341,6 +1377,29 @@ def test_forged_payload_identity_fields_do_not_grant_native_identity() -> None:
     payload = dict(pre_tool_payload(), agent_id="forged", agent_type="worker")
     event = agyhook.translate_payload("pre-tool", payload, {})
     assert event and "agent_id" not in event and "agent_type" not in event
+
+
+def test_pool_guard_preserves_native_dispatch_and_child_identity() -> None:
+    script = "agent('x', model='flash')\nagent('y', Model='pro')"
+    for name, args in (
+        ("run_workflow", {"Script": script}),
+        ("swarm", {"action": "model", "name": "w", "model": "pro"}),
+    ):
+        payload = pre_tool_payload(name, args.copy(), conversation_id=CHILD_ID)
+        normal = agyhook.translate_payload("pre-tool", payload, {})
+        native = agyhook.translate_payload("pre-tool", payload, {}, pool_guard=True)
+        assert normal is not None
+        assert normal["session_id"] == ROOT_ID
+        assert normal["agent_id"] == CHILD_ID
+        assert normal["agent_type"] == "subagent"
+        assert native == {**normal, "tool_name": name, "tool_input": args}
+        if name == "run_workflow":
+            assert normal["tool_name"] == "Agent"
+            assert normal["tool_input"]["prompt"] == script
+            assert normal["tool_input"]["extra_models"] == ["flash", "pro"]
+        else:
+            assert normal["tool_name"] == "SwarmModel"
+            assert normal["tool_input"] == {"model": "pro"}
 
 
 def test_native_orchestration_tool_translation() -> None:
@@ -1696,7 +1755,7 @@ def test_generate_config_outputs_valid_hooks_json_without_writing_disk(tmp_path:
         f"{cmd_dir}/safo-idle-check",
     ]
     groups = {g["matcher"]: g["hooks"] for g in safo_hook["PreToolUse"]}
-    assert list(groups) == [".*", "invoke_subagent|run_command", "invoke_subagent", "run_command"]
+    assert list(groups) == [".*", "invoke_subagent|swarm|run_workflow|run_command", "invoke_subagent", "run_command"]
     assert groups["invoke_subagent"][0]["command"].endswith(f" -- {cmd_dir}/safo-pace-guard")
     assert b"safo-review-gate" not in proc.stdout
     # AGY-01: safo-guard PreToolUse matcher must be ".*" so unmapped tools reach safo-agy-hook.
@@ -2099,7 +2158,7 @@ def test_generate_full_config(tmp_path: Path) -> None:
     writes = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command"
     assert groups == {
         ".*": [(f"{bin_dir}/safo-guard", 20)],
-        "invoke_subagent|run_command": [(f"{bin_dir}/safo-pool-guard", 10)],
+        "invoke_subagent|swarm|run_workflow|run_command": [(f"{bin_dir}/safo-pool-guard", 10)],
         "invoke_subagent": [(f"{tools}/agent-dispatch-guard", 5), (f"{bin_dir}/safo-pace-guard", 10)],
         writes: [(f"{tools}/no-weakening-guard", 5), (f"{tools}/lead-role-guard", 10)],
         "run_command": [

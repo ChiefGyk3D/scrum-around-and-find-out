@@ -419,7 +419,7 @@ def generate_config(
     pre_tool = [
         {"matcher": ".*", "hooks": [handler("pre-tool", _cmd_path("safo-guard", command_dir), 20)]},
         {
-            "matcher": "invoke_subagent|run_command",
+            "matcher": "invoke_subagent|swarm|run_workflow|run_command",
             "hooks": [handler("pre-tool", _cmd_path("safo-pool-guard", command_dir))],
         },
         {"matcher": "invoke_subagent", "hooks": dispatch},
@@ -607,7 +607,9 @@ def needs_host_client(payload: dict[str, Any]) -> bool:
     return antigravity.action(payload).kind in ("dispatch", "model_switch")
 
 
-def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
+def translate_payload(
+    event: EventMode, payload: dict[str, Any], env: Mapping[str, str], *, pool_guard: bool = False
+) -> dict[str, Any] | None:
     """Translate an Antigravity stdin event into a Claude-compatible SAFO guard stdin event.
 
     Returns None for allowlisted read-only PreToolUse tools (allowed immediately without invoking the inner guard).
@@ -682,6 +684,10 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
         if tool_name == "run_workflow" and args.get("ScriptPath") is not None:
             raise PayloadError("ScriptPath needs a protected root-owned file and parents. Pass inline Script instead.")
         raise PayloadError("unmapped tool")
+    if pool_guard and tool_name in ("swarm", "run_workflow"):
+        translated["tool_name"] = tool_name
+        translated["tool_input"] = args
+        return translated
     if act.kind == "shell":
         if act.command is None:
             raise PayloadError("missing CommandLine")
@@ -697,7 +703,9 @@ def translate_payload(event: EventMode, payload: dict[str, Any], env: Mapping[st
             "model": act.dispatch_model,
             "subagent_type": act.dispatch_agent_type,
         }
-        if act.extra_models:
+        if pool_guard and tool_name == "invoke_subagent" and "extra_models" in args:
+            translated["tool_input"]["extra_models"] = args["extra_models"]
+        elif act.extra_models:
             translated["tool_input"]["extra_models"] = list(act.extra_models)
         if role := string(args.get("Role")):
             translated["tool_input"]["description"] = role
@@ -1337,7 +1345,8 @@ def main(
             raise PayloadError("malformed stdin JSON") from err
         if isinstance(payload, dict):
             continuation_active = payload.get("continuationActive") is True
-        translated = translate_payload(event, payload, proc_env)
+        pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
+        translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard)
         if translated is None:
             response: dict[str, Any] = {"decision": "allow"}
         else:
@@ -1349,7 +1358,7 @@ def main(
             # environment or the JSON. A stale variable is scrubbed (the guard never reads it).
             guard_env.pop(HOST_CLIENT_ENV, None)
             if event == "pre-tool":
-                if needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard":
+                if pool_guard or (needs_host_client(payload) and Path(options.guard_argv[0]).name == "safo-guard"):
                     guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)

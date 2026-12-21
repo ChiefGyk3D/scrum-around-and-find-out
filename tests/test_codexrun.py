@@ -579,6 +579,9 @@ def test_a_value_with_a_newline_or_a_leading_dash_is_refused_by_real_git(tmp_pat
 )
 def test_an_allowlisted_key_with_an_ordinary_value_still_passes_real_git(tmp_path: Path, key: str, value: str) -> None:
     gitbin, repo = real_repo(tmp_path)
+    if key == "remote.origin.pushurl":
+        # a pushurl is only accepted next to a url that is the same address, so give the remote one
+        real_config(gitbin, repo, "remote.origin.url", value)
     real_config(gitbin, repo, key, value)
     codexrun.check_repo_config(gitbin, str(tmp_path), str(repo))
 
@@ -892,10 +895,12 @@ def test_a_symlinked_submodule_gitfile_is_checked(world: World, tmp_path: Path) 
     refused(world, go(world, "implementer"))
 
 
-def test_an_absent_submodule_folder_is_skipped(world: World, tmp_path: Path) -> None:
+def test_an_absent_submodule_folder_is_refused(world: World, tmp_path: Path) -> None:
+    # An indexed submodule whose folder is gone cannot have its own config checked, so nothing runs (the config check
+    # in safo.gitconfig refuses it; see test_missing_indexed_submodule_is_refused).
     sub = add_submodule(world, tmp_path)
     shutil.rmtree(sub)
-    assert go(world, "review") == 0
+    refused(world, go(world, "review"))
 
 
 def test_the_submodule_depth_limit_bites_only_at_the_limit(world: World, tmp_path: Path) -> None:
