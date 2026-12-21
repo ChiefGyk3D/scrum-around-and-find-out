@@ -62,10 +62,12 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo-claude-run](claude-run.md): client-neutral headless Claude Code (`claude -p`) worker runner with fixed classes, brief and pace checks, worktree checks, allowlisted env, and ledger.
 - [safo-codex-run repository checks](codex-run.md): what the wrapper checks in a worktree before codex starts, and the residual risk it does not close.
 - [safo-agy-run](agy-run.md): headless Antigravity workers on the Gemini and 3P Sonnet quota pools, for any lead, with fixed classes and the same checks as codex-run.
+- [Podman isolation](podman-isolation.md): `safo-podman-check` and Tier-2 rootless Podman worker isolation for untrusted and high-risk runs.
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.
 - [Dispatch guard exemptions](exemptions.md): owner-signed exemptions for known guard false positives, one rule and scope each, 30 days at most.
 - [Sprint plan](sprint-plan.md): plan sprint work with board metadata.
 - [Protection audit](protection-audit.md): `safo protection --all` audits every board repository's default branch against the standard.
+- [Git on an untrusted checkout](git-hardening.md): how the safegit module runs git on a fork head or agent worktree without starting anything the repository names.
 - [Branch-protection baseline](branch-protection-baseline.md): the standard (CI green, strict, conversation resolution), the BASIC gate, secret scanning, and the owner-run rollout plan.
 - [Look before instructing](look-before-instructing.md): prior art, then the vendor's docs page, then the live system; never a click path from memory.
 - [Done means verified](done-means-verified.md): "done" needs an observation this turn through the user's path, plus the destructive-step checklist.
