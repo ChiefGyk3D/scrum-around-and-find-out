@@ -780,8 +780,9 @@ def _is_owned_group_leader(pid: int) -> bool:
         try:
             data = Path(f"/proc/{pid}/stat").read_bytes()
         except FileNotFoundError:
-            if Path("/proc/self/stat").exists():
-                return False
+            with contextlib.suppress(OSError):
+                if Path("/proc/self/stat").exists():
+                    return False
         except OSError:
             pass
         else:

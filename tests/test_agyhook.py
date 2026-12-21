@@ -814,7 +814,7 @@ def test_run_guard_transient_waitid_error_rechecks_only_for_cleanup(monkeypatch:
     assert killed == [checked[0]]
 
 
-@pytest.mark.parametrize("mode", ["proc", "no-proc", "proc-eperm", "non-linux"])
+@pytest.mark.parametrize("mode", ["proc", "no-proc", "proc-eperm", "proc-self-eperm", "non-linux"])
 def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -852,6 +852,8 @@ def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
             raise FileNotFoundError(errno.ENOENT, "No such file or directory", self._target)
 
         def exists(self) -> bool:
+            if mode == "proc-self-eperm":
+                raise PermissionError(errno.EACCES, "Permission denied", self._target)
             return False
 
     gone = False
@@ -860,7 +862,7 @@ def test_run_guard_waitid_error_kills_surviving_grandchild_and_fails_closed(
             mp.setattr(os, "waitid", broken_waitid)
             mp.setattr(agyhook, "_kill_group", recording_kill_group)
             mp.setattr(subprocess.Popen, "wait", recording_wait)
-            if mode in ("no-proc", "proc-eperm"):
+            if mode in ("no-proc", "proc-eperm", "proc-self-eperm"):
                 mp.setattr(agyhook, "Path", _UnavailableProcPath)
             elif mode == "non-linux":
                 mp.setattr(sys, "platform", "darwin")
