@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 from collections.abc import Callable, Collection, Mapping
@@ -224,28 +226,54 @@ def cwd_repo(
 
     `git config --get` reads a file and runs nothing from the repository. A relative or missing directory, no git,
     no remote, a remote on another host, a timeout: all None, and the caller treats None as "not this repository".
+    Filesystem checks (`os.path.isdir` and PATH lookup) run inside a bounded daemon worker so a stalled network
+    mount cannot push callers past their remaining deadline.
     """
-    if not cwd or not os.path.isabs(cwd) or "\x00" in cwd or not os.path.isdir(cwd):
+    if not cwd or not os.path.isabs(cwd) or "\x00" in cwd:
         return None
-    git = next(
-        (
-            c
-            for e in env.get("PATH", "").split(os.pathsep)
-            if os.path.isabs(e) and os.path.isfile(c := os.path.join(e, "git")) and os.access(c, os.X_OK)
-        ),
-        None,
-    )
-    left = min(float(LOOKUP_TIMEOUT_SECONDS), remaining())
-    if git is None or left < MIN_LOOKUP_SECONDS:
+    rem = remaining()
+    if not isinstance(rem, int | float) or isinstance(rem, bool) or not math.isfinite(rem):
+        return None
+    left = min(float(LOOKUP_TIMEOUT_SECONDS), float(rem))
+    if left < MIN_LOOKUP_SECONDS:
+        return None
+    deadline = time.monotonic() + left
+    git_found: list[str | None] = [None]
+    is_dir = [False]
+
+    def probe_fs() -> None:
+        try:
+            if not os.path.isdir(cwd):
+                return
+            is_dir[0] = True
+            git_found[0] = next(
+                (
+                    c
+                    for e in env.get("PATH", "").split(os.pathsep)
+                    if os.path.isabs(e) and os.path.isfile(c := os.path.join(e, "git")) and os.access(c, os.X_OK)
+                ),
+                None,
+            )
+        except OSError:
+            is_dir[0] = False
+            git_found[0] = None
+
+    worker = threading.Thread(target=probe_fs, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive() or not is_dir[0] or git_found[0] is None:
+        return None
+    run_left = deadline - time.monotonic()
+    if run_left < MIN_LOOKUP_SECONDS:
         return None
     try:
         done = run(  # argument list, no shell
-            [git, "-C", cwd, "config", "--get", "remote.origin.url"],
+            [git_found[0], "-C", cwd, "config", "--get", "remote.origin.url"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
-            timeout=left,
+            timeout=run_left,
             env=dict(env),
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):

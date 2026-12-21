@@ -30,7 +30,7 @@ import yaml
 from agentsdata import A_MODELS, agents_dict, agents_with
 from fakeollama import FakeOllama
 from hooksdata import agents_file, hooks, probe_file, set_probe
-from safo import heavy, netguard, ship
+from safo import heavy, netguard, ship, tracking
 from safo import hooks as safo_hooks
 from safo import runner_check as rc
 from safo.agentsfile import Endpoint, parse_agents
@@ -878,6 +878,42 @@ def test_run_probe_rejected_stale_write_never_announces_previous_reachable(_priv
             assert "treat it as not seen" in msg_u
             assert "Local LLM: REACHABLE" not in msg_u
             assert json.loads(up_state.read_text())["ts"] == future_ts
+
+
+def test_cwd_repo_bounds_stalled_isdir_within_remaining_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stalled mount in os.path.isdir(cwd) cannot block cwd_repo past its remaining budget (R5-F1)."""
+    release = threading.Event()
+    isdir_calls = 0
+
+    def stalled_isdir(path: Any) -> bool:
+        nonlocal isdir_calls
+        isdir_calls += 1
+        release.wait(timeout=5.0)
+        return True
+
+    run_calls: list[Any] = []
+
+    def never_run(*args: Any, **kwargs: Any) -> Any:
+        run_calls.append((args, kwargs))
+        return _fake_completed(0, "https://github.com/acme/widgets.git\n", "")
+
+    monkeypatch.setattr(os.path, "isdir", stalled_isdir)
+    try:
+        # Budget below MIN_LOOKUP_SECONDS must return None without touching os.path.isdir(cwd).
+        assert tracking.cwd_repo(never_run, {"PATH": "/usr/bin"}, "/mnt/stalled", remaining=lambda: 0.0) is None
+        assert tracking.cwd_repo(never_run, {"PATH": "/usr/bin"}, "/mnt/stalled", remaining=lambda: 0.25) is None
+        assert isdir_calls == 0
+
+        # Budget >= MIN_LOOKUP_SECONDS bounds the stalled os.path.isdir call cleanly and never runs git.
+        started = time.monotonic()
+        result = tracking.cwd_repo(never_run, {"PATH": "/usr/bin"}, "/mnt/stalled", remaining=lambda: 0.6)
+        elapsed = time.monotonic() - started
+        assert result is None
+        assert elapsed < 1.2, f"cwd_repo blocked {elapsed:.2f}s on stalled os.path.isdir"
+        assert isdir_calls == 1
+        assert run_calls == []
+    finally:
+        release.set()
 
 
 # ---------------------------------------------------------------------------
