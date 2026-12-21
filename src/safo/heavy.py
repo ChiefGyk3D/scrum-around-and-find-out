@@ -428,20 +428,23 @@ class RaRemoteAdapter(Adapter):
         return None
 
 
-def _enclosing_repo_root(path: Path) -> Path | None:
-    """Nearest enclosing git repository or worktree root (directory with a `.git` entry) below `/` and `HOME`."""
+def _enclosing_repo_roots(path: Path) -> list[Path]:
+    """All enclosing git repository or worktree roots (directories containing a `.git` entry) up to `/`."""
     try:
         cur = Path(os.path.realpath(path))
-        home = Path(os.path.realpath(Path.home()))
     except OSError:
-        return None
-    while cur != cur.parent and cur != home:
+        return []
+    found: list[Path] = []
+    while True:
         try:
             os.lstat(cur / ".git")
-            return cur
+            found.append(cur)
         except OSError:
-            cur = cur.parent
-    return None
+            pass
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return found
 
 
 def _under_excluded(path: Path, exclude_roots: Sequence[Path]) -> bool:
@@ -452,11 +455,11 @@ def _under_excluded(path: Path, exclude_roots: Sequence[Path]) -> bool:
             bases.append(Path(os.path.realpath(root)))
     except OSError:
         return True
+    if _enclosing_repo_roots(real.parent) or _enclosing_repo_roots(path.parent):
+        return True
     roots: list[Path] = list(bases)
     for base in bases:
-        repo_root = _enclosing_repo_root(base)
-        if repo_root is not None:
-            roots.append(repo_root)
+        roots.extend(_enclosing_repo_roots(base))
     return any(path == root or path.is_relative_to(root) or real == root or real.is_relative_to(root) for root in roots)
 
 

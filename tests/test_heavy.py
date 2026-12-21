@@ -1372,6 +1372,22 @@ def test_ra_remote_binary_rejects_worktree_supplied_executable(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    tmp_path.chmod(0o700)
+    # Prepare nested git checkout (R4-2) and HOME-as-git-worktree (R4-1) before narrowing PATH.
+    inner = repo / "inner"
+    inner.mkdir(mode=0o700)
+    git(inner, "init", "-q", "-b", "main")
+    inner_sub = inner / "sub"
+    inner_sub.mkdir(mode=0o700)
+
+    home_repo = tmp_path / "home-repo"
+    home_repo.mkdir(mode=0o700)
+    git(home_repo, "init", "-q", "-b", "main")
+    home_bin = home_repo / "bin"
+    home_bin.mkdir(mode=0o700)
+    home_sub = home_repo / "subdir"
+    home_sub.mkdir(mode=0o700)
+
     # An untrusted worktree's bin/ra-remote prepended to PATH must never be executed (Finding 2).
     wt_bin = repo / "bin"
     wt_bin.mkdir(mode=0o700)
@@ -1379,6 +1395,10 @@ def test_ra_remote_binary_rejects_worktree_supplied_executable(
     wt_ra = wt_bin / "ra-remote"
     wt_ra.write_text(f"#!/bin/sh\ntouch {pwn_marker}\nexit 0\n", encoding="utf-8")
     wt_ra.chmod(0o700)
+    home_ra = home_bin / "ra-remote"
+    home_ra.write_text(f"#!/bin/sh\ntouch {pwn_marker}\nexit 0\n", encoding="utf-8")
+    home_ra.chmod(0o700)
+
     monkeypatch.setenv("PATH", str(wt_bin))
     code, _, err = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
     assert code == heavy.EXIT_REFUSED and "trusted executable" in err
@@ -1396,6 +1416,20 @@ def test_ra_remote_binary_rejects_worktree_supplied_executable(
     monkeypatch.chdir(subdir)
     code_sub_cwd, _, err_sub_cwd = suite(capsys, "--probe", config=write_config(home, CONFIG))
     assert code_sub_cwd == heavy.EXIT_REFUSED and "trusted executable" in err_sub_cwd
+    assert not pwn_marker.exists()
+
+    # Nested git checkouts: outer/.git + outer/inner/.git must reject outer/bin/ra-remote (R4-2).
+    monkeypatch.chdir(inner_sub)
+    code_nested, _, err_nested = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_nested == heavy.EXIT_REFUSED and "trusted executable" in err_nested
+    assert not pwn_marker.exists()
+
+    # HOME itself as a git worktree: HOME/bin/ra-remote must be rejected when probing from HOME/subdir (R4-1).
+    monkeypatch.setenv("HOME", str(home_repo))
+    monkeypatch.setenv("PATH", str(home_bin))
+    monkeypatch.chdir(home_sub)
+    code_home, _, err_home = suite(capsys, "--probe", config=write_config(home, CONFIG))
+    assert code_home == heavy.EXIT_REFUSED and "trusted executable" in err_home
     assert not pwn_marker.exists()
 
 
