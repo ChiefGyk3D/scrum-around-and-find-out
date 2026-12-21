@@ -830,7 +830,25 @@ _INDIRECT_COMMANDS = frozenset(
     }
 )
 _RUNNER_COMMANDS = frozenset({"uv", "poetry", "pipenv", "pipx"})
-_SIMPLE_WRAPPERS = frozenset({"command", "exec", "builtin", "nohup", "{", "!"})
+_SIMPLE_WRAPPERS = frozenset(
+    {
+        "command",
+        "exec",
+        "builtin",
+        "nohup",
+        "{",
+        "!",
+        "if",
+        "then",
+        "elif",
+        "else",
+        "while",
+        "until",
+        "do",
+        "coproc",
+    }
+)
+_XARGS_VAL_FLAGS = frozenset({"-a", "-d", "-E", "-e", "-I", "-i", "-L", "-l", "-n", "-P", "-s"})
 _OPT_WRAPPERS: dict[str, frozenset[str]] = {
     "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
     "nice": frozenset({"-n", "--adjustment"}),
@@ -1058,130 +1076,182 @@ def _has_exempt_mutation_args(args: list[tuple[str, bool]], *, already_exempt: b
     return "add" in tail or "remove" in tail
 
 
+def _xargs_utility_words(args: list[tuple[str, bool]]) -> list[tuple[str, bool]] | None:
+    """Return the utility and its args executed by `xargs`, or None if an option is dynamic or no utility is given."""
+    idx = 0
+    while idx < len(args):
+        w, dyn = args[idx]
+        if dyn:
+            return None
+        if w == "--":
+            idx += 1
+            break
+        if w in _XARGS_VAL_FLAGS or w in (
+            "--arg-file",
+            "--delimiter",
+            "--eof",
+            "--replace",
+            "--max-lines",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+        ):
+            idx += 2
+            continue
+        if w.startswith("-"):
+            idx += 1
+            continue
+        break
+    return args[idx:] if idx < len(args) else None
+
+
+def _find_exec_subcommands(args: list[tuple[str, bool]]) -> list[list[tuple[str, bool]]]:
+    """Extract every `-exec`/`-execdir`/`-ok`/`-okdir` subcommand from `find` arguments."""
+    subcommands: list[list[tuple[str, bool]]] = []
+    idx = 0
+    while idx < len(args):
+        if args[idx][0] in _FIND_EXEC:
+            idx += 1
+            sub: list[tuple[str, bool]] = []
+            while idx < len(args) and args[idx][0] not in (";", "+"):
+                w, dyn = args[idx]
+                # `{}` is substituted by `find` with matched paths at runtime, so treat it as dynamic.
+                sub.append((w, dyn or "{}" in w))
+                idx += 1
+            if sub:
+                subcommands.append(sub)
+        idx += 1
+    return subcommands
+
+
+def _command_mutates_exemptions(words: list[tuple[str, bool]], has_mutation_hint: bool, depth: int = 0) -> bool:
+    """True when one parsed shell statement (or a nested `find -exec` / `xargs` utility) mutates exemptions."""
+    if depth > 4:
+        return True
+    idx = 0
+    while idx < len(words):
+        word, dyn = words[idx]
+        if dyn:
+            return True
+        if word in _SIMPLE_WRAPPERS:
+            idx += 1
+            if word in ("command", "exec"):
+                while idx < len(words) and words[idx][0].startswith("-"):
+                    if words[idx][1]:
+                        return True
+                    flag = words[idx][0]
+                    idx += 2 if word == "exec" and flag == "-a" else 1
+                    if flag == "--":
+                        break
+            continue
+        if _ASSIGNMENT.match(word):
+            idx += 1
+            continue
+        base_w = os.path.basename(word)
+        if base_w == "env":
+            idx += 1
+            while idx < len(words):
+                ew, edyn = words[idx]
+                if edyn:
+                    return True
+                if ew == "--":
+                    idx += 1
+                    break
+                if ew in ("-u", "-C", "--unset", "--chdir"):
+                    idx += 2
+                    continue
+                if ew.startswith(("--unset=", "--chdir=")) or ew in ("-i", "-0", "--ignore-environment", "--null"):
+                    idx += 1
+                    continue
+                if ew.startswith("-"):
+                    return True  # e.g. `-S` or unrecognized option: fail closed
+                if _ASSIGNMENT.match(ew):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base_w in _OPT_WRAPPERS:
+            val_flags = _OPT_WRAPPERS[base_w]
+            idx += 1
+            while idx < len(words):
+                fw, fdyn = words[idx]
+                if fdyn:
+                    return True
+                if fw == "--":
+                    idx += 1
+                    break
+                if fw in val_flags:
+                    idx += 2
+                    continue
+                if fw.startswith("-"):
+                    idx += 1
+                    continue
+                if base_w == "timeout":
+                    idx += 1
+                break
+            continue
+        break
+    if idx >= len(words):
+        return False
+    cmd_word, cmd_dyn = words[idx]
+    if cmd_dyn:
+        return True
+    args = words[idx + 1 :]
+    base = os.path.basename(cmd_word)
+    if base == "find":
+        return any(
+            _command_mutates_exemptions(sub, has_mutation_hint, depth + 1) for sub in _find_exec_subcommands(args)
+        )
+    if base == "xargs":
+        util = _xargs_utility_words(args)
+        if util is None:
+            return has_mutation_hint or any(dyn for _, dyn in args)
+        # Stdin appends extra runtime arguments to the utility `xargs` invokes, so mark an extra dynamic arg.
+        return _command_mutates_exemptions([*util, ("$XARGS", True)], has_mutation_hint, depth + 1)
+    if base in _INDIRECT_COMMANDS:
+        return has_mutation_hint or any(
+            dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w, dyn in args
+        )
+    if base == "safo":
+        return _has_exempt_mutation_args(args)
+    if _PYTHON_BIN.fullmatch(base):
+        if any(dyn for _, dyn in args):
+            return True
+        vals = [w for w, _ in args]
+        if any(w == "safo.modes.exempt" or os.path.basename(w) == "exempt.py" for w in vals):
+            return _has_exempt_mutation_args(args, already_exempt=True)
+        return any(
+            w == "safo" or w.startswith("safo.") or os.path.basename(w) == "safo" for w in vals
+        ) and _has_exempt_mutation_args(args)
+    if base in _RUNNER_COMMANDS and args and args[0][0] == "run":
+        tail = args[1:]
+        if any(dyn for _, dyn in tail):
+            return True
+        for pos, (arg_w, _) in enumerate(tail):
+            if os.path.basename(arg_w) == "safo" and _has_exempt_mutation_args(tail[pos + 1 :]):
+                return True
+    return False
+
+
 def _changes_exemptions(command: str, squeezed: str) -> bool:
     """True when a command invokes `safo exempt add` or `safo exempt remove` (directly, via `python -m safo*`, via
     wrappers, or via dynamic/indirect execution). Ordinary paths or separate statements that happen to contain those
     substrings (such as `cd .../safo-1209-ro-exempt && git add ...`) are allowed; unparseable quoting, expansions in
     command position, command substitutions and indirect executors fail closed."""
-    if "exempt" not in squeezed:
+    has_indirect_safo = "safo" in squeezed and (
+        "xargs" in squeezed or "parallel" in squeezed or "exec" in squeezed or "-ok" in command
+    )
+    if "exempt" not in squeezed and not has_indirect_safo:
         return False
     has_mutation_hint = "add" in squeezed or "remove" in squeezed or "$" in command or "`" in command
     if "safo" not in squeezed and not has_mutation_hint:
         return False
     commands = _split_shell_commands(command)
     if commands is None:
-        return has_mutation_hint and ("safo" in squeezed or any(ch in command for ch in "$`*?[{"))
-    for words in commands:
-        idx = 0
-        while idx < len(words):
-            word, dyn = words[idx]
-            if dyn:
-                return True
-            if word in _SIMPLE_WRAPPERS:
-                idx += 1
-                if word in ("command", "exec"):
-                    while idx < len(words) and words[idx][0].startswith("-"):
-                        if words[idx][1]:
-                            return True
-                        flag = words[idx][0]
-                        idx += 2 if word == "exec" and flag == "-a" else 1
-                        if flag == "--":
-                            break
-                continue
-            if _ASSIGNMENT.match(word):
-                idx += 1
-                continue
-            base_w = os.path.basename(word)
-            if base_w == "env":
-                idx += 1
-                while idx < len(words):
-                    ew, edyn = words[idx]
-                    if edyn:
-                        return True
-                    if ew == "--":
-                        idx += 1
-                        break
-                    if ew in ("-u", "-C", "--unset", "--chdir"):
-                        idx += 2
-                        continue
-                    if ew.startswith(("--unset=", "--chdir=")) or ew in ("-i", "-0", "--ignore-environment", "--null"):
-                        idx += 1
-                        continue
-                    if ew.startswith("-"):
-                        return True  # e.g. `-S` or unrecognized option: fail closed
-                    if _ASSIGNMENT.match(ew):
-                        idx += 1
-                        continue
-                    break
-                continue
-            if base_w in _OPT_WRAPPERS:
-                val_flags = _OPT_WRAPPERS[base_w]
-                idx += 1
-                while idx < len(words):
-                    fw, fdyn = words[idx]
-                    if fdyn:
-                        return True
-                    if fw == "--":
-                        idx += 1
-                        break
-                    if fw in val_flags:
-                        idx += 2
-                        continue
-                    if fw.startswith("-"):
-                        idx += 1
-                        continue
-                    if base_w == "timeout":
-                        idx += 1
-                    break
-                continue
-            break
-        if idx >= len(words):
-            continue
-        cmd_word, cmd_dyn = words[idx]
-        if cmd_dyn:
-            return True
-        args = words[idx + 1 :]
-        base = os.path.basename(cmd_word)
-        if base == "find":
-            if any(w in _FIND_EXEC for w, _ in args) and (
-                has_mutation_hint
-                or any(
-                    dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w))
-                    for w, dyn in args
-                )
-            ):
-                return True
-            continue
-        if base in _INDIRECT_COMMANDS:
-            if has_mutation_hint or any(
-                dyn or os.path.basename(w) == "safo" or _PYTHON_BIN.fullmatch(os.path.basename(w)) for w, dyn in args
-            ):
-                return True
-            continue
-        if base == "safo":
-            if _has_exempt_mutation_args(args):
-                return True
-            continue
-        if _PYTHON_BIN.fullmatch(base):
-            if any(dyn for _, dyn in args):
-                return True
-            vals = [w for w, _ in args]
-            if any(w == "safo.modes.exempt" or os.path.basename(w) == "exempt.py" for w in vals):
-                if _has_exempt_mutation_args(args, already_exempt=True):
-                    return True
-            elif any(
-                w == "safo" or w.startswith("safo.") or os.path.basename(w) == "safo" for w in vals
-            ) and _has_exempt_mutation_args(args):
-                return True
-            continue
-        if base in _RUNNER_COMMANDS and args and args[0][0] == "run":
-            tail = args[1:]
-            if any(dyn for _, dyn in tail):
-                return True
-            for pos, (arg_w, _) in enumerate(tail):
-                if os.path.basename(arg_w) == "safo" and _has_exempt_mutation_args(tail[pos + 1 :]):
-                    return True
-    return False
+        return (has_mutation_hint or has_indirect_safo) and (
+            "safo" in squeezed or any(ch in command for ch in "$`*?[{")
+        )
+    return any(_command_mutates_exemptions(words, has_mutation_hint) for words in commands)
 
 
 _DOTGLOB_OPT = re.compile(r"(?<![\w.-])(?:dotglob|globdots|GLOBIGNORE)(?![\w-])")
@@ -1506,6 +1576,42 @@ def _config_pipeline(command: str) -> bool:
     return True
 
 
+def _brace_to_glob(pattern: str) -> str:
+    """Over-approximate balanced Bash brace expressions (`{a,b}`, `{a..z}`) into glob wildcards in linear O(n) time.
+    A brace group containing `/` becomes `**` (may expand across path components); an intra-component brace group
+    becomes `*`."""
+    if "{" not in pattern or "}" not in pattern:
+        return pattern
+    stack: list[list[int]] = []  # [start_index, has_slash (0 or 1)]
+    spans: dict[int, tuple[int, bool]] = {}
+    for idx, ch in enumerate(pattern):
+        if ch == "{":
+            stack.append([idx, 0])
+        elif ch == "/":
+            if stack:
+                stack[-1][1] = 1
+        elif ch == "}" and stack:
+            start, has_slash = stack.pop()
+            if stack and has_slash:
+                stack[-1][1] = 1
+            spans[start] = (idx + 1, bool(has_slash))
+    if not spans:
+        return pattern
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        span = spans.get(i)
+        if span is not None:
+            end, has_slash = span
+            out.append("**" if has_slash else "*")
+            i = end
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
 def _glob_component_match(pattern: str, target: str) -> bool:
     """A shell glob as the shell applies it: one component at a time, never across a slash. `**` may match any depth
     (globstar), so a pattern holding it falls back to the whole-string match."""
@@ -1569,7 +1675,8 @@ def _protected_token(
     unquoted_globstar = unquoted_globs is None or any("**" in g for g in unquoted_globs)
     protected_basenames = {os.path.basename(t) for t in destructive_targets if os.path.basename(t)}
     for match in re.finditer(r"[^\s;&|<>]+", loose):
-        token = match.group()
+        raw_token = match.group()
+        token = raw_token
         relative = not token.startswith(("/", "~", "$"))
         if token.startswith(("~", "$")):
             token = _HOME_PREFIX.sub(lambda _: home.rstrip("/") + "/", token)
@@ -1600,29 +1707,30 @@ def _protected_token(
             # A destructive command matches component-wise against protected paths and their ancestors (including
             # parents of the config folder, so `rm -rf /*` and `rm -rf ~/.*` stay refused), without letting a bare
             # `*` or `*.yaml` in inline code match across `/` (#1195).
+            is_unquoted = unquoted_globs is None or raw_token in unquoted_globs or token in unquoted_globs
+            eff_token = _brace_to_glob(token) if is_unquoted else token
             if destructive:
-                if "/" not in token and "**" in token and not unquoted_globstar:
+                if eff_token == token and "/" not in token and "**" in token and not unquoted_globstar:
                     hit = False
                 else:
-                    candidates = [token]
-                    if ".." in token.split("/"):
-                        norm_glob = os.path.normpath(token)
-                        if norm_glob != token:
+                    candidates = [eff_token]
+                    if ".." in eff_token.split("/"):
+                        norm_glob = os.path.normpath(eff_token)
+                        if norm_glob != eff_token:
                             candidates.append(norm_glob)
-                    is_unquoted = unquoted_globs is None or token in unquoted_globs
                     if relative and is_unquoted and active_cd_ancestors:
                         for cd_dir in active_cd_ancestors:
-                            candidates.append(os.path.normpath(os.path.join(cd_dir, token)))
+                            candidates.append(os.path.normpath(os.path.join(cd_dir, eff_token)))
                     hit = any(
                         _glob_component_match(cand, target) for cand in candidates for target in destructive_targets
                     )
                     if not hit and relative and is_unquoted and (dotglob or dynamic_cd):
-                        norm_rel = os.path.normpath(token)
+                        norm_rel = os.path.normpath(eff_token)
                         hit = any(fnmatch.fnmatchcase(name, norm_rel) for name in protected_basenames)
             else:
                 pool = targets - ancestors - {str(config)}
-                hit = any(_glob_component_match(token, target) for target in pool)
-            if (token.startswith(("/", "*", "?", "[", "~/")) or (destructive and relative)) and hit:
+                hit = any(_glob_component_match(eff_token, target) for target in pool)
+            if (eff_token.startswith(("/", "*", "?", "[", "~/")) or (destructive and relative)) and hit:
                 return True
     return False
 
