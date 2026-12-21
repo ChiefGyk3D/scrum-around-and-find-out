@@ -1130,7 +1130,7 @@ def configured_binaries(home: str, *, need_confinement: bool = False) -> RunConf
     path = os.path.join(home, *CONFIG_FILE)
     expected = f'expected {path} holding a JSON object with the key "codex" (an absolute path) and optionally "node"'
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         raise CodexRunError(f"codex is not configured: {expected}; nothing was run") from None
     try:
@@ -1802,12 +1802,12 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     scan_prompt(prompt, home)
     require_dispatch_ok(prompt, cls, home)
     refuse_env_override(cls, caller_env)  # #721: a cyber-tier override from the caller is refused, not ignored
-    if not (may_use_cyber_tier(cls) or cls.startswith("security")):  # security is never blocked by balance
-        verdict = poolguard.enforce_runner(poolguard.POOL_CODEX, home=home)
-        if verdict.kind == "deny":
-            raise CodexRunError(verdict.message)
-        if verdict.kind == "notice" and verdict.message.startswith(poolguard.WARN_PREFIX):
-            output.write(sys.stderr, verdict.message)
+    security = may_use_cyber_tier(cls) or cls.startswith("security")
+    verdict = poolguard.enforce_runner(poolguard.POOL_CODEX, security=security, home=home)
+    if verdict.kind == "deny":
+        raise CodexRunError(verdict.message)
+    if verdict.kind == "notice":
+        output.write(sys.stderr, verdict.message)
     worktree = check_worktree(args.worktree, home, cls, args.allow_dirty) if cls in NEEDS_WORKTREE else ""
     identity = worktree_identity(worktree, home) if worktree else ()
     confined_class = spec.root == "empty"
