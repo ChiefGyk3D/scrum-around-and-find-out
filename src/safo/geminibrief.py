@@ -1245,12 +1245,17 @@ def _risk_line(norm: str, low: str) -> bool:
     anywhere after the first word counts when the line carries an unambiguous flag; a line longer than LINE_CAP is
     judged by the same marks without being read further."""
     code = _strip_comment(norm)
-    if (
-        "{" in code
-        and (_brace_list(code) if _expansion_at_command(code) else _brace_list_prose(code))
-        and _EXACT_OPTION.search(_strip(code).lower())
-    ):
-        return True
+    if "{" in code and _EXACT_OPTION.search(_strip(code).lower()):
+        if _brace_list(code) if _expansion_at_command(code) else _brace_list_prose(code):
+            return True
+        if _SHELL_C.search(low) or re.search(r"(?<![\w-])eval\b", low):
+            for t in _lex(code) or ():
+                if (
+                    t.quoted
+                    and "{" in t.value
+                    and (_brace_list(t.value) if _expansion_at_command(t.value) else _brace_list_prose(t.value))
+                ):
+                    return True
     if _GEMINI_WORD.search(_strip_dot_gemini_paths(_strip(code).lower())) and _brace_word_risk(code.lower()):
         return True
     if len(norm) > LINE_CAP:

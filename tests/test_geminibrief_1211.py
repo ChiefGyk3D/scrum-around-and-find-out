@@ -289,6 +289,10 @@ ADVERSARIAL_PAID_OR_OBFUSCATED = [
     r"{a\ b,c} --paid" + "\n" + PUBLIC,
     r"{a,\ b,c} --paid" + "\n" + PUBLIC,
     r'{"a \"b\"",c} --paid' + "\n" + PUBLIC,
+    "bash -c 'sa{f,}o --paid'\n" + PUBLIC,
+    "sh -c 'sa{f,}o --paid'\n" + PUBLIC,
+    "eval 'sa{f,}o --paid'\n" + PUBLIC,
+    'bash -c \'{"a":1,"b":2} --paid\'\n' + PUBLIC,
 ]
 
 
