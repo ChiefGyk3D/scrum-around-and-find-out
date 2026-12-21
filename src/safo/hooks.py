@@ -26,7 +26,6 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -203,17 +202,25 @@ def probe_all(
 ) -> list[tuple[Endpoint, Probe]]:
     """Every endpoint asked at once, so a session start waits for the slowest one and not for the sum.
 
-    Each endpoint gets bounded transient retries (`doc.hooks.probe_retries` with jittered delay) capped by `wait`
-    (or `PROBE_WALL_SECONDS` when `wait` is None). With `wait`, the call returns after that many seconds in all:
-    an endpoint still unanswered then counts as unreachable, and its worker (a daemon thread, which a socket
-    timeout per read cannot bound in total) is left behind.
+    Each endpoint gets bounded transient retries (`doc.hooks.probe_retries` with jittered delay) under a hard outer
+    wall limit (`wait`, or `PROBE_WALL_SECONDS` when `wait` is None). Any worker still unanswered when the outer
+    deadline arrives is left behind as a daemon thread and counts as a transient timeout, so a slow-drip endpoint
+    cannot push SessionStart past its hook timeout.
     """
     endpoints = [e for a in doc.agents for e in a.endpoints]
     if not endpoints:
         return []
+    outer_wait = PROBE_WALL_SECONDS if wait is None else wait
+    if (
+        isinstance(outer_wait, bool)
+        or not isinstance(outer_wait, int | float)
+        or not finite_time(outer_wait)
+        or outer_wait <= 0.0
+    ):
+        raise ValueError("wait must be a positive finite number")
     max_retries = doc.hooks.probe_retries if retries is None else retries
     base_delay = doc.hooks.probe_retry_delay_seconds if retry_delay is None else retry_delay
-    retry_deadline = clock() + (PROBE_WALL_SECONDS if wait is None else wait)
+    retry_deadline = clock() + float(outer_wait)
 
     def run_one(endpoint: Endpoint) -> Probe:
         return _probe_endpoint_with_retry(
@@ -226,9 +233,6 @@ def probe_all(
             clock=clock,
         )
 
-    if wait is None:
-        with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
-            return list(zip(endpoints, pool.map(run_one, endpoints), strict=True))
     answers: list[Probe | None] = [None] * len(endpoints)
 
     def work(index: int) -> None:
@@ -240,10 +244,13 @@ def probe_all(
     workers = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(endpoints))]
     for worker in workers:
         worker.start()
-    end = time.monotonic() + wait
+    end = clock() + float(outer_wait)
     for worker in workers:
-        worker.join(max(0.0, end - time.monotonic()))
-    return [(e, a or Probe(e.id, e.url, False, error="timeout")) for e, a in zip(endpoints, answers, strict=True)]
+        worker.join(max(0.0, end - clock()))
+    return [
+        (e, a or Probe(e.id, e.url, False, error="timeout", transient=True))
+        for e, a in zip(endpoints, answers, strict=True)
+    ]
 
 
 def _previous_last_seen(previous: Mapping[str, Any] | None) -> float | None:

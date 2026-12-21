@@ -29,7 +29,7 @@ if TYPE_CHECKING:  # a runtime import closes the cycle agentsfile > guardcapture
 PROBE_TIMEOUT = 3.0
 DEFAULT_PROBE_RETRIES = 2
 MAX_PROBE_RETRIES = 5
-DEFAULT_PROBE_RETRY_DELAY = 0.5
+DEFAULT_PROBE_RETRY_DELAY = 1.5
 MAX_PROBE_RETRY_DELAY = 5.0
 MIN_RETRY_REMAINING_SECONDS = 0.25
 REPLY_TOKEN_RESERVE = 1024
@@ -150,13 +150,42 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _PinnedHTTP(), _PinnedHTTPS())
 
 
-def _request(url: str, *, data: bytes | None, timeout: float) -> Any:
+def _read_bounded(
+    response: Any,
+    limit: int,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bytes:
+    """Read up to `limit` bytes in small chunks, raising TimeoutError if a slow-drip body outlives `deadline`."""
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        if deadline is not None and clock() >= deadline:
+            raise TimeoutError("response read exceeded probe deadline")
+        chunk = response.read(min(8192, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _request(
+    url: str,
+    *,
+    data: bytes | None,
+    timeout: float,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Any:
     request = urllib.request.Request(  # noqa: S310 - the scheme is checked when the endpoint is parsed
         url, data=data, method="POST" if data is not None else "GET", headers={"Content-Type": "application/json"}
     )
     try:
         with _opener().open(request, timeout=timeout) as response:
-            return loads(response.read(MAX_BYTES + 1))
+            raw = _read_bounded(response, MAX_BYTES + 1, deadline=deadline, clock=clock)
+            return loads(raw)
     except urllib.error.URLError as err:
         if isinstance(err.reason, netguard.BlockedDestinationError):
             raise err.reason from None
@@ -243,13 +272,13 @@ def probe(
                 return last
             req_timeout = min(timeout, left)
         try:
-            tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=req_timeout)
+            tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=req_timeout, deadline=deadline, clock=clock)
             if deadline is not None:
                 left = deadline - clock()
                 if left <= 0.0:
                     raise TimeoutError("probe deadline reached between tags and ps")
                 req_timeout = min(timeout, left)
-            ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=req_timeout)
+            ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=req_timeout, deadline=deadline, clock=clock)
         except (OSError, http.client.HTTPException, ValueError) as err:  # URLError, timeouts and resets are OSError
             is_transient = _is_transient_probe_error(err)
             last = Probe(

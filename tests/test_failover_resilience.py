@@ -14,7 +14,10 @@ import email.message
 import io
 import json
 import os
+import socket
 import subprocess
+import threading
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,8 @@ from safo import runner_check as rc
 from safo.agentsfile import Endpoint, parse_agents
 from safo.errors import ConfigError
 from safo.ollama import (
+    DEFAULT_PROBE_RETRIES,
+    DEFAULT_PROBE_RETRY_DELAY,
     MAX_PROBE_RETRIES,
     MAX_PROBE_RETRY_DELAY,
     Probe,
@@ -54,7 +59,7 @@ def test_ollama_probe_recovers_from_transient_drops_with_bounded_jittered_backof
     calls = 0
     slept: list[float] = []
 
-    def flaky(url: str, *, data: bytes | None, timeout: float) -> Any:
+    def flaky(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls <= 2:
@@ -87,7 +92,7 @@ def test_ollama_probe_sustained_outage_fails_cleanly_after_bounded_retries(
     attempts = 0
     slept: list[float] = []
 
-    def always_down(url: str, *, data: bytes | None, timeout: float) -> Any:
+    def always_down(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
         nonlocal attempts
         attempts += 1
         raise TimeoutError("timed out")
@@ -113,7 +118,7 @@ def test_ollama_probe_retries_http_5xx_and_recovers(monkeypatch: pytest.MonkeyPa
     calls = 0
     slept: list[float] = []
 
-    def flaky_503(url: str, *, data: bytes | None, timeout: float) -> Any:
+    def flaky_503(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -148,7 +153,7 @@ def test_ollama_probe_never_retries_permanent_or_security_errors(
     calls = 0
     slept: list[float] = []
 
-    def fail(url: str, *, data: bytes | None, timeout: float) -> Any:
+    def fail(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
         nonlocal calls
         calls += 1
         raise exc
@@ -175,7 +180,7 @@ def test_ollama_probe_respects_hard_deadline_and_never_sleeps_past_it(monkeypatc
         slept.append(seconds)
         now[0] += seconds
 
-    def slow_fail(url: str, *, data: bytes | None, timeout: float) -> Any:
+    def slow_fail(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
         now[0] += 1.0
         raise urllib.error.URLError("down")
 
@@ -221,6 +226,80 @@ def test_jittered_delay_is_bounded_even_for_huge_retry_index() -> None:
     assert jittered_delay(float("nan"), 0) == 0.0
     assert jittered_delay(1.0, 100, rng=lambda: 1.0) == MAX_PROBE_RETRY_DELAY
     assert jittered_delay(1.0, 0, rng=lambda: 0.0) == pytest.approx(0.5)
+
+
+def test_probe_default_retries_absorb_two_second_immediate_refusal_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even under worst-case minimum jitter and instant ECONNREFUSED, defaults cover a >= 2s failover."""
+    now = [0.0]
+    slept: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    def refused_until_2s(url: str, *, data: bytes | None, timeout: float, **kw: Any) -> Any:
+        if now[0] < 2.0:
+            raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+        return {"models": [{"name": A_MODELS[0]}]}
+
+    monkeypatch.setattr("safo.ollama._request", refused_until_2s)
+    result = probe(
+        _endpoint("http://127.0.0.1:11434"),
+        retries=DEFAULT_PROBE_RETRIES,
+        retry_delay=DEFAULT_PROBE_RETRY_DELAY,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+        rng=lambda: 0.0,  # minimum jitter bound
+    )
+    assert result.reachable is True
+    assert result.attempts == 3
+    assert sum(slept) >= 2.0
+
+
+def test_probe_all_bounds_slow_drip_endpoint_with_hard_outer_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow-drip endpoint sending 1 byte per 0.1s cannot stall probe_all past its outer wall bound."""
+    stop = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def drip() -> None:
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{")
+                    while not stop.is_set():
+                        time.sleep(0.08)
+                        conn.sendall(b" ")
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=drip, daemon=True)
+    t.start()
+    try:
+        doc = agents_with(f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(safo_hooks, "PROBE_WALL_SECONDS", 0.5)
+        started = time.monotonic()
+        results = safo_hooks.probe_all(doc, wait=None, retries=0)
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        srv.close()
+        t.join(timeout=1.0)
+    assert elapsed < 1.5
+    assert all(not p.reachable and p.transient for _, p in results)
 
 
 def test_agentsfile_parses_and_validates_probe_hysteresis_settings() -> None:
