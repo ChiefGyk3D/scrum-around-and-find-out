@@ -322,7 +322,9 @@ def dispatch_rules(prompt: str, state: State = "open", repo: str | None = None, 
     data = agents_dict()
     data["hooks"] = {**data.get("hooks", {}), **hooks_over}
     resolve, _ = resolver(state)
-    return check_dispatch(parse_agents(data), {"prompt": prompt, "model": "sonnet"}, False, resolve, lambda: repo).rules
+    return check_dispatch(
+        parse_agents(data), {"prompt": prompt, "model": "sonnet"}, False, resolve, lambda: repo, data_class="public"
+    ).rules
 
 
 def test_nothing_is_exempt_by_default() -> None:
@@ -549,7 +551,7 @@ def start_session(
     event = json.dumps({"hook_event_name": "SessionStart", "session_id": session, "cwd": str(cwd), "source": source})
     env = {"PATH": str(bin_dir)} if bin_dir else None
     result = hooks("probe", "--agents", str(agents), home=home, stdin=event, env=env)
-    set_probe(home, reachable=False, agents=agents, session=session)  # the test clock is fixed: make the state fresh
+    set_probe(home, reachable=False, agents=agents, session=session, repo=None)
     return result
 
 
@@ -567,6 +569,9 @@ def test_the_configured_opt_out_lets_the_bound_repository_dispatch_without_an_it
     _private_home: Path, tmp_path: Path
 ) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "git@github.com:Acme/Scratch.git")
@@ -637,6 +642,9 @@ def repo_file(home: Path, agents: Path, session: str = "session-a") -> Path:
 
 def test_the_guard_keeps_an_active_sessions_binding_out_of_the_prune(_private_home: Path, tmp_path: Path) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "https://github.com/acme/scratch.git")
@@ -691,6 +699,9 @@ def test_only_a_fresh_start_creates_a_binding(_private_home: Path, tmp_path: Pat
 
 def test_a_resumed_session_finds_the_binding_made_at_startup(_private_home: Path, tmp_path: Path) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "https://github.com/acme/scratch.git")

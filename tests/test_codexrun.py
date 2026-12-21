@@ -2275,6 +2275,10 @@ def test_attach_dispatch_and_ledger(
     first.write_text(text)
     second = world.write_prompt("# café", "trust.py")
     args = ["--attach", str(first), "--attach", str(second)]
+    world.write_prompt(tracked_brief)
+    refused(world, go(world, "security", *args))
+    assert "stay local" in capsys.readouterr().err
+    args = ["--data-class", "public", *args]
     world.write_prompt(tracked_brief + text)
     refused(world, go(world, "security", *args))
     err = capsys.readouterr().err

@@ -76,6 +76,7 @@ from dataclasses import dataclass
 from typing import NoReturn
 
 from safo import codexrun, dispatchcheck, envelope, output, pace, poolguard, tracking
+from safo.agentsfile import DATA_CLASSES
 from safo.bounded import loads
 from safo.context import LocalContext
 from safo.cyber_tier import CyberTierError, may_use_cyber_tier, names_cyber_tier, refuse_env_override
@@ -210,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--parent-run-id", default=None, metavar="HEX32")
     parser.add_argument("--task-id", default=None, metavar="SLUG")
     parser.add_argument("--attempt", default=None, metavar="N")
+    parser.add_argument("--data-class", choices=DATA_CLASSES, default=None)
     return parser
 
 
@@ -408,13 +410,13 @@ def _isolated_dispatch_os_env(home: str) -> Iterator[None]:
                 os.environ[key] = value
 
 
-def require_dispatch_ok(prompt: Prompt, cls: str, home: str) -> None:
+def require_dispatch_ok(prompt: Prompt, cls: str, home: str, *, data_class: str | None = None) -> None:
     """#1102: run the Agent-tool dispatch rules (issue lookup, model, local step, approval, paid service) before
     starting claude, judged on this class's pinned model and using only the account HOME and fixed SAFE_PATH (never
     caller environment variables such as SAFO_AGENTS, PATH, or GH_*). Any denial or error refuses with exit 2 and
     runs nothing."""
     ctx = LocalContext(io.StringIO(), codexrun.dispatch_env(home), dt.datetime.now(dt.UTC))
-    args = argparse.Namespace(agents="", agents_local="")
+    args = argparse.Namespace(agents="", agents_local="", data_class=data_class)
     try:
         with _isolated_dispatch_os_env(home):
             result = dispatchcheck.check_brief(ctx, args, "claude", SPECS[cls].model, prompt.text)
@@ -944,7 +946,10 @@ def execute(args: argparse.Namespace, caller_env: Mapping[str, str], home: str) 
     prompt = read_prompt(args.prompt_file, home)
     scan_prompt(prompt, home)
     check_brief(prompt)
-    require_dispatch_ok(prompt, cls, home)
+    if getattr(args, "data_class", None) is not None:
+        require_dispatch_ok(prompt, cls, home, data_class=args.data_class)
+    else:
+        require_dispatch_ok(prompt, cls, home)
     try:
         refuse_env_override(cls, caller_env)
     except CyberTierError as err:

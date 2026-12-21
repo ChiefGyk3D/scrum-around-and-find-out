@@ -11,12 +11,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from safo.agentsfile import Agent, AgentsFile, Endpoint, Shape, Threshold
+from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Shape, Threshold
 from safo.cyber_tier import (
     check_agent_for_shape,
     check_shape_request,
     may_use_cyber_tier,
 )
+from safo.errors import ConfigError
 from safo.ollama import Probe
 
 CARD_LABELS = {
@@ -141,9 +142,15 @@ def recommend(
     *,
     model: str = "",
     num_ctx: int | None = None,
+    data_class: str | None = None,
 ) -> Recommendation:
     shape = doc.shape(shape_name)
     check_shape_request(doc, shape, model)  # #721: refuse, never fall through to the cyber tier
+    if data_class is not None and (type(data_class) is not str or data_class not in DATA_CLASSES):
+        raise ConfigError(f"unknown data class {data_class!r} (expected: {', '.join(DATA_CLASSES)})")
+    local_shape = bool(shape.local_role) or any(doc.agent(a).kind in {"ollama", "rag"} for a in shape.prefer)
+    effective_class = data_class if data_class is not None else ("private" if local_shape else "public")
+    local_only = effective_class not in CLOUD_DATA_CLASSES
     probes = probes or {}
     order = list(shape.chain)
     seen: set[str] = set()
@@ -159,6 +166,12 @@ def recommend(
         if agent.id in seen:
             continue
         seen.add(agent.id)
+        if local_only and agent.kind not in {"ollama", "rag", "human"}:
+            skipped.append(
+                f"{agent.id}: {effective_class} material stays local "
+                "(pass --data-class public or internal only for non-sensitive data)"
+            )
+            continue
         trip = tripped(doc, agent.id, headroom)
         if trip:
             used = headroom[trip.meter]
@@ -175,10 +188,16 @@ def recommend(
         break
     chain = tuple(dict.fromkeys(order))
     if chosen is None:
+        why_none = (
+            "private or sensitive material stays local and no local endpoint is available: "
+            "wait for Ollama or pass --data-class public for non-sensitive work"
+            if local_only
+            else "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
+        )
         return Recommendation(
             shape.name,
             None,
-            "every agent in the chain is short of headroom: wait for a reset or ask the maintainer",
+            why_none,
             tuple(skipped),
             fallback_chain=chain,
             note=shape.note,

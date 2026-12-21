@@ -214,9 +214,12 @@ def go(
     worktree: bool | None = None,
     prompt: Path | None = None,
     env: dict[str, str] | None = None,
+    data_class: str | None = "public",
 ) -> int:
     needs = cls in ("implementer", "transcriber", "review") if worktree is None else worktree
     argv = ["--class", cls, "--prompt-file", str(prompt or w.prompt)]
+    if data_class is not None:
+        argv += ["--data-class", data_class]
     if needs:
         argv += ["--worktree", str(w.worktree)]
     return clauderun.main([*argv, *extra], env=w.env if env is None else env, home=str(w.home))
@@ -226,6 +229,11 @@ def refused(w: World, code: int) -> None:
     assert code == 2
     assert w.calls() == []
     assert w.ledger_all() == []
+
+
+def test_missing_data_class_fails_closed(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    refused(world, go(world, "research", data_class=None))
+    assert "stay local" in capsys.readouterr().err
 
 
 # -- 1. happy paths for all four classes -----------------------------------------------------------------------------
@@ -294,7 +302,7 @@ def test_all_four_classes_run_with_pinned_flags_and_env(
 def test_accepts_antigravity_brain_prompt_and_local_step_and_jira_key(world: World) -> None:
     brain_dir = world.home / ".gemini" / "antigravity-cli" / "brain" / "conv-1" / "scratch"
     prompt = world.write_prompt(
-        "issue: OPS-42\nRun `safo local run` for drafting.\nCheck docs.\n",
+        "issue: OPS-42\nlocal-llm: safo local run for drafting.\nCheck docs.\n",
         name="brief.txt",
         folder=brain_dir,
     )
@@ -771,7 +779,8 @@ def test_sigterm_kills_worker_group_writes_finished_ledger_and_cleans_scratch(wo
         "import sys; from safo import clauderun, dispatchcheck, hooks; "
         "dispatchcheck.make_resolver = lambda ctx: (lambda ref: 'open'); "
         "hooks._pace_mode = lambda: 'normal'; "
-        f"raise SystemExit(clauderun.main(['--class', 'research', '--prompt-file', {str(world.prompt)!r}], "
+        "raise SystemExit(clauderun.main(['--class', 'research', '--data-class', 'public', "
+        f"'--prompt-file', {str(world.prompt)!r}], "
         f"env={{'PATH': '/usr/bin:/bin'}}, home={str(world.home)!r}))"
     )
     proc = subprocess.Popen(  # noqa: S603 - test-controlled python invocation, no shell

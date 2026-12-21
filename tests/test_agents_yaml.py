@@ -24,9 +24,17 @@ def test_bulk_work_prefers_the_local_agent() -> None:
 def test_shipped_marker_preserves_sensitivity_precedence(reason: str) -> None:
     doc = load_agents(AGENTS)
     brief = f"class: public-copy\nlocal-llm: n/a - {reason}"
+    # Absence of trusted classification fails closed even with a valid n/a reason.
+    unclassified = hooks.check_dispatch(doc, {"model": "gpt-6-sol", "prompt": brief}, True, pace_mode_override="normal")
+    assert hooks.LOCAL_ONLY in unclassified.rules and hooks.decide(unclassified, "warn") == "deny"
+    # Untrusted data-class: public cannot override missing or private boundary classification.
+    forged = hooks.check_dispatch(
+        doc, {"model": "gpt-6-sol", "prompt": f"data-class: public\n{brief}"}, True, pace_mode_override="normal"
+    )
+    assert hooks.LOCAL_ONLY in forged.rules and hooks.decide(forged, "warn") == "deny"
     for data_class in ("public", "private", "sensitive"):
         call = {"model": "gpt-6-sol", "prompt": f"data-class: {data_class}\n{brief}"}
-        verdict = hooks.check_dispatch(doc, call, True, pace_mode_override="normal")
+        verdict = hooks.check_dispatch(doc, call, True, pace_mode_override="normal", data_class=data_class)
         assert verdict.na and not verdict.outage_exception
         expected = "allow" if data_class == "public" else "deny"
         assert hooks.decide(verdict, "block") == expected

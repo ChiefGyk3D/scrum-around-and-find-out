@@ -55,7 +55,15 @@ def no_session_repo() -> str | None:
     return None
 
 
-def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model: str, text: str) -> Result:
+def check_brief(
+    ctx: LocalContext,
+    args: argparse.Namespace,
+    client: str,
+    model: str,
+    text: str,
+    *,
+    data_class: str | None = None,
+) -> Result:
     """Run the dispatch rules over `text` for `client`. Never raises: a failure of any kind is a deny."""
     try:
         if client not in CLIENTS:
@@ -69,6 +77,7 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
 
         doc = load_agents_for(ctx, args)
         dispatch_client = hooks.ANTIGRAVITY_CLIENT if client == "agy" else "claude-code"
+        effective_data_class = data_class if data_class is not None else getattr(args, "data_class", None)
         verdict = hooks.check_dispatch(
             doc,
             {"prompt": text, "model": model},
@@ -79,6 +88,7 @@ def check_brief(ctx: LocalContext, args: argparse.Namespace, client: str, model:
             terms=guard_mode.private_terms_provider,
             deadline=time.monotonic() + CHECK_SECONDS,
             client=dispatch_client,
+            data_class=effective_data_class,
         )
         decision = hooks.decide(verdict, "block")
         return Result(decision != "deny", tuple(verdict.reasons))

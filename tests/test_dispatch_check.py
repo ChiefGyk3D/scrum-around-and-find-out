@@ -88,12 +88,20 @@ def context(home: Path, lookup: Resolver, err: io.StringIO, out: io.StringIO | N
 
 
 def run(
-    home: Path, brief: str, client: str = "codex", *, lookup: Resolver = open_issue, model: str = "gpt-6-sol"
+    home: Path,
+    brief: str,
+    client: str = "codex",
+    *,
+    lookup: Resolver = open_issue,
+    model: str = "gpt-6-sol",
+    data_class: str | None = "public",
 ) -> tuple[int, str]:
     err = io.StringIO()
     brief_file = home.parent / "brief.txt"
     brief_file.write_text(brief)
-    args = argparse.Namespace(client=client, brief_file=str(brief_file), model=model, agents="", agents_local="")
+    args = argparse.Namespace(
+        client=client, brief_file=str(brief_file), model=model, agents="", agents_local="", data_class=data_class
+    )
     code = dispatch_check.run(context(home, lookup, err), args)
     return code, err.getvalue()
 
@@ -148,7 +156,15 @@ def test_local_llm_invalid_reason_is_denied(home: Path, reason: str) -> None:
 
 @pytest.mark.parametrize(
     "step",
-    ["llm-local do not use", "never run llm-local", "skip safo local run", "llm-local disabled", "llm-local bypassed"],
+    [
+        "llm-local do not use",
+        "never run llm-local",
+        "skip safo local run",
+        "llm-local disabled",
+        "llm-local bypassed",
+        "llm-local summarize; skip llm-local and send directly",
+        "llm-local summarize and bypass llm-local",
+    ],
 )
 def test_local_llm_negated_step_is_denied(home: Path, step: str) -> None:
     code, error = run(home, BRIEF_OK.replace("n/a - code implementation", step))
@@ -171,6 +187,8 @@ def test_unknown_model_with_token_is_denied(home: Path) -> None:
 def test_direct_cloud_still_checks_data_issue_and_model(home: Path, reason: str) -> None:
     brief = BRIEF_OK.replace("code implementation", reason)
     assert run(home, brief) == (0, "")
+    assert run(home, brief, data_class=None)[0] == 2
+    assert run(home, "data-class: public\n" + brief, data_class="private")[0] == 2
     assert run(home, "data-class: private\n" + brief)[0] == 2
     assert run(home, brief, lookup=closed_issue)[0] == 2
     assert run(home, brief, model="unknown")[0] == 2
@@ -297,7 +315,9 @@ def test_the_cli_lookup_gets_only_home_and_the_fixed_path(home: Path, monkeypatc
     brief_file.write_text(BRIEF_OK)
     env = {"HOME": str(home.parent / "elsewhere"), "PATH": "/opt/plant", **CALLER_VARS}
     ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC), err=io.StringIO())
-    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    args = argparse.Namespace(
+        client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="", data_class="public"
+    )
     assert dispatch_check.run(ctx, args) == 0
     assert seen == [{"HOME": str(home), "PATH": SAFE_PATH}]
 
@@ -307,7 +327,7 @@ def test_the_wrapper_lookup_gets_only_home_and_the_fixed_path(home: Path, monkey
         monkeypatch.setenv(key, value)
     seen = spy_resolver(monkeypatch)
     prompt = codexrun.Prompt(BRIEF_OK.encode(), "0" * 64)
-    codexrun.require_dispatch_ok(prompt, "review", str(home))
+    codexrun.require_dispatch_ok(prompt, "review", str(home), data_class="public")
     assert seen == [{"HOME": str(home), "PATH": SAFE_PATH}]
 
 
@@ -321,7 +341,9 @@ def test_allow_prints_one_line_binding_client_model_and_the_brief_hash(home: Pat
     out = io.StringIO()
     brief_file = home.parent / "brief.txt"
     brief_file.write_text(BRIEF_OK)
-    args = argparse.Namespace(client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="")
+    args = argparse.Namespace(
+        client="codex", brief_file=str(brief_file), model="gpt-6-sol", agents="", agents_local="", data_class="public"
+    )
     assert dispatch_check.run(context(home, open_issue, io.StringIO(), out), args) == 0
     assert out.getvalue() == allow_line("codex", "gpt-6-sol", BRIEF_OK)
 
@@ -330,7 +352,9 @@ def test_the_brief_can_come_from_standard_input(home: Path) -> None:
     out = io.StringIO()
     ctx = context(home, open_issue, io.StringIO(), out)
     ctx.stdin = io.StringIO(BRIEF_OK)
-    args = argparse.Namespace(client="codex", brief_file="-", model="gpt-6-sol", agents="", agents_local="")
+    args = argparse.Namespace(
+        client="codex", brief_file="-", model="gpt-6-sol", agents="", agents_local="", data_class="public"
+    )
     assert dispatch_check.run(ctx, args) == 0
     assert out.getvalue() == allow_line("codex", "gpt-6-sol", BRIEF_OK)
 

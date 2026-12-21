@@ -77,9 +77,13 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
    speed bump against accidents, not proof of the maintainer's approval**: it travels in model-written text, so a
    prompt-injected model, or any quoted source material, can forge it. `block` mode therefore does not prove a human said
    yes; it only makes forgetting visible.
-3. **Name a local step or explain why you skipped it.** Keep private or sensitive material on `llm-local`.
-   A brief marked `data-class: private` or `data-class: sensitive` blocks external dispatch even in warn mode.
-   Start a separate line with `local-llm: llm-local` or `local-llm: safo local run` to name a local step.
+3. **Name a local step or explain why you skipped it.** Keep private, sensitive, or unclassified material on `llm-local`.
+   External dispatch requires a trusted `public` or `internal` classification at the dispatch boundary (via `--data-class`
+   on wrappers/CLI or `repos:<owner/repo>.data_class` in `agents.yaml`); absence fails closed as `local-only` even in warn mode.
+   A brief marked `data-class: private` or `data-class: sensitive`, or carrying secret shapes or configured private terms,
+   also blocks external dispatch even in warn mode.
+   Start a separate line with `local-llm: llm-local` or `local-llm: safo local run` to name a local step; any negation or
+   skip instruction anywhere in the step statement invalidates it.
    A local step in a cloud brief can refer to work on local files. Keep the material itself out of that brief.
    For non-sensitive tasks, use a specific reason such as `local-llm: n/a - quality: architecture specification`,
    `local-llm: n/a - mechanical: one-line correction` or `local-llm: n/a - code and implementation work`.

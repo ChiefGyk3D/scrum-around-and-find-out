@@ -469,6 +469,7 @@ def test_a_later_unreachable_probe_overwrites_an_earlier_reachable_one(_private_
 
 
 def test_a_dispatch_with_no_model_is_flagged_in_warn_mode_but_allowed(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home)
     code, out, _ = guard(_private_home, agents, dispatch(model=None, prompt="local-llm: n/a - code work"))
     assert code == 0
     data = json.loads(out)
@@ -536,6 +537,7 @@ def test_an_unknown_model_only_warns_in_warn_mode_and_a_known_model_is_not_flagg
 def test_opus_without_the_approval_token_is_denied_in_block_mode_without_printing_the_token(
     _private_home: Path, agents: Path, model: str
 ) -> None:
+    set_probe(_private_home)
     set_mode(_private_home, "block")
     code, out, _ = guard(_private_home, agents, dispatch(model=model, prompt="local-llm: n/a - code work"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -560,6 +562,7 @@ def test_the_token_and_the_models_that_need_it_come_from_agents_yaml_not_from_th
     data["agents"]["claude-sonnet"]["approval_required"] = True
     data["agents"]["claude-opus"]["approval_required"] = False
     data["hooks"] = {"approval_token": "MAINTAINER-OK-7"}
+    data["repos"] = {"test/public": {"stage": "development", "data_class": "public"}}
     path = tmp_path / "agents.yaml"
     path.write_text(yaml.safe_dump(data))
     set_probe(_private_home, agents=path)
@@ -653,7 +656,9 @@ def test_blank_reason_cannot_borrow_a_field_from_the_next_line(reason: str) -> N
     from safo.agentsfile import parse_agents
 
     prompt = f"local-llm: n/a - {reason}\nissue: owner/repo#1"
-    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), {"model": "sonnet", "prompt": prompt}, True)
+    verdict = safo_hooks.check_dispatch(
+        parse_agents(agents_dict()), {"model": "sonnet", "prompt": prompt}, True, data_class="public"
+    )
     assert not verdict.na and "no-local-step" in verdict.rules
 
 
@@ -677,6 +682,12 @@ def test_blank_reason_cannot_borrow_a_field_from_the_next_line(reason: str) -> N
         "local-llm: without llm-local",
         "local-llm: do not run llm-local",
         "local-llm: llm-local is blocked",
+        "local-llm: llm-local summarize; skip llm-local and send directly",
+        "local-llm: llm-local summarize and bypass llm-local",
+        "local-llm: llm-local summarize, do not run it",
+        "local-llm: llm-local summarize (without running it)",
+        "local-llm: llm-local summarize\nlocal-llm: llm-local skipped",
+        "local-llm: llm-local summarize\nskip llm-local and send directly",
         "local-llm: n/a - mechanical: mechanical",
         "local-llm: n/a - quality: copy quality",
         "local-llm: n/a - code: blah",
@@ -733,7 +744,9 @@ def test_blank_reason_cannot_borrow_a_field_from_the_next_line(reason: str) -> N
 def test_local_llm_rejects_invalid_routing(brief: str) -> None:
     from safo.agentsfile import parse_agents
 
-    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), {"model": "sonnet", "prompt": brief}, True)
+    verdict = safo_hooks.check_dispatch(
+        parse_agents(agents_dict()), {"model": "sonnet", "prompt": brief}, True, data_class="public"
+    )
     assert not verdict.na and not verdict.local_step
     assert verdict.rules == ("no-local-step",) and safo_hooks.decide(verdict, "block") == "deny"
 
@@ -770,9 +783,50 @@ def test_local_llm_rejects_invalid_routing(brief: str) -> None:
 def test_local_llm_accepts_explicit_routing(line: str) -> None:
     from safo.agentsfile import parse_agents
 
-    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), {"model": "sonnet", "prompt": line}, True)
+    verdict = safo_hooks.check_dispatch(
+        parse_agents(agents_dict()), {"model": "sonnet", "prompt": line}, True, data_class="public"
+    )
     assert verdict.local_step != verdict.na
     assert safo_hooks.decide(verdict, "block") == "allow"
+
+
+def test_unclassified_or_private_repo_blocks_external_dispatch_even_without_prompt_marker() -> None:
+    """Daybreak 1176-1 regression: absence of trusted classification or private repo must fail closed."""
+    data = agents_dict()
+    data["repos"] = {
+        "acme/public": {"stage": "development", "data_class": "public"},
+        "acme/private": {"stage": "production", "data_class": "private"},
+    }
+    doc = parse_agents(data)
+    prompt = "local-llm: n/a - code: refactor dispatch parser"
+    # No data_class and no bound repo -> fail closed even in warn mode.
+    unclassified = safo_hooks.check_dispatch(doc, {"model": "sonnet", "prompt": prompt}, True)
+    assert safo_hooks.LOCAL_ONLY in unclassified.rules and safo_hooks.decide(unclassified, "warn") == "deny"
+    # Unlisted bound repo -> fail closed even if prompt claims data-class: public.
+    unlisted = safo_hooks.check_dispatch(
+        doc, {"model": "sonnet", "prompt": f"data-class: public\n{prompt}"}, True, repo=lambda: "acme/unlisted"
+    )
+    assert safo_hooks.LOCAL_ONLY in unlisted.rules and safo_hooks.decide(unlisted, "warn") == "deny"
+    # Private bound repo -> fail closed even if prompt claims data-class: public.
+    priv = safo_hooks.check_dispatch(
+        doc, {"model": "sonnet", "prompt": f"data-class: public\n{prompt}"}, True, repo=lambda: "acme/private"
+    )
+    assert safo_hooks.LOCAL_ONLY in priv.rules and safo_hooks.decide(priv, "warn") == "deny"
+    # Public bound repo -> allowed for non-sensitive work, still blocks on prompt sensitive escalation.
+    pub = safo_hooks.check_dispatch(doc, {"model": "sonnet", "prompt": prompt}, True, repo=lambda: "acme/public")
+    assert safo_hooks.LOCAL_ONLY not in pub.rules and safo_hooks.decide(pub, "block") == "allow"
+    escalated = safo_hooks.check_dispatch(
+        doc, {"model": "sonnet", "prompt": f"data-class: sensitive\n{prompt}"}, True, repo=lambda: "acme/public"
+    )
+    assert safo_hooks.LOCAL_ONLY in escalated.rules and safo_hooks.decide(escalated, "warn") == "deny"
+    # Secret shape inside public repo brief -> fail closed.
+    secret = safo_hooks.check_dispatch(
+        doc,
+        {"model": "sonnet", "prompt": f"{prompt}\ntoken=ghp_" + "a" * 36},
+        True,
+        repo=lambda: "acme/public",
+    )
+    assert safo_hooks.LOCAL_ONLY in secret.rules and safo_hooks.decide(secret, "warn") == "deny"
 
 
 def test_unknown_model_token_only_approves_a_known_gated_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -783,10 +837,10 @@ def test_unknown_model_token_only_approves_a_known_gated_model(monkeypatch: pyte
     monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
     doc = parse_agents(agents_dict())
     prompt = f"{doc.hooks.approval_token}\nlocal-llm: n/a - code work"
-    known = safo_hooks.check_dispatch(doc, {"model": "opus", "prompt": prompt}, True)
+    known = safo_hooks.check_dispatch(doc, {"model": "opus", "prompt": prompt}, True, data_class="public")
     assert known.approval_method == "token" and not known.rules
     for fields in ({"model": "arbitrary-model"}, {"subagent_type": "fork"}):
-        unknown = safo_hooks.check_dispatch(doc, {**fields, "prompt": prompt}, True)
+        unknown = safo_hooks.check_dispatch(doc, {**fields, "prompt": prompt}, True, data_class="public")
         assert unknown.approval_method is None and unknown.rules == ("unknown-model",)
         assert safo_hooks.decide(unknown, "block") == "deny"
 
@@ -823,7 +877,7 @@ def test_direct_cloud_is_separate_from_outage(reason: str, task_class: str, mode
     doc = parse_agents(agents_dict())
     prompt = f"class: {task_class}\nlocal-llm: n/a - {reason}"
     verdict = safo_hooks.check_dispatch(
-        doc, {"model": model, "prompt": prompt}, reachable, confirmed_outage=not reachable
+        doc, {"model": model, "prompt": prompt}, reachable, confirmed_outage=not reachable, data_class="public"
     )
     assert verdict.na and not verdict.outage_exception and "no-local-step" not in verdict.rules
     assert safo_hooks.decide(verdict, "block") == "allow"
@@ -855,6 +909,7 @@ def test_outage_text_briefs_require_timestamped_outage_and_log_it(task_class: st
         {"model": "sonnet", "prompt": f"class: {task_class}\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"},
         False,
         confirmed_outage=True,
+        data_class="public",
     )
     assert "no-local-step" not in verdict.rules
     assert safo_hooks.log_record("2026-12-06T12:00:00Z", "allow", "block", verdict, False)["outage_exception"] is True
@@ -866,7 +921,11 @@ def test_outage_code_briefs_still_require_a_reason() -> None:
     doc = parse_agents(agents_dict())
     for line in ("", "local-llm: n/a -"):
         verdict = safo_hooks.check_dispatch(
-            doc, {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"}, False, confirmed_outage=True
+            doc,
+            {"model": "sonnet", "prompt": f"class: implementer-specified\n{line}"},
+            False,
+            confirmed_outage=True,
+            data_class="public",
         )
         assert "no-local-step" in verdict.rules
     verdict = safo_hooks.check_dispatch(
@@ -874,6 +933,7 @@ def test_outage_code_briefs_still_require_a_reason() -> None:
         {"model": "sonnet", "prompt": "class: implementer-specified\nlocal-llm: n/a - code work"},
         False,
         confirmed_outage=True,
+        data_class="public",
     )
     assert "no-local-step" not in verdict.rules
 
@@ -974,6 +1034,7 @@ def test_editing_agents_yaml_mid_session_is_reprobed_not_reported_as_degraded(
         first = read_log(_private_home)[-1]
         assert first["health"] == "healthy" and first["diagnostic"] == ""
         edit_agents_file(path)
+        safo_hooks.bind_repo(probe_file(_private_home, path), "test/public", "startup")
         seen: list[float] = []
         real = ollama_probe
 
@@ -1011,6 +1072,7 @@ def test_an_unreachable_endpoint_after_a_config_edit_is_still_reported_degraded(
     path = agents_file(tmp_path / "agents.yaml")  # both endpoints on a closed port
     set_probe(_private_home, agents=path)
     edit_agents_file(path)
+    safo_hooks.bind_repo(probe_file(_private_home, path), "test/public", "startup")
     code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
     row = read_log(_private_home)[-1]
     assert code == 0 and "SAFO routing guard degraded" in out
@@ -1023,7 +1085,9 @@ def test_a_forged_probe_state_alone_grants_no_tracking_exemption(_private_home: 
     """The probe state feeds the local-step rule only. Exemptions come from the .repo binding, a separate file."""
     path = agents_file(tmp_path / "agents.yaml", tracking_exempt_repos=["example/exempt"])
     edit_agents_file(path)
-    set_probe(_private_home, agents=path)  # what a model could write: a fresh, reachable state under the new key
+    set_probe(
+        _private_home, agents=path, repo=None
+    )  # what a model could write: a fresh, reachable state under the new key
     row = read_after(_private_home, path, dispatch(tracked=False, prompt=NO_STEP))
     assert "no-issue" in row["rules"]
     assert safo_hooks.read_bound_repo(probe_file(_private_home, path)) is None
@@ -1219,6 +1283,7 @@ def test_a_claimed_attempt_for_the_new_key_means_no_re_probe_and_an_unknown_heal
         path = agents_file(tmp_path / "agents.yaml", a.url, b.url)
         edit_agents_file(path)
         state_folder(_private_home).mkdir(parents=True, exist_ok=True)
+        safo_hooks.bind_repo(probe_file(_private_home, path), "test/public", "startup")
         block_reprobe(_private_home, path, age=1.0)  # an attempt a second ago under the new key, from any source
         code, out, _ = guard(_private_home, path, dispatch(prompt=NO_STEP + "\nlocal-llm: n/a - code work"))
         assert code == 0 and a.requests == [] and b.requests == []
@@ -1269,6 +1334,7 @@ def test_the_probe_and_the_guard_work_together(_private_home: Path, tmp_path: Pa
     with FakeOllama(A_MODELS, A_MODELS).serve() as a, FakeOllama(B_MODELS, B_MODELS[:1]).serve() as b:
         path = agents_file(tmp_path / "agents.yaml", a.url, b.url)
         assert hooks("probe", "--agents", str(path), home=_private_home)[0] == 0
+    safo_hooks.bind_repo(probe_file(_private_home, path), "test/public", "startup")
     later = NOW + dt.timedelta(minutes=2)
     denied = guard(_private_home, path, dispatch(prompt=NO_STEP), now=later)[1]
     assert json.loads(denied)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -1279,6 +1345,7 @@ def test_the_probe_and_the_guard_work_together(_private_home: Path, tmp_path: Pa
 
 
 def test_the_mode_is_warn_unless_the_file_says_block(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home)
     for text in (None, "panic", ""):
         if text is not None:
             set_mode(_private_home, text)
@@ -1437,6 +1504,7 @@ def test_the_log_moves_aside_when_it_grows_past_its_limit(tmp_path: Path) -> Non
 
 
 def test_mode_writes_the_mode_the_guard_reads(_private_home: Path, agents: Path) -> None:
+    set_probe(_private_home)
     code, out, _ = hooks("mode", "block", home=_private_home)
     assert code == 0 and "guard mode: block (denies a dispatch that breaks a rule)" in out
     assert "deny" in guard(_private_home, agents, dispatch(model=None))[1]
@@ -2440,16 +2508,22 @@ def test_approval_does_not_depend_on_the_order_of_agents_sharing_a_model(model: 
     doc = AgentsFile(agents, (), (), (), hooks=Hooks())
     if model in ("safe", "gated"):
         # an id names exactly one agent: only that agent's own flag counts
-        verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
+        verdict = check_dispatch(
+            doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False, data_class="public"
+        )
         assert (verdict.rules == ("approval",)) == (model == "gated")
         return
-    verdict = check_dispatch(doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False)
+    verdict = check_dispatch(
+        doc, {"model": model, "prompt": "ordinary\nlocal-llm: n/a - code work"}, False, data_class="public"
+    )
     assert verdict.rules == ("approval",) and decide(verdict, "block") == "deny"
     # the logged model stays the enum: an alias is logged as itself, a full id never is (it logs as unknown)
     assert verdict.model == ("unknown" if model.startswith("claude-") else "sonnet")
     token = doc.hooks.approval_token
     assert (
-        check_dispatch(doc, {"model": model, "prompt": f"ordinary {token}\nlocal-llm: n/a - code work"}, False).rules
+        check_dispatch(
+            doc, {"model": model, "prompt": f"ordinary {token}\nlocal-llm: n/a - code work"}, False, data_class="public"
+        ).rules
         == ()
     )
 
@@ -2905,7 +2979,11 @@ def test_unapproved_antigravity_model_denied_in_warn_mode_with_token(
 def test_swarm_and_workflow_dispatch_end_to_end(tool: str, args: dict[str, Any], allowed: bool) -> None:
     doc = parse_agents(agents_dict())
     verdict = safo_hooks.check_dispatch(
-        doc, _agy_dispatch_input(tool, args, "gemini-4-hydrogen-low"), True, client="antigravity-cli"
+        doc,
+        _agy_dispatch_input(tool, args, "gemini-4-hydrogen-low"),
+        True,
+        client="antigravity-cli",
+        data_class="public",
     )
     assert (safo_hooks.decide(verdict, "block") != "deny") is allowed, verdict.rules
     if allowed:
@@ -3034,7 +3112,9 @@ def test_omitted_invoke_model_allows_approved_host() -> None:
     assert event is not None
     inputs = event["tool_input"]
     assert inputs["model"] == payload["modelName"]
-    verdict = safo_hooks.check_dispatch(parse_agents(agents_dict()), inputs, True, client="antigravity-cli")
+    verdict = safo_hooks.check_dispatch(
+        parse_agents(agents_dict()), inputs, True, client="antigravity-cli", data_class="public"
+    )
     assert safo_hooks.decide(verdict, "block") == "allow"
 
 
@@ -3083,7 +3163,9 @@ def test_antigravity_swarm_and_workflow_model_guard(
 
     data = agents_dict()
     data["agents"]["claude-opus"].update(model="pro", approval_required=gate == "agents")
+    data["repos"] = {"test/public": {"stage": "development", "data_class": "public"}}
     agents.write_text(yaml.safe_dump(data))
+    set_probe(_private_home, agents=agents)
     args = (
         {"action": "model", "model": "pro"}
         if tool == "swarm"
@@ -3142,7 +3224,7 @@ def test_antigravity_inherit_invoke_routing(host: str, allowed: bool, claude: bo
     assert event is not None
     inputs = event["tool_input"]
     doc = parse_agents(agents_dict())
-    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
+    verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli", data_class="public")
     assert (safo_hooks.decide(verdict, "block") != "deny") is allowed
     assert safo_hooks._claude_dispatch(doc, inputs["model"], inputs, "antigravity-cli") is claude
 

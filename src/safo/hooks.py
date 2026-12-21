@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
-from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
+from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
@@ -784,6 +784,23 @@ _LOCAL_NEGATION = re.compile(
     r"ignored|ignore|declined|refused|failed|blocked|skipped)\b",
     re.IGNORECASE | re.ASCII,
 )
+_LOCAL_STEP_SKIP = re.compile(
+    r"\b(?:skip(?:ped|ping)?|bypass(?:ed|ing)?|omit(?:ted|ting)?|avoid(?:ed|ing)?|"
+    r"ignore[ds]?|ignoring|never|don'?t|do[ \t]+not|cannot|can'?t|won'?t|"
+    r"not[ \t]+(?:use|run|call|invoke|execute)|"
+    r"without[ \t]+(?:running|using|calling|invoking|local|llm-local|safo|it|this|that)|"
+    r"instead[ \t]+of[ \t]+(?:local|llm-local|safo)|"
+    r"(?:send|go|route)[ \t]+directly|direct[ \t]+to[ \t]+cloud)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_LOCAL_CLAUSE_SPLIT = re.compile(r"[;,.\|\(\)]|&&|\|\||[ \t]+--?[ \t]+")
+_LOCAL_TARGET_NEGATION = re.compile(
+    r"\b(?:llm-local|safo[ \t]+local[ \t]+run|local(?:[- \t]llm|[ \t]+model|[ \t]+step))\b"
+    r"[^\r\n]{0,40}\b(?:disabled|disable|off|offline|unavailable|down|unused|omitted|omit|"
+    r"bypassed|bypass|ignored|ignore|declined|refused|failed|blocked|skipped|skip|"
+    r"not[ \t]+(?:used|run|needed|required))\b",
+    re.IGNORECASE | re.ASCII,
+)
 _LOCAL_FILLER = re.compile(
     r"an|the|and|or|but|for|of|to|in|on|is|it|this|that|just|only|because|with|as|"
     r"some|so|no|not|yes|please|really|very|blah|foo|bar|things|etc|needed|required|necessary|"
@@ -831,6 +848,51 @@ def _local_reason(note: str) -> tuple[bool, bool]:
     return True, direct
 
 
+def _step_negated(rest: str) -> bool:
+    """Return True when any clause or instruction in a local-llm step line negates or skips the local step."""
+    if _LOCAL_NEGATION.match(rest) or _LOCAL_STEP_SKIP.search(rest) or _LOCAL_TARGET_NEGATION.search(rest):
+        return True
+    return any(_LOCAL_NEGATION.match(clause) for clause in _LOCAL_CLAUSE_SPLIT.split(rest)[1:])
+
+
+def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str | None) -> str:
+    """Resolve trusted boundary classification; absence or unknown values fail closed to private."""
+    if data_class is not None:
+        if type(data_class) is not str:
+            return "private"
+        norm = data_class.strip().lower()
+        return norm if norm in DATA_CLASSES else "private"
+    if isinstance(bound_repo, str) and bound_repo.strip():
+        return doc.repo_setting(bound_repo.strip()).data_class
+    return "private"
+
+
+def _has_private_content(prompt: str, terms: TermsSource, deadline: float | None) -> bool:
+    """Defense-in-depth check for secret shapes or configured private terms in brief text."""
+    if gemini.has_secret_shape(prompt):
+        return True
+    folded = gemini.fold(prompt)
+    if folded != prompt and gemini.has_secret_shape(folded):
+        return True
+    loaded: tuple[re.Pattern[str], ...] = ()
+    if callable(terms):
+        try:
+            loaded = tuple(terms())
+        except ConfigError:
+            loaded = ()
+        except Exception:
+            return True
+    elif terms:
+        loaded = tuple(terms)
+    if not loaded:
+        return False
+    limit = max(0.5, min(5.0, deadline - time.monotonic())) if deadline is not None else 5.0
+    try:
+        return gemini.private_term_hit(loaded, [prompt, folded], limit)
+    except gemini.TermsCheckError:
+        return True
+
+
 def check_dispatch(
     doc: AgentsFile,
     tool_input: Mapping[str, Any],
@@ -844,6 +906,7 @@ def check_dispatch(
     *,
     confirmed_outage: bool = False,
     client: str = "claude-code",
+    data_class: str | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -895,15 +958,42 @@ def check_dispatch(
     # Match the original prompt with ASCII case folding. Unicode lowercasing can hide lookalikes.
     flags = re.ASCII | re.IGNORECASE | re.MULTILINE
     commands = "|".join(re.escape(command) for command in hooks.local_step_markers)
-    steps = re.finditer(rf"^[ \t]*local-llm:[ \t]*(?:{commands})(?=[ \t]|\r?$)([^\r\n]*)", prompt, flags)
-    local_step = any(not _LOCAL_NEGATION.match(step[1]) for step in steps)
     marker = r"[ \t]+".join(re.escape(word) for word in hooks.na_marker.split())
-    notes = re.findall(r"^[ \t]*" + marker + r"([^\r\n]*)", prompt, flags)
+    step_re = re.compile(rf"^[ \t]*local-llm:[ \t]*(?:{commands})(?=[ \t]|\r?$)([^\r\n]*)", flags)
+    na_re = re.compile(r"^[ \t]*" + marker + r"([^\r\n]*)", flags)
+    local_header_re = re.compile(r"^[ \t]*local-llm:([^\r\n]*)", flags)
+    prompt_skip_re = re.compile(
+        rf"(?:(?:do[ \t]+not|don'?t|never|skip|avoid|bypass|omit|ignore|without)[ \t]+"
+        rf"(?:use[ \t]+|run[ \t]+|call[ \t]+|running[ \t]+|using[ \t]+)?(?:{commands})|"
+        rf"(?:{commands})[ \t]+(?:(?:is|was|will be)[ \t]+)?"
+        rf"(?:disabled|skipped|bypassed|off|offline|unavailable|blocked))\b",
+        flags,
+    )
+    step_matches = list(step_re.finditer(prompt))
+    negated_header = any(
+        not na_re.match(header.group(0)) and step_re.match(header.group(0)) is None
+        for header in local_header_re.finditer(prompt)
+    )
+    local_step = (
+        bool(step_matches)
+        and all(not _step_negated(step[1]) for step in step_matches)
+        and not negated_header
+        and prompt_skip_re.search(prompt) is None
+    )
+    notes = na_re.findall(prompt)
     note = notes[0].strip(" \t") if len(notes) == 1 else ""
     na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
-    local_only = re.search(
-        r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
-        prompt,
+    bound_repo = repo()
+    trusted_class = _trusted_data_class(doc, bound_repo, data_class)
+    prompt_local_only = (
+        re.search(
+            r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
+            prompt,
+        )
+        is not None
+    )
+    local_only = (
+        trusted_class not in CLOUD_DATA_CLASSES or prompt_local_only or _has_private_content(prompt, terms, deadline)
     )
     rules: list[str] = []
     reasons: list[str] = []
@@ -935,7 +1025,10 @@ def check_dispatch(
     if local_only:
         # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
         rules.append(LOCAL_ONLY)
-        reasons.append("private or sensitive material must stay local. Run llm-local directly.")
+        reasons.append(
+            "private, sensitive, or unclassified material must stay local. "
+            "Run llm-local directly, or supply a trusted public/internal classification."
+        )
     elif confirmed_outage and not reachable and text_class and not direct:
         match = re.search(
             r"(?aim)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
@@ -952,7 +1045,7 @@ def check_dispatch(
     elif confirmed_outage:
         missing_local = not (direct or outage_exception) if text_class else not na
     else:
-        missing_local = bool(notes) and not na
+        missing_local = False
     if missing_local:
         rules.append(NO_LOCAL_STEP)
         reasons.append(
@@ -961,7 +1054,7 @@ def check_dispatch(
             "An outage exception requires a confirmed outage and timestamp."
         )
     if resolve is not None and not tracking.exempt(
-        repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
+        bound_repo if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
         broken = tracking.check(prompt, resolve, set(hooks.tracking_repos))

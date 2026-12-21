@@ -10,24 +10,26 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"adversarial-review","agent":"codex-cyber","why":"first in the chain with headroom (codex-cyber)","skipped":[],"reviewer":null,"reviewer_why":"no review is defined for this shape","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cyber tier only, in both directions. No fallback and no general reviewer; when the cyber tier is short of headroom, stop and report.","card_label":"Codex","fallback_chain":["codex-cyber"],"reviews":[],"local_role":"","warnings":[]}
 ## changelog-draft  exit=0
 shape: changelog-draft
-recommended: antigravity (put Agent = Gemini on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive drafts stay local.
 chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## changelog-draft --json exit=0
-{"shape":"changelog-draft","agent":"antigravity","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Gemini","fallback_chain":["ollama","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"changelog-draft","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive drafts stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## ci-log-summary  exit=0
 shape: ci-log-summary
-recommended: antigravity (put Agent = Gemini on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback applies only with explicit --data-class public or internal; private and sensitive logs stay local even during Ollama outages.
 chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## ci-log-summary --json exit=0
-{"shape":"ci-log-summary","agent":"antigravity","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Gemini","fallback_chain":["ollama","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"ci-log-summary","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback applies only with explicit --data-class public or internal; private and sensitive logs stay local even during Ollama outages.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## decision  exit=0
 shape: decision
 recommended: maintainer (put Agent = You on the card)
@@ -40,24 +42,26 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"decision","agent":"maintainer","why":"first in the chain with headroom (maintainer)","skipped":[],"reviewer":null,"reviewer_why":"no review is defined for this shape","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"The lead frames the options and recommends; the maintainer decides. Opus only with the maintainer's OK and the reason stated.","card_label":"You","fallback_chain":["maintainer"],"reviews":[],"local_role":"","warnings":[]}
 ## docs-proofread  exit=0
 shape: docs-proofread
-recommended: antigravity (put Agent = Gemini on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive docs stay local.
 chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## docs-proofread --json exit=0
-{"shape":"docs-proofread","agent":"antigravity","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Gemini","fallback_chain":["ollama","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"docs-proofread","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive docs stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## duplicate-issue-search  exit=0
 shape: duplicate-issue-search
-recommended: antigravity (put Agent = Gemini on the card)
-why: ollama (instance-a: not a embedding endpoint); ollama (instance-b: unreachable)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: not a embedding endpoint)
+skipped: ollama (instance-b: unreachable)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Cloud fallback requires explicit --data-class public or internal; private and sensitive searches stay local.
 chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## duplicate-issue-search --json exit=0
-{"shape":"duplicate-issue-search","agent":"antigravity","why":"ollama (instance-a: not a embedding endpoint); ollama (instance-b: unreachable)","skipped":["ollama (instance-a: not a embedding endpoint)","ollama (instance-b: unreachable)"],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Gemini","fallback_chain":["ollama","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"embedding","warnings":[]}
+{"shape":"duplicate-issue-search","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: not a embedding endpoint)","ollama (instance-b: unreachable)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Cloud fallback requires explicit --data-class public or internal; private and sensitive searches stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## integration-code  exit=0
 shape: integration-code
 recommended: codex (put Agent = Codex on the card)
@@ -71,15 +75,15 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"integration-code","agent":"codex","why":"first in the chain with headroom (codex, antigravity)","skipped":[],"reviewer":"antigravity","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"","card_label":"Codex","fallback_chain":["codex","antigravity"],"reviews":[{"reviewer":"antigravity","available":true,"reason":"independent reviewer"},{"reviewer":"codex","available":false,"reason":"same as the author"}],"local_role":"","warnings":[]}
 ## issue-triage  exit=0
 shape: issue-triage
-recommended: antigravity (put Agent = Gemini on the card)
-why: ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)
-required review: codex: ready (independent reviewer)
-reviewer: codex (a fresh reviewer: not the author, with headroom)
-note: Only field values a reviewer checked are applied, never the draft's verdicts.
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
+skipped: ollama (instance-a: unreachable)
+skipped: ollama (instance-b: not a general endpoint)
+skipped: antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)
+note: Only field values a reviewer checked are applied, never the draft's verdicts. Cloud fallback requires explicit --data-class public or internal; private and sensitive issues stay local.
 chain: ollama -> antigravity
 safo route only recommends: the lead sets the card and hands the work out.
 ## issue-triage --json exit=0
-{"shape":"issue-triage","agent":"antigravity","why":"ollama (instance-a: unreachable); ollama (instance-b: not a general endpoint)","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Only field values a reviewer checked are applied, never the draft's verdicts.","card_label":"Gemini","fallback_chain":["ollama","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"}],"local_role":"general","warnings":[]}
+{"shape":"issue-triage","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)","antigravity: private material stays local (pass --data-class public or internal only for non-sensitive data)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Only field values a reviewer checked are applied, never the draft's verdicts. Cloud fallback requires explicit --data-class public or internal; private and sensitive issues stay local.","card_label":"","fallback_chain":["ollama","antigravity"],"reviews":[],"local_role":"","warnings":[]}
 ## ops-runbook  exit=0
 shape: ops-runbook
 recommended: antigravity (put Agent = Gemini on the card)
@@ -194,14 +198,14 @@ safo route only recommends: the lead sets the card and hands the work out.
 {"shape":"small-mechanical-pr","agent":"copilot","why":"first in the chain with headroom (copilot, antigravity)","skipped":[],"reviewer":"codex","reviewer_why":"a fresh reviewer: not the author, with headroom","needs_approval":false,"unknown":["monthly_percent"],"endpoint":"","model":"","note":"","card_label":"Copilot","fallback_chain":["copilot","antigravity"],"reviews":[{"reviewer":"codex","available":true,"reason":"independent reviewer"},{"reviewer":"antigravity","available":true,"reason":"independent reviewer"}],"local_role":"","warnings":[]}
 ## status-headline  exit=0
 shape: status-headline
-recommended: nobody (every agent in the chain is short of headroom: wait for a reset or ask the maintainer)
+recommended: nobody (private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work)
 skipped: ollama (instance-a: unreachable)
 skipped: ollama (instance-b: not a general endpoint)
 note: Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.
 chain: ollama
 safo route only recommends: the lead sets the card and hands the work out.
 ## status-headline --json exit=0
-{"shape":"status-headline","agent":null,"why":"every agent in the chain is short of headroom: wait for a reset or ask the maintainer","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.","card_label":"","fallback_chain":["ollama"],"reviews":[],"local_role":"","warnings":[]}
+{"shape":"status-headline","agent":null,"why":"private or sensitive material stays local and no local endpoint is available: wait for Ollama or pass --data-class public for non-sensitive work","skipped":["ollama (instance-a: unreachable)","ollama (instance-b: not a general endpoint)"],"reviewer":null,"reviewer_why":"","needs_approval":false,"unknown":[],"endpoint":"","model":"","note":"Used only if it is one plain line whose numbers are the computed counts; otherwise the template line is posted. It stays local; if it is posted publicly under the maintainer's name it becomes prose-in-voice work instead.","card_label":"","fallback_chain":["ollama"],"reviews":[],"local_role":"","warnings":[]}
 ## technical-docs  exit=0
 shape: technical-docs
 recommended: antigravity (put Agent = Gemini on the card)

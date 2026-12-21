@@ -125,6 +125,7 @@ def check_case(case: Case) -> list[str]:
         {"prompt": case.brief_text, "model": case.model, "subagent_type": case.subagent_type},
         False,
         pace_mode_override=case.mode,
+        data_class="public",
     )
     errors = []
     if hooks.decide(verdict, "block") != case.expected_decision:

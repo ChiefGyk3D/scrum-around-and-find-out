@@ -355,31 +355,35 @@ shapes:
     prefer: [ollama]
     fallback: [antigravity]
     reviewer: [codex]
+    note: Cloud fallback applies only with explicit --data-class public or internal; private and sensitive logs stay local even during Ollama outages.
     local: {role: general}
   issue-triage:
     description: "Draft a triage (kind, priority, effort) for issues."
     prefer: [ollama]
     fallback: [antigravity]
     reviewer: [codex]
-    note: Only field values a reviewer checked are applied, never the draft's verdicts.
+    note: Only field values a reviewer checked are applied, never the draft's verdicts. Cloud fallback requires explicit --data-class public or internal; private and sensitive issues stay local.
     local: {role: general}
   changelog-draft:
     description: A first draft of a changelog fragment or a commit message.
     prefer: [ollama]
     fallback: [antigravity]
     reviewer: [codex]
+    note: Cloud fallback requires explicit --data-class public or internal; private and sensitive drafts stay local.
     local: {role: general}
   docs-proofread:
     description: "A proofreading pass over documentation: typos, broken sentences, inconsistent terms."
     prefer: [ollama]
     fallback: [antigravity]
     reviewer: [codex]
+    note: Cloud fallback requires explicit --data-class public or internal; private and sensitive docs stay local.
     local: {role: general}
   duplicate-issue-search:
     description: Recommend an embedding-search route; local run does not execute embedding or similarity search.
     prefer: [ollama]
     fallback: [antigravity]
     reviewer: [codex]
+    note: Cloud fallback requires explicit --data-class public or internal; private and sensitive searches stay local.
     local: {role: embedding}
   project-retrieval:
     description: "Find the passages in the project's docs and the issues that bear on a question, with their sources."
@@ -459,13 +463,16 @@ hooks:
     # lead_phrases: [not found, no statement found, ask * in writing, ...]   # plain text, no case; * is a few words
     # search_tools: [WebSearch, WebFetch, "mcp__cloudflare-docs__*"]         # a trailing * is a prefix match
 
-# Stage marker per repository (#762, #767, docs/merge.md). `stage: development` lets the lead merge that repo with
-# `safo merge`; production, or a repo that is not listed here, refuses and the owner merges. `gate` names the check run
+# Stage and data-class markers per repository (#762, #767, #1176, docs/merge.md, docs/hooks.md).
+# `stage: development` lets the lead merge that repo with `safo merge`; production, or an unlisted repo, refuses and
+# the owner merges. `data_class` (`public`, `internal`, `private`, `sensitive`) classifies the repository at the
+# dispatch boundary; an unlisted repo or omitted field defaults to `private` (local-only). `gate` names the check run
 # that must have succeeded on the pinned head (default `CI green`). Nothing is listed in the shipped file: a person
 # lists their own repos in their private agents.yaml or agents.local.yaml.
 # repos:
 #   owner/name:
 #     stage: development
+#     data_class: public
 #     gate: CI green
 
 rules_of_thumb:

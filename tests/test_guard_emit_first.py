@@ -377,6 +377,7 @@ def test_a_flush_that_raises_is_not_a_delivered_decision_and_nothing_else_is_don
 def test_a_non_denial_that_cannot_be_delivered_exits_one(
     _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    set_probe(_private_home, agents=agents)
     out = Stream(flush_fails=True)
     code = mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents))  # warn mode: no deny
     assert code == mod.EXIT_NOT_DELIVERED and len(out.writes) == 1
@@ -685,6 +686,7 @@ def test_the_marker_survives_a_dispatch_whose_line_was_not_delivered(
     _private_home: Path, agents: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state_folder(_private_home).mkdir(parents=True, exist_ok=True)
+    set_probe(_private_home, reachable=False, agents=agents)
     degrade_everything(_private_home, agents, clock, monkeypatch)
     out = Stream(flush_fails=True)
     # a brief that names nothing Gemini-related: with the budget gone the Gemini rules deny any brief they cannot check
@@ -1239,6 +1241,7 @@ def test_an_unexpected_exception_between_computing_a_deny_and_emitting_it_exits_
 def test_an_unexpected_exception_before_a_non_deny_decision_is_still_a_visible_diagnostic(
     _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    set_probe(_private_home, agents=agents)
     monkeypatch.setattr(mod, "read_notices", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
     out = Stream()  # warn mode: the computed decision is not a denial
     assert mod.run_guard(context(_private_home, dispatch(model=None), out), namespace(agents)) == 0
@@ -2419,7 +2422,7 @@ def test_malformed_guard_argv_with_a_denyable_event_exits_two_and_never_zero(
 def test_malformed_guard_argv_with_an_allowable_event_is_allowed_with_a_verdict(
     entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], block_home: Path, argv: list[str]
 ) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch(prompt="Summarise it. local-llm: n/a - code work")))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(dispatch(prompt="Summarise it.\nlocal-llm: n/a - code work")))
     assert entry(argv) == 0
     assert hard_exits == [0]
     data = lines(capsys.readouterr().out)
