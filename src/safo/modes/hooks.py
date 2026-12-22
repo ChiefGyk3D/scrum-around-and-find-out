@@ -28,12 +28,13 @@ import os
 import re
 import select
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -339,7 +340,7 @@ def read_event(source: EventStream, until: float | None = None, run: Run | None 
 def failsafe_configured_key(env: Mapping[str, str]) -> bool:
     """Read only a small configuration under a separate short wall-clock budget.
 
-    A timeout fails closed.
+    Only missing optional files are harmless. Uncertain key requirements fail closed.
     """
 
     try:
@@ -353,79 +354,47 @@ def failsafe_configured_key(env: Mapping[str, str]) -> bool:
             ctx = LocalContext(io.StringIO(), env, dt.datetime.now(dt.UTC))
             args = cast("argparse.Namespace", SimpleNamespace(agents="", agents_local=""))
 
-            def parse(path: Path) -> Any:
-                text = bounded_read(path, 65_536).decode("utf-8")
+            def parse(path: Path, variable: str) -> dict[str, Any]:
+                try:
+                    text = bounded_read(path, 65_536).decode("utf-8")
+                except FileNotFoundError:
+                    if env.get(variable):
+                        raise
+                    return {}
                 for event in yaml.parse(text):
                     if isinstance(event, yaml.events.AliasEvent) or (
                         isinstance(event, yaml.events.ScalarEvent) and event.value == "<<"
                     ):
                         raise ValueError("unsupported YAML")
-                return _safe_load(text, "agents file")
+                data = _safe_load(text, "agents file")
+                if not isinstance(data, dict):
+                    raise ValueError("invalid agents file")
+                hooks = data.get("hooks", {})
+                if not isinstance(hooks, dict) or hooks.get("approval_method", "token") not in ("token", "key"):
+                    raise ValueError("invalid hooks configuration")
+                return data
 
-            data = parse(agents_path(ctx, args))
-            local = local_path(ctx, args)
-            if os.path.lexists(local):
-                data = merge(data, parse(local))
-            return (
-                isinstance(data, dict)
-                and isinstance(data.get("hooks"), dict)
-                and data["hooks"].get("approval_method") == "key"
-            )
+            base = parse(agents_path(ctx, args), "SAFO_AGENTS")
+            local = parse(local_path(ctx, args), "SAFO_AGENTS_LOCAL")
+            data = merge(base, local)
+            return bool(data.get("hooks", {}).get("approval_method") == "key")
 
         done, result = run_bounded(read, FAILSAFE_CONFIG_SECONDS)
-        return not done or result is True
+        return not done or result is not False
     except Exception:
-        return False
+        return True
 
 
-def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False) -> str | None:
-    """Conservatively classify an unreadable event using only its bounded prefix."""
-    prefix = prefix[:4096]
-    depth = 0
-    index = 0
-    tool: str | None = None
-    while index < len(prefix):
-        byte = prefix[index]
-        if byte in (123, 91):
-            depth += 1
-        elif byte in (125, 93):
-            depth -= 1
-        elif byte == 34:
-            start = index
-            index += 1
-            while index < len(prefix):
-                if prefix[index] == 92:
-                    index += 2
-                    continue
-                if prefix[index] == 34:
-                    break
-                index += 1
-            if index >= len(prefix):
-                break
-            if depth == 1 and prefix[start : index + 1] == b'"tool_name"':
-                pos = index + 1
-                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
-                    pos += 1
-                if pos >= len(prefix) or prefix[pos] != 58:
-                    break
-                pos += 1
-                while pos < len(prefix) and prefix[pos] in b" \t\r\n":
-                    pos += 1
-                try:
-                    value, _ = json.JSONDecoder().raw_decode(prefix[pos:].decode("utf-8"))
-                except (ValueError, UnicodeError):
-                    break
-                if not isinstance(value, str) or tool is not None:
-                    tool = None
-                    break
-                tool = value
-        index += 1
-    if not parse_failure and tool is not None and tool not in AGENT_TOOLS and tool != "SwarmModel":
-        return None
+def failsafe_deny(
+    prefix: bytes, env: Mapping[str, str], *, parse_failure: bool = False, oversized: bool = False
+) -> str | None:
+    """An incomplete or malformed event cannot establish the tool identity."""
     try:
         floor, _ = dispatch_hooks.approval_policy()
         count = dispatch_hooks.enrolled_key_count()
-        if floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
+        # Token approvals are advisory in warn mode. Key enforcement is independent of mode.
+        token_required = (oversized or parse_failure) and read_mode(env) == "block"
+        if not token_required and floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
             return None
     except Exception:
         return "the event cannot be checked against the approval gate"
@@ -434,7 +403,7 @@ def failsafe_deny(prefix: bytes, env: Mapping[str, str], *, parse_failure: bool 
 
 def oversize_gate(prefix: bytes, env: Mapping[str, str]) -> bool:
     """Compatibility predicate for the bounded event check."""
-    return failsafe_deny(prefix, env) is not None
+    return failsafe_deny(prefix, env, oversized=True) is not None
 
 
 def scan_event(source: EventStream | None, prefix: bytes) -> str:
@@ -450,7 +419,11 @@ def scan_event(source: EventStream | None, prefix: bytes) -> str:
             if scan.hit:
                 return "marker"
         while source is not None:
-            chunk = source.read(262_144, deadline)
+            try:
+                chunk = source.read(262_144, deadline)
+            except Exception:
+                # The cap was exceeded and the remaining bytes cannot be verified.
+                return "slow"
             if not chunk:
                 break
             total += len(chunk)
@@ -501,6 +474,7 @@ class Run:
     expired: bool = False  # decide_by had passed before the line was started: nothing written, nothing waited for
     overran: bool = False  # a bounded worker did not finish and was left running: leave as soon as the line is out
     raw_prefix: bytes = b""
+    parsed_non_agent: bool = False  # only a fully parsed event can establish this
     capture_text: str = ""  # Bash command only; never copied from the environment
     capture_tool: str = ""
     capture_verdict: str = "allow"
@@ -527,7 +501,7 @@ def exit_code(run: Run) -> int:
         return EXIT_OK
     if run.deny:
         return EXIT_BLOCK
-    return EXIT_NOT_DELIVERED if watchdog_potential(run.raw_prefix) else EXIT_OK
+    return EXIT_NOT_DELIVERED if watchdog_potential(run) else EXIT_OK
 
 
 def write_all(stream: Any, text: str) -> bool:
@@ -1432,8 +1406,8 @@ _TOO_LARGE = (
     "shorten the brief or remove the Gemini step"
 )
 _UNVERIFIABLE = (
-    "rule gemini-material: the dispatch event is too large or incomplete to check (it did not finish arriving in "
-    "time), so it is denied; shorten the brief or remove the Gemini step"
+    "rule gemini-material: the dispatch event is too large or incomplete to check, so it is denied; "
+    "shorten the brief or remove the Gemini step"
 )
 _UNREADABLE = (
     "rule gemini-material: the dispatch event could not be read (too large, not valid JSON or not complete) and it "
@@ -1697,6 +1671,8 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         raise
     if not isinstance(payload.get("tool_name"), str):
         raise ValueError("missing tool name")
+    tool = payload["tool_name"]
+    run.parsed_non_agent = bool(tool) and tool not in AGENT_TOOLS and tool != "SwarmModel"
     refuse_exemption_write(ctx, payload)
     if payload.get("tool_name") == BASH_TOOL:
         tool_input = payload.get("tool_input")
@@ -2043,16 +2019,9 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
         guardcapture.FAILURES.add()
 
 
-def watchdog_potential(prefix: bytes) -> bool:
-    """Classify only a complete, strictly decoded bounded event; ambiguity is gated."""
-    try:
-        payload = loads(prefix[:4096])
-        if not isinstance(payload, dict):
-            return True
-        tool = payload.get("tool_name")
-        return not isinstance(tool, str) or not tool or tool in AGENT_TOOLS or tool == "SwarmModel"
-    except (ValueError, UnicodeError):
-        return True
+def watchdog_potential(run: Run) -> bool:
+    """Only a complete, parsed non-Agent event can exempt a run from the watchdog."""
+    return not run.parsed_non_agent
 
 
 WATCHDOG_ENABLED = True
@@ -2077,7 +2046,7 @@ def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
                 return
             if time.monotonic() >= max(wake, run.wake_at):
                 break
-        if not watchdog_potential(run.raw_prefix):
+        if not watchdog_potential(run):
             return
         done = threading.Event()
         result = emit(ctx, run, watchdog_denial(), watchdog_done=done)
@@ -2122,6 +2091,7 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
         guard(ctx, args, begun, run)
     except ApprovalUnavailable:
         if not run.attempted:
+            run.deny = True
             try:
                 when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
                 verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
@@ -2139,18 +2109,27 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
         code = "input-parse"
     except (Exception, KeyboardInterrupt, SystemExit):
         code = "unexpected"
-    if code and not deny and not run.attempted:
+    if code and not deny and not run.attempted and not (run.parsed_non_agent and code in ("timeout", "unexpected")):
         env = dict(ctx.env)
         if getattr(args, "agents", ""):
             env["SAFO_AGENTS"] = args.agents
         if getattr(args, "agents_local", ""):
             env["SAFO_AGENTS_LOCAL"] = args.agents_local
-        reason = failsafe_deny(run.raw_prefix, env, parse_failure=code == "input-parse")
+        reason = failsafe_deny(
+            run.raw_prefix, env, parse_failure=code == "input-parse", oversized=code == "input-oversize"
+        )
         if reason:
+            run.deny = True
             try:
                 verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)
                 record = log_record(
-                    ctx.now.strftime("%Y-%m-%dT%H:%M:%S"), "deny", read_mode(ctx.env), verdict, False, "degraded"
+                    ctx.now.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "deny",
+                    read_mode(ctx.env),
+                    verdict,
+                    False,
+                    "degraded",
+                    code if code in ("input-oversize", "input-parse") else "",
                 )
                 emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
             except Exception:
@@ -2500,23 +2479,101 @@ def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
     return 1
 
 
-def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
-    for line in guard_lines(ctx.env):
-        ctx.say(line)
+def _antigravity_entries(path: Path) -> Iterator[tuple[str, Any, Any]]:
+    """Antigravity groups handlers by namespace, with matcher groups only on PreToolUse."""
+    for hooks in read_settings(path.resolve()).values():
+        for event, mode in (("SessionStart", "session-start"), ("PreToolUse", "pre-tool"), ("Stop", "stop")):
+            groups = hooks.get(event, [])
+            if not isinstance(groups, list):
+                raise ValueError
+            for group in groups:
+                entries = group.get("hooks") if event == "PreToolUse" else [group]
+                if not isinstance(entries, list):
+                    raise ValueError
+                for entry in entries:
+                    yield mode, group.get("matcher"), entry
+
+
+def _antigravity_status(ctx: LocalContext, path: Path) -> None:
+    """Check configured paths and timeout budgets without executing any hooks."""
+    from safo import agyhook
+
+    def missing_executables(shim: str, inner: str) -> set[str]:
+        missing: set[str] = set()
+        for cmd in (shim, inner):
+            name = Path(cmd).name
+            found = shutil.which(cmd, path=ctx.env.get("PATH", ""))
+            if found is None:
+                missing.add(name)
+                continue
+            executable = Path(found)
+            # pipx links console scripts into PATH from the active SAFO environment.
+            if executable.is_symlink() and executable.resolve(strict=True) != Path(sys.prefix).resolve() / "bin" / name:
+                missing.add(name)
+        return missing
+
+    guards: list[str] = []
+    missing: set[str] = set()
+    missing_hint: set[str] = set()
+    mismatch = hint = False
     try:
-        doc = load_agents_for(ctx, args)
-        count = dispatch_hooks.enrolled_key_count()
-        floor, _ = dispatch_hooks.approval_policy()
-        method = dispatch_hooks.effective_method(doc.hooks, count)
-        downgrade = floor == "key" and method == "token"
-        if downgrade:
-            method = "key"
-        ctx.say(
-            f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
-            f"downgrade={'yes' if downgrade else 'no'}"
-        )
-    except (OSError, ValueError, ConfigError):
-        ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
+        for mode, matcher, entry in _antigravity_entries(path):
+            command = entry.get("command", "")
+            if not isinstance(command, str) or "safo-agy-hook" not in command:
+                continue
+            words = shlex.split(command)
+            if not words:
+                continue
+            shim = Path(words[0])
+            if shim.name != "safo-agy-hook":
+                continue
+            # Never enter configuration generation or inspect a tools directory from settings.
+            if entry.get("type") != "command" or "--" not in words:
+                raise ValueError
+            options = agyhook.parse_argv(words[1:])
+            if options.event != mode:
+                raise ValueError
+            outer = entry.get("timeout")
+            valid = type(outer) in (int, float) and math.isfinite(outer) and options.timeout < outer
+            mismatch |= not valid
+            if mode != "pre-tool":
+                continue
+            guard = Path(options.guard_argv[0])
+            if guard.name not in ("safo-guard", "safo-merge-hint"):
+                continue
+            if len(options.guard_argv) != 1 or not (guard.is_absolute() or guard.name == options.guard_argv[0]):
+                raise ValueError
+            if guard.name == "safo-guard":
+                if matcher != ".*":
+                    raise ValueError
+                missing.update(missing_executables(words[0], options.guard_argv[0]))
+                shown = outer if type(outer) in (int, float) else "invalid"
+                guards.append(f"inner {options.timeout:g} s, outer {shown} s")
+            elif matcher in ("run_command", ".*"):
+                hint = True
+                missing_hint.update(missing_executables(words[0], options.guard_argv[0]))
+    except (ConfigError, OSError, ValueError, OverflowError, AttributeError, TypeError, RuntimeError):
+        ctx.say("  guard hook: unknown (invalid or unreadable Antigravity settings)")
+        ctx.say("  guard timeout: unknown")
+        ctx.say("  merge hint: unknown")
+        return
+    if missing:
+        ctx.say(f"  guard hook: missing executable ({', '.join(sorted(missing))})")
+    else:
+        ctx.say("  guard hook: installed (safo-agy-hook, safo-guard)" if guards else "  guard hook: absent")
+    if mismatch:
+        ctx.say("  guard timeout: MISMATCH (each shim timeout must be below its outer timeout)")
+    elif guards:
+        ctx.say(f"  guard timeout: ok ({', '.join(guards)})")
+    else:
+        ctx.say("  guard timeout: unknown (no guard entry)")
+    if missing_hint:
+        ctx.say(f"  merge hint: missing executable ({', '.join(sorted(missing_hint))})")
+    else:
+        ctx.say(f"  merge hint: {'installed' if hint else 'absent'}")
+
+
+def _claude_status(ctx: LocalContext, args: argparse.Namespace) -> None:
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
     try:
@@ -2542,6 +2599,55 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
         ctx.say(f"  merge hint: {'installed' if installed else 'absent'}")
     except (ConfigError, OSError, AttributeError, TypeError):
         ctx.say("  merge hint: unknown (settings unreadable)")
+
+
+def _hook_status(ctx: LocalContext, args: argparse.Namespace) -> None:
+    client = getattr(args, "client", "auto")
+    if client == "claude":
+        _claude_status(ctx, args)
+        return
+    if getattr(args, "settings", ""):
+        path = Path(args.settings)
+        if client == "antigravity" or (client == "auto" and path.name == "hooks.json"):
+            _antigravity_status(ctx, path)
+        else:
+            _claude_status(ctx, args)
+        return
+    # First existing Antigravity file wins, even when unreadable. Auto also reports Claude below.
+    candidates = (
+        Path.cwd() / ".agents/hooks.json",
+        ctx.home / ".agents/hooks.json",
+        ctx.home / ".gemini/config/hooks.json",
+        ctx.home / ".gemini/config/plugins/safo/hooks.json",
+    )
+    detected = next((p for p in candidates if os.path.lexists(p)), None)
+    if client == "antigravity" or detected is not None:
+        ctx.say("  client: antigravity")
+        _antigravity_status(ctx, detected or candidates[1])
+        if client == "antigravity" or not os.path.lexists(ctx.home / ".claude" / "settings.json"):
+            return
+        ctx.say("  client: claude")
+    _claude_status(ctx, args)
+
+
+def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
+    for line in guard_lines(ctx.env):
+        ctx.say(line)
+    try:
+        doc = load_agents_for(ctx, args)
+        count = dispatch_hooks.enrolled_key_count()
+        floor, _ = dispatch_hooks.approval_policy()
+        method = dispatch_hooks.effective_method(doc.hooks, count)
+        downgrade = floor == "key" and method == "token"
+        if downgrade:
+            method = "key"
+        ctx.say(
+            f"  approval: method={method} floor={floor} keys={count if count is not None else 'unknown'} "
+            f"downgrade={'yes' if downgrade else 'no'}"
+        )
+    except (OSError, ValueError, ConfigError):
+        ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
+    _hook_status(ctx, args)
     backends = configured_runner_backends(ctx.env)
     ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
     r_state, r_details = probe_runner_detail(ctx.env)
@@ -2631,7 +2737,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     mode.add_argument("value", choices=MODES)
     status = sub.add_parser("status", help="the guard mode, the installed hook form and retained counts")
     add_agents_arguments(status)
-    status.add_argument("--settings", default="", help="the settings file to inspect (default ~/.claude/settings.json)")
+    status.add_argument("--client", choices=("auto", "claude", "antigravity"), default="auto")
+    status.add_argument("--settings", default="", help="inspect a specific settings.json or hooks.json")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
     key_gate = sub.add_parser("key-gate-active", help="check whether the key dispatch gate is active")
     add_agents_arguments(key_gate)

@@ -2,7 +2,7 @@
 
 `safo-agy-hook` translates between Antigravity CLI lifecycle hooks and Claude-protocol guards. The SAFO-only template checks tool use, dispatch pace, shell commands, and pool capacity. It runs `safo hooks probe` at session start and `safo hooks stop` before `safo-idle-check` at stop.
 
-It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types (part of issue #1103; see [safo hooks](hooks.md) for the guard rules).
+It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types. See [safo hooks](hooks.md) for the guard rules.
 
 ## Why a shim is required (Antigravity CLI 1.5.31)
 
@@ -213,6 +213,20 @@ safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
   }
 }
 ```
+
+## Check the installed settings
+
+An explicit `--settings PATH` takes priority. Otherwise `safo hooks status` and
+`safo hooks status --client antigravity` inspect the first existing Antigravity file in this order.
+
+1. Workspace `.agents/hooks.json`
+2. `~/.agents/hooks.json`
+3. `~/.gemini/config/hooks.json`
+4. `~/.gemini/config/plugins/safo/hooks.json`
+
+An unreadable file stops the search. Auto mode also reports `~/.claude/settings.json` when present
+and defaults to Claude when no Antigravity file exists. Status reads commands without running them and checks
+that each shim timeout is strictly shorter than its outer timeout.
 
 ## Portable edition (SHIT)
 
