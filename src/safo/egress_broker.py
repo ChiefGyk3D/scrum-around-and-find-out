@@ -11,7 +11,9 @@ Security invariants:
   failing closed on mismatch, `OSError`, or unsupported platform.
 - Server-bound `run_id` and `worker_class` (never read from wire payloads or headers).
 - Strict per-worker-class allowlist (scheme, exact host, port, method, segment-normalized path prefix).
-- HTTPS-only by default; explicit `local_profile=True` opt-in required for local-model HTTP/LAN endpoints.
+- HTTPS-only by default; explicit `local_profile=True` opt-in required for local-model HTTP/LAN endpoints, with an
+  optional `allow_overlay_cgnat=True` opt-in for RFC 6598 (`100.64.0.0/10`) overlay networks (still blocking cloud
+  metadata such as `100.100.100.200` and `169.254.169.254`).
 - DNS resolution and IP validation once before connect; TCP connects directly to the validated pinned IP (zero DNS
   rebinding / TOCTOU). External HTTPS profiles enforce public-only global unicast IPs (blocking cloud metadata,
   link-local, loopback, RFC1918, ULA, CGNAT, multicast, unspecified, reserved, and IPv4-mapped/NAT64/6to4/Teredo/
@@ -20,10 +22,11 @@ Security invariants:
 - Strict header validation and scrubbing: rejects CRLF/control injection and HTTP/1.1 request smuggling; strips all
   hop-by-hop and caller-supplied authentication headers; injects host-side credentials strictly at the outbound
   dispatch boundary right before send; never logs or formats secrets into broker-generated output, strips raw upstream
-  error bodies (3xx/4xx/5xx), and applies defense-in-depth scrubbing against verbatim and standard encoded (base64,
-  URL-safe base64, hex, percent-encoded) secret reflections in 2xx responses. Note: an authorized allowlisted upstream
-  receives the credential over TLS and acts as an open semantic channel; arbitrary custom encodings by a compromised
-  upstream remain an accepted architectural residual (see docs/podman-threat-model.md P13).
+  error bodies (3xx/4xx/5xx), rejects compressed 2xx responses on credentialed endpoints, and applies defense-in-depth
+  scrubbing against verbatim and standard encoded (base64, URL-safe base64, hex, percent-encoded, JSON `\\uXXXX`
+  escaped, and raw gzip) secret reflections in 2xx responses. Note: an authorized allowlisted upstream receives the
+  credential over TLS and acts as an open semantic channel; arbitrary custom encodings by a compromised upstream remain
+  an accepted architectural residual (see docs/podman-threat-model.md P13).
 - TLS verification for external HTTPS profiles constructs an explicit TLS 1.2+ client context from a verified
   root-owned system CA bundle using `O_NOFOLLOW` descriptor checks, ignoring ambient `SSL_CERT_FILE` / `SSL_CERT_DIR`
   and proxy environment variables.
@@ -53,6 +56,7 @@ import struct
 import threading
 import time
 import urllib.parse
+import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +98,11 @@ DEFAULT_UDS_TIMEOUT_S = 5.0
 DEFAULT_SHUTDOWN_GRACE_S = 5.0
 SELECT_INTERVAL_S = 0.1
 STREAM_CHUNK_BYTES = 65_536
+_MAX_REJECT_DRAIN_BYTES = 64 * 1024
+_REJECT_DRAIN_CHUNK_BYTES = 8192
+_REJECT_DRAIN_TIMEOUT_S = 0.2
+_MAX_GZIP_SCAN_BYTES = 4 << 20
+_MAX_GZIP_MEMBERS = 8
 
 MAX_CONFIG_REQUEST_BYTES = 16 << 20
 MAX_CONFIG_RESPONSE_BYTES = 32 << 20
@@ -136,6 +145,22 @@ _AUTH_QUERY_KEY_RE = re.compile(
     r"credential|credentials|cookie|session|sig|signature|xgoogapikey|xapikey)$"
 )
 _PCT_SEQ_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+_PEM_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+_JSON_ESCAPE_RE = re.compile(
+    rb'\\(?:u[Dd][89AaBb][0-9A-Fa-f]{2}\\u[Dd][CcDdEeFf][0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|["\\/bfnrt])'
+)
+_JSON_SIMPLE_ESCAPES: Mapping[int, bytes] = MappingProxyType(
+    {
+        ord('"'): b'"',
+        ord("\\"): b"\\",
+        ord("/"): b"/",
+        ord("b"): b"\b",
+        ord("f"): b"\f",
+        ord("n"): b"\n",
+        ord("r"): b"\r",
+        ord("t"): b"\t",
+    }
+)
 
 _EXTRA_METADATA: frozenset[IPAddress] = frozenset(
     ipaddress.ip_address(addr)
@@ -272,7 +297,17 @@ def _unwrap_embedded_ips(ip: IPAddress) -> tuple[IPAddress, ...]:
     return tuple(found)
 
 
-def is_ip_allowed(ip: IPAddress, *, local_profile: bool) -> bool:
+_LOCAL_PROFILE_NETS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def is_ip_allowed(ip: IPAddress, *, local_profile: bool, allow_overlay_cgnat: bool = False) -> bool:
     """Return True only if `ip` and all embedded IPv4 views satisfy the profile's destination rules."""
     for addr in _unwrap_embedded_ips(ip):
         if (
@@ -285,7 +320,15 @@ def is_ip_allowed(ip: IPAddress, *, local_profile: bool) -> bool:
             return False
         if isinstance(addr, ipaddress.IPv4Address) and addr in _THIS_NETWORK:
             return False
-        if not local_profile:
+        if local_profile:
+            # Plain-HTTP local profile: loopback and private LAN only by default; RFC 6598 CGNAT (100.64.0.0/10,
+            # e.g. Twingate/Tailscale) requires explicit allow_overlay_cgnat=True and still blocks metadata
+            # (100.100.100.200, 169.254.169.254), link-local, and public global unicast ranges.
+            in_local = any(addr in net for net in _LOCAL_PROFILE_NETS if net.version == addr.version)
+            in_overlay = allow_overlay_cgnat and isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT
+            if not (in_local or in_overlay):
+                return False
+        else:
             if not addr.is_global or addr.is_private or addr.is_loopback or addr.is_reserved:
                 return False
             if isinstance(addr, ipaddress.IPv4Address) and (addr in _CGNAT or addr in _BENCHMARK or addr == _BROADCAST):
@@ -308,7 +351,7 @@ def _parse_ip_strict(text: str) -> IPAddress | None:
     return netguard.literal(text)
 
 
-def _validate_host_string(host: str, *, local_profile: bool) -> str:
+def _validate_host_string(host: str, *, local_profile: bool, allow_overlay_cgnat: bool = False) -> str:
     """Validate an exact lowercase ASCII hostname or (if permitted) IP literal."""
     if not isinstance(host, str) or not host or len(host) > 253:
         raise EgressBrokerError("invalid endpoint host")
@@ -319,7 +362,7 @@ def _validate_host_string(host: str, *, local_profile: bool) -> str:
 
     ip = _parse_ip_strict(host)
     if ip is not None:
-        if not is_ip_allowed(ip, local_profile=local_profile):
+        if not is_ip_allowed(ip, local_profile=local_profile, allow_overlay_cgnat=allow_overlay_cgnat):
             raise EgressBrokerError("endpoint IP literal is blocked by destination policy", code="allowlist_denied")
         return str(ip)
 
@@ -340,6 +383,7 @@ def resolve_and_validate_ips(
     port: int,
     *,
     local_profile: bool,
+    allow_overlay_cgnat: bool = False,
     resolver: ResolverFn | None = None,
 ) -> tuple[str, ...]:
     """Resolve `host` once, verify every returned IP, and fail closed if any IP is disallowed."""
@@ -347,7 +391,7 @@ def resolve_and_validate_ips(
         raise _RequestRefusal("allowlist_denied", "ip_zone_id_denied")
     ip = _parse_ip_strict(host)
     if ip is not None:
-        if not is_ip_allowed(ip, local_profile=local_profile):
+        if not is_ip_allowed(ip, local_profile=local_profile, allow_overlay_cgnat=allow_overlay_cgnat):
             raise _RequestRefusal("allowlist_denied", "ip_blocked")
         return (str(ip),)
 
@@ -370,7 +414,7 @@ def resolve_and_validate_ips(
             raise
         except (IndexError, TypeError, ValueError):
             raise _RequestRefusal("allowlist_denied", "ip_parse_failed") from None
-        if not is_ip_allowed(parsed, local_profile=local_profile):
+        if not is_ip_allowed(parsed, local_profile=local_profile, allow_overlay_cgnat=allow_overlay_cgnat):
             raise _RequestRefusal("allowlist_denied", "ip_blocked")
         canonical = str(parsed)
         if canonical not in seen:
@@ -510,12 +554,17 @@ class EndpointPolicy:
     port: int = 443
     auth_profile: str | None = None
     local_profile: bool = False
+    allow_overlay_cgnat: bool = False
     connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S
     read_timeout_s: float = DEFAULT_READ_TIMEOUT_S
 
     def __post_init__(self) -> None:
         if type(self.local_profile) is not bool:
             raise EgressBrokerError("local_profile must be a boolean")
+        if type(self.allow_overlay_cgnat) is not bool:
+            raise EgressBrokerError("allow_overlay_cgnat must be a boolean")
+        if self.allow_overlay_cgnat and not self.local_profile:
+            raise EgressBrokerError("allow_overlay_cgnat requires local_profile=True", code="allowlist_denied")
         if not isinstance(self.endpoint_id, str) or not _ID_RE.fullmatch(self.endpoint_id):
             raise EgressBrokerError("invalid endpoint_id")
         if self.scheme not in ("https", "http"):
@@ -524,7 +573,11 @@ class EndpointPolicy:
             raise EgressBrokerError("plain HTTP requires explicit local_profile opt-in", code="allowlist_denied")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise EgressBrokerError("endpoint port must be an integer between 1 and 65535")
-        clean_host = _validate_host_string(self.host, local_profile=self.local_profile)
+        clean_host = _validate_host_string(
+            self.host,
+            local_profile=self.local_profile,
+            allow_overlay_cgnat=self.allow_overlay_cgnat,
+        )
         object.__setattr__(self, "host", clean_host)
 
         if not isinstance(self.methods, tuple) or not self.methods:
@@ -685,6 +738,7 @@ def parse_egress_policy(data: Mapping[str, Any]) -> EgressPolicy:
         "path_prefixes",
         "auth_profile",
         "local_profile",
+        "allow_overlay_cgnat",
         "connect_timeout_s",
         "read_timeout_s",
     }
@@ -709,6 +763,7 @@ def parse_egress_policy(data: Mapping[str, Any]) -> EgressPolicy:
             path_prefixes=tuple(raw_prefixes),
             auth_profile=raw_ep.get("auth_profile"),
             local_profile=raw_ep.get("local_profile", False),
+            allow_overlay_cgnat=raw_ep.get("allow_overlay_cgnat", False),
             connect_timeout_s=raw_ep.get("connect_timeout_s", DEFAULT_CONNECT_TIMEOUT_S),
             read_timeout_s=raw_ep.get("read_timeout_s", DEFAULT_READ_TIMEOUT_S),
         )
@@ -829,7 +884,8 @@ def _create_private_run_dir(base_dir: Path, run_id: str) -> tuple[int, int, Path
             raise EgressBrokerError("could not create per-run socket directory") from None
 
         run_fd = os.open(run_id, trust._DIR_FLAGS, dir_fd=base_fd)
-        os.fchmod(run_fd, 0o700)
+        # stat.S_IRWXU is exactly 0o700: owner-only, no group or other bits (a directory needs the x bit).
+        os.fchmod(run_fd, stat.S_IRWXU)
         info = os.fstat(run_fd)
         if (
             not stat.S_ISDIR(info.st_mode)
@@ -1058,11 +1114,7 @@ def _write_json_frame(
     deadline: float,
     clock: Callable[[], float],
 ) -> None:
-    encoded = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
-        "ascii"
-    )
-    frame = struct.pack(">I", len(encoded)) + encoded
-    _send_all_bounded(sock, frame, deadline, clock)
+    _send_all_bounded(sock, _encode_json_frame(reply), deadline, clock)
 
 
 # -- HTTP/1.1-over-UDS adapter (anti-smuggling) ---------------------------------------------------------------
@@ -1136,6 +1188,7 @@ def _read_http_over_uds(
     content_length: int | None = None
     has_transfer_encoding = False
     host_count = 0
+    total_header_bytes = 0
     for raw_hdr in header_lines:
         if not raw_hdr or raw_hdr[0:1] in (b" ", b"\t"):
             raise _RequestRefusal("bad_request", "obs_fold_or_empty_header")
@@ -1154,6 +1207,12 @@ def _read_http_over_uds(
             raise _RequestRefusal("bad_request", "invalid_header_name")
         if len(name) > MAX_HEADER_NAME_BYTES or len(value) > MAX_HEADER_VALUE_BYTES:
             raise _RequestRefusal("size_limit_exceeded", "header_too_large")
+        # Validate control chars and total header block budget on EVERY header line before deduplication.
+        if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) >= 0x7F for ch in value):
+            raise _RequestRefusal("bad_request", "header_injection")
+        total_header_bytes += len(name) + len(value) + 4
+        if total_header_bytes > MAX_HEADER_BLOCK_BYTES:
+            raise _RequestRefusal("size_limit_exceeded", "header_block_too_large")
         lower = name.lower()
         stripped_val = value.strip(" \t")
         if lower == "transfer-encoding":
@@ -1235,12 +1294,14 @@ def _http_status_for_reply(reply: Mapping[str, Any]) -> tuple[int, str]:
     return mapping.get(code, (500, "Internal Server Error"))
 
 
-def _write_http_over_uds(
-    sock: socket.socket,
-    reply: Mapping[str, Any],
-    deadline: float,
-    clock: Callable[[], float],
-) -> None:
+def _encode_json_frame(reply: Mapping[str, Any]) -> bytes:
+    encoded = json.dumps(reply, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
+        "ascii"
+    )
+    return struct.pack(">I", len(encoded)) + encoded
+
+
+def _encode_http_over_uds(reply: Mapping[str, Any]) -> bytes:
     status, reason = _http_status_for_reply(reply)
     headers: list[tuple[str, str]] = [("Connection", "close")]
     if reply.get("ok") is True:
@@ -1269,8 +1330,16 @@ def _write_http_over_uds(
     head_lines = [f"HTTP/1.1 {status} {reason}"]
     for name, val in headers:
         head_lines.append(f"{name}: {val}")
-    wire = ("\r\n".join(head_lines) + "\r\n\r\n").encode("ascii") + body_bytes
-    _send_all_bounded(sock, wire, deadline, clock)
+    return ("\r\n".join(head_lines) + "\r\n\r\n").encode("ascii") + body_bytes
+
+
+def _write_http_over_uds(
+    sock: socket.socket,
+    reply: Mapping[str, Any],
+    deadline: float,
+    clock: Callable[[], float],
+) -> None:
+    _send_all_bounded(sock, _encode_http_over_uds(reply), deadline, clock)
 
 
 # -- Pinned upstream HTTP/HTTPS connection --------------------------------------------------------------------
@@ -1294,6 +1363,38 @@ _SECRET_PROVIDER_MAX_TIMEOUT_S = 5.0
 
 def _default_dial(ip: str, port: int, timeout: float) -> socket.socket:
     return socket.create_connection((ip, port), timeout=timeout)
+
+
+def _extract_pem_certificates(raw: bytes) -> str | None:
+    """Decode a UTF-8 CA bundle (rejecting NULs) and return pure-ASCII PEM certificate blocks only."""
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if line == "-----BEGIN CERTIFICATE-----":
+            if current is not None:
+                return None
+            current = [line]
+        elif line == "-----END CERTIFICATE-----":
+            if current is None or len(current) < 2:
+                return None
+            current.append(line)
+            blocks.append("\n".join(current))
+            current = None
+        elif current is not None:
+            if not _PEM_BASE64_LINE_RE.fullmatch(line):
+                return None
+            current.append(line)
+    if current is not None or not blocks:
+        return None
+    return "\n".join(blocks) + "\n"
 
 
 def _read_trusted_root_ca_file(candidate: Path) -> str | None:
@@ -1340,14 +1441,26 @@ def _read_trusted_root_ca_file(candidate: Path) -> str | None:
             total += len(chunk)
             if total > _MAX_CA_BUNDLE_BYTES:
                 return None
-        return b"".join(chunks).decode("ascii")
-    except (OSError, UnicodeDecodeError):
+        return _extract_pem_certificates(b"".join(chunks))
+    except OSError:
         return None
     finally:
         if file_fd is not None:
             os.close(file_fd)
         if dir_fd is not None:
             os.close(dir_fd)
+
+
+def _require_secure_ssl_context(ctx: ssl.SSLContext) -> None:
+    """Fail closed on a caller-supplied TLS context that weakens verification or the protocol floor."""
+    if (
+        not isinstance(ctx, ssl.SSLContext)
+        or ctx.verify_mode != ssl.CERT_REQUIRED
+        or ctx.check_hostname is not True
+        or ctx.minimum_version == ssl.TLSVersion.MINIMUM_SUPPORTED
+        or ctx.minimum_version < ssl.TLSVersion.TLSv1_2
+    ):
+        raise EgressBrokerError("ssl_context must verify certificates and hostnames and require TLS 1.2 or newer")
 
 
 def _default_ssl_context(candidates: tuple[str, ...] | None = None) -> ssl.SSLContext:
@@ -1402,9 +1515,27 @@ def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
     return tuple(variants)
 
 
-def _contains_secret_encoding(data: bytes, secret: str) -> bool:
-    """Detect verbatim, base64, hex, or arbitrary percent-encoded reflections of `secret`."""
-    variants = _secret_encoded_variants(secret)
+def _decode_json_escape_match(match: re.Match[bytes]) -> bytes:
+    token = match.group(0)
+    if len(token) == 2:
+        return _JSON_SIMPLE_ESCAPES.get(token[1], token)
+    if len(token) == 12:
+        hi = int(token[2:6], 16)
+        lo = int(token[8:12], 16)
+        codepoint = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+        return chr(codepoint).encode("utf-8")
+    codepoint = int(token[2:6], 16)
+    if 0xD800 <= codepoint <= 0xDFFF:
+        return token
+    return chr(codepoint).encode("utf-8")
+
+
+def _decode_json_escapes(data: bytes) -> bytes:
+    """Decode standard JSON escapes (\\uXXXX, surrogate pairs, 2-char escapes) in O(N) with zero expansion."""
+    return _JSON_ESCAPE_RE.sub(_decode_json_escape_match, data)
+
+
+def _contains_secret_in_plain_or_escaped(data: bytes, variants: tuple[bytes, ...]) -> bool:
     if any(variant in data for variant in variants):
         return True
     if b"%" in data:
@@ -1415,11 +1546,79 @@ def _contains_secret_encoding(data: bytes, secret: str) -> bool:
             unquoted_twice = urllib.parse.unquote_to_bytes(unquoted)
             if any(variant in unquoted_twice for variant in variants):
                 return True
+    if b"\\" in data:
+        unescaped = _decode_json_escapes(data)
+        if unescaped != data:
+            if any(variant in unescaped for variant in variants):
+                return True
+            if b"%" in unescaped:
+                unq = urllib.parse.unquote_to_bytes(unescaped)
+                if any(variant in unq for variant in variants):
+                    return True
+            if b"\\" in unescaped:
+                unescaped_twice = _decode_json_escapes(unescaped)
+                if unescaped_twice != unescaped:
+                    if any(variant in unescaped_twice for variant in variants):
+                        return True
+                    if b"%" in unescaped_twice:
+                        unq2 = urllib.parse.unquote_to_bytes(unescaped_twice)
+                        if any(variant in unq2 for variant in variants):
+                            return True
+    return False
+
+
+def _inflate_gzip_bounded(data: bytes) -> tuple[bool, bytes]:
+    """Bounded multi-member gzip inflation for reflection checks. Returns (hit_cap, inflated_bytes)."""
+    remaining = data
+    out: list[bytes] = []
+    total = 0
+    members = 0
+    while remaining:
+        if not remaining.startswith(b"\x1f\x8b"):
+            break
+        members += 1
+        if members > _MAX_GZIP_MEMBERS:
+            return True, b""
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        budget = _MAX_GZIP_SCAN_BYTES - total
+        try:
+            chunk = decomp.decompress(remaining, budget + 1)
+            if len(chunk) > budget or decomp.unconsumed_tail:
+                return True, b""
+            flushed = decomp.flush()
+        except zlib.error:
+            return False, b""
+        total += len(chunk) + len(flushed)
+        if total > _MAX_GZIP_SCAN_BYTES:
+            return True, b""
+        if chunk:
+            out.append(chunk)
+        if flushed:
+            out.append(flushed)
+        if not decomp.eof:
+            break
+        remaining = decomp.unused_data
+    return False, b"".join(out)
+
+
+def _contains_secret_encoding(data: bytes, secret: str) -> bool:
+    """Detect verbatim, base64, hex, percent-encoded, JSON \\uXXXX escaped, or raw gzip reflections of `secret`."""
+    variants = _secret_encoded_variants(secret)
+    if _contains_secret_in_plain_or_escaped(data, variants):
+        return True
+    if data.startswith(b"\x1f\x8b"):
+        hit_cap, inflated = _inflate_gzip_bounded(data)
+        if hit_cap:
+            return True
+        if inflated and _contains_secret_in_plain_or_escaped(inflated, variants):
+            return True
     return False
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection bound exclusively to pre-validated resolved IP addresses."""
+
+    auto_open = 0
 
     def __init__(
         self,
@@ -1492,6 +1691,7 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
         self._ssl_context = ssl_context
 
     def connect(self) -> None:
+        _require_secure_ssl_context(self._ssl_context)
         super().connect()
         left = self._connect_deadline - self._clock()
         if left <= 0 or self._expired():
@@ -1501,6 +1701,7 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
             raise OSError("missing connected socket before TLS wrap")
         self.sock.settimeout(min(self._connect_timeout, left))
         try:
+            _require_secure_ssl_context(self._ssl_context)
             self.sock = self._ssl_context.wrap_socket(self.sock, server_hostname=self.host)
         except BaseException:
             self.close()
@@ -1515,13 +1716,13 @@ def _scrub_response_headers(
     *,
     active_secret: str | None,
 ) -> dict[str, str]:
-    """Allowlist safe response headers, strip control characters, and block any echoed secret."""
+    """Allowlist safe ASCII response headers, strip control characters, and block any echoed secret."""
     clean: dict[str, str] = {}
     for name, value in raw_headers:
         lower = name.lower()
         if lower not in ALLOWED_RESPONSE_HEADERS:
             continue
-        if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value):
+        if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) >= 0x7F for ch in value):
             continue
         trimmed = value.strip(" \t")[:MAX_HEADER_VALUE_BYTES]
         if active_secret and _contains_secret_encoding(trimmed.encode("utf-8", errors="ignore"), active_secret):
@@ -1619,13 +1820,20 @@ class EgressBroker:
         self._socket_base_dir = socket_base_dir
         self._auth_profiles: Mapping[str, AuthProfile] = MappingProxyType(profiles)
         self._protocol: ProtocolMode = protocol
-        self._expected_uid = trust.effective_uid() if expected_uid is None else expected_uid
+        effective_uid = trust.effective_uid()
+        if expected_uid is not None and (type(expected_uid) is not int or expected_uid != effective_uid):
+            raise EgressBrokerError("expected_uid must be None or the broker's effective uid")
+        self._expected_uid = effective_uid
+        if expected_gid is not None and (type(expected_gid) is not int or not 0 <= expected_gid <= 0xFFFFFFFF):
+            raise EgressBrokerError("expected_gid must be None or a non-negative integer")
         self._expected_gid = expected_gid
         self._uds_timeout_s = float(uds_timeout_s)
         self._shutdown_grace_s = float(shutdown_grace_s)
         self._resolver = resolver
         self._dial: DialFn = dial or _default_dial
         needs_https = any(policy.endpoints[ep_id].scheme == "https" for ep_id in self._class_policy.allowed_endpoints)
+        if ssl_context is not None:
+            _require_secure_ssl_context(ssl_context)
         self._ssl_context: ssl.SSLContext | None = (
             ssl_context if ssl_context is not None else (_default_ssl_context() if needs_https else None)
         )
@@ -1643,8 +1851,14 @@ class EgressBroker:
 
         self._in_flight = 0
         self._total_requests = 0
+        self._reject_in_flight = 0
+        self._max_reject_workers = max(4, min(16, self._class_policy.max_in_flight * 2))
         self._active_helpers = 0
+        # Per-purpose pools ("dns", "secret"): one hung dependency cannot starve the other. `_max_active_helpers`
+        # is the hard cap per purpose; `_stuck_by_purpose` counts helpers that outlived their deadline.
         self._max_active_helpers = max(4, self._class_policy.max_in_flight * 2)
+        self._helpers_by_purpose: dict[str, int] = {}
+        self._stuck_by_purpose: dict[str, int] = {}
         self._workers: set[threading.Thread] = set()
         self._cancel_hooks: set[Callable[[], None]] = set()
         self._accept_thread: threading.Thread | None = None
@@ -1833,14 +2047,27 @@ class EgressBroker:
         *,
         timeout_code: str,
         timeout_reason: str,
+        purpose: str = "generic",
     ) -> Any:
-        """Run a blocking host helper (DNS or secret provider) under a deadline and reserved active-helper slot."""
+        """Run a blocking host helper (DNS or secret provider) under a deadline and reserved per-purpose slot."""
         with self._lock:
-            if self._active_helpers >= self._max_active_helpers:
-                raise _RequestRefusal("rate_limited", "helper_saturation")
+            if self._helpers_by_purpose.get(purpose, 0) >= self._max_active_helpers:
+                stuck = self._stuck_by_purpose.get(purpose, 0)
+                reason = "helper_stuck_cap" if stuck >= self._max_active_helpers else "helper_saturation"
+                raise _RequestRefusal("rate_limited", f"{reason}_{purpose}")
+            self._helpers_by_purpose[purpose] = self._helpers_by_purpose.get(purpose, 0) + 1
             self._active_helpers += 1
-
         done = threading.Event()
+        timed_out = False
+
+        def _release() -> None:
+            with self._lock:
+                self._active_helpers = max(0, self._active_helpers - 1)
+                self._helpers_by_purpose[purpose] = max(0, self._helpers_by_purpose.get(purpose, 0) - 1)
+                if timed_out:
+                    self._stuck_by_purpose[purpose] = max(0, self._stuck_by_purpose.get(purpose, 0) - 1)
+                done.set()
+
         result_box: list[Any] = []
         error_box: list[BaseException] = []
 
@@ -1850,23 +2077,26 @@ class EgressBroker:
             except BaseException as exc:
                 error_box.append(exc)
             finally:
-                with self._lock:
-                    self._active_helpers = max(0, self._active_helpers - 1)
-                done.set()
+                _release()
 
         thread = threading.Thread(target=_runner, daemon=True)
         try:
             thread.start()
         except BaseException:
-            with self._lock:
-                self._active_helpers = max(0, self._active_helpers - 1)
+            _release()
             raise
 
         deadline = self._clock() + timeout_s
         while not done.is_set():
             left = deadline - self._clock()
             if self._stopping.is_set() or left <= 0:
-                if not done.is_set():
+                did_timeout = False
+                with self._lock:
+                    if not done.is_set():
+                        timed_out = True
+                        self._stuck_by_purpose[purpose] = self._stuck_by_purpose.get(purpose, 0) + 1
+                        did_timeout = True
+                if did_timeout:
                     raise _RequestRefusal(timeout_code, timeout_reason)
                 break
             done.wait(timeout=min(left, 0.05))
@@ -1961,6 +2191,7 @@ class EgressBroker:
 
         admitted = False
         denial_reason = ""
+        spawn_reject_worker = False
         with self._lock:
             if self._stopping.is_set():
                 denial_reason = "broker_stopping"
@@ -1975,20 +2206,31 @@ class EgressBroker:
                 self._total_requests += 1
                 admitted = True
 
+            if not admitted and not self._stopping.is_set() and self._reject_in_flight < self._max_reject_workers:
+                self._reject_in_flight += 1
+                spawn_reject_worker = True
+
         if not admitted:
-            code = "broker_audit_failed" if denial_reason == "broker_audit_failed" else "rate_limited"
-            if denial_reason not in ("broker_stopping", "broker_audit_failed") and not self._audit_deny(
-                request_id=request_id,
-                endpoint_id="unknown",
-                host="unknown",
-                method="unknown",
-                reason_code=denial_reason,
-                req_bytes=0,
-            ):
-                code = "broker_audit_failed"
-            self._send_reply_safe(conn, {"ok": False, "status": 0, "code": code, "headers": {}, "body": ""})
-            with contextlib.suppress(OSError):
-                conn.close()
+            if spawn_reject_worker:
+                reject_worker: threading.Thread | None = None
+                try:
+                    reject_worker = threading.Thread(
+                        target=self._handle_rejected,
+                        args=(conn, request_id, denial_reason),
+                        name=f"safo-egress-rej-{request_id[:8]}",
+                        daemon=True,
+                    )
+                    with self._lock:
+                        self._workers.add(reject_worker)
+                    reject_worker.start()
+                    return
+                except Exception:
+                    with self._lock:
+                        if reject_worker is not None:
+                            self._workers.discard(reject_worker)
+                        self._reject_in_flight = max(0, self._reject_in_flight - 1)
+            # Rejection pool saturated, stopping, or thread creation failed: non-blocking reject on accept loop.
+            self._fast_reject_nonblocking(conn, request_id, denial_reason)
             return
 
         worker: threading.Thread | None = None
@@ -2008,12 +2250,131 @@ class EgressBroker:
                     self._workers.discard(worker)
                 self._in_flight -= 1
                 self._total_requests -= 1
-            self._send_reply_safe(
+            self._send_reply_nonblocking(
                 conn,
                 {"ok": False, "status": 0, "code": "rate_limited", "headers": {}, "body": ""},
             )
             with contextlib.suppress(OSError):
                 conn.close()
+
+    def _discard_nonblocking(self, conn: socket.socket, max_bytes: int) -> None:
+        """Discard up to `max_bytes` already buffered on `conn` without ever blocking or accumulating memory."""
+        remaining = max_bytes
+        while remaining > 0:
+            try:
+                chunk = conn.recv(min(remaining, _REJECT_DRAIN_CHUNK_BYTES))
+            except (BlockingIOError, InterruptedError, OSError):
+                break
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _send_reply_nonblocking(self, conn: socket.socket, reply: Mapping[str, Any]) -> None:
+        """Best-effort single non-blocking reply write; never stalls the accept loop."""
+        wire = _encode_http_over_uds(reply) if self._protocol == "http" else _encode_json_frame(reply)
+        with contextlib.suppress(OSError):
+            conn.setblocking(False)
+            conn.send(wire)
+
+    def _fast_reject_nonblocking(self, conn: socket.socket, request_id: str, denial_reason: str) -> None:
+        """Constant-time non-blocking rejection path used when rejection workers are saturated or stopping."""
+        code = "broker_audit_failed" if denial_reason == "broker_audit_failed" else "rate_limited"
+        if denial_reason not in ("broker_stopping", "broker_audit_failed") and not self._audit_deny(
+            request_id=request_id,
+            endpoint_id="unknown",
+            host="unknown",
+            method="unknown",
+            reason_code=denial_reason,
+            req_bytes=0,
+        ):
+            code = "broker_audit_failed"
+        reply = {"ok": False, "status": 0, "code": code, "headers": {}, "body": ""}
+        try:
+            conn.setblocking(False)
+            self._discard_nonblocking(conn, _MAX_REJECT_DRAIN_BYTES)
+            self._send_reply_nonblocking(conn, reply)
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_WR)
+            self._discard_nonblocking(conn, _MAX_REJECT_DRAIN_BYTES)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _handle_rejected(self, conn: socket.socket, request_id: str, denial_reason: str) -> None:
+        """Handle one rejected connection off the accept loop with bounded zero-buffering drain."""
+
+        def _cancel() -> None:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+
+        with self._lock:
+            self._cancel_hooks.add(_cancel)
+        try:
+            code = "broker_audit_failed" if denial_reason == "broker_audit_failed" else "rate_limited"
+            if denial_reason not in ("broker_stopping", "broker_audit_failed") and not self._audit_deny(
+                request_id=request_id,
+                endpoint_id="unknown",
+                host="unknown",
+                method="unknown",
+                reason_code=denial_reason,
+                req_bytes=0,
+            ):
+                code = "broker_audit_failed"
+            reply = {"ok": False, "status": 0, "code": code, "headers": {}, "body": ""}
+            self._drain_request_best_effort(conn)
+            self._send_reply_safe(conn, reply)
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_WR)
+            with contextlib.suppress(OSError):
+                conn.setblocking(False)
+                self._discard_nonblocking(conn, _MAX_REJECT_DRAIN_BYTES)
+        finally:
+            with self._lock:
+                self._cancel_hooks.discard(_cancel)
+            with contextlib.suppress(OSError):
+                conn.close()
+            with self._lock:
+                self._reject_in_flight = max(0, self._reject_in_flight - 1)
+                self._workers.discard(threading.current_thread())
+
+    def _drain_request_best_effort(self, conn: socket.socket) -> None:
+        """Discard at most 64 KiB of one rejected request in O(1) memory, honoring `_stopping` and a short deadline."""
+        if self._protocol != "json":
+            with contextlib.suppress(OSError):
+                conn.setblocking(False)
+                self._discard_nonblocking(conn, _MAX_REJECT_DRAIN_BYTES)
+                conn.setblocking(True)
+            return
+
+        deadline = self._clock() + min(self._uds_timeout_s, _REJECT_DRAIN_TIMEOUT_S)
+
+        def _recv_step(size: int) -> bytes:
+            while True:
+                if self._stopping.is_set():
+                    raise EOFError("broker stopping")
+                left = deadline - self._clock()
+                if left <= 0:
+                    raise TimeoutError("reject drain deadline exceeded")
+                conn.settimeout(min(left, 0.05))
+                try:
+                    chunk = conn.recv(size)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    raise EOFError("peer closed")
+                return chunk
+
+        with contextlib.suppress(Exception):
+            hdr = bytearray()
+            while len(hdr) < 4:
+                hdr.extend(_recv_step(4 - len(hdr)))
+            (length,) = struct.unpack(">I", bytes(hdr))
+            remaining = min(length, _MAX_REJECT_DRAIN_BYTES)
+            while remaining > 0:
+                chunk = _recv_step(min(remaining, _REJECT_DRAIN_CHUNK_BYTES))
+                remaining -= len(chunk)
 
     def _send_reply_safe(self, conn: socket.socket, reply: Mapping[str, Any]) -> None:
         deadline = self._clock() + min(self._uds_timeout_s, 2.0)
@@ -2148,11 +2509,13 @@ class EgressBroker:
                         endpoint.host,
                         endpoint.port,
                         local_profile=endpoint.local_profile,
+                        allow_overlay_cgnat=endpoint.allow_overlay_cgnat,
                         resolver=self._resolver,
                     ),
                     endpoint.connect_timeout_s,
                     timeout_code="upstream_timeout",
                     timeout_reason="dns_timeout",
+                    purpose="dns",
                 ),
             )
         except _RequestRefusal as exc:
@@ -2256,7 +2619,7 @@ class EgressBroker:
     ) -> _UpstreamOutcome:
         # Resolve host credential strictly at the outbound boundary right before send.
         active_secret: str | None = None
-        outbound_headers: dict[str, str] = {"connection": "close"}
+        outbound_headers: dict[str, str] = {"connection": "close", "accept-encoding": "identity"}
         for key, value in inbound_headers.items():
             if key in ALLOWED_INBOUND_HEADERS:
                 outbound_headers[key] = value
@@ -2275,6 +2638,7 @@ class EgressBroker:
                         min(endpoint.connect_timeout_s, _SECRET_PROVIDER_MAX_TIMEOUT_S),
                         timeout_code="broker_internal_error",
                         timeout_reason="auth_provider_timeout",
+                        purpose="secret",
                     ),
                 )
                 active_secret = _validate_secret_value(raw_secret)
@@ -2297,6 +2661,10 @@ class EgressBroker:
         if endpoint.scheme == "https":
             if self._ssl_context is None:
                 return _UpstreamOutcome(False, 0, "tls_context_missing", "broker_internal_error", {}, b"", 0)
+            try:
+                _require_secure_ssl_context(self._ssl_context)
+            except EgressBrokerError:
+                return _UpstreamOutcome(False, 0, "insecure_tls_context", "broker_internal_error", {}, b"", 0)
             conn = _PinnedHTTPSConnection(
                 endpoint.host,
                 endpoint.port,
@@ -2341,17 +2709,24 @@ class EgressBroker:
             if conn.sock is not None:
                 conn.sock.settimeout(left)
 
-            # Atomically verify audit health and dispatch the HTTP request under _audit_lock so a concurrent
-            # egress_result failure cannot transition _audit_halted between check and send (R3-01).
+            # Verify audit health under _audit_lock, then release the lock BEFORE blocking network I/O so one
+            # slow or tarpitted upstream never stalls other workers' audit writes or _accept_loop (SEC-05).
+            # _cancel_hooks already holds _cancel (SHUT_RDWR) and conn.auto_open is 0, so a concurrent audit
+            # halt after lock release aborts the socket immediately without leaking bytes.
             with self._audit_lock:
                 if self._audit_halted.is_set():
                     return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
                 if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline:
                     raise TimeoutError("upstream read deadline exceeded")
-                conn.request(method, target, body=body if body else None, headers=outbound_headers)
+            if self._audit_halted.is_set():
+                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
+            if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline:
+                raise TimeoutError("upstream read deadline exceeded")
+            conn.request(method, target, body=body if body else None, headers=outbound_headers)
             resp = conn.getresponse()
             status = int(resp.status)
-            safe_headers = _scrub_response_headers(resp.getheaders(), active_secret=active_secret)
+            raw_resp_headers = resp.getheaders()
+            safe_headers = _scrub_response_headers(raw_resp_headers, active_secret=active_secret)
 
             # NEVER follow HTTP 3xx redirects (zero credential carry to redirect targets).
             if 300 <= status <= 399:
@@ -2369,6 +2744,22 @@ class EgressBroker:
             # Non-2xx (e.g. 1xx unexpected) fails closed.
             if not 200 <= status <= 299:
                 return _UpstreamOutcome(False, status, "http_error", "upstream_http_error", {}, b"", 0)
+
+            # Reject compressed 2xx responses on credentialed endpoints so upstream cannot bypass reflection checks.
+            if active_secret is not None:
+                for hdr_name, hdr_val in raw_resp_headers:
+                    if hdr_name.lower() == "content-encoding":
+                        encodings = [tok.strip().lower() for tok in hdr_val.split(",") if tok.strip()]
+                        if any(enc != "identity" for enc in encodings):
+                            return _UpstreamOutcome(
+                                False,
+                                0,
+                                "compressed_response_refused",
+                                "broker_internal_error",
+                                {},
+                                b"",
+                                0,
+                            )
 
             # Stream response body with strict byte cap and single end-to-end deadline.
             max_resp = self._class_policy.max_response_bytes
@@ -2398,6 +2789,8 @@ class EgressBroker:
                 return _UpstreamOutcome(False, 0, "secret_redacted", "broker_internal_error", {}, b"", len(resp_body))
 
             return _UpstreamOutcome(True, status, "ok", None, safe_headers, resp_body, len(resp_body))
+        except EgressBrokerError:
+            return _UpstreamOutcome(False, 0, "insecure_tls_context", "broker_internal_error", {}, b"", 0)
         except TimeoutError:
             if self._audit_halted.is_set():
                 return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
@@ -2439,9 +2832,20 @@ def uds_json_request(
             raise TimeoutError("UDS connect deadline exceeded")
         sock.settimeout(left)
         sock.connect(str(socket_path))
-        _send_all_bounded(sock, frame, deadline, clock)
+        send_error: OSError | None = None
+        try:
+            _send_all_bounded(sock, frame, deadline, clock)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # The broker may have refused early (e.g. audit halted) and closed; its structured reply may still
+            # be readable. Try to read it before surfacing the write failure.
+            send_error = exc
         max_reply = _max_json_frame_bytes(max_response_bytes)
-        raw_reply = _read_json_frame(sock, max_reply, deadline, clock)
+        try:
+            raw_reply = _read_json_frame(sock, max_reply, deadline, clock)
+        except (OSError, EOFError):
+            if send_error is not None:
+                raise send_error from None
+            raise
     parsed = bounded.loads(raw_reply, max_reply)
     if not isinstance(parsed, dict):
         raise EgressBrokerError("broker returned malformed JSON reply")

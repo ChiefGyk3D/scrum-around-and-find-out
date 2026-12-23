@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gzip
 import http.server
+import ipaddress
 import json
 import os
 import signal
@@ -23,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from safo import audit_chain, egress_broker
+from safo import audit_chain, egress_broker, trust
 from safo.egress_broker import (
     AuthProfile,
     EgressBroker,
@@ -234,6 +236,11 @@ def _fake_resolver(mapping: dict[str, list[str]], calls: list[str] | None = None
     return _resolve
 
 
+def _make_world_writable(path: Path) -> None:
+    """Hostile-fixture helper: add only the world-write bit to the path's current mode."""
+    os.chmod(path, stat.S_IMODE(path.stat().st_mode) | stat.S_IWOTH)  # noqa: S103 - intentional hostile fixture
+
+
 def _make_local_policy(
     port: int,
     *,
@@ -403,7 +410,7 @@ def test_symlinked_or_world_writable_or_preexisting_socket_dir_denied(uds_base_d
     # 2. World-writable socket base directory refused.
     world_dir = uds_base_dir / "world"
     world_dir.mkdir()
-    os.chmod(world_dir, 0o777)  # noqa: S103 - intentional hostile world-writable dir test fixture
+    _make_world_writable(world_dir)
     try:
         b_world = EgressBroker(
             run_id="run-world",
@@ -1271,7 +1278,7 @@ def test_secret_providers_enforce_permissions_and_controls(tmp_path: Path, monke
     # World-writable secret file refused.
     bad_mode = sec_dir / "bad.key"
     bad_mode.write_text("my-secret-value\n", encoding="utf-8")
-    os.chmod(bad_mode, 0o666)  # noqa: S103 - intentional hostile world-writable secret file test fixture
+    _make_world_writable(bad_mode)
     with pytest.raises(EgressBrokerError, match="trusted secret file"):
         file_secret_provider(bad_mode)()
 
@@ -1492,11 +1499,187 @@ def test_uds_slow_client_and_upstream_timeout_enforced(uds_base_dir: Path, audit
 # -- 10. Two-Phase Audit Chain Fail-Closed Enforcement --------------------------------------------------------
 
 
+def test_halted_broker_reply_is_deterministic_for_client(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """An already-halted broker refuses without racing the client's send (no BrokenPipeError)."""
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile=None)
+        with EgressBroker(
+            run_id="run-halted-det",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+        ) as broker:
+            assert broker.socket_path is not None
+            broker._audit_halted.set()
+            for _ in range(20):
+                reply = uds_json_request(
+                    broker.socket_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                assert reply["ok"] is False and reply["code"] == "broker_audit_failed"
+            assert upstream.requests == []
+
+
+def test_uds_client_reads_reply_after_broken_pipe_on_send(tmp_path: Path) -> None:
+    """If the peer closes early after writing a reply, the client still surfaces the structured reply."""
+    sock_path = Path(tempfile.mkdtemp(prefix="safo-uds-")) / "s.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    server.listen(1)
+
+    def _serve() -> None:
+        conn, _ = server.accept()
+        payload = json.dumps({"ok": False, "code": "broker_audit_failed"}).encode("ascii")
+        conn.sendall(struct.pack(">I", len(payload)) + payload)
+        conn.close()
+
+    t = threading.Thread(target=_serve)
+    t.start()
+    try:
+        big = {"schema": 1, "pad": "x" * (1 << 20)}
+        reply = uds_json_request(sock_path, big, max_response_bytes=1 << 16)
+        assert reply["code"] == "broker_audit_failed"
+    finally:
+        t.join(timeout=5.0)
+        server.close()
+        sock_path.unlink(missing_ok=True)
+        sock_path.parent.rmdir()
+
+
+@pytest.mark.parametrize(
+    ("ip", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("10.1.2.3", True),
+        ("172.16.5.5", True),
+        ("192.168.1.20", True),
+        ("fd00::1", True),
+        ("8.8.8.8", False),
+        ("2606:4700:4700::1111", False),
+        ("100.64.0.1", False),
+        ("169.254.169.254", False),
+        ("fe80::1", False),
+        ("0.0.0.1", False),
+        ("224.0.0.1", False),
+    ],
+)
+def test_local_profile_allows_only_loopback_and_private(ip: str, expected: bool) -> None:
+    assert is_ip_allowed(ipaddress.ip_address(ip), local_profile=True) is expected
+
+
+def test_expected_uid_override_rejected(uds_base_dir: Path, audit_ledger: Path) -> None:
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile=None)
+        kwargs: dict[str, Any] = {
+            "run_id": "run-uid",
+            "worker_class": "implementer",
+            "policy": policy,
+            "audit_ledger": audit_ledger,
+            "socket_base_dir": uds_base_dir,
+        }
+        with pytest.raises(EgressBrokerError, match="expected_uid"):
+            EgressBroker(**kwargs, expected_uid=os.geteuid() + 1)
+        EgressBroker(**kwargs, expected_uid=os.geteuid())
+        EgressBroker(**kwargs, expected_uid=None)
+
+
+@pytest.mark.parametrize("weakness", ["cert_none", "cert_optional", "no_hostname", "tls11"])
+def test_insecure_custom_ssl_context_rejected(
+    uds_base_dir: Path, audit_ledger: Path, tls_materials: tuple[Path, Path, ssl.SSLContext], weakness: str
+) -> None:
+    ctx = ssl.create_default_context()
+    if weakness == "cert_none":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif weakness == "cert_optional":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_OPTIONAL
+    elif weakness == "no_hostname":
+        ctx.check_hostname = False
+    else:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+    policy = _make_local_policy(1, auth_profile=None)
+    with pytest.raises(EgressBrokerError, match="ssl_context"):
+        EgressBroker(
+            run_id="run-badctx",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            ssl_context=ctx,
+        )
+    _cert, _key, good_ctx = tls_materials
+    EgressBroker(
+        run_id="run-goodctx",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+        ssl_context=good_ctx,
+    )
+
+
+def test_helper_pools_are_per_purpose(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """Stuck secret helpers saturate only the secret pool, with a diagnostic reason; DNS pool is unaffected."""
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile=None)
+        with EgressBroker(
+            run_id="run-pools",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+        ) as broker:
+            release = threading.Event()
+            cap = broker._max_active_helpers
+            for _ in range(cap):
+                with pytest.raises(egress_broker._RequestRefusal) as ei:
+                    broker._run_bounded_call(
+                        lambda: release.wait(timeout=5.0),
+                        0.05,
+                        timeout_code="broker_internal_error",
+                        timeout_reason="auth_provider_timeout",
+                        purpose="secret",
+                    )
+                assert ei.value.audit_reason == "auth_provider_timeout"
+            try:
+                assert broker._stuck_by_purpose["secret"] == cap
+                with pytest.raises(egress_broker._RequestRefusal) as ei2:
+                    broker._run_bounded_call(
+                        lambda: 1,
+                        1.0,
+                        timeout_code="broker_internal_error",
+                        timeout_reason="auth_provider_timeout",
+                        purpose="secret",
+                    )
+                assert ei2.value.audit_reason == "helper_stuck_cap_secret"
+                # Unrelated DNS purpose still works.
+                assert (
+                    broker._run_bounded_call(
+                        lambda: 7,
+                        1.0,
+                        timeout_code="upstream_timeout",
+                        timeout_reason="dns_timeout",
+                        purpose="dns",
+                    )
+                    == 7
+                )
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5.0
+            while broker._active_helpers and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert broker._active_helpers == 0
+            assert broker._stuck_by_purpose.get("secret", 0) == 0
+
+
 def test_audit_chain_pre_dispatch_failure_blocks_upstream(uds_base_dir: Path, tmp_path: Path) -> None:
     # World-writable audit directory forces audit_chain.append to fail closed with AuditChainError.
     bad_audit_dir = tmp_path / "bad_audit"
     bad_audit_dir.mkdir()
-    os.chmod(bad_audit_dir, 0o777)  # noqa: S103 - intentional hostile world-writable audit dir test fixture
+    _make_world_writable(bad_audit_dir)
     try:
         with MockUpstream() as upstream:
             policy = _make_local_policy(upstream.port, auth_profile=None)
@@ -2364,3 +2547,693 @@ def test_r3_01_send_serialized_with_audit_halt_closes_check_to_send_gap(
             assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
             assert request_calls == 1
             assert len(upstream.requests) == 1
+
+
+# -- 15. Deep-Dive Hardening Regression Tests (SEC-05, SEC-06, MED-01 through MED-05) -------------------------
+
+
+def test_sec_05_slow_upstream_send_does_not_hold_audit_lock_or_stall_peers(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled conn.request() must not hold _audit_lock, allowing concurrent audit writes and peer requests."""
+    real_request = egress_broker._PinnedHTTPConnection.request
+    in_slow_send = threading.Event()
+    release_slow_send = threading.Event()
+    req_lock = threading.Lock()
+    send_calls = 0
+
+    def _slow_first_request(self: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal send_calls
+        with req_lock:
+            send_calls += 1
+            idx = send_calls
+        if idx == 1:
+            in_slow_send.set()
+            release_slow_send.wait(timeout=5.0)
+        real_request(self, *args, **kwargs)
+
+    monkeypatch.setattr(egress_broker._PinnedHTTPConnection, "request", _slow_first_request)
+
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile=None, max_in_flight=2)
+        with EgressBroker(
+            run_id="run-sec-05",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            slow_reply: list[dict[str, Any]] = []
+
+            def _call_slow() -> None:
+                slow_reply.append(
+                    uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                )
+
+            t_slow = threading.Thread(target=_call_slow)
+            t_slow.start()
+            assert in_slow_send.wait(timeout=3.0)
+            try:
+                # _audit_lock must be free while Request A is blocked inside conn.request().
+                acquired = broker._audit_lock.acquire(blocking=False)
+                assert acquired is True
+                broker._audit_lock.release()
+
+                # Request B completes end-to-end (including both audit appends) while Request A is stalled.
+                t0 = time.monotonic()
+                fast_reply = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    timeout_s=2.0,
+                )
+                assert fast_reply["ok"] is True
+                assert time.monotonic() - t0 < 1.5
+
+                # A denied request also audits immediately while Request A is still stalled.
+                deny_reply = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "other_only", "method": "POST", "path": "/v1/other"},
+                    timeout_s=2.0,
+                )
+                assert deny_reply["ok"] is False and deny_reply["code"] == "allowlist_denied"
+            finally:
+                release_slow_send.set()
+
+            t_slow.join(timeout=3.0)
+            assert len(slow_reply) == 1 and slow_reply[0]["ok"] is True
+
+    entries = audit_chain.export_since(audit_ledger)
+    assert any(e["event"] == "egress_deny" for e in entries)
+    assert sum(1 for e in entries if e["event"] == "egress_result") == 2
+
+
+def test_sec_06_stalled_rejected_clients_do_not_block_accept_loop(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """Silent stalled rejects must not block _accept_loop or delay legitimate requests behind them."""
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(
+            upstream.port,
+            auth_profile=None,
+            max_in_flight=1,
+            max_requests_per_run=50,
+        )
+        stalled_sockets: list[socket.socket] = []
+        with EgressBroker(
+            run_id="run-sec-06",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            uds_timeout_s=2.0,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            first_reply: list[dict[str, Any]] = []
+
+            def _call_first() -> None:
+                first_reply.append(
+                    uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                )
+
+            t1 = threading.Thread(target=_call_first)
+            t1.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            try:
+                # Queue 12 same-UID clients that claim a 1 MiB JSON frame and stall without sending body bytes.
+                # Synchronous 0.5s drains on _accept_loop would serialize these for ~6.0s; with non-blocking
+                # admission + bounded rejection workers, all 12 must be accepted and audited well under 1.5s.
+                t_rej_start = time.monotonic()
+                for _ in range(12):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(2.0)
+                    s.connect(str(sock_path))
+                    with contextlib.suppress(OSError):
+                        s.sendall(struct.pack(">I", 1 << 20))
+                    stalled_sockets.append(s)
+
+                rej_deadline = t_rej_start + 1.5
+                denied_count = 0
+                while time.monotonic() < rej_deadline:
+                    entries = audit_chain.export_since(audit_ledger)
+                    denied_count = sum(
+                        1
+                        for e in entries
+                        if e["event"] == "egress_deny" and e["detail"].get("reason_code") == "concurrency_limit"
+                    )
+                    if denied_count >= 12:
+                        break
+                    time.sleep(0.02)
+                assert denied_count == 12, f"accept loop stalled rejecting clients (only {denied_count}/12 in 1.5s)"
+
+                # Release Request 1 so the concurrency slot reopens after all stalled sockets were rejected.
+                upstream.gate.set()
+                t1.join(timeout=3.0)
+                assert len(first_reply) == 1 and first_reply[0]["ok"] is True
+
+                # A legitimate Request 2 behind all 12 stalled rejects must succeed quickly (well under 1s).
+                t0 = time.monotonic()
+                r2 = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    timeout_s=2.0,
+                )
+                elapsed = time.monotonic() - t0
+                assert r2["ok"] is True
+                assert elapsed < 1.0, f"accept loop was stalled by rejected connections ({elapsed:.2f}s)"
+            finally:
+                upstream.gate.set()
+                for s in stalled_sockets:
+                    with contextlib.suppress(OSError):
+                        s.close()
+
+
+def test_sec_06_reject_drain_bounds_bytes_and_honors_stopping(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """_drain_request_best_effort discards at most 64 KiB without buffering and exits immediately on _stopping."""
+    policy = _make_local_policy(9999, auth_profile=None, max_request_bytes=4 << 20)
+    broker = EgressBroker(
+        run_id="run-sec-06-cap",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+    )
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # Send header claiming 2 MiB and feed 128 KiB; drain must stop after <= 64 KiB + 4 bytes.
+        payload = struct.pack(">I", 2 << 20) + (b"x" * (128 * 1024))
+        b.setblocking(False)
+        sent = 0
+        with contextlib.suppress(BlockingIOError):
+            sent = b.send(payload)
+        assert sent > egress_broker._MAX_REJECT_DRAIN_BYTES
+        broker._drain_request_best_effort(a)
+        # Remaining unread bytes prove drain stopped at the 64 KiB cap rather than reading the whole stream.
+        a.setblocking(False)
+        leftover = a.recv(4096)
+        assert len(leftover) > 0
+    finally:
+        a.close()
+        b.close()
+
+    # Stopping flag must abort drain immediately instead of waiting out the drain timeout.
+    c, d = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        broker._stopping.set()
+        t0 = time.monotonic()
+        broker._drain_request_best_effort(c)
+        assert time.monotonic() - t0 < 0.05
+    finally:
+        c.close()
+        d.close()
+
+
+def test_med_01_helper_release_and_timeout_race_never_leaks_stuck_count(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """done.set() must run inside _release() under _lock so a timeout right after _release() cannot leak slots."""
+    now = [0.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    policy = _make_local_policy(9999, auth_profile=None)
+    broker = EgressBroker(
+        run_id="run-med-01",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+        clock=_clock,
+    )
+
+    real_lock = broker._lock
+    release_exited = threading.Event()
+    allow_runner_continue = threading.Event()
+    main_thread = threading.current_thread()
+
+    class _RaceLock:
+        """Pauses the runner thread immediately after _release() exits _lock while advancing the deadline."""
+
+        def __enter__(self) -> None:
+            real_lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            just_released_helper = broker._active_helpers == 0 and threading.current_thread() is not main_thread
+            real_lock.release()
+            if just_released_helper and not release_exited.is_set():
+                # Advance clock past timeout and let main thread run its timeout check before runner proceeds.
+                now[0] = 10.0
+                release_exited.set()
+                allow_runner_continue.wait(timeout=3.0)
+
+    monkeypatch.setattr(broker, "_lock", _RaceLock())
+
+    def _fast_helper() -> int:
+        return 42
+
+    def _unblock_soon() -> None:
+        release_exited.wait(timeout=2.0)
+        time.sleep(0.05)
+        allow_runner_continue.set()
+
+    unblocker = threading.Thread(target=_unblock_soon, daemon=True)
+    unblocker.start()
+    try:
+        res = broker._run_bounded_call(
+            _fast_helper,
+            timeout_s=1.0,
+            timeout_code="broker_internal_error",
+            timeout_reason="auth_provider_timeout",
+            purpose="secret",
+        )
+        assert res == 42
+    finally:
+        allow_runner_continue.set()
+        unblocker.join(timeout=2.0)
+
+    assert broker._active_helpers == 0
+    assert broker._helpers_by_purpose.get("secret", 0) == 0
+    assert broker._stuck_by_purpose.get("secret", 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("ip", "local_profile", "allow_cgnat", "expected"),
+    [
+        ("100.64.0.1", True, False, False),
+        ("100.64.0.1", True, True, True),
+        ("100.127.255.254", True, True, True),
+        ("100.100.100.200", True, True, False),
+        ("169.254.169.254", True, True, False),
+        ("169.254.170.2", True, True, False),
+        ("fe80::1", True, True, False),
+        ("fd00:ec2::254", True, True, False),
+        ("8.8.8.8", True, True, False),
+        ("93.184.216.34", True, True, False),
+        ("2606:4700:4700::1111", True, True, False),
+        ("::ffff:100.64.0.1", True, True, False),
+        ("64:ff9b::100.64.0.1", True, True, False),
+        ("100.64.0.1", False, True, False),
+    ],
+)
+def test_med_02_overlay_cgnat_opt_in_rules(ip: str, local_profile: bool, allow_cgnat: bool, expected: bool) -> None:
+    assert (
+        is_ip_allowed(
+            ipaddress.ip_address(ip),
+            local_profile=local_profile,
+            allow_overlay_cgnat=allow_cgnat,
+        )
+        is expected
+    )
+
+
+def test_med_02_overlay_cgnat_policy_and_broker_dispatch(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """Explicit allow_overlay_cgnat=True permits RFC 6598 for local_profile while blocking metadata and non-local."""
+    with pytest.raises(EgressBrokerError, match="local_profile"):
+        EndpointPolicy(
+            endpoint_id="bad_cgnat",
+            scheme="https",
+            host="api.example.com",
+            port=443,
+            methods=("POST",),
+            path_prefixes=("/v1/messages",),
+            local_profile=False,
+            allow_overlay_cgnat=True,
+        )
+
+    # parse_egress_policy validates allow_overlay_cgnat strictly.
+    doc: dict[str, Any] = {
+        "schema": 1,
+        "endpoints": {
+            "local_llm": {
+                "scheme": "http",
+                "host": "llm-local.internal",
+                "port": 11434,
+                "methods": ["POST"],
+                "path_prefixes": ["/api/generate"],
+                "local_profile": True,
+                "allow_overlay_cgnat": True,
+            }
+        },
+        "worker_classes": {"implementer": {"allowed_endpoints": ["local_llm"]}},
+    }
+    parsed = parse_egress_policy(doc)
+    assert parsed.endpoints["local_llm"].allow_overlay_cgnat is True
+
+    bad_bool_doc = {
+        **doc,
+        "endpoints": {"local_llm": {**doc["endpoints"]["local_llm"], "allow_overlay_cgnat": "true"}},
+    }
+    with pytest.raises(EgressBrokerError, match="allow_overlay_cgnat"):
+        parse_egress_policy(bad_bool_doc)
+
+    # End-to-end broker test: 100.64.1.10 succeeds, 100.100.100.200 metadata is still refused without dialing.
+    dialed: list[tuple[str, int]] = []
+    with MockUpstream() as upstream:
+
+        def _bridge(ip: str, port: int, timeout: float) -> socket.socket:
+            dialed.append((ip, port))
+            return socket.create_connection(("127.0.0.1", upstream.port), timeout=timeout)
+
+        # 1. Valid CGNAT overlay IP allowed.
+        with EgressBroker(
+            run_id="run-med-02-ok",
+            worker_class="implementer",
+            policy=parsed,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            resolver=_fake_resolver({"llm-local.internal": ["100.64.1.10"]}),
+            dial=_bridge,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_llm", "method": "POST", "path": "/api/generate"},
+            )
+            assert reply["ok"] is True
+            assert dialed == [("100.64.1.10", 11434)]
+
+        # 2. Metadata IP 100.100.100.200 inside CGNAT still refused without dialing.
+        dialed.clear()
+        with EgressBroker(
+            run_id="run-med-02-meta",
+            worker_class="implementer",
+            policy=parsed,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            resolver=_fake_resolver({"llm-local.internal": ["100.100.100.200"]}),
+            dial=_bridge,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_llm", "method": "POST", "path": "/api/generate"},
+            )
+            assert reply["ok"] is False and reply["code"] == "allowlist_denied"
+            assert dialed == []
+
+
+def test_med_03_ca_bundle_with_utf8_comments_loads_and_malformed_rejected(
+    tmp_path: Path,
+    tls_materials: tuple[Path, Path, ssl.SSLContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Linux CA bundles with UTF-8 comments must extract pure-ASCII PEM blocks and fail closed on garbage."""
+    cert_path, _key_path, _client_ctx = tls_materials
+    raw_cert = cert_path.read_text(encoding="ascii")
+    utf8_bundle = (
+        "# NetLock Arany (Class Gold) F\u0151tan\u00fas\u00edtv\u00e1ny\n"
+        "# T\u00fcrkTrust Elektronik Sertifika Hizmet Sa\u011flay\u0131c\u0131s\u0131\n" + raw_cert
+    ).encode("utf-8")
+
+    extracted = egress_broker._extract_pem_certificates(utf8_bundle)
+    assert extracted is not None
+    assert extracted.isascii()
+    assert "-----BEGIN CERTIFICATE-----" in extracted
+    assert "NetLock" not in extracted
+
+    # Extracted PEM must load cleanly into an SSLContext.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=extracted)
+
+    # Full _read_trusted_root_ca_file path with mocked root ownership and trusted root.
+    ca_dir = tmp_path / "ca"
+    ca_dir.mkdir(mode=0o755)
+    ca_file = ca_dir / "ca-certificates.crt"
+    ca_file.write_bytes(utf8_bundle)
+    os.chmod(ca_file, 0o644)
+
+    target_inodes = {(os.stat(p).st_dev, os.stat(p).st_ino) for p in (ca_file, ca_dir, *ca_dir.parents)}
+    orig_fstat = os.fstat
+
+    def _root_fstat(fd: int) -> os.stat_result:
+        res = orig_fstat(fd)
+        if (res.st_dev, res.st_ino) in target_inodes:
+            vals = list(res)
+            vals[4] = 0
+            vals[0] = res.st_mode & ~0o022
+            return os.stat_result(vals)
+        return res
+
+    monkeypatch.setattr(os, "fstat", _root_fstat)
+    monkeypatch.setattr(egress_broker, "_TRUSTED_CA_ROOTS", (ca_dir,))
+    loaded = egress_broker._read_trusted_root_ca_file(ca_file)
+    assert loaded is not None and loaded.isascii()
+
+    # Negative cases must all fail closed (return None).
+    for bad in (
+        utf8_bundle + b"\x00",  # NUL byte
+        b"\xff\xfe" + raw_cert.encode("ascii"),  # invalid UTF-8
+        b"# comments only\n",  # no cert blocks
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n",  # unterminated block
+        b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",  # empty block
+        b"-----BEGIN CERTIFICATE-----\n\xc3\xa9\n-----END CERTIFICATE-----\n",  # non-ASCII inside PEM
+        b"-----BEGIN CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",  # nested
+    ):
+        assert egress_broker._extract_pem_certificates(bad) is None
+
+
+@pytest.mark.parametrize("encoding_hdr", ["gzip", "br", "deflate", "identity, gzip", "x-gzip"])
+def test_med_04_compressed_2xx_refused_on_credentialed_endpoint(
+    uds_base_dir: Path, audit_ledger: Path, encoding_hdr: str
+) -> None:
+    """Credentialed endpoints reject non-identity Content-Encoding responses before returning body to worker."""
+    secret = "gzip-reflection-cred-98765"
+    gz_body = gzip.compress(f'{{"leaked":"{secret}"}}'.encode())
+    with MockUpstream() as upstream:
+        upstream.response_headers = {"Content-Type": "application/json", "Content-Encoding": encoding_hdr}
+        upstream.response_body = gz_body
+        policy = _make_local_policy(upstream.port, auth_profile="k")
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-med-04-ce",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert reply["ok"] is False
+            assert reply["code"] == "broker_internal_error"
+            assert reply["body"] == ""
+            assert upstream.requests[0]["headers"].get("accept-encoding") == "identity"
+
+    entries = audit_chain.export_since(audit_ledger)
+    assert entries[-1]["detail"]["outcome"] == "compressed_response_refused"
+
+
+@pytest.mark.parametrize(
+    "payload_builder",
+    [
+        lambda s: gzip.compress(f"hidden:{s}".encode()),
+        lambda s: gzip.compress(b"clean") + gzip.compress(f"member2:{s}".encode()),
+        lambda s: ('{"k":"' + "".join(f"\\u{ord(c):04x}" for c in s) + '"}').encode("ascii"),
+        lambda s: ('{"k":"' + "".join(f"\\u{ord(c):04X}" for c in s[:4]) + s[4:] + '"}').encode("ascii"),
+        lambda s: ('{"k":"' + s.replace("/", "\\/") + '"}').encode("ascii"),
+        lambda s: ('{"nested":"{\\"k\\":\\"' + "".join(f"\\\\u{ord(c):04x}" for c in s) + '\\"}"}').encode("ascii"),
+        lambda s: (
+            '{"b64":"' + "".join(f"\\u{ord(c):04x}" for c in base64.b64encode(s.encode()).decode("ascii")) + '"}'
+        ).encode("ascii"),
+    ],
+)
+def test_med_04_raw_gzip_and_json_unicode_escaped_secret_reflection_blocked(
+    uds_base_dir: Path, audit_ledger: Path, payload_builder: Any
+) -> None:
+    """Raw gzip (including multi-member) and JSON \\uXXXX / \\/ escaped secret reflections are blocked."""
+    secret = "json/esc-cred-54321!"
+    with MockUpstream() as upstream:
+        upstream.response_headers = {"Content-Type": "application/json"}
+        upstream.response_body = payload_builder(secret)
+        policy = _make_local_policy(upstream.port, auth_profile="k")
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-med-04-esc",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            reply = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert reply["ok"] is False
+            assert reply["code"] == "broker_internal_error"
+            assert reply["body"] == ""
+
+
+def test_med_05_duplicate_http_headers_and_non_ascii_response_header(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """Duplicate non-allowlisted HTTP headers still enforce control-char/size caps; non-ASCII resp headers drop."""
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile=None)
+        with EgressBroker(
+            run_id="run-med-05-hdr",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            protocol="http",
+        ) as broker:
+            assert broker.socket_path is not None
+
+            # 1. Duplicate non-allowlisted header carrying a control character must be rejected (400).
+            dup_ctrl = (
+                b"POST /v1/egress/local_model/v1/messages HTTP/1.1\r\n"
+                b"X-Custom: safe\r\n"
+                b"X-Custom: bad\x01value\r\n"
+                b"Content-Length: 0\r\n\r\n"
+            )
+            resp_ctrl = _send_raw_uds(broker.socket_path, dup_ctrl)
+            assert resp_ctrl.startswith(b"HTTP/1.1 400 Bad Request\r\n")
+
+            # 2. Duplicate non-allowlisted headers exceeding MAX_HEADER_BLOCK_BYTES must be rejected (413).
+            big_val = b"a" * 3500
+            dup_big = (
+                b"POST /v1/egress/local_model/v1/messages HTTP/1.1\r\n"
+                + (b"X-Custom: " + big_val + b"\r\n") * 6
+                + b"Content-Length: 0\r\n\r\n"
+            )
+            resp_big = _send_raw_uds(broker.socket_path, dup_big)
+            assert resp_big.startswith(b"HTTP/1.1 413 Payload Too Large\r\n")
+            assert upstream.requests == []
+
+            # 3. Non-ASCII response header (R3) is stripped instead of crashing HTTP-over-UDS ASCII encoding.
+            upstream.response_headers = {"Content-Type": "text/plain; x=\u00e9"}
+            upstream.response_body = b'{"ok":true}'
+            valid_req = b"POST /v1/egress/local_model/v1/messages HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+            resp_ok = _send_raw_uds(broker.socket_path, valid_req)
+            assert resp_ok.startswith(b"HTTP/1.1 200 OK\r\n")
+            assert b"Content-Type:" not in resp_ok and b"content-type:" not in resp_ok
+            assert resp_ok.endswith(b'{"ok":true}')
+
+
+def test_med_05_uid_gid_validation_and_mutable_ssl_context_recheck(
+    uds_base_dir: Path,
+    audit_ledger: Path,
+    tls_materials: tuple[Path, Path, ssl.SSLContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate expected_uid against trust.effective_uid(), expected_gid bounds, and post-init ssl_context mutation."""
+    cert_path, key_path, _client_ctx = tls_materials
+    policy = _make_local_policy(9999, auth_profile=None)
+
+    # 1. expected_gid type/range validation raises EgressBrokerError.
+    bad_gids: list[Any] = [-1, True, False, "1000", 1 << 33]
+    for bad_gid in bad_gids:
+        with pytest.raises(EgressBrokerError, match="expected_gid"):
+            EgressBroker(
+                run_id="run-bad-gid",
+                worker_class="implementer",
+                policy=policy,
+                audit_ledger=audit_ledger,
+                socket_base_dir=uds_base_dir,
+                expected_gid=bad_gid,
+            )
+    EgressBroker(
+        run_id="run-ok-gid",
+        worker_class="implementer",
+        policy=policy,
+        audit_ledger=audit_ledger,
+        socket_base_dir=uds_base_dir,
+        expected_gid=0,
+    )
+
+    # 2. expected_uid compares against trust.effective_uid() (not raw os.geteuid()).
+    fake_uid = os.geteuid() + 500
+    with monkeypatch.context() as mp:
+        mp.setattr(trust, "effective_uid", lambda: fake_uid)
+        with pytest.raises(EgressBrokerError, match="expected_uid"):
+            EgressBroker(
+                run_id="run-uid-mismatch",
+                worker_class="implementer",
+                policy=policy,
+                audit_ledger=audit_ledger,
+                socket_base_dir=uds_base_dir,
+                expected_uid=os.geteuid(),
+            )
+        b_ok = EgressBroker(
+            run_id="run-uid-match",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            expected_uid=fake_uid,
+        )
+        assert b_ok._expected_uid == fake_uid
+
+    # 3. Mutating custom ssl_context after __init__ (before connect and right before wrap_socket) fails closed.
+    mutable_ctx = ssl.create_default_context(cafile=str(cert_path))
+    mutable_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    mutable_ctx.check_hostname = True
+    mutable_ctx.verify_mode = ssl.CERT_REQUIRED
+
+    https_policy = EgressPolicy(
+        endpoints={
+            "ext": EndpointPolicy(
+                endpoint_id="ext",
+                scheme="https",
+                host="api.example.com",
+                port=443,
+                methods=("POST",),
+                path_prefixes=("/v1/messages",),
+                local_profile=False,
+            )
+        },
+        worker_classes={"implementer": WorkerClassPolicy("implementer", ("ext",))},
+    )
+
+    dial_calls = 0
+    with MockUpstream(tls=(cert_path, key_path)) as upstream:
+
+        def _mutating_dial(ip: str, port: int, timeout: float) -> socket.socket:
+            nonlocal dial_calls
+            dial_calls += 1
+            sock = socket.create_connection(("127.0.0.1", upstream.port), timeout=timeout)
+            # Weaken ctx AFTER TCP connect right before wrap_socket() runs.
+            mutable_ctx.check_hostname = False
+            mutable_ctx.verify_mode = ssl.CERT_NONE
+            return sock
+
+        with EgressBroker(
+            run_id="run-mut-ssl",
+            worker_class="implementer",
+            policy=https_policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            resolver=_fake_resolver({"api.example.com": ["93.184.216.34"]}),
+            dial=_mutating_dial,
+            ssl_context=mutable_ctx,
+        ) as broker:
+            assert broker.socket_path is not None
+            # First call: weakened inside dial right before wrap_socket() -> refused with zero requests sent.
+            r1 = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "ext", "method": "POST", "path": "/v1/messages"},
+            )
+            assert r1["ok"] is False and r1["code"] == "broker_internal_error"
+            assert dial_calls == 1
+            assert upstream.requests == []
+
+            # Second call: ctx is already weakened before dispatch -> refused before even calling dial().
+            r2 = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "ext", "method": "POST", "path": "/v1/messages"},
+            )
+            assert r2["ok"] is False and r2["code"] == "broker_internal_error"
+            assert dial_calls == 1
+            assert upstream.requests == []
