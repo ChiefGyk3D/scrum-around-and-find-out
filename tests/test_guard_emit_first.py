@@ -64,7 +64,9 @@ WAIT = 90.0
 
 class Clock:
     def __init__(self) -> None:
-        self.now = 1000.0
+        # Anchor to real monotonic time so deadlines passed to helpers that read real time.monotonic()
+        # (such as geminibrief) do not appear expired on hosts with uptime > 1006 s.
+        self.now = time.monotonic()
 
     def monotonic(self) -> float:
         return self.now
@@ -408,9 +410,13 @@ def test_closed_standard_output_neither_raises_nor_emits_a_diagnostic(_private_h
     out = Stream(write_fails="closed")
     assert mod.run_guard(context(_private_home, bash("sleep 60"), out), namespace(agents)) == mod.EXIT_BLOCK
     broken = Stream(write_fails="closed")
-    # an input failure: the diagnostic itself cannot be written; the handler must not let that escape
-    assert mod.run_guard(context(_private_home, "not json", broken), namespace(agents)) == mod.EXIT_NOT_DELIVERED
+    # block mode denies unparseable events; a closed stdout prevents delivering that denial (EXIT_BLOCK)
+    assert mod.run_guard(context(_private_home, "not json", broken), namespace(agents)) == mod.EXIT_BLOCK
     assert len(out.writes) == 1 and len(broken.writes) == 1
+    set_mode(_private_home, "warn")
+    warn_broken = Stream(write_fails="closed")
+    assert mod.run_guard(context(_private_home, "not json", warn_broken), namespace(agents)) == mod.EXIT_NOT_DELIVERED
+    assert len(warn_broken.writes) == 1
 
 
 def test_the_decision_is_in_the_pipe_before_the_append_starts(
@@ -2229,10 +2235,14 @@ def test_a_hook_command_line_argparse_would_complain_about_writes_nothing_to_a_f
     assert not result.killed, "argparse's own write to the blocked stderr would have held it until the host killed it"
     assert result.status == 0, "exit 0 with the degraded line: a configuration error is not a policy decision"
     [row] = lines(result.raw.decode())
-    expected = (
-        warning_for("input-args", "SessionStart") if "probe" in argv else WARNING
-    )  # a probe notice says so (#615)
-    assert expected in row["systemMessage"]
+    if "--agents" in argv and "b" in argv:
+        # explicit missing --agents path cannot confirm approval_method, so guard fails closed
+        assert denied(row)
+    else:
+        expected = (
+            warning_for("input-args", "SessionStart") if "probe" in argv else WARNING
+        )  # a probe notice says so (#615)
+        assert expected in row["systemMessage"]
     assert untouched, "nothing was written to the blocked stderr pipe"
 
 
@@ -2462,10 +2472,22 @@ def test_malformed_guard_argv_with_an_allowable_event_is_allowed_with_a_verdict(
 
 
 @pytest.mark.parametrize("stdin", ["", "not json", "{"])
-def test_malformed_guard_argv_with_no_readable_event_takes_the_cannot_tell_path(
+def test_malformed_guard_argv_with_no_readable_event_denies_in_block_mode(
     entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], block_home: Path, stdin: str
 ) -> None:
-    """The only case that may degrade: there is no event to judge. Visible degraded allow, exit 0, ended once."""
+    """In block mode, an unreadable event fails closed with a deny line, exit 0, ended once."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    assert entry(["hooks", "gua"]) == 0
+    assert hard_exits == [0]
+    [row] = lines(capsys.readouterr().out)
+    assert denied(row)
+
+
+@pytest.mark.parametrize("stdin", ["", "not json", "{"])
+def test_malformed_guard_argv_with_no_readable_event_takes_the_cannot_tell_path_in_warn_mode(
+    entry: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, hard_exits: list[int], _private_home: Path, stdin: str
+) -> None:
+    """In warn mode without a key gate, an unreadable event degrades visibly, exit 0, ended once."""
     monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
     assert entry(["hooks", "gua"]) == 0
     assert hard_exits == [0]
