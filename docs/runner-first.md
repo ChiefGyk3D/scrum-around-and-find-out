@@ -60,7 +60,9 @@ under `--strict` is not). Known non-runner heads stay unflagged: `pip`, `pip3`, 
 - `jest` (like `vitest`); `tox`, `nox`; `make test`, `make check`.
 - `python -m unittest` with no module (or `discover`); `go test` with no package or `./...` and no `-run`;
   `cargo test` with no filter and no `--test`; `mvn test` without `-Dtest`; `gradle`/`gradlew test` without `--tests`.
-- A command already wrapped in `ra-remote` or `safo-suite` (without `--local`, `--config`, or `SAFO_HEAVY_CONFIG`, and when the active `heavy.yaml` routes to a remote target) is accepted.
+- A command already wrapped in `ra-remote` or `safo-suite` (without `--local`, `--local-podman`, `--target` set to a
+  non-remote target, `--config`, or `SAFO_HEAVY_CONFIG`, and when the active `heavy.yaml` routes to a remote target) is
+  accepted.
 
 ### What it prints
 
@@ -259,6 +261,24 @@ Reading a command is bounded: shell nesting (`bash -c` inside `bash -c`, or insi
 than 10 stacked wrappers (`nohup`, `env`, `timeout` and so on). Reaching a bound is ambiguous, so the line counts as a
 full suite and `--strict` flags it with the note "nesting too deep to read: treat as a local full suite". The walk bound
 of the content gate refuses the tree. No other bound exists in the classifier.
+
+### Private-repo isolation, GYST parity, and `git-bouncer` 1.1.2
+
+Private repositories (`AI-Shit`, `dotfiles`, or any repository refused by the privacy gate above) never go to the remote
+runner. Instead, they run locally inside an offline rootless Podman container (`--network=none`, `--read-only`,
+`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id`) through `safo-suite`:
+
+- Verify the shared workstation rootless Podman engine first: `safo-podman-check --json` (must exit 0 with `"ok": true`).
+- Run any private-repo suite offline: `safo-suite --local-podman [WORKTREE] -- COMMAND [ARG...]` (or `--target local-podman`),
+  using the digest-pinned `heavy_work.podman_image` configured in `~/.config/safo/heavy.yaml` (see `docs/podman-isolation.md`).
+- Run the offline GYST parity preset: `safo-suite --gyst {python,bash,security,all} [--plan-only] [WORKTREE]`.
+  This composes the offline GYST checks (`ruff check .`, `ruff format --check .`, `mypy`, `pytest`, `shellcheck`,
+  `shfmt -d .`, `actionlint`, `zizmor --offline .github/workflows`, `gitleaks detect --no-git --source .`) and routes:
+  - Verified `public` repos (per `repo_class`) to `runner-ra-remote` (default `--profile py313`).
+  - `private` or `unknown` repos to `local-podman` (`--network=none`), refusing an explicit `--target runner-ra-remote`.
+- External or untrusted repositories must cross the `git-bouncer` 1.1.2 pre-acquisition boundary first via `safo.precheck`
+  (`bouncer scan ... --runtime podman --json`; see `docs/precheck.md`). Both `git-bouncer` 1.1.2 and `safo-suite --local-podman`
+  share the same workstation rootless Podman prerequisite verified by `safo-podman-check --json`.
 
 ### Out of scope
 

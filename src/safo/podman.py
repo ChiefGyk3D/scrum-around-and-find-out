@@ -120,6 +120,20 @@ def _worktree(path: Path, expected: os.stat_result | None = None, *, scan: bool 
         raise PodmanError("cannot verify trusted worktree without following symlinks") from None
 
 
+def validate_image(image: str, *, require_digest: bool = False, allow_latest: bool = False) -> str:
+    """Validate a container image reference against Podman policy and return it."""
+    if any(type(flag) is not bool for flag in (require_digest, allow_latest)):
+        raise PodmanError("policy switches must be boolean")
+    match = _IMAGE.fullmatch(image) if isinstance(image, str) else None
+    if not match or len(match["name"]) > 255 or (match["port"] and not 1 <= int(match["port"]) <= 65535):
+        raise PodmanError("image requires a valid name and explicit tag or sha256 digest")
+    if match["tag"] and require_digest:
+        raise PodmanError("image digest required")
+    if match["tag"] == "latest" and not allow_latest:
+        raise PodmanError("latest image tag requires explicit opt-in")
+    return image
+
+
 @dataclass(frozen=True)
 class PodmanConfig:
     image: str
@@ -141,13 +155,7 @@ class PodmanConfig:
     def __post_init__(self) -> None:
         if any(type(flag) is not bool for flag in (self.require_digest, self.allow_latest, self.allow_network)):
             raise PodmanError("policy switches must be boolean")
-        match = _IMAGE.fullmatch(self.image) if isinstance(self.image, str) else None
-        if not match or len(match["name"]) > 255 or (match["port"] and not 1 <= int(match["port"]) <= 65535):
-            raise PodmanError("image requires a valid name and explicit tag or sha256 digest")
-        if match["tag"] and self.require_digest:
-            raise PodmanError("image digest required")
-        if match["tag"] == "latest" and not self.allow_latest:
-            raise PodmanError("latest image tag requires explicit opt-in")
+        validate_image(self.image, require_digest=self.require_digest, allow_latest=self.allow_latest)
         if self.network != "none" and not (self.allow_network and self.network in ("slirp4netns", "pasta")):
             raise PodmanError("network mode refused")
         if type(self.cpus) not in (int, float) or not 0.25 <= self.cpus <= 16:

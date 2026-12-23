@@ -199,7 +199,9 @@ def test_a_bad_config_is_refused_naming_the_key(home: Path, body: str) -> None:
 
 def test_an_unknown_target_type_is_a_clear_error(home: Path) -> None:
     cfg = heavy.load_config(write_config(home, "version: 1\nheavy_work: {target: pool}\n"))
-    with pytest.raises(ConfigError, match=r"unknown heavy-work target 'pool' \(known: local, runner-ra-remote\)"):
+    with pytest.raises(
+        ConfigError, match=r"unknown heavy-work target 'pool' \(known: local, local-podman, runner-ra-remote\)"
+    ):
         heavy.make_adapter(cfg)
 
 

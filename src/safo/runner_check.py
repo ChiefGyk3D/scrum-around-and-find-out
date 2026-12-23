@@ -503,7 +503,16 @@ def _classify_words(words: Sequence[str], depth: int, *, safo_suite_remote: bool
         has_config_override = any(opt == "--config" or opt.startswith("--config=") for opt in opts) or any(
             w.startswith("SAFO_HEAVY_CONFIG=") for w in words
         )
-        if not safo_suite_remote or "--local" in opts or has_config_override:
+        has_local_opt = (
+            "--local" in opts
+            or "--local-podman" in opts
+            or any(
+                (opt == "--target" and idx + 1 < len(opts) and opts[idx + 1] != "runner-ra-remote")
+                or (opt.startswith("--target=") and opt.removeprefix("--target=") != "runner-ra-remote")
+                for idx, opt in enumerate(opts)
+            )
+        )
+        if not safo_suite_remote or has_local_opt or has_config_override:
             return found
         return (found[0], True) if found else None
     if base in SHELLS:
@@ -1559,13 +1568,13 @@ def _load_active_heavy_config(env: Mapping[str, str]) -> object | None:
 
 
 def _safo_suite_routes_remote(env: Mapping[str, str]) -> bool:
-    """True when default safo-suite config routes to a remote target (enabled and target != local)."""
+    """True when default safo-suite config routes to a remote target (enabled and target is remote)."""
     from safo import heavy
 
     cfg = _load_active_heavy_config(env)
     if not isinstance(cfg, heavy.HeavyConfig):
         return False
-    return bool(cfg.enabled and cfg.target != heavy.TARGET_LOCAL)
+    return bool(cfg.enabled and cfg.target not in (heavy.TARGET_LOCAL, heavy.TARGET_LOCAL_PODMAN))
 
 
 def _runner_configured(env: Mapping[str, str]) -> bool:

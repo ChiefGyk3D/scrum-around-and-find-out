@@ -14,6 +14,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 # Found by grepping the tests and src for subprocess calls and `which(...)`; whether each test skips when a tool is
 # absent was not checked one by one, so the optional ones are reported, not enforced.
@@ -29,6 +30,152 @@ _PROBE_LINE = re.compile(r"safo-probe (ok|missing) ([A-Za-z0-9._+-]{1,64})")
 MAX_CAUSES = 2000
 TOP_CAUSES = 5
 DEFAULT_MAXFAIL = 500
+GYST_PREFIX = "safo-gyst"
+GYST_PRESETS = ("python", "bash", "security", "all")
+
+
+@dataclass(frozen=True)
+class GystCheck:
+    """One offline GYST parity check step."""
+
+    name: str
+    tool: str
+    argv: tuple[str, ...]
+
+
+_GYST_PYTHON: tuple[GystCheck, ...] = (
+    GystCheck("ruff-check", "ruff", ("ruff", "check", ".")),
+    GystCheck("ruff-format", "ruff", ("ruff", "format", "--check", ".")),
+    GystCheck("mypy", "mypy", ("mypy",)),
+    GystCheck("pytest", "pytest", ("pytest",)),
+)
+_GYST_BASH: tuple[GystCheck, ...] = (
+    GystCheck("shellcheck", "shellcheck", ("shellcheck",)),
+    GystCheck("shfmt", "shfmt", ("shfmt", "-d", ".")),
+)
+_GYST_SECURITY: tuple[GystCheck, ...] = (
+    GystCheck("actionlint", "actionlint", ("actionlint",)),
+    GystCheck("zizmor", "zizmor", ("zizmor", "--offline", ".github/workflows")),
+    GystCheck("gitleaks", "gitleaks", ("gitleaks", "detect", "--no-git", "--source", ".")),
+)
+_GYST_PRESET_MAP: dict[str, tuple[GystCheck, ...]] = {
+    "python": _GYST_PYTHON,
+    "bash": _GYST_BASH,
+    "security": _GYST_SECURITY,
+    "all": (*_GYST_PYTHON, *_GYST_BASH, *_GYST_SECURITY),
+}
+
+# Static POSIX sh runner; only allowlisted step names are passed as positional arguments.
+GYST_SCRIPT = """\
+rc=0
+for step in "$@"; do
+  case "$step" in
+    ruff-check)
+      echo "safo-gyst run ruff-check: ruff check ."
+      if ! command -v ruff >/dev/null 2>&1; then
+        echo "safo-gyst missing ruff" >&2; rc=1
+      elif ! ruff check .; then
+        rc=1
+      fi
+      ;;
+    ruff-format)
+      echo "safo-gyst run ruff-format: ruff format --check ."
+      if ! command -v ruff >/dev/null 2>&1; then
+        echo "safo-gyst missing ruff" >&2; rc=1
+      elif ! ruff format --check .; then
+        rc=1
+      fi
+      ;;
+    mypy)
+      echo "safo-gyst run mypy: mypy"
+      if ! command -v mypy >/dev/null 2>&1; then
+        echo "safo-gyst missing mypy" >&2; rc=1
+      elif ! mypy; then
+        rc=1
+      fi
+      ;;
+    pytest)
+      echo "safo-gyst run pytest: pytest"
+      if ! command -v pytest >/dev/null 2>&1; then
+        echo "safo-gyst missing pytest" >&2; rc=1
+      elif ! pytest; then
+        rc=1
+      fi
+      ;;
+    shellcheck)
+      echo "safo-gyst run shellcheck: shellcheck"
+      if ! command -v shellcheck >/dev/null 2>&1; then
+        echo "safo-gyst missing shellcheck" >&2; rc=1
+      elif [ -n "$(find . -path ./.git -prune -o -type f -name '*.sh' -print | head -n 1)" ]; then
+        if ! find . -path ./.git -prune -o -type f -name '*.sh' -exec shellcheck -- {} +; then
+          rc=1
+        fi
+      else
+        echo "safo-gyst skip shellcheck (no .sh files)"
+      fi
+      ;;
+    shfmt)
+      echo "safo-gyst run shfmt: shfmt -d ."
+      if ! command -v shfmt >/dev/null 2>&1; then
+        echo "safo-gyst missing shfmt" >&2; rc=1
+      elif ! shfmt -d .; then
+        rc=1
+      fi
+      ;;
+    actionlint)
+      echo "safo-gyst run actionlint: actionlint"
+      if ! command -v actionlint >/dev/null 2>&1; then
+        echo "safo-gyst missing actionlint" >&2; rc=1
+      elif [ -d .github/workflows ]; then
+        if ! actionlint; then
+          rc=1
+        fi
+      else
+        echo "safo-gyst skip actionlint (no .github/workflows)"
+      fi
+      ;;
+    zizmor)
+      echo "safo-gyst run zizmor: zizmor --offline .github/workflows"
+      if ! command -v zizmor >/dev/null 2>&1; then
+        echo "safo-gyst missing zizmor" >&2; rc=1
+      elif [ -d .github/workflows ]; then
+        if ! zizmor --offline .github/workflows; then
+          rc=1
+        fi
+      else
+        echo "safo-gyst skip zizmor (no .github/workflows)"
+      fi
+      ;;
+    gitleaks)
+      echo "safo-gyst run gitleaks: gitleaks detect --no-git --source ."
+      if ! command -v gitleaks >/dev/null 2>&1; then
+        echo "safo-gyst missing gitleaks" >&2; rc=1
+      elif ! gitleaks detect --no-git --source .; then
+        rc=1
+      fi
+      ;;
+    *)
+      echo "safo-gyst unknown step: $step" >&2
+      rc=2
+      ;;
+  esac
+done
+exit "$rc"
+"""
+
+
+def gyst_checks(preset: str) -> tuple[GystCheck, ...]:
+    """Return the exact offline GYST parity checks for a named preset."""
+    checks = _GYST_PRESET_MAP.get(preset)
+    if checks is None:
+        raise ValueError(f"unknown GYST preset {preset!r} (expected one of {', '.join(GYST_PRESETS)})")
+    return checks
+
+
+def gyst_command(preset: str) -> tuple[str, ...]:
+    """Build the argv that runs the offline GYST parity preset inside the target."""
+    checks = gyst_checks(preset)
+    return ("sh", "-c", GYST_SCRIPT, GYST_PREFIX, *(check.name for check in checks))
 
 
 def probe_command(tools: Sequence[str] = (*REQUIRED_TOOLS, *OPTIONAL_TOOLS)) -> tuple[str, ...]:

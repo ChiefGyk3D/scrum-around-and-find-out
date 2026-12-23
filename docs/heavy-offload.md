@@ -12,6 +12,8 @@ time) and never calls `ra-remote`; an operator without a runner loses nothing.
 ```
 safo-suite [options] [WORKTREE] -- COMMAND [ARG...]
 safo-suite ~/src/project/wt-12 -- python -m pytest -q
+safo-suite --local-podman ~/src/private-repo -- pytest -q
+safo-suite --gyst all --plan-only ~/src/project/wt-12
 safo-suite --fetch out/report-xml --timeout 1800 -- ./run-gate
 safo-suite --plan-only -- python -m pytest -q
 ```
@@ -42,7 +44,9 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | key under `heavy_work` | default | meaning |
 | --- | --- | --- |
 | `enabled` | `true` | `false` turns offload off: commands run locally |
-| `target` | `runner-ra-remote` | `runner-ra-remote` or `local`; any other name is a refusal that lists the known ones |
+| `target` | `runner-ra-remote` | `runner-ra-remote`, `local`, or `local-podman`; any other name is a refusal that lists the known ones |
+| `podman_image` | empty | digest-pinned (or explicitly permitted non-`latest` tagged) container image ref required by `local-podman` |
+| `podman`: `require_digest`, `pids_limit`, `tmpfs_mb` | `true`, `256`, `256` | `local-podman` image digest enforcement (`:latest` always refused), PID limit (16..4096) and `/tmp` tmpfs size in MiB (16..4096) |
 | `checkout_root` | `~/.local/share/safo-dev/agents` | where the detached checkouts go; `ra-remote` accepts only its own allowed folders |
 | `limits`: `timeout_seconds` | `3600` | 5 to 7200 |
 | `limits`: `cpus` | `8` | 1 to 16 |
@@ -97,12 +101,26 @@ The target is an `Adapter` in the `heavy` module of safo: `plan_argv(job)` (a co
 `Adapter`, register a factory under its name in `ADAPTERS`, and read its own settings in `parse_config`. The checkout, plan,
 log, exit-code and fallback behavior come with it.
 
+## Offline GYST parity (`--gyst`)
+
+`safo-suite --gyst {python,bash,security,all} [--plan-only] [WORKTREE]` builds the offline GYST check list (`ruff check .`,
+`ruff format --check .`, `mypy`, `pytest`, `shellcheck`, `shfmt -d .`, `actionlint`, `zizmor --offline .github/workflows`,
+`gitleaks detect --no-git --source .`) and routes automatically by `safo.runner_check.repo_class`:
+
+- Verified `public` repositories go to `runner-ra-remote` with default `--profile py313` (unless `--profile` or `--py` is given).
+- `private` or `unknown` repositories go to `local-podman` (`--network=none`) via `safo.podman.run_isolated` and refuse
+  an explicit `--target runner-ra-remote`.
+
 ## Probing availability
 
 `safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `75` (busy), or `255` (unreachable).
 
 `safo-suite --local --probe` checks the local job slot without starting a job. It reports `ready` (exit 0)
 or `busy` (exit 75). Combining `--local` with an explicit `--backend` exits 2.
+
+`safo-suite --local-podman --probe` runs `safo.podman.preflight()` and checks the local job slot without staging a
+checkout or launching a container. It reports `ready` (exit 0), `busy` (exit 75), or `unavailable` (exit 75 when
+rootless Podman preflight fails).
 
 ## When the target is unavailable
 

@@ -11,6 +11,7 @@ heavy_work:
 
   # runner-ra-remote  the CI runner, reached with the ra-remote tool (implemented)
   # local             this machine (implemented; the target the --local fallback uses)
+  # local-podman      this machine, offline rootless Podman container via safo.podman.run_isolated (implemented)
   # Any other name is refused with a clear error until an adapter is registered for it (a cluster pool: see the docs).
   target: runner-ra-remote
 
@@ -44,3 +45,11 @@ heavy_work:
     host: REPLACE-with-the-ssh-config-alias-of-the-runner
     key: /REPLACE/path/to/the/runner-only-key
     user: REPLACE-with-the-runner-account
+
+  # Rootless offline Podman settings for target: local-podman (and private-repo --gyst runs).
+  # Set podman_image to a digest-pinned image ref (e.g. localhost/safo-gyst@sha256:<64-hex>).
+  podman_image: ""
+  podman:
+    require_digest: true # true refuses mutable tags; :latest is always refused
+    pids_limit: 256 # 16..4096
+    tmpfs_mb: 256 # 16..4096

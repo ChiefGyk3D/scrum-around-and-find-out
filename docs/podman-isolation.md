@@ -85,6 +85,60 @@ group and raises `PodmanError`.
 | Disable container networking and bulk host environment import | `--network=none` `--env-host=false` |
 | Limit processes, CPU and memory | `--pids-limit=256` `--cpus=2.0` `--memory=2048m` |
 
+## `safo-suite` integration (`local-podman` and `--gyst`)
+
+`safo-suite` registers `PodmanAdapter` under target `local-podman`. It wraps
+`safo.podman.run_isolated` with `--network=none`, `--read-only`,
+`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id`,
+and `--env-host=false`, while holding the local heavy-job lock so one heavy
+local container runs at a time.
+
+Configure `heavy_work.podman_image` in `~/.config/safo/heavy.yaml`:
+
+```yaml
+version: 1
+heavy_work:
+  podman_image: localhost/safo-gyst@sha256:<64-lowercase-hex>
+  podman:
+    require_digest: true
+    pids_limit: 256
+    tmpfs_mb: 256
+```
+
+By default `podman.require_digest` is `true`, so mutable tags are refused.
+Setting `podman.require_digest: false` allows an explicit non-`latest` tag;
+the `latest` tag and untagged references are always refused. Leaving
+`podman_image` unset fails closed with exit 2.
+
+Invoke `local-podman` explicitly with `--local-podman` or
+`--target local-podman`, probe readiness with `safo-suite --local-podman --probe`,
+or preview the offline container command without launching Podman via
+`--plan-only`:
+
+```sh
+safo-suite --local-podman --plan-only -- pytest
+safo-suite --gyst all --plan-only /path/to/private-repo
+```
+
+For `safo-suite --gyst {python,bash,security,all}`, repositories that
+`safo.runner_check.repo_class` classifies as `private` or `unknown`
+(including `AI-Shit`, `dotfiles`, and denylisted repos) route automatically to
+`local-podman` (`--network=none`) instead of leaving the workstation.
+
+## Shared workstation prerequisite and `git-bouncer` 1.1.2 boundary
+
+Both `safo-suite --local-podman` and `safo.precheck` (`git-bouncer` 1.1.2,
+default `runtime: podman`, passing `--runtime podman`) rely on the same
+workstation rootless Podman engine:
+
+1. Verify rootless Podman readiness before using either path:
+   `safo-podman-check --json` must exit 0 with `"ok": true` and `"rootless": true`.
+2. External or untrusted repositories cross the pre-acquisition boundary first
+   through `safo.precheck` (`bouncer scan <url> --ref <ref> --runtime podman --json`,
+   pinned to `1.1.2`; see `docs/precheck.md`). Only an attested commit is acquired.
+3. Private local repositories never leave the workstation and run offline checks
+   through `safo-suite --local-podman` or `safo-suite --gyst <preset>`.
+
 ## What remains at risk
 
 Immediately before starting Podman, the runner reopens the worktree without
