@@ -2615,3 +2615,26 @@ def test_hook_rejects_local_heavy_config_subshell_cd_and_pytest_rootdir(tmp_path
         code = rc.main(["--hook", "--enforce"], env=env, out=out, err=io.StringIO(), stdin=io.StringIO(ev))
         assert code == 2, body
         assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny", body
+
+
+def test_keep_local_message_distinguishes_ordinary_private_from_denylisted_and_unknown(tmp_path: Path) -> None:
+    # Ordinary private repo (unlisted owner, not denylisted): mentions runner allow list option.
+    ordinary = make_repo(tmp_path, "https://github.com/OtherOwner/demo-app", "ordinary")
+    code, out, _ = run(["--repo", str(ordinary), "--command", "pytest"], env_for(tmp_path, **PUBLIC))
+    assert code == 0
+    assert "ordinary private repos may offload when explicitly permitted on the runner's allow list" in out
+    assert "ra-remote" not in out
+
+    # Denylisted repo: explicitly says never runs on the runner and must NOT suggest allow-list offload.
+    denied = make_repo(tmp_path, "https://github.com/ChiefGyk3D/dotfiles", "denied")
+    code, out, _ = run(["--repo", str(denied), "--command", "pytest"], env_for(tmp_path, **PUBLIC))
+    assert code == 0
+    assert "denylisted repository never runs on the runner" in out
+    assert "may offload" not in out and "ra-remote" not in out
+
+    # Unknown repo (no remote): keeps local and must NOT suggest allow-list offload.
+    unknown = make_repo(tmp_path, None, "unknown")
+    code, out, _ = run(["--repo", str(unknown), "--command", "pytest"], env_for(tmp_path, **PUBLIC))
+    assert code == 0
+    assert "repository status could not be proven; keep local" in out
+    assert "may offload" not in out and "ra-remote" not in out
