@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """safo hooks: the session probe, the dispatch guard, the settings merge and the mode.
 
-Every rule of the guard has a test that fails when the rule is removed, and a hook that meets garbage fails open.
+Every rule of the guard has a test that fails when the rule is removed.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from hooksdata import (
 from meterdata import NOW
 from safo import hooks as safo_hooks
 from safo.agentsfile import Endpoint, parse_agents
+from safo.bounded import MAX_BYTES
 from safo.cli import main
 from safo.errors import ConfigError
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
@@ -1206,21 +1207,65 @@ def test_the_log_is_what_agents_status_reads(_private_home: Path, agents: Path) 
         '{"tool_name": "Agent"}',
         '{"tool_name": "Agent", "tool_input": "a string"}',
         "[" * 100 + "]" * 100,
-        "x" * 1_100_000,
     ],
-    ids=["empty", "not-json", "list", "null", "no-input", "string-input", "deep", "oversized"],
+    ids=["empty", "not-json", "list", "null", "no-input", "string-input", "deep"],
 )
-def test_a_hook_that_meets_garbage_fails_open_even_in_block_mode(
-    _private_home: Path, agents: Path, payload: str
+def test_malformed_input_without_a_key_gate_denies_in_block_mode(
+    _private_home: Path, agents: Path, payload: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
     set_mode(_private_home, "block")
     set_probe(_private_home)
     code, out, err = guard(_private_home, agents, payload)
+    assert code == 0 and err == ""
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert read_log(_private_home)[-1]["diagnostic"] == "input-parse"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "",
+        "not json",
+        '{"tool_name": "Agent"}',
+    ],
+    ids=["empty", "not-json", "no-input"],
+)
+def test_malformed_input_without_a_key_gate_degrades_in_warn_mode(
+    _private_home: Path, agents: Path, payload: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+    set_mode(_private_home, "warn")
+    set_probe(_private_home)
+    code, out, err = guard(_private_home, agents, payload)
     assert code == 0 and "deny" not in out and err == ""
-    assert ("too large to check" if len(payload) > 1_048_576 else "SAFO routing guard degraded") in out
-    assert read_log(_private_home)[-1]["diagnostic"] == (
-        "input-oversize" if len(payload) > 1_048_576 else "input-parse"
-    )
+    assert "SAFO routing guard degraded" in out
+    assert read_log(_private_home)[-1]["diagnostic"] == "input-parse"
+
+
+@pytest.mark.parametrize("floor", ["none", "token"])
+@pytest.mark.parametrize("method,mode", [("token", "block"), ("key", "warn"), ("token", "warn")])
+@pytest.mark.parametrize("prefix", ["Agent", "Bash"])
+def test_oversized_approval_gate(
+    _private_home: Path, agents: Path, monkeypatch: pytest.MonkeyPatch, method: str, mode: str, prefix: str, floor: str
+) -> None:
+    agents_file(agents, approval_method=method)
+    set_mode(_private_home, mode)
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: (floor, frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
+    payload = json.dumps({"tool_name": prefix, "padding": "x" * MAX_BYTES, "tool_input": {"model": "opus"}})
+    if prefix == "Bash":
+        payload = payload[:-1] + ', "tool_name": "Agent"}'
+    code, out, err = guard(_private_home, agents, payload)
+    assert code == 0 and err == ""
+    decision = json.loads(out)["hookSpecificOutput"].get("permissionDecision")
+    if method == "token" and mode == "warn":
+        assert decision is None and "too large to check" in out
+    else:
+        assert decision == "deny" and "approval gate" in reason(out)
+    assert read_log(_private_home)[-1]["diagnostic"] == "input-oversize"
 
 
 def test_wrong_types_in_the_input_are_treated_as_a_missing_model_and_brief(_private_home: Path, agents: Path) -> None:
@@ -1874,6 +1919,7 @@ def test_a_marker_that_is_not_the_marker_does_not_count(_private_home: Path, age
         '{"hook_event_name":"PreToolUse","session_id":"","tool_name":"Agent","tool_input":{}}',
         '{"hook_event_name":"PreToolUse","session_id":"' + "s" * 257 + '","tool_name":"Agent","tool_input":{}}',
         '{"hook_event_name":"PreToolUse","session_id":"a\\nb","tool_name":"Agent","tool_input":{}}',
+        "x" * 1_100_000,
         '{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Agent","tool_input":{"prompt":"'
         + "x" * 5_000_000,
         '{"a":' * 5000 + "1" + "}" * 5000,
@@ -1893,6 +1939,7 @@ def test_a_marker_that_is_not_the_marker_does_not_count(_private_home: Path, age
         "session-empty",
         "session-long",
         "session-control",
+        "oversized",
         "5mb-unterminated",
         "deep",
         "nul",
@@ -1901,19 +1948,21 @@ def test_a_marker_that_is_not_the_marker_does_not_count(_private_home: Path, age
         "infinity",
     ],
 )
-def test_hostile_events_fail_open_visibly_in_block_mode_with_clean_output(
+def test_hostile_events_in_block_mode_have_clean_output(
     _private_home: Path, agents: Path, payload: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(safo_hooks, "approval_policy", lambda: ("none", frozenset()))
+    monkeypatch.setattr(safo_hooks, "enrolled_key_count", lambda: 0)
     # Scanning the 5 MB event is CPU work in this process; the real 4 s drain bound would turn a loaded box into the
     # fail-closed "slow" verdict, which is another test's subject (tests/test_gemini_hook_errors.py).
     monkeypatch.setattr("safo.modes.hooks.DRAIN_SECONDS", 120.0)
     set_mode(_private_home, "block")
     set_probe(_private_home)
     code, out, err = guard(_private_home, agents, payload)
-    assert code == 0 and err == "" and "deny" not in out
-    assert ("too large to check" if len(payload) > 1_048_576 else "SAFO routing guard degraded") in out
+    assert code == 0 and err == ""
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert read_log(_private_home)[-1]["diagnostic"] == (
-        "input-oversize" if len(payload) > 1_048_576 else "input-parse"
+        "input-oversize" if len(payload) > MAX_BYTES else "input-parse"
     )
     one_json_line_or_nothing(out)
     leftovers = [
@@ -3121,7 +3170,7 @@ def test_antigravity_swarm_and_workflow_model_guard(
     from safo import agyhook
     from safo.context import LocalContext
     from safo.guard import scan
-    from safo.modes.hooks import run_guard
+    from safo.modes.hooks import Run, run_guard, watchdog_potential
 
     data = agents_dict()
     data["agents"]["claude-opus"].update(model="gemini-3-pro", approval_required=gate == "agents")
@@ -3150,7 +3199,9 @@ def test_antigravity_swarm_and_workflow_model_guard(
     flags = scan(["--host-client", "antigravity-cli", "--agents", str(config)])
     output = io.StringIO()
     ctx = LocalContext(output, {"HOME": str(_private_home), "PATH": ""}, NOW, stdin=io.StringIO(json.dumps(event)))
-    assert run_guard(ctx, flags) == 0
+    run = Run()
+    assert run_guard(ctx, flags, run=run) == 0
+    assert watchdog_potential(run)
     result = output.getvalue()
     if gate == "none":
         assert not result or "permissionDecision" not in json.loads(result).get("hookSpecificOutput", {})
@@ -3213,6 +3264,30 @@ def test_antigravity_nested_model_denials(models: object) -> None:
     verdict = safo_hooks.check_dispatch(doc, inputs, True, client="antigravity-cli")
     assert safo_hooks.decide(verdict, "warn") == "deny"
     assert safo_hooks.decide(verdict, "block") == "deny"
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_oversize_drain_read_error(
+    _private_home: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    from safo.modes import hooks as mode_hooks
+
+    remaining = MAX_BYTES + 1
+
+    def read(self: object, size: int, deadline: float) -> bytes:
+        nonlocal remaining
+        if not remaining:
+            raise error
+        count = min(remaining, size)
+        remaining -= count
+        return b" " * count
+
+    monkeypatch.setattr(mode_hooks.EventStream, "read", read)
+    code, out, _ = hooks("guard", home=_private_home)
+    assert code == 0
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "input-oversize" in decision["additionalContext"]
 
 
 def test_probe_exit_rejects_oversize_stdout() -> None:

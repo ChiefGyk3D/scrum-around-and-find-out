@@ -31,6 +31,7 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [Untrusted model paths](untrusted-model-paths.md): every path that sends text to a model, with its inputs, outputs, privileges, guards and open gaps.
 - [Model output validation](model-output-validation.md): the shared fail-closed rules applied before model text is parsed or displayed.
 - [Agent sandbox policy](agent-sandbox-policy.md): sandbox mode, network, secrets and external-write rules per agent role.
+- [MCP confinement](mcp-confinement.md) shows how to launch an offline MCP server with a dedicated data directory.
 - [System policy](system-policy.md) explains how to check which policy file takes precedence and when SAFO refuses a lookup.
 - [Untrusted-data canaries](untrusted-data-canaries.md): the data block, per-call canary and counts-only events log for text that reaches a model.
 - [Gemini](gemini.md): the free-only provider for public material, and the approval gate on every paid call.
