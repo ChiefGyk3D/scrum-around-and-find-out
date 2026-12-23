@@ -25,7 +25,10 @@ architecture specification and OWASP Threat Dragon v2 threat model (`P01`,
     `pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps`,
     then deletes `pip` and `ensurepip` from the final image.
   - System packages are limited to pinned Debian Trixie versions of
-    `ca-certificates`, `git`, and `ripgrep` installed with
+    `ca-certificates`, `git`, and `ripgrep` plus cooldown-verified Debian
+    Trixie security updates (`apt`, `libapt-pkg7.0`, `libc-bin`, `libc6`,
+    `libssl3t64`, `libzstd1`, `login.defs`, `openssl`,
+    `openssl-provider-legacy`, `passwd`, and `zlib1g`) installed with
     `--no-install-recommends`, followed by immediate apt list and cache removal.
   - `su` is removed and all setuid/setgid bits are stripped across the rootfs
     (`find / -xdev -perm /6000 -type f -exec chmod a-s {} +`).
