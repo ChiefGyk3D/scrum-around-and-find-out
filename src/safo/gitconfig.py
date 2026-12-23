@@ -258,6 +258,12 @@ def check_repo_config(
             raise GitConfigRefused("a submodule path is not a folder; nothing was run")
         if os.path.realpath(folder) != os.path.join(os.path.realpath(root), os.path.relpath(folder, root)):
             raise GitConfigRefused("a submodule folder resolves outside its place in the worktree; nothing was run")
+        try:
+            with os.scandir(folder) as entries:
+                if next(entries, None) is None:
+                    continue  # uninitialized empty submodule directory: git has no repository of its own there
+        except OSError:
+            raise GitConfigRefused("a submodule folder cannot be inspected; nothing was run") from None
         check_repo_config(run, folder, skip, depth + 1, max_depth, submodules, owner_local_paths)
 
 

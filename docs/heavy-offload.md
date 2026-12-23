@@ -19,7 +19,7 @@ safo-suite --plan-only -- python -m pytest -q
 Everything after the first `--` is the command, passed as separate arguments; no shell ever sees it, so `;`, `$(...)` and
 quotes are plain text. In order it:
 
-1. reads the config and applies the command-line limits (`--timeout`, `--cpus`, `--memory`, `--py`, `--no-deps`);
+1. reads the config and applies the command-line limits (`--timeout`, `--cpus`, `--memory`, `--py`, `--profile`, `--backend`, `--wait`, `--no-deps`);
 2. resolves the worktree (it must be a worktree root) and the commit (`--commit REF`, default `HEAD`);
 3. makes, or reuses, a detached checkout of that exact commit under the allowed folder, named `suite-<16 hex of the
    commit>`, with `git worktree add --detach`. Your worktree is never changed. A checkout of that name that is a link, or
@@ -47,12 +47,15 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | `limits`: `timeout_seconds` | `3600` | 5 to 7200 |
 | `limits`: `cpus` | `8` | 1 to 16 |
 | `limits`: `memory` | `32g` | 1g to 64g |
-| `limits`: `python` | 3.13 | 3.11, 3.12 or 3.13 |
+| `limits`: `python` | 3.13 | 3.11, 3.12 or 3.13 (ignored when `profile` is set) |
+| `limits`: `profile` | empty | optional `run2` container profile: `py311`, `py312`, `py313`, `node` or `visual` |
+| `limits`: `wait_seconds` | `0` | 0 to 3600; bounded wait when all reachable backends return busy (`75`) |
 | `limits`: `no_deps` | `false` | skip the dependency install |
 | `preflight` | `true` | check the target for the tools the tests call before a remote run |
 | `pytest`: `compact`, `maxfail` | `true`, `500` | add compact pytest arguments to remote runs; the failure cap |
 | `ra_remote`: `command` | `ra-remote` | the tool, by name or absolute path |
-| `ra_remote`: `host`, `key`, `user` | empty | the three settings `ra-remote` needs: the ssh alias of the runner, the PATH of the runner-only key, the runner account. Empty means take `RA_RUNNER_HOST`, `RA_RUNNER_KEY`, `RA_RUNNER_USER` from the environment |
+| `ra_remote`: `backend` | empty | optional backend name from `~/.config/ra-remote/backends/order` |
+| `ra_remote`: `host`, `key`, `user` | empty | optional single-runner settings; leave empty to use `~/.config/ra-remote/backends/order` or `RA_RUNNER_*` |
 
 The config holds a key path, never a key. A value still containing `REPLACE` is refused when the target is used.
 
@@ -94,7 +97,16 @@ The target is an `Adapter` in the `heavy` module of safo: `plan_argv(job)` (a co
 `Adapter`, register a factory under its name in `ADAPTERS`, and read its own settings in `parse_config`. The checkout, plan,
 log, exit-code and fallback behavior come with it.
 
+## Probing availability
+
+`safo-suite --probe [--backend NAME]` runs `ra-remote --probe` read-only without creating a detached checkout or staging any files, and exits `0` (ready), `75` (busy), or `255` (unreachable).
+
+`safo-suite --local --probe` checks the local job slot without starting a job. It reports `ready` (exit 0)
+or `busy` (exit 75). Combining `--local` with an explicit `--backend` exits 2.
+
 ## When the target is unavailable
+
+When the local fallback (`--local`) runs on a Linux workstation with a trusted `ai-run` binary and a systemd user session bus, `LocalAdapter` launches the command through `ai-run` (inside its systemd user slice at nice 10) and falls back to `nice -n 10` elsewhere.
 
 If `ra-remote` cannot reach the runner (exit 255), the runner is busy or low on disk (75), or it refuses the request in the
 plan step (a privacy gate, a missing setting), `safo-suite` stops, says which, and prints that the runner or target is
