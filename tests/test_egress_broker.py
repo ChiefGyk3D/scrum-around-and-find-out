@@ -3237,3 +3237,384 @@ def test_med_05_uid_gid_validation_and_mutable_ssl_context_recheck(
             assert r2["ok"] is False and r2["code"] == "broker_internal_error"
             assert dial_calls == 1
             assert upstream.requests == []
+
+
+# -- 16. Daybreak R2 Delta Regression Tests (R2-01, R2-02, R2-03) ---------------------------------------------
+
+
+def test_r2_01_post_check_pre_request_audit_halt_blocks_send_and_shuts_down_socket(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause Worker B AFTER the post-connect check and BEFORE conn.request() while Worker A fails egress_result."""
+    real_append = audit_chain.append
+    real_request = egress_broker._PinnedHTTPConnection.request
+    req_lock = threading.Lock()
+    request_entries = 0
+    b_at_request_entry = threading.Event()
+    a_halt_done = threading.Event()
+
+    def _pausing_request(self: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal request_entries
+        with req_lock:
+            request_entries += 1
+            idx = request_entries
+        if idx == 2:
+            # Fires strictly AFTER Worker B completed conn.connect() AND passed the post-connect _audit_lock check.
+            b_at_request_entry.set()
+            assert a_halt_done.wait(timeout=3.0)
+        real_request(self, *args, **kwargs)
+
+    def _fail_result(ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None) -> Any:
+        if event == "egress_result":
+            raise audit_chain.AuditChainError("simulated closing audit failure")
+        return real_append(ledger_path, event, actor, detail)
+
+    monkeypatch.setattr(egress_broker._PinnedHTTPConnection, "request", _pausing_request)
+    monkeypatch.setattr(audit_chain, "append", _fail_result)
+
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile="k", max_in_flight=2)
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: "r2-01-delta-cred", prefix="Bearer ")}
+
+        with EgressBroker(
+            run_id="run-r2-01-delta",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            replies: dict[str, dict[str, Any]] = {}
+
+            def _req_a() -> None:
+                replies["a"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                a_halt_done.set()
+
+            def _req_b() -> None:
+                replies["b"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            ta = threading.Thread(target=_req_a)
+            ta.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            tb = threading.Thread(target=_req_b)
+            tb.start()
+            assert b_at_request_entry.wait(timeout=3.0)
+
+            # Release Worker A -> egress_result fails -> _halt_audit_now latches halt + SHUT_RDWR on B's socket.
+            upstream.gate.set()
+            ta.join(timeout=4.0)
+            tb.join(timeout=4.0)
+
+            assert request_entries == 2
+            assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
+            assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
+            # Zero bytes of Worker B's credentialed request reached upstream.
+            assert len(upstream.requests) == 1
+
+
+def test_r2_01_post_before_send_audit_halt_shuts_down_registered_socket_before_sendall(
+    uds_base_dir: Path, audit_ledger: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even if Worker B pauses AFTER _before_send() and BEFORE sock.sendall(), synchronous SHUT_RDWR sends 0 bytes."""
+    import http.client
+
+    real_append = audit_chain.append
+    real_http_send = http.client.HTTPConnection.send
+    send_lock = threading.Lock()
+    send_entries = 0
+    b_before_sendall = threading.Event()
+    a_halt_done = threading.Event()
+
+    def _pausing_http_send(self: Any, data: Any) -> None:
+        nonlocal send_entries
+        with send_lock:
+            send_entries += 1
+            idx = send_entries
+        if idx == 2:
+            # Fires strictly AFTER _PinnedHTTPConnection.send() ran _before_send() and right before sock.sendall().
+            b_before_sendall.set()
+            assert a_halt_done.wait(timeout=3.0)
+        real_http_send(self, data)
+
+    def _fail_result(ledger_path: Path | str, event: str, actor: str, detail: dict[str, Any] | None = None) -> Any:
+        if event == "egress_result":
+            raise audit_chain.AuditChainError("simulated closing audit failure")
+        return real_append(ledger_path, event, actor, detail)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", _pausing_http_send)
+    monkeypatch.setattr(audit_chain, "append", _fail_result)
+
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile="k", max_in_flight=2)
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: "r2-01-sendall-cred", prefix="Bearer ")}
+
+        with EgressBroker(
+            run_id="run-r2-01-sendall",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            replies: dict[str, dict[str, Any]] = {}
+
+            def _req_a() -> None:
+                replies["a"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+                a_halt_done.set()
+
+            def _req_b() -> None:
+                replies["b"] = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                )
+
+            ta = threading.Thread(target=_req_a)
+            ta.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            tb = threading.Thread(target=_req_b)
+            tb.start()
+            assert b_before_sendall.wait(timeout=3.0)
+
+            upstream.gate.set()
+            ta.join(timeout=4.0)
+            tb.join(timeout=4.0)
+
+            assert send_entries == 2
+            assert replies["a"]["ok"] is False and replies["a"]["code"] == "broker_audit_failed"
+            assert replies["b"]["ok"] is False and replies["b"]["code"] == "broker_audit_failed"
+            assert len(upstream.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("secret", "reflected"),
+    [
+        ("a", "YQ=="),
+        ("a", "YQ"),
+        ("a", "61"),
+        ("tok1", "dG9rMQ=="),
+        ("tok1", "dG9rMQ"),
+        ("tok1", "746f6b31"),
+        ("tok1", "746F6B31"),
+    ],
+)
+def test_r2_02_short_secret_encoded_variants_blocked_in_2xx_body(
+    uds_base_dir: Path, audit_ledger: Path, secret: str, reflected: str
+) -> None:
+    """Short secrets (< 6 bytes) still block base64, unpadded base64, and hex reflections in 2xx bodies."""
+    with MockUpstream() as upstream:
+        policy = _make_local_policy(upstream.port, auth_profile="k")
+        profiles = {"k": AuthProfile("k", "Authorization", lambda: secret, prefix="Bearer ")}
+        with EgressBroker(
+            run_id="run-r2-02-short",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            auth_profiles=profiles,
+        ) as broker:
+            assert broker.socket_path is not None
+            # Clean body without the secret or its encodings passes.
+            upstream.response_body = b'{"ok":true}'
+            clean = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert clean["ok"] is True
+
+            # Encoded reflection in 2xx body is blocked.
+            upstream.response_body = f'{{"leak":"{reflected}"}}'.encode()
+            blocked = uds_json_request(
+                broker.socket_path,
+                {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+            )
+            assert blocked["ok"] is False
+            assert blocked["code"] == "broker_internal_error"
+            assert blocked["body"] == ""
+
+
+def test_r2_03_fast_reject_never_blocks_accept_loop_when_audit_lock_is_held(
+    uds_base_dir: Path, audit_ledger: Path
+) -> None:
+    """With rejection pool saturated AND _audit_lock held, _accept_loop still admits and fast-rejects immediately."""
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile=None, max_in_flight=1, max_requests_per_run=50)
+        pool_sockets: list[socket.socket] = []
+        with EgressBroker(
+            run_id="run-r2-03-fast",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            uds_timeout_s=2.0,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            first_reply: list[dict[str, Any]] = []
+
+            def _call_first() -> None:
+                first_reply.append(
+                    uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                )
+
+            t1 = threading.Thread(target=_call_first)
+            t1.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            # Hold _audit_lock directly to simulate a stalled audit append in another thread.
+            broker._audit_lock.acquire()
+            try:
+                # Saturate the rejection worker pool (_max_reject_workers == 4); each blocks on _audit_lock.
+                for _ in range(broker._max_reject_workers):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(2.0)
+                    s.connect(str(sock_path))
+                    pool_sockets.append(s)
+
+                sat_deadline = time.monotonic() + 2.0
+                while broker._reject_in_flight < broker._max_reject_workers and time.monotonic() < sat_deadline:
+                    time.sleep(0.01)
+                assert broker._reject_in_flight == broker._max_reject_workers
+
+                # Now send 4 MORE requests while pool is saturated AND _audit_lock is held.
+                # _accept_loop must fast-reject all 4 immediately without blocking on _audit_lock!
+                t0 = time.monotonic()
+                for _ in range(4):
+                    rep = uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                        timeout_s=1.0,
+                    )
+                    assert rep["ok"] is False and rep["code"] == "rate_limited"
+                elapsed = time.monotonic() - t0
+                assert elapsed < 0.75, f"_accept_loop stalled while _audit_lock was held ({elapsed:.2f}s)"
+            finally:
+                broker._audit_lock.release()
+                upstream.gate.set()
+                for s in pool_sockets:
+                    with contextlib.suppress(OSError):
+                        s.close()
+                t1.join(timeout=3.0)
+
+        assert len(first_reply) == 1 and first_reply[0]["ok"] is True
+
+    # After _audit_lock released and broker closed, all 8 concurrency_limit denials must be flushed to ledger.
+    entries = audit_chain.export_since(audit_ledger)
+    denied = [
+        e for e in entries if e["event"] == "egress_deny" and e["detail"].get("reason_code") == "concurrency_limit"
+    ]
+    assert len(denied) == 8
+
+
+def test_r2_03_deferred_deny_queue_overflow_fails_closed(uds_base_dir: Path, audit_ledger: Path) -> None:
+    """If the non-blocking deferred-deny queue reaches its cap while _audit_lock is wedged, broker halts closed."""
+    with MockUpstream() as upstream:
+        upstream.gate = threading.Event()
+        policy = _make_local_policy(upstream.port, auth_profile=None, max_in_flight=1, max_requests_per_run=50)
+        pool_sockets: list[socket.socket] = []
+        with EgressBroker(
+            run_id="run-r2-03-ovf",
+            worker_class="implementer",
+            policy=policy,
+            audit_ledger=audit_ledger,
+            socket_base_dir=uds_base_dir,
+            uds_timeout_s=2.0,
+        ) as broker:
+            assert broker.socket_path is not None
+            sock_path = broker.socket_path
+            in_flight_reply: list[dict[str, Any]] = []
+
+            def _call_in_flight() -> None:
+                in_flight_reply.append(
+                    uds_json_request(
+                        sock_path,
+                        {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    )
+                )
+
+            t1 = threading.Thread(target=_call_in_flight)
+            t1.start()
+            assert upstream.entered.wait(timeout=3.0)
+
+            broker._audit_lock.acquire()
+            lock_held = True
+            try:
+                for _ in range(broker._max_reject_workers):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(2.0)
+                    s.connect(str(sock_path))
+                    pool_sockets.append(s)
+                sat_deadline = time.monotonic() + 2.0
+                while broker._reject_in_flight < broker._max_reject_workers and time.monotonic() < sat_deadline:
+                    time.sleep(0.01)
+                assert broker._reject_in_flight == broker._max_reject_workers
+
+                # Pre-fill the deferred-deny queue to capacity so the next fast-reject overflows and halts broker.
+                with broker._deferred_deny_lock:
+                    for idx in range(egress_broker._MAX_DEFERRED_DENIES):
+                        broker._deferred_denies.append(
+                            {
+                                "run_id": broker.run_id,
+                                "request_id": f"prefill-{idx:04d}",
+                                "worker_class": broker.worker_class,
+                                "endpoint_id": "unknown",
+                                "host": "unknown",
+                                "method": "unknown",
+                                "reason_code": "concurrency_limit",
+                                "req_bytes": 0,
+                            }
+                        )
+
+                rep = uds_json_request(
+                    sock_path,
+                    {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
+                    timeout_s=1.0,
+                )
+                assert rep["ok"] is False and rep["code"] == "broker_audit_failed"
+                assert broker._is_audit_halted() is True
+
+                # Release _audit_lock while upstream.gate is STILL blocked: active socket SHUT_RDWR from
+                # _halt_audit_now() must abort the in-flight request immediately rather than letting it wait
+                # for a 2xx upstream response.
+                with broker._deferred_deny_lock:
+                    broker._deferred_denies.clear()
+                broker._audit_lock.release()
+                lock_held = False
+
+                t1.join(timeout=2.0)
+                assert not t1.is_alive(), "in-flight request did not abort immediately on overflow audit halt"
+                assert len(in_flight_reply) == 1
+                assert in_flight_reply[0]["ok"] is False
+                assert in_flight_reply[0]["code"] == "broker_audit_failed"
+                assert in_flight_reply[0]["status"] == 0
+                assert in_flight_reply[0]["body"] == ""
+            finally:
+                with broker._deferred_deny_lock:
+                    broker._deferred_denies.clear()
+                if lock_held:
+                    broker._audit_lock.release()
+                upstream.gate.set()
+                for s in pool_sockets:
+                    with contextlib.suppress(OSError):
+                        s.close()
+                t1.join(timeout=3.0)

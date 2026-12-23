@@ -31,8 +31,12 @@ Security invariants:
   root-owned system CA bundle using `O_NOFOLLOW` descriptor checks, ignoring ambient `SSL_CERT_FILE` / `SSL_CERT_DIR`
   and proxy environment variables.
 - Two-phase write-ahead audit logging via `safo.audit_chain` (`egress_attempt`, `egress_result`, `egress_deny`)
-  containing metadata only (zero secrets, headers, prompts, or bodies), failing closed if pre-dispatch logging fails
-  and halting any subsequent undispatched requests if a closing audit write fails.
+  containing metadata only (zero secrets, headers, prompts, or bodies), failing closed if pre-dispatch logging fails.
+  If a closing `egress_result` write fails (or the non-blocking deferred-deny queue overflows), the broker latches
+  audit halt under a dedicated non-blocking halt lock, synchronously shuts down (`SHUT_RDWR`) all registered active
+  upstream sockets, and refuses all subsequent requests and any pre-send requests checked at the `send()` boundary; a
+  request that had already entered kernel socket write concurrently with the closing audit failure is aborted
+  best-effort via `SHUT_RDWR` so slow upstream I/O never holds `_audit_lock` or stalls peer workers.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ import threading
 import time
 import urllib.parse
 import zlib
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,6 +108,7 @@ _REJECT_DRAIN_CHUNK_BYTES = 8192
 _REJECT_DRAIN_TIMEOUT_S = 0.2
 _MAX_GZIP_SCAN_BYTES = 4 << 20
 _MAX_GZIP_MEMBERS = 8
+_MAX_DEFERRED_DENIES = 256
 
 MAX_CONFIG_REQUEST_BYTES = 16 << 20
 MAX_CONFIG_RESPONSE_BYTES = 32 << 20
@@ -1497,7 +1503,7 @@ def _secret_encoded_variants(secret: str) -> tuple[bytes, ...]:
     """Return verbatim, base64, URL-safe base64, and hex forms of `secret` for reflection checks."""
     raw = secret.encode("utf-8")
     variants: list[bytes] = [raw]
-    if len(raw) >= 6:
+    if raw:
         b64_std = base64.b64encode(raw)
         b64_url = base64.urlsafe_b64encode(raw)
         hex_lower = raw.hex().encode("ascii")
@@ -1615,6 +1621,10 @@ def _contains_secret_encoding(data: bytes, secret: str) -> bool:
     return False
 
 
+class _AuditHaltedAbort(Exception):
+    """Internal sentinel raised when audit halt aborts a connecting or pre-send upstream request."""
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection bound exclusively to pre-validated resolved IP addresses."""
 
@@ -1631,6 +1641,9 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         clock: Callable[[], float],
         expired: Callable[[], bool],
         dial: DialFn,
+        register_socket: Callable[[socket.socket, socket.socket | None], None] | None = None,
+        unregister_socket: Callable[[socket.socket], None] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(host, port, timeout=connect_timeout)
         self._pinned_ips = pinned_ips
@@ -1639,6 +1652,9 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._clock = clock
         self._expired = expired
         self._dial = dial
+        self._register_socket = register_socket
+        self._unregister_socket = unregister_socket
+        self._before_send = before_send
 
     def connect(self) -> None:
         last_err: OSError | None = None
@@ -1655,9 +1671,31 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
             if self._clock() >= self._connect_deadline or self._expired():
                 sock.close()
                 raise TimeoutError("upstream connect deadline exceeded")
+            if self._register_socket is not None:
+                try:
+                    self._register_socket(sock, None)
+                except BaseException:
+                    sock.close()
+                    raise
             self.sock = sock
             return
         raise last_err or OSError("could not connect to any validated IP")
+
+    def send(self, data: Any) -> None:
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        if self._before_send is not None:
+            self._before_send()
+        super().send(data)
+
+    def close(self) -> None:
+        sock = self.sock
+        if sock is not None and self._unregister_socket is not None:
+            self._unregister_socket(sock)
+        super().close()
 
 
 class _PinnedHTTPSConnection(_PinnedHTTPConnection):
@@ -1677,6 +1715,9 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
         expired: Callable[[], bool],
         dial: DialFn,
         ssl_context: ssl.SSLContext,
+        register_socket: Callable[[socket.socket, socket.socket | None], None] | None = None,
+        unregister_socket: Callable[[socket.socket], None] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
             host,
@@ -1687,6 +1728,9 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
             clock=clock,
             expired=expired,
             dial=dial,
+            register_socket=register_socket,
+            unregister_socket=unregister_socket,
+            before_send=before_send,
         )
         self._ssl_context = ssl_context
 
@@ -1697,15 +1741,25 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
         if left <= 0 or self._expired():
             self.close()
             raise TimeoutError("upstream TLS deadline exceeded")
-        if self.sock is None:
+        raw_sock = self.sock
+        if raw_sock is None:
             raise OSError("missing connected socket before TLS wrap")
-        self.sock.settimeout(min(self._connect_timeout, left))
+        raw_sock.settimeout(min(self._connect_timeout, left))
         try:
             _require_secure_ssl_context(self._ssl_context)
-            self.sock = self._ssl_context.wrap_socket(self.sock, server_hostname=self.host)
+            tls_sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
         except BaseException:
             self.close()
             raise
+        if self._register_socket is not None:
+            try:
+                self._register_socket(tls_sock, raw_sock)
+            except BaseException:
+                self.sock = None
+                with contextlib.suppress(OSError):
+                    tls_sock.close()
+                raise
+        self.sock = tls_sock
         if self._clock() >= self._connect_deadline or self._expired():
             self.close()
             raise TimeoutError("upstream TLS deadline exceeded")
@@ -1844,8 +1898,14 @@ class EgressBroker:
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._audit_lock = threading.Lock()
+        self._halt_lock = threading.Lock()
+        self._deferred_deny_lock = threading.Lock()
         self._stopping = threading.Event()
         self._audit_halted = threading.Event()
+        self._audit_halted_flag = False
+        self._active_sockets: set[socket.socket] = set()
+        self._deferred_denies: deque[dict[str, Any]] = deque()
+        self._deny_flusher_thread: threading.Thread | None = None
         self._started = False
         self._closed = False
 
@@ -2011,15 +2071,133 @@ class EgressBroker:
 
     # -- Audit helpers ----------------------------------------------------------------------------------------
 
+    def _is_audit_halted(self) -> bool:
+        return self._audit_halted_flag or self._audit_halted.is_set()
+
+    def _halt_audit_now(self) -> None:
+        """Latch audit halt under _halt_lock and synchronously SHUT_RDWR every active upstream socket."""
+        with self._halt_lock:
+            self._audit_halted_flag = True
+            for sock in list(self._active_sockets):
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            self._audit_halted.set()
+        self._cancel_active_calls()
+
+    def _flush_deferred_denies_locked(self) -> bool:
+        """Flush queued non-blocking egress_deny records while caller holds _audit_lock."""
+        while True:
+            with self._deferred_deny_lock:
+                if not self._deferred_denies:
+                    return True
+                detail = self._deferred_denies.popleft()
+            try:
+                audit_chain.append(self._audit_ledger, "egress_deny", ACTOR_NAME, detail)
+            except Exception:
+                with self._deferred_deny_lock:
+                    self._deferred_denies.clear()
+                self._halt_audit_now()
+                return False
+
+    def _flush_deferred_denies_worker(self) -> None:
+        """Single-flight background worker flushing deferred egress_deny records off _accept_loop."""
+        me = threading.current_thread()
+        try:
+            while True:
+                with self._audit_lock:
+                    ok = self._flush_deferred_denies_locked()
+                if not ok:
+                    with self._deferred_deny_lock:
+                        self._deferred_denies.clear()
+                        if self._deny_flusher_thread is me:
+                            self._deny_flusher_thread = None
+                    return
+                with self._deferred_deny_lock:
+                    if not self._deferred_denies:
+                        if self._deny_flusher_thread is me:
+                            self._deny_flusher_thread = None
+                        return
+        finally:
+            with self._deferred_deny_lock:
+                if self._deny_flusher_thread is me:
+                    self._deny_flusher_thread = None
+            with self._lock:
+                self._workers.discard(me)
+
+    def _enqueue_deferred_deny(
+        self,
+        *,
+        request_id: str,
+        endpoint_id: str,
+        host: str,
+        method: str,
+        reason_code: str,
+        req_bytes: int,
+    ) -> tuple[bool, threading.Thread | None]:
+        """Queue a non-blocking egress_deny record without touching _audit_lock; fail closed on overflow."""
+        detail = {
+            "run_id": self._run_id,
+            "request_id": request_id,
+            "worker_class": self._worker_class,
+            "endpoint_id": _safe_audit_label(endpoint_id),
+            "host": _safe_audit_label(host),
+            "method": method if method in ALLOWED_METHODS else "unknown",
+            "reason_code": _safe_audit_label(reason_code),
+            "req_bytes": max(0, int(req_bytes)),
+        }
+        overflow = False
+        spawn_flusher: threading.Thread | None = None
+        with self._deferred_deny_lock:
+            if self._is_audit_halted():
+                return False, None
+            if len(self._deferred_denies) >= _MAX_DEFERRED_DENIES:
+                overflow = True
+            else:
+                self._deferred_denies.append(detail)
+                if self._deny_flusher_thread is None:
+                    spawn_flusher = threading.Thread(
+                        target=self._flush_deferred_denies_worker,
+                        name=f"safo-egress-audit-{self._run_id[:12]}",
+                        daemon=True,
+                    )
+                    self._deny_flusher_thread = spawn_flusher
+        if overflow:
+            self._halt_audit_now()
+            return False, None
+        return True, spawn_flusher
+
+    def _start_deny_flusher(self, flusher: threading.Thread | None) -> bool:
+        """Start the single-flight deferred-deny flusher thread, failing closed if thread creation fails."""
+        if flusher is None:
+            return True
+        try:
+            with self._lock:
+                self._workers.add(flusher)
+            flusher.start()
+            return True
+        except Exception:
+            with self._lock:
+                self._workers.discard(flusher)
+            with self._deferred_deny_lock:
+                self._deferred_denies.clear()
+                if self._deny_flusher_thread is flusher:
+                    self._deny_flusher_thread = None
+            self._halt_audit_now()
+            return False
+
     def _append_audit(self, event: str, detail: dict[str, Any]) -> None:
         """Append a metadata-only record to safo-audit-chain under a process lock."""
         with self._audit_lock:
+            if not self._flush_deferred_denies_locked():
+                raise EgressBrokerError("deferred audit flush failed", code="broker_audit_failed")
             audit_chain.append(self._audit_ledger, event, ACTOR_NAME, detail)
 
     def _append_attempt_serialized(self, detail: dict[str, Any]) -> bool:
         """Check audit halt and append egress_attempt atomically under _audit_lock."""
         with self._audit_lock:
-            if self._audit_halted.is_set():
+            if self._is_audit_halted():
+                return False
+            if not self._flush_deferred_denies_locked():
                 return False
             try:
                 audit_chain.append(self._audit_ledger, "egress_attempt", ACTOR_NAME, detail)
@@ -2028,16 +2206,17 @@ class EgressBroker:
                 return False
 
     def _append_result_serialized(self, detail: dict[str, Any]) -> bool:
-        """Append egress_result under _audit_lock; on failure set _audit_halted and cancel active calls atomically."""
+        """Append egress_result under _audit_lock; on failure latch halt and shut down active sockets atomically."""
         with self._audit_lock:
-            if self._audit_halted.is_set():
+            if self._is_audit_halted():
+                return False
+            if not self._flush_deferred_denies_locked():
                 return False
             try:
                 audit_chain.append(self._audit_ledger, "egress_result", ACTOR_NAME, detail)
                 return True
             except Exception:
-                self._audit_halted.set()
-                self._cancel_active_calls()
+                self._halt_audit_now()
                 return False
 
     def _run_bounded_call(
@@ -2177,7 +2356,9 @@ class EgressBroker:
     def _admit_connection(self, conn: socket.socket) -> None:
         request_id = secrets.token_hex(12)
         if not self._verify_peer(conn):
-            self._audit_deny(
+            with contextlib.suppress(OSError):
+                conn.close()
+            _ok, spawn_flusher = self._enqueue_deferred_deny(
                 request_id=request_id,
                 endpoint_id="unknown",
                 host="unknown",
@@ -2185,8 +2366,7 @@ class EgressBroker:
                 reason_code="peer_cred_denied",
                 req_bytes=0,
             )
-            with contextlib.suppress(OSError):
-                conn.close()
+            self._start_deny_flusher(spawn_flusher)
             return
 
         admitted = False
@@ -2195,7 +2375,7 @@ class EgressBroker:
         with self._lock:
             if self._stopping.is_set():
                 denial_reason = "broker_stopping"
-            elif self._audit_halted.is_set():
+            elif self._is_audit_halted():
                 denial_reason = "broker_audit_failed"
             elif self._in_flight >= self._class_policy.max_in_flight:
                 denial_reason = "concurrency_limit"
@@ -2279,15 +2459,18 @@ class EgressBroker:
     def _fast_reject_nonblocking(self, conn: socket.socket, request_id: str, denial_reason: str) -> None:
         """Constant-time non-blocking rejection path used when rejection workers are saturated or stopping."""
         code = "broker_audit_failed" if denial_reason == "broker_audit_failed" else "rate_limited"
-        if denial_reason not in ("broker_stopping", "broker_audit_failed") and not self._audit_deny(
-            request_id=request_id,
-            endpoint_id="unknown",
-            host="unknown",
-            method="unknown",
-            reason_code=denial_reason,
-            req_bytes=0,
-        ):
-            code = "broker_audit_failed"
+        spawn_flusher: threading.Thread | None = None
+        if denial_reason not in ("broker_stopping", "broker_audit_failed"):
+            enqueued, spawn_flusher = self._enqueue_deferred_deny(
+                request_id=request_id,
+                endpoint_id="unknown",
+                host="unknown",
+                method="unknown",
+                reason_code=denial_reason,
+                req_bytes=0,
+            )
+            if not enqueued:
+                code = "broker_audit_failed"
         reply = {"ok": False, "status": 0, "code": code, "headers": {}, "body": ""}
         try:
             conn.setblocking(False)
@@ -2301,6 +2484,7 @@ class EgressBroker:
         finally:
             with contextlib.suppress(OSError):
                 conn.close()
+        self._start_deny_flusher(spawn_flusher)
 
     def _handle_rejected(self, conn: socket.socket, request_id: str, denial_reason: str) -> None:
         """Handle one rejected connection off the accept loop with bounded zero-buffering drain."""
@@ -2550,7 +2734,7 @@ class EgressBroker:
             return {"ok": False, "status": 0, "code": "broker_audit_failed", "headers": {}, "body": ""}
 
         # Recheck halt immediately before dispatch to block interleaved already-admitted requests.
-        if self._audit_halted.is_set():
+        if self._is_audit_halted():
             return {"ok": False, "status": 0, "code": "broker_audit_failed", "headers": {}, "body": ""}
 
         # 6. Dispatch upstream with host-side credential injection at the boundary.
@@ -2648,14 +2832,36 @@ class EgressBroker:
                 return _UpstreamOutcome(False, 0, "auth_error", "broker_internal_error", {}, b"", 0)
             outbound_headers[profile.header_name] = profile.prefix + active_secret
 
-        if self._audit_halted.is_set():
+        if self._is_audit_halted():
             return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
 
         start_time = self._clock()
         connect_deadline = start_time + endpoint.connect_timeout_s
         total_budget = endpoint.connect_timeout_s + endpoint.read_timeout_s
         total_deadline = start_time + total_budget
+        read_deadline_box = [total_deadline]
         late = threading.Event()
+
+        def _register_socket(new_sock: socket.socket, old_sock: socket.socket | None) -> None:
+            with self._halt_lock:
+                if old_sock is not None:
+                    self._active_sockets.discard(old_sock)
+                if self._is_audit_halted():
+                    raise _AuditHaltedAbort()
+                if late.is_set() or self._stopping.is_set():
+                    raise TimeoutError("upstream connect cancelled")
+                self._active_sockets.add(new_sock)
+
+        def _unregister_socket(sock: socket.socket) -> None:
+            with self._halt_lock:
+                self._active_sockets.discard(sock)
+
+        def _before_send() -> None:
+            with self._halt_lock:
+                if self._is_audit_halted():
+                    raise _AuditHaltedAbort()
+                if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline_box[0]:
+                    raise TimeoutError("upstream read deadline exceeded")
 
         conn: _PinnedHTTPConnection
         if endpoint.scheme == "https":
@@ -2672,9 +2878,12 @@ class EgressBroker:
                 connect_timeout=endpoint.connect_timeout_s,
                 connect_deadline=connect_deadline,
                 clock=self._clock,
-                expired=lambda: late.is_set() or self._stopping.is_set() or self._audit_halted.is_set(),
+                expired=lambda: late.is_set() or self._stopping.is_set() or self._is_audit_halted(),
                 dial=self._dial,
                 ssl_context=self._ssl_context,
+                register_socket=_register_socket,
+                unregister_socket=_unregister_socket,
+                before_send=_before_send,
             )
         else:
             conn = _PinnedHTTPConnection(
@@ -2684,8 +2893,11 @@ class EgressBroker:
                 connect_timeout=endpoint.connect_timeout_s,
                 connect_deadline=connect_deadline,
                 clock=self._clock,
-                expired=lambda: late.is_set() or self._stopping.is_set() or self._audit_halted.is_set(),
+                expired=lambda: late.is_set() or self._stopping.is_set() or self._is_audit_halted(),
                 dial=self._dial,
+                register_socket=_register_socket,
+                unregister_socket=_unregister_socket,
+                before_send=_before_send,
             )
 
         def _cancel() -> None:
@@ -2703,25 +2915,23 @@ class EgressBroker:
         try:
             conn.connect()
             read_deadline = min(self._clock() + endpoint.read_timeout_s, total_deadline)
+            read_deadline_box[0] = read_deadline
             left = read_deadline - self._clock()
             if left <= 0 or late.is_set() or self._stopping.is_set():
                 raise TimeoutError("upstream read deadline exceeded")
             if conn.sock is not None:
                 conn.sock.settimeout(left)
 
-            # Verify audit health under _audit_lock, then release the lock BEFORE blocking network I/O so one
+            # Verify audit health under _audit_lock, then release _audit_lock BEFORE blocking network I/O so one
             # slow or tarpitted upstream never stalls other workers' audit writes or _accept_loop (SEC-05).
-            # _cancel_hooks already holds _cancel (SHUT_RDWR) and conn.auto_open is 0, so a concurrent audit
-            # halt after lock release aborts the socket immediately without leaking bytes.
+            # conn.sock is already registered in _active_sockets under _halt_lock and conn.send() rechecks
+            # _halt_lock right before socket write, while _halt_audit_now() synchronously runs SHUT_RDWR under
+            # _halt_lock before exposing _audit_halted.
             with self._audit_lock:
-                if self._audit_halted.is_set():
+                if self._is_audit_halted():
                     return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
                 if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline:
                     raise TimeoutError("upstream read deadline exceeded")
-            if self._audit_halted.is_set():
-                return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
-            if late.is_set() or self._stopping.is_set() or self._clock() >= read_deadline:
-                raise TimeoutError("upstream read deadline exceeded")
             conn.request(method, target, body=body if body else None, headers=outbound_headers)
             resp = conn.getresponse()
             status = int(resp.status)
@@ -2789,14 +2999,16 @@ class EgressBroker:
                 return _UpstreamOutcome(False, 0, "secret_redacted", "broker_internal_error", {}, b"", len(resp_body))
 
             return _UpstreamOutcome(True, status, "ok", None, safe_headers, resp_body, len(resp_body))
+        except _AuditHaltedAbort:
+            return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
         except EgressBrokerError:
             return _UpstreamOutcome(False, 0, "insecure_tls_context", "broker_internal_error", {}, b"", 0)
         except TimeoutError:
-            if self._audit_halted.is_set():
+            if self._is_audit_halted():
                 return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             return _UpstreamOutcome(False, 0, "timeout", "upstream_timeout", {}, b"", 0)
         except Exception:
-            if self._audit_halted.is_set():
+            if self._is_audit_halted():
                 return _UpstreamOutcome(False, 0, "audit_halted", "broker_audit_failed", {}, b"", 0)
             if late.is_set():
                 return _UpstreamOutcome(False, 0, "timeout", "upstream_timeout", {}, b"", 0)
