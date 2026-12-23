@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import shlex
@@ -57,9 +58,19 @@ docker run --rm \\
     ruff --version
     mypy --version
     rg --version
-    for forbidden in sudo su ssh gpg gh curl wget pip pip3; do
+    for forbidden in sudo su ssh gpg gh curl wget pip pip3 pip3.12; do
       if command -v "$forbidden" >/dev/null 2>&1; then
         echo "Forbidden binary present: $forbidden" >&2
+        exit 1
+      fi
+    done
+    for py in /usr/local/bin/python3 /opt/venv/bin/python; do
+      if "$py" -I -m pip --version >/dev/null 2>&1; then
+        echo "Forbidden pip module present in $py" >&2
+        exit 1
+      fi
+      if "$py" -I -m ensurepip --version >/dev/null 2>&1; then
+        echo "Forbidden ensurepip module present in $py" >&2
         exit 1
       fi
     done
@@ -68,6 +79,7 @@ suid="$(docker run --rm \\
   --user 0:0 \\
   --read-only \\
   --cap-drop=ALL \\
+  --cap-add=DAC_READ_SEARCH \\
   --security-opt=no-new-privileges:true \\
   --network=none \\
   "$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"
@@ -213,6 +225,36 @@ _REQUIRED_WORKFLOW_PERMS = {
     "attestations": "write",
     "security-events": "write",
 }
+_EXPECTED_WORKFLOW_PATHS = [
+    "packaging/podman/**",
+    ".github/workflows/container-worker.yml",
+]
+_EXPECTED_WORKFLOW_EVENTS = frozenset({"push", "pull_request", "workflow_dispatch"})
+_EXPECTED_PUSH_KEYS = frozenset({"branches", "tags", "paths"})
+_EXPECTED_PR_KEYS = frozenset({"paths"})
+_ALLOWED_RUN_MOUNT_TYPES = frozenset({"bind", "cache", "tmpfs"})
+_ALLOWED_RUN_NETWORK_MODES = frozenset({"default", "none"})
+_PYTHON_M_PIP_RE = re.compile(r"\bpython[0-9.]*\b(?P<py_flags>[^;&|\n]*)\s-m\s+pip\s+install\b")
+
+
+class _WorkflowLoader(yaml.SafeLoader):
+    """SafeLoader with YAML 1.2 boolean resolution so unquoted `on:` stays a string key."""
+
+
+_WorkflowLoader.yaml_implicit_resolvers = {
+    first_char: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first_char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_WorkflowLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
+
+
+def _load_workflow_yaml(text: str) -> Any:
+    """Parse workflow YAML without YAML 1.1 on/off/yes/no boolean coercion."""
+    return yaml.load(text, Loader=_WorkflowLoader)  # noqa: S506 - SafeLoader subclass
 
 
 @dataclass(frozen=True)
@@ -318,17 +360,71 @@ def _extract_from_ref(inst: Instruction) -> str:
     return tokens[pos]
 
 
+def _extract_from_alias(inst: Instruction) -> str | None:
+    """Return the lowercase stage name declared by `FROM ... AS <name>`, if any."""
+    tokens = shlex.split(inst.args, posix=True)
+    if len(tokens) >= 3 and tokens[-2].lower() == "as":
+        return tokens[-1].lower()
+    return None
+
+
+def _split_leading_flags(raw: str) -> tuple[list[str], str]:
+    """Extract leading --flag tokens split on any whitespace, returning (flags, remainder)."""
+    args = raw.strip()
+    flags: list[str] = []
+    while args.startswith("--") and not re.match(r"^--(?:\s|$)", args):
+        parts = re.split(r"\s+", args, maxsplit=1)
+        flags.append(parts[0])
+        args = parts[1].lstrip() if len(parts) > 1 else ""
+    return flags, args
+
+
+def _is_local_stage(source: str, declared_stages: set[str], stage_idx: int) -> bool:
+    """Return True iff source refers to a previously declared local build stage."""
+    if not source:
+        return False
+    if source.lower() in declared_stages:
+        return True
+    return source.isascii() and source.isdigit() and int(source) < stage_idx
+
+
+def _copy_from_sources(flags: list[str]) -> list[str]:
+    """Return all values of COPY --from=<source> flags in order, rejecting variable interpolation."""
+    sources: list[str] = []
+    for flag in flags:
+        if flag.lower().startswith("--from="):
+            source = flag.split("=", 1)[1]
+            if "$" in source:
+                raise ValueError(f"COPY --from must not use variable interpolation: {flag!r}")
+            sources.append(source)
+    return sources
+
+
+def _parse_run_mount_options(flag: str) -> list[tuple[str, str]]:
+    """Parse BuildKit RUN --mount=<csv k=v,...> options, raising ValueError on malformed or interpolated entries."""
+    spec = flag.split("=", 1)[1]
+    if "$" in spec:
+        raise ValueError(f"RUN --mount must not use variable interpolation: {flag!r}")
+    if len(spec) >= 2 and spec[0] == spec[-1] and spec[0] in {'"', "'"}:
+        spec = spec[1:-1]
+    if not spec:
+        raise ValueError(f"empty RUN mount specification {flag!r}")
+    rows = list(csv.reader([spec]))
+    if len(rows) != 1 or not rows[0]:
+        raise ValueError(f"malformed RUN mount specification {flag!r}")
+    pairs: list[tuple[str, str]] = []
+    for item in rows[0]:
+        if "=" not in item:
+            raise ValueError(f"malformed RUN mount option {item!r} in {flag!r}")
+        key, value = item.split("=", 1)
+        pairs.append((key.strip().lower(), value.strip()))
+    return pairs
+
+
 def _extract_copy_info(inst: Instruction) -> tuple[list[str], bool, list[str]]:
     """Return COPY source paths, whether --from= was specified, and all COPY flags."""
-    args = inst.args.strip()
-    from_stage = False
-    flags: list[str] = []
-    while args.startswith("--"):
-        flag, _, rest = args.partition(" ")
-        flags.append(flag)
-        if flag.startswith("--from="):
-            from_stage = True
-        args = rest.lstrip()
+    flags, args = _split_leading_flags(inst.args)
+    from_stage = any(flag.lower().startswith("--from=") for flag in flags)
     if args.startswith("["):
         parsed = json.loads(args)
         if not isinstance(parsed, list) or len(parsed) < 2 or not all(isinstance(x, str) for x in parsed):
@@ -342,12 +438,7 @@ def _extract_copy_info(inst: Instruction) -> tuple[list[str], bool, list[str]]:
 
 def _extract_run_command(inst: Instruction) -> tuple[str, list[str]]:
     """Return RUN command string and any leading BuildKit flags."""
-    args = inst.args.strip()
-    flags: list[str] = []
-    while args.startswith("--"):
-        flag, _, rest = args.partition(" ")
-        flags.append(flag)
-        args = rest.lstrip()
+    flags, args = _split_leading_flags(inst.args)
     if args.startswith("["):
         parsed = json.loads(args)
         if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
@@ -385,6 +476,10 @@ def _check_pip_segments(lineno: int, cmd: str, errors: list[str]) -> None:
     for required_flag in ("--require-hashes", "--only-binary=:all:", "--no-deps", "--no-cache-dir"):
         if required_flag not in cmd:
             errors.append(f"line {lineno}: pip install missing {required_flag}")
+    for match in _PYTHON_M_PIP_RE.finditer(cmd):
+        py_flags = shlex.split(match.group("py_flags"), posix=True)
+        if "-I" not in py_flags:
+            errors.append(f"line {lineno}: python -m pip install missing -I isolated mode flag")
 
 
 def validate_containerfile(
@@ -422,8 +517,15 @@ def validate_containerfile(
 
     final_base_name = ""
     final_base_digest = ""
+    declared_stages: set[str] = set()
+    previous_alias: str | None = None
     for stage_idx, stage in enumerate(stages):
         from_inst = stage[0]
+        if previous_alias:
+            declared_stages.add(previous_alias)
+        previous_alias = None
+        with suppress(ValueError):
+            previous_alias = _extract_from_alias(from_inst)
         try:
             image_ref = _extract_from_ref(from_inst)
         except ValueError as exc:
@@ -466,8 +568,22 @@ def validate_containerfile(
                 except (ValueError, json.JSONDecodeError) as exc:
                     errors.append(f"line {inst.lineno}: {exc}")
                     continue
+                try:
+                    copy_sources = _copy_from_sources(copy_flags)
+                except ValueError as exc:
+                    errors.append(f"line {inst.lineno}: {exc}")
+                    copy_sources = []
+                if len(copy_sources) > 1:
+                    errors.append(f"line {inst.lineno}: COPY specifies duplicate --from= flags: {copy_sources!r}")
+                for copy_source in copy_sources:
+                    if not _is_local_stage(copy_source, declared_stages, stage_idx):
+                        errors.append(
+                            f"line {inst.lineno}: COPY --from={copy_source!r} is not a declared local build stage"
+                        )
                 for flag in copy_flags:
-                    if flag.startswith("--chmod=") and _chmod_sets_special_bits(flag.split("=", 1)[1]):
+                    if "$" in flag and not flag.lower().startswith("--from="):
+                        errors.append(f"line {inst.lineno}: COPY flag must not use variable interpolation: {flag!r}")
+                    if flag.lower().startswith("--chmod=") and _chmod_sets_special_bits(flag.split("=", 1)[1]):
                         errors.append(f"line {inst.lineno}: COPY sets setuid/setgid mode via {flag!r}")
                 if not from_other_stage:
                     for src in sources:
@@ -480,8 +596,45 @@ def validate_containerfile(
                     errors.append(f"line {inst.lineno}: {exc}")
                     continue
                 for flag in flags:
-                    if flag.startswith("--mount=") and ("type=secret" in flag or "type=ssh" in flag):
-                        errors.append(f"line {inst.lineno}: forbidden secret/ssh RUN mount {flag!r}")
+                    lower_flag = flag.lower()
+                    if lower_flag.startswith("--mount="):
+                        try:
+                            mount_opts = _parse_run_mount_options(flag)
+                        except ValueError as exc:
+                            errors.append(f"line {inst.lineno}: {exc}")
+                            continue
+                        mount_types = [v.lower() for k, v in mount_opts if k == "type"]
+                        if len(mount_types) > 1:
+                            errors.append(
+                                f"line {inst.lineno}: RUN --mount specifies duplicate type= options: {mount_types!r}"
+                            )
+                        effective_types = mount_types or ["bind"]
+                        for mount_type in effective_types:
+                            if mount_type not in _ALLOWED_RUN_MOUNT_TYPES:
+                                errors.append(
+                                    f"line {inst.lineno}: forbidden RUN mount type {mount_type!r} in {flag!r} "
+                                    f"(allowed: {', '.join(sorted(_ALLOWED_RUN_MOUNT_TYPES))})"
+                                )
+                        mount_froms = [v for k, v in mount_opts if k == "from"]
+                        if len(mount_froms) > 1:
+                            errors.append(
+                                f"line {inst.lineno}: RUN --mount specifies duplicate from= options: {mount_froms!r}"
+                            )
+                        for mount_from in mount_froms:
+                            if not _is_local_stage(mount_from, declared_stages, stage_idx):
+                                errors.append(
+                                    f"line {inst.lineno}: RUN --mount from={mount_from!r} "
+                                    "is not a declared local build stage"
+                                )
+                    elif "$" in flag:
+                        errors.append(f"line {inst.lineno}: RUN flag must not use variable interpolation: {flag!r}")
+                    elif lower_flag.startswith("--security=") and lower_flag.split("=", 1)[1] != "sandbox":
+                        errors.append(f"line {inst.lineno}: forbidden RUN security mode {flag!r}")
+                    elif (
+                        lower_flag.startswith("--network=")
+                        and lower_flag.split("=", 1)[1] not in _ALLOWED_RUN_NETWORK_MODES
+                    ):
+                        errors.append(f"line {inst.lineno}: forbidden RUN network mode {flag!r}")
                 if _FORBIDDEN_DOWNLOAD_RE.search(cmd):
                     errors.append(f"line {inst.lineno}: forbidden downloader tool in RUN")
                 if _PIPE_TO_SHELL_RE.search(cmd):
@@ -636,6 +789,64 @@ def validate_worker_lock(worker_text: str, dev_text: str) -> list[str]:
     return errors
 
 
+def _validate_workflow_triggers(doc: dict[Any, Any], errors: list[str]) -> None:
+    """Validate workflow `on:` triggers, branches, tags, and path filters."""
+    on_cfg = doc.get("on")
+    if not isinstance(on_cfg, dict):
+        errors.append("container workflow must define an `on:` trigger mapping")
+        return
+    trigger_keys = set(on_cfg.keys())
+    if "pull_request_target" in trigger_keys:
+        errors.append("container workflow must not trigger on pull_request_target")
+    if "workflow_run" in trigger_keys:
+        errors.append("container workflow must not trigger on workflow_run")
+    unexpected = sorted(str(k) for k in trigger_keys - _EXPECTED_WORKFLOW_EVENTS)
+    if unexpected:
+        errors.append(f"container workflow defines unexpected trigger events: {unexpected!r}")
+    missing = sorted(_EXPECTED_WORKFLOW_EVENTS - trigger_keys)
+    if missing:
+        errors.append(f"container workflow missing required trigger events: {missing!r}")
+
+    push_cfg = on_cfg.get("push")
+    if isinstance(push_cfg, dict):
+        push_keys = set(push_cfg.keys())
+        unexpected_push = sorted(str(k) for k in push_keys - _EXPECTED_PUSH_KEYS)
+        if unexpected_push:
+            errors.append(f"on.push defines unexpected keys: {unexpected_push!r}")
+        missing_push = sorted(_EXPECTED_PUSH_KEYS - push_keys)
+        if missing_push:
+            errors.append(f"on.push missing required keys: {missing_push!r}")
+        if push_cfg.get("branches") != ["main"]:
+            errors.append("on.push.branches must be ['main']")
+        if push_cfg.get("tags") != ["v*"]:
+            errors.append("on.push.tags must be ['v*']")
+        if push_cfg.get("paths") != _EXPECTED_WORKFLOW_PATHS:
+            errors.append(f"on.push.paths must match {_EXPECTED_WORKFLOW_PATHS!r}")
+    elif "push" in on_cfg:
+        errors.append("on.push must be a mapping with branches, tags, and paths")
+
+    pr_cfg = on_cfg.get("pull_request")
+    if isinstance(pr_cfg, dict):
+        pr_keys = set(pr_cfg.keys())
+        unexpected_pr = sorted(str(k) for k in pr_keys - _EXPECTED_PR_KEYS)
+        if unexpected_pr:
+            errors.append(f"on.pull_request defines unexpected keys: {unexpected_pr!r}")
+        missing_pr = sorted(_EXPECTED_PR_KEYS - pr_keys)
+        if missing_pr:
+            errors.append(f"on.pull_request missing required keys: {missing_pr!r}")
+        if pr_cfg.get("paths") != _EXPECTED_WORKFLOW_PATHS:
+            errors.append(f"on.pull_request.paths must match {_EXPECTED_WORKFLOW_PATHS!r}")
+    elif "pull_request" in on_cfg:
+        errors.append("on.pull_request must be a mapping with paths")
+
+    if (
+        "workflow_dispatch" in on_cfg
+        and on_cfg["workflow_dispatch"] is not None
+        and not isinstance(on_cfg["workflow_dispatch"], dict)
+    ):
+        errors.append("on.workflow_dispatch must be empty or a mapping")
+
+
 def validate_container_workflow(text: str) -> list[str]:
     """Validate the GYST container-release caller workflow against security and parity rules."""
     errors: list[str] = []
@@ -645,9 +856,13 @@ def validate_container_workflow(text: str) -> list[str]:
         errors.append("container workflow must not use secrets: inherit")
     if "pull_request_target" in text:
         errors.append("container workflow must not trigger on pull_request_target")
-    doc: Any = yaml.safe_load(text)
+    try:
+        doc: Any = _load_workflow_yaml(text)
+    except yaml.YAMLError as exc:
+        return [f"container workflow YAML parse error: {exc}"]
     if not isinstance(doc, dict):
         return ["container workflow is not a YAML mapping"]
+    _validate_workflow_triggers(doc, errors)
     if doc.get("permissions") != {"contents": "read"}:
         errors.append("top-level permissions must be contents: read")
     jobs = doc.get("jobs")
@@ -750,7 +965,18 @@ def test_packaging_readme_has_no_em_dash_and_documents_contract() -> None:
     assert README.is_file(), "packaging/podman/README.md missing"
     text = README.read_text(encoding="utf-8")
     assert _EM_DASH not in text
-    for needle in ("ENTRYPOINT []", "10001:10001", "--read-only", "--network=none", "cosign verify", "7-day"):
+    for needle in (
+        "ENTRYPOINT []",
+        "10001:10001",
+        "--read-only",
+        "--network=none",
+        "cosign verify",
+        "7-day",
+        "IMAGE_OWNER=",
+        "WORKFLOW_OWNER=",
+        r'IDENTITY_RE="^https://github\.com/${WORKFLOW_OWNER}/git-your-ship-together/',
+        '--owner "$IMAGE_OWNER"',
+    ):
         assert needle in text
 
 
@@ -976,6 +1202,206 @@ def test_rejects_missing_or_bypassed_setuid_strip() -> None:
     assert any("must follow every file-producing instruction" in err for err in validate_containerfile(post_run))
 
 
+@pytest.mark.parametrize(
+    "copy_line",
+    [
+        "COPY --from=attacker/image:latest /bin/sh /tmp/sh",
+        "COPY --from=docker.io/library/python:3.12 /usr/local/bin/python3 /tmp/py",
+        "COPY --from=undeclared /opt/venv /opt/extra",
+        "COPY --from=7 /opt/venv /opt/extra",
+        "COPY --FROM=attacker/image:latest /bin/sh /tmp/sh",
+        "COPY --chown=0:0\t--from=attacker/image:latest /bin/sh /tmp/sh",
+    ],
+)
+def test_rejects_copy_from_undeclared_or_external_source(copy_line: str) -> None:
+    mutated = _good_containerfile().replace("USER 10001:10001", f"{copy_line}\nUSER 10001:10001", 1)
+    errors = validate_containerfile(mutated)
+    assert any("not a declared local build stage" in err for err in errors), errors
+
+
+@pytest.mark.parametrize(
+    "copy_line",
+    [
+        "COPY --from=builder --from=attacker/evil:latest /opt/venv /opt/extra",
+        "COPY --from=builder\t--from=attacker/evil:latest /opt/venv /opt/extra",
+        "COPY --from=builder --from=builder /opt/venv /opt/extra",
+    ],
+)
+def test_rejects_duplicate_copy_from_flags(copy_line: str) -> None:
+    mutated = _good_containerfile().replace("USER 10001:10001", f"{copy_line}\nUSER 10001:10001", 1)
+    errors = validate_containerfile(mutated)
+    assert any("duplicate --from=" in err for err in errors), errors
+
+
+def test_rejects_tab_separated_and_uppercase_copy_chmod() -> None:
+    mutated = _good_containerfile().replace(
+        "COPY --from=builder --chown=0:0 /opt/venv /opt/venv",
+        "COPY --from=builder\t--CHMOD=04755 /opt/venv /opt/venv",
+        1,
+    )
+    errors = validate_containerfile(mutated)
+    assert any("setuid/setgid mode" in err for err in errors), errors
+
+
+@pytest.mark.parametrize(
+    ("run_line", "expected"),
+    [
+        (
+            "RUN --mount=type=bind,from=attacker/evil:latest,source=/,target=/mnt ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=from=attacker/evil:latest,source=/,target=/mnt ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=type=cache,from=docker.io/library/alpine:3.20,source=/,target=/mnt ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=type=bind,from=undeclared,source=/,target=/mnt ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=type=bind,from=7,source=/,target=/mnt ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=type=bind,from=attacker/evil:latest,source=/,target=/mnt\tls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=type=bind,from=builder,from=attacker/evil:latest,source=/,target=/mnt ls /mnt",
+            "duplicate from=",
+        ),
+        (
+            "RUN --mount=type=bind,from=builder,source=/opt,target=/mnt "
+            "--mount=type=bind,from=attacker/evil:latest,source=/,target=/mnt2 ls /mnt",
+            "not a declared local build stage",
+        ),
+        (
+            "RUN --mount=TYPE=SECRET,id=tok\tcat /run/secrets/tok",
+            "forbidden RUN mount type",
+        ),
+        (
+            "RUN --mount=type=ssh ls /tmp",
+            "forbidden RUN mount type",
+        ),
+        (
+            "RUN --mount=type=unknown,target=/mnt ls /mnt",
+            "forbidden RUN mount type",
+        ),
+        (
+            "RUN --mount=type=,target=/mnt ls /mnt",
+            "forbidden RUN mount type",
+        ),
+        (
+            "RUN --mount=type=bind,type=secret,id=tok cat /run/secrets/tok",
+            "duplicate type=",
+        ),
+        (
+            "RUN --mount=type=$MOUNT_TYPE,id=tok cat /run/secrets/tok",
+            "variable interpolation",
+        ),
+        (
+            "RUN --mount=type=${MOUNT_TYPE},id=tok cat /run/secrets/tok",
+            "variable interpolation",
+        ),
+        (
+            "RUN --mount=type=${MOUNT_TYPE:-secret},id=tok cat /run/secrets/tok",
+            "variable interpolation",
+        ),
+        (
+            "RUN --mount=$MOUNT_SPEC cat /run/secrets/tok",
+            "variable interpolation",
+        ),
+        (
+            "RUN --mount=type=bind,from=$STAGE,source=/,target=/mnt ls /mnt",
+            "variable interpolation",
+        ),
+        (
+            "RUN --security=insecure ls /tmp",
+            "forbidden RUN security mode",
+        ),
+        (
+            "RUN --security=$SEC ls /tmp",
+            "variable interpolation",
+        ),
+        (
+            "RUN --network=host ls /tmp",
+            "forbidden RUN network mode",
+        ),
+        (
+            "RUN --network=$NET ls /tmp",
+            "variable interpolation",
+        ),
+    ],
+)
+def test_rejects_hostile_buildkit_run_flags(run_line: str, expected: str) -> None:
+    mutated = _good_containerfile().replace("USER 10001:10001", f"{run_line}\nUSER 10001:10001", 1)
+    errors = validate_containerfile(mutated)
+    assert any(expected in err for err in errors), errors
+
+
+def test_rejects_arg_expanded_run_mount_in_builder_stage() -> None:
+    mutated = _good_containerfile().replace(
+        "AS builder\n",
+        "AS builder\nARG MOUNT_TYPE=secret\nRUN --mount=type=$MOUNT_TYPE,id=tok cat /run/secrets/tok\n",
+        1,
+    )
+    errors = validate_containerfile(mutated)
+    assert any("variable interpolation" in err for err in errors), errors
+
+
+@pytest.mark.parametrize(
+    "copy_line",
+    [
+        "COPY --from=$STAGE /opt/venv /opt/extra",
+        "COPY --from=${STAGE} /opt/venv /opt/extra",
+        "COPY --from=builder --chmod=$MODE /opt/venv /opt/extra",
+    ],
+)
+def test_rejects_variable_interpolation_in_copy_flags(copy_line: str) -> None:
+    mutated = _good_containerfile().replace("USER 10001:10001", f"{copy_line}\nUSER 10001:10001", 1)
+    errors = validate_containerfile(mutated)
+    assert any("variable interpolation" in err for err in errors), errors
+
+
+@pytest.mark.parametrize(
+    "safe_mount",
+    [
+        "RUN --mount=type=bind,from=builder,source=/opt/venv,target=/mnt true",
+        "RUN --mount=from=builder,source=/opt/venv,target=/mnt true",
+        "RUN --mount=type=cache,target=/tmp/cache true",
+        "RUN --mount=type=tmpfs,target=/tmp/scratch true",
+    ],
+)
+def test_accepts_allowed_run_mount_types(safe_mount: str) -> None:
+    mutated = _good_containerfile().replace(
+        "COPY --from=builder --chown=0:0 /opt/venv /opt/venv",
+        f"{safe_mount}\nCOPY --from=builder --chown=0:0 /opt/venv /opt/venv",
+        1,
+    )
+    errors = validate_containerfile(mutated)
+    assert not any("RUN --mount" in err or "RUN mount" in err for err in errors), errors
+
+
+def test_rejects_python_m_pip_install_without_isolated_flag() -> None:
+    base = _good_containerfile()
+    assert "/opt/venv/bin/python -I -m pip install" in base
+    mutated = base.replace("/opt/venv/bin/python -I -m pip install", "/opt/venv/bin/python -m pip install", 1)
+    errors = validate_containerfile(mutated)
+    assert any("-I isolated mode" in err for err in errors), errors
+
+
+def test_accepts_copy_from_declared_stage_case_insensitive_and_numeric() -> None:
+    base = _good_containerfile()
+    for source in ("BUILDER", "0"):
+        mutated = base.replace("--from=builder", f"--from={source}", 1)
+        errors = validate_containerfile(mutated)
+        assert not any("declared local build stage" in err for err in errors), (source, errors)
+
+
 def test_rejects_missing_or_mismatched_oci_labels() -> None:
     base = _good_containerfile()
     missing = base.replace('org.opencontainers.image.licenses="Apache-2.0" \\', "", 1)
@@ -1055,8 +1481,33 @@ def test_rejects_hostile_worker_lock(bad_lock: str, expected: str) -> None:
             "verified read-only and root setuid probe script",
         ),
         (
+            "--cap-add=DAC_READ_SEARCH \\",
+            "--cap-add=DAC_READ_SEARCH --cap-add=DAC_OVERRIDE \\",
+            "verified read-only and root setuid probe script",
+        ),
+        (
+            "--cap-add=DAC_READ_SEARCH \\",
+            "--cap-add=DAC_OVERRIDE \\",
+            "verified read-only and root setuid probe script",
+        ),
+        (
+            "--user 0:0 \\\n          --read-only \\\n          --cap-drop=ALL \\\n",
+            "--user 0:0 \\\n          --read-only \\\n",
+            "verified read-only and root setuid probe script",
+        ),
+        (
             'suid="$(docker run --rm \\',
             'exit 0\n        suid="$(docker run --rm \\',
+            "verified read-only and root setuid probe script",
+        ),
+        (
+            'if "$py" -I -m pip --version >/dev/null 2>&1; then',
+            "if false; then",
+            "verified read-only and root setuid probe script",
+        ),
+        (
+            'if "$py" -I -m ensurepip --version >/dev/null 2>&1; then',
+            "if false; then",
             "verified read-only and root setuid probe script",
         ),
     ],
@@ -1066,6 +1517,57 @@ def test_rejects_weakened_container_workflow(target: str, replacement: str, expe
     assert target in text
     errors = validate_container_workflow(text.replace(target, replacement, 1))
     assert any(expected in err for err in errors), errors
+
+
+def test_rejects_weakened_or_unsafe_workflow_triggers() -> None:
+    raw = WORKFLOW.read_text(encoding="utf-8")
+
+    def mutate(fn: Any) -> list[str]:
+        doc = _load_workflow_yaml(raw)
+        fn(doc)
+        return validate_container_workflow(yaml.safe_dump(doc, sort_keys=False))
+
+    assert any("missing required trigger events" in e for e in mutate(lambda d: d["on"].pop("push")))
+    assert any("missing required trigger events" in e for e in mutate(lambda d: d["on"].pop("pull_request")))
+    assert any("missing required trigger events" in e for e in mutate(lambda d: d["on"].pop("workflow_dispatch")))
+    assert any("on.push.branches" in e for e in mutate(lambda d: d["on"]["push"].__setitem__("branches", ["dev"])))
+    assert any("on.push.tags" in e for e in mutate(lambda d: d["on"]["push"].pop("tags")))
+    assert any(
+        "on.push.paths" in e
+        for e in mutate(lambda d: d["on"]["push"].__setitem__("paths", [".github/workflows/container-worker.yml"]))
+    )
+    assert any(
+        "on.push.paths" in e for e in mutate(lambda d: d["on"]["push"].__setitem__("paths", ["packaging/podman/**"]))
+    )
+    assert any(
+        "on.pull_request.paths" in e
+        for e in mutate(
+            lambda d: d["on"]["pull_request"].__setitem__("paths", [".github/workflows/container-worker.yml"])
+        )
+    )
+    assert any(
+        "paths-ignore" in e
+        for e in mutate(lambda d: d["on"]["push"].__setitem__("paths-ignore", ["packaging/podman/**"]))
+    )
+    assert any(
+        "branches-ignore" in e for e in mutate(lambda d: d["on"]["push"].__setitem__("branches-ignore", ["main"]))
+    )
+    assert any(
+        "paths-ignore" in e
+        for e in mutate(lambda d: d["on"]["pull_request"].__setitem__("paths-ignore", ["packaging/podman/**"]))
+    )
+    assert any(
+        "unexpected keys" in e and "types" in e
+        for e in mutate(lambda d: d["on"]["pull_request"].__setitem__("types", ["closed"]))
+    )
+    assert any(
+        "unexpected keys" in e and "branches" in e
+        for e in mutate(lambda d: d["on"]["pull_request"].__setitem__("branches", ["release"]))
+    )
+    assert any(
+        "workflow_run" in e for e in mutate(lambda d: d["on"].__setitem__("workflow_run", {"workflows": ["CI"]}))
+    )
+    assert any("pull_request_target" in e for e in mutate(lambda d: d["on"].__setitem__("pull_request_target", {})))
 
 
 def test_rejects_loosened_publish_overrides_in_workflow() -> None:
@@ -1078,7 +1580,7 @@ def test_rejects_loosened_publish_overrides_in_workflow() -> None:
         ("dockerhub", True, "dockerhub"),
         ("allow-self-hosted", True, "allow-self-hosted"),
     ):
-        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        doc = _load_workflow_yaml(WORKFLOW.read_text(encoding="utf-8"))
         doc["jobs"]["worker-base"]["with"][key] = bad_val
         mutated = yaml.safe_dump(doc, sort_keys=False)
         errors = validate_container_workflow(mutated)
@@ -1090,7 +1592,7 @@ def test_rejects_loosened_publish_overrides_in_workflow() -> None:
     ["hadolint", "require-non-root", "probe-read-only", "trivy", "sign", "sbom", "provenance"],
 )
 def test_rejects_disabled_boolean_security_gates_in_workflow(flag: str) -> None:
-    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    doc = _load_workflow_yaml(WORKFLOW.read_text(encoding="utf-8"))
     doc["jobs"]["worker-base"]["with"][flag] = False
     mutated = yaml.safe_dump(doc, sort_keys=False)
     errors = validate_container_workflow(mutated)

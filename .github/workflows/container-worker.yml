@@ -80,9 +80,19 @@ jobs:
             ruff --version
             mypy --version
             rg --version
-            for forbidden in sudo su ssh gpg gh curl wget pip pip3; do
+            for forbidden in sudo su ssh gpg gh curl wget pip pip3 pip3.12; do
               if command -v "$forbidden" >/dev/null 2>&1; then
                 echo "Forbidden binary present: $forbidden" >&2
+                exit 1
+              fi
+            done
+            for py in /usr/local/bin/python3 /opt/venv/bin/python; do
+              if "$py" -I -m pip --version >/dev/null 2>&1; then
+                echo "Forbidden pip module present in $py" >&2
+                exit 1
+              fi
+              if "$py" -I -m ensurepip --version >/dev/null 2>&1; then
+                echo "Forbidden ensurepip module present in $py" >&2
                 exit 1
               fi
             done
@@ -91,6 +101,7 @@ jobs:
           --user 0:0 \
           --read-only \
           --cap-drop=ALL \
+          --cap-add=DAC_READ_SEARCH \
           --security-opt=no-new-privileges:true \
           --network=none \
           "$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"

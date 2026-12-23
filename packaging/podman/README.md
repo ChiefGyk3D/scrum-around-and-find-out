@@ -34,8 +34,15 @@ architecture specification and OWASP Threat Dragon v2 threat model (`P01`,
   the exact verified worker command vector without passing it to an interpreter
   entrypoint.
 - **Non-root static default and `--userns=keep-id` compatibility (`P06`, ATT&CK T1611/T1548):**
-  Static `USER 10001:10001` passes standalone non-root gates while remaining
-  compatible with runtime `--userns=keep-id` and `--user=<euid>:<egid>`.
+  Stage 2B sets a safe static `USER 10001:10001` default for standalone runs.
+  Bare `--userns=keep-id` maps the host UID to its own numeric ID inside the
+  container, leaving container UID `10001` mapped to a host subuid instead of
+  the host user (which breaks host-owned `/work` writes and host `SO_PEERCRED`
+  verification against the Stage 2C-2 egress broker). When running rootless
+  Podman against a host-owned worktree and broker (Stage 2C-2, `#1236`), the
+  runner must pass `--userns=keep-id:uid=10001,gid=10001` (Podman >= 4.3) so
+  container `10001:10001` maps directly to the host user without root
+  privileges.
   `/work`, `/workspace`, `/run/safo` (`0755`), and `/home/worker` (`0750`) are
   pre-created and owned by `10001:10001`.
 - **Read-only rootfs and zero embedded secrets (`P01`, `P14`, CIA Confidentiality):**
@@ -79,17 +86,23 @@ podman run --rm \
   --user 0:0 \
   --read-only \
   --cap-drop=ALL \
+  --cap-add=DAC_READ_SEARCH \
   --security-opt=no-new-privileges:true \
   --network=none \
   safo-worker-base:local /usr/bin/find / -xdev -perm /6000 -type f
 ```
 
 The second probe must print nothing and exit `0` (traversing `/root` and all
-rootfs directories without suppressing errors).
+rootfs directories without suppressing errors). It adds only
+`--cap-add=DAC_READ_SEARCH` on top of `--cap-drop=ALL` so `find` can traverse
+mode-`0700` directories owned by other users (`/home/worker`, apt cache). Never
+grant `DAC_OVERRIDE` or any write capability; the validator rejects both and a
+missing `--cap-drop=ALL`.
 
 ## CI Build, Scan, Signing, and Provenance
 
-`.github/workflows/container-worker.yml` invokes the commit-pinned
+`.github/workflows/container-worker.yml` (the SAFO instance caller; a portable
+`SHIT` deployment sets its own owner, registry, and workflow identity) invokes the commit-pinned
 `ChiefGyk3D/git-your-ship-together` reusable `container-release.yml` workflow
 with `egress-policy: block`, `hadolint: true`, `require-non-root: true`,
 `probe-read-only: true`, and `trivy: true` (`CRITICAL,HIGH`, `exit-code: 1`).
@@ -101,15 +114,27 @@ attestation, and SLSA build provenance.
 Verify a published digest before pinning it in host policy:
 
 ```bash
-IMAGE="ghcr.io/chiefgyk3d/safo-worker-base@sha256:<64-hex-digest>"
+IMAGE_OWNER="ChiefGyk3D"        # example default; set to your GHCR/repo owner
+WORKFLOW_OWNER="ChiefGyk3D"     # owner of the pinned GYST reusable workflow signer
+IMAGE_NAME="safo-worker-base"   # example default; set to your image name
+DIGEST="sha256:<64-hex-digest>"
+IMAGE="ghcr.io/$(printf '%s' "$IMAGE_OWNER" | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}@${DIGEST}"
+IDENTITY_RE="^https://github\.com/${WORKFLOW_OWNER}/git-your-ship-together/\.github/workflows/container-release\.yml@"
 cosign verify "$IMAGE" \
-  --certificate-identity-regexp '^https://github\.com/ChiefGyk3D/git-your-ship-together/\.github/workflows/container-release\.yml@' \
+  --certificate-identity-regexp "$IDENTITY_RE" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 cosign verify-attestation --type spdxjson "$IMAGE" \
-  --certificate-identity-regexp '^https://github\.com/ChiefGyk3D/git-your-ship-together/\.github/workflows/container-release\.yml@' \
+  --certificate-identity-regexp "$IDENTITY_RE" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify "oci://$IMAGE" --owner ChiefGyk3D
+gh attestation verify "oci://$IMAGE" --owner "$IMAGE_OWNER"
 ```
+
+`IMAGE_OWNER` selects the GHCR registry and repository owner, while
+`WORKFLOW_OWNER` stays pinned to the GYST reusable workflow owner that signs
+the image so changing `IMAGE_OWNER` does not break Cosign verification. If your
+deployment hosts its own copy of the reusable workflow, update `WORKFLOW_OWNER`
+(and the repository name in `IDENTITY_RE` if renamed) and pin by release tag
+(`TAG`) or commit.
 
 ## Portable Edition Parity
 

@@ -11,8 +11,8 @@ FROM docker.io/library/python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f5
 COPY requirements-worker.lock /tmp/requirements-worker.lock
 
 RUN set -eu \
-    && /usr/local/bin/python3 -m venv /opt/venv \
-    && /opt/venv/bin/python -m pip install \
+    && /usr/local/bin/python3 -I -m venv /opt/venv \
+    && /opt/venv/bin/python -I -m pip install \
         --no-cache-dir \
         --disable-pip-version-check \
         --require-hashes \
@@ -77,6 +77,12 @@ ENV HOME=/tmp \
     LC_ALL=C.UTF-8 \
     PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
 
+# Stage 2B sets a safe static non-root default for standalone runs. Under rootless
+# Podman against a host-owned worktree and egress broker (Stage 2C-2, #1236),
+# bare --userns=keep-id maps container UID 10001 to a host subuid instead of the
+# host user (breaking /work writes and host SO_PEERCRED checks). Stage 2C-2 runners
+# must pass --userns=keep-id:uid=10001,gid=10001 (Podman >= 4.3) so container
+# 10001:10001 maps directly to the host user without root privileges.
 USER 10001:10001
 WORKDIR /work
 ENTRYPOINT []
