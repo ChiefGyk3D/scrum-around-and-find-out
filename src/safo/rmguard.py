@@ -14,16 +14,19 @@ subcommands passes, every other subcommand is judged by its work tree); `truncat
 remove options or an unknown long option (abbreviations included); `mv`; `cp` onto /dev/null sources or an existing
 file; `dd of=`; `tee`; `sed -i`, `perl -i`, `awk -i inplace`, `ed`, `install`, `ln -f` on existing files; an inline
 `python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`; and truncating redirections. Not covered: any other program, a
-script, a container bind mount, an alias or a function, a symlink into a zone.
+script, a container bind mount, an alias or a function, or generic non-git symlinks into a zone (`cwd` and git
+repository/config targets are symlink-resolved via `realpath()`).
 
-WHAT IS EVALUATED: when the working directory is inside a shared zone or is the parent of one, every command.
-Elsewhere, a command whose text
+WHAT IS EVALUATED: when the working directory (lexical or `realpath()`) is inside a shared zone or is the parent of
+one, every command. Elsewhere, a command whose text
 (backslash-newline pairs removed) holds a delete word (`rm`, `rmdir`, `unlink`, `shred`, a whole-word `-delete`, `find`
 with `-exec`/`-execdir`/`-ok`/`-okdir`; quotes and backslashes removed first, so `r''m` counts), a character that can
-build one (`$`, a backtick, `?`, `*`, `[`, `{`), or a shared zone name (`-dev`, `/tmp/claude`, `.local`; also with its
-quotes or backslashes removed, so `reach-around-d''ev` counts). Every other command returns allow at once, unparsed. A
-command over MAX_SCAN_CHARS is decided by its first MAX_SCAN_CHARS characters (a delete word or zone name there is a
-deny, otherwise an allow that is logged).
+build one (`$`, a backtick, `?`, `*`, `[`, `{`), a shared zone name (`-dev`, `/tmp/claude`, `.local`; also with its
+quotes or backslashes removed, so `reach-around-d''ev` counts), or a `git` command with target-selecting flags
+(`--git-dir`, `--work-tree`, `-C`, `-f`, `--file`, `config`) or inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/
+`GIT_CONFIG*` environment variables. Every other command returns allow at once, unparsed. A command over MAX_SCAN_CHARS
+is decided by its first MAX_SCAN_CHARS characters (a delete word, zone name, zone/parent `cwd`, or inherited git
+path environment variable with `git` there is a deny, otherwise an allow that is logged).
 
 MODE: `safo-rmguard --mode enforce` (the default, and what any other value means) or `--mode warn`. The mode lives in
 the hook command in the settings entry the owner controls, never in an environment variable an agent could set. In warn
@@ -50,10 +53,11 @@ timeout after TIMEOUT_SECONDS, an internal error) is a deny; so is an unreadable
 For a command that was never evaluated a crash is an allow, logged to `rmguard-error.log`. Not Bash, or no command:
 allowed.
 
-It is a tokenizer for the common shapes, not a shell parser. NOT covered: paths are compared as text, never resolved
-through the file system (a symlink into a zone), `xargs` input the command does not show, a command word built from an
-expansion whose own arguments name no zone, HOME changed by means the text scan does not see, and which agent is
-running (the hook has no session identity).
+It is a tokenizer for the common shapes, not a shell parser. NOT covered: generic non-git path arguments are compared
+as text without walking arbitrary outside-zone symlinks (whereas `cwd` and git repository/config targets resolve
+symlinks via `realpath()` and fail closed on symlinks resolving into zones), `xargs` input the command does not show, a
+command word built from an expansion whose own arguments name no zone, HOME changed by means the text scan does not
+see, and which agent is running (the hook has no session identity).
 """
 
 from __future__ import annotations
@@ -69,10 +73,11 @@ import shlex
 import signal
 import stat
 import sys
+import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
-from safo import output
+from safo import output, trust
 from safo.bounded import loads
 from safo.leadwait import WRAPPERS, _ansi_c
 
@@ -252,6 +257,48 @@ _GIT_EXEC_ENV = frozenset(
         "VISUAL",
     }
 )
+# Exact literal inherited values for IDE/harness non-executing git variables; each still requires PATH resolution
+# to a root-owned system executable outside HOME and the worktree, with no LD_* variables set.
+_GIT_BENIGN_ENV: dict[str, frozenset[str]] = {
+    "GIT_EDITOR": frozenset({"false", "true"}),
+    "GIT_PAGER": frozenset({"cat"}),
+    "PAGER": frozenset({"cat"}),
+}
+# Read-only `git config` options permitted inside shared or agent zones (all mutating `git config` forms fail closed).
+_GIT_CONFIG_READ_ACTIONS = frozenset({"-l", "--list", "--get", "--get-all", "--get-regexp"})
+_GIT_CONFIG_READ_FLAGS = frozenset(
+    {
+        "--local",
+        "--global",
+        "--system",
+        "--worktree",
+        "--show-origin",
+        "--show-scope",
+        "--show-names",
+        "--name-only",
+        "--null",
+        "-z",
+        "--includes",
+        "--no-includes",
+        "--bool",
+        "--int",
+        "--bool-or-int",
+        "--path",
+        "--fixed-value",
+    }
+)
+_GIT_CONFIG_GET_EXTRA_FLAGS = frozenset({"--all", "--regexp"})
+_GIT_PATH_ENV_VARS = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}
+)
+_GIT_WORD = re.compile(r"(?<![A-Za-z0-9_])git(?![A-Za-z0-9_])")
+_GIT_TARGET_OPT = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:--git-dir|--work-tree|--fil|-C|-f)|\bconfig\b"
+    r"|(?<![A-Za-z0-9_])GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG(?:_GLOBAL|_SYSTEM)?)(?![A-Za-z0-9_])"
+)
+# Identity-only `-c key=value` options allowed on the agent worktree path (exact lowercase key).
+GIT_SAFE_CONFIG_KEYS = frozenset({"user.name", "user.email"})
+MAX_SAFE_CONFIG_VALUE = 512
 # `find -exec <tool>` is not a delete when the tool is one of these (after any wrapper such as env or nice).
 READ_ONLY = frozenset(
     {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "file", "stat", "du", "echo", "printf", "test", "["}
@@ -286,7 +333,8 @@ _GIT_ENV = re.compile(r"GIT_(?:WORK_TREE|DIR|COMMON_DIR|INDEX_FILE|NAMESPACE|CON
 # GIT_EXEC_PATH and GIT_TEMPLATE_DIR. The text scan finds them anywhere (an `export`, a prior assignment).
 _GIT_RISK_ENV = re.compile(
     r"(?<![A-Za-z0-9_])(?:GIT_(?:PAGER|EXTERNAL_DIFF|SSH(?:_COMMAND)?|ASKPASS|EDITOR|SEQUENCE_EDITOR|PROXY_COMMAND"
-    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=))(?![A-Za-z0-9_])"
+    r"|EXEC_PATH|TEMPLATE_DIR)|SSH_ASKPASS|PAGER|EDITOR|VISUAL|HOME|XDG_CONFIG_HOME|PATH(?=\+?=)"
+    r"|LD_[A-Za-z0-9_]+)(?![A-Za-z0-9_])"
 )
 _CONFIG_SECTION = re.compile(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\][ \t]*(.*)\Z')
 _CONFIG_KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
@@ -438,10 +486,21 @@ def has_delete_word(text: str, cwd: str | None = None, home: str | None = None) 
     if cwd and home and cwd.startswith("/"):
         zones = Zones(home)
         here = norm(cwd)
-        # inside a zone, or in the parent of one (a relative path from there reaches a zone without naming it)
-        if zones.roots(here) is not None or zones.is_parent(here):
+        real_here = norm(os.path.realpath(cwd))
+        # inside a zone, or in the parent of one (lexical or symlink-resolved: a relative path or symlink reaches one)
+        if (
+            zones.roots(here) is not None
+            or zones.is_parent(here)
+            or zones.roots(real_here) is not None
+            or zones.is_parent(real_here)
+        ):
             return True
     text = text.replace("\\\n", "")
+    flat = _QUOTES.sub("", text)
+    if _GIT_WORD.search(flat) and (
+        any(os.environ.get(name) for name in _GIT_PATH_ENV_VARS) or _GIT_TARGET_OPT.search(flat)
+    ):
+        return True
     return plain_delete_word(text) or bool(_SUSPECT.search(text)) or zone_text(text)
 
 
@@ -1025,6 +1084,9 @@ class Checker:
         self.scan_home = scan_home
         self.zones = Zones(home)
         self.cwd = norm(cwd) if cwd and cwd.startswith("/") else None
+        self.started_in_zone = self._path_in_zone(self.cwd)
+        self.seen_cwds: list[str] = [self.cwd] if self.cwd is not None else []
+        self.cd_failed_fallthrough = False  # a `cd` that may fail while a subsequent command can still run
         self.mentions_zone = False
         self.zone_named = False  # the text names a zone (as written, or with quotes and backslashes removed)
         self.plain = False  # the text holds a delete word as written
@@ -1039,6 +1101,7 @@ class Checker:
         self.fd_in = False  # its standard input is a descriptor (`<&3`)
         self.upstream: tuple[Cmd, ...] | None = None  # the earlier stages of the pipeline it reads from (None: none)
         self.standalone = False
+        self.pure_git_line = False  # top-level line contains only sequential `cd`/`git` without writes or substitutions
         self.depth = 0  # nesting depth of the command being checked (handlers that scan text need it)
 
     def near_zone(self) -> bool:
@@ -1198,11 +1261,15 @@ class Checker:
             parts.append(r.text if r.glob is not None else shlex.quote(r.text))
         return " ".join(parts)
 
-    def chdir_of(self, word: Word) -> tuple[str | None]:
+    @staticmethod
+    def chdir_from(cwd: str | None, word: Word) -> str | None:
         if word.expands or word.glob is not None:
-            return (None,)
-        res = resolve(word, self.cwd)
-        return (res[0] if res else None,)
+            return None
+        res = resolve(word, cwd)
+        return res[0] if res else None
+
+    def chdir_of(self, word: Word) -> tuple[str | None]:
+        return (self.chdir_from(self.cwd, word),)
 
     def note_written(self, word: Word) -> None:
         """An earlier command of this line writes `word`: from now on that target exists (or may, if unplaced)."""
@@ -1293,12 +1360,17 @@ class Checker:
                 return True
         return False
 
+    def _record_cwd(self, path: str | None) -> None:
+        if path is not None and path not in self.seen_cwds:
+            self.seen_cwds.append(path)
+
     def in_cwd(self, chdir: tuple[str | None] | None, fn: Callable[[], Finding | None]) -> Finding | None:
         """Run fn with the working directory a wrapper such as `env -C` sets for the command it runs."""
         if chdir is None:
             return fn()
         saved = self.cwd
         self.cwd = chdir[0]
+        self._record_cwd(self.cwd)
         try:
             return fn()
         finally:
@@ -1324,8 +1396,14 @@ class Checker:
         if head.expands or (head.glob is not None and head.text not in ("[", "[[")):
             # A command built from an expansion cannot be shown not to delete. It is refused when one of ITS OWN
             # arguments points into (or cannot be told from) a shared zone; a zone named elsewhere in the line does
-            # not make every unknown command word suspect.
-            if self.args_touch_zone(self.drop_redirects(words[1:])):
+            # not make every unknown command word suspect. An unquoted expanding head can also expand to zero words,
+            # turning a following `git` word into the real command after running a substitution.
+            tail = self.drop_redirects(words[1:])
+            if self.args_touch_zone(tail) or (
+                not head.quoted
+                and self.near_zone()
+                and any(not w.expands and posixpath.basename(w.text) == "git" for w in tail)
+            ):
                 raise UnknownCommand
             return None
         self.depth = depth
@@ -1365,11 +1443,12 @@ class Checker:
             return self.find(args)
         if name in DELETERS:
             return self.delete(args, extra_dynamic=False)
+        if name == "git":
+            return self.git(args, head)
         base = name.rstrip("0123456789.")
         if base in ("python", "pypy", "python-config"):
             base = "python"
         handler = {
-            "git": self.git,
             "truncate": self.truncate,
             "rsync": self.rsync,
             "tar": self.tar,
@@ -1445,7 +1524,17 @@ class Checker:
 
     # git -----------------------------------------------------------------------------------------------------
 
-    def git(self, args: list[Word]) -> Finding | None:
+    @staticmethod
+    def _safe_git_c_option(cfg: Word) -> bool:
+        """Allow `-c key=value` in agent worktrees only for exact lowercase identity keys with printable values."""
+        if cfg.expands or cfg.glob is not None:
+            return False
+        key, sep, value = cfg.text.partition("=")
+        if not sep or key not in GIT_SAFE_CONFIG_KEYS or len(value) > MAX_SAFE_CONFIG_VALUE:
+            return False
+        return not any(ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch).startswith("C") for ch in value)
+
+    def git(self, args: list[Word], git_cmd: Word | None = None) -> Finding | None:
         """Only a short list of subcommands that cannot change a work tree is passed. Anything else (clean, reset,
         checkout, rm, stash, an alias, an unknown option) is judged by the tree it would run in."""
         base = self.cwd
@@ -1454,6 +1543,7 @@ class Checker:
         real_base: str | None = os.path.realpath(self.cwd) if self.cwd else None  # where git really stands (symlinks)
         c_parent = False  # a `-C` directory with a `..` segment
         redirected = False  # --work-tree, --git-dir, --namespace, --super-prefix, --bare
+        zone_target = False  # `--git-dir`, `--work-tree`, `GIT_DIR`, or `git config -f` pointing into a zone
         configs: list[Word] = []  # the values of `-c key=value`
         moved_git = False  # a global option that moves the work tree, the repository or the configuration
         env_configs: list[str] = []  # the values of `--config-env key=ENVVAR`
@@ -1461,24 +1551,39 @@ class Checker:
         while i < len(args):
             t = args[i].text
             if t == "-C" and i + 1 < len(args):
-                base = self.chdir_of(args[i + 1])[0]
+                base = self.chdir_from(base, args[i + 1])
                 lost = lost or base is None
                 real_base = self.real_join(real_base, args[i + 1].text, base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(args[i + 1].text))
                 i += 2
             elif t.startswith("-C") and len(t) > 2:  # the attached form, `-C<dir>`
                 attached = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
-                base = self.chdir_of(attached)[0]
+                base = self.chdir_from(base, attached)
                 lost = lost or base is None
                 real_base = self.real_join(real_base, t[2:], base)
                 c_parent = c_parent or bool(_PARENT_SEGMENT.search(t[2:]))
                 i += 1
-            elif t in ("-c", "--exec-path", "--namespace", "--super-prefix", "--config-env") and i + 1 < len(args):
+            elif t == "-c":
+                if i + 1 >= len(args):
+                    moved_git = True
+                    unknown = True
+                    i += 1
+                else:
+                    cfg = args[i + 1]
+                    configs.append(cfg)
+                    if not self._safe_git_c_option(cfg):
+                        moved_git = True
+                    i += 2
+            elif t.startswith("-c") and len(t) > 2:  # the attached form, `-c<key>=<value>`
+                cfg = Word(t[2:], shifted(args[i].glob), args[i].expands, args[i].quoted)
+                configs.append(cfg)
+                if not self._safe_git_c_option(cfg):
+                    moved_git = True
+                i += 1
+            elif t in ("--exec-path", "--namespace", "--super-prefix", "--config-env") and i + 1 < len(args):
                 moved_git = True
                 redirected = redirected or t in ("--namespace", "--super-prefix")
-                if t == "-c":
-                    configs.append(args[i + 1])
-                elif t == "--config-env":
+                if t == "--config-env":
                     env_configs.append(args[i + 1].text)
                 i += 2
             elif t.startswith("--config-env="):
@@ -1488,26 +1593,35 @@ class Checker:
             elif t.startswith(("--work-tree=", "--git-dir=")):
                 moved_git = True
                 redirected = True
+                val_word = Word(t.split("=", 1)[1], None, args[i].expands, args[i].quoted)
+                zone_target = zone_target or self._word_targets_zone(val_word, base)
                 if t.startswith("--work-tree="):
                     base = self.chdir_of(Word(t.split("=", 1)[1], None, False, False))[0]
                 i += 1
             elif t in ("--work-tree", "--git-dir") and i + 1 < len(args):
                 moved_git = True
                 redirected = True
+                zone_target = zone_target or self._word_targets_zone(args[i + 1], base)
                 if t == "--work-tree":
                     base = self.chdir_of(args[i + 1])[0]
                 i += 2
             elif t.startswith("--"):
-                if t.split("=", 1)[0] not in GIT_GLOBAL_LONG:
+                opt = t.split("=", 1)[0]
+                if opt not in GIT_GLOBAL_LONG:
                     unknown = True
-                if t.split("=", 1)[0] not in ("--no-pager", "--paginate", "--no-optional-locks", "--no-advice"):
+                if opt == "--paginate":
+                    if not trust.path_all_trusted_dirs(os.environ.get("PATH")):
+                        moved_git = True
+                elif opt not in ("--no-pager", "--no-optional-locks", "--no-advice"):
                     moved_git = True  # fail closed: only the plain presentation options keep the root fast path
-                    redirected = redirected or t.split("=", 1)[0] in ("--bare", "--namespace", "--super-prefix")
+                    redirected = redirected or opt in ("--bare", "--namespace", "--super-prefix")
                 i += 1
             elif t.startswith("-") and t not in ("-p", "-P", "-h", "-v"):
                 unknown = True
                 i += 1
             elif t.startswith("-"):
+                if t == "-p" and not trust.path_all_trusted_dirs(os.environ.get("PATH")):
+                    moved_git = True
                 i += 1
             else:
                 break
@@ -1530,12 +1644,77 @@ class Checker:
                 if found:
                     return found
         rest = args[i + 1 :]
-        folder = self.agent_folder(base)
-        if folder and (lost or moved_git or c_parent or real_base != base or not self.agent_git_context_ok(folder)):
+        if self.git_env and self.near_zone():
+            zone_target = True
+        for assign in self.assigns:
+            name, _, value = assign.text.partition("=")
+            if name in _GIT_PATH_ENV_VARS and self._word_targets_zone(
+                Word(value, None, assign.expands, assign.quoted), base
+            ):
+                zone_target = True
+        for env_name in _GIT_PATH_ENV_VARS:
+            env_val = os.environ.get(env_name)
+            if env_val and self._word_targets_zone(Word(env_val, None, False, False), base):
+                zone_target = True
+        if sub == "config":
+            for k, word in enumerate(rest):
+                if word.text == "--":
+                    break
+                if word.text == "-f" and k + 1 < len(rest):
+                    zone_target = zone_target or self._config_file_targets_zone(rest[k + 1], base)
+                elif word.text.startswith("-f") and len(word.text) > 2:
+                    attached = Word(word.text[2:], shifted(word.glob), word.expands, word.quoted)
+                    zone_target = zone_target or self._config_file_targets_zone(attached, base)
+                elif word.text.startswith("--"):
+                    opt, eq, val = word.text[2:].partition("=")
+                    if self.abbreviates(opt, "file", 3):
+                        target_w = (
+                            Word(val, None, word.expands, word.quoted)
+                            if eq
+                            else (rest[k + 1] if k + 1 < len(rest) else None)
+                        )
+                        if target_w is not None:
+                            zone_target = zone_target or self._config_file_targets_zone(target_w, base)
+        if zone_target:
+            return Finding(f"`git {sub}` targeting a protected zone via git path override or environment", "")
+        folder = self.agent_folder(base) or self.agent_folder(real_base)
+        if folder and (
+            lost or moved_git or c_parent or real_base != base or not self.agent_git_context_ok(folder, git_cmd, base)
+        ):
             return Finding(f"`git {sub}` in an agent worktree with an unverified repository or environment", "")
+        in_shared_zone = (base is not None and self.zones.roots(base) is not None) or (
+            real_base is not None and self.zones.roots(real_base) is not None
+        )
+        cwd_in_zone = self.started_in_zone or self._path_in_zone(self.cwd)
+        if (
+            folder is None
+            and (in_shared_zone or cwd_in_zone)
+            and not unknown
+            and sub in GIT_SAFE
+            and (
+                lost
+                or moved_git
+                or c_parent
+                or real_base != base
+                or base is None
+                or not self._shared_git_safe_ok(base, git_cmd)
+            )
+        ):
+            return Finding(f"`git {sub}` in a shared zone with an unverified repository or environment", "")
+        if (
+            (folder is not None or in_shared_zone or cwd_in_zone)
+            and sub == "config"
+            and not self._git_config_readonly_ok(rest)
+        ):
+            return Finding("mutating `git config` in a shared or agent zone is not allowed", "")
         if not unknown and sub in GIT_SAFE:
             return self.git_safe(sub, rest, base, lost)
-        if not unknown and not lost and not moved_git and self.agent_git_ok(sub, rest, base, real_base, c_parent):
+        if (
+            not unknown
+            and not lost
+            and not moved_git
+            and self.agent_git_ok(sub, rest, base, real_base, c_parent, git_cmd)
+        ):
             return None
         if self.escapes_agent_folder(lost or redirected or base != self.cwd, redirected or lost, real_base):
             return Finding("`git " + (sub or "?") + "` aimed outside its own agent folder by a redirecting option", "")
@@ -1573,6 +1752,16 @@ class Checker:
             return None
         return os.path.realpath(posixpath.join(real, text))
 
+    def _path_in_zone(self, path: str | None) -> bool:
+        """True when `path` (lexical or real) lies inside a shared `*-dev`, `/tmp/claude-*`, or agent zone."""
+        if path is None:
+            return False
+        return (
+            self.agent_folder(path) is not None
+            or self.zones.roots(path) is not None
+            or self.zones.roots(os.path.realpath(path)) is not None
+        )
+
     def agent_folder(self, path: str | None) -> str | None:
         """Return the enclosing lexical agent folder. Callers check symlinks separately."""
         if path is None:
@@ -1603,16 +1792,33 @@ class Checker:
         return not (real_base == folder or real_base.startswith(folder + "/"))
 
     def agent_git_ok(
-        self, sub: str, rest: list[Word], base: str | None, real_base: str | None = None, c_parent: bool = False
+        self,
+        sub: str,
+        rest: list[Word],
+        base: str | None,
+        real_base: str | None = None,
+        c_parent: bool = False,
+        git_cmd: Word | None = None,
     ) -> bool:
-        """A per-worktree git command run exactly at an agent folder root, with nothing that could aim it elsewhere or
-        make it run a program. Anything doubtful returns False, and the caller then judges it as before."""
-        if sub not in GIT_AGENT_ROOT_OK or base is None or base != self.cwd:
+        """A per-worktree git command aimed at the caller's own canonical agent folder root (`cwd` at `base`, a
+        subdirectory of `base` targeting `base` via `-C`, or after `cd <base>`), with vetted subcommand arguments and a
+        verified git executable, PATH/helper set, environment, and repository config/hooks. Anything doubtful returns
+        False, and the caller then judges it as before."""
+        if sub not in GIT_AGENT_ROOT_OK or base is None or self.cwd is None:
             return False
-        if c_parent or real_base != os.path.realpath(base) or os.path.realpath(base) != base:
+        if base != self.agent_folder(base) or self.agent_folder(self.cwd) != base:
+            return False
+        real_cwd = os.path.realpath(self.cwd)
+        if real_cwd != base and not real_cwd.startswith(base + "/"):
+            return False
+        if self.escapes_agent_folder(base != self.cwd, False, real_base):
+            return False
+        if c_parent or real_base != base or os.path.realpath(base) != base:
             return False  # a `..` in `-C`, or a symlink between the lexical and the real directory
         root = self.zones.roots(base)
         if root is None or not self.zones.is_agent_root(base, root):
+            return False
+        if not self.agent_git_context_ok(base, git_cmd):
             return False
         skip = self.git_strategy_skip(sub, rest)
         if skip is None or not self.agent_git_args(sub, rest):
@@ -1625,20 +1831,273 @@ class Checker:
             return self.git_rebase_ok(base)
         return self.pull_remote_ok(base, rest, skip) if sub == "pull" else True
 
-    def agent_git_context_ok(self, base: str) -> bool:
-        """Even read-only commands can invoke helpers or fetch missing objects at an agent root."""
+    def _outside_home_and_base(self, path: str, base: str) -> bool:
+        """Require `path` to stay strictly outside HOME and the worktree (both lexical and real paths)."""
+        target = norm(path)
+        for forbidden in (self.home, os.path.realpath(self.home), base, os.path.realpath(base)):
+            root = norm(forbidden)
+            if root == "/":
+                continue
+            prefix = root.rstrip("/") + "/"
+            if target == root or target.startswith(prefix):
+                return False
+        return True
+
+    @staticmethod
+    def _find_git_repo_root(base: str) -> tuple[bool, str | None]:
+        """Walk upward from `base` looking for a `.git` entry without following symlinks.
+
+        Returns `(True, repo_root)` on the nearest non-symlink `.git` dir/file, `(True, None)` when no `.git` exists
+        at any ancestor up to `/`, or `(False, None)` on a symlinked `.git`, non-absolute path, or OSError."""
+        cur = norm(base)
+        if not cur.startswith("/"):
+            return False, None
+        while True:
+            dot = posixpath.join(cur, ".git")
+            try:
+                info = os.lstat(dot)
+            except FileNotFoundError:
+                parent = posixpath.dirname(cur)
+                if parent == cur:
+                    return True, None
+                cur = parent
+                continue
+            except OSError:
+                return False, None
+            if stat.S_ISLNK(info.st_mode):
+                return False, None
+            return True, cur
+
+    def _git_exec_env_and_path_ok(self, base: str, git_cmd: Word | None) -> bool:
+        """Shared environment, PATH, executable, helper-shadow, and single-git checks for agent and shared zones."""
         if self.git_env or self.exec_env:
+            return False
+        if any(name.startswith("LD_") for name in os.environ):
             return False
         for assign in self.assigns:
             name = assign.text.partition("=")[0]
-            if name == "PATH" or _GIT_ENV.match(name) or name in _GIT_EXEC_ENV or _GIT_RISK_ENV.fullmatch(name):
+            if (
+                name == "PATH"
+                or _GIT_ENV.match(name)
+                or name in _GIT_EXEC_ENV
+                or name.startswith("LD_")
+                or _GIT_RISK_ENV.fullmatch(name)
+            ):
                 return False
-        if any(
-            name in _GIT_EXEC_ENV or name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name)
-            for name in os.environ
+        for name, value in os.environ.items():
+            if name in ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR") or _GIT_ENV.fullmatch(name):
+                return False
+            if name in _GIT_EXEC_ENV and not self._benign_git_env_ok(name, value, base):
+                return False
+        path_env = os.environ.get("PATH")
+        if not (_safe_path_env(base) and self._trusted_git_cmd_ok(git_cmd, base)):
+            return False
+        if not trust.no_untrusted_git_helpers_on_path(path_env):
+            return False
+        return trust.path_all_trusted_dirs(path_env) or self.pure_git_line
+
+    def _git_global_config_paths(self) -> list[tuple[str, bool]]:
+        """Non-repository git configuration files read for `$HOME`, `$XDG_CONFIG_HOME`, and `/etc/gitconfig`."""
+        paths = [
+            (posixpath.join(self.home, ".gitconfig"), False),
+            (posixpath.join(self.home, ".config", "git", "config"), False),
+        ]
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            paths.append((posixpath.join(xdg, "git", "config"), False))
+        paths.append((SYSTEM_GITCONFIG, False))
+        return paths
+
+    def _git_config_list_ok(self, paths: list[tuple[str, bool]], base: str) -> bool:
+        """Validate every git configuration file in `paths`, including explicit-path credential helper binaries."""
+        for path, repo in paths:
+            entries = self.git_config_file(path)
+            if entries is None:
+                return False
+            for section, sub_section, key, value in entries:
+                if self.git_entry_bad(section, sub_section, key, value, repo):
+                    return False
+                if section == "credential" and key == "helper" and value.startswith("!/"):
+                    helper_bin = value[1:].split(None, 1)[0]
+                    if os.path.lexists(helper_bin):
+                        resolved = trust.trusted_system_executable_path(helper_bin)
+                        if resolved is None or not self._outside_home_and_base(resolved, base):
+                            return False
+        return True
+
+    def _verify_git_repo_at(self, path: str) -> bool:
+        """Validate the nearest `.git` ancestor of `path` (if any), else global/system git config."""
+        ok, repo_root = self._find_git_repo_root(path)
+        if not ok:
+            return False
+        if repo_root is not None:
+            return self.git_repo_ok(repo_root)
+        return self._git_config_list_ok(self._git_global_config_paths(), path)
+
+    def _shared_git_safe_ok(self, base: str, git_cmd: Word | None) -> bool:
+        """For `GIT_SAFE` subcommands run in or started from a shared `*-dev`, `/tmp/claude-*`, or agent zone (when
+        `folder is None`, with `started_in_zone` retained across `env -C`, `cd`, subshells, wrappers, nested shells,
+        and `git -C` redirects): fail closed if an earlier `cd` could fail with fallthrough, enforce the same
+        environment, PATH, executable, helper-shadow, single-git, and HOME/XDG checks as `agent_git_context_ok`, and
+        validate every visited cwd (`seen_cwds`) plus `base` against its nearest `.git` ancestor or global config."""
+        if self.cd_failed_fallthrough:
+            return False
+        if not (self._git_exec_env_and_path_ok(base, git_cmd) and self.git_home_ok()):
+            return False
+        return all(self._verify_git_repo_at(path) for path in dict.fromkeys([*self.seen_cwds, base]))
+
+    def _trusted_system_cmd_ok(self, cmd: str, base: str) -> bool:
+        """Require `cmd` to resolve on PATH to a root-owned system executable outside HOME and the worktree."""
+        resolved = trust.trusted_path_executable(cmd, os.environ.get("PATH"))
+        return resolved is not None and self._outside_home_and_base(resolved, base)
+
+    def _trusted_git_cmd_ok(self, git_cmd: Word | None, base: str) -> bool:
+        """Verify the invoked git executable: bare `git` via PATH, or an explicit absolute root-owned system path."""
+        if git_cmd is None:
+            return self._trusted_system_cmd_ok("git", base)
+        if git_cmd.expands or git_cmd.glob is not None:
+            return False
+        text = git_cmd.text
+        if text == "git":
+            return self._trusted_system_cmd_ok("git", base)
+        if "/" in text:
+            if not os.path.isabs(text) or posixpath.basename(text) != "git":
+                return False
+            resolved = trust.trusted_system_executable_path(text)
+            return (
+                resolved is not None
+                and self._outside_home_and_base(resolved, base)
+                and self._outside_home_and_base(text, base)
+            )
+        return False
+
+    def _benign_git_env_ok(self, name: str, value: str, base: str) -> bool:
+        """Allow only exact non-executing IDE values whose command resolves on PATH to a root-owned system binary
+        outside HOME and the worktree, with no `LD_*` variables set."""
+        allowed = _GIT_BENIGN_ENV.get(name)
+        if allowed is None or value not in allowed:
+            return False
+        if any(var.startswith("LD_") for var in os.environ):
+            return False
+        return self._trusted_system_cmd_ok(value, base)
+
+    def _word_targets_zone(self, word: Word, base: str | None) -> bool:
+        """True when a repository/worktree option (`--git-dir`, `--work-tree`, `GIT_DIR`, etc.) is expanded, globbed,
+        unresolvable, or resolves into a shared/agent zone or one of its parents (such as `/tmp`, `~/.local/share`,
+        `~/.local`, `~`, or `/`)."""
+        if word.expands or word.glob is not None or "$" in word.text or "`" in word.text:
+            return True
+        resolved = resolve(word, base)
+        if resolved is None:
+            return True
+        path, glob = resolved
+        real = norm(os.path.realpath(path))
+        return glob or self._path_in_zone(path) or self.zones.is_parent(path) or self.zones.is_parent(real)
+
+    def _config_file_targets_zone(self, word: Word, base: str | None) -> bool:
+        """True when `git config -f/--file <target>` is unresolved/expanded/globbed, traverses a symlink into a zone,
+        targets a zone parent or shared zone outside an agent folder, targets a `.git`/`config`/`config.worktree` path
+        inside a zone, or crosses from one agent folder into another."""
+        if word.expands or word.glob is not None or "$" in word.text or "`" in word.text:
+            return True
+        resolved = resolve(word, base)
+        if resolved is None:
+            return True
+        path, glob = resolved
+        if glob:
+            return True
+        real = norm(os.path.realpath(path))
+        if self.zones.is_parent(path) or self.zones.is_parent(real):
+            return True
+        in_zone = self.zones.roots(path) is not None or self.zones.roots(real) is not None
+        if not in_zone:
+            return False
+        if real != path or os.path.islink(path):
+            return True
+        if self.zones.judge(path, False) != "ok":
+            return True
+        if ".git" in path.split("/") or posixpath.basename(path) in ("config", "config.worktree"):
+            return True
+        caller_agent = self.agent_folder(self.cwd)
+        return caller_agent is not None and caller_agent != self.agent_folder(path)
+
+    @staticmethod
+    def _git_config_readonly_ok(rest: list[Word]) -> bool:
+        """Allow only explicit read-only `git config` inspection (classic `--list`/`-l`, `--get`, `--get-all`,
+        `--get-regexp`, or Git 2.46+ `list` and `get` subcommands) with allowlisted read flags and no expansions or
+        globs."""
+        if not rest or any(w.expands or w.glob is not None for w in rest):
+            return False
+        first = rest[0].text
+        if first in ("list", "get"):
+            positionals = 0
+            after_dd = False
+            skip_value = False
+            for word in rest[1:]:
+                if skip_value:
+                    skip_value = False
+                    continue
+                t = word.text
+                if not after_dd and t == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and t.startswith("-"):
+                    if t in _GIT_CONFIG_READ_FLAGS:
+                        continue
+                    if first == "get" and (t in _GIT_CONFIG_GET_EXTRA_FLAGS or t.startswith("--value=")):
+                        continue
+                    if first == "get" and t == "--value":
+                        skip_value = True
+                        continue
+                    return False
+                positionals += 1
+            if skip_value:
+                return False
+            return positionals == (0 if first == "list" else 1)
+        action: str | None = None
+        positionals = 0
+        after_dd = False
+        for word in rest:
+            t = word.text
+            if not after_dd and t == "--":
+                after_dd = True
+                continue
+            if not after_dd and t.startswith("-"):
+                if t in _GIT_CONFIG_READ_ACTIONS:
+                    if action is not None:
+                        return False
+                    action = t
+                elif t in _GIT_CONFIG_READ_FLAGS:
+                    continue
+                else:
+                    return False
+            else:
+                positionals += 1
+        if action is None:
+            return False
+        if action in ("-l", "--list"):
+            return positionals == 0
+        return positionals in (1, 2)
+
+    def agent_git_context_ok(self, base: str, git_cmd: Word | None = None, target: str | None = None) -> bool:
+        """Verify the invoked git executable (explicit path or PATH lookup), scan every non-system PATH directory to
+        reject any `git`, `git-*`, `ssh`, `ssh-keygen`, `gpg`, `gpg2`, `cat`, `false`, `true`, `less`, `more`, `vi`,
+        `vim`, `nano`, `ed`, `sh`, `bash`, `dash`, or `env` shadow entry, check inherited and inline environment
+        (blocking every `LD_*` variable unconditionally and allowing only exact benign IDE literals
+        `GIT_EDITOR=false|true`, `GIT_PAGER=cat`, `PAGER=cat` backed by trusted system binaries), verify PATH safety,
+        HOME/XDG alignment, and repository/user config and hooks (including any nested `.git` at `target` or visited
+        `seen_cwds`). When PATH contains any non-system or user-writable directory, `-p`/`--paginate` fail closed and
+        only a single top-level `git` command (optionally preceded by a single literal `cd` joined by `&&` or `;`, with
+        no other commands, file redirections, pipes, subshells, backgrounding, heredocs, or substitutions) passes."""
+        if not (
+            not self.cd_failed_fallthrough
+            and self._git_exec_env_and_path_ok(base, git_cmd)
+            and self.git_home_ok()
+            and self.git_repo_ok(base)
         ):
             return False
-        return _safe_path_env(base) and self.git_home_ok() and self.git_repo_ok(base)
+        extra = [p for p in dict.fromkeys([*self.seen_cwds, *([target] if target is not None else [])]) if p != base]
+        return all(self._verify_git_repo_at(path) for path in extra)
 
     def git_home_ok(self) -> bool:
         """git reads the global configuration from `$HOME` and `$XDG_CONFIG_HOME`; an inherited value that differs from
@@ -1657,14 +2116,7 @@ class Checker:
         local = self.git_dir_config_paths(base)
         if local is None:
             return None
-        paths = [(path, True) for path in local]
-        paths.append((posixpath.join(self.home, ".gitconfig"), False))
-        paths.append((posixpath.join(self.home, ".config", "git", "config"), False))
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        if xdg:
-            paths.append((posixpath.join(xdg, "git", "config"), False))
-        paths.append((SYSTEM_GITCONFIG, False))
-        return paths
+        return [(path, True) for path in local] + self._git_global_config_paths()
 
     def git_hooks_ok(self, base: str) -> bool:
         """No hook git could run: the hooks folder of the common git dir and of the git dir may be missing or hold
@@ -1790,14 +2242,7 @@ class Checker:
         paths = self.git_config_paths(base)
         if paths is None:
             return False
-        for path, repo in paths:
-            entries = self.git_config_file(path)
-            if entries is None:
-                return False
-            for section, sub_section, key, value in entries:
-                if self.git_entry_bad(section, sub_section, key, value, repo):
-                    return False
-        return True
+        return self._git_config_list_ok(paths, base)
 
     @staticmethod
     def git_strategy_skip(sub: str, rest: list[Word]) -> set[int] | None:
@@ -2422,6 +2867,7 @@ class Checker:
             return
         res = resolve(targets[0], self.cwd)
         self.cwd = res[0] if res else None
+        self._record_cwd(self.cwd)
 
     @staticmethod
     def c_body(args: list[Word]) -> Word | None:
@@ -2627,13 +3073,13 @@ class Checker:
         """Scan text a command runs in its own shell: a directory change inside it never reaches the caller."""
         if depth >= MAX_DEPTH:
             raise Unparseable
-        saved, moved = self.cwd, self.moved
+        saved, moved, pure = self.cwd, self.moved, self.pure_git_line
         if unknown_cwd:
             self.cwd = None
         try:
             return self.scan(text, depth + 1)
         finally:
-            self.cwd, self.moved = saved, moved
+            self.cwd, self.moved, self.pure_git_line = saved, moved, pure
 
     def delete(self, args: list[Word], extra_dynamic: bool) -> Finding | None:
         targets: list[Word] = []
@@ -2737,11 +3183,59 @@ class Checker:
                 )
         return None
 
+    @staticmethod
+    def _redirections_safe_for_pure_git(words: list[Word]) -> bool:
+        """Allow no file-targeting redirections; only harmless fd duplications such as `2>&1` or `2>&-`."""
+        for n, w in enumerate(words):
+            if not w.redir:
+                continue
+            if w.text != ">&" or n + 1 >= len(words):
+                return False
+            target = words[n + 1]
+            if target.expands or target.glob is not None or not (target.text.isdigit() or target.text == "-"):
+                return False
+        return True
+
+    def _is_pure_git_line(self, sc: Scanner, commands: list[Cmd]) -> bool:
+        """True only when the top-level shell line is a single `git` command (optionally preceded by a single literal
+        `cd <path>` joined by `&&` or `;`), with no other commands, no second `git` command, no backgrounding, no pipes,
+        no subshells, no heredocs, no file-targeting redirections, no substitutions/expansions, and no
+        eval/source/function definitions."""
+        if sc.nested or sc.has_expansion or sc.no_bind or not commands or len(commands) > 2:
+            return False
+        for cmd in commands:
+            if cmd.paren or cmd.stdin:
+                return False
+            if not cmd.words or not self._redirections_safe_for_pure_git(cmd.words):
+                return False
+        if len(commands) == 1:
+            cmd = commands[0]
+            if cmd.prev or cmd.nxt:
+                return False
+            git_words = self.drop_redirects(cmd.words)
+        else:
+            cd_cmd, git_cmd = commands
+            if cd_cmd.prev or cd_cmd.nxt not in ("&&", ";") or git_cmd.prev not in ("&&", ";") or git_cmd.nxt:
+                return False
+            cd_words = self.drop_redirects(cd_cmd.words)
+            if not cd_words or cd_words[0].text != "cd" or cd_words[0].expands or cd_words[0].glob is not None:
+                return False
+            if any(w.expands or w.glob is not None for w in cd_words[1:]):
+                return False
+            git_words = self.drop_redirects(git_cmd.words)
+        if not git_words:
+            return False
+        head = git_words[0]
+        if head.expands or head.glob is not None or _ASSIGN.match(head.text) or any(c.isspace() for c in head.text):
+            return False
+        return posixpath.basename(head.text) == "git"
+
     def scan(self, text: str, depth: int = 0) -> Finding | None:
         sc = Scanner(text, self.scan_home)
         commands = sc.run()
         # Substitutions can change saved rebase state before Git runs, even though we scan them last.
         self.standalone = depth == 0 and len(commands) == 1 and not sc.nested and not sc.has_expansion
+        self.pure_git_line = depth == 0 and self._is_pure_git_line(sc, commands)
         for cmd in commands:
             for w in cmd.words:
                 resolved = resolve(w, self.cwd)
@@ -2773,6 +3267,9 @@ class Checker:
                 return found
             if self.moved:
                 moved_any = True
+                cd_ok = self.cwd is not None and os.path.isdir(self.cwd) and os.access(self.cwd, os.X_OK)
+                if cmd.nxt and (not cd_ok or cmd.nxt == "||"):
+                    self.cd_failed_fallthrough = True
                 stage = cmd.prev in ("|", "|&") or cmd.nxt in ("|", "|&", "&")
                 if stage or cmd.nxt == "||" or cmd.prev == "||":
                     self.cwd = None  # it may or may not have happened in the shell that goes on: unknown
@@ -2794,9 +3291,29 @@ def home_unknown(command: str) -> bool:
 
 def too_large(command: str, home: str, cwd: str | None) -> Finding | None:
     """A command longer than MAX_SCAN_CHARS is decided by its first MAX_SCAN_CHARS characters, deterministically: a
-    delete word or a zone name there (or a cwd inside a zone) is a deny, anything else an allow (the caller logs it)."""
+    delete word or a zone name there (or a cwd inside or above a zone, or inherited git path env vars pointing into a
+    zone or paired with `git`) is a deny, anything else an allow (the caller logs it)."""
     head = command[:MAX_SCAN_CHARS]
-    inside = bool(cwd and cwd.startswith("/") and Zones(home).roots(norm(cwd)) is not None)
+    zones = Zones(home)
+    inside = False
+    if cwd and cwd.startswith("/"):
+        for candidate in (norm(cwd), norm(os.path.realpath(cwd))):
+            if zones.roots(candidate) is not None or zones.is_parent(candidate):
+                inside = True
+                break
+    if not inside:
+        for env_name in _GIT_PATH_ENV_VARS:
+            env_val = os.environ.get(env_name)
+            if not env_val:
+                continue
+            if _GIT_WORD.search(_QUOTES.sub("", head)):
+                inside = True
+                break
+            if env_val.startswith("/"):
+                for candidate in (norm(env_val), norm(os.path.realpath(env_val))):
+                    if zones.roots(candidate) is not None or zones.is_parent(candidate):
+                        inside = True
+                        break
     if inside or plain_delete_word(head) or zone_text(head):
         return Finding("a command too large to check, with a delete word or a zone in its first 64 KB", "")
     return None

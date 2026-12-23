@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -107,8 +108,21 @@ def test_git_blocked(command: str, cwd: str) -> None:
 
 
 @pytest.mark.parametrize(("command", "cwd"), GIT_ALLOWED)
-def test_git_allowed(command: str, cwd: str) -> None:
-    assert not deny(command, cwd), command
+def test_git_allowed(command: str, cwd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Align HOME/env with a real isolated home so git_home_ok() and git_repo_ok() verify real paths.
+    home = str(tmp_path.resolve())
+    dev = tmp_path.resolve() / ".local/share/reach-around-dev"
+    (dev / "repo" / ".git").mkdir(parents=True)
+    for name in list(os.environ):
+        if name.startswith(("GIT_", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(tmp_path.resolve() / "etc-gitconfig"))
+    real_cmd = command.replace(HOME, home)
+    real_cwd = cwd.replace(HOME, home)
+    assert rmguard.check(real_cmd, home, real_cwd) is None, real_cmd
 
 
 # -- 4: other writers, judged on existing zone files ---------------------------------------------------------------
