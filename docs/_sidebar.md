@@ -39,6 +39,7 @@
 - [safo-codex-run](codex-run.md)
 - [safo-agy-run](agy-run.md)
 - [Podman isolation](podman-isolation.md)
+- [Podman Stage 2 architecture](podman-stage2-architecture.md)
 - [Activity](activity.md)
 - [Plugins](plugins.md)
 - [The orchestrator](orchestrator.md)
@@ -102,6 +103,7 @@
 ## Security
 
 - [SAFO threat model](safo-threat-model.md)
+- [Podman worker threat model](podman-threat-model.md)
 - [Threat model before build](threat-model.md)
 - [Untrusted model paths](untrusted-model-paths.md)
 - [Model output validation](model-output-validation.md)
