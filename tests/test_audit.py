@@ -229,7 +229,8 @@ def test_intentional_draft_is_distinct_from_inaccessible_content(
     from safo.items import ItemState
     from safo.modes import audit
 
-    build_world(fake)
+    _, project = build_world(fake)
+    fake.add_item(project, None, Status="Backlog")
     monkeypatch.setattr(
         audit, "list_board_items", lambda *a: [ItemState("draft", None, None, None, None, "DraftIssue")]
     )
@@ -649,3 +650,134 @@ def test_duplicate_board_item_id_fails_closed_even_when_row_count_matches_total(
         run_audit(fake, client)
     code, out, err = _cli_audit(fake, client)
     assert code == 2 and "clean" not in out.splitlines() and "listed twice" in err
+
+
+def test_a_listing_longer_than_the_total_is_unknown_never_clean(fake: FakeGitHub, client: Client) -> None:
+    """R3-2: two distinct compliant cards with items.totalCount == 1 must report UNKNOWN, never clean."""
+    from fakegh.reads import meta_org
+
+    _, project = build_world(fake)
+    first = fake.add_content("acme/widgets", "Issue", 1)
+    second = fake.add_content("acme/widgets", "Issue", 2)
+    fake.add_item(project, first, Status="Backlog", Area="Core", Priority="P2 later")
+    fake.add_item(project, second, Status="Backlog", Area="Core", Priority="P2 later")
+
+    def understated_total(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = meta_org(f, v)
+        data["organization"]["projectV2"]["items"]["totalCount"] = 1
+        return data
+
+    fake.handlers["ProjectMetaOrg"] = understated_total
+    code, text = run_audit(fake, client)
+    assert code == 2
+    assert "UNKNOWN read 2 of 1 board items" in text
+    assert text.splitlines()[-1] != "clean"
+
+
+def test_out_of_order_closed_work_page_does_not_stop_early(fake: FakeGitHub, client: Client) -> None:
+    """R3-4: an out-of-order closed-work page must continue paginating even if its last node is older than since."""
+    from dataclasses import replace
+
+    from world import load_test_board
+
+    fake.page_size = 3
+    board = replace(
+        load_test_board(),
+        repositories=(load_test_board().repositories[0],),
+        rules=replace(load_test_board().rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    # Page 1 is NOT monotonically descending (old -> recent -> older than since); page 2 holds recent issue #4.
+    fake.add_content("acme/widgets", "Issue", 1, state="CLOSED", closed_at="2026-01-01T00:00:00Z")
+    fake.add_content("acme/widgets", "Issue", 2, state="CLOSED", closed_at="2026-10-05T00:00:00Z")
+    fake.add_content("acme/widgets", "Issue", 3, state="CLOSED", closed_at="2025-12-01T00:00:00Z")
+    fake.add_content("acme/widgets", "Issue", 4, state="CLOSED", closed_at="2026-10-06T00:00:00Z")
+
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    text = out.getvalue()
+    assert code == 1
+    assert "ADD acme/widgets#2 -> Done, Core" in text
+    assert "ADD acme/widgets#4 -> Done, Core" in text
+    assert fake.requests.count("RepoClosedIssues") == 2
+
+
+def test_out_of_order_merged_pulls_and_threat_issues_pages_do_not_stop_early(fake: FakeGitHub, client: Client) -> None:
+    """R3-5/R3-6: out-of-order merged-PR and closed-threat pages must continue paginating to later pages."""
+    from dataclasses import replace
+
+    from safo.schema import ThreatModel
+    from world import load_test_board
+
+    fake.page_size = 3
+    base = load_test_board()
+    board = replace(
+        base,
+        repositories=(base.repositories[0],),
+        rules=replace(base.rules, add_closed_days=7, threat_model=ThreatModel("ai-surface", ())),
+    )
+    _, project = build_world(fake, board)
+    # Out-of-order merged PRs: page 1 ends older than since, page 2 holds recent unlinked PR #14.
+    pr1 = fake.add_content("acme/widgets", "PullRequest", 11, state="MERGED", closed_at="2026-01-01T00:00:00Z", body="")
+    pr2 = fake.add_content("acme/widgets", "PullRequest", 12, state="MERGED", closed_at="2026-10-05T00:00:00Z", body="")
+    pr3 = fake.add_content("acme/widgets", "PullRequest", 13, state="MERGED", closed_at="2025-12-01T00:00:00Z", body="")
+    pr4 = fake.add_content("acme/widgets", "PullRequest", 14, state="MERGED", closed_at="2026-10-06T00:00:00Z", body="")
+    for pr in (pr1, pr2, pr3, pr4):
+        fake.add_item(project, pr, Status="Done", Area="Core", Priority="P2 later", Done_on="2026-10-05")
+    # Out-of-order closed threat-labeled issues: page 1 ends older than since, page 2 holds recent issue #24.
+    i1 = fake.add_content(
+        "acme/widgets", "Issue", 21, state="CLOSED", closed_at="2026-01-01T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    i2 = fake.add_content(
+        "acme/widgets", "Issue", 22, state="CLOSED", closed_at="2026-10-05T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    i3 = fake.add_content(
+        "acme/widgets", "Issue", 23, state="CLOSED", closed_at="2025-12-01T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    i4 = fake.add_content(
+        "acme/widgets", "Issue", 24, state="CLOSED", closed_at="2026-10-06T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    for issue in (i1, i2, i3, i4):
+        fake.add_item(project, issue, Status="Done", Area="Core", Priority="P2 later", Done_on="2026-10-05")
+
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    text = out.getvalue()
+    assert code == 1
+    assert "PULL acme/widgets#14 has no linked issue" in text
+    assert "THREAT acme/widgets#24" in text
+    # 1 OPEN page + 2 MERGED pages for RepoPullRefs; 1 OPEN page + 2 CLOSED pages for RepoThreatIssues.
+    assert fake.requests.count("RepoPullRefs") == 3
+    assert fake.requests.count("RepoThreatIssues") == 3
+
+
+def test_missing_updated_at_on_closed_page_does_not_stop_early(fake: FakeGitHub, client: Client) -> None:
+    """A page with any missing updatedAt disables early-stop even when the last node is older than since."""
+    from dataclasses import replace
+
+    from fakegh.reads import closed_issues
+    from world import load_test_board
+
+    fake.page_size = 2
+    board = replace(
+        load_test_board(),
+        repositories=(load_test_board().repositories[0],),
+        rules=replace(load_test_board().rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    fake.add_content("acme/widgets", "Issue", 1, state="CLOSED", closed_at="2026-01-02T00:00:00Z")
+    fake.add_content("acme/widgets", "Issue", 2, state="CLOSED", closed_at="2026-01-01T00:00:00Z")
+    fake.add_content("acme/widgets", "Issue", 3, state="CLOSED", closed_at="2026-10-06T00:00:00Z")
+
+    def missing_first_updated(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = closed_issues(f, v)
+        if not v.get("endCursor"):
+            data["repository"]["issues"]["nodes"][0]["updatedAt"] = None
+        return data
+
+    fake.handlers["RepoClosedIssues"] = missing_first_updated
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    assert code == 1
+    assert "ADD acme/widgets#3 -> Done, Core" in out.getvalue()
+    assert fake.requests.count("RepoClosedIssues") == 2

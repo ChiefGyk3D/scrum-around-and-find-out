@@ -185,3 +185,21 @@ def test_a_reconciled_close_time_with_a_bad_offset_is_refused_before_any_write(
     with pytest.raises(MalformedDataError):
         run(ctx, argparse.Namespace())
     assert fake.mutations == []
+
+
+@pytest.mark.parametrize("bad_draft", [None, "false", "true", 0, 1, [], {}])
+def test_audit_exits_2_for_a_pull_request_with_non_bool_is_draft(
+    fake: FakeGitHub, client: Client, bad_draft: Any
+) -> None:
+    """R3-3: a PullRequest with null or non-boolean isDraft must fail closed with MalformedDataError, never bool()."""
+    _, project = build_world(fake)
+    pr = fake.add_content("acme/widgets", "PullRequest", 1)
+    fake.add_item(project, pr, Status="Backlog", Area="Core", Priority="P2 later")
+
+    def change(data: dict[str, Any]) -> None:
+        for n in nodes_of(data, "node", "items"):
+            n["content"]["isDraft"] = bad_draft
+
+    damage(fake, "ProjectItems", change)
+    code, out, err = audit(client)
+    assert code == 2 and "clean" not in out.splitlines() and "isDraft" in err, (out, err)

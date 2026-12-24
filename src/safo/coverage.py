@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client
-from safo.items import ItemState, _canonical_repo, map_repos, parse_tracked_value, tracked_names, updated_day
+from safo.items import DescendingWindow, ItemState, _canonical_repo, map_repos, parse_tracked_value, tracked_names
 from safo.live import LiveBoard
 from safo.rules import area_for
 from safo.schema import Board, Repository
@@ -208,7 +208,6 @@ def unlinked_pulls(client: Client, board: Board, today: dt.date) -> tuple[list[s
         since = today - dt.timedelta(days=days) if days else None
     except OverflowError:
         since = dt.date.min
-    since_iso = since.isoformat() if since is not None else None
     exempt = {r.lower() for r in board.rules.tracking.exempt_repos}
     authors = {author_key(a) for a in board.rules.tracking.exempt_authors}
     repos = [r for r in board.repositories if r.full_name.lower() not in exempt]
@@ -219,28 +218,30 @@ def unlinked_pulls(client: Client, board: Board, today: dt.date) -> tuple[list[s
         # Query OPEN without early-stop (an old open PR still counts), then MERGED with `updatedAt < since`
         # early-stop when a closed window is configured.
         passes: list[tuple[list[str], bool]] = [(["OPEN"], False)]
-        if since_iso is not None:
+        if since is not None:
             passes.append((["MERGED"], True))
         try:
             for states, allow_early_stop in passes:
                 variables: JSON = {"owner": repo.owner, "name": repo.name, "states": states}
+                window = DescendingWindow(since if allow_early_stop else None)
                 for page in client.pages(Q_PULL_LINKS, variables, ("repository", "pullRequests"), ("number", "state")):
-                    last_updated: str | None = None
+                    window.begin_page()
                     for node in page["nodes"]:
                         pull = _pull(node, _canonical_repo(node, f"a pull request of {repo.full_name}"), since)
                         if allow_early_stop:
-                            last_updated = updated_day(node, f"a pull request updatedAt of {repo.full_name}")
+                            raw_closed = node.get("closedAt")
+                            closed_ts = (
+                                utc_timestamp(raw_closed, f"a pull request closedAt of {repo.full_name}")
+                                if raw_closed is not None
+                                else None
+                            )
+                            window.observe(node, f"a pull request updatedAt of {repo.full_name}", closed_at=closed_ts)
                         if pull is not None and not pull.linked and not _author_exempt(pull.author, authors):
                             key = (pull.repo.lower(), pull.number)
                             if key not in seen:
                                 seen.add(key)
                                 repo_found.append(f"{pull.repo}#{pull.number}")
-                    if (
-                        allow_early_stop
-                        and since_iso is not None
-                        and last_updated is not None
-                        and last_updated < since_iso
-                    ):
+                    if window.can_stop():
                         break
         except NotFoundError:
             return [], repo.full_name

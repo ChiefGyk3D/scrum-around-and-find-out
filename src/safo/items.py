@@ -49,12 +49,48 @@ def tracked_names(board: Board) -> list[tuple[str, str]]:
     return [(label, name) for label, name in pairs if name and board.field_named(name) is not None]
 
 
-def updated_day(node: JSON, what: str) -> str | None:
-    """UTC YYYY-MM-DD of `updatedAt` when present and non-null, else None (fail closed: never stop early)."""
-    raw = node.get("updatedAt")
-    if raw is None:
-        return None
-    return utc_timestamp(raw, what).strftime("%Y-%m-%d")
+class DescendingWindow:
+    """Verify monotonic descending `updatedAt` across pages before allowing early-stop at `since`.
+
+    Early-stop is permitted only when every node seen so far carried a valid RFC 3339 `updatedAt`,
+    timestamps remained monotonically non-increasing (`prev >= cur`, and never earlier than
+    `closed_at` when supplied), and the current page ended strictly before `since` (UTC date).
+    Any missing `updatedAt` or ordering violation disables early-stop (fail closed) so pagination
+    continues to exhaustion.
+    """
+
+    def __init__(self, since: dt.date | None) -> None:
+        self._since = since
+        self._prev: dt.datetime | None = None
+        self._monotonic = since is not None
+        self._page_last: dt.datetime | None = None
+
+    def begin_page(self) -> None:
+        self._page_last = None
+
+    def observe(self, node: JSON, what: str, *, closed_at: dt.datetime | None = None) -> None:
+        if self._since is None:
+            return
+        raw = node.get("updatedAt")
+        if raw is None:
+            self._monotonic = False
+            self._page_last = None
+            return
+        ts = utc_timestamp(raw, what)
+        if self._prev is not None and ts > self._prev:
+            self._monotonic = False
+        if closed_at is not None and ts < closed_at:
+            self._monotonic = False
+        self._prev = ts
+        self._page_last = ts
+
+    def can_stop(self) -> bool:
+        return (
+            self._monotonic
+            and self._since is not None
+            and self._page_last is not None
+            and self._page_last.date() < self._since
+        )
 
 
 _LABELS = "labels(first: 20) { totalCount pageInfo { hasNextPage endCursor } nodes { name } }"
@@ -304,15 +340,22 @@ def _content_from_node(node: JSON, repo: str, typename: str) -> Content:
     if raw_state is None:
         raise MalformedDataError(f"{typename} state of {repo}: expected OPEN, CLOSED or MERGED")
     merged = node.get("merged")
-    if merged is not None and not isinstance(merged, bool):
+    if merged is not None and type(merged) is not bool:
         raise MalformedDataError(f"{typename} of {repo}: merged is {type(merged).__name__}, not a boolean")
+    if kind == "pr":
+        raw_draft = node.get("isDraft")
+        if type(raw_draft) is not bool:
+            raise MalformedDataError(f"{typename} of {repo}: isDraft is {type(raw_draft).__name__}, not a boolean")
+        draft = raw_draft
+    else:
+        draft = False
     state = "merged" if merged is True else raw_state
     labels = tuple(str(label["name"]) for label in (node.get("labels") or {}).get("nodes") or [] if label)
     return Content(
         str(node["id"]),
         kind,
         state,
-        bool(node.get("isDraft")),
+        draft,
         _closed_at(node.get("closedAt"), f"a {typename} closedAt of {repo}"),
         whole_number(node["number"], f"a {typename} number of {repo}"),
         repo,
@@ -559,16 +602,22 @@ def list_repo_work(client: Client, repo: Repository, *, closed_since: dt.date | 
         return
     since_iso = closed_since.isoformat()
     for doc, key, typename in ((Q_CLOSED_ISSUES, "issues", "Issue"), (Q_CLOSED_PULLS, "pullRequests", "PullRequest")):
+        window = DescendingWindow(closed_since)
         for page in client.pages(doc, variables, ("repository", key), ISSUE_KEYS):
-            last_updated: str | None = None
+            window.begin_page()
             for node in page["nodes"]:
                 content = parse(node, typename)
-                last_updated = updated_day(node, f"a {typename} updatedAt of {repo.full_name}")
+                closed_ts = (
+                    utc_timestamp(content.closed_at, f"a {typename} closedAt of {repo.full_name}")
+                    if content.closed_at is not None
+                    else None
+                )
+                window.observe(node, f"a {typename} updatedAt of {repo.full_name}", closed_at=closed_ts)
                 if content.closed_day and content.closed_day >= since_iso:
                     yield content
-            # Both queries order by UPDATED_AT DESC; updatedAt >= closedAt, so once the page ends before
-            # `since_iso` no later page can contain an item closed on or after `since_iso`.
-            if last_updated is not None and last_updated < since_iso:
+            # Both queries order by UPDATED_AT DESC; stop early only when observed updatedAt values
+            # remain monotonically non-increasing (and >= closedAt) and this page ends before closed_since.
+            if window.can_stop():
                 break
 
 

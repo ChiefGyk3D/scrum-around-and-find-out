@@ -14,7 +14,7 @@ import re
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client
-from safo.items import _canonical_repo, map_repos, updated_day
+from safo.items import DescendingWindow, _canonical_repo, map_repos
 from safo.schema import Board, Repository
 from safo.values import utc_timestamp, whole_number
 
@@ -82,7 +82,6 @@ def unthreatened_issues(client: Client, board: Board, today: dt.date) -> tuple[l
         since = today - dt.timedelta(days=days) if days else None
     except OverflowError:
         since = dt.date.min
-    since_iso = since.isoformat() if since is not None else None
     exempt = {r.lower() for r in rule.exempt_repos}
     repos = [r for r in board.repositories if r.full_name.lower() not in exempt]
 
@@ -92,26 +91,29 @@ def unthreatened_issues(client: Client, board: Board, today: dt.date) -> tuple[l
         # Query OPEN without early-stop (old open issues still count), then CLOSED with `updatedAt < since`
         # early-stop when a closed window is configured.
         passes: list[tuple[list[str], bool]] = [(["OPEN"], False)]
-        if since_iso is not None:
+        if since is not None:
             passes.append((["CLOSED"], True))
         try:
             for states, allow_early_stop in passes:
                 variables: JSON = {"owner": repo.owner, "name": repo.name, "label": rule.label, "states": states}
+                window = DescendingWindow(since if allow_early_stop else None)
                 for page in client.pages(Q_THREAT_ISSUES, variables, ("repository", "issues"), ("number", "state")):
-                    last_updated: str | None = None
+                    window.begin_page()
                     for node in page["nodes"]:
                         state = node.get("state")
                         if state not in ("OPEN", "CLOSED"):
                             raise MalformedDataError(f"an issue of {repo.full_name}: state is missing or malformed")
                         number = whole_number(node.get("number"), f"an issue number of {repo.full_name}")
-                        if allow_early_stop:
-                            last_updated = updated_day(node, f"an issue updatedAt of {repo.full_name}")
                         if state == "CLOSED":
                             if since is None:
                                 continue  # no closed-work window configured: closed issues are outside scope
                             closed = utc_timestamp(node.get("closedAt"), f"an issue closedAt of {repo.full_name}")
+                            if allow_early_stop:
+                                window.observe(node, f"an issue updatedAt of {repo.full_name}", closed_at=closed)
                             if closed.date() < since:
                                 continue  # closed before the window: history, not a finding
+                        elif allow_early_stop:
+                            window.observe(node, f"an issue updatedAt of {repo.full_name}")
                         body = node.get("body")
                         if body is not None and not isinstance(body, str):
                             raise MalformedDataError(f"issue {repo.full_name}#{number}: the body is not text")
@@ -122,12 +124,7 @@ def unthreatened_issues(client: Client, board: Board, today: dt.date) -> tuple[l
                             if key not in seen:
                                 seen.add(key)
                                 repo_found.append((f"{name}#{number}", why))
-                    if (
-                        allow_early_stop
-                        and since_iso is not None
-                        and last_updated is not None
-                        and last_updated < since_iso
-                    ):
+                    if window.can_stop():
                         break
         except NotFoundError:
             return [], repo.full_name

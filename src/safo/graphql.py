@@ -340,6 +340,51 @@ class Client:
             raise unknown("the mutation's payload was null")
         return data
 
+    def _scrub(self, text: str) -> str:
+        return text.replace(self._token, "[REDACTED]") if self._token else text
+
+    def _scrub_value(self, value: Any) -> Any:
+        if not self._token:
+            return value
+        if isinstance(value, str):
+            return value.replace(self._token, "[REDACTED]")
+        if not isinstance(value, (list, dict)):
+            return value
+        root: Any = [] if isinstance(value, list) else {}
+        stack: list[tuple[Any, Any]] = [(value, root)]
+        while stack:
+            src, dst = stack.pop()
+            if isinstance(src, list):
+                for item in src:
+                    if isinstance(item, str):
+                        dst.append(item.replace(self._token, "[REDACTED]"))
+                    elif isinstance(item, list):
+                        child_list: list[Any] = []
+                        dst.append(child_list)
+                        stack.append((item, child_list))
+                    elif isinstance(item, dict):
+                        child_dict: dict[Any, Any] = {}
+                        dst.append(child_dict)
+                        stack.append((item, child_dict))
+                    else:
+                        dst.append(item)
+            else:
+                for k, v in src.items():
+                    key = k.replace(self._token, "[REDACTED]") if isinstance(k, str) else k
+                    if isinstance(v, str):
+                        dst[key] = v.replace(self._token, "[REDACTED]")
+                    elif isinstance(v, list):
+                        child_list = []
+                        dst[key] = child_list
+                        stack.append((v, child_list))
+                    elif isinstance(v, dict):
+                        child_dict = {}
+                        dst[key] = child_dict
+                        stack.append((v, child_dict))
+                    else:
+                        dst[key] = v
+        return root
+
     def _unknown(
         self,
         op: str,
@@ -355,10 +400,10 @@ class Client:
             "re-read state before retrying, do not simply resend it"
         )
         return UnknownOutcomeError(
-            message.replace(self._token, "***") if self._token else message,
+            self._scrub(message),
             cause,
-            data=data,
-            errors=errors,
+            data=self._scrub_value(data),
+            errors=self._scrub_value(errors),
             status=status,
         )
 
@@ -441,7 +486,9 @@ class Client:
                     raise ApiError(f"GitHub answered {op} with data that is not an object: {type(data).__name__}")
                 return data
             types = {str(e.get("type", "")) for e in errors}
-            message = "; ".join(str(e.get("message", e)) for e in errors)
+            message = self._scrub("; ".join(str(e.get("message", e)) for e in errors))
+            scrubbed_errors = self._scrub_value(errors)
+            scrubbed_data = self._scrub_value(body.get("data"))
             if "INSUFFICIENT_SCOPES" in types:
                 raise AuthError(
                     f"{op}: the token lacks a scope the query needs ({message}); for `gh` run "
@@ -453,8 +500,8 @@ class Client:
                 self._sleep(wait)
                 continue
             if types == {"NOT_FOUND"}:
-                raise NotFoundError(f"{op}: {message}", errors, body.get("data"))
-            raise ApiError(f"GitHub rejected {op}: {message}", errors, body.get("data"))
+                raise NotFoundError(f"{op}: {message}", scrubbed_errors, scrubbed_data)
+            raise ApiError(f"GitHub rejected {op}: {message}", scrubbed_errors, scrubbed_data)
         raise ApiError(f"GitHub kept failing {op}")  # pragma: no cover - the loop always returns or raises
 
     def _uses_proxy(self) -> bool:

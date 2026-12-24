@@ -170,10 +170,12 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
     else:
         items = list_board_items(ctx.client, board, live)
         work, unreachable = collect_work(ctx.client, board, ctx.today)
-    if len(items) < live.items_total:
-        # Listing lag or a cut-short walk: the cards we did not see could be anything, so never "clean".
+    if len(items) != live.items_total:
+        # Listing lag, a cut-short walk, or a contradictory count (more cards listed than totalCount):
+        # the board read is inconsistent, so never report "clean".
         findings.unknown.append(
-            f"read {len(items)} of {live.items_total} board items; the rest were not listed, so the audit is incomplete"
+            f"read {len(items)} of {live.items_total} board items; the count does not match the listing, "
+            "so the audit is incomplete"
         )
     _add_unknown_repos(findings, unreachable)
     for item in items:

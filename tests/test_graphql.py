@@ -869,3 +869,30 @@ def test_query_with_null_or_empty_errors_list_succeeds(fake: FakeGitHub, client:
     payload = json.dumps({"data": {"ok": True}, "errors": ok_errors})
     fake.faults.append(Fault(200, {}, payload, times=1, op="CleanErrors"))
     assert client.execute("query CleanErrors { ok }") == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("INTERNAL", ApiError),
+        ("NOT_FOUND", ApiError),
+        ("INSUFFICIENT_SCOPES", AuthError),
+    ],
+)
+def test_graphql_error_redacts_bearer_token(fake: FakeGitHub, kind: str, expected: type[Exception]) -> None:
+    secret = "ghp_SUPERSECRETTOKEN987654321"
+    fake.token = secret
+    c = Client(secret, fake.url, sleep=lambda _s: None)
+
+    def leaky_error(f: FakeGitHub, v: dict[str, object]) -> dict[str, object]:
+        raise GqlError(kind, f"Upstream echoed token {secret} in error", {"echo": secret})
+
+    fake.handlers["LeakyQuery"] = leaky_error
+    with pytest.raises(expected) as caught:
+        c.execute("query LeakyQuery { x }")
+    err = caught.value
+    assert secret not in str(err)
+    assert "[REDACTED]" in str(err)
+    if isinstance(err, ApiError):
+        assert secret not in json.dumps(err.errors)
+        assert secret not in json.dumps(err.data)
