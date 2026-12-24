@@ -7,15 +7,20 @@ an exception, and a dry run sends no mutation at all.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import http.client
 import json
 import math
 import re
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
@@ -37,6 +42,9 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _OPERATION = re.compile(r"^\s*(query|mutation)\s+(\w+)")
 MAX_PAGES = 1000
 MAX_BODY = 32 * 1024 * 1024  # an answer bigger than this is refused unread: json.loads on it could exhaust memory
+MAX_POOL_CONNS = 8
+POOL_IDLE_TTL = 30.0
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def operation_name(document: str) -> str:
@@ -61,11 +69,28 @@ def _is_mutation_robust(document: str) -> bool:
     return match is not None and match.group(1) == "mutation"
 
 
-def _check_url(url: str) -> None:
+def _check_url(url: str) -> urllib.parse.SplitResult:
+    if _CTRL.search(url):
+        raise ConfigError(f"GraphQL URL {url!r} contains control characters")
     parts = urllib.parse.urlsplit(url)
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ConfigError(f"GraphQL URL {url!r} has an invalid port") from None
+    if parts.username is not None or parts.password is not None or not parts.hostname:
+        raise ConfigError(f"GraphQL URL {url!r} must name a host with no userinfo")
     if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK):
-        return
+        return parts
     raise ConfigError(f"GraphQL URL {url!r} must be https (plain http is accepted for loopback only)")
+
+
+def _close_pool(pool: collections.deque[tuple[http.client.HTTPConnection, float]], lock: threading.Lock) -> None:
+    with lock:
+        conns = [conn for conn, _ in pool]
+        pool.clear()
+    for conn in conns:
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            conn.close()
 
 
 class _Transport(Exception):
@@ -184,9 +209,13 @@ class Client:
         timeout: float = 60.0,
         out: TextIO | None = None,
     ) -> None:
-        _check_url(url)
+        parts = _check_url(url)
         self._token = token
         self._url = url
+        self._scheme = parts.scheme
+        self._host = parts.hostname or ""
+        self._port = parts.port
+        self._target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         self.dry_run = dry_run
         self._sleep = sleep
         self._max_attempts = max_attempts
@@ -195,9 +224,29 @@ class Client:
         self._out = out or sys.stdout
         self.skipped = 0
         self.requests = 0
+        self._lock = threading.Lock()
+        self._throttle_until = 0.0
+        self._pool_lock = threading.Lock()
+        self._pool: collections.deque[tuple[http.client.HTTPConnection, float]] = collections.deque()
+        self._ssl_context: ssl.SSLContext | None = None
+        if self._scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._ssl_context = ctx
+        self._finalizer = weakref.finalize(self, _close_pool, self._pool, self._pool_lock)
 
     def __repr__(self) -> str:
         return f"Client(url={self._url!r}, dry_run={self.dry_run})"
+
+    def close(self) -> None:
+        """Close all idle keep-alive connections held in the pool."""
+        _close_pool(self._pool, self._pool_lock)
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     # -- one request ---------------------------------------------------------
 
@@ -211,9 +260,10 @@ class Client:
         variables = dict(variables or {})
         if _is_mutation_robust(document):
             if self.dry_run:
-                self.skipped += 1
-                shown = json.dumps(variables, sort_keys=True, default=str)
-                output.write(self._out, f"dry run: would {op} {shown}")
+                with self._lock:
+                    self.skipped += 1
+                    shown = json.dumps(variables, sort_keys=True, default=str)
+                    output.write(self._out, f"dry run: would {op} {shown}")
                 return dry_result or {}
             return self._mutate(op, self._payload(document, variables, op))
         return self._query(op, self._payload(document, variables, op))
@@ -234,14 +284,15 @@ class Client:
     def _mutate(self, op: str, payload: bytes) -> JSON:
         for attempt in range(1, self._max_attempts + 1):
             try:
-                status, headers, raw = self._post(payload)
+                status, headers, raw = self._post(payload, reuse_connection=False)
             except _Transport as err:
                 if err.before_send:
                     raise ApiError(f"could not reach GitHub for {op}: {err.error.__class__.__name__}") from None
                 raise self._unknown(op, "the connection failed after the request was sent", cause=err.error) from None
             except ApiError as err:  # refused unread (too large, malformed framing): the request had gone out
                 raise self._unknown(op, str(err), cause=err) from None
-            self.requests += 1
+            with self._lock:
+                self.requests += 1
             if status == 401:
                 raise AuthError(f"GitHub refused the token (401) on {op}")
             if status in (403, 429):
@@ -313,17 +364,35 @@ class Client:
 
     # -- queries: read-only, so safe to retry -----------------------------------
 
+    def _pause_for_shared_throttle(self) -> None:
+        if self._sleep is not time.sleep:
+            return
+        with self._lock:
+            remaining = self._throttle_until - time.monotonic()
+        if remaining > 0:
+            self._sleep(min(remaining, self._max_wait))
+
+    def _record_throttle(self, wait: float) -> None:
+        if self._sleep is not time.sleep or wait <= 0:
+            return
+        until = time.monotonic() + min(wait, self._max_wait)
+        with self._lock:
+            if until > self._throttle_until:
+                self._throttle_until = until
+
     def _query(self, op: str, payload: bytes) -> JSON:
         for attempt in range(1, self._max_attempts + 1):
             last = attempt == self._max_attempts
+            self._pause_for_shared_throttle()
             try:
-                status, headers, raw = self._post(payload)
+                status, headers, raw = self._post(payload, reuse_connection=True)
             except _Transport as err:
                 if last:
                     raise ApiError(f"could not reach GitHub for {op}: {err.error.__class__.__name__}") from None
                 self._sleep(min(self._max_wait, 2.0**attempt))
                 continue
-            self.requests += 1
+            with self._lock:
+                self.requests += 1
             if status == 401:
                 raise AuthError(f"GitHub refused the token (401) on {op}")
             if status in (403, 429):
@@ -335,6 +404,7 @@ class Client:
                     )
                 if last or wait > self._max_wait:
                     raise RateLimitedError(f"{op}: still rate limited after {attempt} attempts")
+                self._record_throttle(wait)
                 self._sleep(wait)
                 continue
             if status in (500, 502, 503, 504):
@@ -354,9 +424,13 @@ class Client:
                 raise ApiError(f"GitHub answered {op} with a body that is not text") from None
             if not isinstance(body, dict):
                 raise ApiError(f"GitHub answered {op} with non-object JSON: {type(body).__name__}")
-            errors: list[dict[str, Any]] = body.get("errors") or []
-            if not isinstance(errors, list) or not all(isinstance(e, dict) for e in errors):
-                raise ApiError(f"GitHub answered {op} with errors that are not a list of objects")
+            raw_errors = body.get("errors")
+            if raw_errors is None:
+                errors: list[dict[str, Any]] = []
+            elif not isinstance(raw_errors, list) or not all(isinstance(e, dict) for e in raw_errors):
+                raise MalformedDataError(f"GitHub answered {op} with errors that are not a list of objects")
+            else:
+                errors = raw_errors
             if not errors:
                 if "data" not in body:
                     raise ApiError(f"GitHub answered {op} with neither errors nor data")
@@ -374,15 +448,110 @@ class Client:
                     "`gh auth refresh -s project`, for an App grant the Projects permission"
                 )
             if "RATE_LIMITED" in types and not last:
-                self._sleep(min(self._max_wait, 30.0 * attempt))
+                wait = min(self._max_wait, 30.0 * attempt)
+                self._record_throttle(wait)
+                self._sleep(wait)
                 continue
             if types == {"NOT_FOUND"}:
                 raise NotFoundError(f"{op}: {message}", errors, body.get("data"))
             raise ApiError(f"GitHub rejected {op}: {message}", errors, body.get("data"))
         raise ApiError(f"GitHub kept failing {op}")  # pragma: no cover - the loop always returns or raises
 
-    def _post(self, payload: bytes) -> tuple[int, Mapping[str, str], bytes]:
+    def _uses_proxy(self) -> bool:
+        proxies = urllib.request.getproxies()
+        if self._scheme not in proxies:
+            return False
+        return not urllib.request.proxy_bypass(self._host)
+
+    def _new_conn(self, state: _Connected) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+
+            class TrackingHTTPS(http.client.HTTPSConnection):
+                def connect(self) -> None:
+                    super().connect()
+                    state.done = True
+
+            return TrackingHTTPS(self._host, self._port, timeout=self._timeout, context=self._ssl_context)
+
+        class TrackingHTTP(http.client.HTTPConnection):
+            def connect(self) -> None:
+                super().connect()
+                state.done = True
+
+        return TrackingHTTP(self._host, self._port, timeout=self._timeout)
+
+    def _pop_conn(self) -> http.client.HTTPConnection | None:
+        now = time.monotonic()
+        expired: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            while self._pool:
+                conn, ts = self._pool.pop()
+                if now - ts <= POOL_IDLE_TTL and conn.sock is not None:
+                    chosen = conn
+                    break
+                expired.append(conn)
+        for conn in expired:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
+        return chosen
+
+    def _push_conn(self, conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                conn.close()
+            return
+        with self._pool_lock:
+            if len(self._pool) < MAX_POOL_CONNS:
+                self._pool.append((conn, time.monotonic()))
+                return
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            conn.close()
+
+    def _post_pooled(self, payload: bytes) -> tuple[int, Mapping[str, str], bytes]:
+        """One read-only POST with bounded HTTP/1.1 keep-alive connection reuse (never follows redirects)."""
+        headers_out = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": f"safo/{__version__}",
+            "Connection": "keep-alive",
+        }
+        for _ in range(2):
+            conn = self._pop_conn()
+            reused = conn is not None
+            connected = _Connected()
+            if conn is None:
+                conn = self._new_conn(connected)
+            else:
+                connected.done = True
+            reusable = False
+            try:
+                conn.request("POST", self._target, body=payload, headers=headers_out)
+                resp = conn.getresponse()
+                headers = _lower(resp.headers.items())
+                raw = _read(resp)
+                status = resp.status
+                conn_tokens = {tok.strip().lower() for tok in headers.get("connection", "").split(",")}
+                reusable = not resp.will_close and resp.version == 11 and "close" not in conn_tokens and resp.isclosed()
+                return status, headers, raw
+            except (OSError, http.client.HTTPException) as err:
+                reusable = False
+                if reused:
+                    continue  # idle keep-alive socket closed by server: retry once on a fresh connection
+                raise _Transport(err, before_send=not connected.done) from None
+            finally:
+                if reusable:
+                    self._push_conn(conn)
+                else:
+                    with contextlib.suppress(OSError, http.client.HTTPException):
+                        conn.close()
+        raise _Transport(http.client.RemoteDisconnected("connection closed"), before_send=False)  # pragma: no cover
+
+    def _post(self, payload: bytes, *, reuse_connection: bool = False) -> tuple[int, Mapping[str, str], bytes]:
         """One POST. A transport failure is raised as _Transport, saying whether any byte was sent."""
+        if reuse_connection and not self._uses_proxy():
+            return self._post_pooled(payload)
         request = urllib.request.Request(  # noqa: S310 - _check_url allows https or loopback only
             self._url,
             data=payload,

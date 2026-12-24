@@ -266,11 +266,88 @@ def test_the_checks_that_already_existed_still_fire(fake: FakeGitHub, client: Cl
 
 
 def test_a_malformed_presence_answer_cannot_be_read_as_clean(fake: FakeGitHub, client: Client) -> None:
+    from safo.coverage import read_tracked
+    from safo.live import load_live
+
     board, project = build_world(fake, full_board())
     fake.add_item(project, fake.add_content("acme/widgets", "Issue", 1), **CARD)
-    fake.handlers["TrackedItems"] = lambda f, v: {"node": {"items": f.connection([{"id": "x"}], v)}}
+    from fakegh.reads import project_items
+
+    def drop_t0(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = project_items(f, v)
+        for node in data["node"]["items"]["nodes"]:
+            node.pop("t0", None)
+        return data
+
+    fake.handlers["ProjectItems"] = drop_t0
     with pytest.raises(MalformedDataError, match="was not sent"):
         run_audit(fake, client, board)
+
+    fake.handlers.pop("ProjectItems")
+    fake.handlers["TrackedItems"] = lambda f, v: {"node": {"items": f.connection([{"id": "x"}], v)}}
+    live = load_live(client, board.project)
+    with pytest.raises(MalformedDataError, match="was not sent"):
+        read_tracked(client, board, live)
+
+
+def test_audit_folds_tracked_fields_into_project_items_without_second_board_walk(
+    fake: FakeGitHub, client: Client
+) -> None:
+    board = with_tracking(full_board(), Tracking(effort_exempt_kinds=("Bug",)))
+    board, project = build_world(fake, board)
+    exempt = fake.add_content("acme/widgets", "Issue", 1)
+    missing = fake.add_content("acme/widgets", "Issue", 2)
+    fake.add_item(project, exempt, **CARD, Kind="Bug", Epic="E1")
+    fake.add_item(project, missing, **CARD, Kind="Feature")
+    code, text = run_audit(fake, client, board)
+    assert code == 1
+    assert "TrackedItems" not in fake.requests
+    assert fake.requests.count("ProjectItems") == 1
+    assert "MISSING Effort on acme/widgets#1" not in text
+    assert "MISSING Epic on acme/widgets#2" in text and "MISSING Effort on acme/widgets#2" in text
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        {},
+        {"__typename": ""},
+        {"__typename": "   "},
+        {"__typename": None},
+        {"__typename": 42},
+        {"__typename": "ProjectV2ItemFieldSingleSelectValue"},
+        {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": ""},
+        {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": None},
+    ],
+)
+def test_empty_or_malformed_tracked_object_is_rejected_not_counted_as_present(
+    fake: FakeGitHub, client: Client, bad_value: dict[str, Any]
+) -> None:
+    from fakegh.reads import project_items
+    from safo.coverage import read_tracked
+    from safo.live import load_live
+
+    board = with_tracking(full_board(), Tracking(effort_exempt_kinds=("Bug",)))
+    board, project = build_world(fake, board)
+    fake.add_item(project, fake.add_content("acme/widgets", "Issue", 1), **CARD, Kind="Bug", Epic="E1", Effort="1")
+
+    def corrupt_t0(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = project_items(f, v)
+        for node in data["node"]["items"]["nodes"]:
+            node["t0"] = bad_value
+        return data
+
+    fake.handlers["ProjectItems"] = corrupt_t0
+    with pytest.raises(MalformedDataError, match="no valid"):
+        run_audit(fake, client, board)
+
+    fake.handlers.pop("ProjectItems")
+    fake.handlers["TrackedItems"] = lambda f, v: {
+        "node": {"items": f.connection([{"id": "x", "t0": bad_value, "t1": None, "t2": None}], v)}
+    }
+    live = load_live(client, board.project)
+    with pytest.raises(MalformedDataError, match="no valid"):
+        read_tracked(client, board, live)
 
 
 # -- board.yaml --------------------------------------------------------------------------------------------

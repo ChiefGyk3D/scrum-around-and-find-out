@@ -706,3 +706,166 @@ def test_mutate_returns_requires_an_id_at_the_path(fake: FakeGitHub, client: Cli
         mutate(client, doc, {"input": "x"}, returns=("touchThing", "thing"))
     fake.handlers["Touch"] = lambda f, v: {"touchThing": {"thing": {"id": "T1"}}}
     assert mutate(client, doc, {"input": "x"}, returns=("touchThing", "thing"))["touchThing"]["thing"]["id"] == "T1"
+
+
+def test_queries_reuse_http11_keep_alive_connection_and_mutations_use_fresh_connection() -> None:
+    """Read-only queries reuse a persistent HTTP/1.1 keep-alive socket; mutations always open a fresh socket."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    accepted = 0
+    lock = threading.Lock()
+
+    class CountingServer(ThreadingHTTPServer):
+        def get_request(self) -> Any:
+            nonlocal accepted
+            req = super().get_request()
+            with lock:
+                accepted += 1
+            return req
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            op = body.get("operationName")
+            if op == "AddItem":
+                payload = json.dumps({"data": {"addItem": {"id": "ITEM_1"}}}).encode()
+            else:
+                payload = json.dumps({"data": {"viewer": {"login": "octocat"}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    try:
+        with Client("t", url, sleep=lambda _s: None) as c:
+            for _ in range(5):
+                assert c.execute("query Viewer { viewer { login } }") == {"viewer": {"login": "octocat"}}
+            assert accepted == 1, "5 sequential queries should reuse one HTTP/1.1 keep-alive connection"
+            # Mutations must NEVER reuse the pooled socket so before_send certainty stays exact.
+            assert c.execute(ADD, {"p": "PVT_1"}) == {"addItem": {"id": "ITEM_1"}}
+            assert accepted == 2
+        assert len(c._pool) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_query_recovers_transparently_when_idle_keep_alive_socket_closes() -> None:
+    """If the server closes an idle keep-alive socket, the next query recovers on a fresh socket without sleeping."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            nonlocal calls
+            calls += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            payload = json.dumps({"data": {"ok": calls}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            if calls == 1:
+                # Server drops the socket right after sending an HTTP/1.1 keep-alive response.
+                self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    waits: list[float] = []
+    try:
+        with Client("t", url, sleep=waits.append) as c:
+            assert c.execute("query Ping { ok }") == {"ok": 1}
+            assert c.execute("query Ping { ok }") == {"ok": 2}
+        assert waits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_malformed_framing_on_keep_alive_connection_discards_socket() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            raw = b"HTTP/1.1 200 OK\r\nContent-Length: +10\r\n\r\n0123456789"
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/graphql"
+    try:
+        with Client("t", url, sleep=lambda _s: None) as c:
+            with pytest.raises(ApiError, match="framing"):
+                c.execute("query Bad { x }")
+            assert len(c._pool) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://user:pass@api.github.com/graphql",
+        "https://api.github.com/graphql\r\nX-Injected: 1",
+        "https:///graphql",
+        "https://api.github.com:badport/graphql",
+    ],
+)
+def test_url_with_userinfo_bad_port_or_control_chars_is_refused(bad_url: str) -> None:
+    with pytest.raises(ConfigError):
+        Client("t", bad_url)
+
+
+@pytest.mark.parametrize("bad_errors", [{}, "", 0, False, "oops", ["not-an-object"], [None]])
+def test_query_with_malformed_errors_field_raises_malformed_data_error(
+    fake: FakeGitHub, client: Client, bad_errors: Any
+) -> None:
+    from safo.errors import MalformedDataError
+
+    payload = json.dumps({"data": {"ok": True}, "errors": bad_errors})
+    fake.faults.append(Fault(200, {}, payload, times=1, op="BadErrors"))
+    with pytest.raises(MalformedDataError, match="errors that are not a list of objects"):
+        client.execute("query BadErrors { ok }")
+
+
+@pytest.mark.parametrize("ok_errors", [None, []])
+def test_query_with_null_or_empty_errors_list_succeeds(fake: FakeGitHub, client: Client, ok_errors: Any) -> None:
+    payload = json.dumps({"data": {"ok": True}, "errors": ok_errors})
+    fake.faults.append(Fault(200, {}, payload, times=1, op="CleanErrors"))
+    assert client.execute("query CleanErrors { ok }") == {"ok": True}

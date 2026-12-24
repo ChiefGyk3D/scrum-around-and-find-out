@@ -44,7 +44,8 @@ from typing import Any
 from safo import output
 from safo.errors import ApiError, AuthError, MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client
-from safo.schema import LOGIN, REPO_NAME, Board
+from safo.items import map_repos
+from safo.schema import LOGIN, REPO_NAME, Board, Repository
 
 GITHUB_ACTIONS_APP_ID = 15368  # the default for rules.gate_check_app_id
 
@@ -706,14 +707,14 @@ def gate_findings(client: Client, board: Board) -> tuple[list[str], list[str], l
         return [], [], ["NO-GATE (all repositories): the gate check is not configured, rules.gate_check is empty"]
     exempt = {x.lower() for x in rules.gate_exempt_repos}
     admins = {x.lower() for x in rules.gate_admin_exempt_repos}
-    drift: list[str] = []
-    unknown: list[str] = []
-    notes: list[str] = []
-    for repo in board.repositories:
+
+    def check_one(repo: Repository) -> tuple[list[str], list[str], list[str]]:
         name = repo.full_name
         if name.lower() in exempt:
-            notes.append(f"NO-GATE {name}: exempt by rules.gate_exempt_repos (not evaluated)")
-            continue
+            return [], [], [f"NO-GATE {name}: exempt by rules.gate_exempt_repos (not evaluated)"]
+        r_drift: list[str] = []
+        r_unknown: list[str] = []
+        r_notes: list[str] = []
         try:
             result = judge_repository(
                 read_repository(client, name),
@@ -724,40 +725,51 @@ def gate_findings(client: Client, board: Board) -> tuple[list[str], list[str], l
                 app_id=rules.gate_check_app_id,
             )
         except NotFoundError:
-            unknown.append(
+            r_unknown.append(
                 f"NO-GATE {name}: the repository cannot be read with this token (is the App installed on it?)"
             )
-            continue
+            return r_drift, r_unknown, r_notes
         except MalformedDataError as err:
-            unknown.append(_s(f"NO-GATE {name}: could not read the default branch's protection ({err})"))
-            continue
+            r_unknown.append(_s(f"NO-GATE {name}: could not read the default branch's protection ({err})"))
+            return r_drift, r_unknown, r_notes
         except (AuthError, ApiError) as err:
-            unknown.append(_s(f"NO-GATE {name}: could not read the default branch's protection ({err}); {NEEDS_ADMIN}"))
-            continue
+            r_unknown.append(
+                _s(f"NO-GATE {name}: could not read the default branch's protection ({err}); {NEEDS_ADMIN}")
+            )
+            return r_drift, r_unknown, r_notes
         except Exception:  # one repository's odd answer must not crash the audit or skip the others
-            unknown.append(f"NO-GATE {name}: could not read the default branch's protection (unexpected answer)")
-            continue
+            r_unknown.append(f"NO-GATE {name}: could not read the default branch's protection (unexpected answer)")
+            return r_drift, r_unknown, r_notes
         if result.unknown:
-            unknown.append(_s(f"NO-GATE {name}: {result.unknown}"))
+            r_unknown.append(_s(f"NO-GATE {name}: {result.unknown}"))
         if result.note:
-            notes.append(_s(f"NO-GATE {name}: {result.note}"))
+            r_notes.append(_s(f"NO-GATE {name}: {result.note}"))
         if result.admins_open and not result.problems:
             why = (
                 "rules.gate_require_admin_enforced is off"
                 if not rules.gate_require_admin_enforced
                 else "accepted by rules.gate_admin_exempt_repos"
             )
-            notes.append(f"NO-GATE {name}: gated for everyone except administrators ({why})")
+            r_notes.append(f"NO-GATE {name}: gated for everyone except administrators ({why})")
         if result.app_pinned_only and not result.problems:
             who = (
                 "the Actions app"
                 if rules.gate_check_app_id == GITHUB_ACTIONS_APP_ID
                 else f"app {rules.gate_check_app_id}"
             )
-            notes.append(
+            r_notes.append(
                 f"NO-GATE {name}: required check is pinned to {who}, which every workflow in the repository can use; "
                 "see docs/no-hidden-work.md"
             )
         if result.problems:
-            drift.append(_s(f"NO-GATE {name}: default branch {result.branch!r} {' and '.join(result.problems)}"))
+            r_drift.append(_s(f"NO-GATE {name}: default branch {result.branch!r} {' and '.join(result.problems)}"))
+        return r_drift, r_unknown, r_notes
+
+    drift: list[str] = []
+    unknown: list[str] = []
+    notes: list[str] = []
+    for r_drift, r_unknown, r_notes in map_repos(client, board.repositories, check_one):
+        drift.extend(r_drift)
+        unknown.extend(r_unknown)
+        notes.extend(r_notes)
     return drift, unknown, notes

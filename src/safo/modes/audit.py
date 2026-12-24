@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from safo.context import Context
-from safo.coverage import card_findings, not_configured, read_tracked, unlinked_pulls
+from safo.coverage import card_findings, not_configured, read_tracked, tracked_from_items, unlinked_pulls
 from safo.errors import EXIT_DRIFT, EXIT_OK, EXIT_UNKNOWN, ConfigError, MalformedDataError, NotFoundError
 from safo.gate import gate_findings
+from safo.graphql import Client
 from safo.items import ItemState, collect_work, list_board_items
 from safo.live import LiveBoard, LiveField, load_live
 from safo.localusage import local_usage as local_usage
@@ -20,6 +23,8 @@ from safo.plan import build_plan
 from safo.schema import Board, Field
 from safo.threatmodel import unthreatened_issues
 from safo.values import iso_day
+
+_DEFAULT_COLLECT_WORK = collect_work
 
 
 @dataclass
@@ -99,18 +104,30 @@ def compare_structure(board: Board, live: LiveBoard, out: Findings) -> None:
             out.notes.append(f"view {name!r} exists on the project but not in board.yaml")
 
 
+def _add_unknown_repos(out: Findings, names: Sequence[str]) -> None:
+    seen = set(out.unknown)
+    for name in names:
+        line = f"repository {name} cannot be read with this token (is the App installed on it?)"
+        if line not in seen:
+            out.unknown.append(line)
+            seen.add(line)
+
+
 def check_tracking(ctx: Context, board: Board, live: LiveBoard, items: list[ItemState], out: Findings) -> None:
     """The no-hidden-work checks: a linked issue on every pull request, a threat-model line on every AI-surface
     issue, and Kind, Epic, Effort and Area on every card.
 
-    An unreadable repository is already reported as UNKNOWN by `collect_work`, so it is not repeated here.
+    Any repository unreadable during pull-request or threat-model checks is recorded as UNKNOWN so audit fails closed.
     """
-    unlinked, _ = unlinked_pulls(ctx.client, board, ctx.today)
+    unlinked, unlinked_unreachable = unlinked_pulls(ctx.client, board, ctx.today)
     out.drift += [f"PULL {name} has no linked issue (add `Refs #n` or `Closes #n`)" for name in unlinked]
-    threats, _ = unthreatened_issues(ctx.client, board, ctx.today)
+    _add_unknown_repos(out, unlinked_unreachable)
+    threats, threat_unreachable = unthreatened_issues(ctx.client, board, ctx.today)
     out.drift += [f"THREAT {name} is labeled {board.rules.threat_model.label!r} and {why}" for name, why in threats]
+    _add_unknown_repos(out, threat_unreachable)
     repos = {r.full_name.lower(): r for r in board.repositories}
-    held = read_tracked(ctx.client, board, live)
+    folded = tracked_from_items(board, items)
+    held = folded if folded is not None else read_tracked(ctx.client, board, live)
     out.drift += card_findings(board, items, held, repos)
     out.notes += not_configured(board)
     if board.rules.tracking.exempt_authors:
@@ -141,15 +158,24 @@ def run(ctx: Context, args: argparse.Namespace) -> int:
         ctx.say(f"UNKNOWN {err}")
         return EXIT_UNKNOWN
     compare_structure(board, live, findings)
-    items = list_board_items(ctx.client, board, live)
-    work, unreachable = collect_work(ctx.client, board, ctx.today)
+    if isinstance(ctx.client, Client) and len(board.repositories) > 0:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            items_fut = pool.submit(list_board_items, ctx.client, board, live)
+            if collect_work is _DEFAULT_COLLECT_WORK:
+                work_fut = pool.submit(collect_work, ctx.client, board, ctx.today, max_workers=3)
+            else:
+                work_fut = pool.submit(collect_work, ctx.client, board, ctx.today)
+            items = items_fut.result()
+            work, unreachable = work_fut.result()
+    else:
+        items = list_board_items(ctx.client, board, live)
+        work, unreachable = collect_work(ctx.client, board, ctx.today)
     if len(items) < live.items_total:
         # Listing lag or a cut-short walk: the cards we did not see could be anything, so never "clean".
         findings.unknown.append(
             f"read {len(items)} of {live.items_total} board items; the rest were not listed, so the audit is incomplete"
         )
-    for name in unreachable:
-        findings.unknown.append(f"repository {name} cannot be read with this token (is the App installed on it?)")
+    _add_unknown_repos(findings, unreachable)
     for item in items:
         if item.content is None and item.content_type != "DraftIssue":
             findings.unknown.append(f"card {item.id} has inaccessible content")

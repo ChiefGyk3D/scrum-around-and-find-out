@@ -360,3 +360,292 @@ def test_a_non_boolean_has_next_page_is_unknown_not_the_last_page(fake: FakeGitH
     }
     code, text = run_audit(fake, client)
     assert code == 2 and "hasNextPage" in text
+
+
+def test_closed_work_pagination_stops_early_when_updated_at_is_older_than_since(
+    fake: FakeGitHub, client: Client
+) -> None:
+    from dataclasses import replace
+
+    from world import load_test_board
+
+    fake.page_size = 2
+    board = load_test_board()
+    board = replace(
+        board,
+        repositories=(board.repositories[0],),
+        rules=replace(board.rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    # Ordered newest-to-oldest (matching UPDATED_AT DESC): 1 recent, 5 old across 3 pages.
+    fake.add_content("acme/widgets", "Issue", 1, state="CLOSED", closed_at="2026-10-05T00:00:00Z")
+    for n in range(2, 7):
+        fake.add_content("acme/widgets", "Issue", n, state="CLOSED", closed_at="2026-01-01T00:00:00Z")
+    fake.add_content("acme/widgets", "PullRequest", 11, state="MERGED", closed_at="2026-10-05T00:00:00Z")
+    for n in range(12, 17):
+        fake.add_content("acme/widgets", "PullRequest", n, state="MERGED", closed_at="2026-01-01T00:00:00Z")
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    text = out.getvalue()
+    assert code == 1
+    assert "ADD acme/widgets#1 -> Done, Core" in text and "ADD acme/widgets#11 -> Done, Core" in text
+    assert "#2 " not in text and "#12 " not in text
+    # Page 1 already ends with an item updated before `since`, so pages 2 and 3 are never requested.
+    assert fake.requests.count("RepoClosedIssues") == 1
+    assert fake.requests.count("RepoClosedPulls") == 1
+
+
+def test_unlinked_pulls_skips_merged_when_window_zero_and_keeps_old_open_prs(fake: FakeGitHub, client: Client) -> None:
+    from dataclasses import replace
+
+    from world import load_test_board
+
+    fake.page_size = 2
+    board = replace(load_test_board(), repositories=(load_test_board().repositories[0],))
+    _, project = build_world(fake, board)
+    # Old open PR (updated months ago) + 5 old merged PRs. With add_closed_days=0, only OPEN is fetched.
+    old_open = fake.add_content(
+        "acme/widgets", "PullRequest", 1, state="OPEN", updated_at="2025-01-01T00:00:00Z", body="no link"
+    )
+    fake.add_item(project, old_open, Status="In progress", Area="Core", Priority="P2 later")
+    for n in range(2, 7):
+        fake.add_content(
+            "acme/widgets", "PullRequest", n, state="MERGED", closed_at="2026-01-01T00:00:00Z", body="no link"
+        )
+    ctx, out = make_context(fake, board, client)
+    assert run(ctx, argparse.Namespace()) == 1
+    assert "PULL acme/widgets#1 has no linked issue" in out.getvalue()
+    assert fake.requests.count("RepoPullRefs") == 1
+
+    # With add_closed_days=7, OPEN finds the old open PR and MERGED stops early after page 1.
+    fake.requests.clear()
+    board_window = replace(board, rules=replace(board.rules, add_closed_days=7))
+    recent = fake.add_content(
+        "acme/widgets", "PullRequest", 20, state="MERGED", closed_at="2026-10-05T00:00:00Z", body="no link"
+    )
+    # Insert newest merged PR at the front (UPDATED_AT DESC).
+    fake.repos["acme/widgets"].contents.remove(recent)
+    fake.repos["acme/widgets"].contents.insert(0, recent)
+    fake.add_item(project, recent, Status="Done", Area="Core", Priority="P2 later", Done_on="2026-10-05")
+    ctx2, out2 = make_context(fake, board_window, client)
+    assert run(ctx2, argparse.Namespace()) == 1
+    text2 = out2.getvalue()
+    assert "PULL acme/widgets#1 has no linked issue" in text2
+    assert "PULL acme/widgets#20 has no linked issue" in text2
+    assert "#2 has no linked" not in text2
+    # 1 page for OPEN + 1 page for MERGED (stopped early before pages 2-3 of old merged PRs).
+    assert fake.requests.count("RepoPullRefs") == 2
+
+
+def test_threat_issues_preserves_old_open_and_stops_early_on_old_closed(fake: FakeGitHub, client: Client) -> None:
+    from dataclasses import replace
+
+    from safo.schema import ThreatModel
+    from world import load_test_board
+
+    fake.page_size = 2
+    base = load_test_board()
+    board = replace(
+        base,
+        repositories=(base.repositories[0],),
+        rules=replace(base.rules, add_closed_days=7, threat_model=ThreatModel("ai-surface", ())),
+    )
+    _, project = build_world(fake, board)
+    old_open = fake.add_content(
+        "acme/widgets", "Issue", 1, state="OPEN", updated_at="2025-01-01T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    fake.add_item(project, old_open, Status="Backlog", Area="Core", Priority="P2 later")
+    recent_closed = fake.add_content(
+        "acme/widgets", "Issue", 2, state="CLOSED", closed_at="2026-10-05T00:00:00Z", labels=["ai-surface"], body=""
+    )
+    fake.add_item(project, recent_closed, Status="Done", Area="Core", Priority="P2 later", Done_on="2026-10-05")
+    for n in range(3, 8):
+        fake.add_content(
+            "acme/widgets", "Issue", n, state="CLOSED", closed_at="2026-01-01T00:00:00Z", labels=["ai-surface"], body=""
+        )
+    ctx, out = make_context(fake, board, client)
+    assert run(ctx, argparse.Namespace()) == 1
+    text = out.getvalue()
+    assert "THREAT acme/widgets#1" in text and "THREAT acme/widgets#2" in text
+    assert "THREAT acme/widgets#3" not in text
+    # 1 page for OPEN + 1 page for CLOSED (stopped early before pages 2-3 of old closed issues).
+    assert fake.requests.count("RepoThreatIssues") == 2
+
+
+def test_malformed_updated_at_fails_closed(fake: FakeGitHub, client: Client) -> None:
+    from dataclasses import replace
+
+    from safo.errors import MalformedDataError
+    from world import load_test_board
+
+    board = replace(
+        load_test_board(),
+        repositories=(load_test_board().repositories[0],),
+        rules=replace(load_test_board().rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    fake.add_content(
+        "acme/widgets",
+        "Issue",
+        1,
+        state="CLOSED",
+        closed_at="2026-10-05T00:00:00Z",
+        updated_at="not-a-timestamp",
+    )
+    ctx, _ = make_context(fake, board, client)
+    with pytest.raises(MalformedDataError, match="updatedAt"):
+        run(ctx, argparse.Namespace())
+
+
+def test_concurrent_multi_repo_audit_preserves_deterministic_repository_order(fake: FakeGitHub, client: Client) -> None:
+    from dataclasses import replace
+
+    from safo.schema import Repository
+    from world import load_test_board
+
+    base = load_test_board()
+    repos = tuple(Repository("acme", f"repo-{i}", "Core", ()) for i in range(6))
+    board = replace(base, repositories=repos)
+    build_world(fake, board)
+    for i, r in enumerate(repos, start=1):
+        fake.add_content(r.full_name, "Issue", i, f"Bug {i}")
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    assert code == 1
+    add_lines = [line for line in out.getvalue().splitlines() if line.startswith("DRIFT   ADD acme/repo-")]
+    assert [line.split()[2] for line in add_lines] == [f"acme/repo-{i}#{i + 1}" for i in range(6)]
+
+
+@pytest.mark.parametrize("failing_op", ["RepoPullRefs", "RepoThreatIssues"])
+def test_unreadable_repo_in_pull_or_threat_check_is_reported_as_unknown(
+    fake: FakeGitHub, client: Client, failing_op: str
+) -> None:
+    from dataclasses import replace
+
+    from fakegh.core import GqlError
+    from safo.schema import ThreatModel
+    from world import load_test_board
+
+    base = load_test_board()
+    board = replace(
+        base,
+        repositories=(base.repositories[0],),
+        rules=replace(base.rules, threat_model=ThreatModel("ai-surface", ())),
+    )
+    build_world(fake, board)
+
+    def raise_not_found(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        raise GqlError(
+            "NOT_FOUND",
+            f"Could not resolve to a Repository with the name '{v['owner']}/{v['name']}'.",
+            {"repository": None},
+        )
+
+    fake.handlers[failing_op] = raise_not_found
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    text = out.getvalue()
+    assert code == 2
+    assert "UNKNOWN repository acme/widgets cannot be read with this token" in text
+    assert text.splitlines()[-1] != "clean"
+
+
+@pytest.mark.parametrize("bad_closed_at", [None, 123, "", "not-a-timestamp", "2026-10-05", "2026-13-45T00:00:00Z"])
+def test_merged_pr_with_malformed_closed_at_fails_closed(fake: FakeGitHub, client: Client, bad_closed_at: Any) -> None:
+    from dataclasses import replace
+
+    from safo.errors import MalformedDataError
+    from world import load_test_board
+
+    base = load_test_board()
+    board = replace(
+        base,
+        repositories=(base.repositories[0],),
+        rules=replace(base.rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+
+    def pulls(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        if "MERGED" not in (v.get("states") or []):
+            return {"repository": {"pullRequests": f.connection([], v)}}
+        row = {
+            "id": "PR_BAD",
+            "number": 9,
+            "state": "MERGED",
+            "merged": True,
+            "closedAt": bad_closed_at,
+            "updatedAt": "2026-10-05T00:00:00Z",
+            "body": "",
+            "author": None,
+            "repository": {"nameWithOwner": "acme/widgets"},
+            "closingIssuesReferences": {"totalCount": 0},
+        }
+        return {"repository": {"pullRequests": f.connection([row], v)}}
+
+    fake.handlers["RepoPullRefs"] = pulls
+    ctx, _ = make_context(fake, board, client)
+    with pytest.raises(MalformedDataError, match="closedAt"):
+        run(ctx, argparse.Namespace())
+
+
+@pytest.mark.parametrize("bad_closed_at", [None, 123, "", "not-a-timestamp", "2026-10-05"])
+def test_closed_threat_issue_with_malformed_closed_at_fails_closed(
+    fake: FakeGitHub, client: Client, bad_closed_at: Any
+) -> None:
+    from dataclasses import replace
+
+    from safo.errors import MalformedDataError
+    from safo.schema import ThreatModel
+    from world import load_test_board
+
+    base = load_test_board()
+    board = replace(
+        base,
+        repositories=(base.repositories[0],),
+        rules=replace(base.rules, add_closed_days=7, threat_model=ThreatModel("ai-surface", ())),
+    )
+    build_world(fake, board)
+
+    def threats(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        if "CLOSED" not in (v.get("states") or []):
+            return {"repository": {"issues": f.connection([], v)}}
+        row = {
+            "number": 9,
+            "state": "CLOSED",
+            "closedAt": bad_closed_at,
+            "updatedAt": "2026-10-05T00:00:00Z",
+            "body": "",
+            "repository": {"nameWithOwner": "acme/widgets"},
+        }
+        return {"repository": {"issues": f.connection([row], v)}}
+
+    fake.handlers["RepoThreatIssues"] = threats
+    ctx, _ = make_context(fake, board, client)
+    with pytest.raises(MalformedDataError, match="closedAt"):
+        run(ctx, argparse.Namespace())
+
+
+def test_duplicate_board_item_id_fails_closed_even_when_row_count_matches_total(
+    fake: FakeGitHub, client: Client
+) -> None:
+    from fakegh.reads import project_items
+    from safo.errors import MalformedDataError
+
+    _, project = build_world(fake)
+    first = fake.add_content("acme/widgets", "Issue", 1)
+    second = fake.add_content("acme/widgets", "Issue", 2, state="CLOSED", closed_at="2026-10-05T00:00:00Z")
+    fake.add_item(project, first, Status="Backlog", Area="Core", Priority="P2 later")
+    fake.add_item(project, second, Status="In progress", Area="Core", Priority="P2 later")
+
+    def duplicated(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = project_items(f, v)
+        nodes = data["node"]["items"]["nodes"]
+        assert len(nodes) == 2
+        data["node"]["items"]["nodes"] = [nodes[0], nodes[0]]
+        return data
+
+    fake.handlers["ProjectItems"] = duplicated
+    with pytest.raises(MalformedDataError, match="listed twice"):
+        run_audit(fake, client)
+    code, out, err = _cli_audit(fake, client)
+    assert code == 2 and "clean" not in out.splitlines() and "listed twice" in err

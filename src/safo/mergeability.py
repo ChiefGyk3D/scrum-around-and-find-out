@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 
 from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import Client
-from safo.items import _canonical_repo
-from safo.schema import Board
+from safo.items import _canonical_repo, map_repos
+from safo.schema import Board, Repository
 from safo.values import whole_number
 
 Q_PULL_MERGEABLE = """query RepoPullMergeable($owner: String!, $name: String!, $endCursor: String) {
@@ -55,8 +55,8 @@ def _enum(node: dict[str, object], key: str, allowed: set[str], what: str) -> st
 
 
 def read_mergeability(client: Client, board: Board) -> Mergeability:
-    out = Mergeability()
-    for repo in board.repositories:
+    def read_one(repo: Repository) -> Mergeability:
+        part = Mergeability()
         variables = {"owner": repo.owner, "name": repo.name}
         try:
             for node in client.nodes(Q_PULL_MERGEABLE, variables, ("repository", "pullRequests"), ("number", "state")):
@@ -64,15 +64,25 @@ def read_mergeability(client: Client, board: Board) -> Mergeability:
                 label = f"{name}#{whole_number(node.get('number'), f'a pull request number of {repo.full_name}')}"
                 mergeable = _enum(node, "mergeable", MERGEABLE, f"pull request {label}")
                 state = _enum(node, "mergeStateStatus", STATES, f"pull request {label}")
-                out.open += 1
+                part.open += 1
                 if mergeable == "CONFLICTING":
-                    out.conflicting.append(label)
+                    part.conflicting.append(label)
                 elif mergeable in (None, "UNKNOWN"):
-                    out.uncomputed += 1
+                    part.uncomputed += 1
                 elif state == "BEHIND":
-                    out.behind.append(label)
+                    part.behind.append(label)
         except NotFoundError:
-            out.unreadable.append(repo.full_name)  # `collect_work` already reports it as UNKNOWN
+            part.unreadable.append(repo.full_name)  # `collect_work` already reports it as UNKNOWN
         except MalformedDataError as err:
-            out.malformed.append(f"{repo.full_name}: {err}")
+            part.malformed.append(f"{repo.full_name}: {err}")
+        return part
+
+    out = Mergeability()
+    for part in map_repos(client, board.repositories, read_one):
+        out.open += part.open
+        out.conflicting.extend(part.conflicting)
+        out.behind.extend(part.behind)
+        out.uncomputed += part.uncomputed
+        out.unreadable.extend(part.unreadable)
+        out.malformed.extend(part.malformed)
     return out
