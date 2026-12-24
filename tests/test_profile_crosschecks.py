@@ -28,9 +28,9 @@ def test_a_shape_that_prefers_the_agent_is_an_error_and_one_that_falls_back_to_i
     profile(d, "codex")["must_not_get"] = [{"shape": "research", "evidence": LESSON}]  # prefer: [codex]
     rejects(d, r"must_not_get\[0\]\.shape: shape 'research' prefers codex")
     d = doc()
-    profile(d, "codex")["must_not_get"] = [{"shape": "integration-code", "evidence": LESSON}]  # fallback: [codex]
+    profile(d, "codex")["must_not_get"] = [{"shape": "prose-in-voice", "evidence": LESSON}]  # fallback: [codex]
     parsed = parse_agents(d)
-    assert any("integration-code" in w and "codex" in w and "must_not_get" in w for w in parsed.warnings)
+    assert any("prose-in-voice" in w and "codex" in w and "must_not_get" in w for w in parsed.warnings)
     d = doc()
     profile(d, "codex")["must_not_get"] = [{"shape": "ops-runbook", "evidence": LESSON}]
     assert parse_agents(d).warnings == ()

@@ -45,7 +45,7 @@ def test_the_state_and_config_directories_are_made_private_whatever_the_umask(
 def test_a_group_or_world_writable_state_folder_degrades_the_guard_visibly_and_is_not_used(
     _private_home: Path, bad: int
 ) -> None:
-    set_probe(_private_home, reachable=True)
+    set_probe(_private_home, reachable=True, repo=None)
     state_folder(_private_home).chmod(bad)
     code, out, _ = guard(_private_home)
     data = json.loads(out)

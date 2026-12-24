@@ -66,7 +66,7 @@ def test_local_run_never_asks_the_shared_endpoint_for_another_model(_private_hom
             "--agents", str(agents), "--log", str(tmp_path / "o.jsonl"), home=_private_home,
         )  # fmt: skip
         assert code == 1 and a.generates == []
-        assert "could evict a protected one" in out and "hand it to claude-haiku instead (nothing was sent)" in out
+        assert "could evict a protected one" in out and "hand it to antigravity instead (nothing was sent)" in out
         code, out, _ = cli(
             "local", "run", "--shape", "ci-log-summary", "--prompt-file", str(prompt), "--num-ctx", "65536",
             "--agents", str(agents), "--log", str(tmp_path / "o.jsonl"), home=_private_home,
@@ -84,7 +84,7 @@ def test_local_run_when_the_endpoint_goes_away_mid_task_names_the_fallback(_priv
         a.drop_generate = True
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         code, out, _ = local_run("ci-log-summary", prompt, agents, tmp_path / "o.jsonl", _private_home)
-    assert code == 1 and "stopped answering" in out and "hand it to claude-haiku instead" in out
+    assert code == 1 and "stopped answering" in out and "hand it to antigravity instead" in out
     assert not (tmp_path / "o.jsonl").exists(), "a failed request is not an outcome"
 
 

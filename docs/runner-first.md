@@ -18,8 +18,10 @@ Runner-first checks (issue: OWNER/REPO#N):
 - Command: ra-remote [--timeout SECS] [--cpus N] [--memory Ng] [--visual] [--py V] [--no-deps] [--fetch RELPATH]...
   [--fetch-to DIR] [--plan] WORKTREE -- COMMAND...
   Try `ra-remote --plan WORKTREE -- COMMAND...` first: it prints what would be sent and connects nowhere.
-- The worktree must be under ~/.local/share/reach-around-dev (or another folder ra-remote allows) and be a PUBLIC
-  checkout. Private repos, the instance repo, the brand repo and lead notes never go to the runner; run those locally.
+- The worktree must be under ~/.local/share/reach-around-dev (or another folder ra-remote allows) and be either a PUBLIC
+  checkout or a private repository explicitly permitted on the runner's allow list (since the runner is local to the
+  owner's private network, offloading allowed private repos saves hosted CI cost whenever the runner is reachable).
+  Denylisted repos (the instance repo, brand repo, dotfiles, and lead notes) always stay local.
 - A runner-only failure is a lead to confirm in CI, not a verdict. CI stays the judge.
 - Check a draft with: safo-runner-check --strict --brief brief.md
 ```

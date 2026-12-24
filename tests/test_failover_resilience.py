@@ -1346,6 +1346,7 @@ with open(log_path, "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": sys.argv[1:]}) + "\\n")
 PY
 for a in "$@"; do
+  if [ "$a" = "--probe" ]; then echo "backend=laptop state=ready"; exit 0; fi
   if [ "$a" = "--plan" ]; then echo "PLAN would send"; exit 0; fi
 done
 if printf '%s\\n' "$@" | grep -qx safo-probe; then
@@ -1478,7 +1479,9 @@ def test_heavy_preflight_sustained_unreachable_stops_after_retry_and_offers_loca
     assert "remote test suite ok" not in cap.out
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     probe_rows = [r for r in rows if "safo-probe" in r["argv"]]
-    run_rows = [r for r in rows if "safo-probe" not in r["argv"] and "--plan" not in r["argv"]]
+    run_rows = [
+        r for r in rows if "safo-probe" not in r["argv"] and "--plan" not in r["argv"] and "--probe" not in r["argv"]
+    ]
     assert len(probe_rows) == 2
     assert run_rows == []
 

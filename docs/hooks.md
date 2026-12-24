@@ -71,15 +71,29 @@ step you run yourself after the release (`safo hooks install`, then `safo hooks 
 
 1. **An explicit, known model.** A brief with no `model` is flagged (`no-model`). A model counts as explicit only when it
    is an exact id or model name of an agent in `agents.yaml` (or a full `claude-<family>-<version>` id of one). `inherit`,
-   any unrecognised name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
-   `unknown-model` unless token approval is enabled and the approval token is in the brief; in `block` mode that is a denial. The log
+   any unrecognized name and a fork with no model resolve to a parent model the hook cannot see, so they are flagged as
+   `unknown-model` even with an approval token. In `block` mode the guard denies the dispatch. The log
    records the model as `unknown`, never the value that was sent.
 2. **The approval token.** A known model that `agents.yaml` marks `approval_required` needs `hooks.approval_token` in the
    brief, found however it is cased or wrapped. Put it there only with the maintainer's recorded OK. **The token is a
    speed bump against accidents, not proof of the maintainer's approval**: it travels in model-written text, so a
    prompt-injected model, or any quoted source material, can forge it. `block` mode therefore does not prove a human said
    yes; it only makes forgetting visible.
-3. **A local step or a reason for none** is required while the local model is reachable. During a fresh confirmed outage, text classes require `local-llm: n/a - outage` followed by an ISO 8601 timestamp with a timezone; code work still requires a reason. When probe state is unknown or stale, the local-step rule stands down and no outage exception is recorded. The decision log records accepted outage exceptions as a boolean, and the log reader rejects non-boolean values. This records the exception and does not grant approval for a workaround.
+3. **Name a local step or explain why you skipped it.** Keep private, sensitive, or unclassified material on `llm-local`.
+   External dispatch requires a trusted `public` or `internal` classification at the dispatch boundary (via `--data-class`
+   on wrappers/CLI or `repos:<owner/repo>.data_class` in `agents.yaml`); absence fails closed as `local-only` even in warn mode.
+   A brief marked `data-class: private` or `data-class: sensitive`, or carrying secret shapes or configured private terms,
+   also blocks external dispatch even in warn mode.
+   Start a separate line with `local-llm: llm-local` or `local-llm: safo local run` to name a local step; any negation or
+   skip instruction anywhere in the step statement invalidates it.
+   A local step in a cloud brief can refer to work on local files. Keep the material itself out of that brief.
+   For non-sensitive tasks, use a specific reason such as `local-llm: n/a - quality: architecture specification`,
+   `local-llm: n/a - mechanical: one-line correction` or `local-llm: n/a - code and implementation work`.
+   Put the reason on the same line as the dash. Blank reasons fail.
+   A deliberate quality or mechanical choice never counts as an outage. For text work displaced by a fresh
+   confirmed outage, use a line like `local-llm: n/a - outage 2026-12-18T15:00:00Z`. The log records
+   `outage_exception` as a boolean. This grants no workaround approval. Code still needs a reason.
+   With stale or unknown probe state the guard skips the missing-step check and grants no outage exception.
 4. **No hidden work.** A brief carries a line of its own, `issue: owner/repo#N` or `issue: KEY-N`, naming an issue that
    exists and is open (`no-issue`, `issue-unusable`, `issue-unverified`). A GitHub issue is checked over REST with a read-only
    `gh api repos/OWNER/REPO/issues/N` (its own rate-limit counter), then `gh issue view` (GraphQL) only if REST gave no

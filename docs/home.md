@@ -65,6 +65,8 @@ small team of AI agents (Claude, Codex, Copilot) under one human maintainer, wit
 - [safo-agy-run](agy-run.md): headless Antigravity workers on the Gemini and 3P Sonnet quota pools, for any lead, with fixed classes and the same checks as codex-run.
 - [Key approval UX](key-approval-ux.md): `safo-key-ux`, single-step YubiKey approval UX with firmware 5.8 CTAP 2.3 preference and `<5.8` FIDO2 fallback.
 - [Podman isolation](podman-isolation.md): `safo-podman-check` and Tier-2 rootless Podman worker isolation for untrusted and high-risk runs.
+- [Tier-2 Podman worker isolation threat model](podman-threat-model.md): living OWASP Threat Dragon v2 threat model (`P01`-`P14`) with CIA, STRIDE, MITRE ATT&CK, and MITRE ATLAS traceability.
+- [Tier-2 Podman Stage 2 architecture](podman-stage2-architecture.md): implementation specification for Phases 2B-2D (hardened OCI image, host auth/egress broker, opt-in runner wiring, and rollback contract).
 - [The orchestrator](orchestrator.md): the lead is a project manager and never waits; the 2026-10-25 incident and the monitor-agent brief.
 - [Dispatch guard exemptions](exemptions.md): owner-signed exemptions for known guard false positives, one rule and scope each, 30 days at most.
 - [Sprint plan](sprint-plan.md): plan sprint work with board metadata.

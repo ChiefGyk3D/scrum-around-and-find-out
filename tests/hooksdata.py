@@ -17,7 +17,7 @@ from agentsdata import agents_dict
 from meterdata import NOW
 from safo.agentsfile import load_agents, parse_agents
 from safo.cli import main
-from safo.hooks import attempt_path, state_path
+from safo.hooks import attempt_path, bind_repo, state_path
 from safo.modes import hooks as hooks_mode
 
 GUARD_KEY = "GUARD_TIMEOUT_SECONDS"  # by name: the module imports it, so it is not an exported attribute
@@ -71,12 +71,18 @@ def hooks(
     return code, out.getvalue(), err.getvalue()
 
 
+DEFAULT_PUBLIC_REPO = "test/public"
+
+
 def agents_file(
     path: Path, a_url: str = "http://127.0.0.1:9", b_url: str = "http://127.0.0.1:9", **hooks_over: Any
 ) -> Path:
     data = agents_dict(a_url, b_url)
     # Default probe_retries=0 in test fixtures so unrelated tests probing closed loopback ports fail fast.
     data["hooks"] = {"probe_retries": 0, **data.get("hooks", {}), **hooks_over}
+    repos = dict(data.get("repos") or {})
+    repos.setdefault(DEFAULT_PUBLIC_REPO, {"stage": "development", "data_class": "public"})
+    data["repos"] = repos
     path.write_text(yaml.safe_dump(data))
     path.chmod(0o600)  # a user's private file: a profile-bearing agents file must not be group or world writable
     return path
@@ -103,7 +109,7 @@ def assert_allow_output(out: str) -> None:
 
 def dispatch(
     model: str | None = "sonnet",
-    prompt: str = "Summarise it. safo local run --shape ci-log-summary",
+    prompt: str = "Summarize it.\nlocal-llm: safo local run --shape ci-log-summary",
     *,
     tracked: bool = True,
     **extra: Any,
@@ -128,22 +134,34 @@ def state_folder(home: Path) -> Path:
 
 
 def probe_file(home: Path, agents: Path | None = None, session: str = "session-a") -> Path:
-    if agents:
+    if agents is not None:
         doc = load_agents(agents)
     else:
         data = agents_dict()
         data["hooks"] = {"probe_retries": 0, **data.get("hooks", {})}
+        repos = dict(data.get("repos") or {})
+        repos.setdefault(DEFAULT_PUBLIC_REPO, {"stage": "development", "data_class": "public"})
+        data["repos"] = repos
         doc = parse_agents(data)
     return state_path(state_folder(home), session, doc)
 
 
 def set_probe(
-    home: Path, *, reachable: bool = True, age: float = 60.0, agents: Path | None = None, session: str = "session-a"
+    home: Path,
+    *,
+    reachable: bool = True,
+    age: float = 60.0,
+    agents: Path | None = None,
+    session: str = "session-a",
+    repo: str | None = DEFAULT_PUBLIC_REPO,
 ) -> None:
     folder = state_folder(home)
     folder.mkdir(parents=True, exist_ok=True)
     state = {"ts": NOW.timestamp() - age, "reachable": reachable, "endpoints": []}
-    probe_file(home, agents, session).write_text(json.dumps(state))
+    pfile = probe_file(home, agents, session)
+    pfile.write_text(json.dumps(state))
+    if repo is not None:
+        bind_repo(pfile, repo, "startup")
 
 
 def block_reprobe(home: Path, agents: Path | None = None, age: float = 1.0) -> None:

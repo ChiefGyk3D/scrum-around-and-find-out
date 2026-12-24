@@ -2486,7 +2486,7 @@ def test_digest_block_is_logged_when_the_model_call_fails(env: Env) -> None:
 
 
 def test_validator_rejection_is_logged_with_a_code_and_counts_only(env: Env) -> None:
-    (env.dir / "llm.reply").write_text("Body with an em dash — and 10.0.0.5 inside.")
+    (env.dir / "llm.reply").write_text("Body with an em dash \u2014 and 10.0.0.5 inside.")
     code, _, _ = env.run(["comment", "--number", "7", "--repo", "o/r", "--post-without-review", "a short prompt"])
     assert code == localdraft.EXIT_REFUSED
     (row,) = events(env)

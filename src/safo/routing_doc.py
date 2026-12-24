@@ -16,7 +16,11 @@ FINAL_ROUTING_TABLE = """## Routing table
 
 Use `class: live-host` only for work that needs network access, a live host, or a real install. Keep ordinary code work in its usual class. `live-host` routes to Claude (C) in every pace mode and never reaches the cyber tier.
 
-Screening evidence below is from five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
+For current implementation and review routes use the Antigravity and Codex assignments above.
+
+### Historical screening results
+
+The following recommendations describe the earlier Claude Code setup. Screening used five briefs per cell. The pace column is a manual lead policy, not an enforced route: `safo route` does not read Claude pace and evaluates only the `agents.yaml` thresholds, so the lead applies this column. It says what changes when Claude weekly pace (used percent divided by elapsed percent) is 0.9x or higher; the lead leans further above 1.0x. Codex uses the Pro plan's weekly quota only; OpenAI prices and quota use were not measured.
 
 | Task class | Recommended | Fallback | Pace rule (0.9x or higher) | Evidence |
 |---|---|---|---|---|
@@ -34,7 +38,7 @@ Screening evidence below is from five briefs per cell. The pace column is a manu
 ## Model coverage notes
 
 - Haiku: cheap edits, text fallback; price in F04.
-- Sonnet: default implementer, reviewer, lead; 98% of recent turns [F03]; viable for voice with the no-hashtag line.
+- Sonnet was the implementer, reviewer and lead in the sample, with 98% of recent turns [F03]; viable for voice with the no-hashtag line.
 - Opus and Fable: not benchmarked, owner-gated per use, for more complicated projects only, with a named project and reason; list prices about 2x and 4x Sonnet per token [F04].
 - Astra: implementer and voice candidate, passed 5/5, won 2 voice briefs; no daybreak tier.
 - Sol: passed 5/5 implementer; never won voice; no daybreak tier here.

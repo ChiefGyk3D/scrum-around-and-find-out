@@ -25,7 +25,16 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
 
 
 def go(w: World) -> int:
-    argv = ["--class", "review", "--prompt-file", str(w.prompt), "--worktree", str(w.worktree)]
+    argv = [
+        "--class",
+        "review",
+        "--data-class",
+        "public",
+        "--prompt-file",
+        str(w.prompt),
+        "--worktree",
+        str(w.worktree),
+    ]
     return codexrun.main(argv, env=w.env, home=str(w.home))
 
 
