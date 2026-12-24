@@ -19,7 +19,6 @@ import json
 import math
 import os
 import re
-import selectors
 import socket
 import subprocess
 import sys
@@ -28,7 +27,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-# Replaced by a test: no test performs a DNS lookup.
+# Test-only override: no test performs a live DNS lookup; production leaves this None.
 resolver: Callable[..., Any] | None = None
 _SYSTEM_GETADDRINFO = socket.getaddrinfo
 
@@ -56,6 +55,7 @@ _RESOLVE_MAX_SLOTS = 16
 _RESOLVE_SLOTS = threading.BoundedSemaphore(_RESOLVE_MAX_SLOTS)
 _EXPIRED_POLL_SECONDS = 0.05
 _MAX_RESOLVE_HOST_BYTES = 1024
+_MAX_RESOLVE_REQUEST_BYTES = 2048
 _MAX_RESOLVE_OUTPUT_BYTES = 256 * 1024
 _REAP_TIMEOUT_SECONDS = 5.0
 _RESOLVER_HELPER = """\
@@ -244,16 +244,22 @@ def _resolve_subprocess(
     expired: Callable[[], bool] | None,
 ) -> list[Any]:
     """Run system `socket.getaddrinfo` in an isolated helper subprocess that is killed and reaped on timeout."""
+    if not isinstance(host, str):
+        raise TypeError("host must be a string")
     if "\x00" in host:
         raise ValueError("embedded null character")
     if len(host.encode("utf-8")) > _MAX_RESOLVE_HOST_BYTES:
         raise socket.gaierror(socket.EAI_NONAME, "name too long")
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise socket.gaierror(socket.EAI_SERVICE, "invalid port")
     payload = json.dumps({"host": host, "port": port}).encode("utf-8")
+    if len(payload) > _MAX_RESOLVE_REQUEST_BYTES:
+        raise socket.gaierror(socket.EAI_NONAME, "name too long")
 
     if not _RESOLVE_SLOTS.acquire(blocking=False):
         raise TimeoutError("too many pending name resolutions")
     proc: subprocess.Popen[bytes] | None = None
-    sel: selectors.BaseSelector | None = None
+    reader: threading.Thread | None = None
     reaped = False
     try:
         wall_start = time.monotonic()
@@ -270,7 +276,7 @@ def _resolve_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            start_new_session=True,
+            start_new_session=(os.name == "posix"),
         )
         stdin = proc.stdin
         stdout = proc.stdout
@@ -285,13 +291,33 @@ def _resolve_subprocess(
             with contextlib.suppress(OSError):
                 stdin.close()
 
-        stdout_fd = stdout.fileno()
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(stdout_fd, False)
-        sel = selectors.DefaultSelector()
-        sel.register(stdout, selectors.EVENT_READ)
+        reader_done = threading.Event()
         chunks: list[bytes] = []
-        total = 0
+        reader_error: list[BaseException] = []
+        oversized = False
+
+        def read_stdout() -> None:
+            nonlocal oversized
+            total = 0
+            try:
+                while True:
+                    chunk = stdout.read(min(8192, _MAX_RESOLVE_OUTPUT_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > _MAX_RESOLVE_OUTPUT_BYTES:
+                        oversized = True
+                        break
+            except BaseException as exc:  # relay unexpected pipe read error
+                reader_error.append(exc)
+            finally:
+                reader_done.set()
+
+        thread = threading.Thread(target=read_stdout, daemon=True)
+        thread.start()
+        reader = thread
+
         while True:
             budget = _remaining_resolve_budget(
                 wall_start=wall_start,
@@ -301,18 +327,12 @@ def _resolve_subprocess(
                 expired=expired,
             )
             step = min(budget, _EXPIRED_POLL_SECONDS) if expired is not None else budget
-            if not sel.select(step):
-                continue
-            try:
-                chunk = os.read(stdout_fd, min(8192, _MAX_RESOLVE_OUTPUT_BYTES + 1 - total))
-            except BlockingIOError:
-                continue
-            if not chunk:
+            if reader_done.wait(step):
                 break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > _MAX_RESOLVE_OUTPUT_BYTES:
-                raise OSError("name resolution response exceeded limit")
+        if oversized:
+            raise OSError("name resolution response exceeded limit")
+        if reader_error:
+            raise reader_error[0]
 
         while True:
             wait_budget = _remaining_resolve_budget(
@@ -340,15 +360,10 @@ def _resolve_subprocess(
             raise OSError("name resolution helper failed")
         return _decode_resolver_output(b"".join(chunks))
     finally:
-        if sel is not None:
-            sel.close()
         if proc is not None:
             if proc.stdin is not None:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
             if not reaped:
                 reaped = proc.poll() is not None
             if not reaped:
@@ -359,7 +374,14 @@ def _resolve_subprocess(
                     reaped = True
                 except subprocess.TimeoutExpired:
                     reaped = proc.poll() is not None
-            if reaped:
+            reader_finished = True
+            if reader is not None:
+                reader.join(timeout=_REAP_TIMEOUT_SECONDS)
+                reader_finished = not reader.is_alive()
+            if proc.stdout is not None and reader_finished:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            if reaped and reader_finished:
                 _RESOLVE_SLOTS.release()
         else:
             _RESOLVE_SLOTS.release()
@@ -426,8 +448,9 @@ def _resolve_bounded(
 ) -> list[Any]:
     """Run a name lookup bounded by `deadline` or `timeout` and capped in concurrency.
 
-    System `socket.getaddrinfo` runs in a killable, reapable isolated subprocess so timed-out lookups release their
-    slot without leaking workers. Non-system test or custom resolvers run in a bounded daemon thread.
+    System `socket.getaddrinfo` runs in a killable, reapable isolated subprocess (read cross-platform via a bounded
+    stdout reader thread, with no selector registration on pipes) so timed-out lookups release their slot without
+    leaking workers. Test-only `netguard.resolver` and monkeypatched resolvers run in a bounded daemon thread.
     """
     if deadline is not None:
         if not math.isfinite(deadline):

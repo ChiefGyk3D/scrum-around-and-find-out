@@ -447,3 +447,46 @@ def test_real_subprocess_helper_resolves_loopback_and_rejects_invalid_hosts(no_f
             clock=time.monotonic,
             expired=None,
         )
+
+
+def test_subprocess_resolver_rejects_invalid_and_oversized_ports_before_spawning(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    import subprocess
+
+    spawned = False
+
+    def fail_popen(*args: Any, **kwargs: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not spawn for invalid port inputs")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    bad_ports: list[Any] = [-1, 65536, True, "8" * 100_000]
+    for bad_port in bad_ports:
+        with pytest.raises(socket.gaierror, match="invalid port"):
+            netguard._resolve_subprocess(
+                "fast.lan",
+                bad_port,
+                wall_budget=1.0,
+                deadline=None,
+                clock=time.monotonic,
+                expired=None,
+            )
+    assert not spawned
+
+
+def test_subprocess_resolver_does_not_depend_on_pipe_selectors(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    """Subprocess stdout reading must stay cross-platform (never register pipes on selectors)."""
+    import selectors
+
+    def fail_selector(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("pipe selectors unsupported")
+
+    monkeypatch.setattr(selectors, "DefaultSelector", fail_selector)
+    monkeypatch.setattr(netguard, "resolver", None)
+    monkeypatch.setattr(socket, "getaddrinfo", netguard._SYSTEM_GETADDRINFO)
+    monkeypatch.setattr(netguard, "_RESOLVER_HELPER", _OFFLINE_STUB_HELPER)
+    assert netguard.validated_addresses("fast.lan", 11434, local_only=True, timeout=5.0) == ["127.0.0.1"]
