@@ -25,7 +25,7 @@ quotes are plain text. In order it:
 3. makes, or reuses, a detached checkout of that exact commit under the allowed folder, named `suite-<16 hex of the
    commit>`, with `git worktree add --detach`. Your worktree is never changed. A checkout of that name that is a link, or
    is another repository or commit, is refused. When the run finishes (including on error, timeout, or interrupt),
-   `safo-suite` automatically removes that exact clean, verified managed `suite-*` checkout via `git worktree remove` and
+   `safo-suite` automatically removes that exact clean, detached, verified managed `suite-*` checkout via `git worktree remove` and
    `git worktree prune` once no concurrent `safo-suite` run or active process is using it;
 4. prints the plan (for `ra-remote`, its own `--plan`, which connects nowhere), then runs;
 5. streams every line to the screen and to a log under `~/.local/share/safo-dev/runner-logs` (mode 600, folder mode 700),
@@ -33,9 +33,12 @@ quotes are plain text. In order it:
 
 To reclaim older leaked `suite-*` checkouts under `checkout_root`, run `safo-suite prune [--dry-run] [--older-than-hours N]`
 (default `1` hour). `prune` only removes clean, verified managed `suite-<16 hex>` detached linked worktrees inside
-`checkout_root` (without `--force`), skips non-`suite-*` worktrees, unmanaged checkouts, dirty or untracked worktrees,
-symlinks, locked git worktrees, and checkouts with an active lock or running process, and reports the exact paths and
-reclaimed size.
+`checkout_root` (without `--force`) whose linked gitdir carries the `safo-suite-managed` provenance marker written when
+`safo-suite` created the checkout. It skips non-`suite-*` worktrees, unmanaged or pre-marker checkouts, dirty or
+untracked worktrees, symlinks, locked git worktrees, non-detached branch worktrees, and checkouts with an active lock or
+running process, and reports the exact paths and reclaimed size. Unmarked pre-existing `suite-*` worktrees (including
+any created before provenance markers were introduced) are never silently adopted or deleted on a guess: `prune` lists
+them with their sizes and age so the operator can inspect and remove them explicitly with `git worktree remove`.
 
 The exit code is the command's own. `2` is a refusal or bad usage; `75` means the target was unavailable or the local job
 slot was taken, and nothing ran. Uncommitted files are not sent unless you pass `--with-uncommitted`; that flag needs the

@@ -1356,29 +1356,30 @@ def _format_bytes(size: int) -> str:
 
 
 def _remove_managed_checkout(worktree: Path, checkout: Path, root_real: Path) -> bool:
-    """Safely remove one clean, verified managed `suite-<16hex>` worktree, then prune metadata."""
+    """Safely remove one clean, detached, verified managed `suite-<16hex>` worktree, then prune metadata."""
     if not _SUITE_CHECKOUT_NAME.fullmatch(checkout.name):
         return False
     if checkout.is_symlink() or not checkout.is_dir():
         return False
     try:
-        if checkout.resolve(strict=True).parent != root_real:
+        resolved_checkout = checkout.resolve(strict=True)
+        if resolved_checkout.parent != root_real:
             return False
     except (OSError, RuntimeError, ValueError):
         return False
     gitdir = _read_worktree_gitdir(checkout)
     if gitdir is None or _is_git_worktree_locked(gitdir):
         return False
-    try:
-        head_proc = safegit.run(
-            checkout, "rev-parse", "--verify", "HEAD", timeout=GIT_TIMEOUT, text=True, user_config=True
-        )
-    except (gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
+    wt_map = _porcelain_worktree_info(worktree)
+    if wt_map is None or resolved_checkout not in wt_map:
         return False
-    if head_proc.returncode != 0:
+    info = wt_map[resolved_checkout]
+    if info.locked:
         return False
-    head_sha = str(head_proc.stdout).strip()
-    if not _is_managed_suite_worktree(checkout, gitdir, head_sha):
+    if not info.detached:
+        warn(f"cleanup: skipping auto-cleanup for non-detached suite checkout {checkout}")
+        return False
+    if not _is_managed_suite_worktree(checkout, gitdir, info.head):
         return False
     if _active_pids_using(checkout):
         return False
@@ -1647,6 +1648,8 @@ def run_prune(args: argparse.Namespace) -> int:
     removed = 0
     skipped = 0
     reclaimed = 0
+    unmanaged = 0
+    unmanaged_bytes = 0
 
     with os.scandir(root_real) as it:
         entries = sorted(it, key=lambda e: e.name)
@@ -1721,8 +1724,14 @@ def run_prune(args: argparse.Namespace) -> int:
                 say(f"prune: skip {entry_path} (not a detached worktree)")
                 continue
             if not _is_managed_suite_worktree(entry_path, gitdir, info.head):
+                size = _dir_size_bytes(entry_path)
                 skipped += 1
-                say(f"prune: skip {entry_path} (not a verified managed suite checkout)")
+                unmanaged += 1
+                unmanaged_bytes += size
+                say(
+                    f"prune: skip {entry_path} (not a verified managed suite checkout) "
+                    f"[{_format_bytes(size)}, age {age_hours:.2f}h]"
+                )
                 continue
             pids = _active_pids_using(entry_path)
             if pids:
@@ -1782,6 +1791,11 @@ def run_prune(args: argparse.Namespace) -> int:
         )
     else:
         say(f"prune: removed {removed} suite worktree(s), reclaimed {_format_bytes(reclaimed)}; skipped {skipped}")
+    if unmanaged > 0:
+        say(
+            f"prune: {unmanaged} unmarked suite-* worktree(s) ({_format_bytes(unmanaged_bytes)}) left untouched "
+            "(pre-marker or manual; never deleted on a guess; inspect and remove explicitly with git worktree remove)"
+        )
     return EXIT_OK
 
 

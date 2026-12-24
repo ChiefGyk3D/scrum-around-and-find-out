@@ -607,14 +607,9 @@ def list_repo_work(client: Client, repo: Repository, *, closed_since: dt.date | 
             window.begin_page()
             for node in page["nodes"]:
                 content = parse(node, typename)
-                raw_closed = node.get("closedAt")
-                closed_exact = (
-                    utc_timestamp_exact(raw_closed, f"a {typename} closedAt of {repo.full_name}")
-                    if raw_closed is not None
-                    else None
-                )
+                closed_exact = utc_timestamp_exact(node.get("closedAt"), f"a {typename} closedAt of {repo.full_name}")
                 window.observe(node, f"a {typename} updatedAt of {repo.full_name}", closed_at=closed_exact)
-                if content.closed_day and content.closed_day >= since_iso:
+                if content.closed_day is not None and content.closed_day >= since_iso:
                     yield content
             # Both queries order by UPDATED_AT DESC; stop early only when observed updatedAt values
             # remain monotonically non-increasing (and >= closedAt) and this page ends before closed_since.

@@ -1835,9 +1835,49 @@ def test_prune_skips_dirty_untracked_ignored_and_unmanaged_suite_worktrees(
     assert f"prune: skip {wt_staged} (worktree is not clean)" in out
     assert f"prune: skip {wt_untracked} (worktree is not clean)" in out
     assert f"prune: skip {wt_ignored} (worktree is not clean)" in out
-    assert f"prune: skip {wt_unmanaged} (not a verified managed suite checkout)" in out
+    assert f"prune: skip {wt_unmanaged} (not a verified managed suite checkout) [" in out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in dry_out and "never deleted on a guess" in dry_out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in out and "never deleted on a guess" in out
     assert (wt_modified / "mod.txt").read_text(encoding="utf-8") == "uncommitted user edit\n"
     assert (wt_staged / "staged.txt").read_text(encoding="utf-8") == "staged user edit\n"
     assert (wt_untracked / "notes.txt").read_text(encoding="utf-8") == "do not delete\n"
     assert (wt_ignored / "ignored.tmp").read_text(encoding="utf-8") == "keep ignored\n"
     assert wt_unmanaged.is_dir() and (wt_unmanaged / "manual.txt").read_text(encoding="utf-8") == "manual\n"
+
+
+def test_auto_cleanup_skips_when_managed_checkout_is_no_longer_detached(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+
+    # 1. Direct _remove_managed_checkout check: clean managed checkout with a branch attached must be preserved.
+    sha = _make_commit(repo, "branch-attach.txt", "keep\n")
+    checkout = heavy.ensure_checkout(repo, sha, root)
+    git(checkout, "checkout", "-q", "-b", "keep-user-branch")
+    assert heavy._remove_managed_checkout(repo, checkout, root.resolve()) is False
+    _, err = capsys.readouterr()
+    assert "skipping auto-cleanup for non-detached suite checkout" in err
+    assert checkout.is_dir()
+    assert git(checkout, "symbolic-ref", "--short", "HEAD") == "keep-user-branch"
+
+    # 2. End-to-end safo-suite auto-cleanup: if a branch is attached to the managed checkout during a run,
+    # the finally block must not remove that branch worktree.
+    sha2 = _make_commit(repo, "branch-attach-run.txt", "keep2\n")
+    checkout2 = root / f"suite-{sha2[:16]}"
+    code, _, err2 = suite(
+        capsys,
+        "--local",
+        str(repo),
+        "--",
+        "git",
+        "checkout",
+        "-q",
+        "-b",
+        "keep-during-run",
+        config=cfg,
+    )
+    assert code == 0
+    assert "skipping auto-cleanup for non-detached suite checkout" in err2
+    assert checkout2.is_dir()
+    assert git(checkout2, "symbolic-ref", "--short", "HEAD") == "keep-during-run"

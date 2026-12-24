@@ -215,6 +215,7 @@ class Client:
         self._scheme = parts.scheme
         self._host = parts.hostname or ""
         self._port = parts.port
+        self._netloc = parts.netloc
         self._target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         self.dry_run = dry_run
         self._sleep = sleep
@@ -505,10 +506,10 @@ class Client:
         raise ApiError(f"GitHub kept failing {op}")  # pragma: no cover - the loop always returns or raises
 
     def _uses_proxy(self) -> bool:
-        proxies = urllib.request.getproxies()
-        if self._scheme not in proxies:
+        proxies = {k.lower(): v for k, v in urllib.request.getproxies().items()}
+        if not (proxies.get(self._scheme) or proxies.get("all")):
             return False
-        return not urllib.request.proxy_bypass(self._host)
+        return not urllib.request.proxy_bypass(self._netloc)
 
     def _new_conn(self, state: _Connected) -> http.client.HTTPConnection:
         if self._scheme == "https":

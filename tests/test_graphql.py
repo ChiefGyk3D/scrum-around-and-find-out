@@ -896,3 +896,43 @@ def test_graphql_error_redacts_bearer_token(fake: FakeGitHub, kind: str, expecte
     if isinstance(err, ApiError):
         assert secret not in json.dumps(err.errors)
         assert secret not in json.dumps(err.data)
+
+
+@pytest.mark.parametrize("env_key", ["ALL_PROXY", "all_proxy"])
+def test_uses_proxy_honors_all_proxy_and_skips_direct_pool(
+    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch, env_key: str
+) -> None:
+    """ALL_PROXY / all_proxy must disable the direct keep-alive pool unless bypassed by NO_PROXY."""
+    proxy_vars = (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    )
+    for name in proxy_vars:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_key, "http://proxy.example:8080")
+
+    remote = Client("t", "https://api.github.com/graphql", sleep=lambda _s: None)
+    assert remote._uses_proxy() is True
+    monkeypatch.setenv("NO_PROXY", "api.github.com")
+    assert remote._uses_proxy() is False
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    world(fake)
+    with Client(fake.token, fake.url, sleep=lambda _s: None) as c:
+        assert c._uses_proxy() is True
+
+        def fail_if_pooled(_payload: bytes) -> Any:
+            raise AssertionError("direct keep-alive pool must not bypass ALL_PROXY")
+
+        monkeypatch.setattr(c, "_post_pooled", fail_if_pooled)
+        assert c.execute(META, VARS)["organization"]["projectV2"]["title"] == "Board"
+        assert len(c._pool) == 0
+
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        assert c._uses_proxy() is False

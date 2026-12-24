@@ -820,3 +820,58 @@ def test_subsecond_out_of_order_closed_work_page_does_not_stop_early(fake: FakeG
     assert code == 1
     assert "ADD acme/widgets#3 -> Done, Core" in out.getvalue()
     assert fake.requests.count("RepoClosedIssues") == 2
+
+
+@pytest.mark.parametrize(
+    ("typename", "op", "field_key"),
+    [
+        ("Issue", "RepoClosedIssues", "issues"),
+        ("PullRequest", "RepoClosedPulls", "pullRequests"),
+    ],
+)
+@pytest.mark.parametrize("bad_closed_at", ["MISSING", None, "", "not-a-timestamp"])
+def test_closed_work_with_missing_or_malformed_closed_at_fails_closed(
+    fake: FakeGitHub,
+    client: Client,
+    typename: str,
+    op: str,
+    field_key: str,
+    bad_closed_at: Any,
+) -> None:
+    """Missing or malformed closedAt in closed-only queries must raise MalformedDataError, never silently drop."""
+    from dataclasses import replace
+
+    from fakegh.core import HANDLERS
+    from safo.errors import MalformedDataError
+    from world import load_test_board
+
+    board = replace(
+        load_test_board(),
+        repositories=(load_test_board().repositories[0],),
+        rules=replace(load_test_board().rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    fake.add_content(
+        "acme/widgets",
+        typename,
+        7,
+        state="CLOSED",
+        closed_at="2026-10-05T00:00:00Z",
+        updated_at="2025-01-01T00:00:00Z",
+    )
+
+    real = HANDLERS[op]
+
+    def damaged(f: FakeGitHub, v: dict[str, Any]) -> dict[str, Any]:
+        data = real(f, v)
+        for node in data["repository"][field_key]["nodes"]:
+            if bad_closed_at == "MISSING":
+                node.pop("closedAt", None)
+            else:
+                node["closedAt"] = bad_closed_at
+        return data
+
+    fake.handlers[op] = damaged
+    ctx, _ = make_context(fake, board, client)
+    with pytest.raises(MalformedDataError, match="closedAt"):
+        run(ctx, argparse.Namespace())
