@@ -258,6 +258,17 @@ def _resolve_subprocess(
 
     if not _RESOLVE_SLOTS.acquire(blocking=False):
         raise TimeoutError("too many pending name resolutions")
+    slot_lock = threading.Lock()
+    slot_refs = 1
+
+    def release_slot_ref() -> None:
+        nonlocal slot_refs
+        with slot_lock:
+            slot_refs -= 1
+            last = slot_refs == 0
+        if last:
+            _RESOLVE_SLOTS.release()
+
     proc: subprocess.Popen[bytes] | None = None
     writer: threading.Thread | None = None
     reader: threading.Thread | None = None
@@ -293,9 +304,16 @@ def _resolve_subprocess(
             finally:
                 with contextlib.suppress(OSError):
                     stdin.close()
+                release_slot_ref()
 
+        with slot_lock:
+            slot_refs += 1
         writer_thread = threading.Thread(target=write_stdin, daemon=True)
-        writer_thread.start()
+        try:
+            writer_thread.start()
+        except BaseException:
+            release_slot_ref()
+            raise
         writer = writer_thread
 
         reader_done = threading.Event()
@@ -319,10 +337,19 @@ def _resolve_subprocess(
             except BaseException as exc:  # relay unexpected pipe read error
                 reader_error.append(exc)
             finally:
+                with contextlib.suppress(OSError):
+                    stdout.close()
                 reader_done.set()
+                release_slot_ref()
 
+        with slot_lock:
+            slot_refs += 1
         reader_thread = threading.Thread(target=read_stdout, daemon=True)
-        reader_thread.start()
+        try:
+            reader_thread.start()
+        except BaseException:
+            release_slot_ref()
+            raise
         reader = reader_thread
 
         while True:
@@ -378,24 +405,20 @@ def _resolve_subprocess(
                     reaped = True
                 except subprocess.TimeoutExpired:
                     reaped = proc.poll() is not None
-            writer_finished = True
             if writer is not None:
                 writer.join(timeout=_REAP_TIMEOUT_SECONDS)
-                writer_finished = not writer.is_alive()
-            if proc.stdin is not None and writer_finished:
+            elif proc.stdin is not None:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
-            reader_finished = True
             if reader is not None:
                 reader.join(timeout=_REAP_TIMEOUT_SECONDS)
-                reader_finished = not reader.is_alive()
-            if proc.stdout is not None and reader_finished:
+            elif proc.stdout is not None:
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
-            if reaped and writer_finished and reader_finished:
-                _RESOLVE_SLOTS.release()
+            if reaped:
+                release_slot_ref()
         else:
-            _RESOLVE_SLOTS.release()
+            release_slot_ref()
 
 
 def _resolve_in_thread(
