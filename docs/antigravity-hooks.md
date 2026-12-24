@@ -2,7 +2,7 @@
 
 `safo-agy-hook` translates between Antigravity CLI lifecycle hooks and Claude-protocol guards. The SAFO-only template checks tool use, dispatch pace, shell commands, and pool capacity. It runs `safo hooks probe` at session start and `safo hooks stop` before `safo-idle-check` at stop.
 
-It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types (part of issue #1103; see [safo hooks](hooks.md) for the guard rules).
+It pairs with the Antigravity envelope adapter (`src/safo/envelope_adapters/antigravity.py`), which normalizes Antigravity hook payloads into SAFO's client-neutral `Envelope` and `Action` types. See [safo hooks](hooks.md) for the guard rules.
 
 ## Why a shim is required (Antigravity CLI 1.5.31)
 
@@ -20,7 +20,20 @@ Because of (1), `safo-agy-hook` **always exits `0` in hook mode**:
 - On `pre-tool`, any inner guard crash, non-zero exit code, signal, timeout (including a stalled stdin pipe), missing binary, oversize stream, invalid or duplicate-key JSON, empty stdout without `--silent-allow`, malformed stdin event, ambiguous multi-path write, unmapped tool, or invalid hook CLI flags produces `{"decision": "deny", "reason": "safo-agy-hook fail-closed: ..."}` with exit `0`. When an inner guard exits `2`, only structured JSON denial text (`permissionDecisionReason` inside `hookSpecificOutput`, or `reason`) is forwarded; arbitrary stderr is never forwarded and falls back to `"safo-agy-hook: denied by guard"`.
 - On `stop`, when the inner guard crashes, times out, exits non-zero (other than 2), emits invalid JSON, or exceeds output bounds, `safo-agy-hook` returns `{"decision": "continue", "reason": "safo-agy-hook fail-closed: stop guard failed (<category>)"}` (exit `0`) when `continuationActive` is not `true`, and `{}` (exit `0`) when `continuationActive` is `true` so a broken stop guard cannot trap the agent in an infinite continuation loop.
 
+## Basic Memory MCP calls
+
+The adapter matches the `name` field in `toolCall` against exact names of the form `mcp__basic-memory__<tool>`. When `name` is absent, it also accepts `mcp_server` set to `basic-memory` and `mcp_tool` set to one of the short names below. The hook shim still requires a named call. Other MCP servers and unlisted tools return `unknown` and the shim denies the call.
+
+- `read_only` covers `bm_project_list`, `bm_list`, `bm_read`, `bm_search`, `bm_recent`, `bm_context`, `read_note`, `search_notes`, `recent_activity`, `list_directory`, `list_memory_projects`, `build_context`, `read_content`, and `view_note`.
+- `file_write` covers `bm_write`, `bm_edit`, `bm_move`, `bm_delete`, `bm_canvas`, `canvas`, `write_note`, `edit_note`, `move_note`, `delete_note`, and `sync_changes`. The adapter collects all string values from `path`, `file_path`, `identifier`, `destination_path`, and `folder` in `args`. The shim denies missing or ambiguous targets, including moves with distinct source and destination paths. Even with a single target, it denies Basic Memory writes as `unmapped write tool` because it only translates native write payloads.
+
+## Coordination policy
+
+The adapter treats `update_steps`, `ask_question`, `manage_task` with `Action="list"` or `Action="status"`, and `manage_subagents` with `Action="list"` as `read_only`. All other actions for these two management tools, including `kill`, return `unknown`. The shim denies them along with `define_subagent`, `send_message`, and `schedule`. The separate [swarm rules](#swarm-actions) still apply.
+
 ## Identity and role rules
+
+**Policy change.** The tool summary below includes the previous allowance for `manage_task` with `Action="kill"`. The [current policy](#coordination-policy) denies that call.
 
 `src/safo/envelope_adapters/antigravity.py` builds the normalized envelope:
 
@@ -200,6 +213,20 @@ safo-agy-hook --generate-config --tools-dir /path/to/tools --include-review-gate
   }
 }
 ```
+
+## Check the installed settings
+
+An explicit `--settings PATH` takes priority. Otherwise `safo hooks status` and
+`safo hooks status --client antigravity` inspect the first existing Antigravity file in this order.
+
+1. Workspace `.agents/hooks.json`
+2. `~/.agents/hooks.json`
+3. `~/.gemini/config/hooks.json`
+4. `~/.gemini/config/plugins/safo/hooks.json`
+
+An unreadable file stops the search. Auto mode also reports `~/.claude/settings.json` when present
+and defaults to Claude when no Antigravity file exists. Status reads commands without running them and checks
+that each shim timeout is strictly shorter than its outer timeout.
 
 ## Portable edition (SHIT)
 

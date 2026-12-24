@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from safo import trust
 from safo.bounded import loads, read_bounded
+from safo.guardlog import config_dir
 
 Status = Literal["present", "missing", "too old", "unreadable"]
 Version = tuple[int, int, int]
@@ -93,22 +95,51 @@ def parse_version(text: str) -> Version | None:
     return (int(found[1]), int(found[2]), int(found[3] or 0))
 
 
+def _trusted_component(info: os.stat_result) -> bool:
+    if info.st_uid not in (0, trust.effective_uid()) or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP:
+        return info.st_uid == trust.effective_uid() and info.st_gid == os.getegid() and trust.private_group(info.st_gid)
+    return True
+
+
+def _trusted_directory(directory: Path) -> bool:
+    info = directory.stat()
+    return stat.S_ISDIR(info.st_mode) and _trusted_component(info)
+
+
 def find_tool(name: str, env: Mapping[str, str]) -> str | None:
-    """The first executable file called `name` on the absolute PATH entries of `env`. A relative or empty entry is the
-    current directory, which a hostile checkout controls, so it is never searched; neither is a candidate whose real
-    path is inside the current directory."""
-    cwd = os.getcwd()
+    """Return a canonical executable outside the checkout, checking both the PATH entry and its target."""
+    if not name or Path(name).name != name:
+        return None
+    cwd = Path.cwd()
     for entry in env.get("PATH", "").split(os.pathsep):
         if not os.path.isabs(entry):
             continue
-        candidate = os.path.join(entry, name)
-        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+        candidate = Path(entry) / name
+        try:
+            resolved = candidate.resolve(strict=True)
+            if cwd != Path("/") and (candidate.is_relative_to(cwd) or resolved.is_relative_to(cwd)):
+                continue
+            info = resolved.lstat()
+            if not stat.S_ISREG(info.st_mode) or not _trusted_component(info) or not os.access(resolved, os.X_OK):
+                continue
+            if all(_trusted_directory(parent) for parent in set(candidate.parents).union(resolved.parents)):
+                return str(resolved)
+        except (OSError, RuntimeError, ValueError):
             continue
-        real = os.path.realpath(candidate)
-        if real == cwd or real.startswith(cwd + os.sep):
-            continue
-        return candidate
     return None
+
+
+def sandbox_hides_config(env: Mapping[str, str]) -> bool:
+    markers = ("CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CLAUDE_CODE_SANDBOX")
+    if not any(env.get(key) for key in markers):
+        return False
+    directory = config_dir(env)
+    try:
+        return directory is None or not directory.is_dir() or not os.access(directory, os.R_OK | os.X_OK)
+    except OSError:
+        return True
 
 
 def check_tool(tool: Tool, env: Mapping[str, str], run: Callable[..., Any] = subprocess.run) -> Result:
@@ -117,8 +148,10 @@ def check_tool(tool: Tool, env: Mapping[str, str], run: Callable[..., Any] = sub
         return Result(tool.name, "missing", tool.required, minimum=tool.minimum)
     if not tool.probe:
         return Result(tool.name, "present", tool.required, note="presence only; not run")
-    # PATH, HOME (doppler refuses to print a version without one) and a locale: no token, no GH_HOST, nothing to leak
-    clean = {k: env[k] for k in ("PATH", "HOME") if k in env} | {"LC_ALL": "C"}
+    # A script using /usr/bin/env must not search rejected PATH entries for its interpreter.
+    clean = {"PATH": os.defpath, "LC_ALL": "C"}
+    if "HOME" in env:  # Doppler requires HOME even for --version.
+        clean["HOME"] = env["HOME"]
     try:
         done = run(  # argument list, an absolute executable found above, no shell
             [path, "--version"],

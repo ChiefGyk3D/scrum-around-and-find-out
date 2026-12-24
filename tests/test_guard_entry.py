@@ -109,8 +109,18 @@ def test_agents_local_is_read_too(strict_only: Path, _private_home: Path) -> Non
 
 
 @pytest.mark.parametrize("payload", ["", "not json", "{"])
-def test_an_unreadable_event_takes_the_documented_cannot_tell_path(block_home: Path, payload: str) -> None:
+def test_an_unreadable_event_denies_in_block_mode(block_home: Path, payload: str) -> None:
     result, untouched = go(block_home, ["--help"], payload)
+    assert not result.killed and untouched and result.status == 0
+    [row] = lines(result.raw.decode())
+    assert denied(row)
+
+
+@pytest.mark.parametrize("payload", ["", "not json", "{"])
+def test_an_unreadable_event_takes_the_documented_cannot_tell_path_in_warn_mode(
+    _private_home: Path, payload: str
+) -> None:
+    result, untouched = go(_private_home, ["--help"], payload)
     assert not result.killed and untouched and result.status == 0
     [row] = lines(result.raw.decode())
     assert WARNING in row["systemMessage"] and not denied(row)
