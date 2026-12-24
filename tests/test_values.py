@@ -8,7 +8,7 @@ import datetime as dt
 import pytest
 
 from safo.errors import ApiError, MalformedDataError, SafoError
-from safo.values import iso_day, whole_number
+from safo.values import iso_day, utc_timestamp_exact, whole_number
 
 
 def test_a_whole_number_is_read_from_an_int_or_from_digits() -> None:
@@ -64,3 +64,13 @@ def test_a_negative_or_oversized_integer_is_refused_and_never_echoed(value: obje
 
 def test_the_largest_graphql_int_is_accepted() -> None:
     assert whole_number(2**31 - 1, "x") == 2**31 - 1 and whole_number("0", "x") == 0
+
+
+def test_utc_timestamp_exact_preserves_subsecond_ordering() -> None:
+    assert utc_timestamp_exact("2026-01-01T00:00:00.100Z", "t") < utc_timestamp_exact("2026-01-01T00:00:00.900Z", "t")
+    assert utc_timestamp_exact("2026-01-01T00:00:00.09Z", "t") < utc_timestamp_exact("2026-01-01T00:00:00.1Z", "t")
+    assert utc_timestamp_exact("2026-01-01T00:00:00.1Z", "t") == utc_timestamp_exact("2026-01-01T00:00:00.100Z", "t")
+    assert utc_timestamp_exact("2026-01-01T00:00:00Z", "t") == utc_timestamp_exact("2026-01-01T00:00:00.000Z", "t")
+    assert utc_timestamp_exact("2026-01-01T00:00:00.123456789012Z", "t") < utc_timestamp_exact(
+        "2026-01-01T00:00:00.123456789013Z", "t"
+    )

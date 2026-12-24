@@ -20,7 +20,7 @@ from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client, check_connection
 from safo.live import LiveBoard
 from safo.schema import Board, Repository
-from safo.values import iso_day, utc_timestamp, whole_number
+from safo.values import iso_day, utc_timestamp, utc_timestamp_exact, whole_number
 
 AUDIT_MAX_WORKERS = 4
 _R = TypeVar("_R")
@@ -61,14 +61,14 @@ class DescendingWindow:
 
     def __init__(self, since: dt.date | None) -> None:
         self._since = since
-        self._prev: dt.datetime | None = None
+        self._prev: tuple[dt.datetime, str] | None = None
         self._monotonic = since is not None
         self._page_last: dt.datetime | None = None
 
     def begin_page(self) -> None:
         self._page_last = None
 
-    def observe(self, node: JSON, what: str, *, closed_at: dt.datetime | None = None) -> None:
+    def observe(self, node: JSON, what: str, *, closed_at: tuple[dt.datetime, str] | None = None) -> None:
         if self._since is None:
             return
         raw = node.get("updatedAt")
@@ -76,13 +76,13 @@ class DescendingWindow:
             self._monotonic = False
             self._page_last = None
             return
-        ts = utc_timestamp(raw, what)
-        if self._prev is not None and ts > self._prev:
+        instant = utc_timestamp_exact(raw, what)
+        if self._prev is not None and instant > self._prev:
             self._monotonic = False
-        if closed_at is not None and ts < closed_at:
+        if closed_at is not None and instant < closed_at:
             self._monotonic = False
-        self._prev = ts
-        self._page_last = ts
+        self._prev = instant
+        self._page_last = instant[0]
 
     def can_stop(self) -> bool:
         return (
@@ -607,12 +607,13 @@ def list_repo_work(client: Client, repo: Repository, *, closed_since: dt.date | 
             window.begin_page()
             for node in page["nodes"]:
                 content = parse(node, typename)
-                closed_ts = (
-                    utc_timestamp(content.closed_at, f"a {typename} closedAt of {repo.full_name}")
-                    if content.closed_at is not None
+                raw_closed = node.get("closedAt")
+                closed_exact = (
+                    utc_timestamp_exact(raw_closed, f"a {typename} closedAt of {repo.full_name}")
+                    if raw_closed is not None
                     else None
                 )
-                window.observe(node, f"a {typename} updatedAt of {repo.full_name}", closed_at=closed_ts)
+                window.observe(node, f"a {typename} updatedAt of {repo.full_name}", closed_at=closed_exact)
                 if content.closed_day and content.closed_day >= since_iso:
                     yield content
             # Both queries order by UPDATED_AT DESC; stop early only when observed updatedAt values

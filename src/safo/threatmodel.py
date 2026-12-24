@@ -16,7 +16,7 @@ from safo.errors import MalformedDataError, NotFoundError
 from safo.graphql import JSON, Client
 from safo.items import DescendingWindow, _canonical_repo, map_repos
 from safo.schema import Board, Repository
-from safo.values import utc_timestamp, whole_number
+from safo.values import utc_timestamp_exact, whole_number
 
 Q_THREAT_ISSUES = """query RepoThreatIssues(
   $owner: String!, $name: String!, $label: String!, $states: [IssueState!] = [OPEN, CLOSED], $endCursor: String
@@ -107,10 +107,10 @@ def unthreatened_issues(client: Client, board: Board, today: dt.date) -> tuple[l
                         if state == "CLOSED":
                             if since is None:
                                 continue  # no closed-work window configured: closed issues are outside scope
-                            closed = utc_timestamp(node.get("closedAt"), f"an issue closedAt of {repo.full_name}")
+                            closed = utc_timestamp_exact(node.get("closedAt"), f"an issue closedAt of {repo.full_name}")
                             if allow_early_stop:
                                 window.observe(node, f"an issue updatedAt of {repo.full_name}", closed_at=closed)
-                            if closed.date() < since:
+                            if closed[0].date() < since:
                                 continue  # closed before the window: history, not a finding
                         elif allow_early_stop:
                             window.observe(node, f"an issue updatedAt of {repo.full_name}")

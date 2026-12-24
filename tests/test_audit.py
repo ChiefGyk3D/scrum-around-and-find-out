@@ -781,3 +781,42 @@ def test_missing_updated_at_on_closed_page_does_not_stop_early(fake: FakeGitHub,
     assert code == 1
     assert "ADD acme/widgets#3 -> Done, Core" in out.getvalue()
     assert fake.requests.count("RepoClosedIssues") == 2
+
+
+def test_subsecond_out_of_order_closed_work_page_does_not_stop_early(fake: FakeGitHub, client: Client) -> None:
+    """R4-1: increasing fractional seconds on a closed-work page must disable early-stop."""
+    from dataclasses import replace
+
+    from world import load_test_board
+
+    fake.page_size = 2
+    board = replace(
+        load_test_board(),
+        repositories=(load_test_board().repositories[0],),
+        rules=replace(load_test_board().rules, add_closed_days=7),
+    )
+    build_world(fake, board)
+    # Page 1 has ascending sub-second timestamps (.100Z then .900Z); page 2 has recent issue #3.
+    fake.add_content(
+        "acme/widgets",
+        "Issue",
+        1,
+        state="CLOSED",
+        closed_at="2026-01-01T00:00:00.100Z",
+        updated_at="2026-01-01T00:00:00.100Z",
+    )
+    fake.add_content(
+        "acme/widgets",
+        "Issue",
+        2,
+        state="CLOSED",
+        closed_at="2026-01-01T00:00:00.900Z",
+        updated_at="2026-01-01T00:00:00.900Z",
+    )
+    fake.add_content("acme/widgets", "Issue", 3, state="CLOSED", closed_at="2026-10-06T00:00:00Z")
+
+    ctx, out = make_context(fake, board, client)
+    code = run(ctx, argparse.Namespace())
+    assert code == 1
+    assert "ADD acme/widgets#3 -> Done, Core" in out.getvalue()
+    assert fake.requests.count("RepoClosedIssues") == 2

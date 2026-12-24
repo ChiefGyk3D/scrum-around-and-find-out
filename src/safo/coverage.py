@@ -20,7 +20,7 @@ from safo.items import DescendingWindow, ItemState, _canonical_repo, map_repos, 
 from safo.live import LiveBoard
 from safo.rules import area_for
 from safo.schema import Board, Repository
-from safo.values import utc_timestamp, whole_number
+from safo.values import utc_timestamp, utc_timestamp_exact, whole_number
 
 Q_PULL_LINKS = """query RepoPullRefs(
   $owner: String!, $name: String!, $states: [PullRequestState!] = [OPEN, MERGED], $endCursor: String
@@ -230,12 +230,14 @@ def unlinked_pulls(client: Client, board: Board, today: dt.date) -> tuple[list[s
                         pull = _pull(node, _canonical_repo(node, f"a pull request of {repo.full_name}"), since)
                         if allow_early_stop:
                             raw_closed = node.get("closedAt")
-                            closed_ts = (
-                                utc_timestamp(raw_closed, f"a pull request closedAt of {repo.full_name}")
+                            closed_exact = (
+                                utc_timestamp_exact(raw_closed, f"a pull request closedAt of {repo.full_name}")
                                 if raw_closed is not None
                                 else None
                             )
-                            window.observe(node, f"a pull request updatedAt of {repo.full_name}", closed_at=closed_ts)
+                            window.observe(
+                                node, f"a pull request updatedAt of {repo.full_name}", closed_at=closed_exact
+                            )
                         if pull is not None and not pull.linked and not _author_exempt(pull.author, authors):
                             key = (pull.repo.lower(), pull.number)
                             if key not in seen:
