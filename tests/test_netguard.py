@@ -449,7 +449,7 @@ def test_real_subprocess_helper_resolves_loopback_and_rejects_invalid_hosts(no_f
         )
 
 
-def test_subprocess_resolver_rejects_invalid_and_oversized_ports_before_spawning(
+def test_subprocess_resolver_rejects_invalid_and_oversized_inputs_before_spawning(
     monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
 ) -> None:
     import subprocess
@@ -459,7 +459,7 @@ def test_subprocess_resolver_rejects_invalid_and_oversized_ports_before_spawning
     def fail_popen(*args: Any, **kwargs: Any) -> Any:
         nonlocal spawned
         spawned = True
-        raise AssertionError("subprocess must not spawn for invalid port inputs")
+        raise AssertionError("subprocess must not spawn for invalid inputs")
 
     monkeypatch.setattr(subprocess, "Popen", fail_popen)
     bad_ports: list[Any] = [-1, 65536, True, "8" * 100_000]
@@ -473,7 +473,40 @@ def test_subprocess_resolver_rejects_invalid_and_oversized_ports_before_spawning
                 clock=time.monotonic,
                 expired=None,
             )
+    bad_host: Any = 12345
+    with pytest.raises(TypeError, match="host must be a string"):
+        netguard._resolve_subprocess(
+            bad_host,
+            11434,
+            wall_budget=1.0,
+            deadline=None,
+            clock=time.monotonic,
+            expired=None,
+        )
+    # 400 non-ASCII chars fit under _MAX_RESOLVE_HOST_BYTES in UTF-8 (800 bytes) but exceed
+    # _MAX_RESOLVE_REQUEST_BYTES once JSON-escaped (\u00e9 is 6 ASCII bytes each -> 2400+ bytes).
+    with pytest.raises(socket.gaierror, match="too long"):
+        netguard._resolve_subprocess(
+            "\u00e9" * 400,
+            11434,
+            wall_budget=1.0,
+            deadline=None,
+            clock=time.monotonic,
+            expired=None,
+        )
     assert not spawned
+
+
+def test_subprocess_resolver_enforces_deadline_when_helper_stalls_before_reading_stdin(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    monkeypatch.setattr(netguard, "resolver", None)
+    monkeypatch.setattr(socket, "getaddrinfo", netguard._SYSTEM_GETADDRINFO)
+    monkeypatch.setattr(netguard, "_RESOLVER_HELPER", "import time; time.sleep(60)")
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="resolve deadline"):
+        netguard.validated_addresses("slow-stdin.lan", 11434, local_only=True, timeout=0.08)
+    assert time.monotonic() - started < 1.5
 
 
 def test_subprocess_resolver_does_not_depend_on_pipe_selectors(

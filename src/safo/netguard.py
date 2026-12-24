@@ -259,6 +259,7 @@ def _resolve_subprocess(
     if not _RESOLVE_SLOTS.acquire(blocking=False):
         raise TimeoutError("too many pending name resolutions")
     proc: subprocess.Popen[bytes] | None = None
+    writer: threading.Thread | None = None
     reader: threading.Thread | None = None
     reaped = False
     try:
@@ -282,14 +283,20 @@ def _resolve_subprocess(
         stdout = proc.stdout
         if stdin is None or stdout is None:
             raise OSError("resolver helper pipes unavailable")
-        try:
-            stdin.write(payload)
-            stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                stdin.close()
+
+        def write_stdin() -> None:
+            try:
+                stdin.write(payload)
+                stdin.flush()
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    stdin.close()
+
+        writer_thread = threading.Thread(target=write_stdin, daemon=True)
+        writer_thread.start()
+        writer = writer_thread
 
         reader_done = threading.Event()
         chunks: list[bytes] = []
@@ -314,9 +321,9 @@ def _resolve_subprocess(
             finally:
                 reader_done.set()
 
-        thread = threading.Thread(target=read_stdout, daemon=True)
-        thread.start()
-        reader = thread
+        reader_thread = threading.Thread(target=read_stdout, daemon=True)
+        reader_thread.start()
+        reader = reader_thread
 
         while True:
             budget = _remaining_resolve_budget(
@@ -361,9 +368,6 @@ def _resolve_subprocess(
         return _decode_resolver_output(b"".join(chunks))
     finally:
         if proc is not None:
-            if proc.stdin is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdin.close()
             if not reaped:
                 reaped = proc.poll() is not None
             if not reaped:
@@ -374,6 +378,13 @@ def _resolve_subprocess(
                     reaped = True
                 except subprocess.TimeoutExpired:
                     reaped = proc.poll() is not None
+            writer_finished = True
+            if writer is not None:
+                writer.join(timeout=_REAP_TIMEOUT_SECONDS)
+                writer_finished = not writer.is_alive()
+            if proc.stdin is not None and writer_finished:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
             reader_finished = True
             if reader is not None:
                 reader.join(timeout=_REAP_TIMEOUT_SECONDS)
@@ -381,7 +392,7 @@ def _resolve_subprocess(
             if proc.stdout is not None and reader_finished:
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
-            if reaped and reader_finished:
+            if reaped and writer_finished and reader_finished:
                 _RESOLVE_SLOTS.release()
         else:
             _RESOLVE_SLOTS.release()
@@ -448,9 +459,11 @@ def _resolve_bounded(
 ) -> list[Any]:
     """Run a name lookup bounded by `deadline` or `timeout` and capped in concurrency.
 
-    System `socket.getaddrinfo` runs in a killable, reapable isolated subprocess (read cross-platform via a bounded
-    stdout reader thread, with no selector registration on pipes) so timed-out lookups release their slot without
-    leaking workers. Test-only `netguard.resolver` and monkeypatched resolvers run in a bounded daemon thread.
+    When `timeout` or `deadline` is given, system `socket.getaddrinfo` runs in a killable, reapable isolated
+    subprocess (with deadline-bound stdin delivery and a cross-platform bounded stdout reader thread) so timed-out
+    lookups release their slot without leaking workers, while test-only `netguard.resolver` and monkeypatched
+    resolvers run in a bounded daemon thread. When both `timeout` and `deadline` are None, resolution runs
+    synchronously without a deadline or slot cap (the explicit unbounded mode matching `socket.getaddrinfo`).
     """
     if deadline is not None:
         if not math.isfinite(deadline):
@@ -496,7 +509,10 @@ def validated_addresses(
     clock: Callable[[], float] = time.monotonic,
     expired: Callable[[], bool] | None = None,
 ) -> list[str]:
-    """Resolve once and return the addresses to connect to; one blocked answer refuses the whole name."""
+    """Resolve once and return the addresses to connect to; one blocked answer refuses the whole name.
+
+    Pass `timeout` or `deadline` for bounded, concurrency-capped resolution; omitting both runs an unbounded lookup.
+    """
     ip = literal(host)
     if ip is not None:
         if blocked(ip, local_only=local_only):
