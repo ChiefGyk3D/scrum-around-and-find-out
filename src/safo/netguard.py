@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import http.client
 import ipaddress
-import json
 import math
 import os
 import re
@@ -26,6 +25,8 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any
+
+from safo import bounded
 
 # Test-only override: no test performs a live DNS lookup; production leaves this None.
 resolver: Callable[..., Any] | None = None
@@ -60,9 +61,13 @@ _MAX_RESOLVE_OUTPUT_BYTES = 256 * 1024
 _REAP_TIMEOUT_SECONDS = 5.0
 _RESOLVER_HELPER = """\
 import json, socket, sys
-req = json.loads(sys.stdin.read())
+raw = sys.stdin.buffer.read().decode("utf-8")
+port_text, sep, host = raw.partition("\\n")
+if not sep:
+    raise SystemExit(2)
+port = int(port_text)
 try:
-    entries = socket.getaddrinfo(req["host"], req["port"], type=socket.SOCK_STREAM)
+    entries = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 except socket.gaierror as exc:
     out = {"gaierror": [exc.errno, exc.strerror]}
 except ValueError as exc:
@@ -128,12 +133,12 @@ def is_local_allowed(ip: IPAddress) -> bool:
     return any(ip in net for net in _LOCAL_ALLOWED_V6)
 
 
-def blocked(ip: IPAddress, *, local_only: bool = True) -> bool:
+def blocked(ip: IPAddress, *, local_only: bool = False) -> bool:
     """True when `ip` is refused under the requested destination policy.
 
     Always refuses unconditional-denylist ranges (cloud metadata, link-local, multicast, unspecified/this-network,
-    limited broadcast, scoped IPv6, and IPv6 transition prefixes). When `local_only` is True (the default), also
-    refuses every address outside the explicit local-network allowlist.
+    limited broadcast, scoped IPv6, and IPv6 transition prefixes). When `local_only` is True, also refuses every
+    address outside the explicit local-network allowlist.
     """
     if _is_unconditionally_blocked(ip):
         return True
@@ -142,8 +147,11 @@ def blocked(ip: IPAddress, *, local_only: bool = True) -> bool:
     return False
 
 
-def literal_blocked(host: str, *, local_only: bool = True) -> bool:
-    """For config load: true when the host is an IP, in any spelling, that is not allowed. A name passes here."""
+def literal_blocked(host: str, *, local_only: bool = False) -> bool:
+    """For config load: true when the host is an IP, in any spelling, that is not allowed under the policy.
+
+    A hostname passes here and is checked again after DNS resolution.
+    """
     ip = literal(host)
     return ip is not None and blocked(ip, local_only=local_only)
 
@@ -182,8 +190,8 @@ def _remaining_resolve_budget(
 def _decode_resolver_output(raw: bytes) -> list[Any]:
     """Validate and decode JSON output from the isolated resolver helper subprocess."""
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = bounded.loads(raw, limit=_MAX_RESOLVE_OUTPUT_BYTES)
+    except (UnicodeDecodeError, ValueError):
         raise OSError("invalid name resolution response") from None
     if not isinstance(data, dict):
         raise OSError("invalid name resolution response")
@@ -252,7 +260,7 @@ def _resolve_subprocess(
         raise socket.gaierror(socket.EAI_NONAME, "name too long")
     if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
         raise socket.gaierror(socket.EAI_SERVICE, "invalid port")
-    payload = json.dumps({"host": host, "port": port}).encode("utf-8")
+    payload = f"{port}\n{host}".encode()
     if len(payload) > _MAX_RESOLVE_REQUEST_BYTES:
         raise socket.gaierror(socket.EAI_NONAME, "name too long")
 
@@ -282,7 +290,7 @@ def _resolve_subprocess(
             clock=clock,
             expired=expired,
         )
-        proc = subprocess.Popen(  # noqa: S603 - isolated Python stdlib resolver helper, no shell, stdin JSON
+        proc = subprocess.Popen(  # noqa: S603 - isolated Python stdlib resolver helper, no shell, stdin port/host
             [sys.executable, "-I", "-S", "-c", _RESOLVER_HELPER],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

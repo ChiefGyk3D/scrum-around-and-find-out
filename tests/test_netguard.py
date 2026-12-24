@@ -129,12 +129,19 @@ def test_malformed_bracketed_url_is_refused_at_config_load(url: str) -> None:
 def test_unconditional_denylist_applies_to_both_local_and_general_policies(host: str) -> None:
     assert netguard.literal_blocked(host, local_only=True)
     assert netguard.literal_blocked(host, local_only=False)
+    assert netguard.literal_blocked(host)
 
 
 @pytest.mark.parametrize("host", NON_LOCAL_PUBLIC_LITERALS)
 def test_public_addresses_are_blocked_for_local_policy_and_allowed_for_general_policy(host: str) -> None:
     assert netguard.literal_blocked(host, local_only=True)
     assert not netguard.literal_blocked(host, local_only=False)
+    assert not netguard.literal_blocked(host)
+    ip = netguard.literal(host)
+    assert ip is not None
+    assert netguard.blocked(ip, local_only=True)
+    assert not netguard.blocked(ip, local_only=False)
+    assert not netguard.blocked(ip)
 
 
 def ep(url: str) -> Endpoint:
@@ -300,9 +307,11 @@ def test_resolver_errors_and_invalid_deadlines_fail_closed(monkeypatch: pytest.M
 
 _OFFLINE_STUB_HELPER = """\
 import json, socket, sys, time
-req = json.loads(sys.stdin.read())
-host = req["host"]
-port = req["port"]
+raw = sys.stdin.buffer.read().decode("utf-8")
+port_text, sep, host = raw.partition("\\n")
+if not sep:
+    raise SystemExit(2)
+port = int(port_text)
 if host == "slow.lan":
     time.sleep(60)
 elif host == "fast.lan":
@@ -483,11 +492,11 @@ def test_subprocess_resolver_rejects_invalid_and_oversized_inputs_before_spawnin
             clock=time.monotonic,
             expired=None,
         )
-    # 400 non-ASCII chars fit under _MAX_RESOLVE_HOST_BYTES in UTF-8 (800 bytes) but exceed
-    # _MAX_RESOLVE_REQUEST_BYTES once JSON-escaped (\u00e9 is 6 ASCII bytes each -> 2400+ bytes).
+    # Encoded request payload exceeding _MAX_RESOLVE_REQUEST_BYTES fails closed before spawning.
+    monkeypatch.setattr(netguard, "_MAX_RESOLVE_REQUEST_BYTES", 12)
     with pytest.raises(socket.gaierror, match="too long"):
         netguard._resolve_subprocess(
-            "\u00e9" * 400,
+            "longer-than-limit.lan",
             11434,
             wall_budget=1.0,
             deadline=None,
@@ -495,6 +504,13 @@ def test_subprocess_resolver_rejects_invalid_and_oversized_inputs_before_spawnin
             expired=None,
         )
     assert not spawned
+
+
+def test_decode_resolver_output_rejects_duplicate_keys_and_nonfinite_numbers() -> None:
+    with pytest.raises(OSError, match="invalid name resolution response"):
+        netguard._decode_resolver_output(b'{"entries": [], "entries": []}')
+    with pytest.raises(OSError, match="invalid name resolution response"):
+        netguard._decode_resolver_output(b'{"entries": [[2, 1, 6, "", ["127.0.0.1", NaN]]]}')
 
 
 def test_subprocess_resolver_enforces_deadline_when_helper_stalls_before_reading_stdin(
