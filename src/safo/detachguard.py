@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import json
 import os
 import re
@@ -14,7 +13,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from safo import bounded, guardlog, hooks, idlecheck, output
+from safo import bounded
+
+CONFIG_CAP = 1_048_576  # matches idlecheck.INPUT_CAP without importing the board reconciler
 
 MAX_COMMAND = 65536
 MAX_DEPTH = 16
@@ -199,10 +200,10 @@ def long_job_config() -> frozenset[str]:
     else:
         with os.fdopen(fd, "rb") as config:
             info = os.fstat(config.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > idlecheck.INPUT_CAP:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > CONFIG_CAP:
                 raise ValueError("unsafe config")
-            raw = config.read(idlecheck.INPUT_CAP + 1)
-        if len(raw) > idlecheck.INPUT_CAP:
+            raw = config.read(CONFIG_CAP + 1)
+        if len(raw) > CONFIG_CAP:
             raise ValueError("oversize config")
         data = bounded.loads(raw) if raw else {}
     cfg = data if isinstance(data, dict) else {}
@@ -442,6 +443,10 @@ def _scan(
 
 
 def record(denied: bool, diagnostic: str = "") -> None:
+    import datetime as dt
+
+    from safo import guardlog, hooks
+
     folder = guardlog.state_dir(os.environ)
     if folder is None:
         return
@@ -492,6 +497,8 @@ def main() -> int:
                 with contextlib.suppress(Exception):
                     record(False, "detached-parse")
         if denied:
+            from safo import output
+
             output.write(
                 sys.stdout,
                 json.dumps(

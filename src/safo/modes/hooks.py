@@ -21,17 +21,15 @@ import codecs
 import contextlib
 import datetime as dt
 import errno
+import importlib
 import io
 import json
 import math
 import os
 import re
 import select
-import shlex
-import shutil
 import stat
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -43,9 +41,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import safo
-from safo import gemini, guardcapture, guardlog, leadwait, localdraft, output, tracking
-from safo import hooks as dispatch_hooks
-from safo.agentsfile import AgentsFile
+from safo import guardlog, leadwait, output
 from safo.bounded import MAX_BYTES, loads
 from safo.context import LocalContext
 from safo.errors import EXIT_OK, ConfigError
@@ -58,61 +54,160 @@ from safo.guardlog import (
     config_dir,
     file_lock,
     guard_lines,
+    installed_guard_timeout,
     mode_health,
     read_mode,
     state_dir,
     warning_for,
-)
-from safo.hooks import (
-    AGENT_TOOLS,
-    BASH_TOOL,
-    COMMAND,
-    CONFIG_REPROBE_TIMEOUT_SECONDS,
-    GUARD_TIMEOUT_SECONDS,
-    LEAD_WAITS,
-    REPROBE_SLACK_SECONDS,
-    REPROBE_TIMEOUT_SECONDS,
-    Verdict,
-    append_log,
-    attempt_path,
-    bind_repo,
-    check_dispatch,
-    claim_notice,
-    configured_runner_backends,
-    decide,
-    guard_forms,
-    guard_output,
-    guard_timeout_report,
-    installed_guard_timeout,
-    is_safo_path,
-    latest_runner_job,
-    log_record,
-    merge_hint_signature,
-    merge_settings,
-    notice_unclaimed,
-    probe_all,
-    probe_runner_detail,
-    probe_state,
-    prune_state,
-    read_bound_repo,
-    read_state,
-    refresh_bound_repo,
-    reprobe,
-    save_state,
-    session_message,
-    session_output,
-    state_health,
-    state_path,
     write_text,
 )
-from safo.localfiles import add_agents_arguments, load_agents_for
 from safo.modes import LocalMode, register_local
-from safo.stophook import run_stop
 
 if TYPE_CHECKING:  # imported only where needed: the guard's entry never loads argparse or the Gemini mode
     import argparse
 
+    from safo import tracking
+    from safo.agentsfile import AgentsFile
     from safo.geminibrief import ApprovalCheck
+    from safo.hooks import Verdict
+
+AGENT_TOOLS = ("Agent", "Task")
+BASH_TOOL = "Bash"
+GUARD_TIMEOUT_SECONDS = 20
+LEAD_WAITS = "lead-waits"
+REPROBE_TIMEOUT_SECONDS = 1.5
+REPROBE_SLACK_SECONDS = 0.25
+CONFIG_REPROBE_TIMEOUT_SECONDS = 3.0
+ANTIGRAVITY_CLIENT = "antigravity-cli"
+
+_LAZY_MODULES: dict[str, str] = {
+    "gemini": "safo.gemini",
+    "guardcapture": "safo.guardcapture",
+    "localdraft": "safo.localdraft",
+    "tracking": "safo.tracking",
+    "dispatch_hooks": "safo.hooks",
+}
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "AgentsFile": ("safo.agentsfile", "AgentsFile"),
+    "COMMAND": ("safo.hooks", "COMMAND"),
+    "Verdict": ("safo.hooks", "Verdict"),
+    "attempt_path": ("safo.hooks", "attempt_path"),
+    "bind_repo": ("safo.hooks", "bind_repo"),
+    "configured_runner_backends": ("safo.hooks", "configured_runner_backends"),
+    "decide": ("safo.hooks", "decide"),
+    "guard_forms": ("safo.hooks", "guard_forms"),
+    "guard_output": ("safo.hooks", "guard_output"),
+    "guard_timeout_report": ("safo.hooks", "guard_timeout_report"),
+    "is_safo_path": ("safo.hooks", "is_safo_path"),
+    "latest_runner_job": ("safo.hooks", "latest_runner_job"),
+    "log_record": ("safo.hooks", "log_record"),
+    "merge_hint_signature": ("safo.hooks", "merge_hint_signature"),
+    "probe_runner_detail": ("safo.hooks", "probe_runner_detail"),
+    "probe_state": ("safo.hooks", "probe_state"),
+    "prune_state": ("safo.hooks", "prune_state"),
+    "session_message": ("safo.hooks", "session_message"),
+    "session_output": ("safo.hooks", "session_output"),
+    "state_health": ("safo.hooks", "state_health"),
+    "state_path": ("safo.hooks", "state_path"),
+    "add_agents_arguments": ("safo.localfiles", "add_agents_arguments"),
+    "run_stop": ("safo.stophook", "run_stop"),
+}
+
+
+def append_log(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.append_log(*args, **kwargs)
+
+
+def check_dispatch(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.check_dispatch(*args, **kwargs)
+
+
+def claim_notice(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.claim_notice(*args, **kwargs)
+
+
+def load_agents_for(ctx: LocalContext, args: argparse.Namespace) -> AgentsFile:
+    from safo.localfiles import load_agents_for as _load_agents_for
+
+    return _load_agents_for(ctx, args)
+
+
+_REAL_LOAD_AGENTS_FOR = load_agents_for
+
+
+def merge_settings(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.merge_settings(*args, **kwargs)
+
+
+def notice_unclaimed(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.notice_unclaimed(*args, **kwargs)
+
+
+def probe_all(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.probe_all(*args, **kwargs)
+
+
+def read_bound_repo(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.read_bound_repo(*args, **kwargs)
+
+
+def read_state(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.read_state(*args, **kwargs)
+
+
+def refresh_bound_repo(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.refresh_bound_repo(*args, **kwargs)
+
+
+def reprobe(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.reprobe(*args, **kwargs)
+
+
+def save_state(*args: Any, **kwargs: Any) -> Any:
+    from safo import hooks as _hooks
+
+    return _hooks.save_state(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_MODULES:
+        mod = importlib.import_module(_LAZY_MODULES[name])
+        globals()[name] = mod
+        return mod
+    if name in _LAZY_ATTRS:
+        mod_name, attr_name = _LAZY_ATTRS[name]
+        value = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a deferred module attribute, honoring any test monkeypatch stored in globals()."""
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
 
 LOOKUP_RESERVE_SECONDS = 2.0  # a re-probe leaves at least this much of the hook's budget for the issue lookup
 MIN_REPROBE_TIMEOUT_SECONDS = 0.5  # below this per request a re-probe is skipped, not attempted
@@ -252,7 +347,7 @@ class EventScan:
         if stripped != lowered:
             views.append(stripped)
         if text != window or not window.isascii():
-            folded = gemini.fold(text).lower()
+            folded = _lazy("gemini").fold(text).lower()
             if folded != lowered:
                 views.append(folded)
             folded_stripped = geminibrief._strip(folded)
@@ -295,7 +390,7 @@ class EventScan:
                 self.command_expansion = self.command_expansion or bool(_COMMAND_EXPANSION.search(view))
             if (
                 geminibrief.PAID_CONFIG.search(view)
-                or gemini.VENDOR_HOST in view
+                or _lazy("gemini").VENDOR_HOST in view
                 or geminibrief.SDK.search(view)
                 or (
                     ("base64" in view or "xxd" in view or "openssl" in view or "rev" in view or "printf" in view)
@@ -390,8 +485,9 @@ def failsafe_deny(
 ) -> str | None:
     """An incomplete or malformed event cannot establish the tool identity."""
     try:
-        floor, _ = dispatch_hooks.approval_policy()
-        count = dispatch_hooks.enrolled_key_count()
+        dh = _lazy("dispatch_hooks")
+        floor, _ = dh.approval_policy()
+        count = dh.enrolled_key_count()
         # Token approvals are advisory in warn mode. Key enforcement is independent of mode.
         token_required = (oversized or parse_failure) and read_mode(env) == "block"
         if not token_required and floor not in ("key", "invalid") and count == 0 and not failsafe_configured_key(env):
@@ -595,7 +691,7 @@ def diagnostic(
         SERVICE_DENIAL,
         EXEMPTION_DENIAL,
     ):  # a rule hit (#364): a denial in a healthy guard, not a degraded input error
-        record = log_record(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
+        record = _lazy("log_record")(when, "deny", read_mode(ctx.env), None, False, "healthy", code)
         denial: dict[str, Any] = {
             "hookEventName": event,
             "additionalContext": json.dumps({"diagnostic": code}),
@@ -604,7 +700,7 @@ def diagnostic(
         }
         emit_then_persist(ctx, run, {"hookSpecificOutput": denial}, folder, record)
         return
-    record = log_record(when, "error", read_mode(ctx.env), None, False, "degraded", code, check_ms)
+    record = _lazy("log_record")(when, "error", read_mode(ctx.env), None, False, "degraded", code, check_ms)
     warning = warning_for(code, event)  # names the cause; a probe notice never reads like a guard denial
     if extra_warning:
         warning += " " + extra_warning
@@ -653,17 +749,17 @@ def emit_then_persist(
     def after() -> None:
         if refresh is not None:  # keep the binding out of the prune: a hint
             with contextlib.suppress(Exception):
-                refresh_bound_repo(refresh)
+                _lazy("refresh_bound_repo")(refresh)
         if delivered and claim is not None:  # the probe notice was in the delivered line
             with contextlib.suppress(Exception):
-                claim_notice(claim)
+                _lazy("claim_notice")(claim)
         try:
             if folder is None:
                 raise OSError("log unavailable")
             wait = APPEND_LOCK_TIMEOUT if run.hard is None else min(APPEND_LOCK_TIMEOUT, run.hard - time.monotonic())
             if wait < MIN_LOG_WAIT_SECONDS:
                 raise TimeoutError("out of time")
-            append_log(folder / guardlog.LOG_NAME, record, lock_timeout=wait)
+            _lazy("append_log")(folder / guardlog.LOG_NAME, record, lock_timeout=wait)
             if delivered and clear_marker is not None:
                 with contextlib.suppress(Exception):
                     clear_log_failure(folder, clear_marker)
@@ -1011,7 +1107,7 @@ def bounded_reprobe(
         NOTICE_IO_MIN_SECONDS,
         run,
     )
-    done, fresh = run_bounded(lambda: reprobe(doc, path, now, timeout), budget, run)
+    done, fresh = run_bounded(lambda: _lazy("reprobe")(doc, path, now, timeout), budget, run)
     return (fresh if done else None), not done
 
 
@@ -1024,7 +1120,7 @@ def read_notices(folder: Path | None, path: Path | None, wants_first: bool, run:
     budget = io_budget(run)
 
     def work() -> Seen:
-        first = bool(wants_first and (path is None or notice_unclaimed(path)))
+        first = bool(wants_first and (path is None or _lazy("notice_unclaimed")(path)))
         return Seen(first, log_failure_pending(folder, home))
 
     done, result = run_bounded(work, budget, run)
@@ -1038,11 +1134,11 @@ def load_config(ctx: LocalContext, args: argparse.Namespace, deadline: float, ru
     wedged filesystem or kernel read: the production reader opens with O_NONBLOCK and refuses a non-regular file, so a
     planted FIFO is rejected at once and does not reach this timeout."""
     done, doc = run_bounded(
-        lambda: load_agents_for(ctx, args), max(CONFIG_MIN_WAIT_SECONDS, deadline - time.monotonic()), run
+        lambda: _lazy("load_agents_for")(ctx, args), max(CONFIG_MIN_WAIT_SECONDS, deadline - time.monotonic()), run
     )
     if not done or doc is None:
         raise TimeoutError("configuration load exceeded the budget")
-    return doc
+    return cast("AgentsFile", doc)
 
 
 class ApprovalUnavailable(Exception):
@@ -1060,18 +1156,19 @@ def payload_client(payload: Mapping[str, Any], host_client: str | None = None) -
     are both attacker-reachable, so a Claude Code payload can never turn on the Gemini aliases. Anything else is
     Claude Code."""
     del payload
-    return dispatch_hooks.ANTIGRAVITY_CLIENT if host_client == dispatch_hooks.ANTIGRAVITY_CLIENT else "claude-code"
+    return ANTIGRAVITY_CLIENT if host_client == ANTIGRAVITY_CLIENT else "claude-code"
 
 
 def approval_may_be_required(tool_input: dict[str, Any], doc: AgentsFile | None, client: str = "claude-code") -> bool:
-    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
+    if client == ANTIGRAVITY_CLIENT and "extra_models" in tool_input:
         # A missing configuration or timed-out check cannot clear inner model approvals.
         return True
+    dh = _lazy("dispatch_hooks")
     try:
-        policy = dispatch_hooks.approval_policy()
+        policy = dh.approval_policy()
     except Exception:
         policy = ("invalid", frozenset())
-    return dispatch_hooks.potentially_gated(tool_input, doc, policy, client)
+    return bool(dh.potentially_gated(tool_input, doc, policy, client))
 
 
 def load_or_degrade(
@@ -1345,23 +1442,23 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
         except Exception:
             start_warning = "SAFO context tracking degraded: could not record the session start."
         code = "config"
-        doc = load_agents_for(ctx, args)
+        doc = _lazy("load_agents_for")(ctx, args)
         code = "probe"
         started = time.monotonic()
-        results = probe_all(doc)
+        results = _lazy("probe_all")(doc)
         # Completion time, even when the injected test clock is fixed; no start-time stamp.
-        state = probe_state(results, ctx.now.timestamp() + time.monotonic() - started)
+        state = _lazy("probe_state")(results, ctx.now.timestamp() + time.monotonic() - started)
         folder = state_dir(ctx.env)
         if folder is None:
             raise OSError("state unavailable")
         code = "state-write"
-        path = state_path(folder, session, doc)
-        save_state(path, state)
+        path = _lazy("state_path")(folder, session, doc)
+        _lazy("save_state")(path, state)
         cwd = payload.get("cwd")
         found = None
         if isinstance(cwd, str):
-            found = ctx.repo_lookup(cwd) if ctx.repo_lookup else tracking.cwd_repo(ctx.run, ctx.env, cwd)
-        bound = bind_repo(path, found, payload.get("source"))
+            found = ctx.repo_lookup(cwd) if ctx.repo_lookup else _lazy("tracking").cwd_repo(ctx.run, ctx.env, cwd)
+        bound = _lazy("bind_repo")(path, found, payload.get("source"))
         if bound == "changed":
             code = "repo-changed"
             raise ValueError("the session's repository changed after it was bound")
@@ -1369,15 +1466,15 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
             code = "repo-unbound"  # a resumed session whose binding is gone: no exemption until a fresh startup
             raise ValueError("the session has no bound repository")
         code = "state-write"
-        prune_state(folder, ctx.now.timestamp())
-        runner_state, runner_backends = probe_runner_detail(ctx.env)
-        message = session_message(doc, state, runner_state, runner_backends)
+        _lazy("prune_state")(folder, ctx.now.timestamp())
+        runner_state, runner_backends = _lazy("probe_runner_detail")(ctx.env)
+        message = _lazy("session_message")(doc, state, runner_state, runner_backends)
         if start_warning:
-            response = json.loads(session_output(f"{message} {start_warning}"))
+            response = json.loads(_lazy("session_output")(f"{message} {start_warning}"))
             response["systemMessage"] = start_warning
             ctx.say(json.dumps(response))
         else:
-            ctx.say(session_output(message))
+            ctx.say(_lazy("session_output")(message))
     except OversizeEvent:
         diagnostic(ctx, "input-oversize", "SessionStart", extra_warning=start_warning)
     except TimeoutError:
@@ -1390,15 +1487,16 @@ def run_probe(ctx: LocalContext, args: argparse.Namespace) -> int:
 def private_terms_provider() -> tuple[re.Pattern[str], ...]:
     """The guard reads the private terms the way the wrapper does: the fixed config's setting and the one strict loader.
     Called only when a brief names a Gemini step; any failure to load blocks that step."""
-    loc = gemini.fixed_locations()
-    return gemini.load_private_terms(gemini.load_config(loc.config, loc.home).private_terms, loc.terms)
+    gem = _lazy("gemini")
+    loc = gem.fixed_locations()
+    return tuple(gem.load_private_terms(gem.load_config(loc.config, loc.home).private_terms, loc.terms))
 
 
 def approval_checker(ctx: LocalContext) -> ApprovalCheck | None:
     """What the guard is given for a paid Gemini step: a refusal, always (#287). The paid path exists only through the
     broker client (`safo gemini paid`), which needs a person's touch on a security key at a terminal, so no brief can
     carry a paid step and no approval record is looked up."""
-    return gemini.PaidOnlyThroughBroker()
+    return cast("ApprovalCheck", _lazy("gemini").PaidOnlyThroughBroker())
 
 
 _TOO_LARGE = (
@@ -1490,7 +1588,7 @@ def shell_vendor_check(payload: dict[str, Any], limit: float | None = None) -> N
 
 def outage_reminder(state: dict[str, Any] | None, max_age: int, now: float) -> str:
     """Remind on each call only while a fresh probe confirms an outage."""
-    if state is None or state_health(state, max_age, now) != "healthy" or state["reachable"]:
+    if state is None or _lazy("state_health")(state, max_age, now) != "healthy" or state["reachable"]:
         return ""
     age = int(now - state["ts"])
     return (
@@ -1506,13 +1604,13 @@ def quiet_outage_reminder(
 
     def lookup() -> str:
         folder = state_dir(ctx.env)
-        if folder is None:
+        if folder is None or not folder.is_dir():
             return ""
-        doc = load_agents_for(ctx, args)
+        doc = _lazy("load_agents_for")(ctx, args)
         if doc is None:
             return ""
-        path = state_path(folder, session_id(payload), doc)
-        state = read_state(path)
+        path = _lazy("state_path")(folder, session_id(payload), doc)
+        state = _lazy("read_state")(path)
         return outage_reminder(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
 
     remaining = deadline - time.monotonic()
@@ -1576,7 +1674,7 @@ def apply_exemptions(
         found: list[Any] = []
 
         def ask(payload: str, label: str, timeout: float) -> str | None:
-            needed = dispatch_hooks.GUARD_TIMEOUT_SECONDS
+            needed = _lazy("dispatch_hooks").GUARD_TIMEOUT_SECONDS
             if _installed_timeout is not None and _installed_timeout < needed:  # never start a prompt that cannot end
                 raise exemptions.TouchRefused(
                     f"the installed guard hook allows {_installed_timeout} s, not the {needed} s a key touch needs; "
@@ -1693,19 +1791,18 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
                 emit(ctx, run, {"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
         return
     client = payload_client(payload, getattr(args, "host_client", None))
-    if client == dispatch_hooks.ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
+    if client == ANTIGRAVITY_CLIENT and payload["tool_name"] == "SwarmModel":
         tool_input = payload.get("tool_input")
         if payload.get("hook_event_name") != "PreToolUse" or not isinstance(tool_input, dict):
             raise ApprovalUnavailable
         try:
             switch_doc = load_config(ctx, args, deadline, run)
-            denial = dispatch_hooks.antigravity_model_denial(
-                switch_doc, [tool_input.get("model")], dispatch_hooks.approval_policy()
-            )
+            dh = _lazy("dispatch_hooks")
+            denial = dh.antigravity_model_denial(switch_doc, [tool_input.get("model")], dh.approval_policy())
         except Exception:
             raise ApprovalUnavailable from None
         if denial is not None:
-            emit(ctx, run, json.loads(guard_output("deny", denial)))
+            emit(ctx, run, json.loads(_lazy("guard_output")("deny", denial)))
         return
     if payload.get("tool_name") not in AGENT_TOOLS:
         return
@@ -1714,7 +1811,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     try:
         session = session_id(payload)
     except ValueError:
-        if client == dispatch_hooks.ANTIGRAVITY_CLIENT and "extra_models" in payload["tool_input"]:
+        if client == ANTIGRAVITY_CLIENT and "extra_models" in payload["tool_input"]:
             raise ApprovalUnavailable from None
         raise
     mode, mode_state = read_mode_bounded(ctx, run)
@@ -1729,7 +1826,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # and the issue lookup both refuse to start with no time left) and the notice says so; the decision still follows
     # the usual rules for a brief that could not be verified.
     over_budget = time.monotonic() > deadline
-    path = state_path(folder, session, doc) if folder else None
+    path = _lazy("state_path")(folder, session, doc) if folder else None
     now = ctx.now.timestamp()
 
     # The verdict never depends on state writes: probe state, the re-probe's lock and .attempt marker, the save of the
@@ -1737,13 +1834,13 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     # under a bound; if one does not finish, health is unknown, the binding is "not bound" (the existing fallback: no
     # exemption), no more state work is done in this dispatch, and the verdict is computed from the config alone.
     def read_phase() -> tuple[dict[str, Any] | None, bool, str | None]:
-        attempted_before = path is not None and os.path.lexists(attempt_path(path))
-        return read_state(path), attempted_before, read_bound_repo(path, refresh=False)  # a pure read
+        attempted_before = path is not None and os.path.lexists(_lazy("attempt_path")(path))
+        return _lazy("read_state")(path), attempted_before, _lazy("read_bound_repo")(path, refresh=False)
 
     done, got = run_bounded(read_phase, io_budget(run), run)
     slow = not done or got is None
     state, attempted, bound = got if got is not None else (None, True, None)
-    health = "unknown" if slow else state_health(state, doc.hooks.max_state_age_seconds, now)
+    health = "unknown" if slow else _lazy("state_health")(state, doc.hooks.max_state_age_seconds, now)
     first_probe = False  # no state for this configuration, so the first dispatch under it probed at once
     probe_code = "probe"  # what the visible notice says; the log keeps its fixed enum
     needs_probe = not slow and path is not None and (health == "stale" or state is None)
@@ -1778,7 +1875,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         return deadline - time.monotonic()
 
     cache_writes: list[tuple[tracking.Ref, float]] = []
-    resolve = ctx.issue_lookup or tracking.gh_resolver(
+    resolve = ctx.issue_lookup or _lazy("tracking").gh_resolver(
         ctx.run,
         ctx.which,
         ctx.env,
@@ -1795,17 +1892,20 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     try:
 
         def check() -> Verdict:
-            return check_dispatch(
-                doc,
-                payload["tool_input"],
-                reachable,
-                resolve,
-                repo,
-                approval_check=approval_checker(ctx),
-                terms=private_terms_provider,
-                deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
-                confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
-                client=client,
+            return cast(
+                "Verdict",
+                _lazy("check_dispatch")(
+                    doc,
+                    payload["tool_input"],
+                    reachable,
+                    resolve,
+                    repo,
+                    approval_check=approval_checker(ctx),
+                    terms=private_terms_provider,
+                    deadline=min(decide_by - 1.5, begun + 0.6 * budget_total()),
+                    confirmed_outage=health == "healthy" and state is not None and state["reachable"] is False,
+                    client=client,
+                ),
             )
 
         if approval_may_be_required(payload["tool_input"], doc, client):
@@ -1834,7 +1934,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         verdict, exempted, exempt_notices = apply_exemptions(
             ctx, payload["tool_input"], verdict, decide_by, touch_point(begun), run
         )
-    decision = decide(verdict, mode)
+    decision = _lazy("decide")(verdict, mode)
     if decision == "allow":
         run.outage_note = outage_reminder(state, doc.hooks.max_state_age_seconds, now)
     run.deny = decision == "deny"  # known from here on: an unexpected failure before the emit must still block
@@ -1865,7 +1965,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
         notices.append((BUDGET_NOTICE, "timeout"))
     if health != "healthy" and seen.first:  # the probe notice is once per session: only while it is unclaimed
         notices.append((probe_code, "probe"))  # the log's enum has one probe code; the notice is specific
-    output = guard_output(decision, verdict)
+    output = _lazy("guard_output")(decision, verdict)
     note = ""
     # An exemption that applied is information, not a fault: it goes in the context line; a file or entry that was
     # ignored is a fault of the owner's file and is shown as a notice (lowest priority).
@@ -1881,7 +1981,7 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
     if exempt_note:
         note = f"{note} {exempt_note}".strip()
     code = notices[0][1] if notices else ""
-    record = log_record(
+    record = _lazy("log_record")(
         when, decision, mode, verdict, reachable, "degraded" if mode_state != "healthy" else health, code
     )
     if exempted:  # the row names the rules that were exempted too, so the owner can see each one fire
@@ -1906,8 +2006,9 @@ def guard(ctx: LocalContext, args: argparse.Namespace, started: float | None = N
 
 def store_cache(folder: Path, writes: list[tuple[tracking.Ref, float]]) -> None:
     """The issue cache's writes, run only after the verdict is out, inside the post-delivery worker (bounded there)."""
+    trk = _lazy("tracking")
     for ref, stamp in writes:
-        tracking.cache_store(folder, ref, stamp)
+        trk.cache_store(folder, ref, stamp)
 
 
 def lead_wait(
@@ -1942,18 +2043,18 @@ def lead_wait(
     mode, mode_state = read_mode_bounded(ctx, run)
     effective = mode if setting.mode == "follow" else setting.mode
     folder = state_dir(ctx.env)
-    path = state_path(folder, session, doc) if folder else None
+    path = _lazy("state_path")(folder, session, doc) if folder else None
     # Two exemptions, both with a stated reason: a comment on the call itself, or a repository listed with its reason in
     # agents.yaml (matched against the repository bound at SessionStart, never the working tree).
     # The bound-repository read (it also touches the file) runs under a bound. If it does not finish the repository
     # counts as not bound, the existing fallback: no exemption, so the wait is judged by the rule.
-    done, bound_repo = run_bounded(lambda: read_bound_repo(path, refresh=False), io_budget(run), run)
+    done, bound_repo = run_bounded(lambda: _lazy("read_bound_repo")(path, refresh=False), io_budget(run), run)
     slow = not done
-    exempt = bool(leadwait.marker_reason(command, deadline)) or tracking.exempt(
+    exempt = bool(leadwait.marker_reason(command, deadline)) or _lazy("tracking").exempt(
         bound_repo if done else None, tuple(e.repo for e in setting.exempt_repos)
     )
-    verdict = Verdict((LEAD_WAITS,), (leadwait.message(kinds),), "", False, False)
-    decision = "allow" if exempt else decide(verdict, effective)
+    verdict = _lazy("Verdict")((LEAD_WAITS,), (leadwait.message(kinds),), "", False, False)
+    decision = "allow" if exempt else _lazy("decide")(verdict, effective)
     run.capture_verdict = decision
     run.capture_rule = LEAD_WAITS
     run.deny = decision == "deny"
@@ -1974,16 +2075,40 @@ def lead_wait(
         notices.append((NOTICES_SKIPPED, "timeout"))
     if marker:
         notices.append((marker[0], "log-write"))
-    output = guard_output(decision, verdict, "Delegate the wait; do not hold the lead's thread.")
+    output = _lazy("guard_output")(decision, verdict, "Delegate the wait; do not hold the lead's thread.")
     when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
     health = "degraded" if mode_state != "healthy" else "healthy"
-    record = log_record(when, decision, effective, verdict, False, health, notices[0][1] if notices else "")
+    record = _lazy("log_record")(when, decision, effective, verdict, False, health, notices[0][1] if notices else "")
     finish(
         ctx, run, folder, output, notices, record, "", marker[1] if marker else None, None, path if bound_repo else None
     )
 
 
 CAPTURE_TIMEOUT_SECONDS = 0.5
+
+
+def _may_have_guard_capture(ctx: LocalContext, args: argparse.Namespace) -> bool:
+    """Quick pre-filter before importing YAML/agentsfile for opt-in post-verdict capture.
+
+    Returns True whenever `load_agents_for` has been patched (e.g. in tests) or whenever either agents file exists and
+    mentions `guard_capture` (or cannot be inspected cleanly, letting the full loader handle it)."""
+    if load_agents_for is not _REAL_LOAD_AGENTS_FOR:
+        return True
+    from safo.localfiles import agents_path, local_path
+
+    try:
+        paths = (agents_path(ctx, args), local_path(ctx, args))
+    except Exception:
+        return True
+    for path in paths:
+        try:
+            if b"guard_capture" in bounded_read(path):
+                return True
+        except FileNotFoundError:
+            continue
+        except Exception:
+            return True
+    return False
 
 
 def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run) -> None:
@@ -1993,11 +2118,15 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
 
     def work() -> None:
         try:
-            config = load_agents_for(ctx, args).guard_capture
+            if not _may_have_guard_capture(ctx, args):
+                return
+            config = _lazy("load_agents_for")(ctx, args).guard_capture
+            if not config.enabled:
+                return
             # The configured deny list, read the same way the brief scan reads it. A config error raises here, and
             # the record is then not written at all: fail closed.
-            deny = localdraft.load_deny(ctx.env, io.StringIO())
-            guardcapture.record(
+            deny = _lazy("localdraft").load_deny(ctx.env, io.StringIO())
+            _lazy("guardcapture").record(
                 config,
                 run.capture_text,
                 run.capture_tool,
@@ -2007,7 +2136,7 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
                 deny,
             )
         except Exception:
-            guardcapture.FAILURES.add()
+            _lazy("guardcapture").FAILURES.add()
 
     worker = threading.Thread(target=work, daemon=True, name="safo-guard-capture")
     worker.start()
@@ -2016,7 +2145,7 @@ def capture_after_verdict(ctx: LocalContext, args: argparse.Namespace, run: Run)
         remaining = min(remaining, max(0.0, run.hard - time.monotonic()))
     worker.join(remaining)
     if worker.is_alive():
-        guardcapture.FAILURES.add()
+        _lazy("guardcapture").FAILURES.add()
 
 
 def watchdog_potential(run: Run) -> bool:
@@ -2028,8 +2157,8 @@ WATCHDOG_ENABLED = True
 
 
 def watchdog_denial() -> dict[str, Any]:
-    verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
-    return cast("dict[str, Any]", json.loads(guard_output("deny", verdict)))
+    verdict = _lazy("Verdict")(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
+    return cast("dict[str, Any]", json.loads(_lazy("guard_output")("deny", verdict)))
 
 
 def start_watchdog(ctx: LocalContext, run: Run, begun: float) -> None:
@@ -2094,9 +2223,13 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
             run.deny = True
             try:
                 when = ctx.now.strftime("%Y-%m-%dT%H:%M:%S")
-                verdict = Verdict(("approval-unavailable",), ("the approval check is unavailable",), "", False, False)
-                record = log_record(when, "deny", read_mode(ctx.env), verdict, False, "degraded")
-                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+                verdict = _lazy("Verdict")(
+                    ("approval-unavailable",), ("the approval check is unavailable",), "", False, False
+                )
+                record = _lazy("log_record")(when, "deny", read_mode(ctx.env), verdict, False, "degraded")
+                emit_then_persist(
+                    ctx, run, json.loads(_lazy("guard_output")("deny", verdict)), state_dir(ctx.env), record
+                )
             except Exception:
                 run.failed = True
     except GeminiEventDeny as err:
@@ -2121,8 +2254,8 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
         if reason:
             run.deny = True
             try:
-                verdict = Verdict(("approval-unavailable",), (reason,), "", False, False)
-                record = log_record(
+                verdict = _lazy("Verdict")(("approval-unavailable",), (reason,), "", False, False)
+                record = _lazy("log_record")(
                     ctx.now.strftime("%Y-%m-%dT%H:%M:%S"),
                     "deny",
                     read_mode(ctx.env),
@@ -2131,7 +2264,9 @@ def _run_guard(ctx: LocalContext, args: argparse.Namespace, begun: float | None 
                     "degraded",
                     code if code in ("input-oversize", "input-parse") else "",
                 )
-                emit_then_persist(ctx, run, json.loads(guard_output("deny", verdict)), state_dir(ctx.env), record)
+                emit_then_persist(
+                    ctx, run, json.loads(_lazy("guard_output")("deny", verdict)), state_dir(ctx.env), record
+                )
             except Exception:
                 run.failed = True
     if code and not run.attempted:  # once any byte of a decision was attempted, nothing else is ever written
@@ -2314,12 +2449,14 @@ def _install_locked(target: Path, probe_command: str, guard_command: str, dry_ru
             if identity(target) != seen:
                 raise ConfigError("settings changed while installing; nothing replaced")
             settings = loads(original) if original is not None else {}
-            settings, changed = merge_settings(settings, probe_command, guard_command)
+            settings, changed = _lazy("merge_settings")(settings, probe_command, guard_command)
             if not changed or dry_run:
-                return changed
+                return bool(changed)
             mode = target.stat().st_mode & 0o777 if original is not None else 0o600
             backup: Path | None = None
             if original is not None:
+                import tempfile
+
                 # A retained private random backup precedes replacement; never truncate a pre-existing name.
                 fd, name = tempfile.mkstemp(prefix=f".{target.name}.backup-", dir=target.parent)
                 backup = Path(name)
@@ -2350,11 +2487,13 @@ def _install_locked(target: Path, probe_command: str, guard_command: str, dry_ru
 
 
 def hook_command(args: argparse.Namespace, subcommand: str) -> str:
-    if not COMMAND.fullmatch(args.command):
+    import shlex
+
+    if not _lazy("COMMAND").fullmatch(args.command):
         raise ConfigError("--command: expected a program and arguments of letters, digits and . _ / - only")
     launcher = tuple(shlex.split(args.command))
     if launcher not in (("safo",), ("python3", "-m", "safo")):
-        if len(launcher) != 1 or not is_safo_path(launcher[0]):
+        if len(launcher) != 1 or not _lazy("is_safo_path")(launcher[0]):
             raise ConfigError(
                 "--command: supported launchers are safo, python3 -m safo, or the absolute path of a safo executable"
             )
@@ -2439,7 +2578,7 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
     uses), or unknown (the file cannot be read as settings). Read only."""
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
     try:
-        found, problems = guard_forms(read_settings(given.resolve()))
+        found, problems = _lazy("guard_forms")(read_settings(given.resolve()))
     except (ConfigError, OSError):
         return "unknown (settings unreadable)"
     if problems:
@@ -2456,10 +2595,11 @@ def installed_form(ctx: LocalContext, args: argparse.Namespace) -> str:
 def run_key_gate_active(ctx: LocalContext, args: argparse.Namespace) -> int:
     """Report whether the installed key gate is active without reading approvals."""
     try:
-        doc = load_agents_for(ctx, args)
-        count = dispatch_hooks.enrolled_key_count()
-        method = dispatch_hooks.effective_method(doc.hooks, count)
-        floor, _models = dispatch_hooks.approval_policy()
+        doc = _lazy("load_agents_for")(ctx, args)
+        dh = _lazy("dispatch_hooks")
+        count = dh.enrolled_key_count()
+        method = dh.effective_method(doc.hooks, count)
+        floor, _models = dh.approval_policy()
         if floor == "key" and method == "token":
             method = "key"
         if floor == "invalid":
@@ -2496,6 +2636,9 @@ def _antigravity_entries(path: Path) -> Iterator[tuple[str, Any, Any]]:
 
 def _antigravity_status(ctx: LocalContext, path: Path) -> None:
     """Check configured paths and timeout budgets without executing any hooks."""
+    import shlex
+    import shutil
+
     from safo import agyhook
 
     def missing_executables(shim: str, inner: str) -> set[str]:
@@ -2538,20 +2681,21 @@ def _antigravity_status(ctx: LocalContext, path: Path) -> None:
             mismatch |= not valid
             if mode != "pre-tool":
                 continue
-            guard = Path(options.guard_argv[0])
-            if guard.name not in ("safo-guard", "safo-merge-hint"):
-                continue
-            if len(options.guard_argv) != 1 or not (guard.is_absolute() or guard.name == options.guard_argv[0]):
-                raise ValueError
-            if guard.name == "safo-guard":
-                if matcher != ".*":
+            for guard_cmd in options.guard_chain or (options.guard_argv,):
+                guard = Path(guard_cmd[0])
+                if guard.name not in ("safo-guard", "safo-merge-hint"):
+                    continue
+                if len(guard_cmd) != 1 or not (guard.is_absolute() or guard.name == guard_cmd[0]):
                     raise ValueError
-                missing.update(missing_executables(words[0], options.guard_argv[0]))
-                shown = outer if type(outer) in (int, float) else "invalid"
-                guards.append(f"inner {options.timeout:g} s, outer {shown} s")
-            elif matcher in ("run_command", ".*"):
-                hint = True
-                missing_hint.update(missing_executables(words[0], options.guard_argv[0]))
+                if guard.name == "safo-guard":
+                    if matcher != ".*":
+                        raise ValueError
+                    missing.update(missing_executables(words[0], guard_cmd[0]))
+                    shown = outer if type(outer) in (int, float) else "invalid"
+                    guards.append(f"inner {options.timeout:g} s, outer {shown} s")
+                elif matcher in ("run_command", ".*"):
+                    hint = True
+                    missing_hint.update(missing_executables(words[0], guard_cmd[0]))
     except (ConfigError, OSError, ValueError, OverflowError, AttributeError, TypeError, RuntimeError):
         ctx.say("  guard hook: unknown (invalid or unreadable Antigravity settings)")
         ctx.say("  guard timeout: unknown")
@@ -2577,19 +2721,20 @@ def _claude_status(ctx: LocalContext, args: argparse.Namespace) -> None:
     ctx.say(f"  guard hook: {installed_form(ctx, args)}")
     given = Path(args.settings) if getattr(args, "settings", "") else ctx.home / ".claude" / "settings.json"
     try:
-        _matches, text = guard_timeout_report(read_settings(given.resolve()), ctx.env)
+        _matches, text = _lazy("guard_timeout_report")(read_settings(given.resolve()), ctx.env)
         ctx.say(f"  guard timeout: {text}")
     except (ConfigError, OSError, AttributeError, TypeError):
         ctx.say("  guard timeout: unknown (settings unreadable)")
     try:
         settings = read_settings(given.resolve())
         groups = settings.get("hooks", {}).get("PreToolUse", [])
+        sig = _lazy("merge_hint_signature")
         installed = any(
             group.get("matcher") == "Bash"
             and any(
                 entry.get("type") == "command"
                 and isinstance(entry.get("command"), str)
-                and merge_hint_signature(entry["command"]) is not None
+                and sig(entry["command"]) is not None
                 for entry in group.get("hooks", [])
                 if isinstance(entry, dict)
             )
@@ -2634,10 +2779,11 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     for line in guard_lines(ctx.env):
         ctx.say(line)
     try:
-        doc = load_agents_for(ctx, args)
-        count = dispatch_hooks.enrolled_key_count()
-        floor, _ = dispatch_hooks.approval_policy()
-        method = dispatch_hooks.effective_method(doc.hooks, count)
+        doc = _lazy("load_agents_for")(ctx, args)
+        dh = _lazy("dispatch_hooks")
+        count = dh.enrolled_key_count()
+        floor, _ = dh.approval_policy()
+        method = dh.effective_method(doc.hooks, count)
         downgrade = floor == "key" and method == "token"
         if downgrade:
             method = "key"
@@ -2648,22 +2794,22 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
     except (OSError, ValueError, ConfigError):
         ctx.say("  approval: method=unknown floor=unknown keys=unknown downgrade=no")
     _hook_status(ctx, args)
-    backends = configured_runner_backends(ctx.env)
+    backends = _lazy("configured_runner_backends")(ctx.env)
     ctx.say(f"  runner backends: {', '.join(backends) if backends else 'none'}")
-    r_state, r_details = probe_runner_detail(ctx.env)
+    r_state, r_details = _lazy("probe_runner_detail")(ctx.env)
     detail_suffix = f" ({', '.join(r_details)})" if r_details else ""
     ctx.say(f"  runner probe: {r_state}{detail_suffix}")
-    last_job = latest_runner_job(ctx.env)
+    last_job = _lazy("latest_runner_job")(ctx.env)
     ctx.say(f"  runner last job: {last_job or 'none'}")
     # No session supplied: report unknown; never pick another session's cached state.
     if not args.session:
         ctx.say("  local LLM probe: unknown (supply --session and matching --agents)")
         return EXIT_OK
     try:
-        doc = load_agents_for(ctx, args)
+        doc = _lazy("load_agents_for")(ctx, args)
         folder = state_dir(ctx.env)
-        state = read_state(state_path(folder, args.session, doc)) if folder else None
-        health = state_health(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
+        state = _lazy("read_state")(_lazy("state_path")(folder, args.session, doc)) if folder else None
+        health = _lazy("state_health")(state, doc.hooks.max_state_age_seconds, ctx.now.timestamp())
     except (OSError, ValueError, ConfigError):
         state, health = None, "unknown"
     if health == "healthy" and state is not None:
@@ -2680,27 +2826,31 @@ def run_status(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def run_capture_status(ctx: LocalContext, args: argparse.Namespace) -> int:
-    report = guardcapture.status(load_agents_for(ctx, args).guard_capture.directory)
+    report = _lazy("guardcapture").status(_lazy("load_agents_for")(ctx, args).guard_capture.directory)
     ctx.say(report.render())
     return EXIT_OK
 
 
 def run_capture_wipe(ctx: LocalContext, args: argparse.Namespace) -> int:
-    directory = load_agents_for(ctx, args).guard_capture.directory
+    directory = _lazy("load_agents_for")(ctx, args).guard_capture.directory
     if ctx.dry_run:
         ctx.say(f"dry run: would wipe guard capture in {directory}")
         return EXIT_OK
-    removed = guardcapture.wipe(directory)
+    removed = _lazy("guardcapture").wipe(directory)
     noun = "file" if removed == 1 else "files"
     ctx.say(f"removed {removed} capture {noun}; no command text was printed")
     return EXIT_OK
+
+
+def _run_stop(ctx: LocalContext, args: argparse.Namespace) -> int:
+    return int(_lazy("run_stop")(ctx, args))
 
 
 ACTIONS: dict[str, Callable[[LocalContext, argparse.Namespace], int]] = {
     "install": run_install,
     "probe": run_probe,
     "guard": guard_process,
-    "stop": run_stop,
+    "stop": _run_stop,
     "mode": run_mode,
     "status": run_status,
     "key-gate-active": run_key_gate_active,
@@ -2714,9 +2864,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    add_agents = _lazy("add_agents_arguments")
     sub = parser.add_subparsers(dest="action", required=True)
     install = sub.add_parser("install", help="add the probe and the guard to a Claude Code settings.json")
-    add_agents_arguments(install)
+    add_agents(install)
     install.add_argument("--settings", default="", help="the settings file (default: ~/.claude/settings.json)")
     install.add_argument(
         "--mode", dest="guard_mode", choices=MODES, default="", help="also set the guard mode (default: leave it)"
@@ -2727,26 +2878,26 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="how the hooks run safo: safo, python3 -m safo, or the absolute path of a safo executable (default: safo)",
     )
     probe = sub.add_parser("probe", help="SessionStart hook: is the local LLM reachable?")
-    add_agents_arguments(probe)
+    add_agents(probe)
     stop = sub.add_parser("stop", help="Stop hook: warn when a final message relays 'not found' with no web search")
-    add_agents_arguments(stop)
+    add_agents(stop)
     guard_help = "PreToolUse hook on the Agent and Bash tools: check the brief, or a foreground wait (JSON on stdin)"
     guard_parser = sub.add_parser("guard", help=guard_help, description=guard_help)
-    add_agents_arguments(guard_parser)
+    add_agents(guard_parser)
     mode = sub.add_parser("mode", help="warn (report) or block (deny) a dispatch that breaks a rule")
     mode.add_argument("value", choices=MODES)
     status = sub.add_parser("status", help="the guard mode, the installed hook form and retained counts")
-    add_agents_arguments(status)
+    add_agents(status)
     status.add_argument("--client", choices=("auto", "claude", "antigravity"), default="auto")
     status.add_argument("--settings", default="", help="inspect a specific settings.json or hooks.json")
     status.add_argument("--session", default="", help="session identity for the matching probe state")
     key_gate = sub.add_parser("key-gate-active", help="check whether the key dispatch gate is active")
-    add_agents_arguments(key_gate)
+    add_agents(key_gate)
     key_gate.add_argument("--settings", default="", help="the settings file to inspect")
     capture_status = sub.add_parser("capture-status", help="print capture file, record and byte counts only")
-    add_agents_arguments(capture_status)
+    add_agents(capture_status)
     capture_wipe = sub.add_parser("capture-wipe", help="delete all retained guard command capture files")
-    add_agents_arguments(capture_wipe)
+    add_agents(capture_wipe)
 
 
 register_local(

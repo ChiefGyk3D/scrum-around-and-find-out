@@ -494,12 +494,14 @@ def test_swarm_add_validates_every_key() -> None:
 
 
 def test_swarm_kill_and_title_are_non_dispatch_with_valid_args() -> None:
-    assert action(pre_tool_fixture("swarm", {"action": "kill", "name": "w-1"})).kind == "read_only"
+    assert action(pre_tool_fixture("swarm", {"action": "kill", "name": "w-1"})).kind == "coordination"
     assert action(pre_tool_fixture("swarm", {"action": "title", "title": "Swarm"})).kind == "read_only"
     for args in (
         {"action": "kill"},
         {"action": "kill", "name": 5},
         {"action": "kill", "name": "  "},
+        {"action": "kill", "name": "bad\nid"},
+        {"action": "kill", "name": "w-1", "extra": 1},
         {"action": "title"},
         {"action": "title", "title": ["x"]},
         {"action": "title", "title": ""},
@@ -820,3 +822,45 @@ def test_define_subagent_rejects_reserved_readonly_names(name: object) -> None:
 
 def test_define_subagent_fails_closed_for_non_reserved_names() -> None:
     assert action(pre_tool_fixture("define_subagent", {"Name": "custom-helper"})).kind == "unknown"
+
+
+def test_coordination_tool_classification_and_schema_validation() -> None:
+    assert action(pre_tool_fixture("send_message", {"Recipient": ROOT_ID, "Message": "hello"})).kind == "coordination"
+    for bad_msg in (
+        {},
+        {"Recipient": ROOT_ID},
+        {"Message": "hello"},
+        {"Recipient": "", "Message": "hello"},
+        {"Recipient": "bad\nid", "Message": "hello"},
+        {"Recipient": ROOT_ID, "Message": "   "},
+        {"Recipient": ROOT_ID, "Message": "hello", "Extra": 1},
+    ):
+        assert action(pre_tool_fixture("send_message", bad_msg)).kind == "unknown", bad_msg
+
+    assert action(pre_tool_fixture("manage_task", {"Action": "list"})).kind == "read_only"
+    assert action(pre_tool_fixture("manage_task", {"Action": "status"})).kind == "read_only"
+    assert action(pre_tool_fixture("manage_task", {"Action": "status", "TaskId": "task-1"})).kind == "read_only"
+    assert action(pre_tool_fixture("manage_task", {"Action": "kill", "TaskId": "task-1"})).kind == "coordination"
+    for bad_task in (
+        {"Action": "list", "TaskId": "task-1"},
+        {"Action": "status", "TaskId": ""},
+        {"Action": "kill"},
+        {"Action": "kill", "TaskId": "bad\nid"},
+        {"Action": "send_input", "TaskId": "task-1", "Input": "rm -rf /"},
+    ):
+        assert action(pre_tool_fixture("manage_task", bad_task)).kind == "unknown", bad_task
+
+    assert action(pre_tool_fixture("manage_subagents", {"Action": "list"})).kind == "read_only"
+    assert (
+        action(pre_tool_fixture("manage_subagents", {"Action": "kill", "ConversationIds": [CHILD_ID]})).kind
+        == "coordination"
+    )
+    assert action(pre_tool_fixture("manage_subagents", {"Action": "kill_all"})).kind == "coordination"
+    for bad_sub in (
+        {"Action": "list", "Extra": 1},
+        {"Action": "kill"},
+        {"Action": "kill", "ConversationIds": []},
+        {"Action": "kill", "ConversationIds": [CHILD_ID] * 65},
+        {"Action": "kill_all", "ConversationIds": [CHILD_ID]},
+    ):
+        assert action(pre_tool_fixture("manage_subagents", bad_sub)).kind == "unknown", bad_sub
