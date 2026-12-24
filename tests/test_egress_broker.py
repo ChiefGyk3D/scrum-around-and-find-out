@@ -327,6 +327,21 @@ def _read_framed_reply(raw: bytes) -> dict[str, Any]:
     return data
 
 
+def _wait_in_flight(broker: EgressBroker, expected: int = 0, timeout_s: float = 2.0) -> None:
+    """Poll until `broker._in_flight <= expected` after a client reply returns before server worker teardown."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        with broker._lock:
+            current = broker._in_flight
+        if current <= expected:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"broker._in_flight did not drop to <= {expected} within {timeout_s}s (still {current})"
+            )
+        time.sleep(0.005)
+
+
 # -- 1. Private Per-Run UDS Listener, Permissions, O_NOFOLLOW, and Teardown -----------------------------------
 
 
@@ -762,6 +777,7 @@ def test_disallowed_endpoint_class_and_method_denied(uds_base_dir: Path, audit_l
                 {"schema": 1, "endpoint_id": "other_only", "method": "POST", "path": "/v1/other"},
             )
             assert r1["ok"] is False and r1["code"] == "allowlist_denied"
+            _wait_in_flight(broker, 0)
 
             # Nonexistent endpoint.
             r2 = uds_json_request(
@@ -769,6 +785,7 @@ def test_disallowed_endpoint_class_and_method_denied(uds_base_dir: Path, audit_l
                 {"schema": 1, "endpoint_id": "no_such_ep", "method": "POST", "path": "/v1/messages"},
             )
             assert r2["ok"] is False and r2["code"] == "allowlist_denied"
+            _wait_in_flight(broker, 0)
 
             # Disallowed method (GET when only POST allowed).
             r3 = uds_json_request(
@@ -1085,6 +1102,7 @@ def test_json_envelope_hostile_inputs_rejected(uds_base_dir: Path, audit_ledger:
             )
             rep_dup = _read_framed_reply(_send_raw_uds(broker.socket_path, struct.pack(">I", len(dup_raw)) + dup_raw))
             assert rep_dup["ok"] is False and rep_dup["code"] == "bad_request"
+            _wait_in_flight(broker, 0)
 
             # Unknown field (worker attempting to forge worker_class).
             rep_unk = uds_json_request(
@@ -1098,6 +1116,7 @@ def test_json_envelope_hostile_inputs_rejected(uds_base_dir: Path, audit_ledger:
                 },
             )
             assert rep_unk["ok"] is False and rep_unk["code"] == "bad_request"
+            _wait_in_flight(broker, 0)
 
             # Ambiguous body + body_b64.
             rep_both = uds_json_request(
@@ -1112,6 +1131,7 @@ def test_json_envelope_hostile_inputs_rejected(uds_base_dir: Path, audit_ledger:
                 },
             )
             assert rep_both["ok"] is False and rep_both["code"] == "bad_request"
+            _wait_in_flight(broker, 0)
 
             # GET with non-empty body refused.
             rep_get_body = uds_json_request(
@@ -1162,6 +1182,7 @@ def test_http_over_uds_valid_and_smuggling_rejected(uds_base_dir: Path, audit_le
             assert upstream.requests[0]["headers"]["x-api-key"] == host_secret
             assert "authorization" not in upstream.requests[0]["headers"]
             assert "cookie" not in upstream.requests[0]["headers"]
+            _wait_in_flight(broker, 0)
 
             # 2. Request smuggling attempts MUST all be rejected with 400 and zero upstream calls.
             smuggling_payloads = [
@@ -1204,6 +1225,7 @@ def test_http_over_uds_valid_and_smuggling_rejected(uds_base_dir: Path, audit_le
             for payload in smuggling_payloads:
                 bad_resp = _send_raw_uds(broker.socket_path, payload)
                 assert bad_resp.startswith(b"HTTP/1.1 400 Bad Request\r\n"), payload
+                _wait_in_flight(broker, 0)
             assert len(upstream.requests) == 1
 
 
@@ -1237,6 +1259,7 @@ def test_secret_never_echoed_in_errors_reflected_2xx_or_audit(uds_base_dir: Path
             assert r_err["code"] == "upstream_http_error"
             assert r_err["body"] == ""
             assert secret not in json.dumps(r_err)
+            _wait_in_flight(broker, 0)
 
             # 2. Upstream 200 reflects secret in body -> blocked as broker_internal_error.
             upstream.status = 200
@@ -1249,6 +1272,7 @@ def test_secret_never_echoed_in_errors_reflected_2xx_or_audit(uds_base_dir: Path
             assert r_ref["code"] == "broker_internal_error"
             assert r_ref["body"] == ""
             assert secret not in json.dumps(r_ref)
+            _wait_in_flight(broker, 0)
 
             # 3. Upstream 200 reflects secret in allowed header -> header dropped.
             upstream.status = 200
@@ -1323,12 +1347,14 @@ def test_oversize_request_and_response_caps(uds_base_dir: Path, audit_ledger: Pa
                 {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages", "body": "a" * 65},
             )
             assert r_req["ok"] is False and r_req["code"] == "size_limit_exceeded"
+            _wait_in_flight(broker, 0)
 
             # 2. Huge length-prefix rejected before reading frame body.
             huge_hdr = struct.pack(">I", 100 * 1024 * 1024)
             r_huge = _read_framed_reply(_send_raw_uds(broker.socket_path, huge_hdr))
             assert r_huge["ok"] is False and r_huge["code"] == "size_limit_exceeded"
             assert upstream.requests == []
+            _wait_in_flight(broker, 0)
 
             # 3. Oversize upstream response capped during stream.
             upstream.response_body = b"x" * 100
@@ -1411,6 +1437,7 @@ def test_concurrency_cap_and_per_run_request_budget(uds_base_dir: Path, audit_le
             upstream.gate.set()
             t.join(timeout=3.0)
             assert len(first_reply) == 1 and first_reply[0]["ok"] is True
+            _wait_in_flight(broker, 0)
 
             # Request 2 succeeds (reaches max_requests_per_run=2).
             r2 = uds_json_request(
@@ -1418,6 +1445,7 @@ def test_concurrency_cap_and_per_run_request_budget(uds_base_dir: Path, audit_le
                 {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
             )
             assert r2["ok"] is True
+            _wait_in_flight(broker, 0)
 
             # Request 3 exceeds max_requests_per_run -> refused without touching upstream.
             r3 = uds_json_request(
@@ -1993,6 +2021,7 @@ def test_r1_03_stalled_dns_resolver_and_secret_provider_bounded(uds_base_dir: Pa
                     {"schema": 1, "endpoint_id": "local_named", "method": "POST", "path": "/v1/messages"},
                 )
                 assert r1["ok"] is False and r1["code"] == "upstream_timeout"
+                _wait_in_flight(broker, 0)
                 # Slot is freed: 2nd request succeeds immediately.
                 r2 = uds_json_request(
                     broker.socket_path,
@@ -2036,6 +2065,7 @@ def test_r1_03_stalled_dns_resolver_and_secret_provider_bounded(uds_base_dir: Pa
                     {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
                 )
                 assert s1["ok"] is False and s1["code"] == "broker_internal_error"
+                _wait_in_flight(broker, 0)
                 s2 = uds_json_request(
                     broker.socket_path,
                     {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
@@ -2328,6 +2358,7 @@ def test_r2_02_helper_cap_reserves_slot_under_concurrency(uds_base_dir: Path, au
                         {"schema": 1, "endpoint_id": "local_model", "method": "POST", "path": "/v1/messages"},
                     )
                     assert r["ok"] is False and r["code"] == "broker_internal_error"
+                    _wait_in_flight(broker, 0)
                 assert broker._active_helpers == 3
 
                 # Now launch 2 concurrent requests when only 1 helper slot remains (3 of 4 used).
@@ -2613,6 +2644,7 @@ def test_sec_05_slow_upstream_send_does_not_hold_audit_lock_or_stall_peers(
                 )
                 assert fast_reply["ok"] is True
                 assert time.monotonic() - t0 < 1.5
+                _wait_in_flight(broker, 1)
 
                 # A denied request also audits immediately while Request A is still stalled.
                 deny_reply = uds_json_request(
@@ -2698,6 +2730,7 @@ def test_sec_06_stalled_rejected_clients_do_not_block_accept_loop(uds_base_dir: 
                 upstream.gate.set()
                 t1.join(timeout=3.0)
                 assert len(first_reply) == 1 and first_reply[0]["ok"] is True
+                _wait_in_flight(broker, 0)
 
                 # A legitimate Request 2 behind all 12 stalled rejects must succeed quickly (well under 1s).
                 t0 = time.monotonic()
@@ -3100,6 +3133,7 @@ def test_med_05_duplicate_http_headers_and_non_ascii_response_header(uds_base_di
             )
             resp_ctrl = _send_raw_uds(broker.socket_path, dup_ctrl)
             assert resp_ctrl.startswith(b"HTTP/1.1 400 Bad Request\r\n")
+            _wait_in_flight(broker, 0)
 
             # 2. Duplicate non-allowlisted headers exceeding MAX_HEADER_BLOCK_BYTES must be rejected (413).
             big_val = b"a" * 3500
@@ -3111,6 +3145,7 @@ def test_med_05_duplicate_http_headers_and_non_ascii_response_header(uds_base_di
             resp_big = _send_raw_uds(broker.socket_path, dup_big)
             assert resp_big.startswith(b"HTTP/1.1 413 Payload Too Large\r\n")
             assert upstream.requests == []
+            _wait_in_flight(broker, 0)
 
             # 3. Non-ASCII response header (R3) is stripped instead of crashing HTTP-over-UDS ASCII encoding.
             upstream.response_headers = {"Content-Type": "text/plain; x=\u00e9"}
