@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -117,7 +118,6 @@ heavy_work:
   ra_remote: {{host: runner-alias, key: /keys/runner_ed25519, user: ci}}
   podman_image: "{DIGEST_IMAGE}"
   podman:
-    require_digest: true
     pids_limit: 128
     tmpfs_mb: 128
 """
@@ -129,7 +129,6 @@ heavy_work:
 def test_podman_config_accepts_digest_pinned_image_and_defaults_strict(home: Path) -> None:
     cfg = heavy.load_config(_write_cfg(home, PODMAN_CFG))
     assert cfg.podman.image == DIGEST_IMAGE
-    assert cfg.podman.require_digest is True
     assert cfg.podman.pids_limit == 128
     assert cfg.podman.tmpfs_mb == 128
     adapter = heavy.make_adapter(heavy.HeavyConfig(target=heavy.TARGET_LOCAL_PODMAN, podman=cfg.podman))
@@ -147,8 +146,11 @@ def test_podman_target_refuses_missing_image(home: Path) -> None:
     "body",
     [
         f'version: 1\nheavy_work:\n  podman_image: "{TAG_IMAGE}"\n',
-        'version: 1\nheavy_work:\n  podman_image: "localhost/safo-gyst:latest"\n  podman: {require_digest: false}\n',
-        'version: 1\nheavy_work:\n  podman_image: "python"\n  podman: {require_digest: false}\n',
+        f'version: 1\nheavy_work:\n  podman_image: "{TAG_IMAGE}"\n  podman: {{require_digest: false}}\n',
+        f'version: 1\nheavy_work:\n  podman_image: "{DIGEST_IMAGE}"\n  podman: {{require_digest: false}}\n',
+        f'version: 1\nheavy_work:\n  podman_image: "{DIGEST_IMAGE}"\n  podman: {{require_digest: true}}\n',
+        'version: 1\nheavy_work:\n  podman_image: "localhost/safo-gyst:latest"\n',
+        'version: 1\nheavy_work:\n  podman_image: "python"\n',
         'version: 1\nheavy_work:\n  podman_image: "REPLACE-image"\n',
         "version: 1\nheavy_work:\n  podman: {require_digest: 'yes'}\n",
         "version: 1\nheavy_work:\n  podman: {pids_limit: 8}\n",
@@ -164,14 +166,23 @@ def test_podman_bad_config_and_untrusted_images_are_refused(home: Path, body: st
         heavy.load_config(_write_cfg(home, body))
 
 
-def test_podman_explicit_non_latest_tag_allowed_when_require_digest_false(home: Path) -> None:
+def test_podman_require_digest_false_and_mutable_tag_refused_with_exit_2(
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_repo(home / "work", "private-app")
+    run_mock = Mock(side_effect=AssertionError("podman.run_isolated must not run for mutable tag config"))
+    monkeypatch.setattr(podman, "run_isolated", run_mock)
     body = (
         f'version: 1\nheavy_work:\n  target: local-podman\n  podman_image: "{TAG_IMAGE}"\n'
         "  podman:\n    require_digest: false\n"
     )
-    cfg = heavy.load_config(_write_cfg(home, body))
-    adapter = heavy.make_adapter(cfg)
-    assert isinstance(adapter, heavy.PodmanAdapter)
+    cfg = _write_cfg(home, body)
+    code, _, err = _suite(capsys, "--local-podman", str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "refused" in err
+    run_mock.assert_not_called()
 
 
 # -- PodmanAdapter execution, security flags, and fail-closed checks ---------------------------------------------
@@ -279,17 +290,67 @@ def test_local_podman_fails_closed_when_podman_missing_or_unready(
     assert _calls(fake_remote) == []
 
 
-def test_local_podman_timeout_returns_124(
+@pytest.mark.parametrize(
+    "exc",
+    [
+        podman.PodmanTimeoutError("Podman create timed out"),
+        podman.PodmanTimeoutError("Podman inspect timed out"),
+        podman.PodmanTimeoutError("Podman run timed out"),
+        podman.PodmanError("Podman create timed out"),
+        podman.PodmanError("Podman inspect timed out"),
+        podman.PodmanError("Podman run timed out"),
+    ],
+)
+def test_local_podman_stage_timeouts_return_124(
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    exc: podman.PodmanError,
+) -> None:
+    repo = _make_repo(home / "work", "private-app")
+    cfg = _write_cfg(home, PODMAN_CFG)
+    monkeypatch.setattr(podman, "run_isolated", Mock(side_effect=exc))
+    code, out, err = _suite(capsys, "--local-podman", str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_TIMEOUT
+    assert "timed out" in err and "exit=124" in out
+
+
+def test_local_podman_overall_deadline_exhaustion_maps_to_exit_124(
     home: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _make_repo(home / "work", "private-app")
     cfg = _write_cfg(home, PODMAN_CFG)
-    monkeypatch.setattr(podman, "run_isolated", Mock(side_effect=podman.PodmanError("Podman run timed out")))
+    monkeypatch.setattr(
+        podman,
+        "preflight",
+        Mock(return_value=podman.PodmanStatus("/usr/bin/podman", "5.3.1", True, "v2")),
+    )
+    clock = iter([100.0, 100.0, 705.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+    verbs: list[str] = []
+
+    def fake_execute(
+        command: list[str],
+        timeout: float,
+        operation: str,
+        config: object = None,
+        *,
+        on_launch: Any = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if on_launch is not None:
+            on_launch()
+        verbs.append(operation)
+        if operation == "exists":
+            return subprocess.CompletedProcess(command, 1, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(podman, "_execute", fake_execute)
     code, out, err = _suite(capsys, "--local-podman", str(repo), "--", "pytest", config=cfg)
     assert code == heavy.EXIT_TIMEOUT
-    assert "timed out" in err and "exit=124" in out
+    assert "Podman inspect timed out" in err and "exit=124" in out
+    assert verbs == ["create", "kill", "rm", "exists"]
 
 
 def test_local_podman_respects_local_job_lock(
@@ -307,6 +368,68 @@ def test_local_podman_respects_local_job_lock(
         code, out, err = _suite(capsys, "--local-podman", str(repo), "--", "pytest", config=cfg)
     assert code == heavy.EXIT_UNAVAILABLE and "another heavy local job" in out + err
     run_mock.assert_not_called()
+
+
+def test_local_podman_check_respects_local_job_lock(
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_repo(home / "work", "private-app")
+    cfg = _write_cfg(home, PODMAN_CFG)
+    run_mock = Mock(side_effect=AssertionError("must not launch --check container while local lock is held"))
+    monkeypatch.setattr(podman, "run_isolated", run_mock)
+    logs = heavy.private_dir(heavy.log_dir())
+    with (logs / heavy.LOCK_NAME).open("w", encoding="utf-8") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, out, err = _suite(capsys, "--local-podman", "--check", str(repo), config=cfg)
+    assert code == heavy.EXIT_UNAVAILABLE and "another heavy local job" in out + err
+    run_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args_prefix",
+    [
+        ["--local-podman", "--with-uncommitted"],
+        ["--target", "local-podman", "--with-uncommitted"],
+    ],
+)
+def test_local_podman_refuses_with_uncommitted(
+    home: Path,
+    fake_remote: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    args_prefix: list[str],
+) -> None:
+    repo = _make_repo(home / "work", "private-app")
+    (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    cfg = _write_cfg(home, PODMAN_CFG)
+    run_mock = Mock(side_effect=AssertionError("podman.run_isolated must not run with --with-uncommitted"))
+    monkeypatch.setattr(podman, "run_isolated", run_mock)
+    code, _, err = _suite(capsys, *args_prefix, str(repo), "--", "pytest", config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "--with-uncommitted" in err and "local-podman" in err
+    run_mock.assert_not_called()
+    assert _calls(fake_remote) == []
+
+
+def test_gyst_private_repo_refuses_with_uncommitted(
+    home: Path,
+    fake_remote: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAFO_PUBLIC_OWNERS", "chiefgyk3d")
+    repo = _make_repo(home / "work", "AI-Shit", "https://github.com/ChiefGyk3D/AI-Shit.git")
+    (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    cfg = _write_cfg(home, PODMAN_CFG)
+    run_mock = Mock(side_effect=AssertionError("podman.run_isolated must not run with --with-uncommitted"))
+    monkeypatch.setattr(podman, "run_isolated", run_mock)
+    code, _, err = _suite(capsys, "--gyst", "python", "--with-uncommitted", str(repo), config=cfg)
+    assert code == heavy.EXIT_REFUSED
+    assert "--with-uncommitted" in err and "local-podman" in err
+    run_mock.assert_not_called()
+    assert _calls(fake_remote) == []
 
 
 def test_local_podman_probe_checks_preflight_and_slot_without_checkout(
@@ -485,19 +608,43 @@ def test_gyst_private_and_unknown_repos_route_to_local_podman_offline(
     assert "target=local-podman outcome=ok exit=0" in out_run
 
 
-def test_gyst_refuses_explicit_remote_target_for_private_repo(
+@pytest.mark.parametrize(
+    "target_args",
+    [
+        ["--target", "runner-ra-remote"],
+        ["--local"],
+        ["--target", "local"],
+    ],
+)
+@pytest.mark.parametrize(
+    ("repo_name", "remote_url"),
+    [
+        ("AI-Shit", "https://github.com/ChiefGyk3D/AI-Shit.git"),
+        ("local-only", None),
+    ],
+)
+def test_gyst_refuses_non_podman_explicit_targets_for_non_public_repos(
     home: Path,
     fake_remote: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    target_args: list[str],
+    repo_name: str,
+    remote_url: str | None,
 ) -> None:
     monkeypatch.setenv("SAFO_PUBLIC_OWNERS", "chiefgyk3d")
-    repo = _make_repo(home / "work", "AI-Shit", "https://github.com/ChiefGyk3D/AI-Shit.git")
+    repo = _make_repo(home / "work", repo_name, remote_url)
     cfg = _write_cfg(home, PODMAN_CFG)
-    code, _, err = _suite(capsys, "--gyst", "python", "--target", "runner-ra-remote", str(repo), config=cfg)
+    stream_mock = Mock(side_effect=AssertionError("adapter stream must not run"))
+    run_iso_mock = Mock(side_effect=AssertionError("podman.run_isolated must not run"))
+    monkeypatch.setattr(heavy, "stream", stream_mock)
+    monkeypatch.setattr(podman, "run_isolated", run_iso_mock)
+    code, _, err = _suite(capsys, "--gyst", "python", *target_args, str(repo), config=cfg)
     assert code == heavy.EXIT_REFUSED
     assert "non-public repository" in err and "--local-podman" in err
     assert _calls(fake_remote) == []
+    stream_mock.assert_not_called()
+    run_iso_mock.assert_not_called()
 
 
 def test_gyst_private_repo_fails_closed_without_podman_image(

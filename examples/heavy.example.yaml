@@ -48,8 +48,8 @@ heavy_work:
 
   # Rootless offline Podman settings for target: local-podman (and private-repo --gyst runs).
   # Set podman_image to a digest-pinned image ref (e.g. localhost/safo-gyst@sha256:<64-hex>).
+  # Digest pinning is always enforced; mutable tags are always refused.
   podman_image: ""
   podman:
-    require_digest: true # true refuses mutable tags; :latest is always refused
     pids_limit: 256 # 16..4096
     tmpfs_mb: 256 # 16..4096

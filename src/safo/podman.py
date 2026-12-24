@@ -60,6 +60,10 @@ class PodmanError(Exception):
         super().__init__(self.reason)
 
 
+class PodmanTimeoutError(PodmanError):
+    """A Podman stage or overall container deadline expired."""
+
+
 def _scan_tree(fd: int, remaining: int, depth: int = 0) -> int:
     """Stream entries, including Git metadata, without following symlinks."""
     if depth > 128:
@@ -304,7 +308,7 @@ def _execute(
                     pipe.close()
         return subprocess.CompletedProcess(command, proc.returncode, stdout.decode(), stderr.decode())
     except subprocess.TimeoutExpired:
-        raise PodmanError(f"Podman {operation} timed out") from None
+        raise PodmanTimeoutError(f"Podman {operation} timed out") from None
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         raise PodmanError(f"Podman {operation} could not execute or decode output") from None
 
@@ -429,6 +433,14 @@ def _cleanup(binary: str, name: str, *, abnormal: bool) -> None:
         raise PodmanError("could not verify container cleanup")
 
 
+def _remaining_timeout(deadline: float, operation: str) -> float:
+    """Return remaining seconds before `deadline`, or fail closed with a stage timeout."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PodmanTimeoutError(f"Podman {operation} timed out")
+    return remaining
+
+
 def run_isolated(
     config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman"
 ) -> subprocess.CompletedProcess[str]:
@@ -436,6 +448,7 @@ def run_isolated(
     exe = status.binary
     name = f"safo-iso-{secrets.token_hex(12)}"
     command = _build_create_command(config, argv, name, binary=exe)
+    deadline = time.monotonic() + config.timeout_s
     abnormal, created = True, False
 
     def mark_created() -> None:
@@ -443,10 +456,21 @@ def run_isolated(
         created = True
 
     try:
-        made = _execute(command, config.timeout_s, "create", config, on_launch=mark_created)
+        made = _execute(
+            command,
+            _remaining_timeout(deadline, "create"),
+            "create",
+            config,
+            on_launch=mark_created,
+        )
         if made.returncode:
             raise PodmanError(f"Podman create exited with status {made.returncode}")
-        inspected = _execute([exe, "inspect", "--format", "json", name], config.timeout_s, "inspect", config)
+        inspected = _execute(
+            [exe, "inspect", "--format", "json", name],
+            _remaining_timeout(deadline, "inspect"),
+            "inspect",
+            config,
+        )
         if inspected.returncode:
             raise PodmanError(f"Podman inspect exited with status {inspected.returncode}")
         try:
@@ -456,7 +480,12 @@ def run_isolated(
         if not isinstance(data, list) or len(data) != 1:
             raise PodmanError("unexpected container mount detected")
         _verify_mounts(config, data[0])
-        result = _execute([exe, "start", "--attach", name], config.timeout_s, "run", config)
+        result = _execute(
+            [exe, "start", "--attach", name],
+            _remaining_timeout(deadline, "run"),
+            "run",
+            config,
+        )
         abnormal = False
         return result
     finally:

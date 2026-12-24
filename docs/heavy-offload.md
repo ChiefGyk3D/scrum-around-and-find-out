@@ -32,7 +32,7 @@ quotes are plain text. In order it:
 
 The exit code is the command's own. `2` is a refusal or bad usage; `75` means the target was unavailable or the local job
 slot was taken, and nothing ran. Uncommitted files are not sent unless you pass `--with-uncommitted`; that flag needs the
-worktree itself to sit under the allowed folder (after links are resolved), because `ra-remote` reads that worktree directly. With `--local` the worktree may be anywhere. The allowed folder must be a real directory (no link in its path below your home folder) that you own and others cannot write to, or the run is refused. An existing log folder is set to mode 0700. A tool check that answers for fewer tools than were asked is treated as unverified.
+worktree itself to sit under the allowed folder (after links are resolved), because `ra-remote` reads that worktree directly. With `--local` the worktree may be anywhere. With `local-podman`, `--with-uncommitted` is always refused (exit 2) so the live worktree is never bind-mounted writable into a container. The allowed folder must be a real directory (no link in its path below your home folder) that you own and others cannot write to, or the run is refused. An existing log folder is set to mode 0700. A tool check that answers for fewer tools than were asked is treated as unverified.
 A runner-only failure is a lead to confirm in CI, not a verdict: the runner has about the same toolchain as CI, not the same.
 
 ## Config
@@ -45,8 +45,8 @@ placeholders is `examples/heavy.example.yaml`. No file means these defaults.
 | --- | --- | --- |
 | `enabled` | `true` | `false` turns offload off: commands run locally |
 | `target` | `runner-ra-remote` | `runner-ra-remote`, `local`, or `local-podman`; any other name is a refusal that lists the known ones |
-| `podman_image` | empty | digest-pinned (or explicitly permitted non-`latest` tagged) container image ref required by `local-podman` |
-| `podman`: `require_digest`, `pids_limit`, `tmpfs_mb` | `true`, `256`, `256` | `local-podman` image digest enforcement (`:latest` always refused), PID limit (16..4096) and `/tmp` tmpfs size in MiB (16..4096) |
+| `podman_image` | empty | digest-pinned (`@sha256:<64-lowercase-hex>`) container image ref required by `local-podman`; mutable tags are always refused |
+| `podman`: `pids_limit`, `tmpfs_mb` | `256`, `256` | `local-podman` PID limit (16..4096) and `/tmp` tmpfs size in MiB (16..4096); digest pinning is always enforced with no opt-out |
 | `checkout_root` | `~/.local/share/safo-dev/agents` | where the detached checkouts go; `ra-remote` accepts only its own allowed folders |
 | `limits`: `timeout_seconds` | `3600` | 5 to 7200 |
 | `limits`: `cpus` | `8` | 1 to 16 |
@@ -108,8 +108,8 @@ log, exit-code and fallback behavior come with it.
 `gitleaks detect --no-git --source .`) and routes automatically by `safo.runner_check.repo_class`:
 
 - Verified `public` repositories go to `runner-ra-remote` with default `--profile py313` (unless `--profile` or `--py` is given).
-- `private` or `unknown` repositories go to `local-podman` (`--network=none`) via `safo.podman.run_isolated` and refuse
-  an explicit `--target runner-ra-remote`.
+- `private` or `unknown` repositories route strictly to `local-podman` (`--network=none`) via `safo.podman.run_isolated`
+  and refuse any other explicit target (`--local`, `--target local`, `--target runner-ra-remote`, etc.).
 
 ## Probing availability
 

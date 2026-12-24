@@ -69,9 +69,12 @@ and places `--` before the validated image name.
 
 The runner limits stdout and stderr separately to 1 MiB each. Set
 `max_output_bytes` to a value from 1 byte through 64 MiB per worker stream.
-The readiness check always uses 1 MiB per stream. If either stream exceeds
-its limit or the deadline expires, the runner kills the Podman client process
-group and raises `PodmanError`.
+The readiness check always uses 1 MiB per stream. `run_isolated` enforces one
+overall `timeout_s` deadline across `create`, `inspect`, and `start --attach`
+(keeping the bounded cleanup timeouts separate so container removal still runs).
+If either stream exceeds its limit or the deadline expires, the runner kills
+the Podman client process group and raises `PodmanError` (`PodmanTimeoutError`
+for stage or overall timeouts).
 
 ## Default launch options
 
@@ -90,8 +93,12 @@ group and raises `PodmanError`.
 `safo-suite` registers `PodmanAdapter` under target `local-podman`. It wraps
 `safo.podman.run_isolated` with `--network=none`, `--read-only`,
 `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id`,
-and `--env-host=false`, while holding the local heavy-job lock so one heavy
-local container runs at a time.
+and `--env-host=false`, while holding the local heavy-job lock for every
+container launch (including `--local-podman --check`, returning exit 75 when
+busy) so one heavy local container runs at a time. `--with-uncommitted` is
+always refused (exit 2) for `local-podman` so the live worktree is never
+bind-mounted writable into a container. Any Podman stage timeout (`create`,
+`inspect`, `run`, or overall deadline exhaustion) maps to exit 124.
 
 Configure `heavy_work.podman_image` in `~/.config/safo/heavy.yaml`:
 
@@ -100,15 +107,14 @@ version: 1
 heavy_work:
   podman_image: localhost/safo-gyst@sha256:<64-lowercase-hex>
   podman:
-    require_digest: true
     pids_limit: 256
     tmpfs_mb: 256
 ```
 
-By default `podman.require_digest` is `true`, so mutable tags are refused.
-Setting `podman.require_digest: false` allows an explicit non-`latest` tag;
-the `latest` tag and untagged references are always refused. Leaving
-`podman_image` unset fails closed with exit 2.
+`safo-suite` always enforces digest pinning (`@sha256:<64-lowercase-hex>`) for
+`podman_image` with no opt-out. Mutable tags (including `:latest`), untagged
+references, and `podman.require_digest` keys in `heavy.yaml` are refused with
+exit 2. Leaving `podman_image` unset also fails closed with exit 2.
 
 Invoke `local-podman` explicitly with `--local-podman` or
 `--target local-podman`, probe readiness with `safo-suite --local-podman --probe`,
@@ -122,8 +128,9 @@ safo-suite --gyst all --plan-only /path/to/private-repo
 
 For `safo-suite --gyst {python,bash,security,all}`, repositories that
 `safo.runner_check.repo_class` classifies as `private` or `unknown`
-(including `AI-Shit`, `dotfiles`, and denylisted repos) route automatically to
-`local-podman` (`--network=none`) instead of leaving the workstation.
+(including `AI-Shit`, `dotfiles`, and denylisted repos) route strictly to
+`local-podman` (`--network=none`) and refuse any other explicit target
+(`--local`, `--target local`, `--target runner-ra-remote`, etc.).
 
 ## Shared workstation prerequisite and `git-bouncer` 1.1.2 boundary
 

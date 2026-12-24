@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -703,3 +704,68 @@ def test_run_isolated_storage_error_on_exists_fails_closed(
     _install(monkeypatch, engine)
     with pytest.raises(podman.PodmanError, match="could not verify container cleanup"):
         podman.run_isolated(config, ["tool"])
+
+
+def test_run_isolated_shares_single_overall_deadline_and_keeps_cleanup_separate(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path, timeout_s=10)
+    # 100.0 (deadline=110.0), 100.0 (create rem=10.0), 106.0 (inspect rem=4.0), 109.0 (start rem=1.0)
+    ticks = iter([100.0, 100.0, 106.0, 109.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    recorded: list[tuple[str, float]] = []
+    base = FakeEngine(_inspect(config))
+
+    def tracking_execute(
+        command: list[str],
+        timeout: float,
+        operation: str,
+        cfg: object = None,
+        *,
+        on_launch: Any = None,
+    ) -> Any:
+        recorded.append((operation, timeout))
+        return base(command, timeout, operation, cfg, on_launch=on_launch)
+
+    monkeypatch.setattr(podman, "_execute", tracking_execute)
+    result = podman.run_isolated(config, ["tool"])
+    assert result.returncode == 7
+    assert recorded == [
+        ("create", 10.0),
+        ("inspect", 4.0),
+        ("run", 1.0),
+        ("rm", podman._CLEANUP_TIMEOUT_S),
+        ("exists", podman._CLEANUP_TIMEOUT_S),
+    ]
+
+
+def test_run_isolated_overall_deadline_exhaustion_raises_timeout_and_cleans_up(
+    tmp_path: Path, ready: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = podman.PodmanConfig(IMAGE, tmp_path, timeout_s=10)
+    # 100.0 (deadline=110.0), 100.0 (create rem=10.0), 110.0 (inspect rem=0.0 -> timeout)
+    ticks = iter([100.0, 100.0, 110.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    recorded: list[tuple[str, float]] = []
+    base = FakeEngine(_inspect(config))
+
+    def tracking_execute(
+        command: list[str],
+        timeout: float,
+        operation: str,
+        cfg: object = None,
+        *,
+        on_launch: Any = None,
+    ) -> Any:
+        recorded.append((operation, timeout))
+        return base(command, timeout, operation, cfg, on_launch=on_launch)
+
+    monkeypatch.setattr(podman, "_execute", tracking_execute)
+    with pytest.raises(podman.PodmanTimeoutError, match="Podman inspect timed out"):
+        podman.run_isolated(config, ["tool"])
+    assert recorded == [
+        ("create", 10.0),
+        ("kill", podman._CLEANUP_TIMEOUT_S),
+        ("rm", podman._CLEANUP_TIMEOUT_S),
+        ("exists", podman._CLEANUP_TIMEOUT_S),
+    ]

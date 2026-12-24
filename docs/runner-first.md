@@ -264,9 +264,13 @@ of the content gate refuses the tree. No other bound exists in the classifier.
 
 ### Private-repo isolation, GYST parity, and `git-bouncer` 1.1.2
 
-Private repositories (`AI-Shit`, `dotfiles`, or any repository refused by the privacy gate above) never go to the remote
-runner. Instead, they run locally inside an offline rootless Podman container (`--network=none`, `--read-only`,
-`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id`) through `safo-suite`:
+Under `safo-suite --gyst`, non-public repositories (`AI-Shit`, `dotfiles`, or any repository classified as `private` or
+`unknown` by `repo_class` above) route strictly to `local-podman` inside an offline rootless Podman container
+(`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id`),
+refusing any other explicit target (`--local`, `--target local`, `--target runner-ra-remote`, etc.). For non-`--gyst`
+remote runs, `safo-suite` does not run `repo_class` routing itself; remote privacy is enforced by `ra-remote`'s privacy
+gate and deny/allow files (and `safo-runner-check` advises keeping private repos local), while private-repo suites can
+be run offline explicitly through `safo-suite --local-podman`:
 
 - Verify the shared workstation rootless Podman engine first: `safo-podman-check --json` (must exit 0 with `"ok": true`).
 - Run any private-repo suite offline: `safo-suite --local-podman [WORKTREE] -- COMMAND [ARG...]` (or `--target local-podman`),
@@ -275,7 +279,8 @@ runner. Instead, they run locally inside an offline rootless Podman container (`
   This composes the offline GYST checks (`ruff check .`, `ruff format --check .`, `mypy`, `pytest`, `shellcheck`,
   `shfmt -d .`, `actionlint`, `zizmor --offline .github/workflows`, `gitleaks detect --no-git --source .`) and routes:
   - Verified `public` repos (per `repo_class`) to `runner-ra-remote` (default `--profile py313`).
-  - `private` or `unknown` repos to `local-podman` (`--network=none`), refusing an explicit `--target runner-ra-remote`.
+  - `private` or `unknown` repos strictly to `local-podman` (`--network=none`), refusing any other explicit target
+    (`--local`, `--target local`, `--target runner-ra-remote`, etc.).
 - External or untrusted repositories must cross the `git-bouncer` 1.1.2 pre-acquisition boundary first via `safo.precheck`
   (`bouncer scan ... --runtime podman --json`; see `docs/precheck.md`). Both `git-bouncer` 1.1.2 and `safo-suite --local-podman`
   share the same workstation rootless Podman prerequisite verified by `safo-podman-check --json`.

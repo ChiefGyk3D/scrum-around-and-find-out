@@ -82,6 +82,7 @@ _COMMAND = re.compile(r"/?[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}")
 _MEMORY = re.compile(r"([1-9][0-9]?)g")
 _HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_PODMAN_TIMEOUT_RE = re.compile(r"Podman [a-z]+ timed out")
 
 
 class Refused(SafoError):
@@ -124,7 +125,6 @@ class PytestSettings:
 @dataclass(frozen=True)
 class PodmanSettings:
     image: str = ""
-    require_digest: bool = True
     pids_limit: int = 256
     tmpfs_mb: int = 256
 
@@ -264,13 +264,10 @@ def parse_config(data: object, source: str) -> HeavyConfig:
         if "podman_image" in section
         else podman_cfg.image
     )
-    require_digest = podman_cfg.require_digest
     pids_limit = podman_cfg.pids_limit
     tmpfs_mb = podman_cfg.tmpfs_mb
     if "podman" in section:
-        raw_pm = reader.mapping(section["podman"], "heavy_work.podman", {"require_digest", "pids_limit", "tmpfs_mb"})
-        if "require_digest" in raw_pm:
-            require_digest = _flag(reader, raw_pm["require_digest"], "heavy_work.podman.require_digest")
+        raw_pm = reader.mapping(section["podman"], "heavy_work.podman", {"pids_limit", "tmpfs_mb"})
         if "pids_limit" in raw_pm:
             pids_limit = reader.integer(raw_pm["pids_limit"], "heavy_work.podman.pids_limit", minimum=16)
             if pids_limit > 4096:
@@ -281,12 +278,11 @@ def parse_config(data: object, source: str) -> HeavyConfig:
                 raise reader.fail("heavy_work.podman.tmpfs_mb", "expected 16 to 4096")
     if podman_image:
         try:
-            podman.validate_image(podman_image, require_digest=require_digest, allow_latest=False)
+            podman.validate_image(podman_image, require_digest=True, allow_latest=False)
         except podman.PodmanError as err:
             raise reader.fail("heavy_work.podman_image", err.reason) from None
     podman_cfg = PodmanSettings(
         image=podman_image,
-        require_digest=require_digest,
         pids_limit=pids_limit,
         tmpfs_mb=tmpfs_mb,
     )
@@ -572,6 +568,8 @@ class PodmanAdapter(Adapter):
         self.settings = settings
 
     def podman_config(self, job: Job) -> podman.PodmanConfig:
+        if job.with_uncommitted:
+            refuse("--with-uncommitted is refused with target 'local-podman'")
         try:
             return podman.PodmanConfig(
                 image=self.settings.image,
@@ -583,7 +581,7 @@ class PodmanAdapter(Adapter):
                 tmpfs_mb=self.settings.tmpfs_mb,
                 timeout_s=job.limits.timeout,
                 env={},
-                require_digest=self.settings.require_digest,
+                require_digest=True,
                 allow_latest=False,
                 allow_network=False,
                 max_output_bytes=PODMAN_MAX_OUTPUT_BYTES,
@@ -623,8 +621,11 @@ class PodmanAdapter(Adapter):
         cfg = self.podman_config(job)
         try:
             result = podman.run_isolated(cfg, job.command)
+        except podman.PodmanTimeoutError as err:
+            warn(err.reason)
+            return EXIT_TIMEOUT
         except podman.PodmanError as err:
-            if err.reason == "Podman run timed out":
+            if _PODMAN_TIMEOUT_RE.fullmatch(err.reason):
                 warn(err.reason)
                 return EXIT_TIMEOUT
             refuse(err.reason)
@@ -655,7 +656,7 @@ def _make_podman(cfg: HeavyConfig) -> Adapter:
     if not cfg.podman.image:
         raise ConfigError("heavy_work.podman_image must be configured for target 'local-podman'")
     try:
-        podman.validate_image(cfg.podman.image, require_digest=cfg.podman.require_digest, allow_latest=False)
+        podman.validate_image(cfg.podman.image, require_digest=True, allow_latest=False)
     except podman.PodmanError as err:
         raise ConfigError(f"heavy_work.podman_image: {err.reason}") from None
     return PodmanAdapter(cfg.podman)
@@ -1204,17 +1205,17 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
     gyst_route_note = ""
     if args.gyst is not None:
         repo_kind, repo_reason = runner_check.repo_class(worktree, os.environ)
-        if explicit is not None:
-            if explicit == TARGET_RA_REMOTE and repo_kind != "public":
+        if repo_kind != "public":
+            if explicit is not None and explicit != TARGET_LOCAL_PODMAN:
                 refuse(
-                    f"--gyst refuses remote target '{TARGET_RA_REMOTE}' for non-public repository "
-                    f"({repo_kind}: {repo_reason}); use --local-podman"
+                    f"--gyst refuses target '{output.line(explicit)}' for non-public repository "
+                    f"({repo_kind}: {repo_reason}); only '{TARGET_LOCAL_PODMAN}' is allowed (use --local-podman)"
                 )
-            adapter = _select_adapter(cfg, explicit)
-        elif repo_kind == "public" and cfg.enabled and cfg.target == TARGET_RA_REMOTE:
-            adapter = make_adapter(cfg)
-        elif repo_kind != "public":
             adapter = make_adapter(replace(cfg, target=TARGET_LOCAL_PODMAN))
+        elif explicit is not None:
+            adapter = _select_adapter(cfg, explicit)
+        elif cfg.enabled and cfg.target == TARGET_RA_REMOTE:
+            adapter = make_adapter(cfg)
         else:
             adapter = _select_adapter(cfg, None)
         if isinstance(adapter, RaRemoteAdapter) and not limits.profile and args.py is None:
@@ -1229,6 +1230,11 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         refuse("--backend cannot be used when the selected target is local")
     if isinstance(adapter, PodmanAdapter) and fetch:
         refuse("--fetch is not supported with target 'local-podman'")
+    if isinstance(adapter, PodmanAdapter) and args.with_uncommitted:
+        refuse(
+            "--with-uncommitted is refused with target 'local-podman' "
+            "(never bind-mount the live worktree writable into a container)"
+        )
     if args.check:
         command = probe_command()
     elif args.gyst is None and not adapter.local and cfg.pytest.compact and not args.no_compact:
@@ -1245,10 +1251,16 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         sha = resolve_commit(worktree, "HEAD" if args.commit is None else args.commit)
         checkout = ensure_checkout(worktree, sha, root)
         if uncommitted_notice(worktree):
-            say(
-                "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
-                "Use --with-uncommitted to send them."
-            )
+            if isinstance(adapter, PodmanAdapter):
+                say(
+                    "the worktree has uncommitted changes; they are not mounted "
+                    "(a clean detached checkout of the exact commit runs)."
+                )
+            else:
+                say(
+                    "the worktree has uncommitted changes; they are not sent (the exact commit runs). "
+                    "Use --with-uncommitted to send them."
+                )
     job = Job(
         checkout=checkout,
         command=command,
@@ -1281,23 +1293,22 @@ def execute(args: argparse.Namespace, command: tuple[str, ...]) -> int:
         if args.plan_only:
             _report(adapter, "plan-only", 0, log_path)
             return EXIT_OK
-        if args.check:
-            checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
-            return EXIT_PREREQ if checked is None else checked
-        if not adapter.local and cfg.preflight and not args.no_preflight:
-            stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
-            if stopped is not None:
-                return stopped
-        summary = Summary()
-        if adapter.local:
-            with local_slot(logs) as held:
+        with contextlib.ExitStack() as stack:
+            if adapter.local:
+                held = stack.enter_context(local_slot(logs))
                 if not held:
                     warn("another heavy local job is running (one at a time); nothing ran. Wait for it and run again.")
                     _report(adapter, "busy", EXIT_UNAVAILABLE, log_path)
                     return EXIT_UNAVAILABLE
-                code = adapter.run_job(job, env, checkout, stream_out, summary.feed)
-        else:
-            code = adapter.run_job(job, env, None, stream_out, summary.feed)
+            if args.check:
+                checked = run_preflight(adapter, job, env, stream_out, log_path, check=True)
+                return EXIT_PREREQ if checked is None else checked
+            if not adapter.local and cfg.preflight and not args.no_preflight:
+                stopped = run_preflight(adapter, job, env, stream_out, log_path, check=False)
+                if stopped is not None:
+                    return stopped
+            summary = Summary()
+            code = adapter.run_job(job, env, checkout if adapter.local else None, stream_out, summary.feed)
     why = adapter.unavailable(code, planning=False)
     if why:
         return _stop_unavailable(adapter, why, code, log_path)
