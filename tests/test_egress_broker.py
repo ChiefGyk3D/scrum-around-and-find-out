@@ -331,15 +331,21 @@ def _wait_in_flight(broker: EgressBroker, expected: int = 0, timeout_s: float = 
     """Poll until `broker._in_flight <= expected` after a client reply returns before server worker teardown."""
     deadline = time.monotonic() + timeout_s
     while True:
-        with broker._lock:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not broker._lock.acquire(timeout=remaining):
+            raise AssertionError(f"could not acquire broker._lock within {timeout_s}s while waiting for _in_flight")
+        try:
             current = broker._in_flight
+        finally:
+            broker._lock.release()
         if current <= expected:
             return
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise AssertionError(
                 f"broker._in_flight did not drop to <= {expected} within {timeout_s}s (still {current})"
             )
-        time.sleep(0.005)
+        time.sleep(min(0.005, remaining))
 
 
 # -- 1. Private Per-Run UDS Listener, Permissions, O_NOFOLLOW, and Teardown -----------------------------------
@@ -2326,7 +2332,7 @@ def test_r2_02_helper_cap_reserves_slot_under_concurrency(uds_base_dir: Path, au
             entered_count += 1
             if entered_count > max_observed:
                 max_observed = entered_count
-        release_all.wait(timeout=5.0)
+        release_all.wait(timeout=15.0)
         return "never-used"
 
     with MockUpstream() as upstream:
