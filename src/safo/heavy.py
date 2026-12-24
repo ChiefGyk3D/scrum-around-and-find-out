@@ -1340,8 +1340,8 @@ def _dir_size_bytes(
 ) -> int | None:
     """Measure regular-file bytes under `path` without following symlinks or double-counting hardlinks.
 
-    Returns None when the bounded entry, byte, or wall-time budget is exceeded so one oversized directory
-    cannot stall or exhaust memory during `safo-suite prune`.
+    Enumerates incrementally via `os.scandir` and returns None when the bounded entry, byte, or wall-time
+    budget is exceeded so one oversized directory cannot stall or exhaust memory during `safo-suite prune`.
     """
     entry_limit = MAX_SIZE_SCAN_ENTRIES if max_entries is None else max_entries
     byte_limit = MAX_SIZE_SCAN_BYTES if max_bytes is None else max_bytes
@@ -1350,25 +1350,32 @@ def _dir_size_bytes(
     entries = 0
     deadline = time.monotonic() + time_limit
     seen: set[tuple[int, int]] = set()
-    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-        entries += len(dirnames)
-        if entries > entry_limit or time.monotonic() > deadline:
+    stack: list[Path | str] = [path]
+    while stack:
+        if time.monotonic() > deadline:
             return None
-        for name in filenames:
-            entries += 1
-            if entries > entry_limit or time.monotonic() > deadline:
-                return None
-            try:
-                st = os.lstat(os.path.join(dirpath, name))
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                key = (st.st_dev, st.st_ino)
-                if key not in seen:
-                    seen.add(key)
-                    total += st.st_size
-                    if total > byte_limit:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries += 1
+                    if entries > entry_limit or time.monotonic() > deadline:
                         return None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+                    elif stat.S_ISREG(st.st_mode):
+                        key = (st.st_dev, st.st_ino)
+                        if key not in seen:
+                            seen.add(key)
+                            total += st.st_size
+                            if total > byte_limit:
+                                return None
+        except OSError:
+            continue
     return total
 
 

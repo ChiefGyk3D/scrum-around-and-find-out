@@ -1896,6 +1896,38 @@ def test_dir_size_scan_bounds_prevent_unbounded_prune_walk(
     assert heavy._dir_size_bytes(sample, max_bytes=250) is None
     assert heavy._dir_size_bytes(sample, max_seconds=-1.0) is None
 
+    # 1b. Incremental enumeration check: must stop mid-directory without materializing a huge directory.
+    consumed = 0
+
+    class _FakeEntry:
+        def __init__(self, idx: int) -> None:
+            self.path = str(sample / f"gen-{idx}")
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            return (sample / "f0.bin").lstat()
+
+    class _FakeScan:
+        def __enter__(self) -> _FakeScan:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def __iter__(self) -> _FakeScan:
+            return self
+
+        def __next__(self) -> _FakeEntry:
+            nonlocal consumed
+            consumed += 1
+            if consumed > 100:
+                raise AssertionError("size scan must stop incrementally instead of reading the whole directory")
+            return _FakeEntry(consumed)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", lambda _p: _FakeScan())
+        assert heavy._dir_size_bytes(sample, max_entries=5) is None
+    assert consumed == 6
+
     # 2. End-to-end prune: an oversized unmarked worktree hits the scan limit, reports size unavailable,
     # and does not block pruning of a subsequent managed stale worktree.
     cfg = write_config(home, CONFIG)
