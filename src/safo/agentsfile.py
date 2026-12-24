@@ -342,19 +342,26 @@ def _endpoints(r: Reader, value: object, path: str) -> tuple[Endpoint, ...]:
             {"id", "url", "roles", "models", "num_ctx_max"},
         )
         url = r.string(m["url"], f"{p}.url")
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            raise r.fail(f"{p}.url", "expected http(s)://host:port with no credentials in it") from None
         if (
             parts.scheme not in ("http", "https")
             or not parts.hostname
+            or port == 0
             or parts.username
             or parts.password
             or parts.query
             or parts.fragment
         ):
             raise r.fail(f"{p}.url", "expected http(s)://host:port with no credentials in it")
-        if netguard.literal_blocked(parts.hostname):
+        if netguard.literal_blocked(parts.hostname, local_only=True):
             raise r.fail(
-                f"{p}.url", "expected a loopback or private LAN address, not link-local, unspecified or metadata"
+                f"{p}.url",
+                "expected a loopback, private LAN, ULA, or CGNAT overlay address, "
+                "not a public, link-local, unspecified, or metadata address",
             )
         roles = _strings(r, m["roles"], f"{p}.roles")
         for j, role in enumerate(roles):

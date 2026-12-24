@@ -8,13 +8,18 @@ reached from `safo local run`, after routing has checked the model and the conte
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
+import math
 import secrets
+import time
 import urllib.error
-import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from safo import netguard
 from safo.bounded import MAX_BYTES, count, loads
@@ -26,6 +31,7 @@ if TYPE_CHECKING:  # a runtime import closes the cycle agentsfile > guardcapture
 PROBE_TIMEOUT = 3.0
 REPLY_TOKEN_RESERVE = 1024
 CONFIGURED_LOCAL_CONTEXTS = {"qwen3.5:4b": 8192, "gemma4:12b": 131072}
+_READ_CHUNK_BYTES = 16_384
 
 
 class PromptTooLargeError(SafoError):
@@ -118,50 +124,189 @@ class Generation:
         return round(self.eval_count / (self.eval_duration_ns / 1e9), 1) if self.eval_duration_ns > 0 else None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is an error: a prompt must never be replayed to a host the configuration did not name."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class _PinnedHTTP(urllib.request.HTTPHandler):
-    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        return self.do_open(netguard.PinnedHTTPConnection, req)
+def _remaining(deadline: float, clock: Callable[[], float]) -> float:
+    left = deadline - clock()
+    if left <= 0:
+        raise TimeoutError("the request deadline passed")
+    return left
 
 
-class _PinnedHTTPS(urllib.request.HTTPSHandler):
-    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        return self.do_open(netguard.PinnedHTTPSConnection, req, context=getattr(self, "_context", None))
+def _set_socket_timeout(sock: Any, seconds: float) -> None:
+    if sock is None:
+        return
+    fileno = getattr(sock, "fileno", None)
+    if fileno is not None:
+        try:
+            if fileno() < 0:
+                return
+        except OSError:
+            return
+    sock.settimeout(seconds)
 
 
-# No proxy from the environment either: the endpoint is exactly the configured one, reached at a checked address.
-def _opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _PinnedHTTP(), _PinnedHTTPS())
+class _DeadlineRawIO(io.RawIOBase):
+    """Socket reader that updates the socket timeout to the remaining monotonic deadline before every recv."""
+
+    def __init__(self, sock: Any, deadline: float, clock: Callable[[], float]) -> None:
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._deadline = deadline
+        self._clock = clock
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        left = self._deadline - self._clock()
+        if left <= 0:
+            raise TimeoutError("the request deadline passed")
+        self._sock.settimeout(left)
+        n = self._raw.readinto(b)
+        if n is None:
+            return 0
+        if n > 0 and self._clock() >= self._deadline:
+            raise TimeoutError("the request deadline passed")
+        return int(n)
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
 
 
-def _request(url: str, *, data: bytes | None, timeout: float) -> Any:
-    request = urllib.request.Request(  # noqa: S310 - the scheme is checked when the endpoint is parsed
-        url, data=data, method="POST" if data is not None else "GET", headers={"Content-Type": "application/json"}
-    )
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse whose stream enforces a shared monotonic deadline on every socket read."""
+
+    _deadline: float
+    _clock: Callable[[], float]
+
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        old_fp = self.fp
+        self.fp = io.BufferedReader(_DeadlineRawIO(sock, self._deadline, self._clock))
+        old_fp.close()
+
+
+def _response_class(deadline: float, clock: Callable[[], float]) -> type[http.client.HTTPResponse]:
+    class BoundResponse(_DeadlineHTTPResponse):
+        _deadline = deadline
+        _clock = staticmethod(clock)
+
+    return BoundResponse
+
+
+def _read_bounded_with_deadline(
+    response: http.client.HTTPResponse,
+    sock: Any,
+    *,
+    limit: int,
+    deadline: float,
+    clock: Callable[[], float],
+) -> bytes:
+    """Read up to `limit` bytes while updating socket timeout to the remaining wall-clock deadline before each read."""
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit and not response.isclosed():
+        left = _remaining(deadline, clock)
+        _set_socket_timeout(sock, left)
+        want = min(_READ_CHUNK_BYTES, limit - total)
+        chunk = response.read1(want)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if clock() >= deadline and total < limit and not response.isclosed():
+            raise TimeoutError("the request deadline passed")
+    return b"".join(chunks)
+
+
+# Direct http.client on a local-pinned connection: no environment proxies, no redirects, and one monotonic deadline.
+def _request(
+    url: str,
+    *,
+    data: bytes | None,
+    timeout: float,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Any:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise TimeoutError("the request deadline passed")
+    if deadline is None:
+        deadline = clock() + timeout
+    elif not math.isfinite(deadline):
+        raise TimeoutError("the request deadline passed")
     try:
-        with _opener().open(request, timeout=timeout) as response:
-            return loads(response.read(MAX_BYTES + 1))
-    except urllib.error.URLError as err:
-        if isinstance(err.reason, netguard.BlockedDestinationError):
-            raise err.reason from None
-        raise
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise netguard.BlockedDestinationError("destination address is not allowed") from None
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or port == 0
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise netguard.BlockedDestinationError("destination address is not allowed")
+    host = parts.hostname
+    resolved_port = port if port is not None else (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+
+    initial_left = _remaining(deadline, clock)
+    conn: netguard.LocalPinnedHTTPConnection | netguard.LocalPinnedHTTPSConnection = (
+        netguard.LocalPinnedHTTPSConnection(host, resolved_port, timeout=initial_left)
+        if parts.scheme == "https"
+        else netguard.LocalPinnedHTTPConnection(host, resolved_port, timeout=initial_left)
+    )
+    conn.bind_deadline(deadline, clock)
+    conn.response_class = _response_class(deadline, clock)
+
+    response: http.client.HTTPResponse | None = None
+    try:
+        conn.connect()
+        live_sock = conn.sock
+        left = _remaining(deadline, clock)
+        _set_socket_timeout(live_sock, left)
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        conn.request("POST" if data is not None else "GET", path, body=data, headers=headers)
+        left = _remaining(deadline, clock)
+        _set_socket_timeout(live_sock, left)
+        response = conn.getresponse()
+        if not (200 <= response.status < 300):
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+        raw = _read_bounded_with_deadline(
+            response,
+            live_sock,
+            limit=MAX_BYTES + 1,
+            deadline=deadline,
+            clock=clock,
+        )
+        return loads(raw)
+    finally:
+        if response is not None:
+            with contextlib.suppress(OSError):
+                response.close()
+        with contextlib.suppress(OSError):
+            conn.close()
 
 
 def _names(body: Any, key: str) -> tuple[str, ...]:
     rows = body.get(key) if isinstance(body, dict) else None
-    return tuple(str(r["name"]) for r in rows or [] if isinstance(r, dict) and "name" in r)
+    if not isinstance(rows, list):
+        return ()
+    return tuple(str(r["name"]) for r in rows if isinstance(r, dict) and "name" in r)
 
 
 def _loaded_contexts(body: Any) -> tuple[tuple[str, int], ...]:
     rows = body.get("models") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        return ()
     found: list[tuple[str, int]] = []
-    for row in rows or []:
+    for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
             continue
         value = row.get("context_length")
@@ -171,10 +316,13 @@ def _loaded_contexts(body: Any) -> tuple[tuple[str, int], ...]:
 
 
 def probe(endpoint: Endpoint, timeout: float = PROBE_TIMEOUT) -> Probe:
-    """Reachable, installed models, loaded models. Two GETs; never a generate."""
+    """Reachable, installed models, loaded models. Two GETs sharing one deadline; never a generate."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        return Probe(endpoint.id, endpoint.url, False, error="TimeoutError")
+    deadline = time.monotonic() + timeout
     try:
-        tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=timeout)
-        ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=timeout)
+        tags = _request(f"{endpoint.url}/api/tags", data=None, timeout=timeout, deadline=deadline)
+        ps = _request(f"{endpoint.url}/api/ps", data=None, timeout=timeout, deadline=deadline)
     except (OSError, http.client.HTTPException, ValueError) as err:  # URLError, timeouts and resets are OSError
         return Probe(endpoint.id, endpoint.url, False, error=err.__class__.__name__)
     return Probe(
