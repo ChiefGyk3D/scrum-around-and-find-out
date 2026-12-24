@@ -56,21 +56,21 @@ def test_the_shipped_file_loads_with_every_agent_and_shape_the_playbook_names() 
 
 def test_the_measured_routes() -> None:
     a = parse_agents(doc())
-    assert a.shape("research").chain == ("codex", "claude-sonnet")
-    assert a.shape("integration-code").chain == ("claude-sonnet", "codex")
-    assert a.shape("well-specified-code").chain == ("claude-haiku", "claude-sonnet")
-    assert a.shape("small-mechanical-pr").chain == ("claude-haiku", "claude-sonnet")
-    assert a.shape("small-mechanical-pr").reviewer == ("claude-sonnet", "codex")
+    assert a.shape("research").chain == ("codex", "antigravity")
+    assert a.shape("integration-code").chain == ("codex", "antigravity")
+    assert a.shape("well-specified-code").chain == ("codex", "antigravity")
+    assert a.shape("small-mechanical-pr").chain == ("antigravity", "codex")
+    assert a.shape("small-mechanical-pr").reviewer == ("codex", "antigravity")
     assert a.shape("security-sensitive-design").prefer == ("claude-lead",)
     assert a.shape("security-sensitive-code").prefer == ("claude-sonnet",)
     assert a.shape("security-sensitive-code").reviewer == ("codex", "claude-sonnet")
-    assert a.shape("ops-runbook").prefer == ("claude-sonnet",)
+    assert a.shape("ops-runbook").prefer == ("antigravity",)
     assert a.shape("adversarial-review").prefer == ("codex-cyber",)
     assert a.shape("decision").prefer == ("maintainer",)
     assert a.agent("claude-opus").approval_required is True
     for local in ("ci-log-summary", "issue-triage", "changelog-draft", "docs-proofread", "duplicate-issue-search"):
-        assert a.shape(local).prefer == ("ollama",) and a.shape(local).reviewer == ("claude-sonnet",), local
-    assert a.shape("issue-triage").chain == ("ollama", "claude-haiku")
+        assert a.shape(local).prefer == ("ollama",) and a.shape(local).reviewer == ("codex",), local
+    assert a.shape("issue-triage").chain == ("ollama", "antigravity")
     headline = a.shape("status-headline")
     assert (headline.prefer, headline.fallback, headline.reviewer) == (("ollama",), (), ("maintainer",))
     assert headline.local_model == "small-4b-agent" and a.warnings == ()

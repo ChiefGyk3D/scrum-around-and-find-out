@@ -55,13 +55,15 @@ def test_the_rendering_names_shapes_agents_thresholds_and_says_it_is_generated()
     assert "| `research` |" in text and "Codex" in text
     assert "5-hour" not in text
     assert "weekly pace" in text
-    assert "Copilot (pull request review) above 70% of the month's AI credits: use Claude Haiku instead." in text
+    assert (
+        "Copilot (pull request review) above 70% of the month's AI credits: use Antigravity (Gemini) instead." in text
+    )
     assert "send exactly the loaded num_ctx (small-4b-agent=8192)" in text
     assert "resident-safety" not in text and "11435" not in text
     assert "Routing order 1:" in text and "Routing order 5:" in text
     assert "cannot commit inside a git worktree" in text
     assert "Needs the maintainer's OK before it is used." in text
-    assert "—" not in text
+    assert "\u2014" not in text
 
 
 def test_the_final_routing_table_keeps_every_task_class_and_evidence_caveat() -> None:

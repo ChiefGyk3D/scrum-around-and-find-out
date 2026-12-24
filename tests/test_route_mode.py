@@ -30,14 +30,22 @@ def test_route_names_the_local_endpoint_and_the_command(_private_home: Path, tmp
         agents = write_agents(tmp_path / "agents.yaml", a.url, b.url)
         code, out, _ = cli("route", "ci-log-summary", "--agents", str(agents), home=_private_home)
         assert b.generates == [], "the guard endpoint's card is never used"
-    assert code == 0 and "local: endpoint instance-a, model small-4b-agent" in out
-    assert "safo local run --shape ci-log-summary" in out and "reviewer: claude-sonnet" in out
+        assert code == 0 and "local: endpoint instance-a, model small-4b-agent" in out
+        assert "safo local run --shape ci-log-summary" in out and "reviewer: nobody" in out and "stays local" in out
+        code, out, _ = cli(
+            "route", "ci-log-summary", "--data-class", "public", "--agents", str(agents), home=_private_home
+        )
+    assert code == 0 and "safo local run --shape ci-log-summary" in out and "reviewer: codex" in out
 
 
-def test_route_falls_back_when_the_endpoints_are_unreachable(_private_home: Path, tmp_path: Path) -> None:
+def test_route_stays_local_by_default_and_falls_back_only_with_public_data_class(
+    _private_home: Path, tmp_path: Path
+) -> None:
     agents = write_agents(tmp_path / "agents.yaml")
     code, out, _ = cli("route", "ci-log-summary", "--agents", str(agents), home=_private_home)
-    assert code == 0 and "recommended: claude-haiku" in out
+    assert code == 0 and "recommended: nobody" in out and "stays local" in out
+    code, out, _ = cli("route", "ci-log-summary", "--data-class", "public", "--agents", str(agents), home=_private_home)
+    assert code == 0 and "recommended: antigravity" in out
 
 
 def test_route_lists_shapes_and_rejects_an_unknown_one(_private_home: Path, tmp_path: Path) -> None:

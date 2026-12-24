@@ -140,6 +140,15 @@ one-line change that would record it. The exit code is 0; `--days` outside the r
 
 ### What the local model is for
 
+Keep private or sensitive inputs and outputs on `llm-local`, even during an outage. Classify them before
+dispatch. The guard checks declared sensitivity and cannot infer it reliably from prose. If the local model
+cannot do the task, stop. The cloud choices below apply only to non-sensitive material.
+
+Use `class: text-local` for CI and log digests, triage, bulk summaries and repetitive drafts to save tokens.
+For complex technical specs, architecture or security prose, or tight user-facing copy, a frontier model
+can go first. Give a reason such as `local-llm: n/a - quality: user-facing copy`. A tiny edit can use
+`local-llm: n/a - mechanical: one-line correction`. Exit 75 means busy. Retry or wait.
+
 From the maintainer's measurements (issue #372, 2026-11-07): most agents skipped the local model when it was optional, and
 the two that used it got a false technical claim and invented content. So it is for structure and first-draft prose that a
 paid model or a person then checks, and not for facts.
@@ -152,13 +161,12 @@ paid model or a person then checks, and not for facts.
 | Outlines and lesson first drafts | yes, to be fact-checked | never published unchecked |
 | Embeddings and search | yes, as a separate executor | `local run` is generation only |
 | Facts about a system, a protocol or a product | no | a MINIX behavior was misstated and an RSA key pair for TCG OPAL was invented |
-| Code, and anything that changes state | no | stays on Claude or Codex |
+| Code, and anything that changes state | no | uses Antigravity or Codex for eligible work |
 | Security and adversarial review | no | always the cyber-program tier |
 
 Model and prompt shape: `gemma4:12b` at 131072 for longer inputs and `qwen3.5:4b` at 8192 for short ones. Send exactly the
-`num_ctx` the model is loaded with, and `think=false` for cheap text tasks. The brief template line
-(`local-llm: step N drafts X with llm-local; agent verifies every claim`) belongs to the DoIA and dotfiles brief
-template, not to this repository.
+`num_ctx` the model is loaded with, and `think=false` for cheap text tasks. In DoIA and dotfiles briefs, start the local step on its own line
+with the command, for example `local-llm: llm-local draft the issue summary`. The agent verifies every claim.
 
 ## Spend report
 
@@ -169,21 +177,19 @@ baseline: read-only, counts only. Weights, inputs, the baseline file and bounds 
 
 `safo route <shape>` applies the rules in `agents.yaml` (see [Routing](routing.md), generated from it) to the live headroom:
 
-- An agent over a threshold is skipped and the reason printed (Codex above its configured weekly threshold goes to Claude Sonnet;
-  Copilot above 70% of its month goes to Claude Haiku).
+- The command skips agents over their configured thresholds and prints the reason.
 - A reviewer is chosen who is not the author and is not short of headroom.
 - Unknown headroom never blocks; it is printed.
 - The output ends with the value to put on the card's Agent field.
 
-The routing order the shapes in `agents.yaml` encode, as measured on 2026-10-07 evening (first match wins; replace it with
-your own measurements):
+The December 19, 2026 routing policy uses Antigravity and Codex for ordinary implementation and review.
 
-1. Text-in/text-out work (summaries, triage, classification, first drafts, log and CI digests) goes to the local LLM first,
-   and a Claude model checks anything that will be applied.
-2. Mechanical code from a complete spec goes to Haiku, or to Copilot when it is a small single-repo PR and credits allow.
-3. Code from prose, every task review, and ops runbooks go to Sonnet.
-4. Security-sensitive or risky code: Sonnet builds it, and Codex attacks it before merge.
-5. Decisions go to the lead and the maintainer; Opus only with the maintainer's OK.
+1. Keep private or sensitive material local only. Start bulk summaries, triage and drafts locally.
+   For non-sensitive work, explain any quality or mechanical reason for direct cloud routing.
+2. Use Antigravity for small mechanical changes and Codex for specified or integration work.
+3. Have the other agent review the change independently. Codex also reviews local drafts.
+4. Follow the dedicated security routes for risky work. Adversarial review requires the approved cyber tier.
+5. The lead frames decisions for the maintainer. Opus and Fable require approval for each use.
 
 ## The local LLM
 
@@ -222,7 +228,7 @@ a draft is cheap to check only when the structure is not the model's. `safo stat
 counts come from the board's fields and code renders the count sentence. The model sees four counts and no titles; it may
 append only one exact approved prose clause, or nothing.
 
-A local answer is a draft. It is logged with zero review rounds and a Claude model reviews it before anything lands. It is
+A local answer is a draft. It is logged with zero review rounds and an independent reviewer checks it before anything lands. It is
 never used for a security decision or for code that ships without review. The 12B model drafted a triage (kind, priority,
 effort) of 114 issues in minutes, at zero cost, and also misspelled repository names in ids, gave the same CVE different
 priorities in two repos, and asserted "false positive" verdicts it could not verify: apply only the field values a reviewer
@@ -293,12 +299,14 @@ endpoint what is loaded and tells the session whether it is reachable. A Bash me
 `gh pr merge` calls; `safo hooks status` reports `merge hint: installed` or `merge hint: absent`. A guard runs before
 every Agent dispatch and checks the brief:
 
-- An explicit `model` is set.
-- A model that `agents.yaml` marks `approval_required` (Opus, in the shipped file), or a model the guard cannot identify
-  (`inherit`, an unrecognised name), comes with the approval token from the
-  `hooks` section of `agents.yaml` in the brief, which the maintainer adds only after saying yes.
-- A brief names a local step or gives a reason for none. During a fresh confirmed outage, text classes require
-  `local-llm: n/a - outage` and a timezone-aware ISO 8601 timestamp; code work still needs a reason. Unknown or stale probe state stands down this rule and grants no outage exception.
+- Set an explicit, known `model`. A missing model triggers `no-model` on an ordinary dispatch.
+  `inherit`, an unrecognized name or a fork with no model triggers `unknown-model`. In block mode
+  the guard denies these unknown models even with an approval token.
+- In token mode, a known model marked `approval_required` needs `hooks.approval_token` from
+  `agents.yaml` in the brief after the maintainer gives approval.
+- Name a local step or give a specific reason for skipping it. Only a fresh confirmed outage permits a
+  timestamped text exception such as `local-llm: n/a - outage 2026-12-18T15:00:00Z`. Intentional direct
+  routing uses its own reason. See [guard rules](hooks.md) for stale probes and approval requirements.
 - The brief has a line of its own, `issue: owner/repo#123` (or a Jira-style `issue: KEY-123`), naming an issue that exists and
   is open. No hidden work: file the issue and put it on the board first ([No hidden work](no-hidden-work.md)).
 

@@ -119,18 +119,18 @@ def test_chatgpt_authors_public_language_and_the_voice_export_is_recorded_as_don
     assert all(e.evidence.ref.startswith("chatgpt-") for e in (*p.do, *p.dont))
 
 
-def test_language_shapes_prefer_chatgpt_and_the_maintainer_or_a_claude_reviews_it() -> None:
+def test_language_shapes_prefer_chatgpt_and_the_maintainer_or_codex_reviews_it() -> None:
     a = shipped()
     voice = a.shape("prose-in-voice")
-    assert (voice.prefer, voice.fallback, voice.reviewer) == (("chatgpt",), ("claude-sonnet",), ("maintainer",))
+    assert (voice.prefer, voice.fallback, voice.reviewer) == (("chatgpt",), ("codex",), ("maintainer",))
     prompts = a.shape("prompt-language-for-local-llm")
     assert (prompts.prefer, prompts.fallback, prompts.reviewer) == (
         ("chatgpt",),
-        ("claude-sonnet",),
-        ("claude-sonnet", "maintainer"),
+        ("antigravity",),
+        ("codex", "maintainer"),
     )
     docs = a.shape("technical-docs")
-    assert (docs.prefer, docs.fallback, docs.reviewer) == (("claude-sonnet",), (), ("codex",))
+    assert (docs.prefer, docs.fallback, docs.reviewer) == (("antigravity",), (), ("codex",))
 
 
 def test_route_picks_chatgpt_for_language_work_without_a_meter_and_needs_no_meter() -> None:
@@ -138,8 +138,8 @@ def test_route_picks_chatgpt_for_language_work_without_a_meter_and_needs_no_mete
     r = recommend(a, "prose-in-voice", {})
     assert (r.agent, r.card_label, r.reviewer, r.unknown) == ("chatgpt", "ChatGPT", "maintainer", ())
     r = recommend(a, "prompt-language-for-local-llm", {})
-    assert (r.agent, r.reviewer) == ("chatgpt", "claude-sonnet")
-    assert recommend(a, "technical-docs", {}).agent == "claude-sonnet"
+    assert (r.agent, r.reviewer) == ("chatgpt", "codex")
+    assert recommend(a, "technical-docs", {}).agent == "antigravity"
 
 
 TECHNICAL_SHAPES = (
@@ -222,8 +222,8 @@ def test_every_author_in_every_shape_chain_has_a_different_reviewer() -> None:
 
 def test_the_unreviewable_author_guard_bites() -> None:
     d = agents_dict()
-    d["shapes"]["ops-runbook"]["reviewer"] = ["claude-sonnet"]
-    with pytest.raises(ConfigError, match=r"shapes\.ops-runbook\.reviewer: claude-sonnet has no distinct reviewer"):
+    d["shapes"]["ops-runbook"]["reviewer"] = ["antigravity"]
+    with pytest.raises(ConfigError, match=r"shapes\.ops-runbook\.reviewer: antigravity has no distinct reviewer"):
         parse_agents(d)
 
 
@@ -245,4 +245,4 @@ def test_precedence_between_the_overlapping_shapes_is_stated_in_the_shapes_and_i
     headline = a.shape("status-headline").note
     assert "stays local" in headline and "prose-in-voice" in headline
     rule = next(r for r in a.rules_of_thumb if r.startswith("Routing order 6"))
-    assert "ChatGPT" in rule and "local" in rule and "Claude" in rule
+    assert "ChatGPT" in rule and "local" in rule and "Codex" in rule

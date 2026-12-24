@@ -31,22 +31,22 @@ def test_an_embedding_shape_gets_the_embedding_model_and_never_a_general_one() -
     }
     r = recommend(doc, "duplicate-issue-search", {}, up)
     assert (r.endpoint, r.model) == ("instance-b", "embed-small")
-    r = recommend(doc, "duplicate-issue-search", {}, up, model="small-4b-agent")
-    assert r.agent == "claude-haiku", "a general model is never asked to embed"
+    r = recommend(doc, "duplicate-issue-search", {}, up, model="small-4b-agent", data_class="public")
+    assert r.agent == "antigravity", "a general model is never asked to embed"
 
 
 def test_a_model_that_is_not_allowed_on_an_open_endpoint_is_skipped_with_that_reason() -> None:
     doc, _ = open_endpoint()
-    r = recommend(doc, "ci-log-summary", {}, {"instance-a": probe("instance-a")}, model="small-7b")
-    assert r.agent == "claude-haiku" and any("not an allowed model" in s for s in r.skipped)
+    r = recommend(doc, "ci-log-summary", {}, {"instance-a": probe("instance-a")}, model="small-7b", data_class="public")
+    assert r.agent == "antigravity" and any("not an allowed model" in s for s in r.skipped)
 
 
 def test_a_context_equal_to_the_cap_is_allowed_and_one_above_it_is_not() -> None:
     doc, _ = open_endpoint()
     up = {"instance-a": probe("instance-a")}
     assert recommend(doc, "ci-log-summary", {}, up, num_ctx=8192).agent == "ollama"
-    r = recommend(doc, "ci-log-summary", {}, up, num_ctx=8193)
-    assert r.agent == "claude-haiku" and any("above the cap of 8192" in s for s in r.skipped)
+    r = recommend(doc, "ci-log-summary", {}, up, num_ctx=8193, data_class="public")
+    assert r.agent == "antigravity" and any("above the cap of 8192" in s for s in r.skipped)
 
 
 def test_a_tripped_threshold_inserts_its_replacement_right_after_it_and_says_why() -> None:
@@ -93,8 +93,10 @@ def test_headroom_for_a_meter_nobody_has_a_threshold_for_blocks_nothing_and_is_n
 
 def test_an_endpoint_with_no_probe_at_all_counts_as_unreachable() -> None:
     doc = parse_agents(agents_dict())
-    r = recommend(doc, "ci-log-summary", {}, {})
-    assert r.agent == "claude-haiku" and any("unreachable" in s for s in r.skipped)
+    r_priv = recommend(doc, "ci-log-summary", {}, {})
+    assert r_priv.agent is None and any("unreachable" in s for s in r_priv.skipped)
+    r = recommend(doc, "ci-log-summary", {}, {}, data_class="public")
+    assert r.agent == "antigravity" and any("unreachable" in s for s in r.skipped)
 
 
 def test_an_empty_embedding_model_name_is_not_guessed() -> None:
@@ -102,9 +104,13 @@ def test_an_empty_embedding_model_name_is_not_guessed() -> None:
     data = agents_dict()
     data["shapes"]["duplicate-issue-search"]["local"].pop("model", None)
     r = recommend(
-        parse_agents(data), "duplicate-issue-search", {}, {"instance-b": probe("instance-b", tuple(B_MODELS[:1]))}
+        parse_agents(data),
+        "duplicate-issue-search",
+        {},
+        {"instance-b": probe("instance-b", tuple(B_MODELS[:1]))},
+        data_class="public",
     )
-    assert r.agent == "claude-haiku" and any("needs a model named" in s for s in r.skipped)
+    assert r.agent == "antigravity" and any("needs a model named" in s for s in r.skipped)
     assert doc  # the unmodified file still parses
 
 

@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from safo import dispatchcheck, output
+from safo.agentsfile import DATA_CLASSES
 from safo.bounded import read_bounded
 from safo.codexrun import account_home, dispatch_env
 from safo.context import LocalContext
@@ -85,6 +86,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--brief-file", required=True, help="the brief, as the worker will receive it; - reads standard input"
     )
     parser.add_argument("--model", default="", help="the model the worker will run (required: no model is a deny)")
+    parser.add_argument(
+        "--data-class",
+        choices=DATA_CLASSES,
+        default="private",
+        help="trusted data classification at the dispatch boundary (default: private)",
+    )
     add_agents_arguments(parser)
 
 

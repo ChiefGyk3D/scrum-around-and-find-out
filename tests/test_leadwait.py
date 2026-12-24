@@ -250,7 +250,7 @@ def test_a_repository_exemption_needs_a_reason_and_applies_to_the_bound_reposito
     entry = {"repo": "acme/scratch", "reason": "a throwaway repo where nobody is waiting on the lead"}
     exempt = agents_file(tmp_path / "e.yaml", lead_wait={"exempt_repos": [entry]})
     set_mode(_private_home, "block")
-    set_probe(_private_home, agents=exempt)
+    set_probe(_private_home, agents=exempt, repo=None)
     assert guard(_private_home, exempt, bash("gh run watch 1"))[1] != ""  # not bound: never exempt
     assert bind_repo(probe_file(_private_home, exempt), "Acme/Scratch", "startup") == "bound"
     assert guard(_private_home, exempt, bash("gh run watch 1")) == (0, "", "")

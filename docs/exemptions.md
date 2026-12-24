@@ -82,6 +82,7 @@ An entry for one of these is ignored, and `add` refuses to make one. If a flagge
 | `approval` | The maintainer's recorded OK for a gated model. |
 | `unknown-model` | A model the guard cannot name might be a gated one. |
 | `no-model` | A brief with no model may run on a gated one; this rule stands in for the approval gate. |
+| `local-only` | Private, sensitive, or unclassified material stays local; an exemption never sends it to an external worker. |
 
 Any rule added to the always-block set in the guard becomes unexemptable by that fact, except the two below: the list above is built from it.
 

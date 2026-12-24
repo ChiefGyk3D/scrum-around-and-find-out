@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from safo import gemini, geminisign, keyapproval, pace, paceroute, tracking
-from safo.agentsfile import Agent, AgentsFile, Endpoint, Hooks
+from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Hooks
 from safo.bounded import loads
 from safo.cyber_tier import may_use_cyber_tier, names_cyber_tier
 from safo.errors import ConfigError
@@ -94,6 +94,7 @@ CONFIG_REPROBE_TIMEOUT_SECONDS = 3.0  # per request, once per new configuration:
 NO_MODEL = "no-model"
 APPROVAL = "approval"
 NO_LOCAL_STEP = "no-local-step"
+LOCAL_ONLY = "local-only"
 UNKNOWN_MODEL = "unknown-model"
 NO_ISSUE = "no-issue"  # the brief names no tracking item (or an unusable one)
 ISSUE_UNUSABLE = "issue-unusable"  # the item does not exist or is closed
@@ -106,6 +107,7 @@ RULES = (
     UNKNOWN_MODEL,
     APPROVAL,
     NO_LOCAL_STEP,
+    LOCAL_ONLY,
     NO_ISSUE,
     ISSUE_UNUSABLE,
     ISSUE_UNVERIFIED,
@@ -116,9 +118,8 @@ RULES = (
     GEMINI_MATERIAL,
     paceroute.PACE_ROUTE,
 )
-# These deny in every guard mode, warn included: no approval record for money, or private material for the free tier,
-# is blocked and not noted (#200, #195).
-ALWAYS_BLOCK = (GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
+# Privacy and approval rules deny in every guard mode, including warn.
+ALWAYS_BLOCK = (LOCAL_ONLY, GEMINI_PAID, GEMINI_MATERIAL, "approval-unavailable", "approval-required")
 # These never deny, block mode included: they warn until a week of measurements says otherwise (#353).
 WARN_ONLY = (RESEARCH_ROUTE, RESEARCH_LADDER)
 NO_SEARCH_TYPES = ("implementer", "reviewer", "adversarial-reviewer", "transcriber")  # named in the message only
@@ -497,7 +498,9 @@ def session_message(
         )
     else:
         local = (
-            "Local LLM: REACHABLE. Text work goes local first; grouping and counting are done in code. "
+            "Local LLM: REACHABLE. Keep private or sensitive material local only. Prefer llm-local for CI/log "
+            "digests, triage, bulk summaries and repeated drafts. Use cloud directly for non-sensitive work "
+            "when quality matters or the task is mechanical. Group and count in code. "
             "Every Agent brief must name a configured local step or give the configured not-applicable marker "
             "and reason."
         )
@@ -761,7 +764,9 @@ class Verdict:
         return len(self.pace_override) if self.pace_override is not None else None
 
 
-FULL_MODEL_ID = re.compile(r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*")  # claude-opus-5-5: a full id of a named family
+FULL_MODEL_ID = re.compile(
+    r"claude-([a-z]+)-[0-9]+(?:-[0-9]+)*(?:-(?:low|medium|high|xhigh))?"
+)  # claude-opus-5-5 or claude-sonnet-5-5-medium: a full id of a named family
 APPROVAL_NOTE = paceroute.APPROVAL_NOTE
 
 
@@ -883,7 +888,8 @@ def is_clearly_ungated(model: object) -> bool:
     model = model.strip().lower()
     return (
         model in ("sonnet", "haiku")
-        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?", model) is not None
+        or re.fullmatch(r"claude-(sonnet|haiku)-[0-9]+(-[0-9]+)*(-[0-9]{8})?(-(low|medium|high|xhigh))?", model)
+        is not None
     )
 
 
@@ -933,6 +939,8 @@ def potentially_gated(
     if client == ANTIGRAVITY_CLIENT and model == "inherit":
         # `inherit` is the lead's own model, which the hook cannot see: an empty policy cannot establish its identity.
         return True
+    if client != ANTIGRAVITY_CLIENT and antigravity_model(raw):
+        return True
     gemini = client == ANTIGRAVITY_CLIENT and _concrete_gemini_model(raw)
     if client == ANTIGRAVITY_CLIENT and not gemini and not is_clearly_ungated(raw):
         return True
@@ -971,6 +979,137 @@ def antigravity_model_denial(doc: AgentsFile, models: object, policy: tuple[str,
                 ("approval-required",), ("Approval is required for this Antigravity model.",), "", False, False
             )
     return None
+
+
+_LOCAL_REASON = re.compile(
+    r"(?:code|implementation|security|architecture|spec(?:ification)?|copy|state-change|credentials|"
+    r"exact-owner-text|tiny|mechanical|(?:a[ \t]+)?(?:one-line[ \t]+)?(?:rename|tiny edit)|"
+    r"independent[ \t]+code[ \t]+review|unit test|test scripts|read-only local inspection)\b",
+    re.ASCII,
+)
+_LOCAL_EXCUSE = re.compile(
+    r"\b(?:(?:fast(?:er)?|quick(?:er)?|easy|easier)(?=[ \t]*(?:[.!?,;]*$|than[ \t]+(?:llm-local|local\b)))|"
+    r"convenien\w*|cheap(?:er)?|skip\w*|bypass\w*|lazy|lazier|"
+    r"prefer\w*|laziness|unsure|vague|whatever|maybe|might|unspecified|unknown|stuff|"
+    r"don'?t[ \t]+want|do[ \t]+not[ \t]+want|ok(?:ay)?)\b",
+    re.ASCII,
+)
+_LOCAL_NEGATION = re.compile(
+    r"[ \t,:;()-]*(?:(?:is|was|has been|will be)[ \t]+)?"
+    r"\b(?:not|no|never|skip|avoid|without|don'?t|do\s+not|cannot|can'?t|won'?t|"
+    r"disabled|disable|off|offline|unavailable|down|unused|omitted|omit|bypassed|bypass|"
+    r"ignored|ignore|declined|refused|failed|blocked|skipped)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_LOCAL_STEP_SKIP = re.compile(
+    r"\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|avoid(?:ing)?|"
+    r"ignore|ignoring|never|don'?t|do[ \t]+not|cannot|can'?t|won'?t|"
+    r"not[ \t]+(?:use|run|call|invoke|execute)|"
+    r"without[ \t]+(?:running|using|calling|invoking|local|llm-local|safo|it|this|that)|"
+    r"(?:send|go|route|dispatch)[ \t]+(?:it[ \t]+)?(?:directly|to[ \t]+(?:the[ \t]+)?cloud)|"
+    r"direct[ \t]+to[ \t]+cloud)\b|"
+    r"\binstead\b(?=[ \t]*(?:$|[,;:.)!?\]|]|&&|of[ \t]+(?:the[ \t]+)?(?:local|llm-local|safo)\b)|[ \t]+--?[ \t]+)|"
+    r"(?:^|[;,:.\|(\[]|&&|\|\||[ \t]+--?[ \t]+|\b(?:and|or|but|then)\b)[ \t]*(?:(?:just|please)[ \t]+)?"
+    r"(?:use|run)[ \t]+(?:(?:the|a)[ \t]+)?cloud\b"
+    r"(?=[ \t]*(?:$|[,;:.)!?\]|]|&&|(?:instead|directly|only|models?|llms?|ai|agents?|to|for)\b)|[ \t]+--?[ \t]+)",
+    re.IGNORECASE | re.ASCII,
+)
+_LOCAL_CLAUSE_SPLIT = re.compile(r"[;,.\|\(\)]|&&|\|\||[ \t]+--?[ \t]+")
+_LOCAL_TARGET_NEGATION = re.compile(
+    r"\b(?:llm-local|safo[ \t]+local[ \t]+run|local(?:[- \t]llm|[ \t]+model|[ \t]+step))\b"
+    r"[^\r\n]{0,40}\b(?:disabled|disable|off|offline|unavailable|down|unused|omitted|omit|"
+    r"bypassed|bypass|ignored|ignore|declined|refused|failed|blocked|skipped|skip|"
+    r"not[ \t]+(?:used|run|needed|required))\b",
+    re.IGNORECASE | re.ASCII,
+)
+_LOCAL_FILLER = re.compile(
+    r"an|the|and|or|but|for|of|to|in|on|is|it|this|that|just|only|because|with|as|"
+    r"some|so|no|not|yes|please|really|very|blah|foo|bar|things|etc|needed|required|necessary|"
+    r"none|nothing|null|nil|empty|blank|tbd|todo|placeholder|misc|general|other|n/a|na"
+)
+
+
+def _local_reason(note: str) -> tuple[bool, bool]:
+    """Return whether the reason qualifies and whether it explicitly requests direct cloud routing."""
+    if _LOCAL_EXCUSE.search(note):
+        return False, False
+    category, separator, detail = note.partition(":")
+    category = category.strip()
+    # Only an explicit category and detail justify direct routing during a text outage.
+    direct = bool(separator and (category == "quality" or _LOCAL_REASON.fullmatch(category)))
+    if not direct and not _LOCAL_REASON.match(note):
+        return False, False
+    if re.match(r"\s*(?:no|not|without)\b", detail):
+        return False, False
+    content = detail if direct else note
+    words = re.findall(r"\b[a-z]{2,}(?:-[a-z]+)*\b", content, re.ASCII)
+    meaningful = {word for word in words if not _LOCAL_FILLER.fullmatch(word)}
+    if direct:
+        meaningful.difference_update(category.split())
+    # "test" alone is filler, but "unit test" and "test scripts" are supported reasons.
+    if meaningful == {"test"}:
+        return False, False
+    minimum = 2 if not direct or category == "quality" else 1
+    if len(meaningful) < minimum:
+        return False, False
+    if category == "quality" and not re.search(
+        r"\b(?:code|implementation|security|architecture|spec(?:ification)?s?|copy|review|design|"
+        r"judgment|analysis|wording|typo|fix|correction|rename|edit|formatting|replacement|refactor|patch|diff)\b",
+        detail,
+        re.ASCII,
+    ):
+        return False, False
+    # A specific edit can stand alone, unlike a generic verb such as "update".
+    if (
+        category in {"mechanical", "tiny"}
+        and len(meaningful) == 1
+        and meaningful.isdisjoint({"typo", "rename", "formatting", "whitespace", "indentation", "spelling"})
+    ):
+        return False, False
+    return True, direct
+
+
+def _step_negated(rest: str) -> bool:
+    """Return True when any clause or instruction in a local-llm step line negates or skips the local step."""
+    if _LOCAL_NEGATION.match(rest) or _LOCAL_STEP_SKIP.search(rest) or _LOCAL_TARGET_NEGATION.search(rest):
+        return True
+    return any(_LOCAL_NEGATION.match(clause) for clause in _LOCAL_CLAUSE_SPLIT.split(rest)[1:])
+
+
+def _trusted_data_class(doc: AgentsFile, bound_repo: str | None, data_class: str | None) -> str:
+    """Resolve trusted boundary classification; absence or unknown values fail closed to private."""
+    if data_class is not None:
+        if type(data_class) is not str:
+            return "private"
+        norm = data_class.strip().lower()
+        return norm if norm in DATA_CLASSES else "private"
+    if isinstance(bound_repo, str) and bound_repo.strip():
+        return doc.repo_setting(bound_repo.strip()).data_class
+    return "private"
+
+
+def _has_private_content(prompt: str, terms: TermsSource, deadline: float | None) -> bool:
+    """Defense-in-depth check for secret shapes or configured private terms in brief text."""
+    if gemini.has_secret_shape(prompt):
+        return True
+    folded = gemini.fold(prompt)
+    if folded != prompt and gemini.has_secret_shape(folded):
+        return True
+    loaded: tuple[re.Pattern[str], ...] = ()
+    if callable(terms):
+        try:
+            loaded = tuple(terms())
+        except Exception:
+            return True
+    elif terms:
+        loaded = tuple(terms)
+    if not loaded:
+        return False
+    limit = max(0.5, min(5.0, deadline - time.monotonic())) if deadline is not None else 5.0
+    try:
+        return gemini.private_term_hit(loaded, [prompt, folded], limit)
+    except gemini.TermsCheckError:
+        return True
 
 
 def _antigravity_research_dispatch(client: str, tool_input: Mapping[str, Any]) -> bool:
@@ -1012,6 +1151,7 @@ def check_dispatch(
     *,
     confirmed_outage: bool = False,
     client: str = "claude-code",
+    data_class: str | None = None,
 ) -> Verdict:
     """Apply the routing rules to one Agent tool call.
 
@@ -1034,6 +1174,10 @@ def check_dispatch(
             a.model.lower() != raw.lower() or (gui_research and names_cyber_tier((a.id, a.limits))) for a in agents
         ):
             known = False
+    elif antigravity_model(raw_model):
+        # Only the antigravity-cli client may dispatch Antigravity/Gemini models.
+        known = False
+        agents = []
     if client == ANTIGRAVITY_CLIENT and not known:
         return Verdict(
             (UNKNOWN_MODEL, "approval-required"),
@@ -1062,24 +1206,61 @@ def check_dispatch(
         method = "key"
     weaker_than_enrolled = method == "token" and count is not None and count > 0
     lowered = prompt.lower()
-    local_step = any(marker in lowered for marker in hooks.local_step_markers)
-    # The marker's own words may be separated by any whitespace; a reason (a non-blank character) must follow it.
-    na = re.search(r"\s+".join(re.escape(word) for word in hooks.na_marker.split()) + r"\s*\S", lowered) is not None
+    # Match the original prompt with ASCII case folding. Unicode lowercasing can hide lookalikes.
+    flags = re.ASCII | re.IGNORECASE | re.MULTILINE
+    commands = "|".join(re.escape(command) for command in hooks.local_step_markers)
+    marker = r"[ \t]+".join(re.escape(word) for word in hooks.na_marker.split())
+    step_re = re.compile(rf"^[ \t]*local-llm:[ \t]*(?:{commands})(?=[ \t]|\r?$)([^\r\n]*)", flags)
+    na_re = re.compile(r"^[ \t]*" + marker + r"([^\r\n]*)", flags)
+    local_header_re = re.compile(r"^[ \t]*local-llm:([^\r\n]*)", flags)
+    prompt_skip_re = re.compile(
+        rf"(?:(?:do[ \t]+not|don'?t|never|skip|avoid|bypass|omit|ignore|without)[ \t]+"
+        rf"(?:use[ \t]+|run[ \t]+|call[ \t]+|running[ \t]+|using[ \t]+)?(?:{commands})|"
+        rf"(?:{commands})[ \t]+(?:(?:is|was|will be)[ \t]+)?"
+        rf"(?:disabled|skipped|bypassed|off|offline|unavailable|blocked))\b",
+        flags,
+    )
+    step_matches = list(step_re.finditer(prompt))
+    negated_header = any(
+        not na_re.match(header.group(0)) and step_re.match(header.group(0)) is None
+        for header in local_header_re.finditer(prompt)
+    )
+    local_step = (
+        bool(step_matches)
+        and all(not _step_negated(step[1]) for step in step_matches)
+        and not negated_header
+        and prompt_skip_re.search(prompt) is None
+    )
+    notes = na_re.findall(prompt)
+    note = notes[0].strip(" \t") if len(notes) == 1 else ""
+    na, direct = _local_reason(note.lower()) if note.partition(":")[0].isascii() else (False, False)
+    bound_repo = repo()
+    trusted_class = _trusted_data_class(doc, bound_repo, data_class)
+    prompt_local_only = (
+        re.search(
+            r"(?im)^[ \t]*(?:data[-_ ]class|sensitivity|classification)[ \t]*:[ \t]*(?:private|sensitive)\b",
+            prompt,
+        )
+        is not None
+    )
+    local_only = (
+        trusted_class not in CLOUD_DATA_CLASSES or prompt_local_only or _has_private_content(prompt, terms, deadline)
+    )
     rules: list[str] = []
     reasons: list[str] = []
-    # The token is typed by hand, so it is found however it is cased or wrapped: [TOKEN], (token), a line of its own.
-    token = method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
+    # A hand-typed token can approve a resolved agent, but it cannot establish model identity.
+    token = bool(agents) and method == "token" and policy_state != "invalid" and hooks.approval_token.lower() in lowered
     if not raw and not unknown:
         rules.append(NO_MODEL)
-        reasons.append("no explicit `model` (set one: sonnet by default, haiku for mechanical work)")
-    if unknown and not token:
+        reasons.append("no explicit `model` (name a known agent or model from agents.yaml)")
+    if unknown:
         rules.append(UNKNOWN_MODEL)
         reasons.append(
             "unknown-model: the model is not a known agent. A model-less fork runs on the lead's model, which the "
             "guard cannot see; a placeholder or an unrecognised model name is refused the same way. Set model to "
-            "sonnet or haiku in the Agent call. The approval token from agents.yaml (hooks.approval_token) is not "
-            "proof of approval: "
-            f"add it only once the maintainer has said yes; {APPROVAL_NOTE}"
+            "sonnet or haiku in the Agent call (or a known agent from agents.yaml). A token cannot authorize an "
+            "unknown model or a fork with no model, and the approval token from agents.yaml (hooks.approval_token) "
+            f"is not proof of approval; {APPROVAL_NOTE}"
         )
     if method == "token" and any(a.approval_required for a in agents) and not token:
         rules.append(APPROVAL)
@@ -1095,32 +1276,43 @@ def check_dispatch(
     task_class = paceroute.parse_class(prompt)
     text_class = task_class in {"text-local", "public-copy", "web-read", "design-judgment"}
     outage_exception = False
-    if confirmed_outage and not reachable and text_class:
+    if local_only:
+        # Agent and wrapper dispatches go to external workers, even when the brief names a local step.
+        rules.append(LOCAL_ONLY)
+        reasons.append(
+            "private, sensitive, or unclassified material must stay local. "
+            "Run llm-local directly, or supply a trusted public/internal classification."
+        )
+    elif confirmed_outage and not reachable and text_class and not direct:
         match = re.search(
-            r"(?im)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
+            r"(?aim)^[ \t]*local-llm:[ \t]*n/a[ \t]*-[ \t]*outage[ \t]+"
             r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))[ \t]*$",
             prompt,
         )
-        if match:
+        if match and len(notes) == 1:
             with contextlib.suppress(ValueError):
-                outage_exception = dt.datetime.fromisoformat(match.group(1)).tzinfo is not None
-    missing_local = (
-        (not local_step and not na)
-        if reachable
-        else ((not outage_exception if text_class else not na) if confirmed_outage else False)
-    )
+                outage_exception = dt.datetime.fromisoformat(match.group(1).upper()).tzinfo is not None
+    if outage_exception:
+        na = True
+    if reachable:
+        missing_local = not na and (bool(notes) or not local_step)
+    elif confirmed_outage:
+        missing_local = not (direct or outage_exception) if text_class else not na
+    else:
+        missing_local = False
     if missing_local and not gui_research:
         rules.append(NO_LOCAL_STEP)
         reasons.append(
-            "the brief names no local step and gives no reason for none; "
-            "outage text work needs a timestamped outage line"
+            "the brief names no local step or lacks a valid reason for skipping it. "
+            "Give one specific reason, such as quality: user-facing copy or mechanical: one-line correction. "
+            "An outage exception requires a confirmed outage and timestamp."
         )
     read_only_issue_exempt = False
     # A supplied marker anywhere in a research brief must reach the strict tracking parser.
     if resolve is not None and (
         _has_issue_marker(prompt)
         if gui_research
-        else not tracking.exempt(repo() if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos)
+        else not tracking.exempt(bound_repo if hooks.tracking_exempt_repos else None, hooks.tracking_exempt_repos)
     ):
         # Which repositories a brief may cite is operator configuration alone: nothing derived from the session counts.
         # Read-only exemption is gated strictly on the trusted tool-call envelope's subagent_type (exact-case
