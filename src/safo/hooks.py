@@ -43,16 +43,22 @@ from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, ApprovalCheck, TermsS
 from safo.guardlog import (
     APPEND_LOCK_TIMEOUT,
     FILE_CAP,
-    GUARD_TIMEOUT_ENV,
-    OLD_GUARD_TIMEOUT_SECONDS,
     RECORD_CAP,
     bounded_read,
     ensure_dir,
     file_lock,
     finite_time,
-    installed_guard_timeout,
     trusted_dir,
     valid_record,
+)
+from safo.guardlog import (
+    GUARD_TIMEOUT_ENV as GUARD_TIMEOUT_ENV,
+)
+from safo.guardlog import (
+    OLD_GUARD_TIMEOUT_SECONDS as OLD_GUARD_TIMEOUT_SECONDS,
+)
+from safo.guardlog import (
+    installed_guard_timeout as installed_guard_timeout,
 )
 from safo.guardlog import (
     write_text as write_text,
@@ -75,9 +81,6 @@ GUARD_TIMEOUT_SECONDS = 20
 # raise to 20. The installed entry (settings.json) says so with `env.SAFO_GUARD_TIMEOUT`, next to its `timeout`, so a
 # guard run under an old 10 s entry never plans a 15 s key touch it would be killed in the middle of.
 HINT_TIMEOUT_SECONDS = 10  # the merge hint is a quick check; it keeps the timeout it always had
-
-# Re-export for existing callers and tests.
-_ = (GUARD_TIMEOUT_ENV, OLD_GUARD_TIMEOUT_SECONDS, installed_guard_timeout)
 
 
 REPROBE_INTERVAL_SECONDS = 60  # a stale state is refreshed at most this often per session and configuration

@@ -17,10 +17,9 @@ on any `print` or `sys.stdout`/`sys.stderr` write outside this module.
 
 from __future__ import annotations
 
-import os
 import unicodedata
 from collections.abc import Iterable
-from typing import TextIO
+from typing import Any, TextIO
 
 _SEPARATORS = chr(0x2028) + chr(0x2029)  # line and paragraph separator
 
@@ -80,10 +79,25 @@ def set_output(path: str, name: str, value: str) -> None:
         handle.write(f"{name}={value}\n")
 
 
+def __getattr__(name: str) -> Any:
+    """Defer importing `secrets` until first use while keeping `safo.output.secrets` patchable."""
+    if name == "secrets":
+        import secrets as _secrets
+
+        globals()["secrets"] = _secrets
+        return _secrets
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def block(stream: TextIO, lines: Iterable[str]) -> None:
     """Untrusted lines between stop and resume markers. The resume marker is attempted even if a write or the
     iterable fails; if the opening marker cannot be written, nothing was opened and nothing is closed."""
-    token = os.urandom(16).hex()
+    secrets_mod: Any = globals().get("secrets")
+    if secrets_mod is None:
+        import secrets as secrets_mod
+
+        globals()["secrets"] = secrets_mod
+    token = secrets_mod.token_hex(16)
     print(f"::stop-commands::{token}", file=stream)
     try:
         for text in lines:

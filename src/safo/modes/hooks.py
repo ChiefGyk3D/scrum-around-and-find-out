@@ -21,7 +21,6 @@ import codecs
 import contextlib
 import datetime as dt
 import errno
-import importlib
 import io
 import json
 import math
@@ -80,38 +79,30 @@ REPROBE_SLACK_SECONDS = 0.25
 CONFIG_REPROBE_TIMEOUT_SECONDS = 3.0
 ANTIGRAVITY_CLIENT = "antigravity-cli"
 
-_LAZY_MODULES: dict[str, str] = {
-    "gemini": "safo.gemini",
-    "guardcapture": "safo.guardcapture",
-    "localdraft": "safo.localdraft",
-    "tracking": "safo.tracking",
-    "dispatch_hooks": "safo.hooks",
-}
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
-    "AgentsFile": ("safo.agentsfile", "AgentsFile"),
-    "COMMAND": ("safo.hooks", "COMMAND"),
-    "Verdict": ("safo.hooks", "Verdict"),
-    "attempt_path": ("safo.hooks", "attempt_path"),
-    "bind_repo": ("safo.hooks", "bind_repo"),
-    "configured_runner_backends": ("safo.hooks", "configured_runner_backends"),
-    "decide": ("safo.hooks", "decide"),
-    "guard_forms": ("safo.hooks", "guard_forms"),
-    "guard_output": ("safo.hooks", "guard_output"),
-    "guard_timeout_report": ("safo.hooks", "guard_timeout_report"),
-    "is_safo_path": ("safo.hooks", "is_safo_path"),
-    "latest_runner_job": ("safo.hooks", "latest_runner_job"),
-    "log_record": ("safo.hooks", "log_record"),
-    "merge_hint_signature": ("safo.hooks", "merge_hint_signature"),
-    "probe_runner_detail": ("safo.hooks", "probe_runner_detail"),
-    "probe_state": ("safo.hooks", "probe_state"),
-    "prune_state": ("safo.hooks", "prune_state"),
-    "session_message": ("safo.hooks", "session_message"),
-    "session_output": ("safo.hooks", "session_output"),
-    "state_health": ("safo.hooks", "state_health"),
-    "state_path": ("safo.hooks", "state_path"),
-    "add_agents_arguments": ("safo.localfiles", "add_agents_arguments"),
-    "run_stop": ("safo.stophook", "run_stop"),
-}
+_LAZY_HOOKS_ATTRS: frozenset[str] = frozenset(
+    {
+        "COMMAND",
+        "Verdict",
+        "attempt_path",
+        "bind_repo",
+        "configured_runner_backends",
+        "decide",
+        "guard_forms",
+        "guard_output",
+        "guard_timeout_report",
+        "is_safo_path",
+        "latest_runner_job",
+        "log_record",
+        "merge_hint_signature",
+        "probe_runner_detail",
+        "probe_state",
+        "prune_state",
+        "session_message",
+        "session_output",
+        "state_health",
+        "state_path",
+    }
+)
 
 
 def append_log(*args: Any, **kwargs: Any) -> Any:
@@ -189,17 +180,51 @@ def save_state(*args: Any, **kwargs: Any) -> Any:
     return _hooks.save_state(*args, **kwargs)
 
 
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_MODULES:
-        mod = importlib.import_module(_LAZY_MODULES[name])
-        globals()[name] = mod
-        return mod
-    if name in _LAZY_ATTRS:
-        mod_name, attr_name = _LAZY_ATTRS[name]
-        value = getattr(importlib.import_module(mod_name), attr_name)
-        globals()[name] = value
-        return value
+def _resolve_lazy(name: str) -> Any:
+    """Resolve deferred module attributes via static imports so broker import-graph audits pass."""
+    if name == "gemini":
+        from safo import gemini
+
+        return gemini
+    if name == "guardcapture":
+        from safo import guardcapture
+
+        return guardcapture
+    if name == "localdraft":
+        from safo import localdraft
+
+        return localdraft
+    if name == "tracking":
+        from safo import tracking
+
+        return tracking
+    if name == "dispatch_hooks":
+        from safo import hooks
+
+        return hooks
+    if name == "AgentsFile":
+        from safo.agentsfile import AgentsFile
+
+        return AgentsFile
+    if name == "add_agents_arguments":
+        from safo.localfiles import add_agents_arguments
+
+        return add_agents_arguments
+    if name == "run_stop":
+        from safo.stophook import run_stop
+
+        return run_stop
+    if name in _LAZY_HOOKS_ATTRS:
+        from safo import hooks
+
+        return getattr(hooks, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    value = _resolve_lazy(name)
+    globals()[name] = value
+    return value
 
 
 def _lazy(name: str) -> Any:

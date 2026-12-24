@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo
 from safo import termsearch
 from safo.bounded import MAX_BYTES, MAX_FILE_BYTES, count, loads, read_bounded
 from safo.errors import ConfigError, SafoError
+from safo.guardlog import ensure_dir, file_lock, write_text
 from safo.termsearch import TERMS_CHUNK as TERMS_CHUNK  # re-exported for the tests
 from safo.trust import read_trusted_regular_file
 
@@ -459,8 +460,6 @@ class Ledger:
         except (OSError, UnicodeError, ValueError, IndexError):
             current = 0
         if count > current:
-            from safo.guardlog import write_text
-
             write_text(self.height_file, f"{count} {digest}\n")
 
     def _check_head_file(self, state: LedgerState, chained: list[dict[str, Any]], numbers: list[int]) -> None:
@@ -519,8 +518,6 @@ class Ledger:
         return previous
 
     def _write_lines(self, lines: list[dict[str, Any]], count: int) -> None:
-        from safo.guardlog import ensure_dir, write_text
-
         try:
             ensure_dir(self.height_file.parent)  # fail before a row is written if the height record cannot be kept
         except (ConfigError, OSError):
@@ -560,8 +557,6 @@ class Ledger:
         return str(start["hash"])
 
     def lock(self) -> contextlib.AbstractContextManager[None]:
-        from safo.guardlog import file_lock
-
         return file_lock(self.path.with_name(self.path.name + ".lock"), timeout=10.0)
 
 
