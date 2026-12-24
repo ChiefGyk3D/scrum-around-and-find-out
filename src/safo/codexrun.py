@@ -1278,6 +1278,9 @@ def _sealed_status(git: str, home: str, root: str, gitdir: str) -> str:
                         raise CodexRunError(f"the worktree's index exceeds {MAX_INDEX_BYTES} bytes; nothing was run")
                     dst.write(chunk)
                     remaining -= len(chunk)
+                dst.flush()
+                # Preserve original index timestamps so Git's racy-clean check still hashes same-tick, same-size edits.
+                os.utime(dst.fileno(), ns=(idx_st.st_atime_ns, idx_st.st_mtime_ns))
         except OSError:
             raise CodexRunError("the worktree's index could not be read; nothing was run") from None
         finally:
