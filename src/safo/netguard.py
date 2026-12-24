@@ -12,11 +12,17 @@ and the caller connects only to a validated address so DNS changes between check
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
+import json
 import math
+import os
 import re
+import selectors
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -24,6 +30,7 @@ from typing import Any
 
 # Replaced by a test: no test performs a DNS lookup.
 resolver: Callable[..., Any] | None = None
+_SYSTEM_GETADDRINFO = socket.getaddrinfo
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -45,8 +52,27 @@ _LOCAL_ALLOWED_V6 = (
     ipaddress.IPv6Network("fc00::/7"),
 )
 _NUMERIC = re.compile(r"[0-9a-fA-FxX.]+")
-_RESOLVE_SLOTS = threading.BoundedSemaphore(16)
+_RESOLVE_MAX_SLOTS = 16
+_RESOLVE_SLOTS = threading.BoundedSemaphore(_RESOLVE_MAX_SLOTS)
 _EXPIRED_POLL_SECONDS = 0.05
+_MAX_RESOLVE_HOST_BYTES = 1024
+_MAX_RESOLVE_OUTPUT_BYTES = 256 * 1024
+_REAP_TIMEOUT_SECONDS = 5.0
+_RESOLVER_HELPER = """\
+import json, socket, sys
+req = json.loads(sys.stdin.read())
+try:
+    entries = socket.getaddrinfo(req["host"], req["port"], type=socket.SOCK_STREAM)
+except socket.gaierror as exc:
+    out = {"gaierror": [exc.errno, exc.strerror]}
+except ValueError as exc:
+    out = {"valueerror": str(exc)}
+except OSError as exc:
+    out = {"oserror": [exc.errno, exc.strerror]}
+else:
+    out = {"entries": [[int(f), int(t), int(p), c, list(s)] for f, t, p, c, s in entries]}
+sys.stdout.write(json.dumps(out))
+"""
 
 
 class BlockedDestinationError(OSError):
@@ -122,31 +148,234 @@ def literal_blocked(host: str, *, local_only: bool = True) -> bool:
     return ip is not None and blocked(ip, local_only=local_only)
 
 
-def _resolve_bounded(
-    lookup: Callable[..., Any],
+def _is_system_getaddrinfo(lookup: Callable[..., Any]) -> bool:
+    """True only for the unmodified stdlib `socket.getaddrinfo`, never test doubles or monkeypatches."""
+    return (
+        lookup is _SYSTEM_GETADDRINFO
+        and getattr(lookup, "__module__", None) == "socket"
+        and getattr(lookup, "__name__", None) == "getaddrinfo"
+    )
+
+
+def _remaining_resolve_budget(
+    *,
+    wall_start: float,
+    wall_budget: float,
+    deadline: float | None,
+    clock: Callable[[], float],
+    expired: Callable[[], bool] | None,
+) -> float:
+    """Return remaining seconds for an in-flight lookup, or raise TimeoutError once the deadline passes."""
+    wall_left = wall_budget - (time.monotonic() - wall_start)
+    if wall_left <= 0:
+        raise TimeoutError("the resolve deadline passed")
+    if deadline is not None:
+        left = deadline - clock()
+        if left <= 0 or (expired is not None and expired()):
+            raise TimeoutError("the resolve deadline passed")
+        return min(left, wall_left)
+    if expired is not None and expired():
+        raise TimeoutError("the resolve deadline passed")
+    return wall_left
+
+
+def _decode_resolver_output(raw: bytes) -> list[Any]:
+    """Validate and decode JSON output from the isolated resolver helper subprocess."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise OSError("invalid name resolution response") from None
+    if not isinstance(data, dict):
+        raise OSError("invalid name resolution response")
+    if "gaierror" in data:
+        err = data["gaierror"]
+        if (
+            isinstance(err, list)
+            and len(err) == 2
+            and (err[0] is None or (isinstance(err[0], int) and not isinstance(err[0], bool)))
+            and (err[1] is None or isinstance(err[1], str))
+        ):
+            raise socket.gaierror(err[0], err[1])
+        raise socket.gaierror(socket.EAI_FAIL, "name resolution failed")
+    if "valueerror" in data:
+        raise ValueError(str(data["valueerror"]))
+    if "oserror" in data:
+        err = data["oserror"]
+        if (
+            isinstance(err, list)
+            and len(err) == 2
+            and (err[0] is None or (isinstance(err[0], int) and not isinstance(err[0], bool)))
+            and (err[1] is None or isinstance(err[1], str))
+        ):
+            raise OSError(err[0], err[1])
+        raise OSError("name resolution failed")
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise OSError("invalid name resolution response")
+    parsed: list[Any] = []
+    for item in entries:
+        if not isinstance(item, list) or len(item) != 5:
+            raise OSError("invalid name resolution response")
+        family, socktype, proto, canon, sockaddr = item
+        if (
+            not isinstance(family, int)
+            or isinstance(family, bool)
+            or not isinstance(socktype, int)
+            or isinstance(socktype, bool)
+            or not isinstance(proto, int)
+            or isinstance(proto, bool)
+            or not isinstance(canon, str)
+            or not isinstance(sockaddr, list)
+            or len(sockaddr) < 2
+            or not isinstance(sockaddr[0], str)
+        ):
+            raise OSError("invalid name resolution response")
+        parsed.append((family, socktype, proto, canon, tuple(sockaddr)))
+    return parsed
+
+
+def _resolve_subprocess(
     host: str,
     port: int,
     *,
-    timeout: float | None,
+    wall_budget: float,
     deadline: float | None,
     clock: Callable[[], float],
     expired: Callable[[], bool] | None,
 ) -> list[Any]:
-    """Run a name lookup bounded by `deadline` or `timeout` and capped in concurrency."""
-    if deadline is not None:
-        if not math.isfinite(deadline):
-            raise TimeoutError("the resolve deadline passed")
-        left = deadline - clock()
-        if left <= 0 or (expired is not None and expired()):
-            raise TimeoutError("the resolve deadline passed")
-        wall_budget: float = left
-    elif timeout is not None:
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise TimeoutError("the resolve deadline passed")
-        wall_budget = timeout
-    else:
-        return list(lookup(host, port, type=socket.SOCK_STREAM))
+    """Run system `socket.getaddrinfo` in an isolated helper subprocess that is killed and reaped on timeout."""
+    if "\x00" in host:
+        raise ValueError("embedded null character")
+    if len(host.encode("utf-8")) > _MAX_RESOLVE_HOST_BYTES:
+        raise socket.gaierror(socket.EAI_NONAME, "name too long")
+    payload = json.dumps({"host": host, "port": port}).encode("utf-8")
 
+    if not _RESOLVE_SLOTS.acquire(blocking=False):
+        raise TimeoutError("too many pending name resolutions")
+    proc: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
+    reaped = False
+    try:
+        wall_start = time.monotonic()
+        _remaining_resolve_budget(
+            wall_start=wall_start,
+            wall_budget=wall_budget,
+            deadline=deadline,
+            clock=clock,
+            expired=expired,
+        )
+        proc = subprocess.Popen(  # noqa: S603 - isolated Python stdlib resolver helper, no shell, stdin JSON
+            [sys.executable, "-I", "-S", "-c", _RESOLVER_HELPER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+        stdin = proc.stdin
+        stdout = proc.stdout
+        if stdin is None or stdout is None:
+            raise OSError("resolver helper pipes unavailable")
+        try:
+            stdin.write(payload)
+            stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                stdin.close()
+
+        stdout_fd = stdout.fileno()
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(stdout_fd, False)
+        sel = selectors.DefaultSelector()
+        sel.register(stdout, selectors.EVENT_READ)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            budget = _remaining_resolve_budget(
+                wall_start=wall_start,
+                wall_budget=wall_budget,
+                deadline=deadline,
+                clock=clock,
+                expired=expired,
+            )
+            step = min(budget, _EXPIRED_POLL_SECONDS) if expired is not None else budget
+            if not sel.select(step):
+                continue
+            try:
+                chunk = os.read(stdout_fd, min(8192, _MAX_RESOLVE_OUTPUT_BYTES + 1 - total))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_RESOLVE_OUTPUT_BYTES:
+                raise OSError("name resolution response exceeded limit")
+
+        while True:
+            wait_budget = _remaining_resolve_budget(
+                wall_start=wall_start,
+                wall_budget=wall_budget,
+                deadline=deadline,
+                clock=clock,
+                expired=expired,
+            )
+            step = min(wait_budget, _EXPIRED_POLL_SECONDS) if expired is not None else wait_budget
+            try:
+                returncode = proc.wait(timeout=step)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        reaped = True
+        _remaining_resolve_budget(
+            wall_start=wall_start,
+            wall_budget=wall_budget,
+            deadline=deadline,
+            clock=clock,
+            expired=expired,
+        )
+        if returncode != 0:
+            raise OSError("name resolution helper failed")
+        return _decode_resolver_output(b"".join(chunks))
+    finally:
+        if sel is not None:
+            sel.close()
+        if proc is not None:
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            if not reaped:
+                reaped = proc.poll() is not None
+            if not reaped:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                try:
+                    proc.wait(timeout=_REAP_TIMEOUT_SECONDS)
+                    reaped = True
+                except subprocess.TimeoutExpired:
+                    reaped = proc.poll() is not None
+            if reaped:
+                _RESOLVE_SLOTS.release()
+        else:
+            _RESOLVE_SLOTS.release()
+
+
+def _resolve_in_thread(
+    lookup: Callable[..., Any],
+    host: str,
+    port: int,
+    *,
+    wall_budget: float,
+    deadline: float | None,
+    clock: Callable[[], float],
+    expired: Callable[[], bool] | None,
+) -> list[Any]:
+    """Run an injected/non-system resolver callable in a concurrency-capped daemon thread."""
     if not _RESOLVE_SLOTS.acquire(blocking=False):
         raise TimeoutError("too many pending name resolutions")
     done = threading.Event()
@@ -170,24 +399,68 @@ def _resolve_bounded(
 
     wall_start = time.monotonic()
     while True:
-        wall_left = wall_budget - (time.monotonic() - wall_start)
-        if wall_left <= 0:
-            raise TimeoutError("the resolve deadline passed")
-        if deadline is not None:
-            left = deadline - clock()
-            if left <= 0 or (expired is not None and expired()):
-                raise TimeoutError("the resolve deadline passed")
-            budget = min(left, wall_left)
-        else:
-            if expired is not None and expired():
-                raise TimeoutError("the resolve deadline passed")
-            budget = wall_left
+        budget = _remaining_resolve_budget(
+            wall_start=wall_start,
+            wall_budget=wall_budget,
+            deadline=deadline,
+            clock=clock,
+            expired=expired,
+        )
         step = min(budget, _EXPIRED_POLL_SECONDS) if expired is not None else budget
         if done.wait(step):
             break
     if error:
         raise error[0]
     return result
+
+
+def _resolve_bounded(
+    lookup: Callable[..., Any],
+    host: str,
+    port: int,
+    *,
+    timeout: float | None,
+    deadline: float | None,
+    clock: Callable[[], float],
+    expired: Callable[[], bool] | None,
+) -> list[Any]:
+    """Run a name lookup bounded by `deadline` or `timeout` and capped in concurrency.
+
+    System `socket.getaddrinfo` runs in a killable, reapable isolated subprocess so timed-out lookups release their
+    slot without leaking workers. Non-system test or custom resolvers run in a bounded daemon thread.
+    """
+    if deadline is not None:
+        if not math.isfinite(deadline):
+            raise TimeoutError("the resolve deadline passed")
+        left = deadline - clock()
+        if left <= 0 or (expired is not None and expired()):
+            raise TimeoutError("the resolve deadline passed")
+        wall_budget: float = left
+    elif timeout is not None:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise TimeoutError("the resolve deadline passed")
+        wall_budget = timeout
+    else:
+        return list(lookup(host, port, type=socket.SOCK_STREAM))
+
+    if _is_system_getaddrinfo(lookup):
+        return _resolve_subprocess(
+            host,
+            port,
+            wall_budget=wall_budget,
+            deadline=deadline,
+            clock=clock,
+            expired=expired,
+        )
+    return _resolve_in_thread(
+        lookup,
+        host,
+        port,
+        wall_budget=wall_budget,
+        deadline=deadline,
+        clock=clock,
+        expired=expired,
+    )
 
 
 def validated_addresses(

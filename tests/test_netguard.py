@@ -296,3 +296,154 @@ def test_resolver_errors_and_invalid_deadlines_fail_closed(monkeypatch: pytest.M
             netguard.validated_addresses("missing.lan", 11434, local_only=True, timeout=bad)
         with pytest.raises(TimeoutError):
             netguard.connect_pinned(("127.0.0.1", 11434), timeout=bad, local_only=True)
+
+
+_OFFLINE_STUB_HELPER = """\
+import json, socket, sys, time
+req = json.loads(sys.stdin.read())
+host = req["host"]
+port = req["port"]
+if host == "slow.lan":
+    time.sleep(60)
+elif host == "fast.lan":
+    out = {"entries": [[int(socket.AF_INET), int(socket.SOCK_STREAM), 6, "", ["127.0.0.1", port]]]}
+elif host == "missing.lan":
+    out = {"gaierror": [int(socket.EAI_NONAME), "name not known"]}
+elif host == "huge.lan":
+    sys.stdout.write("x" * (300 * 1024))
+    sys.exit(0)
+elif host == "crash.lan":
+    sys.exit(2)
+else:
+    out = {"entries": []}
+sys.stdout.write(json.dumps(out))
+"""
+
+
+def test_repeated_stalled_subprocess_lookups_reap_workers_and_never_exhaust_slots(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    """More than 16 timed-out lookups must reap every worker so later lookups still succeed."""
+    monkeypatch.setattr(netguard, "resolver", None)
+    monkeypatch.setattr(socket, "getaddrinfo", netguard._SYSTEM_GETADDRINFO)
+    monkeypatch.setattr(netguard, "_RESOLVER_HELPER", _OFFLINE_STUB_HELPER)
+
+    for _ in range(netguard._RESOLVE_MAX_SLOTS + 4):
+        with pytest.raises(TimeoutError, match="resolve deadline"):
+            netguard.validated_addresses("slow.lan", 11434, local_only=True, timeout=0.05)
+
+    assert netguard.validated_addresses("fast.lan", 11434, local_only=True, timeout=5.0) == ["127.0.0.1"]
+
+
+def test_subprocess_resolver_enforces_concurrency_cap_and_recovers_after_timeout(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    class TrackingSemaphore:
+        def __init__(self, limit: int) -> None:
+            self._sem = threading.BoundedSemaphore(limit)
+            self._lock = threading.Lock()
+            self._held = 0
+            self.limit = limit
+            self.full = threading.Event()
+
+        def acquire(self, blocking: bool = True) -> bool:
+            ok = self._sem.acquire(blocking=blocking)
+            if ok:
+                with self._lock:
+                    self._held += 1
+                    if self._held == self.limit:
+                        self.full.set()
+            return ok
+
+        def release(self) -> None:
+            with self._lock:
+                self._held -= 1
+            self._sem.release()
+
+    slots = TrackingSemaphore(2)
+    monkeypatch.setattr(netguard, "resolver", None)
+    monkeypatch.setattr(socket, "getaddrinfo", netguard._SYSTEM_GETADDRINFO)
+    monkeypatch.setattr(netguard, "_RESOLVER_HELPER", _OFFLINE_STUB_HELPER)
+    monkeypatch.setattr(netguard, "_RESOLVE_SLOTS", slots)
+
+    outcomes: list[BaseException] = []
+
+    def run_slow() -> None:
+        try:
+            netguard.validated_addresses("slow.lan", 11434, local_only=True, timeout=0.35)
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=run_slow) for _ in range(2)]
+    for t in threads:
+        t.start()
+
+    assert slots.full.wait(timeout=2.0), "expected both resolver slots to be acquired"
+    with pytest.raises(TimeoutError, match="too many pending name resolutions"):
+        netguard.validated_addresses("fast.lan", 11434, local_only=True, timeout=0.1)
+
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert len(outcomes) == 2 and all(isinstance(exc, TimeoutError) for exc in outcomes)
+    assert netguard.validated_addresses("fast.lan", 11434, local_only=True, timeout=5.0) == ["127.0.0.1"]
+
+
+def test_subprocess_resolver_cancels_on_expired_and_relays_errors_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, no_fd_leak: None
+) -> None:
+    monkeypatch.setattr(netguard, "resolver", None)
+    monkeypatch.setattr(socket, "getaddrinfo", netguard._SYSTEM_GETADDRINFO)
+    monkeypatch.setattr(netguard, "_RESOLVER_HELPER", _OFFLINE_STUB_HELPER)
+
+    flag = {"stop": False}
+
+    def trip() -> None:
+        time.sleep(0.08)
+        flag["stop"] = True
+
+    timer = threading.Thread(target=trip)
+    timer.start()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="resolve deadline"):
+        netguard.validated_addresses("slow.lan", 11434, local_only=True, timeout=5.0, expired=lambda: flag["stop"])
+    timer.join(timeout=2.0)
+    assert time.monotonic() - started < 2.0
+
+    with pytest.raises(socket.gaierror, match="name not known"):
+        netguard.validated_addresses("missing.lan", 11434, local_only=True, timeout=5.0)
+    with pytest.raises(OSError, match="exceeded limit"):
+        netguard.validated_addresses("huge.lan", 11434, local_only=True, timeout=5.0)
+    with pytest.raises(OSError, match="helper failed"):
+        netguard.validated_addresses("crash.lan", 11434, local_only=True, timeout=5.0)
+
+
+def test_real_subprocess_helper_resolves_loopback_and_rejects_invalid_hosts(no_fd_leak: None) -> None:
+    entries = netguard._resolve_subprocess(
+        "127.0.0.1",
+        11434,
+        wall_budget=5.0,
+        deadline=None,
+        clock=time.monotonic,
+        expired=None,
+    )
+    assert entries and entries[0][4][0] == "127.0.0.1"
+    with pytest.raises(ValueError, match="null"):
+        netguard._resolve_subprocess(
+            "bad\x00host",
+            11434,
+            wall_budget=5.0,
+            deadline=None,
+            clock=time.monotonic,
+            expired=None,
+        )
+    with pytest.raises(socket.gaierror, match="too long"):
+        netguard._resolve_subprocess(
+            "a" * (netguard._MAX_RESOLVE_HOST_BYTES + 1),
+            11434,
+            wall_budget=5.0,
+            deadline=None,
+            clock=time.monotonic,
+            expired=None,
+        )
