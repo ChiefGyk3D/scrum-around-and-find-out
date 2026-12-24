@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tier-2 Podman worker base image build, lint, test, read-only probe, Trivy scan,
+# and signed multi-arch release (SAFO #1231, Part of #1132).
+# Pull requests and branch pushes build, lint, test, and scan only; version tags v*
+# publish to GHCR with keyless Cosign signatures, SPDX SBOM, and SLSA provenance.
+name: Worker Container
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'packaging/podman/**'
+      - '.github/workflows/container-worker.yml'
+  pull_request:
+    paths:
+      - 'packaging/podman/**'
+      - '.github/workflows/container-worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  worker-base:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/container-release.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    with:
+      dockerfile: packaging/podman/Containerfile.worker-base
+      context: packaging/podman
+      platforms: linux/amd64,linux/arm64
+      image-name: safo-worker-base
+      push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+      hadolint: true
+      hadolint-args: "--failure-threshold warning"
+      require-non-root: true
+      probe-read-only: true
+      probe-command: "/usr/local/bin/python3 -I --version"
+      trivy: true
+      trivy-severity: "CRITICAL,HIGH"
+      trivy-exit-code: "1"
+      trivy-ignore-unfixed: true
+      sign: true
+      sbom: true
+      provenance: true
+      egress-policy: block
+      docker-test-command: |
+        set -euo pipefail
+        ep="$(docker inspect --format '{{json .Config.Entrypoint}}' "$IMAGE")"
+        if [ "$ep" != "null" ] && [ "$ep" != "[]" ]; then
+          echo "Expected empty ENTRYPOINT, got: $ep" >&2
+          exit 1
+        fi
+        user="$(docker inspect --format '{{.Config.User}}' "$IMAGE")"
+        if [ "$user" != "10001:10001" ]; then
+          echo "Expected USER 10001:10001, got: $user" >&2
+          exit 1
+        fi
+        docker run --rm \
+          --read-only \
+          --cap-drop=ALL \
+          --security-opt=no-new-privileges:true \
+          --network=none \
+          --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+          "$IMAGE" /bin/sh -eu -c '
+            test "$(id -u)" = "10001"
+            test "$(id -g)" = "10001"
+            test -d /work && test -d /workspace && test -d /run/safo && test -d /home/worker
+            /usr/local/bin/python3 -I --version
+            git --version
+            ruff --version
+            mypy --version
+            rg --version
+            for forbidden in sudo su ssh gpg gh curl wget pip pip3 pip3.12; do
+              if command -v "$forbidden" >/dev/null 2>&1; then
+                echo "Forbidden binary present: $forbidden" >&2
+                exit 1
+              fi
+            done
+            for py in /usr/local/bin/python3 /opt/venv/bin/python; do
+              if "$py" -I -m pip --version >/dev/null 2>&1; then
+                echo "Forbidden pip module present in $py" >&2
+                exit 1
+              fi
+              if "$py" -I -m ensurepip --version >/dev/null 2>&1; then
+                echo "Forbidden ensurepip module present in $py" >&2
+                exit 1
+              fi
+            done
+          '
+        suid="$(docker run --rm \
+          --user 0:0 \
+          --read-only \
+          --cap-drop=ALL \
+          --cap-add=DAC_READ_SEARCH \
+          --security-opt=no-new-privileges:true \
+          --network=none \
+          "$IMAGE" /usr/bin/find / -xdev -perm /6000 -type f)"
+        if [ -n "$suid" ]; then
+          echo "Unexpected setuid/setgid binaries: $suid" >&2
+          exit 1
+        fi
