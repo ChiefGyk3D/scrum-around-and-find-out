@@ -118,6 +118,15 @@ BROKER_DOC_NAMES = {
 EXEMPTION_DOCS = ("docs/exemptions.md",)
 EXEMPTION_DOC_NAMES = {"exemptions.state", "exemptions.bak"}
 
+# OWASP Threat Dragon v2 cell `data.type` and diagram `thumbnail` identifiers scoped strictly to exact
+# property lines in the Podman Threat Dragon JSON file (never suppressed in free text or other keys).
+THREAT_DRAGON_DOCS = ("docs/threat-models/podman-worker-isolation.json",)
+THREAT_DRAGON_NAMES = {"tm.actor", "tm.process", "tm.store", "tm.boundarybox", "tm.flow"}
+THREAT_DRAGON_TYPE_LINE = re.compile(r'^[ \t]*"type":[ \t]*"tm\.(?:Actor|Process|Store|BoundaryBox|Flow)",?[ \t]*$')
+THREAT_DRAGON_THUMBNAIL_LINE = re.compile(
+    r'^[ \t]*"thumbnail":[ \t]*"\./public/content/images/thumbnail\.[a-z]+\.jpg",?[ \t]*$'
+)
+
 ALLOWED_HOSTS = {
     "github.com",
     "api.github.com",
@@ -187,14 +196,31 @@ def findings(text: str, name: str = "") -> list[str]:
     for m in EMAIL.finditer(text):
         if m.group(0).rpartition("@")[2].lower() not in ALLOWED_EMAIL_DOMAINS:
             record("e-mail address", m.start())
+    lines = text.splitlines()
     for m in HOST.finditer(text):
         host = m.group(0).lower()
+        line_idx = text.count("\n", 0, m.start())
+        is_td_type_line = (
+            name in THREAT_DRAGON_DOCS
+            and host in THREAT_DRAGON_NAMES
+            and line_idx < len(lines)
+            and THREAT_DRAGON_TYPE_LINE.fullmatch(lines[line_idx]) is not None
+        )
+        is_td_thumb_line = (
+            name in THREAT_DRAGON_DOCS
+            and host.startswith("thumbnail.")
+            and host.endswith(".jpg")
+            and line_idx < len(lines)
+            and THREAT_DRAGON_THUMBNAIL_LINE.fullmatch(lines[line_idx]) is not None
+        )
         if (
             host not in ALLOWED_HOSTS
             and host not in DOCUMENT_KEYS
             and not (name == "docs/key-approval-recovery.md" and host in {"docs.yubico.com", "yk5-apps-fido.html"})
             and not (name in BROKER_DOCS and host in BROKER_DOC_NAMES)
             and not (name in EXEMPTION_DOCS and host in EXEMPTION_DOC_NAMES)
+            and not is_td_type_line
+            and not is_td_thumb_line
             and host.rsplit(".", 1)[-1] not in FILE_SUFFIXES
         ):
             record("hostname", m.start())

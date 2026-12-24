@@ -108,13 +108,13 @@ def test_invalid_policy_dispatch_matrix(
     assert hooks.decide(verdict, mode) == ("allow" if model == "sonnet" else "deny")
 
 
-def test_watchdog_prefix_classification() -> None:
+def test_watchdog_unparsed_prefixes() -> None:
     from safo.modes import hooks as guard
 
-    assert guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"opus"}}')
-    assert guard.watchdog_potential(b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}')
-    assert not guard.watchdog_potential(b'{"tool_name":"Bash"}')
-    assert guard.watchdog_potential(b"{")
+    assert guard.watchdog_potential(guard.Run(raw_prefix=b'{"tool_name":"Agent","tool_input":{"model":"opus"}}'))
+    assert guard.watchdog_potential(guard.Run(raw_prefix=b'{"tool_name":"Agent","tool_input":{"model":"sonnet"}}'))
+    assert guard.watchdog_potential(guard.Run(raw_prefix=b'{"tool_name":"Bash"}'))
+    assert guard.watchdog_potential(guard.Run(raw_prefix=b"{"))
 
 
 @pytest.mark.parametrize(
@@ -136,6 +136,7 @@ def test_watchdog_stalled_guard(tool: str, model: str, denied: bool, monkeypatch
     out = io.StringIO()
     ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC))
     run = guard.Run(raw_prefix=json.dumps({"tool_name": tool, "tool_input": {"model": model}}).encode())
+    run.parsed_non_agent = tool == "Bash"
     monkeypatch.setattr(guard, "GUARD_TIMEOUT_SECONDS", 0.5)
     exit_codes: list[int] = []
 

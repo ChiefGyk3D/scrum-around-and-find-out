@@ -106,3 +106,15 @@ after the scan. Keep the worktree and its parents under exclusive control.
 
 Podman CLI behavior verified against local `podman info` and `podman run`
 manual pages (`podman-info(1)` and `podman-run(1)`) on December 16, 2026.
+
+## Stage 2 threat model and architecture
+
+Stage 2A (issue `#1227`, Part of `#1132`) documents the living OWASP Threat
+Dragon v2 threat model and implementation specification for Phases 2B-2D
+(hardened OCI image, host auth and egress broker, and opt-in `--backend podman`
+runner wiring):
+
+- [Tier-2 Podman worker isolation threat model](podman-threat-model.md)
+  (machine-readable Threat Dragon v2 JSON:
+  [docs/threat-models/podman-worker-isolation.json](https://github.com/ChiefGyk3D/scrum-around-and-find-out/blob/main/docs/threat-models/podman-worker-isolation.json))
+- [Tier-2 Podman Stage 2 architecture specification](podman-stage2-architecture.md)

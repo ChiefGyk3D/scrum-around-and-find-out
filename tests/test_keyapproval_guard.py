@@ -458,16 +458,41 @@ def test_store_lock_contention_is_bounded(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "count,floor,denied", [(0, "none", False), (1, "none", True), (0, "key", True), (0, "invalid", True)]
 )
-def test_failsafe_unreadable_agents(count: int, floor: str, denied: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    from safo.modes import hooks as mode_hooks
-
-    def unreadable(*args: object) -> None:
-        raise OSError("unreadable")
-
-    monkeypatch.setattr(mode_hooks, "load_agents_for", unreadable)
+def test_failsafe_missing_defaults(
+    tmp_path: Path, count: int, floor: str, denied: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: count)
     monkeypatch.setattr(hooks, "approval_policy", lambda: (floor, frozenset()))
-    assert (mode_hooks.failsafe_deny(b'{"tool_name":"Agent"}', {}) is not None) is denied
+    assert guard_defaults.oversize_gate(b"", {"HOME": str(tmp_path)}) is denied
+
+
+@pytest.mark.parametrize(
+    "filename,variable", [("agents.yaml", "SAFO_AGENTS"), ("agents.local.yaml", "SAFO_AGENTS_LOCAL")]
+)
+@pytest.mark.parametrize(
+    "case", ["oversize", "unreadable", "invalid", "ambiguous", "explicit-missing", "key", "at-limit"]
+)
+def test_failsafe_agents_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, variable: str, case: str
+) -> None:
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("none", frozenset()))
+    env = {"HOME": str(tmp_path)}
+    path = tmp_path / ".config" / "safo" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if case == "explicit-missing":
+        env[variable] = str(path)
+    elif case == "unreadable":
+        path.mkdir()
+    elif case == "invalid":
+        path.write_text("hooks: [")
+    elif case == "ambiguous":
+        path.write_text("hooks: {approval_method: null}")
+    elif case == "key":
+        path.write_text("hooks: {approval_method: key}")
+    else:
+        path.write_bytes(b"hooks: {approval_method: token}".ljust(65_537 if case == "oversize" else 65_536))
+    assert guard_defaults.oversize_gate(b"", env) is (case != "at-limit")
 
 
 @pytest.mark.parametrize(
@@ -476,9 +501,10 @@ def test_failsafe_unreadable_agents(count: int, floor: str, denied: bool, monkey
         (b'"tool_name":"Agent"', "key", "none", True),
         (b'"tool_name":"Task"', "key", "none", True),
         (b'"other":"Agent"', "key", "none", True),
-        (b'"tool_name":"Bash"', "key", "none", False),
+        (b'"tool_name":"Bash"', "key", "none", True),
         (b'"tool_name":"Agent"', "token", "none", False),
         (b'"tool_name":"Agent"', "token", "invalid", True),
+        (b'"tool_name":"Bash"', "token", "token", False),
     ],
 )
 def test_oversize_gate(tool: bytes, method: str, floor: str, expected: bool, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -505,7 +531,7 @@ def test_oversize_gate(tool: bytes, method: str, floor: str, expected: bool, mon
         ("Agent", "key", "none", True),
         ("Task", "key", "none", True),
         (None, "key", "none", True),
-        ("Bash", "key", "none", False),
+        ("Bash", "key", "none", True),
         ("Agent", "token", "none", False),
         ("Agent", "token", "invalid", True),
     ],
@@ -679,6 +705,7 @@ def test_failed_decision_delivery_blocks_only_potential_dispatches(monkeypatch: 
 
         def decide(ctx: LocalContext, args: argparse.Namespace, begun: float, run: guard.Run, tool: str = tool) -> None:
             run.raw_prefix = json.dumps({"tool_name": tool}).encode()
+            run.parsed_non_agent = tool == "Bash"
             guard.emit(ctx, run, {"hookSpecificOutput": {"permissionDecision": "allow" if tool == "Bash" else "deny"}})
 
         monkeypatch.setattr(guard, "guard", decide)
@@ -738,7 +765,7 @@ def test_watchdog_loses_emission_race(monkeypatch: pytest.MonkeyPatch) -> None:
     finished = threading.Event()
     exits: list[int] = []
 
-    def claim(prefix: bytes) -> bool:
+    def claim(run: guard.Run) -> bool:
         run.attempted = True
         return True
 
@@ -763,7 +790,17 @@ def test_watchdog_loses_emission_race(monkeypatch: pytest.MonkeyPatch) -> None:
     assert out.getvalue() == err.getvalue() == ""
 
 
-def test_watchdog_delivered_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_watchdog_requires_complete_non_agent_event() -> None:
+    from safo.modes import hooks as guard
+
+    run = guard.Run(raw_prefix=b'{"tool_name":"Bash"}'.ljust(4096))
+    assert guard.watchdog_potential(run)
+    run.parsed_non_agent = True
+    assert not guard.watchdog_potential(run)
+
+
+@pytest.mark.parametrize("prefix", [b'{"tool_name":"Agent"}', b'{"tool_name":"Bash"}'.ljust(4096)])
+def test_watchdog_delivered_exits_zero(monkeypatch: pytest.MonkeyPatch, prefix: bytes) -> None:
     import datetime as dt
     import io
     import threading
@@ -774,7 +811,7 @@ def test_watchdog_delivered_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:
 
     out = io.StringIO()
     ctx = LocalContext(out, {}, dt.datetime.now(dt.UTC), err=io.StringIO())
-    run = guard.Run(decide_by=time.monotonic() + 0.2, raw_prefix=b'{"tool_name":"Agent"}')
+    run = guard.Run(decide_by=time.monotonic() + 0.2, raw_prefix=prefix)
     finished = threading.Event()
     exits: list[int] = []
 
@@ -907,3 +944,66 @@ def test_signing_guard_blocks_real_key_and_allows_temporary_key(
     assert geminisign.sign(str(key), b"test", geminisign.MODEL_APPROVAL_NAMESPACE, {}).startswith(
         "-----BEGIN SSH SIGNATURE-----"
     )
+
+
+@pytest.mark.parametrize("error", [TimeoutError, OSError])
+@pytest.mark.parametrize("policy", ["floor", "enrolled", "configured"])
+def test_failsafe_unparsed_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception], policy: str
+) -> None:
+    import json
+
+    from hooksdata import hooks as run_hook
+
+    def fail_parse(raw: bytes) -> None:
+        raise error
+
+    monkeypatch.setattr(guard_defaults, "loads", fail_parse)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key" if policy == "floor" else "none", frozenset()))
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: int(policy == "enrolled"))
+    monkeypatch.setattr(guard_defaults, "failsafe_configured_key", lambda env: policy == "configured")
+    event = '{"tool_name":"Bash",' + " " * 4096 + '"tool_name":"Agent"}'
+    code, out, _ = run_hook("guard", home=tmp_path, stdin=event)
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("failure", [guard_defaults.ApprovalUnavailable, TimeoutError])
+@pytest.mark.parametrize("stage", ["log_record", "guard_output", "decode"])
+def test_approval_unavailable_failsafe_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception], stage: str
+) -> None:
+    from hooksdata import hooks as run_hook
+
+    def unavailable(*args: object) -> None:
+        raise failure
+
+    def broken(*args: object) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(guard_defaults, "guard", unavailable)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
+    monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
+    if stage == "decode":
+        monkeypatch.setattr(guard_defaults, "guard_output", lambda *args: "{")
+    else:
+        monkeypatch.setattr(guard_defaults, stage, broken)
+    code, out, _ = run_hook("guard", home=tmp_path)
+    assert code == 2
+    assert out == ""
+
+
+def test_failsafe_parsed_bash_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from hooksdata import hooks as run_hook
+
+    def timeout(*args: object) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(guard_defaults, "shell_vendor_check", timeout)
+    monkeypatch.setattr(hooks, "approval_policy", lambda: ("key", frozenset()))
+    code, out, _ = run_hook("guard", home=tmp_path, stdin='{"tool_name":"Bash","tool_input":{"command":"true"}}')
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert code == 0 and "timeout" in decision["additionalContext"]
+    assert "permissionDecision" not in decision

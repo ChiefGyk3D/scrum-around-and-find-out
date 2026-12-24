@@ -28,6 +28,8 @@ from safo.envelope import (
 )
 
 # Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
+# The swarm comments below refer to older coordination rules. Neither send_message nor
+# manage_subagents kill qualifies as read-only under the current policy.
 READ_ONLY_TOOLS = (
     "read_file",
     "view_file",
@@ -42,10 +44,6 @@ READ_ONLY_TOOLS = (
     "read_url_content",
     "update_steps",
     "ask_question",
-    "manage_subagents",
-    "define_subagent",
-    "send_message",
-    "schedule",
 )
 
 # Native swarm observation and messaging tools, read-only like send_message. Malformed args (present but not an
@@ -321,6 +319,39 @@ WRITE_TOOLS = (
 
 WRITE_PATH_KEYS = ("Path", "TargetFile", "path", "file_path")
 
+MCP_READ_ONLY_TOOLS = (
+    "mcp__basic-memory__bm_project_list",
+    "mcp__basic-memory__bm_list",
+    "mcp__basic-memory__bm_read",
+    "mcp__basic-memory__bm_search",
+    "mcp__basic-memory__bm_recent",
+    "mcp__basic-memory__bm_context",
+    "mcp__basic-memory__read_note",
+    "mcp__basic-memory__search_notes",
+    "mcp__basic-memory__recent_activity",
+    "mcp__basic-memory__list_directory",
+    "mcp__basic-memory__list_memory_projects",
+    "mcp__basic-memory__build_context",
+    "mcp__basic-memory__read_content",
+    "mcp__basic-memory__view_note",
+)
+
+MCP_WRITE_TOOLS = (
+    "mcp__basic-memory__bm_write",
+    "mcp__basic-memory__bm_edit",
+    "mcp__basic-memory__bm_move",
+    "mcp__basic-memory__bm_delete",
+    "mcp__basic-memory__bm_canvas",
+    "mcp__basic-memory__canvas",
+    "mcp__basic-memory__write_note",
+    "mcp__basic-memory__edit_note",
+    "mcp__basic-memory__move_note",
+    "mcp__basic-memory__delete_note",
+    "mcp__basic-memory__sync_changes",
+)
+
+MCP_WRITE_PATH_KEYS = ("path", "file_path", "identifier", "destination_path", "folder")
+
 
 def _role(env: Mapping[str, str]) -> tuple[Role, Source]:
     if env.get("SAFO_ENVELOPE_VERSION", "1") != "1":
@@ -458,6 +489,10 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
     if not isinstance(tool_call, dict):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     tool = tool_call.get("name")
+    if "name" not in tool_call and tool_call.get("mcp_server") == "basic-memory":
+        mcp_tool = tool_call.get("mcp_tool")
+        if isinstance(mcp_tool, str):
+            tool = f"mcp__basic-memory__{mcp_tool}"
     if not isinstance(tool, str):
         return Action(event="pre_action", kind="unknown", cwd=cwd)
     args = tool_call.get("args")
@@ -481,8 +516,9 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
 
     if tool == "run_command":
         return Action(event="pre_action", kind="shell", cwd=cwd, command=string(args.get("CommandLine")))
-    if tool in WRITE_TOOLS:
-        paths = tuple(path for key in WRITE_PATH_KEYS if isinstance(path := args.get(key), str))
+    if tool in WRITE_TOOLS or tool in MCP_WRITE_TOOLS:
+        keys = MCP_WRITE_PATH_KEYS if tool in MCP_WRITE_TOOLS else WRITE_PATH_KEYS
+        paths = tuple(path for key in keys if isinstance(path := args.get(key), str))
         return Action(event="pre_action", kind="file_write", cwd=cwd, paths=paths)
     if tool == "invoke_subagent":
         return Action(
@@ -493,15 +529,11 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
             dispatch_model=_invoke_model(args.get("Model"), host_model),
             dispatch_agent_type=string(args.get("TypeName")),
         )
-    if tool == "define_subagent":
-        if args_malformed:
-            return Action(event="pre_action", kind="unknown", cwd=cwd)
-        name = args.get("Name")
-        if name is not None and (
-            not isinstance(name, str) or not name.isascii() or name.strip().lower() in ("research", "explore")
-        ):
-            return Action(event="pre_action", kind="unknown", cwd=cwd)
-        return Action(event="pre_action", kind="read_only", cwd=cwd)
-    if tool in READ_ONLY_TOOLS or (tool == "manage_task" and args.get("Action") in ("list", "status", "kill")):
+    if (
+        tool in READ_ONLY_TOOLS
+        or tool in MCP_READ_ONLY_TOOLS
+        or (tool == "manage_task" and args.get("Action") in ("list", "status"))
+        or (tool == "manage_subagents" and args.get("Action") == "list")
+    ):
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     return Action(event="pre_action", kind="unknown", cwd=cwd)
