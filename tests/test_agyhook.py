@@ -558,15 +558,11 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
         "read_url_content",
         "update_steps",
         "ask_question",
-        "manage_subagents",
-        "define_subagent",
-        "send_message",
-        "schedule",
     ):
         proc = run_shim(argv, json.dumps(pre_tool_payload(tool, {})))
         assert parse_out(proc) == {"decision": "allow"}, tool
         assert proc.stderr == b""
-    for value in ("list", "status", "kill"):
+    for value in ("list", "status"):
         proc = run_shim(argv, json.dumps(pre_tool_payload("manage_task", {"Action": value})))
         assert parse_out(proc) == {"decision": "allow"}, value
         assert proc.stderr == b""
@@ -578,7 +574,17 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     )
     unmapped_argv = ["--event", "pre-tool", "--silent-allow", "--", str(allow_all)]
     denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
-    for tool_name in ("run_workflow", "swarm", "web_fetch", "curl", "BrandNewTool"):
+    for tool_name in (
+        "run_workflow",
+        "swarm",
+        "web_fetch",
+        "curl",
+        "BrandNewTool",
+        "manage_subagents",
+        "define_subagent",
+        "send_message",
+        "schedule",
+    ):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload(tool_name, {}))))
         assert out == denied, tool_name
     focus = pre_tool_payload("update_focus", {})
@@ -591,7 +597,7 @@ def test_pre_tool_unmapped_tool_denied_and_read_only_allowed_without_inner_guard
     assert parse_out(run_shim(unmapped_argv, json.dumps(focus))) == denied
     del focus["toolCall"]["args"]
     assert parse_out(run_shim(unmapped_argv, json.dumps(focus))) == denied
-    for args in ({}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
+    for args in ({}, {"Action": "kill"}, {"Action": "send_input"}, {"Action": "other"}, {"Action": ["list"]}):
         out = parse_out(run_shim(unmapped_argv, json.dumps(pre_tool_payload("manage_task", args))))
         assert out == denied, args
 
@@ -1813,6 +1819,23 @@ def test_stop_continue_and_allow_translation(tmp_path: Path) -> None:
         )
         == {}
     )
+
+
+def test_pre_tool_basic_memory_read_allowed_and_writes_denied(tmp_path: Path) -> None:
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(tmp_path / "never-called-guard")]
+    read = pre_tool_payload("mcp__basic-memory__read_note", {"identifier": "notes/a"})
+    assert parse_out(run_shim(argv, json.dumps(read))) == {"decision": "allow"}
+
+    for args, reason in (
+        ({"path": "notes/a"}, "unmapped write tool"),
+        ({}, "ambiguous write target paths"),
+        ({"path": "notes/a", "file_path": "notes/b"}, "ambiguous write target paths"),
+    ):
+        write = pre_tool_payload("mcp__basic-memory__write_note", args)
+        assert parse_out(run_shim(argv, json.dumps(write))) == {
+            "decision": "deny",
+            "reason": f"safo-agy-hook fail-closed: {reason}",
+        }
 
 
 def test_reason_sanitization_caps_length_and_preserves_valid_json_with_double_colons(tmp_path: Path) -> None:

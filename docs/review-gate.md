@@ -6,7 +6,11 @@ such as `--base release` or `-B release`, the gate checks `origin/release`
 first and falls back to the local branch. Pass the same `--base release` to
 both commands below. Without a base flag, the gate requires `origin/HEAD` to
 point to `origin/main`. Missing or indeterminate defaults block clearance.
-Keep local references current. The gate never fetches.
+Literal `--head` / `-H` is allowed only when it matches the checked-out local
+branch (detached HEAD or mismatch denies). Literal `--repo` / `-R` is allowed
+only in `owner/repo` form when every `origin` remote `url` and `pushurl`
+matches `github.com/owner/repo` (missing `origin`, mismatch, or `GH_HOST`
+denies). Keep local references current. The gate never fetches.
 
 ## Record and check
 
@@ -28,8 +32,13 @@ it must match HEAD even for a tree binding. It never replaces the report
 line. Recording and checking both verify the binding.
 
 Use the findings table from the review protocol. An empty table has a header
-and separator. Finish with these three lines, substituting the actual coverage
-and stop rule.
+and separator, optionally followed by one literal empty-table sentinel (`None`,
+`None.`, `No findings.`, `No open findings.`) or one placeholder empty row
+(`| No findings. | ... |`, `| None | - | ... |`) when zero finding rows were
+parsed. Free-form prose before or after the table is refused so unparsed
+findings cannot bypass the gate; put concise class notes on the `COVERED:`
+line. Finish with these three lines, substituting the actual coverage and stop
+rule.
 
 ```text
 Reviewed-Commit: SHA
