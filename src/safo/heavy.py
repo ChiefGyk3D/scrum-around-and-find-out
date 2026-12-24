@@ -79,6 +79,9 @@ MAX_PRUNE_HOURS = 87_600.0
 MAX_GIT_FILE_BYTES = 4096
 MANAGED_MARKER_NAME = "safo-suite-managed"
 MAX_MANAGED_MARKER_BYTES = 256
+MAX_SIZE_SCAN_ENTRIES = 50_000
+MAX_SIZE_SCAN_BYTES = 16 * 1024 * 1024 * 1024
+MAX_SIZE_SCAN_SECONDS = 5.0
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _BACKEND = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
@@ -1328,12 +1331,33 @@ def _active_pids_using(target: Path) -> list[int]:
     return sorted(active)
 
 
-def _dir_size_bytes(path: Path) -> int:
-    """Measure regular-file bytes under `path` without following symlinks or double-counting hardlinks."""
+def _dir_size_bytes(
+    path: Path,
+    *,
+    max_entries: int | None = None,
+    max_bytes: int | None = None,
+    max_seconds: float | None = None,
+) -> int | None:
+    """Measure regular-file bytes under `path` without following symlinks or double-counting hardlinks.
+
+    Returns None when the bounded entry, byte, or wall-time budget is exceeded so one oversized directory
+    cannot stall or exhaust memory during `safo-suite prune`.
+    """
+    entry_limit = MAX_SIZE_SCAN_ENTRIES if max_entries is None else max_entries
+    byte_limit = MAX_SIZE_SCAN_BYTES if max_bytes is None else max_bytes
+    time_limit = MAX_SIZE_SCAN_SECONDS if max_seconds is None else max_seconds
     total = 0
+    entries = 0
+    deadline = time.monotonic() + time_limit
     seen: set[tuple[int, int]] = set()
-    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        entries += len(dirnames)
+        if entries > entry_limit or time.monotonic() > deadline:
+            return None
         for name in filenames:
+            entries += 1
+            if entries > entry_limit or time.monotonic() > deadline:
+                return None
             try:
                 st = os.lstat(os.path.join(dirpath, name))
             except OSError:
@@ -1343,6 +1367,8 @@ def _dir_size_bytes(path: Path) -> int:
                 if key not in seen:
                     seen.add(key)
                     total += st.st_size
+                    if total > byte_limit:
+                        return None
     return total
 
 
@@ -1353,6 +1379,10 @@ def _format_bytes(size: int) -> str:
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024.0
     return f"{size} B"  # pragma: no cover
+
+
+def _format_optional_bytes(size: int | None) -> str:
+    return _format_bytes(size) if size is not None else "size unavailable (scan limit reached)"
 
 
 def _remove_managed_checkout(worktree: Path, checkout: Path, root_real: Path) -> bool:
@@ -1648,8 +1678,10 @@ def run_prune(args: argparse.Namespace) -> int:
     removed = 0
     skipped = 0
     reclaimed = 0
+    reclaimed_partial = False
     unmanaged = 0
     unmanaged_bytes = 0
+    unmanaged_partial = False
 
     with os.scandir(root_real) as it:
         entries = sorted(it, key=lambda e: e.name)
@@ -1727,10 +1759,13 @@ def run_prune(args: argparse.Namespace) -> int:
                 size = _dir_size_bytes(entry_path)
                 skipped += 1
                 unmanaged += 1
-                unmanaged_bytes += size
+                if size is None:
+                    unmanaged_partial = True
+                else:
+                    unmanaged_bytes += size
                 say(
                     f"prune: skip {entry_path} (not a verified managed suite checkout) "
-                    f"[{_format_bytes(size)}, age {age_hours:.2f}h]"
+                    f"[{_format_optional_bytes(size)}, age {age_hours:.2f}h]"
                 )
                 continue
             pids = _active_pids_using(entry_path)
@@ -1746,8 +1781,13 @@ def run_prune(args: argparse.Namespace) -> int:
             size = _dir_size_bytes(entry_path)
             if args.dry_run:
                 removed += 1
-                reclaimed += size
-                say(f"prune (dry-run): would remove {entry_path} ({_format_bytes(size)}, age {age_hours:.2f}h)")
+                if size is None:
+                    reclaimed_partial = True
+                else:
+                    reclaimed += size
+                say(
+                    f"prune (dry-run): would remove {entry_path} ({_format_optional_bytes(size)}, age {age_hours:.2f}h)"
+                )
             else:
                 try:
                     done = safegit.run(
@@ -1770,8 +1810,11 @@ def run_prune(args: argparse.Namespace) -> int:
                     continue
                 affected_repos.add(repo_cwd)
                 removed += 1
-                reclaimed += size
-                say(f"prune: removed {entry_path} ({_format_bytes(size)})")
+                if size is None:
+                    reclaimed_partial = True
+                else:
+                    reclaimed += size
+                say(f"prune: removed {entry_path} ({_format_optional_bytes(size)})")
         finally:
             if lock_fd is not None:
                 with contextlib.suppress(OSError):
@@ -1784,16 +1827,21 @@ def run_prune(args: argparse.Namespace) -> int:
             with contextlib.suppress(gitconfig.GitConfigRefused, safegit.GitUnavailable, OSError):
                 safegit.run(repo_cwd, "worktree", "prune", timeout=GIT_TIMEOUT, text=True, user_config=True)
 
+    reclaimed_label = (
+        f"at least {_format_bytes(reclaimed)} (scan limit reached)" if reclaimed_partial else _format_bytes(reclaimed)
+    )
     if args.dry_run:
-        say(
-            f"prune (dry-run): would remove {removed} suite worktree(s), "
-            f"reclaim {_format_bytes(reclaimed)}; skipped {skipped}"
-        )
+        say(f"prune (dry-run): would remove {removed} suite worktree(s), reclaim {reclaimed_label}; skipped {skipped}")
     else:
-        say(f"prune: removed {removed} suite worktree(s), reclaimed {_format_bytes(reclaimed)}; skipped {skipped}")
+        say(f"prune: removed {removed} suite worktree(s), reclaimed {reclaimed_label}; skipped {skipped}")
     if unmanaged > 0:
+        unmanaged_label = (
+            f"at least {_format_bytes(unmanaged_bytes)} (scan limit reached)"
+            if unmanaged_partial
+            else _format_bytes(unmanaged_bytes)
+        )
         say(
-            f"prune: {unmanaged} unmarked suite-* worktree(s) ({_format_bytes(unmanaged_bytes)}) left untouched "
+            f"prune: {unmanaged} unmarked suite-* worktree(s) ({unmanaged_label}) left untouched "
             "(pre-marker or manual; never deleted on a guess; inspect and remove explicitly with git worktree remove)"
         )
     return EXIT_OK

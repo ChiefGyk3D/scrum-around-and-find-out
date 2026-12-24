@@ -505,11 +505,34 @@ class Client:
             raise ApiError(f"GitHub rejected {op}: {message}", scrubbed_errors, scrubbed_data)
         raise ApiError(f"GitHub kept failing {op}")  # pragma: no cover - the loop always returns or raises
 
-    def _uses_proxy(self) -> bool:
+    def _proxy_url(self) -> str | None:
+        """Resolved proxy URL for this client's scheme (honoring ALL_PROXY), or None when direct/bypassed."""
         proxies = {k.lower(): v for k, v in urllib.request.getproxies().items()}
-        if not (proxies.get(self._scheme) or proxies.get("all")):
-            return False
-        return not urllib.request.proxy_bypass(self._netloc)
+        proxy_url = proxies.get(self._scheme) or proxies.get("all")
+        if not proxy_url or urllib.request.proxy_bypass(self._netloc):
+            return None
+        if _CTRL.search(proxy_url):
+            raise ConfigError("configured proxy URL contains control characters")
+        if "://" in proxy_url:
+            parts = urllib.parse.urlsplit(proxy_url)
+            scheme = parts.scheme.lower()
+            if scheme != "http":
+                raise ConfigError(
+                    f"configured proxy scheme {scheme!r} is not supported; only http proxies are supported"
+                )
+        else:
+            proxy_url = f"http://{proxy_url}"
+            parts = urllib.parse.urlsplit(proxy_url)
+        try:
+            _ = parts.port
+        except ValueError:
+            raise ConfigError("configured proxy URL has an invalid port") from None
+        if not parts.hostname:
+            raise ConfigError("configured proxy URL must name a host")
+        return proxy_url
+
+    def _uses_proxy(self) -> bool:
+        return self._proxy_url() is not None
 
     def _new_conn(self, state: _Connected) -> http.client.HTTPConnection:
         if self._scheme == "https":
@@ -598,7 +621,8 @@ class Client:
 
     def _post(self, payload: bytes, *, reuse_connection: bool = False) -> tuple[int, Mapping[str, str], bytes]:
         """One POST. A transport failure is raised as _Transport, saying whether any byte was sent."""
-        if reuse_connection and not self._uses_proxy():
+        proxy_url = self._proxy_url()
+        if reuse_connection and proxy_url is None:
             return self._post_pooled(payload)
         request = urllib.request.Request(  # noqa: S310 - _check_url allows https or loopback only
             self._url,
@@ -611,7 +635,10 @@ class Client:
             },
         )
         connected = _Connected()
-        opener = urllib.request.build_opener(_NoRedirect, _http_handler(connected), _https_handler(connected))
+        proxy_handler = urllib.request.ProxyHandler({self._scheme: proxy_url} if proxy_url is not None else {})
+        opener = urllib.request.build_opener(
+            proxy_handler, _NoRedirect, _http_handler(connected), _https_handler(connected)
+        )
         try:
             try:
                 response = opener.open(request, timeout=self._timeout)

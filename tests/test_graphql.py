@@ -899,10 +899,14 @@ def test_graphql_error_redacts_bearer_token(fake: FakeGitHub, kind: str, expecte
 
 
 @pytest.mark.parametrize("env_key", ["ALL_PROXY", "all_proxy"])
-def test_uses_proxy_honors_all_proxy_and_skips_direct_pool(
-    fake: FakeGitHub, monkeypatch: pytest.MonkeyPatch, env_key: str
+def test_all_proxy_routes_https_and_http_requests_through_proxy_and_respects_no_proxy(
+    monkeypatch: pytest.MonkeyPatch, env_key: str
 ) -> None:
-    """ALL_PROXY / all_proxy must disable the direct keep-alive pool unless bypassed by NO_PROXY."""
+    """ALL_PROXY / all_proxy must actively route HTTPS and HTTP requests through the proxy, not bypass it."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     proxy_vars = (
         "HTTP_PROXY",
         "http_proxy",
@@ -915,24 +919,112 @@ def test_uses_proxy_honors_all_proxy_and_skips_direct_pool(
     )
     for name in proxy_vars:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(env_key, "http://proxy.example:8080")
 
-    remote = Client("t", "https://api.github.com/graphql", sleep=lambda _s: None)
-    assert remote._uses_proxy() is True
+    # 1. Verify an HTTPS request with only ALL_PROXY sends CONNECT to the proxy instead of going direct.
+    connect_lines: list[bytes] = []
+    connect_srv = socket.socket()
+    connect_srv.bind(("127.0.0.1", 0))
+    connect_srv.listen(2)
+    connect_port = connect_srv.getsockname()[1]
+
+    def accept_connect() -> None:
+        conn, _ = connect_srv.accept()
+        try:
+            connect_lines.append(conn.recv(4096))
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        finally:
+            conn.close()
+
+    t_connect = threading.Thread(target=accept_connect, daemon=True)
+    t_connect.start()
+    monkeypatch.setenv(env_key, f"http://127.0.0.1:{connect_port}")
+    try:
+        remote = Client("ghp_SECRET", "https://api.github.com/graphql", sleep=lambda _s: None, max_attempts=1)
+        assert remote._uses_proxy() is True
+        with pytest.raises(ApiError, match="could not reach GitHub"):
+            remote.execute(META, VARS)
+    finally:
+        t_connect.join(timeout=5)
+        connect_srv.close()
+    assert connect_lines and connect_lines[0].startswith(b"CONNECT api.github.com:443 HTTP/1.1")
+
     monkeypatch.setenv("NO_PROXY", "api.github.com")
     assert remote._uses_proxy() is False
     monkeypatch.delenv("NO_PROXY", raising=False)
 
-    world(fake)
-    with Client(fake.token, fake.url, sleep=lambda _s: None) as c:
-        assert c._uses_proxy() is True
+    # 2. Verify an HTTP loopback query with only ALL_PROXY hits the proxy server and skips the direct pool.
+    proxied_targets: list[str] = []
 
-        def fail_if_pooled(_payload: bytes) -> Any:
-            raise AssertionError("direct keep-alive pool must not bypass ALL_PROXY")
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            proxied_targets.append(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps({"data": {"organization": {"projectV2": {"title": "ViaProxy"}}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-        monkeypatch.setattr(c, "_post_pooled", fail_if_pooled)
-        assert c.execute(META, VARS)["organization"]["projectV2"]["title"] == "Board"
-        assert len(c._pool) == 0
+        def log_message(self, format: str, *args: Any) -> None:
+            return
 
-        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-        assert c._uses_proxy() is False
+    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    t_proxy = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t_proxy.start()
+    monkeypatch.setenv(env_key, f"http://127.0.0.1:{proxy_srv.server_address[1]}")
+    try:
+        # Unreachable target port proves the request was answered by the proxy, not directly.
+        with Client("t", "http://127.0.0.1:9/graphql", sleep=lambda _s: None, max_attempts=1) as c:
+            assert c._uses_proxy() is True
+
+            def fail_if_pooled(_payload: bytes) -> Any:
+                raise AssertionError("direct keep-alive pool must not bypass ALL_PROXY")
+
+            monkeypatch.setattr(c, "_post_pooled", fail_if_pooled)
+            assert c.execute(META, VARS)["organization"]["projectV2"]["title"] == "ViaProxy"
+            assert len(c._pool) == 0
+            assert proxied_targets == ["http://127.0.0.1:9/graphql"]
+
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+            assert c._uses_proxy() is False
+    finally:
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        t_proxy.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "bad_proxy",
+    [
+        "socks5://user:supersecret@127.0.0.1:1080",
+        "socks5h://127.0.0.1:1080",
+        "https://proxy.example:8443",
+        "ftp://proxy.example:21",
+        "http://proxy.example:badport",
+        "http://",
+        "http://proxy.example:8080\r\nX-Bad: 1",
+    ],
+)
+def test_unsupported_or_malformed_all_proxy_fails_closed_without_leaking_credentials(
+    monkeypatch: pytest.MonkeyPatch, bad_proxy: str
+) -> None:
+    """Unsupported proxy schemes (like socks5) must fail closed with ConfigError, never connect direct."""
+    for name in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", bad_proxy)
+    c = Client("ghp_SECRET", "https://api.github.com/graphql", sleep=lambda _s: None, max_attempts=1)
+    with pytest.raises(ConfigError) as caught:
+        c.execute(META, VARS)
+    assert "supersecret" not in str(caught.value)
+    assert "ghp_SECRET" not in str(caught.value)

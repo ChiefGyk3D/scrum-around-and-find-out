@@ -1881,3 +1881,43 @@ def test_auto_cleanup_skips_when_managed_checkout_is_no_longer_detached(
     assert "skipping auto-cleanup for non-detached suite checkout" in err2
     assert checkout2.is_dir()
     assert git(checkout2, "symbolic-ref", "--short", "HEAD") == "keep-during-run"
+
+
+def test_dir_size_scan_bounds_prevent_unbounded_prune_walk(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unit bounds: entry, byte, and wall-time caps all return None cleanly.
+    sample = tmp_path / "sample-dir"
+    sample.mkdir()
+    for i in range(5):
+        (sample / f"f{i}.bin").write_bytes(b"x" * 100)
+    assert heavy._dir_size_bytes(sample) == 500
+    assert heavy._dir_size_bytes(sample, max_entries=3) is None
+    assert heavy._dir_size_bytes(sample, max_bytes=250) is None
+    assert heavy._dir_size_bytes(sample, max_seconds=-1.0) is None
+
+    # 2. End-to-end prune: an oversized unmarked worktree hits the scan limit, reports size unavailable,
+    # and does not block pruning of a subsequent managed stale worktree.
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+    sha_big = _make_commit(repo, "big0.txt", "a\n")
+    wt_unmanaged_big = root / f"suite-{sha_big[:16]}"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_unmanaged_big), sha_big)
+    for i in range(6):
+        (wt_unmanaged_big / f"extra-{i}.txt").write_text("data\n", encoding="utf-8")
+    _backdate(wt_unmanaged_big, 4.0)
+
+    sha_managed = _make_commit(repo, "ok.txt", "ok\n")
+    wt_managed = heavy.ensure_checkout(repo, sha_managed, root)
+    _backdate(wt_managed, 4.0)
+
+    monkeypatch.setattr(heavy, "MAX_SIZE_SCAN_ENTRIES", 4)
+    code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == "", (out, err)
+    assert wt_unmanaged_big.is_dir()
+    assert (
+        f"prune: skip {wt_unmanaged_big} (not a verified managed suite checkout) "
+        "[size unavailable (scan limit reached)" in out
+    )
+    assert "prune: 1 unmarked suite-* worktree(s) (at least 0 B (scan limit reached)) left untouched" in out
+    assert not wt_managed.exists(), "bounded size scan must not block pruning later managed worktrees"
