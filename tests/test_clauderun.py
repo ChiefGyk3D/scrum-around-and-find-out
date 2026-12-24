@@ -513,7 +513,16 @@ def test_refuses_non_worktree_and_hostile_gitconfig(world: World, tmp_path: Path
         refused(
             world,
             clauderun.main(
-                ["--class", "review", "--prompt-file", str(world.prompt), "--worktree", str(folder)],
+                [
+                    "--class",
+                    "review",
+                    "--data-class",
+                    "public",
+                    "--prompt-file",
+                    str(world.prompt),
+                    "--worktree",
+                    str(folder),
+                ],
                 env=world.env,
                 home=str(world.home),
             ),
@@ -540,14 +549,32 @@ def test_review_accepts_clean_standalone_clone_in_agent_folder_while_implementer
     refused(
         world,
         clauderun.main(
-            ["--class", "implementer", "--prompt-file", str(world.prompt), "--worktree", str(clone)],
+            [
+                "--class",
+                "implementer",
+                "--data-class",
+                "public",
+                "--prompt-file",
+                str(world.prompt),
+                "--worktree",
+                str(clone),
+            ],
             env=world.env,
             home=str(world.home),
         ),
     )
     assert (
         clauderun.main(
-            ["--class", "review", "--prompt-file", str(world.prompt), "--worktree", str(clone)],
+            [
+                "--class",
+                "review",
+                "--data-class",
+                "public",
+                "--prompt-file",
+                str(world.prompt),
+                "--worktree",
+                str(clone),
+            ],
             env=world.env,
             home=str(world.home),
         )
