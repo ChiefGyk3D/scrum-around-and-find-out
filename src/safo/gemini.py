@@ -23,7 +23,6 @@ import dataclasses
 import datetime as dt
 import hashlib
 import hmac
-import http.client
 import importlib
 import json
 import math
@@ -38,20 +37,19 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-import yaml
-
-from safo import netguard, termsearch
+from safo import termsearch
 from safo.bounded import MAX_BYTES, MAX_FILE_BYTES, count, loads, read_bounded
-from safo.credentials import find_executable
 from safo.errors import ConfigError, SafoError
-from safo.guardlog import ensure_dir, file_lock, write_text
-from safo.schema import Reader, _safe_load
 from safo.termsearch import TERMS_CHUNK as TERMS_CHUNK  # re-exported for the tests
 from safo.trust import read_trusted_regular_file
+
+if TYPE_CHECKING:
+    import http.client
+
+    from safo.schema import Reader
 
 VENDOR_HOST = "generativelanguage.googleapis.com"
 JOB_CAP = Decimal("2.50")  # the most a brief may declare for a paid step (guard grammar); the testing-phase job cap
@@ -193,6 +191,10 @@ class GeminiConfig:
 
 
 def _endpoint(r: Reader, value: object) -> str:
+    from urllib.parse import urlsplit
+
+    from safo import netguard
+
     text = r.string(value, "endpoint").rstrip("/")
     parts = urlsplit(text)
     if parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
@@ -213,6 +215,8 @@ def default_ledger(home: Path) -> Path:
 
 
 def parse_config(data: object, source: str = "gemini config", home: Path | None = None) -> GeminiConfig:
+    from safo.schema import Reader
+
     r = Reader(source)
     top = r.mapping(
         data,
@@ -296,6 +300,10 @@ def parse_config(data: object, source: str = "gemini config", home: Path | None 
 
 def load_config(path: Path | str, home: Path | None = None) -> GeminiConfig:
     """A private file: owned by the user, not writable by others (it names where the key is sent)."""
+    import yaml
+
+    from safo.schema import _safe_load
+
     p = Path(path)
     try:
         raw = read_trusted_regular_file(p, 262_144)
@@ -451,6 +459,8 @@ class Ledger:
         except (OSError, UnicodeError, ValueError, IndexError):
             current = 0
         if count > current:
+            from safo.guardlog import write_text
+
             write_text(self.height_file, f"{count} {digest}\n")
 
     def _check_head_file(self, state: LedgerState, chained: list[dict[str, Any]], numbers: list[int]) -> None:
@@ -509,6 +519,8 @@ class Ledger:
         return previous
 
     def _write_lines(self, lines: list[dict[str, Any]], count: int) -> None:
+        from safo.guardlog import ensure_dir, write_text
+
         try:
             ensure_dir(self.height_file.parent)  # fail before a row is written if the height record cannot be kept
         except (ConfigError, OSError):
@@ -548,6 +560,8 @@ class Ledger:
         return str(start["hash"])
 
     def lock(self) -> contextlib.AbstractContextManager[None]:
+        from safo.guardlog import file_lock
+
         return file_lock(self.path.with_name(self.path.name + ".lock"), timeout=10.0)
 
 
@@ -1125,6 +1139,8 @@ def doppler_key_provider(cfg: GeminiConfig, env: Mapping[str, str]) -> KeyProvid
     def read(tier: str) -> str:
         if tier != "free":
             raise RefusedError(PAID_ELSEWHERE)
+        from safo.credentials import find_executable
+
         exe = find_executable("doppler", env)
         if exe is None:
             raise RefusedError("the secret tool (doppler) was not found on PATH; no key was read")
@@ -1171,6 +1187,10 @@ class Reply:
 
 
 def _connection(cfg: GeminiConfig) -> http.client.HTTPConnection:
+    from urllib.parse import urlsplit
+
+    from safo import netguard
+
     parts = urlsplit(cfg.endpoint)
     if parts.scheme == "https":
         return netguard.PinnedHTTPSConnection(parts.hostname or "", parts.port or 443, timeout=cfg.timeout_seconds)
@@ -1203,6 +1223,8 @@ def _post(cfg: GeminiConfig, req: Request, key: str, prompt: bytes) -> tuple[int
             "generationConfig": {"maxOutputTokens": req.max_output_tokens or cfg.max_output_tokens},
         }
     ).encode()
+    from safo import netguard
+
     conn = _connection(cfg)
     try:
         try:
@@ -1295,6 +1317,8 @@ def ask(
             return free_quota(cfg, snapshot(ledger.read()), req.model, now).line()
         except (GeminiError, ConfigError):
             return "(the quota line could not be rebuilt)"
+
+    import http.client
 
     try:
         status, headers, raw = _post(cfg, req, key, prompt_raw)

@@ -14,13 +14,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from safo.agentsfile import AgentsFile, load_agents_merged
 from safo.context import LocalContext
 from safo.errors import ConfigError
-from safo.evidence import VerifiedAgents, load_verified_agents
 
-if TYPE_CHECKING:  # annotations only: the guard's entry point must not load argparse
+if TYPE_CHECKING:  # annotations only: the guard's entry point must not load argparse or YAML
     import argparse
+
+    from safo.agentsfile import AgentsFile
+    from safo.evidence import VerifiedAgents
 
 
 def add_agents_arguments(parser: argparse.ArgumentParser) -> None:
@@ -85,11 +86,15 @@ def local_path(ctx: LocalContext, args: argparse.Namespace) -> Path:
 
 
 def load_agents_for(ctx: LocalContext, args: argparse.Namespace) -> AgentsFile:
+    from safo.agentsfile import load_agents_merged
+
     return load_agents_merged(agents_path(ctx, args), local_path(ctx, args))
 
 
 def load_verified_for(ctx: LocalContext, args: argparse.Namespace) -> VerifiedAgents:
     """The agents file with its evidence pointers resolved: the one load path for anything that reads a profile."""
+    from safo.evidence import load_verified_agents
+
     return load_verified_agents(agents_path(ctx, args), local_path(ctx, args))
 
 

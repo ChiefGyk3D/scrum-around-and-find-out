@@ -692,7 +692,7 @@ def _exited(pid: int) -> bool:
         # A terminated orphan may remain visible until its new parent reaps it.
         try:
             stat = Path(f"/proc/{pid}/stat").read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return True
         # The parenthesized process name can itself contain spaces and parentheses.
         return stat.rsplit(b")", 1)[-1].split()[0] in (b"Z", b"X")
@@ -1554,11 +1554,12 @@ def test_native_orchestration_tool_translation() -> None:
     assert event["tool_input"]["model"] == "inherit" and event["tool_input"]["prompt"] == "x = 1"
     event = agyhook.translate_payload("pre-tool", flow, {"SAFO_MODEL": "opus"})
     assert event is not None and event["tool_input"]["model"] == "opus"
-    for name, args in (
-        ("swarm", {"action": "kill", "name": "w"}),
-        ("swarm", {"action": "title", "title": "t"}),
-    ):
-        assert agyhook.translate_payload("pre-tool", pre_tool_payload(name, args), {}) is None, args
+    title_payload = pre_tool_payload("swarm", {"action": "title", "title": "t"})
+    assert agyhook.translate_payload("pre-tool", title_payload, {}) is None
+    kill_event = agyhook.translate_payload("pre-tool", pre_tool_payload("swarm", {"action": "kill", "name": "w"}), {})
+    assert kill_event is not None
+    assert kill_event["tool_name"] == "swarm"
+    assert kill_event["tool_input"] == {"action": "kill", "name": "w"}
     # A model switch is never the read-only shortcut: it reaches the guards, with or without a name.
     for switch in (
         {"action": "model", "name": "w", "model": "gemini-2.5-pro"},
@@ -2356,3 +2357,255 @@ def test_invoke_subagent_role_cannot_spoof_subagent_type() -> None:
     assert event is not None
     assert event["tool_input"]["subagent_type"] == "self"
     assert event["tool_input"]["description"] == "research"
+
+
+# -- MED-10: explicit schema-checked coordination tool mappings ------------------------------------------------------
+
+
+def test_coordination_tools_reach_inner_guard_and_allow_through_real_safo_guard(tmp_path: Path) -> None:
+    """MED-10: valid send_message, manage_task kill, and manage_subagents kill/kill_all are never unmapped."""
+    seen_path = tmp_path / "seen.json"
+    echo = write_fake_guard(
+        tmp_path,
+        "echo",
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(seen_path)!r}).write_text(sys.stdin.read(), encoding='utf-8')\n"
+        'emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
+    )
+    deny_guard = write_fake_guard(
+        tmp_path,
+        "deny",
+        'import json; emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny", '
+        '"permissionDecisionReason": "policy blocked coordination"}}))',
+    )
+    real_guard = write_fake_guard(tmp_path, "real", "from safo.guard import run; run()")
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg"), "XDG_STATE_HOME": str(tmp_path / "st")}
+
+    valid_cases: list[tuple[str, dict[str, Any]]] = [
+        ("send_message", {"Recipient": ROOT_ID, "Message": "Task finished cleanly."}),
+        ("manage_task", {"Action": "kill", "TaskId": "task-42"}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": [CHILD_ID]}),
+        ("manage_subagents", {"Action": "kill_all"}),
+        ("swarm", {"action": "kill", "name": "worker-1"}),
+    ]
+    for tool_name, tool_args in valid_cases:
+        payload = json.dumps(pre_tool_payload(tool_name, tool_args))
+        # Must reach inner guard (NOT bypass via read_only shortcut).
+        assert parse_out(run_shim(["--event", "pre-tool", "--", str(echo)], payload)) == {"decision": "allow"}
+        received = bounded.loads(seen_path.read_text(encoding="utf-8"))
+        assert received["tool_name"] == tool_name
+        assert received["tool_input"] == tool_args
+        # Inner guard denial is honored fail-closed.
+        denied_out = parse_out(run_shim(["--event", "pre-tool", "--", str(deny_guard)], payload))
+        assert denied_out == {"decision": "deny", "reason": "policy blocked coordination"}
+        # Real safo-guard allows coordination tools under --silent-allow.
+        real_out = parse_out(
+            run_shim(["--event", "pre-tool", "--silent-allow", "--", str(real_guard)], payload, extra_env=env)
+        )
+        assert real_out == {"decision": "allow"}, (tool_name, real_out)
+
+
+def test_coordination_tools_fail_closed_on_malformed_or_mutating_inputs(tmp_path: Path) -> None:
+    """MED-10 fail-closed: send_input, missing required fields, extra keys, and control chars deny."""
+    allow_all = write_fake_guard(
+        tmp_path,
+        "allow_all",
+        'import json; emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}))',
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--", str(allow_all)]
+    denied = {"decision": "deny", "reason": "safo-agy-hook fail-closed: unmapped tool"}
+
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
+        ("send_message", {}),
+        ("send_message", {"Recipient": ROOT_ID}),
+        ("send_message", {"Message": "hi"}),
+        ("send_message", {"Recipient": "", "Message": "hi"}),
+        ("send_message", {"Recipient": "   ", "Message": "hi"}),
+        ("send_message", {"Recipient": "bad\nid", "Message": "hi"}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "   "}),
+        ("send_message", {"Recipient": ROOT_ID, "Message": "hi", "Extra": 1}),
+        ("manage_task", {"Action": "list", "TaskId": "t1"}),
+        ("manage_task", {"Action": "status", "TaskId": ""}),
+        ("manage_task", {"Action": "status", "TaskId": "bad\x00id"}),
+        ("manage_task", {"Action": "status", "Extra": 1}),
+        ("manage_task", {"Action": "kill"}),
+        ("manage_task", {"Action": "kill", "TaskId": ""}),
+        ("manage_task", {"Action": "kill", "TaskId": "t1", "Extra": 1}),
+        ("manage_task", {"Action": "send_input", "TaskId": "t1", "Input": "echo hi\n"}),
+        ("manage_subagents", {"Action": "list", "ConversationIds": [CHILD_ID]}),
+        ("manage_subagents", {"Action": "kill"}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": []}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": [""]}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": ["bad\nid"]}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": [CHILD_ID] * 65}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": [CHILD_ID], "Extra": True}),
+        ("manage_subagents", {"Action": "kill_all", "ConversationIds": [CHILD_ID]}),
+        ("manage_subagents", {"Action": "kill_all", "Extra": True}),
+        ("swarm", {"action": "kill"}),
+        ("swarm", {"action": "kill", "name": "   "}),
+        ("swarm", {"action": "kill", "name": "bad\nid"}),
+        ("swarm", {"action": "kill", "name": "worker-1", "extra": True}),
+    ]
+    for tool_name, tool_args in bad_cases:
+        out = parse_out(run_shim(argv, json.dumps(pre_tool_payload(tool_name, tool_args))))
+        assert out == denied, (tool_name, tool_args, out)
+
+
+# -- --chain in-process multiplexing ---------------------------------------------------------------------------------
+
+
+def test_chain_runs_guards_in_order_and_aggregates_allow_reasons(tmp_path: Path) -> None:
+    log = tmp_path / "order.txt"
+    g1 = write_fake_guard(
+        tmp_path,
+        "g1",
+        f"import json, pathlib\npathlib.Path({str(log)!r}).open('a').write('g1\\n')\n"
+        'emit(json.dumps({"systemMessage": "warn-one"}))',
+        binary="safo-rmguard",
+    )
+    g2 = write_fake_guard(
+        tmp_path,
+        "g2",
+        f"import pathlib\npathlib.Path({str(log)!r}).open('a').write('g2\\n')",
+        binary="safo-detachguard",
+    )
+    g3 = write_fake_guard(
+        tmp_path,
+        "g3",
+        f"import json, pathlib\npathlib.Path({str(log)!r}).open('a').write('g3\\n')\n"
+        'emit(json.dumps({"hookSpecificOutput": {"additionalContext": "hint-three"}}))',
+        binary="safo-merge-hint",
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--chain", "--", str(g1), "--", str(g2), "--", str(g3)]
+    out = parse_out(run_shim(argv, json.dumps(pre_tool_payload())))
+    assert out == {"decision": "allow", "reason": "warn-one | hint-three"}
+    assert log.read_text(encoding="utf-8").splitlines() == ["g1", "g2", "g3"]
+
+
+def test_chain_short_circuits_on_deny_and_fails_closed_on_crash_or_timeout(tmp_path: Path) -> None:
+    ran = tmp_path / "ran.txt"
+    deny_g = write_fake_guard(
+        tmp_path,
+        "deny",
+        'import json; emit(json.dumps({"hookSpecificOutput": {"permissionDecision": "deny", '
+        '"permissionDecisionReason": "first denied"}}))',
+        binary="safo-rmguard",
+    )
+    allow_g = write_fake_guard(
+        tmp_path,
+        "allow",
+        f"import pathlib\npathlib.Path({str(ran)!r}).write_text('ran', encoding='utf-8')",
+        binary="safo-detachguard",
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--chain", "--", str(deny_g), "--", str(allow_g)]
+    out = parse_out(run_shim(argv, json.dumps(pre_tool_payload())))
+    assert out == {"decision": "deny", "reason": "first denied"}
+    assert not ran.exists(), "later guard must not run after an earlier denial"
+
+    # Crash in second guard fails closed even when first guard allowed.
+    crash_g = write_fake_guard(tmp_path, "crash", 'raise RuntimeError("boom")', binary="safo-merge-hint")
+    argv_crash = ["--event", "pre-tool", "--silent-allow", "--chain", "--", str(allow_g), "--", str(crash_g)]
+    out_crash = parse_out(run_shim(argv_crash, json.dumps(pre_tool_payload())))
+    assert out_crash["decision"] == "deny"
+    assert "fail-closed" in out_crash["reason"]
+
+    # Shared timeout budget: slow second guard times out and fails closed.
+    slow_g = write_fake_guard(tmp_path, "slow", "import time; time.sleep(5)", binary="safo-merge-hint")
+    argv_slow = [
+        "--event",
+        "pre-tool",
+        "--timeout",
+        "0.4",
+        "--silent-allow",
+        "--chain",
+        "--",
+        str(allow_g),
+        "--",
+        str(slow_g),
+    ]
+    out_slow = parse_out(run_shim(argv_slow, json.dumps(pre_tool_payload())))
+    assert out_slow["decision"] == "deny"
+    assert "timed out" in out_slow["reason"]
+
+
+def test_chain_validates_all_guards_before_launching_any_and_supports_read_only_fast_path(tmp_path: Path) -> None:
+    ran = tmp_path / "ran.txt"
+    good = write_fake_guard(
+        tmp_path,
+        "good",
+        f"import pathlib\npathlib.Path({str(ran)!r}).write_text('ran', encoding='utf-8')",
+        binary="safo-rmguard",
+    )
+    bad = write_fake_guard(tmp_path, "bad", "pass", binary="safo-detachguard")
+    bad.chmod(0o777)
+
+    argv = ["--event", "pre-tool", "--silent-allow", "--chain", "--", str(good), "--", str(bad)]
+    # Read-only fast-path allows immediately without executing any guard.
+    assert parse_out(run_shim(argv, json.dumps(pre_tool_payload("read_file", {"Path": "/tmp/a.py"})))) == {
+        "decision": "allow"
+    }
+    assert not ran.exists()
+
+    # Non-read-only fails closed BEFORE running good guard when second guard is world-writable.
+    out = parse_out(run_shim(argv, json.dumps(pre_tool_payload())))
+    assert out["decision"] == "deny"
+    assert "unsafe guard binary" in out["reason"]
+    assert not ran.exists()
+
+    # R1-2: swarm kill is coordination (never read_only), so it validates and runs the guard chain.
+    swarm_kill = json.dumps(pre_tool_payload("swarm", {"action": "kill", "name": "worker-1"}))
+    out_kill = parse_out(run_shim(argv, swarm_kill))
+    assert out_kill["decision"] == "deny"
+    assert "unsafe guard binary" in out_kill["reason"]
+    assert not ran.exists()
+
+    bad.chmod(0o700)
+    assert parse_out(run_shim(argv, swarm_kill)) == {"decision": "allow"}
+    assert ran.exists()
+
+
+def test_chain_preserves_pool_guard_payload_and_host_client_scoping(tmp_path: Path) -> None:
+    pool_out = tmp_path / "pool.json"
+    other_out = tmp_path / "other.json"
+    pool = write_fake_guard(
+        tmp_path,
+        "pool",
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(pool_out)!r}).write_text(json.dumps([sys.argv[1:], json.load(sys.stdin)]))",
+        binary="safo-pool-guard",
+    )
+    guard = write_fake_guard(
+        tmp_path,
+        "guard",
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(other_out)!r}).write_text(json.dumps([sys.argv[1:], json.load(sys.stdin)]))",
+        binary="safo-guard",
+    )
+    argv = ["--event", "pre-tool", "--silent-allow", "--chain", "--", str(pool), "--", str(guard)]
+    dispatch = pre_tool_payload("swarm", {"action": "add", "name": "w", "brief": "b", "model": "flash"})
+    assert parse_out(run_shim(argv, json.dumps(dispatch))) == {"decision": "allow"}
+    p_flags, p_event = json.loads(pool_out.read_text(encoding="utf-8"))
+    g_flags, g_event = json.loads(other_out.read_text(encoding="utf-8"))
+    assert p_flags == ["--host-client", "antigravity-cli"] and p_event["tool_name"] == "swarm"
+    assert g_flags == ["--host-client", "antigravity-cli"] and g_event["tool_name"] == "Agent"
+
+
+def test_chain_cli_validation_fails_closed(tmp_path: Path) -> None:
+    guard = write_fake_guard(tmp_path, "g", "pass", binary="safo-rmguard")
+    payload = json.dumps(pre_tool_payload())
+    for bad_argv in (
+        ["--event", "stop", "--chain", "--", str(guard)],
+        ["--event", "session-start", "--chain", "--", str(guard)],
+        ["--event", "pre-tool", "--chain", "--chain", "--", str(guard)],
+        ["--event", "pre-tool", "--chain", "--", str(guard), "--"],
+        ["--event", "pre-tool", "--chain", "--", str(guard), "--", "--", str(guard)],
+        ["--event", "pre-tool", "--chain", "--", *([str(guard), "--"] * agyhook.MAX_CHAIN_GUARDS), str(guard)],
+    ):
+        proc = run_shim(bad_argv, payload)
+        out = parse_out(proc)
+        if bad_argv[1] == "session-start":
+            assert "degraded" in json.dumps(out)
+        elif bad_argv[1] == "stop":
+            assert out["decision"] == "continue"
+        else:
+            assert out["decision"] == "deny", bad_argv

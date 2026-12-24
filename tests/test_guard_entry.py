@@ -419,6 +419,8 @@ def test_the_entry_point_imports_neither_argparse_nor_the_cli_nor_other_modes() 
     assert "argparse" not in loaded
     assert not {m for m in loaded if m == "safo.cli" or m.startswith("safo.modes.")} - {"safo.modes.hooks"}
     assert "safo.cli" not in loaded
+    for deferred in ("yaml", "safo.graphql", "safo.schema", "safo.hooks", "safo.agentsfile", "safo.localdraft"):
+        assert deferred not in loaded, f"{deferred} was eagerly imported by safo.guard"
 
 
 def test_the_import_probe_bites() -> None:  # the negative case: the same probe does see argparse when it is imported

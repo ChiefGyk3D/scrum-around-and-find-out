@@ -17,7 +17,7 @@ on any `print` or `sys.stdout`/`sys.stderr` write outside this module.
 
 from __future__ import annotations
 
-import secrets
+import os
 import unicodedata
 from collections.abc import Iterable
 from typing import TextIO
@@ -83,7 +83,7 @@ def set_output(path: str, name: str, value: str) -> None:
 def block(stream: TextIO, lines: Iterable[str]) -> None:
     """Untrusted lines between stop and resume markers. The resume marker is attempted even if a write or the
     iterable fails; if the opening marker cannot be written, nothing was opened and nothing is closed."""
-    token = secrets.token_hex(16)
+    token = os.urandom(16).hex()
     print(f"::stop-commands::{token}", file=stream)
     try:
         for text in lines:

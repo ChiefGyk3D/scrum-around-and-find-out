@@ -8,14 +8,15 @@ import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from safo import output
-from safo.credentials import find_gh
 from safo.errors import ConfigError
-from safo.graphql import Client
-from safo.schema import Board
-from safo.tracking import Resolver
+
+if TYPE_CHECKING:
+    from safo.graphql import Client
+    from safo.schema import Board
+    from safo.tracking import Resolver
 
 
 @dataclass
@@ -63,7 +64,17 @@ class LocalContext:
     def which(self) -> Callable[[str], str | None]:
         """Find `gh` on the absolute PATH entries of `env`, not the process's: an empty PATH finds nothing.
         A session whose working directory is the home directory still finds a `gh` under it (#357)."""
-        return self.which_override or (lambda name: find_gh(self.env, home_ok=True) if name == "gh" else None)
+        if self.which_override is not None:
+            return self.which_override
+
+        def _find(name: str) -> str | None:
+            if name != "gh":
+                return None
+            from safo.credentials import find_gh
+
+            return find_gh(self.env, home_ok=True)
+
+        return _find
 
     @property
     def home(self) -> Path:

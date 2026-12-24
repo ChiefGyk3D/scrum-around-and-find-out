@@ -29,12 +29,17 @@ import secrets
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from safo import hooks
 from safo.errors import ConfigError
-from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID
 from safo.guardlog import RULE_IDS, config_dir
+
+if TYPE_CHECKING:
+    from safo import hooks
+
+GEMINI_PAID = "gemini-paid"
+GEMINI_MATERIAL = "gemini-material"
+_BASH_TOOL = "Bash"
 
 PURPOSE = "safo-exemption-v1"
 MANIFEST_PURPOSE = "safo-exemption-manifest-v1"
@@ -76,10 +81,11 @@ DIGEST_ONLY = (GEMINI_PAID, GEMINI_MATERIAL)
 # plus the rules that stand in for an approval check: the maintainer's recorded OK for a gated model, a model the
 # guard cannot name (which might be a gated one), and a missing model (which may be one too).
 NEVER_EXEMPT = (
-    *(rule for rule in hooks.ALWAYS_BLOCK if rule not in DIGEST_ONLY),
-    hooks.APPROVAL,
-    hooks.UNKNOWN_MODEL,
-    hooks.NO_MODEL,
+    "approval-unavailable",
+    "approval-required",
+    "approval",
+    "unknown-model",
+    "no-model",
 )
 EXEMPTABLE = tuple(rule for rule in RULE_IDS if rule not in NEVER_EXEMPT)
 
@@ -606,7 +612,7 @@ def signature_ok(
     namespace: str | None = None,
 ) -> bool:
     """Require an enrolled hardware key and user presence for both manifests and per-dispatch signatures."""
-    from safo import gemini, geminisign
+    from safo import gemini, geminisign, hooks
 
     check = verify or geminisign.verify
     trust = geminisign.Trust(hooks.MODEL_SIGNERS, hooks.MODEL_REVOKED)
@@ -1539,7 +1545,7 @@ def writes_exemptions(payload: Mapping[str, Any], env: Mapping[str, str]) -> boo
         return False
     if name in WRITE_TOOLS:
         return any(_same(tool_input.get(key), files, folder) for key in ("file_path", "notebook_path", "path"))
-    if name != hooks.BASH_TOOL:
+    if name != _BASH_TOOL:
         return False
     command = tool_input.get("command")
     if not isinstance(command, str):

@@ -15,8 +15,10 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from safo import briefscan, localdraft
+if TYPE_CHECKING:
+    from safo import localdraft
 
 TEXT_CAP = 64 * 1024
 REDACTED = "[REDACTED]"
@@ -66,6 +68,8 @@ def text_hash(text: str) -> str:
 
 
 def redact(text: str, deny: Sequence[localdraft.DenyEntry] = ()) -> str:
+    from safo import briefscan
+
     return briefscan.redact_text(text, REDACTED, deny)
 
 

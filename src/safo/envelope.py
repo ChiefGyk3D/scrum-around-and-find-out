@@ -12,7 +12,9 @@ Source = Literal["launcher", "host", "inferred", "none"]
 Event = Literal["session_start", "pre_action", "stop"]
 # "unknown" is an unclassified tool: controls take their strict path. "read_only" is only what an adapter allowlists.
 # "model_switch" changes a running worker's model: no brief, but never read-only (the guards still see it).
-Kind = Literal["shell", "file_write", "dispatch", "model_switch", "read_only", "unknown"]
+# "coordination" is a schema-checked agent/task coordination tool (send_message, manage_task kill,
+# manage_subagents kill/kill_all): never read-only, so inner guards still inspect it.
+Kind = Literal["shell", "file_write", "dispatch", "model_switch", "coordination", "read_only", "unknown"]
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")

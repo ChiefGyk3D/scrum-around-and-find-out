@@ -15,7 +15,6 @@ import math
 import os
 import re
 import stat
-import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -23,7 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safo import pace
 from safo.bounded import MAX_BYTES, loads, read_bounded
 from safo.cyber_tier import may_use_cyber_tier
 
@@ -64,6 +62,18 @@ APPEND_LOCK_TIMEOUT, LOCK_TIMEOUT_WARNING = parse_append_lock_timeout(os.environ
 LOG_NAME = "log.jsonl"
 PROBE_NAME = "probe.json"
 MODE_NAME = "mode"
+OLD_GUARD_TIMEOUT_SECONDS = 10
+GUARD_TIMEOUT_ENV = "SAFO_GUARD_TIMEOUT"
+
+
+def installed_guard_timeout(env: Mapping[str, str]) -> int:
+    """The hook timeout the installed entry declares: SAFO_GUARD_TIMEOUT as a whole number from 1 to 60, else the old
+    10 s. Anything else (empty, signed, fractional, non-ASCII digits, out of range) is not believed."""
+    raw = env.get(GUARD_TIMEOUT_ENV, "")
+    if re.fullmatch(r"[0-9]{1,2}", raw.strip()) is None:
+        return OLD_GUARD_TIMEOUT_SECONDS
+    value = int(raw.strip())
+    return value if 1 <= value <= 60 else OLD_GUARD_TIMEOUT_SECONDS
 
 
 def _base(env: Mapping[str, str], xdg: str, fallback: tuple[str, ...]) -> Path | None:
@@ -247,6 +257,8 @@ def write_text(
     check_dir: bool = True,
 ) -> None:
     """Exclusive random temp, cleanup, file and directory fsync; callers lock read/modify/write sequences."""
+    import tempfile
+
     ensure_dir(path.parent, check_dir)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temp = Path(name)
@@ -325,12 +337,16 @@ def valid_record(row: Any) -> bool:
         return False
     if "method" in row and row["method"] not in ("key", "token"):
         return False
-    if "class" in row and (
-        not isinstance(row["class"], str) or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))
-    ):
-        return False
-    if "pace_mode" in row and row["pace_mode"] not in pace.MODES:
-        return False
+    if "class" in row or "pace_mode" in row:
+        from safo import pace
+
+        if "class" in row and (
+            not isinstance(row["class"], str)
+            or (row["class"] not in pace._ROUTES and not may_use_cyber_tier(row["class"]))
+        ):
+            return False
+        if "pace_mode" in row and row["pace_mode"] not in pace.MODES:
+            return False
     if "route" in row and row["route"] not in ("L", "X", "D", "C", "S"):
         return False
     if any(
@@ -500,6 +516,8 @@ def guard_lines(env: Mapping[str, str]) -> list[str]:
     if counts.last_flagged:
         lines.append(f"  last flagged: {counts.last_flagged}")
     if any("pace_mode" in row or row.get("diagnostic") == "pace_route_error" for row in rows):
+        from safo import pace
+
         try:
             decision = pace.read_decision(pace.default_cache_path(env), pace.default_state_path(env), persist=False)
         except Exception:

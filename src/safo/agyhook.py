@@ -54,7 +54,9 @@ MIN_GUARD_TIMEOUT_ENV = 1
 MAX_GUARD_TIMEOUT_ENV = 60
 MAX_REASON_CHARS = 500
 MAX_INJECT_CHARS = 4_000
+MAX_CHAIN_GUARDS = 16
 BG_WAIT_MS_THRESHOLD = 500
+_COORDINATION_TOOLS = frozenset({"send_message", "manage_task", "manage_subagents", "swarm"})
 FIXED_DENY_REASON = "safo-agy-hook: denied by guard"
 FIXED_STOP_BLOCK_REASON = "safo-agy-hook: stop blocked by guard"
 
@@ -76,6 +78,8 @@ class CliOptions:
     guard_argv: tuple[str, ...]
     tools_dir: str | None = None
     include_review_gate: bool = False
+    chain: bool = False
+    guard_chain: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,7 @@ def parse_argv(argv: list[str]) -> CliOptions:
     timeout = DEFAULT_TIMEOUT
     timeout_set = False
     silent_allow = False
+    chain = False
 
     i = 0
     while i < len(opts):
@@ -211,6 +216,11 @@ def parse_argv(argv: list[str]) -> CliOptions:
             i += 1
         elif tok == "--silent-allow":
             silent_allow = True
+            i += 1
+        elif tok == "--chain":
+            if chain:
+                raise CliError("duplicate --chain")
+            chain = True
             i += 1
         elif tok == "--event":
             if event is not None:
@@ -264,7 +274,7 @@ def parse_argv(argv: list[str]) -> CliOptions:
             raise CliError("unknown option")
 
     if generate_config:
-        if has_sep or event is not None or silent_allow or timeout_set or guard_argv:
+        if has_sep or event is not None or silent_allow or timeout_set or chain or guard_argv:
             raise CliError("--generate-config cannot be combined with hook options")
         tools_dir = directories.get("--tools-dir")
         if without_tools_dir and tools_dir is not None:
@@ -286,6 +296,34 @@ def parse_argv(argv: list[str]) -> CliOptions:
         raise CliError("configuration options require --generate-config")
     if event is None:
         raise CliError("missing --event")
+    if chain:
+        if event != "pre-tool":
+            raise CliError("--chain is only supported for pre-tool")
+        segments: list[tuple[str, ...]] = []
+        current: list[str] = []
+        for arg in guard_argv:
+            if arg == "--":
+                segments.append(tuple(current))
+                current = []
+            else:
+                current.append(arg)
+        segments.append(tuple(current))
+        if not segments or len(segments) > MAX_CHAIN_GUARDS:
+            raise CliError("invalid --chain guard count")
+        for seg in segments:
+            if not seg or not seg[0] or any("\x00" in arg for arg in seg):
+                raise CliError("missing or invalid guard command in --chain")
+        guard_chain = tuple(segments)
+        return CliOptions(
+            generate_config=False,
+            command_dir=None,
+            event=event,
+            timeout=timeout,
+            silent_allow=silent_allow,
+            guard_argv=guard_chain[0],
+            chain=True,
+            guard_chain=guard_chain,
+        )
     if not guard_argv or not guard_argv[0] or any("\x00" in arg for arg in guard_argv):
         raise CliError("missing or invalid guard command")
     return CliOptions(
@@ -295,6 +333,8 @@ def parse_argv(argv: list[str]) -> CliOptions:
         timeout=timeout,
         silent_allow=silent_allow,
         guard_argv=guard_argv,
+        chain=False,
+        guard_chain=(guard_argv,),
     )
 
 
@@ -713,6 +753,11 @@ def translate_payload(
         # The guard checks the target against agents.yaml without requiring a brief.
         translated["tool_name"] = "SwarmModel"
         translated["tool_input"] = {"model": act.dispatch_model}
+    elif act.kind == "coordination":
+        if tool_name not in _COORDINATION_TOOLS:
+            raise PayloadError("unmapped tool")
+        translated["tool_name"] = tool_name
+        translated["tool_input"] = dict(args)
     elif act.kind == "file_write":
         unique_paths = set(act.paths)
         if len(unique_paths) != 1 or not act.paths[0]:
@@ -1345,34 +1390,81 @@ def main(
             raise PayloadError("malformed stdin JSON") from err
         if isinstance(payload, dict):
             continuation_active = payload.get("continuationActive") is True
-        pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
-        translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard)
-        if translated is None:
-            response: dict[str, Any] = {"decision": "allow"}
-        else:
-            guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
-            guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
-            remaining = deadline - time.monotonic()
-            guard_env: dict[str, str] = dict(proc_env)
-            # Pass client identity only on verified guard command lines, never in the environment or JSON.
-            guard_env.pop(HOST_CLIENT_ENV, None)
-            if event == "pre-tool":
-                requested_name = Path(options.guard_argv[0]).name
-                if (
-                    pool_guard
-                    or (needs_host_client(payload) and requested_name in ("safo-guard", "agent-dispatch-guard"))
-                ) and Path(guard_argv[0]).name == requested_name:
-                    guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
+        if event == "pre-tool" and options.chain:
+            chain_raw = options.guard_chain
+            translated_std = translate_payload(event, payload, proc_env, pool_guard=False)
+            if translated_std is None:
+                response = {"decision": "allow"}
+            else:
+                # Fail-closed: validate every guard in the chain before launching any of them.
+                validated_chain = [_validate_guard_argv(event, raw_cmd, proc_env) for raw_cmd in chain_raw]
+                has_pool = any(Path(raw_cmd[0]).name == "safo-pool-guard" for raw_cmd in chain_raw)
+                translated_pool = translate_payload(event, payload, proc_env, pool_guard=True) if has_pool else None
+                std_stdin = json.dumps(translated_std, ensure_ascii=True).encode("utf-8")
+                pool_stdin = (
+                    json.dumps(translated_pool, ensure_ascii=True).encode("utf-8")
+                    if translated_pool is not None
+                    else std_stdin
+                )
+                guard_env = dict(proc_env)
+                guard_env.pop(HOST_CLIENT_ENV, None)
                 clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
                 guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
-            result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
-
-            if event == "pre-tool":
-                response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
-            elif event == "session-start":
-                response = translate_session_start_result(result)
+                client_needed = needs_host_client(payload)
+                allow_reasons: list[str] = []
+                denied_resp: dict[str, Any] | None = None
+                for raw_cmd, guard_argv in zip(chain_raw, validated_chain, strict=True):
+                    requested_name = Path(raw_cmd[0]).name
+                    is_pool = requested_name == "safo-pool-guard"
+                    cmd_argv = guard_argv
+                    if (
+                        is_pool or (client_needed and requested_name in ("safo-guard", "agent-dispatch-guard"))
+                    ) and Path(guard_argv[0]).name == requested_name:
+                        cmd_argv = (*guard_argv, "--host-client", "antigravity-cli")
+                    remaining = deadline - time.monotonic()
+                    result = run_guard(cmd_argv, pool_stdin if is_pool else std_stdin, remaining, env=guard_env)
+                    step = translate_pre_tool_result(result, silent_allow=options.silent_allow)
+                    if step.get("decision") != "allow":
+                        denied_resp = step
+                        break
+                    step_reason = step.get("reason")
+                    if isinstance(step_reason, str) and step_reason:
+                        allow_reasons.append(step_reason)
+                if denied_resp is not None:
+                    response = denied_resp
+                elif allow_reasons:
+                    response = {"decision": "allow", "reason": sanitize_reason(" | ".join(allow_reasons))}
+                else:
+                    response = {"decision": "allow"}
+        else:
+            pool_guard = event == "pre-tool" and Path(options.guard_argv[0]).name == "safo-pool-guard"
+            translated = translate_payload(event, payload, proc_env, pool_guard=pool_guard)
+            if translated is None:
+                response = {"decision": "allow"}
             else:
-                response = translate_stop_result(result, continuation_active=continuation_active)
+                guard_argv = _validate_guard_argv(event, options.guard_argv, proc_env)
+                guard_stdin = json.dumps(translated, ensure_ascii=True).encode("utf-8")
+                remaining = deadline - time.monotonic()
+                guard_env = dict(proc_env)
+                # Pass client identity only on verified guard command lines, never in the environment or JSON.
+                guard_env.pop(HOST_CLIENT_ENV, None)
+                if event == "pre-tool":
+                    requested_name = Path(options.guard_argv[0]).name
+                    if (
+                        pool_guard
+                        or (needs_host_client(payload) and requested_name in ("safo-guard", "agent-dispatch-guard"))
+                    ) and Path(guard_argv[0]).name == requested_name:
+                        guard_argv = (*guard_argv, "--host-client", "antigravity-cli")
+                    clamped_timeout = min(MAX_GUARD_TIMEOUT_ENV, max(MIN_GUARD_TIMEOUT_ENV, int(options.timeout)))
+                    guard_env[GUARD_TIMEOUT_ENV] = str(clamped_timeout)
+                result = run_guard(guard_argv, guard_stdin, remaining, env=guard_env)
+
+                if event == "pre-tool":
+                    response = translate_pre_tool_result(result, silent_allow=options.silent_allow)
+                elif event == "session-start":
+                    response = translate_session_start_result(result)
+                else:
+                    response = translate_stop_result(result, continuation_active=continuation_active)
     except PayloadError as err:
         if event == "pre-tool":
             response = _fail_closed_pre_tool(str(err))

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ast
 import os
 import re
 import stat
@@ -28,8 +27,7 @@ from safo.envelope import (
 )
 
 # Explicit allowlist of tools declared read-only. Anything else unmapped is kind "unknown" (strict path).
-# The swarm comments below refer to older coordination rules. Neither send_message nor
-# manage_subagents kill qualifies as read-only under the current policy.
+# Neither send_message, manage_subagents kill, nor swarm kill qualifies as read-only under the current policy.
 READ_ONLY_TOOLS = (
     "read_file",
     "view_file",
@@ -88,7 +86,12 @@ _WORKFLOW_CALLS = frozenset({"agent", "parallel", "pipeline", "invoke_subagent",
 _MODEL_KEYS = frozenset({"model", "Model"})
 SWARM_ADD_KEYS = frozenset({"action", "name", "brief", "model", "tasks", "n", "fork", "workspace"})
 SWARM_MODEL_KEYS = frozenset({"action", "name", "model"})
+SWARM_KILL_KEYS = frozenset({"action", "name"})
 SWARM_WORKSPACES = frozenset({"inherit", "share", "branch"})
+SEND_MESSAGE_KEYS = frozenset({"Recipient", "Message"})
+MANAGE_TASK_STATUS_KEYS = frozenset({"Action", "TaskId"})
+MANAGE_SUBAGENTS_KILL_KEYS = frozenset({"Action", "ConversationIds"})
+MAX_MANAGE_SUBAGENT_IDS = 64
 
 
 def _nonempty(value: object) -> bool:
@@ -172,6 +175,8 @@ def _read_script_path(path: object) -> str | None:
 
 def _script_models(source: str) -> list[str] | None:
     """Collect approved literal models, rejecting indirect dispatch, unpacking and computed dictionary keys."""
+    import ast
+
     from safo import cyber_tier, hooks
 
     try:
@@ -289,6 +294,70 @@ def _swarm_model(args: dict[str, Any], cwd: str | None) -> Action:
     return Action(event="pre_action", kind="model_switch", cwd=cwd, dispatch_model=str(model).strip())
 
 
+def _send_message_action(args: dict[str, Any], cwd: str | None) -> Action:
+    """Schema-checked agent-to-agent message: requires non-blank Recipient (valid SESSION_ID) and Message."""
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    if set(args) != SEND_MESSAGE_KEYS:
+        return unknown
+    recipient = args.get("Recipient")
+    message = args.get("Message")
+    if not _nonempty(recipient) or validated(recipient, SESSION_ID) is None or not _nonempty(message):
+        return unknown
+    return Action(event="pre_action", kind="coordination", cwd=cwd)
+
+
+def _manage_task_action(args: dict[str, Any], cwd: str | None) -> Action:
+    """Classify manage_task fail-closed: list/status are read-only, kill with TaskId is coordination (inner-guarded),
+    and send_input or malformed calls stay unknown (fail-closed deny: stdin injection bypasses shell guards)."""
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    task_action = args.get("Action")
+    if not isinstance(task_action, str):
+        return unknown
+    if task_action == "list":
+        return Action(event="pre_action", kind="read_only", cwd=cwd) if set(args) == {"Action"} else unknown
+    if task_action == "status":
+        if not set(args) <= MANAGE_TASK_STATUS_KEYS:
+            return unknown
+        if "TaskId" in args:
+            task_id = args["TaskId"]
+            if not _nonempty(task_id) or validated(task_id, SESSION_ID) is None:
+                return unknown
+        return Action(event="pre_action", kind="read_only", cwd=cwd)
+    if task_action == "kill":
+        if set(args) != MANAGE_TASK_STATUS_KEYS:
+            return unknown
+        task_id = args.get("TaskId")
+        if not _nonempty(task_id) or validated(task_id, SESSION_ID) is None:
+            return unknown
+        return Action(event="pre_action", kind="coordination", cwd=cwd)
+    return unknown
+
+
+def _manage_subagents_action(args: dict[str, Any], cwd: str | None) -> Action:
+    """Classify manage_subagents fail-closed: list is read-only; kill (with valid bounded ConversationIds) and
+    kill_all are coordination (inner-guarded); anything else stays unknown."""
+    unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
+    sub_action = args.get("Action")
+    if not isinstance(sub_action, str):
+        return unknown
+    if sub_action == "list":
+        return Action(event="pre_action", kind="read_only", cwd=cwd) if set(args) == {"Action"} else unknown
+    if sub_action == "kill_all":
+        return Action(event="pre_action", kind="coordination", cwd=cwd) if set(args) == {"Action"} else unknown
+    if sub_action == "kill":
+        if set(args) != MANAGE_SUBAGENTS_KILL_KEYS:
+            return unknown
+        cids = args.get("ConversationIds")
+        if (
+            not isinstance(cids, list)
+            or not 1 <= len(cids) <= MAX_MANAGE_SUBAGENT_IDS
+            or not all(_nonempty(cid) and validated(cid, SESSION_ID) is not None for cid in cids)
+        ):
+            return unknown
+        return Action(event="pre_action", kind="coordination", cwd=cwd)
+    return unknown
+
+
 def _swarm_action(args: dict[str, Any], cwd: str | None, host_model: str | None = None) -> Action:
     unknown = Action(event="pre_action", kind="unknown", cwd=cwd)
     swarm_action = args.get("action")
@@ -300,8 +369,13 @@ def _swarm_action(args: dict[str, Any], cwd: str | None, host_model: str | None 
         # UI metadata only: no worker is started and no model is chosen.
         return Action(event="pre_action", kind="read_only", cwd=cwd) if _nonempty(args.get("title")) else unknown
     if swarm_action == "kill":
-        # Worker termination, like manage_subagents kill: nothing is dispatched.
-        return Action(event="pre_action", kind="read_only", cwd=cwd) if _nonempty(args.get("name")) else unknown
+        # Worker termination, like manage_subagents kill: runs the guard chain as coordination.
+        if set(args) != SWARM_KILL_KEYS:
+            return unknown
+        name = args.get("name")
+        if not _nonempty(name) or validated(name, SESSION_ID) is None:
+            return unknown
+        return Action(event="pre_action", kind="coordination", cwd=cwd)
     if swarm_action == "model":
         return _swarm_model(args, cwd)
     if swarm_action == "add":
@@ -529,11 +603,18 @@ def action(payload: dict[str, Any], host_model: str | None = None) -> Action:
             dispatch_model=_invoke_model(args.get("Model"), host_model),
             dispatch_agent_type=string(args.get("TypeName")),
         )
-    if (
-        tool in READ_ONLY_TOOLS
-        or tool in MCP_READ_ONLY_TOOLS
-        or (tool == "manage_task" and args.get("Action") in ("list", "status"))
-        or (tool == "manage_subagents" and args.get("Action") == "list")
-    ):
+    if tool == "send_message":
+        if args_malformed:
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        return _send_message_action(args, cwd)
+    if tool == "manage_task":
+        if args_malformed:
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        return _manage_task_action(args, cwd)
+    if tool == "manage_subagents":
+        if args_malformed:
+            return Action(event="pre_action", kind="unknown", cwd=cwd)
+        return _manage_subagents_action(args, cwd)
+    if tool in READ_ONLY_TOOLS or tool in MCP_READ_ONLY_TOOLS:
         return Action(event="pre_action", kind="read_only", cwd=cwd)
     return Action(event="pre_action", kind="unknown", cwd=cwd)

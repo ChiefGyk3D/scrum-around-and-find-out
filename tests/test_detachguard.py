@@ -529,3 +529,32 @@ def test_nested_scan_work_budget(
 
 def test_medium_scan_work_within_budget() -> None:
     assert not detachguard.check("echo $((0+" + "1" * 4000 + "))")
+
+
+def test_detachguard_fast_path_defers_heavy_imports(tmp_path: Path) -> None:
+    """Fast-path allow must not import safo.hooks, safo.idlecheck, board reconciler, or yaml."""
+    code = (
+        "import io, json, sys\n"
+        "from safo import detachguard\n"
+        "sys.stdin = io.StringIO(json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'echo ok'}}))\n"
+        "assert detachguard.main() == 0\n"
+        "heavy = sorted(\n"
+        "    m for m in ('safo.hooks', 'safo.idlecheck', 'safo.modes.reconcile', 'yaml') if m in sys.modules\n"
+        ")\n"
+        "print(','.join(heavy))\n"
+    )
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "XDG_STATE_HOME": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src"),
+    }
+    proc = subprocess.run(  # noqa: S603 - literal python command
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+        check=True,
+    )
+    assert proc.stdout.strip() == ""
