@@ -2280,6 +2280,10 @@ def test_attach_dispatch_and_ledger(
     first.write_text(text)
     second = world.write_prompt("# café", "trust.py")
     args = ["--attach", str(first), "--attach", str(second)]
+    world.write_prompt(tracked_brief)
+    refused(world, go(world, "security", *args))
+    assert "stay local" in capsys.readouterr().err
+    args = ["--data-class", "public", *args]
     world.write_prompt(tracked_brief + text)
     refused(world, go(world, "security", *args))
     err = capsys.readouterr().err
@@ -2609,8 +2613,8 @@ def test_review_standalone_clone_submodule_cleanliness(world: World, tmp_path: P
     git(clone / "sub", "config", "remote.origin.url", "https://example.invalid/sub.git")
     # Clean initialized submodule passes
     assert _run_on_target(world, "review", clone) == 0
-    # Modified tracked file inside submodule is refused
-    (clone / "sub" / "s.txt").write_text("dirty\n")
+    # Modified tracked file inside submodule is refused (different byte length avoids same-second git stat-cache race)
+    (clone / "sub" / "s.txt").write_text("dirty-modified\n")
     assert _run_on_target(world, "review", clone) == 2
     git(clone / "sub", "checkout", "--", "s.txt")
     # Untracked file inside submodule is refused

@@ -63,6 +63,10 @@ def doc() -> dict[str, Any]:
         "status": "unmeasured",
         "brief": {"inline": "Do the named judgment task and distinguish evidence from inference."},
     }
+    agents["antigravity"]["profile"] = {
+        "status": "unmeasured",
+        "brief": {"inline": "Follow the scoped brief and report the checks run."},
+    }
     agents["codex"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
     agents["codex-cyber"]["profile"] = copy.deepcopy(MINIMAL_CODEX)
     agents["copilot"]["profile"] = {"status": "unmeasured"}

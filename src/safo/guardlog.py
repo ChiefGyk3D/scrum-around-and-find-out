@@ -130,6 +130,7 @@ RULE_IDS = (
     "approval-unavailable",
     "approval-required",
     "no-local-step",
+    "local-only",
     "no-issue",
     "issue-unusable",
     "issue-unverified",

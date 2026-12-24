@@ -452,7 +452,7 @@ def run(argv: Sequence[str] | None = None, now: float | None = None) -> int:
     parser.add_argument("--author-family", default=None, help="author model family for cross-family review checks")
     parser.add_argument(
         "--data-class",
-        choices=("public", "private", "internal"),
+        choices=("public", "private", "internal", "sensitive"),
         default="private",
         help="data classification for --balance (default: private)",
     )

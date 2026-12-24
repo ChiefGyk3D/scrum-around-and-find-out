@@ -263,7 +263,7 @@ _OLDER_RULES = [
     ("grid square found", "grid EM48ab is mine", "EM48ab"),
     ("claude.ai session URL found", "claude.ai/code/session_abc", "session_abc"),
     ("Claude-Session trailer found", "Claude-Session: abcdef", "abcdef"),
-    ("em dash found", "this — that", "this"),
+    ("em dash found", "this \u2014 that", "this"),
     ("markdown links are not allowed", "See [label](https://github.com/o/r)", "label"),
 ]
 

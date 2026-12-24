@@ -35,6 +35,8 @@ METERS = ("five_hour", "weekly", "monthly_percent")
 MIGRATION_COHORT = ("claude-lead", "claude-sonnet", "claude-opus")
 MIGRATION_UNTIL = dt.date(2026, 12, 31)
 STAGES = ("development", "production")  # the per-repo stage marker (#762, #767); an unlisted repo is production
+DATA_CLASSES = ("public", "internal", "private", "sensitive")  # fail-closed default for unlisted repos is private
+CLOUD_DATA_CLASSES = frozenset({"public", "internal"})
 DEFAULT_GATE = "CI green"  # the check run the lead merge requires, unless a repo names another
 REPO_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 PROMOTION_BOUNDS = {"min_outcomes": (3, 1000), "min_distinct_dates": (1, 30), "window_days": (30, 730)}
@@ -220,6 +222,7 @@ class RepoSetting:
     gate: str = DEFAULT_GATE
     listed: bool = False
     gate_app_id: int | None = None  # when set, the gate check run must come from this GitHub App
+    data_class: str = "private"  # fail-closed default: unlisted or omitted repos stay local
 
 
 @dataclass(frozen=True)
@@ -625,7 +628,7 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         if name.lower() in seen:
             raise r.fail(path, "the repository is listed twice (names match without regard to case)")
         seen.add(name.lower())
-        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id"}, {"stage"})
+        m = r.mapping(raw, path, {"stage", "gate", "gate_app_id", "data_class"}, {"stage"})
         stage = r.choice(m["stage"], f"{path}.stage", STAGES)
         gate = r.string(m.get("gate", DEFAULT_GATE), f"{path}.gate")
         if gate != gate.strip() or len(gate) > 100 or not gate.isprintable():
@@ -633,7 +636,8 @@ def _repos(r: Reader, value: object) -> tuple[RepoSetting, ...]:
         app_id = None
         if "gate_app_id" in m:
             app_id = r.integer(m["gate_app_id"], f"{path}.gate_app_id", minimum=1)
-        out.append(RepoSetting(name, stage, gate, True, app_id))
+        data_class = r.choice(m.get("data_class", "private"), f"{path}.data_class", DATA_CLASSES)
+        out.append(RepoSetting(name, stage, gate, True, app_id, data_class))
     return tuple(out)
 
 

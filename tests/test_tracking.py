@@ -322,7 +322,9 @@ def dispatch_rules(prompt: str, state: State = "open", repo: str | None = None, 
     data = agents_dict()
     data["hooks"] = {**data.get("hooks", {}), **hooks_over}
     resolve, _ = resolver(state)
-    return check_dispatch(parse_agents(data), {"prompt": prompt, "model": "sonnet"}, False, resolve, lambda: repo).rules
+    return check_dispatch(
+        parse_agents(data), {"prompt": prompt, "model": "sonnet"}, False, resolve, lambda: repo, data_class="public"
+    ).rules
 
 
 def test_nothing_is_exempt_by_default() -> None:
@@ -549,7 +551,7 @@ def start_session(
     event = json.dumps({"hook_event_name": "SessionStart", "session_id": session, "cwd": str(cwd), "source": source})
     env = {"PATH": str(bin_dir)} if bin_dir else None
     result = hooks("probe", "--agents", str(agents), home=home, stdin=event, env=env)
-    set_probe(home, reachable=False, agents=agents, session=session)  # the test clock is fixed: make the state fresh
+    set_probe(home, reachable=False, agents=agents, session=session, repo=None)
     return result
 
 
@@ -567,6 +569,9 @@ def test_the_configured_opt_out_lets_the_bound_repository_dispatch_without_an_it
     _private_home: Path, tmp_path: Path
 ) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "git@github.com:Acme/Scratch.git")
@@ -637,6 +642,9 @@ def repo_file(home: Path, agents: Path, session: str = "session-a") -> Path:
 
 def test_the_guard_keeps_an_active_sessions_binding_out_of_the_prune(_private_home: Path, tmp_path: Path) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "https://github.com/acme/scratch.git")
@@ -691,6 +699,9 @@ def test_only_a_fresh_start_creates_a_binding(_private_home: Path, tmp_path: Pat
 
 def test_a_resumed_session_finds_the_binding_made_at_startup(_private_home: Path, tmp_path: Path) -> None:
     exempt = agents_file(tmp_path / "exempt.yaml", tracking_exempt_repos=["acme/scratch"])
+    data = yaml.safe_load(exempt.read_text())
+    data["repos"]["acme/scratch"] = {"stage": "development", "data_class": "public"}
+    exempt.write_text(yaml.safe_dump(data))
     set_mode(_private_home, "block")
     bin_dir = stand_in_gh(tmp_path, {})
     stand_in_git(bin_dir, "https://github.com/acme/scratch.git")
@@ -990,14 +1001,18 @@ def test_tracking_check_omitting_read_only_types_defaults_to_fail_closed() -> No
 def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
     doc = parse_agents(agents_dict())
     resolve, seen = resolver("closed")
-    brief = f"{RO_MARKER}\nlocal-llm: n/a - initial repo inspection\nInspect src/."
+    brief = f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection\nInspect src/."
 
     # Claude Code allows exact-case `Explore`, denies Antigravity `research`, wrong case, and write-capable types.
-    ok_claude = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"}, True, resolve)
+    ok_claude = check_dispatch(
+        doc, {"prompt": brief, "model": "sonnet", "subagent_type": "Explore"}, True, resolve, data_class="public"
+    )
     assert ok_claude.rules == () and ok_claude.read_only_issue_exempt is True and seen == []
 
     for bad_type in ("research", "explore", "EXPLORE", "implementer", "general-purpose", "self", "", None):
-        v = check_dispatch(doc, {"prompt": brief, "model": "sonnet", "subagent_type": bad_type}, True, resolve)
+        v = check_dispatch(
+            doc, {"prompt": brief, "model": "sonnet", "subagent_type": bad_type}, True, resolve, data_class="public"
+        )
         assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
 
     # Antigravity allows exact-case `research`, denies Claude `Explore`, wrong case, and write-capable types.
@@ -1007,6 +1022,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
         True,
         resolve,
         client="antigravity-cli",
+        data_class="public",
     )
     assert ok_agy.rules == () and ok_agy.read_only_issue_exempt is True and seen == []
 
@@ -1017,6 +1033,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
             True,
             resolve,
             client="antigravity-cli",
+            data_class="public",
         )
         assert "no-issue" in v.rules and v.read_only_issue_exempt is False, bad_type
 
@@ -1027,6 +1044,7 @@ def test_check_dispatch_enforces_client_scoped_readonly_defaults() -> None:
         True,
         resolve,
         client="unknown",
+        data_class="public",
     )
     assert "no-issue" in v_unknown.rules and v_unknown.read_only_issue_exempt is False
 
@@ -1051,20 +1069,26 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     doc2 = parse_agents(data2)
     ok = check_dispatch(
         doc2,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
-        True,
-        resolve,
-    )
-    assert ok.rules == () and ok.read_only_issue_exempt is True
-    bad = check_dispatch(
-        doc2,
         {
-            "prompt": "issue: n/a - something else\nlocal-llm: n/a - audit",
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
             "model": "sonnet",
             "subagent_type": "Explore",
         },
         True,
         resolve,
+        data_class="public",
+    )
+    assert ok.rules == () and ok.read_only_issue_exempt is True
+    bad = check_dispatch(
+        doc2,
+        {
+            "prompt": "issue: n/a - something else\nlocal-llm: n/a - read-only local inspection",
+            "model": "sonnet",
+            "subagent_type": "Explore",
+        },
+        True,
+        resolve,
+        data_class="public",
     )
     assert "no-issue" in bad.rules and bad.read_only_issue_exempt is False
 
@@ -1074,17 +1098,27 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
     doc_narrow = parse_agents(narrow)
     ok_narrow = check_dispatch(
         doc_narrow,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "sonnet", "subagent_type": "Explore"},
+        {
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
+            "model": "sonnet",
+            "subagent_type": "Explore",
+        },
         True,
         resolve,
+        data_class="public",
     )
     assert ok_narrow.rules == () and ok_narrow.read_only_issue_exempt is True
     denied_agy = check_dispatch(
         doc_narrow,
-        {"prompt": f"{RO_MARKER}\nlocal-llm: n/a - audit", "model": "gemini-2.5-flash", "subagent_type": "research"},
+        {
+            "prompt": f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection",
+            "model": "gemini-2.5-flash",
+            "subagent_type": "research",
+        },
         True,
         resolve,
         client="antigravity-cli",
+        data_class="public",
     )
     assert "no-issue" in denied_agy.rules and denied_agy.read_only_issue_exempt is False
 
@@ -1142,7 +1176,7 @@ def test_agentsfile_validates_read_only_subagent_types_and_marker() -> None:
 def test_guard_allows_explore_with_audited_marker_and_logs_readonly_exempt(_private_home: Path, agents: Path) -> None:
     set_mode(_private_home, "block")
     set_probe(_private_home, reachable=False, agents=agents)
-    prompt = f"{RO_MARKER}\nlocal-llm: n/a - read-only repo inspection\nInspect src/."
+    prompt = f"{RO_MARKER}\nlocal-llm: n/a - read-only local inspection\nInspect src/."
     out, log = run_guard(_private_home, agents, dispatch(prompt=prompt, tracked=False, subagent_type="Explore"))
     assert_allow_output(out)
     assert log[-1]["decision"] == "allow"

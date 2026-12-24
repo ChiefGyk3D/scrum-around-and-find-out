@@ -106,7 +106,7 @@ POOL_SPECS: Mapping[str, PoolSpec] = {
 POOLS: tuple[str, ...] = tuple(POOL_SPECS)
 POOL_FAMILIES: Mapping[str, str] = {name: spec.family for name, spec in POOL_SPECS.items()}
 VALID_FAMILIES: frozenset[str] = frozenset(POOL_FAMILIES.values())
-VALID_DATA_CLASSES: frozenset[str] = frozenset({"public", "private", "internal"})
+VALID_DATA_CLASSES: frozenset[str] = frozenset({"public", "private", "internal", "sensitive"})
 NETWORK_CLASSES: frozenset[str] = frozenset({"implementer-network", "live-host", "web-read"})
 _NON_OPENAI_REVIEW_POOLS: tuple[str, ...] = ("agy-gemini", "agy-sonnet-3p")
 _GENERAL_POOL_ORDER: tuple[str, ...] = (
@@ -1364,6 +1364,14 @@ def _select_pool(
             mode="normal",
         )
 
+    # Never downgrade a review, implementation, cyber or network task to a local text model,
+    # and never route private or sensitive material to cloud or cyber pools.
+    local_only = data_class in {"private", "sensitive"}
+    if local_only and (is_cyber or task_class not in {"text-local", "public-copy", "design-judgment", "mechanical"}):
+        return BalanceDecision(
+            pool=None, family=None, task_class=task_class, reason="local-only-unsupported", mode="unknown"
+        )
+
     def ready(pool: str) -> bool:
         if readiness is None or pool not in poolguard.WORKER_POOLS:
             return True
@@ -1460,7 +1468,7 @@ def _select_pool(
     else:
         local_ok = local_reading is not None and local_reading.available and not _is_lockdown(local_reading)
 
-    if task_class == "text-local":
+    if local_only or task_class == "text-local":
         if local_ok:
             local_mode = (
                 local_reading.mode if local_reading is not None and local_reading.mode != "unknown" else "normal"

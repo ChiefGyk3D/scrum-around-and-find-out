@@ -27,7 +27,7 @@ def agents_dict(
     endpoints["instance-a"]["url"] = a_url
     endpoints["instance-b"]["url"] = b_url
     if copilot_authors:  # shipped routing only has Copilot review PRs; the credit meter still needs a chain
-        data["shapes"]["small-mechanical-pr"].update(prefer=["copilot"], fallback=["claude-haiku"])
+        data["shapes"]["small-mechanical-pr"].update(prefer=["copilot"], fallback=["antigravity"])
     assert isinstance(data, dict)
     return data
 

@@ -98,13 +98,13 @@ def test_invalid_policy_dispatch_matrix(
     monkeypatch.setattr(hooks, "enrolled_key_count", lambda: 0)
     doc = agents_with()
     doc = replace(doc, hooks=replace(doc.hooks, approval_method=method))
-    event = {"prompt": "local-llm: n/a - code" + (" OPUS-APPROVED" if token else "")}
+    event = {"prompt": "local-llm: n/a - code implementation" + (" OPUS-APPROVED" if token else "")}
     if model == "fork":
         event["subagent_type"] = "fork"
     elif model != "none":
         event["model"] = model
     event["tool_name"] = tool
-    verdict = hooks.check_dispatch(doc, event, False)
+    verdict = hooks.check_dispatch(doc, event, False, data_class="public")
     assert hooks.decide(verdict, mode) == ("allow" if model == "sonnet" else "deny")
 
 
@@ -207,10 +207,11 @@ def test_watchdog_fast_sonnet_has_one_decision(tmp_path: Path) -> None:
     import json
     import time
 
-    from hooksdata import agents_file, dispatch
+    from hooksdata import agents_file, dispatch, set_probe
     from hooksdata import hooks as run_hook
 
     agents = agents_file(tmp_path / "agents.yaml")
+    set_probe(tmp_path, reachable=False, agents=agents)
     _, output, _ = run_hook("guard", "--agents", str(agents), home=tmp_path, stdin=dispatch("sonnet"))
     time.sleep(0.1)
     assert len(output.splitlines()) == 1
@@ -220,7 +221,7 @@ def test_watchdog_fast_sonnet_has_one_decision(tmp_path: Path) -> None:
 def test_confirmed_outage_exception_is_logged_and_valid() -> None:
     doc = agents_with()
     event = {"model": "sonnet", "prompt": "class: text-local\nlocal-llm: n/a - outage 2026-12-06T12:00:00Z"}
-    verdict = hooks.check_dispatch(doc, event, False, confirmed_outage=True)
+    verdict = hooks.check_dispatch(doc, event, False, confirmed_outage=True, data_class="public")
     assert hooks.NO_LOCAL_STEP not in verdict.rules
     row = hooks.log_record("2026-12-06T12:00:00", "allow", "block", verdict, False)
     assert row["outage_exception"] is True and guardlog.valid_record(row)

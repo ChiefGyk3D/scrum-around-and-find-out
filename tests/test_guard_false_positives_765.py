@@ -32,7 +32,7 @@ def agents(tmp_path: Path) -> Path:
 
 # 1. unknown-model on a fork: still a deny, but the message says what to do
 def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_private_home: Path, agents: Path) -> None:
-    set_probe(_private_home)
+    set_probe(_private_home, agents=agents)
     set_mode(_private_home, "block")
     code, out, _ = guard(_private_home, agents, dispatch(model=None, subagent_type="fork"))
     assert code == 0 and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -46,7 +46,7 @@ def test_a_fork_without_a_model_is_still_denied_and_the_message_says_why(_privat
 
 
 def test_an_unrecognised_explicit_model_gets_the_same_reason(_private_home: Path, agents: Path) -> None:
-    set_probe(_private_home)
+    set_probe(_private_home, agents=agents)
     set_mode(_private_home, "block")
     _, fork_out, _ = guard(_private_home, agents, dispatch(model=None, subagent_type="fork"))
     code, out, _ = guard(_private_home, agents, dispatch(model="gpt-5"))
@@ -89,7 +89,8 @@ def test_a_safo_after_project_does_not_hide_a_later_safo_command() -> None:
 
 # 3. research keywords on word boundaries
 def research(home: Path, agents: Path, prompt: str) -> list[str]:
-    payload = dispatch(prompt=prompt + "\nlocal-llm: n/a - no text work here", subagent_type="implementer")
+    set_probe(home, reachable=False, agents=agents)
+    payload = dispatch(prompt=prompt + "\nlocal-llm: n/a - code: implementation work", subagent_type="implementer")
     return list(read_after(home, agents, payload)["rules"])
 
 

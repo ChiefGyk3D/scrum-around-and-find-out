@@ -796,7 +796,13 @@ def test_regular_pool_available_skips_overflow(host: Host) -> None:
     host.key.assert_not_called()
     assert DECISION.pool is None and DECISION.reason == "subq-eligible-pending-approval"
     assert multipool.select_pool("mechanical", _exhausted_readings(), data_class="public").reason == "no-eligible-pool"
-    assert multipool.select_pool("mechanical", _exhausted_readings(), allow_subq=True).reason == "no-eligible-pool"
+    assert (
+        multipool.select_pool("mechanical", _exhausted_readings(), allow_subq=True).reason == "local-pool-unavailable"
+    )
+    assert (
+        multipool.select_pool("mechanical", _exhausted_readings(), data_class="internal", allow_subq=True).reason
+        == "no-eligible-pool"
+    )
 
 
 def test_security_review_never_uses_overflow(host: Host) -> None:
