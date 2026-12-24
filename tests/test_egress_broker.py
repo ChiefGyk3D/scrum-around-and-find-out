@@ -2966,10 +2966,10 @@ def test_med_03_ca_bundle_with_utf8_comments_loads_and_malformed_rejected(
 
     # Full _read_trusted_root_ca_file path with mocked root ownership and trusted root.
     ca_dir = tmp_path / "ca"
-    ca_dir.mkdir(mode=0o755)
+    ca_dir.mkdir(mode=0o700)
     ca_file = ca_dir / "ca-certificates.crt"
     ca_file.write_bytes(utf8_bundle)
-    os.chmod(ca_file, 0o644)
+    os.chmod(ca_file, 0o600)
 
     target_inodes = {(os.stat(p).st_dev, os.stat(p).st_ino) for p in (ca_file, ca_dir, *ca_dir.parents)}
     orig_fstat = os.fstat
