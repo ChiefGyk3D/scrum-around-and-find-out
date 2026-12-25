@@ -108,6 +108,8 @@ CONFIG_KEYS = frozenset(
         "disabled_pools",
         "primary_pool",
         "primary_pace_limit",
+        "primary_pace_min_elapsed_seconds",
+        "primary_pace_min_weekly_pct",
     }
 )
 MODES = ("block", "warn", "off")
@@ -163,6 +165,8 @@ class Config:
     worker_pools: tuple[str, ...] = WORKER_POOLS
     primary_pool: str | None = POOL_GEMINI
     primary_pace_limit: float = 1.0
+    primary_pace_min_elapsed_seconds: int = 86_400
+    primary_pace_min_weekly_pct: float = 0.0
 
     disabled_pools: tuple[str, ...] = ()
     readiness: Mapping[str, Readiness] | None = None
@@ -315,6 +319,12 @@ def parse_config(doc: object) -> Config:
             if limit is None or not 0.0 < limit <= 5.0:
                 raise ConfigError("bad primary_pace_limit")
             values[key] = limit
+        elif key == "primary_pace_min_elapsed_seconds":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= WEEK_SECONDS:
+                raise ConfigError("bad primary_pace_min_elapsed_seconds")
+            values[key] = value
+        elif key == "primary_pace_min_weekly_pct":
+            values[key] = _pct_value(value)
         else:  # worker_pools or disabled_pools
             values[key] = _name_list(value, allowed=ALL_POOLS)
     return Config(**{**base.__dict__, **values})
@@ -477,16 +487,28 @@ def _reset_seconds(row: Mapping[str, Any], now: float) -> float | None:
     return epoch - now if epoch is not None else None
 
 
-def weekly_pace(window: Mapping[str, float]) -> float | None:
+def weekly_pace(window: Mapping[str, float], *, min_elapsed_seconds: int = 0) -> float | None:
+    """Usage versus the linear weekly budget; elapsed time is floored at min_elapsed_seconds to damp reset spikes."""
     remaining = _num(window.get("resets_in_s"))
     used = _num(window.get("weekly"))
     if used is None or remaining is None or not 0 < remaining <= WEEK_SECONDS:
         return None
-    elapsed_s = WEEK_SECONDS - Fraction(str(remaining))
+    elapsed_s = max(WEEK_SECONDS - Fraction(str(remaining)), Fraction(min_elapsed_seconds))
     if elapsed_s == 0:
         return 0.0 if used == 0 else math.inf
     # Round only the final ratio so an exact pace limit stays inclusive.
     return float(Fraction(str(used)) * WEEK_SECONDS / (100 * elapsed_s))
+
+
+def _pace(cfg: Config, window: Mapping[str, float]) -> float | None:
+    return weekly_pace(window, min_elapsed_seconds=cfg.primary_pace_min_elapsed_seconds)
+
+
+def _pace_trips(cfg: Config, window: Mapping[str, float], pace: float | None) -> bool:
+    """True when the damped pace reaches the limit and weekly use is at or above the optional floor."""
+    if pace is None or pace < cfg.primary_pace_limit:
+        return False
+    return window.get("weekly", 0.0) >= cfg.primary_pace_min_weekly_pct
 
 
 _Readings = dict[str, dict[str, tuple[float, object, float | None, float | None]]]
@@ -714,8 +736,7 @@ def _missing_worker_data(cfg: Config, pool: str, window: Mapping[str, float]) ->
 
 
 def _over_pace(cfg: Config, pool: str, window: Mapping[str, float]) -> bool:
-    pace = weekly_pace(window) if pool == cfg.primary_pool else None
-    return pace is not None and pace >= cfg.primary_pace_limit
+    return pool == cfg.primary_pool and _pace_trips(cfg, window, _pace(cfg, window))
 
 
 def _preferred(cfg: Config, usage: Usage) -> str | None:
@@ -725,8 +746,8 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
     window = usage.get(primary, {})
     if _missing_worker_data(cfg, primary, window):
         return None
-    pace = weekly_pace(window)
-    if pace is None or pace >= cfg.primary_pace_limit or _locked(window) or _hot(cfg, window):
+    pace = _pace(cfg, window)
+    if pace is None or _pace_trips(cfg, window, pace) or _locked(window) or _hot(cfg, window):
         return None
     return primary
 
@@ -883,8 +904,8 @@ def _judge_pool(cfg: Config, usage: Usage, target: str) -> Verdict:
         )
     if here and target == cfg.primary_pool and target in cfg.ready_workers:
         reasons = []
-        pace = weekly_pace(here)
-        if pace is not None and pace >= cfg.primary_pace_limit:
+        pace = _pace(cfg, here)
+        if _pace_trips(cfg, here, pace) and pace is not None:
             reasons.append(f"weekly pace {pace:.2f}x >= {cfg.primary_pace_limit}x")
         if _hot(cfg, here):
             reasons.append(f"5h {here['five_hour']:.0f}% >= {cfg.five_hour_hot_pct:g}%")
@@ -1604,7 +1625,7 @@ def status_json(cfg: Config, usage: Usage) -> str:
     pools = {}
     for pool in ALL_POOLS:
         window = usage.get(pool, {}).copy()
-        pace = weekly_pace(window)
+        pace = _pace(cfg, window)
         if pace is not None and math.isfinite(pace):
             window["pace"] = round(pace, 2)
         pools[pool] = window
@@ -1626,7 +1647,7 @@ def status_text(cfg: Config, usage: Usage) -> str:
     lines = [f"{'pool':<15}{'weekly':>8}{'5h':>8}{'pace':>9}  role"]
     for pool in ALL_POOLS:
         window = usage.get(pool, {})
-        pace = weekly_pace(window)
+        pace = _pace(cfg, window)
         rate = f"{pace:.2f}x" if pace is not None else "n/a"
         role = "worker" if pool in WORKER_POOLS and pool in cfg.worker_pools else "not a worker pool"
         if pool == POOL_GEMINI:
