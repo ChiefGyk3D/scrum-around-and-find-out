@@ -692,11 +692,48 @@ def _exited(pid: int) -> bool:
         # A terminated orphan may remain visible until its new parent reaps it.
         try:
             stat = Path(f"/proc/{pid}/stat").read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return True
         # The parenthesized process name can itself contain spaces and parentheses.
         return stat.rsplit(b")", 1)[-1].split()[0] in (b"Z", b"X")
     return False
+
+
+def test_exited_handles_proc_stat_esrch(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_pid = 424242
+    target_stat = Path(f"/proc/{target_pid}/stat")
+    kill_calls: list[tuple[int, int]] = []
+    read_paths: list[Path] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        kill_calls.append((pid, sig))
+
+    def fake_exists(self: Path) -> bool:
+        return self == Path("/proc/self/stat")
+
+    def fake_read_esrch(self: Path) -> bytes:
+        read_paths.append(self)
+        if self == target_stat:
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+        raise AssertionError(f"unexpected Path.read_bytes call: {self}")
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    monkeypatch.setattr(Path, "read_bytes", fake_read_esrch)
+
+    assert _exited(target_pid) is True
+    assert kill_calls == [(target_pid, 0)]
+    assert read_paths == [target_stat]
+
+    def fake_read_eperm(self: Path) -> bytes:
+        if self == target_stat:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        raise AssertionError(f"unexpected Path.read_bytes call: {self}")
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_eperm)
+    with pytest.raises(PermissionError):
+        _exited(target_pid)
 
 
 def test_pre_tool_timeout_kills_guard_and_grandchild_process_group(tmp_path: Path) -> None:
