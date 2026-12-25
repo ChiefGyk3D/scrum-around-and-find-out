@@ -245,7 +245,9 @@ def test_retrieval_work_routes_to_rag_and_the_card_says_rag() -> None:
     assert shape.prefer == ("rag",) and shape.fallback and "rag" not in shape.fallback
     r = recommend(a, "project-retrieval", {})
     assert (r.agent, r.card_label) == ("rag", "RAG")
-    assert r.reviewer and r.reviewer != "rag", "the reviewer is not the author"
+    assert r.reviewer is None and "stays local" in r.reviewer_why
+    pub = recommend(a, "project-retrieval", {}, data_class="public")
+    assert pub.reviewer and pub.reviewer != "rag", "the reviewer is not the author"
 
 
 def test_a_local_model_that_is_chosen_is_labeled_ollama_on_the_card() -> None:

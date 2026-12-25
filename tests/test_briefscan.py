@@ -79,7 +79,7 @@ def test_placeholders_and_plain_prose_pass() -> None:
 
 
 def test_markdown_and_html_in_a_brief_are_not_findings() -> None:
-    assert scan("see [link](https://example.com) and <b>bold</b> — fine\n")[0] == 0
+    assert scan("see [link](https://example.com) and <b>bold</b> \u2014 fine\n")[0] == 0
 
 
 def test_a_fullwidth_lookalike_is_not_a_bypass() -> None:

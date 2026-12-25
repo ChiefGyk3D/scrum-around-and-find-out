@@ -20,7 +20,7 @@ import yaml
 
 from agentsdata import agents_with
 from geminidata import MODEL, NOW, hard_timeout, pathological
-from hooksdata import agents_file, dispatch, hooks, read_log, set_mode
+from hooksdata import agents_file, dispatch, hooks, read_log, set_mode, set_probe
 from safo.gemini import Locations
 from safo.geminibrief import GEMINI_MATERIAL, GEMINI_PAID, findings
 from safo.geminibrief import __file__ as GUARD_SOURCE
@@ -156,6 +156,7 @@ def test_the_hook_denies_a_paid_brief_whatever_record_it_names(
 ) -> None:
     """The in-process approval records are gone (#287): no id, however well formed, makes a paid step pass the hook."""
     agents = agents_file(tmp_path / "agents.yaml")
+    set_probe(_private_home, reachable=False, agents=agents)
     _config_with_terms(gemini_locations, tmp_path, "none")
     now = dt.datetime.now(dt.UTC)
     brief = f"gemini: paid model={MODEL} cap=1.50 approval=abcdefgh12\n{PUBLIC}"
@@ -525,6 +526,7 @@ def denied(data: dict[str, Any]) -> bool:
 
 def _guard(home: Path, tmp_path: Path, brief: str, env: dict[str, str] | None = None) -> dict[str, Any]:
     agents = agents_file(tmp_path / "agents.yaml")
+    set_probe(home, reachable=False, agents=agents)
     _, out, _ = hooks("guard", "--agents", str(agents), home=home, stdin=dispatch(prompt=brief), env=env)
     return json.loads(out) if out else {}
 
@@ -1421,6 +1423,7 @@ def test_the_hook_blocks_every_paid_step_and_the_broker_commands_but_not_the_fre
     _private_home: Path, tmp_path: Path, gemini_locations: Locations
 ) -> None:
     agents = agents_file(tmp_path / "agents.yaml")
+    set_probe(_private_home, reachable=False, agents=agents)
     _config_with_terms(gemini_locations, tmp_path, "none")
     now = dt.datetime.now(dt.UTC)
     for brief in (
