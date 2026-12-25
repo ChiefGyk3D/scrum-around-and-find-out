@@ -2176,6 +2176,183 @@ def test_attach_allows_github_workflow_and_standard_buildfiles(world: World) -> 
         assert display == rel
 
 
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "src/repo/quadlets/app.container",
+        "src/repo/quadlets/net.network",
+        "src/repo/quadlets/data.volume",
+        "src/repo/quadlets/stack.kube",
+        "src/repo/quadlets/group.pod",
+    ],
+)
+def test_attach_allows_podman_quadlet_units(world: World, rel: str) -> None:
+    fake_confinement(world)
+    source = world.home / rel
+    source.parent.mkdir(parents=True, exist_ok=True)
+    body = "[Unit]\nDescription=Quadlet test unit\n"
+    source.write_text(body)
+    source.chmod(0o600)
+    resolved, display = codexrun._attachment_path(str(source), str(world.home))
+    assert resolved == source
+    assert display == rel
+    assert go(world, "security", "--attach", str(source)) == 0
+    assert body in world.calls()[-1]["stdin"]
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "src/repo/quadlets/secret.container",
+        "src/repo/quadlets/SECRET.CONTAINER",
+        "src/repo/quadlets/credentials.kube",
+        "src/repo/quadlets/token.kube",
+        "src/repo/quadlets/api_key.pod",
+        "src/repo/quadlets/.env.pod",
+        "src/repo/quadlets/prod-auth.network",
+        "src/repo/quadlets/db_password.volume",
+    ],
+)
+def test_attach_refuses_sensitive_podman_quadlet_units(world: World, rel: str) -> None:
+    fake_confinement(world)
+    source = world.home / rel
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("[Unit]\nDescription=Sensitive quadlet unit\n")
+    source.chmod(0o600)
+    with pytest.raises(codexrun.CodexRunError, match="sensitive attachment path"):
+        codexrun._attachment_path(str(source), str(world.home))
+    refused(world, go(world, "security", "--attach", str(source)))
+
+
+@pytest.mark.parametrize("secret", ["ghp_" + "a1B2" * 9, "PrivateWord"])
+def test_attach_scans_secret_content_in_quadlet_unit(
+    world: World, secret: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_confinement(world)
+    deny = world.home / ".config" / "safo" / "codex-deny.txt"
+    deny.write_text("privateword\n")
+    deny.chmod(0o600)
+    source = world.home / "src" / "repo" / "app.container"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(f"[Unit]\nDescription={secret}\n[Container]\nImage=ghcr.io/example/app:latest\n")
+    source.chmod(0o600)
+    refused(world, go(world, "security", "--attach", str(source)))
+    err = capsys.readouterr().err
+    assert secret.lower() not in err.lower()
+    assert ("secret-shaped" if secret.startswith("ghp_") else "private deny list") in err
+
+
+@pytest.mark.parametrize(
+    ("rel", "directive"),
+    [
+        ("src/repo/app.container", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/APP.CONTAINER", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.service", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container", 'Environment="DATABASE_PASSWORD=hunter2"'),
+        ("src/repo/app.container", "Environment='DATABASE_PASSWORD=hunter2'"),
+        ("src/repo/app.container", 'Environment=DATABASE_PASSWORD="hunter2"'),
+        ("src/repo/app.container", "Environment=FOO=bar DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container", 'Environment="FOO=a b" "API_KEY=plainvalue"'),
+        ("src/repo/app.container", "Environment=FOO=1 \\\n# comment\n  DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container", r"Environment=DATABASE\x5fPASSWORD=hunter2"),
+        ("src/repo/app.container", 'Environment="FOO=bar DATABASE_PASSWORD=hunter2'),
+        ("src/repo/app.container", "Environment=DATABASE_URL=postgres://admin:hunter2@db.internal:5432/app"),
+        ("src/repo/app.container", "Environment=REDIS_URL=redis://:hunter2@redis:6379/0"),
+        ("src/repo/app.container", "PodmanArgs=-e DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container", "PodmanArgs=--env=API_KEY=plainvalue"),
+        ("src/repo/app.container", "PodmanArgs=-de DB_PASS=plainvalue"),
+        ("src/repo/app.container", "PodmanArgs=--creds=user:hunter2"),
+        ("src/repo/app.container", "GlobalArgs=--creds user:hunter2"),
+        ("src/repo/app.container", "SetCredential=db_password:hunter2"),
+        ("src/repo/app.service.d/override.conf", "SetCredentialEncrypted=db_password: Zm9vYmFy"),
+        ("src/repo/app.service", "SetCredentialEncrypted=db_password:Zm9vYmFy"),
+        ("src/repo/app.container", "Creds=user:hunter2"),
+        ("src/repo/app.container.d/override.conf", "Creds=user:hunter2"),
+        ("src/repo/app.container", "Creds=hunter2user"),
+        ("src/repo/app.container", 'Creds="user:hunter2"'),
+        ("src/repo/app.container", "creds = user:hunter2"),
+        ("src/repo/app.container", "Creds=user:\\\nhunter2"),
+        ("src/repo/app.service", "Description=demo\\\\\nEnvironment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.service.d/override.conf", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container.d/override.conf", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/container.d/10-env.conf", "Environment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/dropins/override.conf", "[Service]\nEnvironment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/dropins/override.conf", "[Service]\r\nEnvironment=DATABASE_PASSWORD=hunter2\r\n"),
+        ("src/repo/dropins/override.conf", "\ufeff[Service]\nEnvironment=DATABASE_PASSWORD=hunter2"),
+        ("src/repo/app.container", r"Environment=APP=\q"),
+        ("src/repo/app.container", r"Environment=APP=\x00"),
+    ],
+)
+def test_attach_refuses_quadlet_secret_environment_assignments(
+    world: World, rel: str, directive: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_confinement(world)
+    source = world.home / rel
+    source.parent.mkdir(parents=True, exist_ok=True)
+    header = "" if rel.endswith(".conf") else "[Container]\nImage=ghcr.io/example/app:latest\n"
+    source.write_text(f"{header}{directive}\n")
+    if "\r\n" in directive:
+        assert b"\r\n" in source.read_bytes()
+    source.chmod(0o600)
+    refused(world, go(world, "security", "--attach", str(source)))
+    err = capsys.readouterr().err
+    assert "hunter2" not in err and "plainvalue" not in err
+
+
+def test_attach_allows_benign_quadlet_environment_and_secret_refs(world: World) -> None:
+    fake_confinement(world)
+    source = world.home / "src" / "repo" / "app.container"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(
+        "[Container]\n"
+        "Image=ghcr.io/example/app:latest\n"
+        "Description=demo\\\\\n"
+        'Environment="APP_ENV=production" LOG_LEVEL=info PWD=/app BYPASS_CACHE=1\n'
+        "Environment=GREETING=hello\\ world\n"
+        "Environment=API_URL=https://api.example.com:8443/v1\n"
+        "Environment=DATABASE_PASSWORD\n"
+        "Environment=DATABASE_PASSWORD=\n"
+        'Environment=DATABASE_PASSWORD=""\n'
+        "Secret=db_password,type=env,target=DATABASE_PASSWORD\n"
+        "EnvironmentFile=/etc/myapp/env\n"
+        "AuthFile=/etc/containers/auth.json\n"
+        "SetCredentialEncrypted=\n"
+        "SetCredentialEncrypted=db_password:\n"
+        "Creds=\n"
+        "PodmanArgs=--rm --secret db_password,type=env,target=DATABASE_PASSWORD\n"
+    )
+    source.chmod(0o600)
+    assert go(world, "security", "--attach", str(source)) == 0
+    dropin = world.home / "src" / "repo" / "app.container.d" / "override.conf"
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("[Container]\nEnvironment=LOG_LEVEL=debug\n")
+    dropin.chmod(0o600)
+    assert go(world, "security", "--attach", str(dropin)) == 0
+
+
+def test_refuses_malformed_utf8_and_binary_private_deny_list(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    fake_confinement(world)
+    source = world.home / "src" / "repo" / "app.container"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("[Unit]\nDescription=PrivateWord\n")
+    source.chmod(0o600)
+
+    deny = world.home / ".config" / "safo" / "codex-deny.txt"
+    deny.parent.mkdir(parents=True, exist_ok=True)
+    deny.write_bytes(b"\xffPrivateWord\n")
+    deny.chmod(0o600)
+    refused(world, go(world, "security", "--attach", str(source)))
+    assert "valid UTF-8" in capsys.readouterr().err
+
+    deny.write_bytes(b"private\x00word\n")
+    refused(world, go(world, "security", "--attach", str(source)))
+    assert "binary data" in capsys.readouterr().err
+
+    deny.write_bytes(b"\xef\xbb\xbfprivateword\n")
+    refused(world, go(world, "security", "--attach", str(source)))
+    assert "private deny list" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("case", ["link", "parent-link", "hardlink", "group", "other", "parent", "fifo", "folder"])
 def test_attach_unsafe_file(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trust, "private_group", lambda gid: False)

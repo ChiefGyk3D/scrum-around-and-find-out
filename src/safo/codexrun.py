@@ -578,6 +578,11 @@ _CONFIG_DATA_SUFFIXES = frozenset(
         ".hcl",
         ".service",
         ".timer",
+        ".container",
+        ".network",
+        ".volume",
+        ".kube",
+        ".pod",
         ".sql",
     }
 )
@@ -617,10 +622,42 @@ _ALLOWED_ATTACH_SUFFIXES = frozenset(
         ".conf",
         ".service",
         ".timer",
+        ".container",
+        ".network",
+        ".volume",
+        ".kube",
+        ".pod",
     }
 )
 _ALLOWED_ATTACH_NAMES = frozenset({"Makefile", "Dockerfile", "Containerfile", "Justfile", "LICENSE", "NOTICE"})
 _ALLOWED_HIDDEN_DIRS = frozenset({".github"})
+_SYSTEMD_UNIT_SUFFIXES = frozenset({".service", ".timer", ".container", ".network", ".volume", ".kube", ".pod"})
+_SYSTEMD_UNIT_TYPES = frozenset(suffix.lstrip(".") for suffix in _SYSTEMD_UNIT_SUFFIXES)
+_SYSTEMD_SECTION_RE = re.compile(
+    r"(?im)^[ \t]*\[(?:Unit|Install|Service|Timer|Container|Network|Volume|Kube|Pod)\][ \t\r]*$"
+)
+_UNIT_ENV_SECRET_RE = re.compile(
+    r"(?:SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|SIGNING_KEY|"
+    r"SSH_KEY|ENCRYPTION_KEY|MASTER_KEY|CLIENT_KEY|BEARER|HTPASSWD|KUBECONFIG)",
+    re.IGNORECASE,
+)
+_UNIT_ENV_SECRET_TOKENS = frozenset({"pass", "auth_key", "basic_auth", "proxy_auth"})
+_UNIT_URL_CREDS_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:[^/\s@]+@")
+_UNIT_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "s": " ",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+    " ": " ",
+    "\t": "\t",
+}
 _TOO_LARGE = f"the prompt including attachments exceeds {MAX_PROMPT_BYTES} bytes; nothing was run"
 
 
@@ -715,6 +752,216 @@ def _read_attachment(source: Path, remaining: int, *, scratch_home: str | None =
     return data
 
 
+def _is_unit_dropin_dir(name: str) -> bool:
+    low = name.casefold()
+    if not low.endswith(".d"):
+        return False
+    stem = low[:-2]
+    return stem in _SYSTEMD_UNIT_TYPES or any(stem.endswith(suffix) for suffix in _SYSTEMD_UNIT_SUFFIXES)
+
+
+def _has_odd_trailing_backslashes(line: str) -> bool:
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
+def _iter_unit_logical_lines(text: str) -> list[str]:
+    """Unfold systemd/Quadlet odd-backslash line continuations while skipping comment lines."""
+    logical: list[str] = []
+    parts: list[str] = []
+    continuing = False
+    for raw_line in re.split(r"\r?\n", text):
+        stripped = raw_line.lstrip(" \t")
+        if not stripped:
+            if continuing:
+                logical.append(" ".join(parts))
+                parts.clear()
+                continuing = False
+            continue
+        if stripped.startswith(("#", ";")):
+            continue
+        if _has_odd_trailing_backslashes(raw_line):
+            parts.append(raw_line[:-1])
+            continuing = True
+        elif continuing:
+            parts.append(raw_line)
+            logical.append(" ".join(parts))
+            parts.clear()
+            continuing = False
+        else:
+            logical.append(raw_line)
+    if parts:
+        logical.append(" ".join(parts))
+    return logical
+
+
+def _unescape_unit_escape(value: str, idx: int) -> tuple[str, int]:
+    """Decode one systemd/Quadlet C-style backslash escape starting after `\\`; refuse unknown escapes."""
+    if idx >= len(value):
+        raise CodexRunError("malformed escape in unit attachment; nothing was run")
+    ch = value[idx]
+    if ch in _UNIT_SIMPLE_ESCAPES:
+        return _UNIT_SIMPLE_ESCAPES[ch], idx + 1
+    if ch in ("x", "u", "U"):
+        width = {"x": 2, "u": 4, "U": 8}[ch]
+        digits = value[idx + 1 : idx + 1 + width]
+        if len(digits) != width or not all(c in "0123456789abcdefABCDEF" for c in digits):
+            raise CodexRunError("malformed escape in unit attachment; nothing was run")
+        codepoint = int(digits, 16)
+        if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            raise CodexRunError("malformed escape in unit attachment; nothing was run")
+        return chr(codepoint), idx + 1 + width
+    if ch in "01234567":
+        end = idx + 1
+        while end < len(value) and end < idx + 3 and value[end] in "01234567":
+            end += 1
+        codepoint = int(value[idx:end], 8)
+        if codepoint == 0 or codepoint > 0xFF:
+            raise CodexRunError("malformed escape in unit attachment; nothing was run")
+        return chr(codepoint), end
+    raise CodexRunError("malformed escape in unit attachment; nothing was run")
+
+
+def _split_unit_words(value: str) -> list[str]:
+    """Split a systemd/Quadlet directive value into unquoted words; fail closed on malformed quoting."""
+    words: list[str] = []
+    buf: list[str] = []
+    in_word = False
+    quote: str | None = None
+    idx = 0
+    length = len(value)
+    while idx < length:
+        ch = value[idx]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+                idx += 1
+            elif ch == "\\":
+                decoded, idx = _unescape_unit_escape(value, idx + 1)
+                buf.append(decoded)
+            else:
+                buf.append(ch)
+                idx += 1
+            continue
+        if ch in (" ", "\t"):
+            if in_word:
+                words.append("".join(buf))
+                buf.clear()
+                in_word = False
+            idx += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            in_word = True
+            idx += 1
+        elif ch == "\\":
+            decoded, idx = _unescape_unit_escape(value, idx + 1)
+            buf.append(decoded)
+            in_word = True
+        else:
+            buf.append(ch)
+            in_word = True
+            idx += 1
+    if quote is not None:
+        raise CodexRunError("malformed quoted directive in unit attachment; nothing was run")
+    if in_word:
+        words.append("".join(buf))
+    return words
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    normalized = re.sub(r"[.-]+", "_", cleaned)
+    if _UNIT_ENV_SECRET_RE.search(normalized):
+        return True
+    parts = [tok for tok in re.split(r"[._-]+", cleaned.casefold()) if tok]
+    if not parts:
+        return False
+    tokens = set(parts)
+    for left, right in itertools.pairwise(parts):
+        tokens.add(left + "_" + right)
+    if not tokens.isdisjoint(_UNIT_ENV_SECRET_TOKENS):
+        return True
+    return len(parts) >= 2 and parts[-1] == "pwd"
+
+
+def _check_unit_env_assignment(word: str) -> None:
+    name, eq, val = word.partition("=")
+    if not eq or not val.strip():
+        return
+    if _is_sensitive_env_name(name) or _UNIT_URL_CREDS_RE.search(val):
+        raise CodexRunError("attachment contains a secret-bearing unit environment assignment; nothing was run")
+
+
+def _check_podman_args(words: Sequence[str]) -> None:
+    idx = 0
+    total = len(words)
+    while idx < total:
+        word = words[idx]
+        if word in ("-e", "--env"):
+            if idx + 1 < total:
+                _check_unit_env_assignment(words[idx + 1])
+                idx += 2
+                continue
+        elif word.startswith("--env="):
+            _check_unit_env_assignment(word[len("--env=") :])
+        elif word.startswith("-e") and len(word) > 2:
+            rest = word[3:] if word.startswith("-e=") else word[2:]
+            _check_unit_env_assignment(rest)
+        elif word == "--creds":
+            if idx + 1 < total and words[idx + 1].strip():
+                raise CodexRunError("attachment contains inline Podman credentials; nothing was run")
+            idx += 2
+            continue
+        elif word.startswith("--creds="):
+            if word[len("--creds=") :].strip():
+                raise CodexRunError("attachment contains inline Podman credentials; nothing was run")
+        elif word.startswith("-") and not word.startswith("--") and len(word) > 2:
+            short = word[1:]
+            pos = short.find("e")
+            if pos > 0 and short[:pos].isalpha():
+                after = short[pos + 1 :]
+                if not after:
+                    if idx + 1 < total:
+                        _check_unit_env_assignment(words[idx + 1])
+                        idx += 2
+                        continue
+                else:
+                    _check_unit_env_assignment(after[1:] if after.startswith("=") else after)
+        idx += 1
+
+
+def _scan_unit_attachment(text: str) -> None:
+    """Refuse inline secret values in unit directives.
+
+    Covers Environment=, PodmanArgs=/GlobalArgs=, Creds=, and SetCredential[Encrypted]=.
+    Quoted or escaped values and malformed quotes fail closed.
+    """
+    for line in _iter_unit_logical_lines(text.removeprefix("\ufeff")):
+        key, sep, raw_value = line.partition("=")
+        if not sep:
+            continue
+        directive = key.strip().casefold()
+        value = raw_value.strip()
+        if directive == "environment":
+            for word in _split_unit_words(value):
+                _check_unit_env_assignment(word)
+        elif directive in ("podmanargs", "globalargs"):
+            _check_podman_args(_split_unit_words(value))
+        elif directive in ("setcredential", "setcredentialencrypted"):
+            # Any non-empty text after the first colon (quoted or escaped included) is an inline value.
+            # An empty value (ID:) only resets the credential and stays allowed.
+            cred_id, colon, cred_val = value.partition(":")
+            if colon and cred_id.strip() and cred_val.strip():
+                raise CodexRunError("attachment contains an inline systemd credential value; nothing was run")
+        elif directive == "creds" and any(word.strip() for word in _split_unit_words(value)):
+            # Creds=[username[:password]] is an inline registry credential: refuse any non-empty value.
+            # _split_unit_words raises on malformed quotes or unsupported escapes.
+            raise CodexRunError("attachment contains inline Podman credentials; nothing was run")
+        # Not scanned on purpose: Secret=<name>,type=... is a named Podman secret reference, and
+        # AuthFile=, EnvironmentFile=, LoadCredential= only name a path (no inline value).
+
+
 def _attach_frame(boundary: str, display: str, data: bytes) -> tuple[bytes, bytes]:
     start = f"\n\n<<<SAFO-ATTACH-{boundary} START path={display} bytes={len(data)}>>>\n".encode()
     end = f"\n<<<SAFO-ATTACH-{boundary} END path={display}>>>\n".encode()
@@ -739,6 +986,13 @@ def attach_sources(prompt: Prompt, paths: Sequence[str], home: str, *, _boundary
                 data = _read_attachment(source, max_data)
             if boundary_bytes in data:
                 raise CodexRunError("attachment collided with framing boundary; nothing was run")
+            suffix = source.suffix.casefold()
+            if suffix in _SYSTEMD_UNIT_SUFFIXES:
+                _scan_unit_attachment(data.decode("utf-8"))
+            elif suffix == ".conf":
+                text = data.decode("utf-8").removeprefix("\ufeff")
+                if _is_unit_dropin_dir(source.parent.name) or _SYSTEMD_SECTION_RE.search(text):
+                    _scan_unit_attachment(text)
             start, end = _attach_frame(boundary, display, data)
             if len(combined) + len(start) + len(data) + len(end) > MAX_PROMPT_BYTES:
                 raise CodexRunError(_TOO_LARGE)
@@ -796,16 +1050,27 @@ def deny_entries(home: str) -> list[str]:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_size > 65536:
             raise CodexRunError("the private deny list is not a plain private file; nothing was run")
         with os.fdopen(os.dup(fd), "rb") as handle:
-            text = handle.read(65537).decode("utf-8", "replace")
+            raw = handle.read(65537)
     finally:
         os.close(fd)
+    if len(raw) > 65536:
+        raise CodexRunError("the private deny list exceeds 65536 bytes; nothing was run")
+    if b"\0" in raw:
+        raise CodexRunError("the private deny list contains binary data; nothing was run")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise CodexRunError("the private deny list is not valid UTF-8; nothing was run") from None
     return [line.strip().lower() for line in text.splitlines() if line.strip() and not line.startswith("#")]
 
 
 def scan_prompt(prompt: Prompt, home: str) -> None:
     from safo.gemini import has_secret_shape  # lazily: the shapes live with the Gemini wrapper
 
-    text = prompt.data.decode("utf-8", "replace")
+    try:
+        text = prompt.data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CodexRunError("the prompt is not valid UTF-8; nothing was run") from None
     if has_secret_shape(text):
         raise CodexRunError("the prompt holds a secret-shaped string; it is not sent; nothing was run")
     lowered = text.lower()
