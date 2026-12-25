@@ -381,7 +381,7 @@ def _endpoint_urls(env: Mapping[str, str], home: str) -> list[str]:
             and bool(parts.hostname)
             and port != 0
             and not (parts.username or parts.password or parts.query or parts.fragment)
-            and not netguard.literal_blocked(parts.hostname or "")
+            and not netguard.literal_blocked(parts.hostname or "", local_only=True)
         )
 
     given = env.get("LLM_LOCAL_URL", "").strip().rstrip("/")

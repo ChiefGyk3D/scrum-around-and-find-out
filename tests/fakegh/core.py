@@ -96,6 +96,7 @@ class FContent:
     title: str = ""
     state: str = "OPEN"  # OPEN | CLOSED | MERGED
     closed_at: str | None = None
+    updated_at: str | None = None
     draft: bool = False
     labels: list[str] = field(default_factory=list)
     body: str = "Closes #900001"  # a pull request links an issue unless a test says otherwise
@@ -184,6 +185,7 @@ class FakeGitHub:
         self.approval_issues: dict[tuple[str, int], JSON] = {}  # (repo lowercased, number) -> GraphQL-shaped node
         self.vanished: set[str] = set()  # item ids that answer NOT_FOUND to any edit
         self.handlers: dict[str, Handler] = {}  # per-test overrides of the registered handlers
+        self._lock = threading.Lock()
         self._seq = 0
         self._url = ""
 
@@ -330,9 +332,10 @@ class FakeGitHub:
             return 400, {}, b'{"message": "operationName does not match the document"}', False
         if auth != f"Bearer {self.token}":
             return 401, {}, b'{"message": "Bad credentials"}', False
-        fault = self._next_fault(op)
-        self.requests.append(op)
-        self.kinds.append(match.group(1))
+        with self._lock:
+            fault = self._next_fault(op)
+            self.requests.append(op)
+            self.kinds.append(match.group(1))
         variables: JSON = body.get("variables") or {}
 
         if fault and fault.delay:
@@ -341,7 +344,8 @@ class FakeGitHub:
         # A committing fault records the mutation first: the server applied it, then misbehaved
         if fault and (fault.commit_then_drop or fault.commit):
             if match.group(1) == "mutation":
-                self.mutations.append(Mutation(op, variables))
+                with self._lock:
+                    self.mutations.append(Mutation(op, variables))
             return fault.status, fault.headers, fault.body.encode(), fault.commit_then_drop
 
         # Normal fault handling (return immediately without processing)
@@ -350,7 +354,8 @@ class FakeGitHub:
 
         # Normal request processing
         if match.group(1) == "mutation":
-            self.mutations.append(Mutation(op, variables))
+            with self._lock:
+                self.mutations.append(Mutation(op, variables))
         fn = self.handlers.get(op) or HANDLERS.get(op)
         if fn is None:
             return (

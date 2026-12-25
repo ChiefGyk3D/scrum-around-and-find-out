@@ -178,7 +178,11 @@ def _run(
                 raise
             output.write(out, "UNKNOWN no token: nothing read; use validate for offline configuration checks")
             return 2
-        return mode.run(Context(board, client, out, today or clock.date(), env), args)
+        try:
+            return mode.run(Context(board, client, out, today or clock.date(), env), args)
+        finally:
+            if hasattr(client, "close"):
+                client.close()
     except SafoError as error:
         return fail(error, env, err)
 

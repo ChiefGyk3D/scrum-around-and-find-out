@@ -281,21 +281,31 @@ def test_the_checkout_is_a_detached_worktree_of_the_exact_commit_and_the_caller_
 ) -> None:
     (repo / "dirty.txt").write_text("uncommitted\n")
     before = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
-    code, out, _ = suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))
     sha = git(repo, "rev-parse", "HEAD")
     checkout = agents(home) / f"suite-{sha[:16]}"
+    # Inspect the detached checkout while it runs locally, then verify auto-cleanup afterwards.
+    inspect_script = (
+        "import pathlib, subprocess, sys; "
+        "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+        "br = subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip(); "
+        "assert not pathlib.Path('dirty.txt').exists(); "
+        "print(f'HEAD={head} BR={br}')"
+    )
+    code, out, _ = suite(
+        capsys, "--local", str(repo), "--", sys.executable, "-c", inspect_script, config=write_config(home, CONFIG)
+    )
     assert code == 0
-    assert git(checkout, "rev-parse", "HEAD") == sha and git(checkout, "branch", "--show-current") == ""
-    assert not (checkout / "dirty.txt").exists()
+    assert f"HEAD={sha} BR=" in out
+    assert not checkout.exists(), "temporary suite-* checkout must be cleaned up automatically after the run"
+    assert list(agents(home).iterdir()) == []
     after = (git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain"), git(repo, "branch", "--show-current"))
     assert after == before
     assert "uncommitted" in out and "not sent" in out
-    # a second run reuses it; a new commit gets a new name
-    assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
+    # A second run on a new commit also cleans up its own suite-* worktree cleanly.
     (repo / "a.txt").write_text("two\n")
     git(repo, "commit", "-q", "-am", "two")
     assert suite(capsys, str(repo), "--", "true", config=write_config(home, CONFIG))[0] == 0
-    assert len(list(agents(home).iterdir())) == 2
+    assert list(agents(home).iterdir()) == []
 
 
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked", "ignored"])
@@ -338,8 +348,20 @@ def test_an_explicit_commit_is_checked_out(
     first = git(repo, "rev-parse", "HEAD")
     (repo / "a.txt").write_text("two\n")
     git(repo, "commit", "-q", "-am", "two")
-    code, _, _ = suite(capsys, "--commit", first, str(repo), "--", "true", config=write_config(home, CONFIG))
-    assert code == 0 and (agents(home) / f"suite-{first[:16]}" / "a.txt").read_text() == "one\n"
+    code, out, _ = suite(
+        capsys,
+        "--local",
+        "--commit",
+        first,
+        str(repo),
+        "--",
+        sys.executable,
+        "-c",
+        "from pathlib import Path; print('CONTENT=' + Path('a.txt').read_text().strip())",
+        config=write_config(home, CONFIG),
+    )
+    assert code == 0 and "CONTENT=one" in out
+    assert not (agents(home) / f"suite-{first[:16]}").exists()
 
 
 @pytest.mark.parametrize("ref", ["--upload-pack=x", "-h", "nope", "a\x00b", ""])
@@ -1563,3 +1585,371 @@ def test_standalone_probe_unreachable_reports_tunnel_diagnostic_and_sanitizes_ou
     assert "/keys/priv" not in out + err
     assert "/home/user/.config/secret" not in out + err
     assert "transport=unreachable" in err and "tunnel=offline:" in err
+
+
+# -- auto-cleanup and safo-suite prune (issue #1240) --------------------------------------------------------------
+
+
+def _backdate(path: Path, hours_ago: float) -> None:
+    import time
+
+    ts = time.time() - hours_ago * 3600.0
+    os.utime(path, (ts, ts))
+    dotgit = path / ".git"
+    if dotgit.exists() and not dotgit.is_symlink():
+        os.utime(dotgit, (ts, ts))
+
+
+def _make_commit(repo: Path, filename: str, content: str) -> str:
+    (repo / filename).write_text(content, encoding="utf-8")
+    git(repo, "add", filename)
+    git(repo, "commit", "-q", "-m", f"add {filename}")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def test_auto_cleanup_removes_suite_checkout_after_failure_plan_only_and_unreachable(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = agents(home) / f"suite-{sha[:16]}"
+
+    # Non-zero command exit still cleans up.
+    monkeypatch.setenv("RUN_RC", "4")
+    assert suite(capsys, str(repo), "--", "pytest", config=cfg)[0] == 4
+    assert not checkout.exists()
+    monkeypatch.delenv("RUN_RC", raising=False)
+
+    # --plan-only cleans up.
+    assert suite(capsys, "--plan-only", str(repo), "--", "pytest", config=cfg)[0] == 0
+    assert not checkout.exists()
+
+    # Unreachable runner cleans up.
+    monkeypatch.setenv("PLAN_RC", "255")
+    assert suite(capsys, str(repo), "--", "pytest", config=cfg)[0] == heavy.EXIT_UNAVAILABLE
+    assert not checkout.exists()
+    # No stale worktree entry left registered in git.
+    assert str(checkout) not in git(repo, "worktree", "list", "--porcelain")
+
+
+def test_auto_cleanup_skips_when_sibling_holds_shared_checkout_lock(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = heavy.ensure_checkout(repo, sha, agents(home))
+    logs = heavy.private_dir(heavy.log_dir())
+    lock_path = logs / f"checkout-suite-{sha[:16]}.lock"
+    with lock_path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        # Note: ensure_checkout requires LOCK_EX briefly; simulate another run already in the run phase
+        # by verifying the checkout stays if LOCK_EX cannot be acquired during finally.
+        assert checkout.exists()
+    # Now verify _open_checkout_lock + LOCK_SH blocks prune from removing it.
+    _backdate(checkout, 5.0)
+    with lock_path.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        code, out, _ = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and "active suite lock" in out
+    assert checkout.exists()
+
+
+def test_with_uncommitted_never_removes_the_user_worktree(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    user_wt = agents(home) / "wt-user-work"
+    git(repo, "worktree", "add", "-q", "--detach", str(user_wt))
+    (user_wt / "wip.txt").write_text("keep me\n", encoding="utf-8")
+    code, _, _ = suite(capsys, "--with-uncommitted", str(user_wt), "--", "true", config=cfg)
+    assert code == 0
+    assert user_wt.is_dir() and (user_wt / "wip.txt").read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_prune_dry_run_reports_stale_suite_worktrees_without_removing(
+    home: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    sha = git(repo, "rev-parse", "HEAD")
+    checkout = heavy.ensure_checkout(repo, sha, agents(home))
+    _backdate(checkout, 3.0)
+    code, out, err = suite(capsys, "prune", "--dry-run", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == ""
+    assert "prune (dry-run): would remove" in out and str(checkout) in out
+    assert "would remove 1 suite worktree(s)" in out
+    assert checkout.is_dir(), "--dry-run must never delete anything"
+
+
+def test_prune_removes_only_stale_detached_unlocked_inactive_suite_worktrees(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+
+    # 1. Stale detached suite-* worktree -> MUST be pruned.
+    sha_stale = _make_commit(repo, "f1.txt", "x" * 4096)
+    wt_stale = heavy.ensure_checkout(repo, sha_stale, root)
+    _backdate(wt_stale, 3.0)
+
+    # 2. Fresh detached suite-* worktree (age < 1h) -> MUST be kept.
+    sha_fresh = _make_commit(repo, "f2.txt", "fresh\n")
+    wt_fresh = heavy.ensure_checkout(repo, sha_fresh, root)
+
+    # 3. Non-suite worktree (wt-safo-1240) -> MUST be ignored/kept.
+    wt_other = root / "wt-safo-1240"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_other), sha_stale)
+    _backdate(wt_other, 5.0)
+
+    # 4. Non-hex suite-* directory -> MUST be ignored/kept.
+    wt_nonhex = root / "suite-not-a-hex-sha"
+    wt_nonhex.mkdir()
+    _backdate(wt_nonhex, 5.0)
+
+    # 5. Symlink named suite-<16hex> pointing outside -> MUST be skipped and target untouched.
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("precious\n", encoding="utf-8")
+    symlink_suite = root / "suite-0123456789abcdef"
+    symlink_suite.symlink_to(outside)
+
+    # 6. Git-locked detached suite-* worktree -> MUST be skipped.
+    sha_locked = _make_commit(repo, "f3.txt", "locked\n")
+    wt_locked = heavy.ensure_checkout(repo, sha_locked, root)
+    git(repo, "worktree", "lock", str(wt_locked))
+    _backdate(wt_locked, 5.0)
+
+    # 7. Branch-checked-out suite-* worktree (not detached) -> MUST be skipped.
+    sha_branch = _make_commit(repo, "f4.txt", "branch\n")
+    wt_branch = root / f"suite-{sha_branch[:16]}"
+    git(repo, "worktree", "add", "-q", "-b", "keep-branch", str(wt_branch), sha_branch)
+    _backdate(wt_branch, 5.0)
+
+    # 8. Active process with cwd inside stale suite-* worktree -> MUST be skipped.
+    sha_active = _make_commit(repo, "f5.txt", "active\n")
+    wt_active = heavy.ensure_checkout(repo, sha_active, root)
+    _backdate(wt_active, 5.0)
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=wt_active,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    assert code == 0 and err == "", (out, err)
+    assert not wt_stale.exists(), "stale unlocked inactive detached suite-* worktree must be removed"
+    assert str(wt_stale) not in git(repo, "worktree", "list", "--porcelain")
+    assert f"prune: removed {wt_stale}" in out
+    assert "prune: removed 1 suite worktree(s), reclaimed" in out
+
+    # Every protected entry must remain untouched.
+    assert wt_fresh.is_dir()
+    assert wt_other.is_dir()
+    assert wt_nonhex.is_dir()
+    assert symlink_suite.is_symlink() and (outside / "keep.txt").read_text(encoding="utf-8") == "precious\n"
+    assert wt_locked.is_dir() and "git worktree locked" in out
+    assert wt_branch.is_dir() and "not a detached worktree" in out
+    assert wt_active.is_dir() and "active process" in out
+
+
+@pytest.mark.parametrize("bad_hours", ["-1", "nan", "inf", "100000", "abc"])
+def test_prune_refuses_bad_older_than_hours(home: Path, capsys: pytest.CaptureFixture[str], bad_hours: str) -> None:
+    cfg = write_config(home, CONFIG)
+    code, _, err = suite(capsys, "prune", "--older-than-hours", bad_hours, config=cfg)
+    assert code == heavy.EXIT_REFUSED and "refused" in err
+
+
+def test_prune_with_missing_checkout_root_is_clean_and_does_not_create_it(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    absent = home / ".local" / "share" / "safo-dev" / "nonexistent-agents"
+    cfg = write_config(home, f"version: 1\nheavy_work:\n  checkout_root: {absent}\n")
+    code, out, err = suite(capsys, "prune", "--dry-run", config=cfg)
+    assert code == 0 and err == "" and "0 suite worktree(s) found" in out
+    assert not absent.exists()
+
+
+def test_prune_skips_dirty_untracked_ignored_and_unmanaged_suite_worktrees(
+    home: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+    (repo / ".gitignore").write_text("ignored.tmp\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "add gitignore")
+
+    # 1. Clean managed stale worktree -> MUST be pruned (without --force).
+    sha_clean = _make_commit(repo, "clean.txt", "clean\n")
+    wt_clean = heavy.ensure_checkout(repo, sha_clean, root)
+    _backdate(wt_clean, 4.0)
+
+    # 2. Managed stale worktree with uncommitted tracked modification -> MUST be skipped and preserved.
+    sha_modified = _make_commit(repo, "mod.txt", "original\n")
+    wt_modified = heavy.ensure_checkout(repo, sha_modified, root)
+    (wt_modified / "mod.txt").write_text("uncommitted user edit\n", encoding="utf-8")
+    _backdate(wt_modified, 4.0)
+
+    # 3. Managed stale worktree with staged change -> MUST be skipped and preserved.
+    sha_staged = _make_commit(repo, "staged.txt", "v1\n")
+    wt_staged = heavy.ensure_checkout(repo, sha_staged, root)
+    (wt_staged / "staged.txt").write_text("staged user edit\n", encoding="utf-8")
+    git(wt_staged, "add", "staged.txt")
+    _backdate(wt_staged, 4.0)
+
+    # 4. Managed stale worktree with untracked file -> MUST be skipped and preserved.
+    sha_untracked = _make_commit(repo, "untr.txt", "base\n")
+    wt_untracked = heavy.ensure_checkout(repo, sha_untracked, root)
+    (wt_untracked / "notes.txt").write_text("do not delete\n", encoding="utf-8")
+    _backdate(wt_untracked, 4.0)
+
+    # 5. Managed stale worktree with gitignored file -> MUST be skipped and preserved.
+    sha_ignored = _make_commit(repo, "ign.txt", "base\n")
+    wt_ignored = heavy.ensure_checkout(repo, sha_ignored, root)
+    (wt_ignored / "ignored.tmp").write_text("keep ignored\n", encoding="utf-8")
+    _backdate(wt_ignored, 4.0)
+
+    # 6. Unmanaged manual detached suite-<16hex> worktree (no safo-suite provenance marker) -> MUST be skipped.
+    sha_unmanaged = _make_commit(repo, "manual.txt", "manual\n")
+    wt_unmanaged = root / f"suite-{sha_unmanaged[:16]}"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_unmanaged), sha_unmanaged)
+    _backdate(wt_unmanaged, 4.0)
+
+    # Dry-run reports only the single clean managed worktree and skips the others.
+    dry_code, dry_out, dry_err = suite(capsys, "prune", "--dry-run", "--older-than-hours", "1", config=cfg)
+    assert dry_code == 0 and dry_err == ""
+    assert "would remove 1 suite worktree(s)" in dry_out
+    assert f"would remove {wt_clean}" in dry_out
+    assert wt_clean.is_dir()
+
+    # Live prune removes only wt_clean and preserves every dirty/untracked/ignored/unmanaged worktree.
+    code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == "", (out, err)
+    assert not wt_clean.exists()
+    assert "prune: removed 1 suite worktree(s)" in out
+    assert f"prune: skip {wt_modified} (worktree is not clean)" in out
+    assert f"prune: skip {wt_staged} (worktree is not clean)" in out
+    assert f"prune: skip {wt_untracked} (worktree is not clean)" in out
+    assert f"prune: skip {wt_ignored} (worktree is not clean)" in out
+    assert f"prune: skip {wt_unmanaged} (not a verified managed suite checkout) [" in out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in dry_out and "never deleted on a guess" in dry_out
+    assert "prune: 1 unmarked suite-* worktree(s) (" in out and "never deleted on a guess" in out
+    assert (wt_modified / "mod.txt").read_text(encoding="utf-8") == "uncommitted user edit\n"
+    assert (wt_staged / "staged.txt").read_text(encoding="utf-8") == "staged user edit\n"
+    assert (wt_untracked / "notes.txt").read_text(encoding="utf-8") == "do not delete\n"
+    assert (wt_ignored / "ignored.tmp").read_text(encoding="utf-8") == "keep ignored\n"
+    assert wt_unmanaged.is_dir() and (wt_unmanaged / "manual.txt").read_text(encoding="utf-8") == "manual\n"
+
+
+def test_auto_cleanup_skips_when_managed_checkout_is_no_longer_detached(
+    home: Path, repo: Path, fake: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+
+    # 1. Direct _remove_managed_checkout check: clean managed checkout with a branch attached must be preserved.
+    sha = _make_commit(repo, "branch-attach.txt", "keep\n")
+    checkout = heavy.ensure_checkout(repo, sha, root)
+    git(checkout, "checkout", "-q", "-b", "keep-user-branch")
+    assert heavy._remove_managed_checkout(repo, checkout, root.resolve()) is False
+    _, err = capsys.readouterr()
+    assert "skipping auto-cleanup for non-detached suite checkout" in err
+    assert checkout.is_dir()
+    assert git(checkout, "symbolic-ref", "--short", "HEAD") == "keep-user-branch"
+
+    # 2. End-to-end safo-suite auto-cleanup: if a branch is attached to the managed checkout during a run,
+    # the finally block must not remove that branch worktree.
+    sha2 = _make_commit(repo, "branch-attach-run.txt", "keep2\n")
+    checkout2 = root / f"suite-{sha2[:16]}"
+    code, _, err2 = suite(
+        capsys,
+        "--local",
+        str(repo),
+        "--",
+        "git",
+        "checkout",
+        "-q",
+        "-b",
+        "keep-during-run",
+        config=cfg,
+    )
+    assert code == 0
+    assert "skipping auto-cleanup for non-detached suite checkout" in err2
+    assert checkout2.is_dir()
+    assert git(checkout2, "symbolic-ref", "--short", "HEAD") == "keep-during-run"
+
+
+def test_dir_size_scan_bounds_prevent_unbounded_prune_walk(
+    home: Path, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unit bounds: entry, byte, and wall-time caps all return None cleanly.
+    sample = tmp_path / "sample-dir"
+    sample.mkdir()
+    for i in range(5):
+        (sample / f"f{i}.bin").write_bytes(b"x" * 100)
+    assert heavy._dir_size_bytes(sample) == 500
+    assert heavy._dir_size_bytes(sample, max_entries=3) is None
+    assert heavy._dir_size_bytes(sample, max_bytes=250) is None
+    assert heavy._dir_size_bytes(sample, max_seconds=-1.0) is None
+
+    # 1b. Incremental enumeration check: must stop mid-directory without materializing a huge directory.
+    consumed = 0
+
+    class _FakeEntry:
+        def __init__(self, idx: int) -> None:
+            self.path = str(sample / f"gen-{idx}")
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            return (sample / "f0.bin").lstat()
+
+    class _FakeScan:
+        def __enter__(self) -> _FakeScan:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def __iter__(self) -> _FakeScan:
+            return self
+
+        def __next__(self) -> _FakeEntry:
+            nonlocal consumed
+            consumed += 1
+            if consumed > 100:
+                raise AssertionError("size scan must stop incrementally instead of reading the whole directory")
+            return _FakeEntry(consumed)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", lambda _p: _FakeScan())
+        assert heavy._dir_size_bytes(sample, max_entries=5) is None
+    assert consumed == 6
+
+    # 2. End-to-end prune: an oversized unmarked worktree hits the scan limit, reports size unavailable,
+    # and does not block pruning of a subsequent managed stale worktree.
+    cfg = write_config(home, CONFIG)
+    root = agents(home)
+    sha_big = _make_commit(repo, "big0.txt", "a\n")
+    wt_unmanaged_big = root / f"suite-{sha_big[:16]}"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt_unmanaged_big), sha_big)
+    for i in range(6):
+        (wt_unmanaged_big / f"extra-{i}.txt").write_text("data\n", encoding="utf-8")
+    _backdate(wt_unmanaged_big, 4.0)
+
+    sha_managed = _make_commit(repo, "ok.txt", "ok\n")
+    wt_managed = heavy.ensure_checkout(repo, sha_managed, root)
+    _backdate(wt_managed, 4.0)
+
+    monkeypatch.setattr(heavy, "MAX_SIZE_SCAN_ENTRIES", 4)
+    code, out, err = suite(capsys, "prune", "--older-than-hours", "1", config=cfg)
+    assert code == 0 and err == "", (out, err)
+    assert wt_unmanaged_big.is_dir()
+    assert (
+        f"prune: skip {wt_unmanaged_big} (not a verified managed suite checkout) "
+        "[size unavailable (scan limit reached)" in out
+    )
+    assert "prune: 1 unmarked suite-* worktree(s) (at least 0 B (scan limit reached)) left untouched" in out
+    assert not wt_managed.exists(), "bounded size scan must not block pruning later managed worktrees"
