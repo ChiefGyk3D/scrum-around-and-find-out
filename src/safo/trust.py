@@ -233,6 +233,219 @@ def trusted_executable(name: str) -> str | None:
     return None
 
 
+def _root_owned_lexical_chain(path: Path, *, is_dir: bool = False) -> bool:
+    """Require every directory or symlink component of a lexical path to be root-owned and non-writable."""
+    parts = path.parts
+    if not parts or parts[0] != os.sep or len(parts) < 2 or ".." in parts:
+        return False
+    current = Path(parts[0])
+    for part in parts[1:]:
+        info = os.lstat(current)
+        if stat.S_ISDIR(info.st_mode):
+            if _owner_uid(info) != 0 or info.st_mode & GROUP_OR_OTHER_WRITE:
+                return False
+        elif stat.S_ISLNK(info.st_mode):
+            if _owner_uid(info) != 0:
+                return False
+        else:
+            return False
+        current /= part
+    info = os.lstat(current)
+    if stat.S_ISLNK(info.st_mode):
+        return _owner_uid(info) == 0
+    if is_dir:
+        return stat.S_ISDIR(info.st_mode) and _owner_uid(info) == 0 and not info.st_mode & GROUP_OR_OTHER_WRITE
+    return (
+        stat.S_ISREG(info.st_mode)
+        and _owner_uid(info) == 0
+        and not info.st_mode & GROUP_OR_OTHER_WRITE
+        and not info.st_mode & (stat.S_ISUID | stat.S_ISGID)
+    )
+
+
+def _open_trusted_system_dir(resolved: Path) -> int | None:
+    """Open `resolved` descriptor-by-descriptor without following symlinks, requiring root-owned non-writable dirs."""
+    parts = resolved.parts
+    if not parts or parts[0] != os.sep or ".." in parts:
+        return None
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(parts[0], _DIR_FLAGS)
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or _owner_uid(info) != 0 or info.st_mode & GROUP_OR_OTHER_WRITE:
+            os.close(dir_fd)
+            return None
+        for part in parts[1:]:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+            info = os.fstat(dir_fd)
+            if not stat.S_ISDIR(info.st_mode) or _owner_uid(info) != 0 or info.st_mode & GROUP_OR_OTHER_WRITE:
+                os.close(dir_fd)
+                return None
+        return dir_fd
+    except OSError:
+        if dir_fd is not None:
+            os.close(dir_fd)
+        return None
+
+
+def _open_trusted_system_executable(resolved: Path) -> bool:
+    """Verify a resolved system executable descriptor-by-descriptor without following symlinks."""
+    parts = resolved.parts
+    if not parts or parts[0] != os.sep or len(parts) < 2 or ".." in parts:
+        return False
+    if str(resolved.parent) not in SYSTEM_EXECUTABLE_DIRS:
+        return False
+    dir_fd = _open_trusted_system_dir(resolved.parent)
+    if dir_fd is None:
+        return False
+    file_fd: int | None = None
+    try:
+        file_fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=dir_fd)
+        opened = os.fstat(file_fd)
+        return bool(
+            stat.S_ISREG(opened.st_mode)
+            and _owner_uid(opened) == 0
+            and not opened.st_mode & GROUP_OR_OTHER_WRITE
+            and not opened.st_mode & (stat.S_ISUID | stat.S_ISGID)
+            and opened.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        )
+    except OSError:
+        return False
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        os.close(dir_fd)
+
+
+_GIT_SHADOW_NAMES = frozenset(
+    {
+        "git",
+        "ssh",
+        "ssh-keygen",
+        "gpg",
+        "gpg2",
+        "cat",
+        "false",
+        "true",
+        "less",
+        "more",
+        "vi",
+        "vim",
+        "nano",
+        "ed",
+        "sh",
+        "bash",
+        "dash",
+        "env",
+    }
+)
+MAX_PATH_DIR_ENTRIES = 10_000
+
+
+def _is_trusted_system_dir(path: Path) -> bool:
+    """True iff `path` is a root-owned non-writable directory resolving inside SYSTEM_EXECUTABLE_DIRS."""
+    try:
+        if not _root_owned_lexical_chain(path, is_dir=True):
+            return False
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if str(resolved) not in SYSTEM_EXECUTABLE_DIRS:
+        return False
+    dir_fd = _open_trusted_system_dir(resolved)
+    if dir_fd is None:
+        return False
+    os.close(dir_fd)
+    return True
+
+
+def path_all_trusted_dirs(path_env: str | None) -> bool:
+    """True iff `path_env` is non-empty and every entry is a root-owned non-writable system executable directory."""
+    if not path_env:
+        return False
+    entries = path_env.split(os.pathsep)
+    if any(not entry or not os.path.isabs(entry) or ".." in Path(entry).parts for entry in entries):
+        return False
+    return all(_is_trusted_system_dir(Path(entry)) for entry in entries)
+
+
+def no_untrusted_git_helpers_on_path(path_env: str | None) -> bool:
+    """Scan every non-system directory on `path_env` and fail closed if any entry could shadow `git`, any `git-*`
+    helper, or a default pager/editor/shell/companion binary (`ssh`, `ssh-keygen`, `gpg`, `gpg2`, `cat`, `false`,
+    `true`, `less`, `more`, `vi`, `vim`, `nano`, `ed`, `sh`, `bash`, `dash`, `env`)."""
+    if not path_env:
+        return False
+    entries = path_env.split(os.pathsep)
+    if any(not entry or not os.path.isabs(entry) or ".." in Path(entry).parts for entry in entries):
+        return False
+    for entry in entries:
+        path = Path(entry)
+        if _is_trusted_system_dir(path):
+            continue
+        try:
+            with os.scandir(path) as listing:
+                for count, item in enumerate(listing, start=1):
+                    if count > MAX_PATH_DIR_ENTRIES:
+                        return False
+                    name = item.name
+                    if name in _GIT_SHADOW_NAMES or name.startswith("git-"):
+                        return False
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def _find_on_path(name: str, path_env: str | None) -> tuple[bool, Path | None]:
+    """Walk validated absolute PATH entries for `name`.
+
+    Returns `(True, path)` on the first non-directory match, `(True, None)` when absent across every entry, or
+    `(False, None)` on an invalid name, missing/invalid PATH, or unexpected OSError."""
+    if not name or os.path.basename(name) != name or name in (".", "..") or not path_env:
+        return False, None
+    entries = path_env.split(os.pathsep)
+    if any(not entry or not os.path.isabs(entry) or ".." in Path(entry).parts for entry in entries):
+        return False, None
+    for entry in entries:
+        candidate = Path(entry) / name
+        try:
+            info = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False, None
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        return True, candidate
+    return True, None
+
+
+def trusted_system_executable_path(raw_path: str | Path) -> str | None:
+    """Verify an explicit absolute path is a root-owned system executable with root-owned, non-writable ancestors."""
+    path = Path(raw_path)
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    try:
+        if not _root_owned_lexical_chain(path):
+            return None
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return str(resolved) if _open_trusted_system_executable(resolved) else None
+
+
+def trusted_path_executable(name: str, path_env: str | None) -> str | None:
+    """Resolve `name` on `path_env` and accept it only when both the PATH entry and resolved target are root-owned
+    system executables with root-owned, non-writable ancestors."""
+    ok, found = _find_on_path(name, path_env)
+    if not ok or found is None:
+        return None
+    return trusted_system_executable_path(found)
+
+
 def trusted_regular_file(path: Path) -> None:
     """Raise ConfigError unless `path` passes the policy above; return None when it does."""
     fd, _ = _open_checked(path)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -88,7 +89,7 @@ GIT_ALLOWED = [
     ("git diff", DEV),
     ("git add -A", DEV),
     ("git commit -qm x", DEV),
-    ("git push -q origin main", DEV),
+    ("git push -q origin main", f"{DEV}/repo"),
     ("git fetch -q", DEV),
     ("git branch -a", DEV),
     ("git clean -n", DEV),
@@ -107,8 +108,22 @@ def test_git_blocked(command: str, cwd: str) -> None:
 
 
 @pytest.mark.parametrize(("command", "cwd"), GIT_ALLOWED)
-def test_git_allowed(command: str, cwd: str) -> None:
-    assert not deny(command, cwd), command
+def test_git_allowed(command: str, cwd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Align HOME/env with a real isolated home so git_home_ok() and git_repo_ok() verify real paths.
+    home = str(tmp_path.resolve())
+    dev = tmp_path.resolve() / ".local/share/reach-around-dev"
+    (dev / "repo" / ".git").mkdir(parents=True)
+    (dev / "repo" / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/owner/repo.git\n')
+    for name in list(os.environ):
+        if name.startswith(("GIT_", "LD_")) or name in {"EDITOR", "VISUAL", "PAGER", "SSH_ASKPASS"}:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(rmguard, "SYSTEM_GITCONFIG", str(tmp_path.resolve() / "etc-gitconfig"))
+    real_cmd = command.replace(HOME, home)
+    real_cwd = cwd.replace(HOME, home)
+    assert rmguard.check(real_cmd, home, real_cwd) is None, real_cmd
 
 
 # -- 4: other writers, judged on existing zone files ---------------------------------------------------------------
@@ -374,13 +389,14 @@ def test_truncating_redirects_below_an_agent_root_and_in_the_scratchpad_are_allo
     assert rmguard.check(f"echo x > {dev}/a.log", home, "/") is not None
 
 
-def test_a_redirect_target_with_an_unknown_tail_below_the_agent_folder_or_scratchpad_is_allowed() -> None:
+def test_a_redirect_target_with_an_unknown_tail_near_a_zone_fails_closed() -> None:
     pad = "/tmp/claude-1000/-home-u/abc/scratchpad"
-    assert not deny(f"ls {DEV}/x; echo y > {pad}/$NAME", "/work")
-    assert not deny(f"ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
+    assert deny(f"ls {DEV}/x; echo y > {pad}/$NAME", "/work")
+    assert deny(f"ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
     assert deny(f"ls {DEV}/x; echo y > {DEV}/$NAME", "/work")
     assert deny(f"ls {DEV}/x; echo y > $LOG", "/work")
     assert deny(f"ls {DEV}/x; echo y > {AGENT}/../$NAME", "/work")  # a `..` in the written part is never trusted
+    assert not deny(f"NAME=out.log; ls {DEV}/x; echo y > {AGENT}/work/$NAME", "/work")
 
 
 def test_the_attached_short_forms_of_git_dash_c_and_tar_dash_c_are_followed() -> None:
